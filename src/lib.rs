@@ -5,8 +5,10 @@ pub mod check;
 pub mod compiler;
 pub mod diagnostic;
 pub mod effects;
+pub mod embed;
 pub mod eval;
 pub mod explain;
+pub mod ffi;
 pub mod fmt;
 pub mod json;
 pub mod lint;
@@ -24,6 +26,7 @@ pub mod syntax;
 pub mod testing;
 pub mod timings;
 pub mod typesys;
+pub mod vfs;
 
 use std::io::Write;
 

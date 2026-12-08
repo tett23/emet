@@ -5,10 +5,10 @@
 //! spans and deterministic `DiagnosticBag` error collection.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::vfs::{OsSourceProvider, SourceProvider};
 
 const CODE_MISSING_MANIFEST: DiagnosticCode = DiagnosticCode::from_static("E03003");
 const CODE_TOML_SYNTAX: DiagnosticCode = DiagnosticCode::from_static("E03004");
@@ -136,8 +136,16 @@ impl EmetManifest {
 
     /// Reads and validates `emet.toml` inside `root_dir`.
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, DiagnosticBag> {
+        Self::load_with_provider(root_dir, &OsSourceProvider::new())
+    }
+
+    /// Reads and validates `emet.toml` inside `root_dir` via `provider`.
+    pub fn load_with_provider(
+        root_dir: &Path,
+        provider: &dyn SourceProvider,
+    ) -> Result<Self, DiagnosticBag> {
         let manifest_path = root_dir.join(MANIFEST_FILENAME);
-        let source = match fs::read_to_string(&manifest_path) {
+        let source = match provider.read_file(&manifest_path) {
             Ok(text) => text,
             Err(err) => {
                 let mut bag = DiagnosticBag::new();
@@ -167,6 +175,15 @@ impl EmetManifest {
     /// When `[package].entry` is omitted, checks `src/main.emet` first and falls
     /// back to `src/lib.emet` if present on disk.
     pub fn resolve_entry_file(&self, root_dir: &Path) -> Result<PathBuf, DiagnosticBag> {
+        self.resolve_entry_file_with_provider(root_dir, &OsSourceProvider::new())
+    }
+
+    /// Resolves the package root source file relative to `root_dir` via `provider`.
+    pub fn resolve_entry_file_with_provider(
+        &self,
+        root_dir: &Path,
+        provider: &dyn SourceProvider,
+    ) -> Result<PathBuf, DiagnosticBag> {
         let make_err = |msg: String| {
             let mut bag = DiagnosticBag::new();
             bag.push(Diagnostic::error(
@@ -183,37 +200,39 @@ impl EmetManifest {
                     "invalid `package.entry` path `{entry}` (must be a relative path inside the package root)"
                 )));
             }
-            let canon_root = fs::canonicalize(root_dir).map_err(|err| {
+            let canon_root = provider.canonicalize(root_dir).map_err(|err| {
                 make_err(format!(
                     "failed to canonicalize package root `{}`: {err}",
                     root_dir.display()
                 ))
             })?;
-            return crate::runtime::resolve_contained_path(&canon_root, Path::new(entry)).map_err(
-                |reason| make_err(format!("invalid `package.entry` path `{entry}`: {reason}")),
-            );
+            return provider
+                .resolve_contained(&canon_root, Path::new(entry))
+                .map_err(|reason| {
+                    make_err(format!("invalid `package.entry` path `{entry}`: {reason}"))
+                });
         }
 
-        let canon_root = fs::canonicalize(root_dir).map_err(|err| {
+        let canon_root = provider.canonicalize(root_dir).map_err(|err| {
             make_err(format!(
                 "failed to canonicalize package root `{}`: {err}",
                 root_dir.display()
             ))
         })?;
-        let main_path =
-            crate::runtime::resolve_contained_path(&canon_root, Path::new("src/main.emet"))
-                .map_err(|reason| {
-                    make_err(format!("invalid default entry `src/main.emet`: {reason}"))
-                })?;
-        if main_path.is_file() {
+        let main_path = provider
+            .resolve_contained(&canon_root, Path::new("src/main.emet"))
+            .map_err(|reason| {
+                make_err(format!("invalid default entry `src/main.emet`: {reason}"))
+            })?;
+        if provider.is_file(&main_path) {
             return Ok(main_path);
         }
-        let lib_path =
-            crate::runtime::resolve_contained_path(&canon_root, Path::new("src/lib.emet"))
-                .map_err(|reason| {
-                    make_err(format!("invalid default entry `src/lib.emet`: {reason}"))
-                })?;
-        if lib_path.is_file() {
+        let lib_path = provider
+            .resolve_contained(&canon_root, Path::new("src/lib.emet"))
+            .map_err(|reason| {
+                make_err(format!("invalid default entry `src/lib.emet`: {reason}"))
+            })?;
+        if provider.is_file(&lib_path) {
             return Ok(lib_path);
         }
         Ok(main_path)
@@ -225,16 +244,28 @@ impl EmetManifest {
 /// The returned path is canonicalized when possible so project resolution does
 /// not depend on the caller's working directory representation.
 pub fn find_manifest_root(start_dir: &Path) -> Result<PathBuf, DiagnosticBag> {
-    let base = if start_dir.is_file() {
+    find_manifest_root_with_provider(start_dir, &OsSourceProvider::new())
+}
+
+/// Walks ancestors from `start_dir` via `provider` to find the nearest directory containing `emet.toml`.
+pub fn find_manifest_root_with_provider(
+    start_dir: &Path,
+    provider: &dyn SourceProvider,
+) -> Result<PathBuf, DiagnosticBag> {
+    let base = if provider.is_file(start_dir) {
         start_dir.parent().unwrap_or(start_dir)
     } else {
         start_dir
     };
 
-    let search_start = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let search_start = provider
+        .canonicalize(base)
+        .unwrap_or_else(|_| base.to_path_buf());
     for candidate in search_start.ancestors() {
-        if candidate.join(MANIFEST_FILENAME).is_file() {
-            let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        if provider.is_file(&candidate.join(MANIFEST_FILENAME)) {
+            let canonical = provider
+                .canonicalize(candidate)
+                .unwrap_or_else(|_| candidate.to_path_buf());
             return Ok(canonical);
         }
     }

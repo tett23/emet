@@ -26,9 +26,10 @@ use crate::scope::{
 };
 use crate::syntax::{Module, parse_module};
 use crate::typesys::{
-    TypeCheckArtifacts, check_module_with_artifacts, check_project_modules_with_overlay,
-    test_tree_binding_names,
+    TypeCheckArtifacts, check_module_with_artifacts,
+    check_project_modules_with_provider_and_overlay, test_tree_binding_names,
 };
+use crate::vfs::{OsSourceProvider, SourceProvider};
 
 pub const LINT_HELP: &str = "\
 Run static lint checks on Emet source files
@@ -87,6 +88,12 @@ pub fn lint_project_dir(dir: &Path) -> DiagnosticBag {
     lint_project_with_sources(dir).0
 }
 
+/// Resolves, typechecks, and lints an entire `emet.toml` project via `provider`.
+#[must_use]
+pub fn lint_project_with_provider(dir: &Path, provider: &dyn SourceProvider) -> DiagnosticBag {
+    lint_project_with_provider_and_overlay(dir, &BTreeMap::new(), provider).bag
+}
+
 pub(crate) struct WorkspaceLintAnalysis {
     pub resolution: ProjectResolution,
     pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
@@ -105,7 +112,15 @@ pub(crate) fn lint_project_with_overlay(
     dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
 ) -> WorkspaceLintAnalysis {
-    let checked = check_project_modules_with_overlay(dir, overlay);
+    lint_project_with_provider_and_overlay(dir, overlay, &OsSourceProvider::new())
+}
+
+pub(crate) fn lint_project_with_provider_and_overlay(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+) -> WorkspaceLintAnalysis {
+    let checked = check_project_modules_with_provider_and_overlay(dir, overlay, provider);
     let mut bag = checked.bag;
     let res = checked.resolution;
     let mut parsed = checked.parsed;
@@ -116,7 +131,9 @@ pub(crate) fn lint_project_with_overlay(
     // parse all discovered project modules so per-file lint diagnostics still run.
     if res.topological_order.is_none() {
         for (mod_id, file_label) in &res.module_files {
-            if mod_id.package == PackageOrigin::Std || parsed.contains_key(mod_id) {
+            if matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host)
+                || parsed.contains_key(mod_id)
+            {
                 continue;
             }
             let Some(src) = res.sources.get(file_label) else {

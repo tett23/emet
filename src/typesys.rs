@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
+use crate::embed::HostModuleSpec;
 use crate::module::{
-    ModuleId, ProjectResolution, resolve_project_from_dir, resolve_project_from_dir_with_overlay,
+    ImportItems, ModuleId, ProjectResolution, resolve_project_with_provider_overlay_and_host,
 };
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
@@ -18,6 +19,7 @@ use crate::syntax::{
     Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
     WhereItem, parse_module,
 };
+use crate::vfs::{OsSourceProvider, SourceProvider};
 
 // ============================================================================
 // Decidable Linear Integer Arithmetic (LIA) Solver
@@ -1180,6 +1182,87 @@ impl TypeEnv {
                 self.builtin_sigs
                     .insert(sig.name.to_owned(), stdlib_scheme(sig.signature, self));
             }
+        }
+    }
+
+    fn load_host_module(&mut self, spec: &HostModuleSpec, items: &ImportItems) {
+        for opaque in &spec.opaque_types {
+            let mut kind = Kind::Star;
+            for _ in &opaque.type_params {
+                kind = Kind::Arrow(Box::new(Kind::Star), Box::new(kind));
+            }
+            let params = opaque
+                .type_params
+                .iter()
+                .map(|p| (p.clone(), Kind::Star))
+                .collect();
+            self.types.entry(opaque.name.clone()).or_insert(DataInfo {
+                kind,
+                params,
+                nonneg_indices: BTreeSet::new(),
+            });
+        }
+
+        for eff in &spec.effects {
+            let mut ops_map = BTreeMap::new();
+            for op_spec in &eff.ops {
+                let arg_tys: Vec<Ty> = op_spec
+                    .args
+                    .iter()
+                    .map(|a| stdlib_scheme(a, self).ty)
+                    .collect();
+                let ret_ty = stdlib_scheme(&op_spec.ret, self).ty;
+                let mut extra_vars = BTreeSet::new();
+                for at in &arg_tys {
+                    collect_free_vars(at, &mut extra_vars);
+                }
+                collect_free_vars(&ret_ty, &mut extra_vars);
+                ops_map.insert(
+                    op_spec.op.clone(),
+                    EffectOpInfo {
+                        effect_name: eff.name.clone(),
+                        effect_params: Vec::new(),
+                        arg_tys,
+                        ret_ty,
+                        extra_vars,
+                    },
+                );
+            }
+            let entry = self
+                .effects
+                .entry(eff.name.clone())
+                .or_insert_with(|| EffectInfo {
+                    name: eff.name.clone(),
+                    params: Vec::new(),
+                    is_host: true,
+                    ops: BTreeMap::new(),
+                });
+            entry.is_host = true;
+            entry.ops.extend(ops_map);
+        }
+
+        let mut mod_sigs = BTreeMap::new();
+        for func in &spec.functions {
+            let scheme = stdlib_scheme(&func.signature, self);
+            mod_sigs.insert(func.name.clone(), scheme.clone());
+            let expose_unqualified = match items {
+                ImportItems::Module => false,
+                ImportItems::All => true,
+                ImportItems::Named(list) => list.iter().any(|(n, _)| n == &func.name),
+            };
+            if expose_unqualified && !self.builtin_sigs.contains_key(&func.name) {
+                self.builtin_sigs.insert(func.name.clone(), scheme);
+            }
+        }
+        self.qualified_sigs
+            .entry(spec.module_name.clone())
+            .or_default()
+            .extend(mod_sigs.clone());
+        if let Some(last_seg) = spec.module_name.rsplit("::").next() {
+            self.qualified_sigs
+                .entry(last_seg.to_owned())
+                .or_default()
+                .extend(mod_sigs);
         }
     }
 
@@ -4270,7 +4353,9 @@ impl<'a> TypeEngine<'a> {
         for oc in op_clauses {
             let resolved = self.resolve_effect_op(oc.node.effect.as_deref(), &oc.node.op, oc.span);
             if let Some((ref eff_name, ref op_info)) = resolved {
-                if is_protected_host_effect(eff_name) {
+                if is_protected_host_effect(eff_name)
+                    || self.env.effects.get(eff_name).is_some_and(|e| e.is_host)
+                {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E04006"),
                         span_for(self.file, self.source, oc.span),
@@ -5865,26 +5950,38 @@ pub(crate) struct ProjectCheckOutput {
 /// including cross-module HKT type classes, instances, and orphan detection (`E02113`).
 #[must_use]
 pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
-    check_project_modules(dir).bag
+    check_project_with_provider(dir, &OsSourceProvider::new())
 }
 
-/// Resolves and typechecks all modules in an `emet.toml` project directory, returning
-/// both the diagnostic bag and the parsed module map for downstream lint/analysis passes.
-pub(crate) fn check_project_modules(dir: &Path) -> ProjectCheckOutput {
-    check_project_modules_with_overlay(dir, &BTreeMap::new())
+/// Resolves and checks all modules in an `emet.toml` project via `provider`.
+#[must_use]
+pub fn check_project_with_provider(dir: &Path, provider: &dyn SourceProvider) -> DiagnosticBag {
+    check_project_modules_with_provider_and_overlay(dir, &BTreeMap::new(), provider).bag
 }
 
-/// Resolves and typechecks all modules in an `emet.toml` project directory using dirty
-/// in-memory `overlay` buffers in preference to disk files.
-pub(crate) fn check_project_modules_with_overlay(
+/// Resolves and typechecks all modules in an `emet.toml` project via `provider` and `overlay`.
+pub(crate) fn check_project_modules_with_provider_and_overlay(
     dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
 ) -> ProjectCheckOutput {
-    let res = if overlay.is_empty() {
-        resolve_project_from_dir(dir)
-    } else {
-        resolve_project_from_dir_with_overlay(dir, overlay)
-    };
+    check_project_modules_with_provider_overlay_and_host(dir, overlay, provider, &[])
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project via `provider`, `overlay`,
+/// and custom host modules.
+pub(crate) fn check_project_modules_with_provider_overlay_and_host(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+) -> ProjectCheckOutput {
+    let host_names: BTreeSet<String> = host_modules.iter().map(|h| h.module_name.clone()).collect();
+    let host_by_name: BTreeMap<&str, &HostModuleSpec> = host_modules
+        .iter()
+        .map(|h| (h.module_name.as_str(), h))
+        .collect();
+    let res = resolve_project_with_provider_overlay_and_host(dir, overlay, provider, &host_names);
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
     let mut artifacts_map: BTreeMap<ModuleId, TypeCheckArtifacts> = BTreeMap::new();
@@ -5922,12 +6019,21 @@ pub(crate) fn check_project_modules_with_overlay(
             continue;
         };
         let mut env = TypeEnv::new(Some(mod_id.clone()));
+        if let Some(imports) = res.module_imports.get(mod_id) {
+            for imp in imports {
+                let key = imp.path.segments.join("::");
+                if let Some(hspec) = host_by_name.get(key.as_str()) {
+                    env.load_host_module(hspec, &imp.items);
+                }
+            }
+        }
         for decl in &module.decls {
             if let Decl::Import {
                 target: ImportTarget::ModulePath(segs),
                 ..
             } = &decl.node
-                && let Some(dep_id) = mod_id.resolve_import(segs, &declared_deps)
+                && let Some(dep_id) =
+                    mod_id.resolve_import_with_host(segs, &declared_deps, &host_names)
                 && let (Some(dep_env), Some((_, _, dep_mod))) =
                     (mod_envs.get(&dep_id), parsed.get(&dep_id))
             {
@@ -6256,7 +6362,7 @@ fn check_module_with_env_repl(
             name, params, ops, ..
         } = &decl.node
         {
-            if is_protected_host_effect(name) {
+            if is_protected_host_effect(name) || env.effects.get(name).is_some_and(|e| e.is_host) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04006"),
                     span_for(file, source, decl.span),
@@ -6891,7 +6997,9 @@ fn check_module_with_env_repl(
             ));
         }
         for eff in &main_eff.effects {
-            let is_host = head_con_name(eff).is_some_and(|n| is_protected_host_effect(&n));
+            let is_host = head_con_name(eff).is_some_and(|n| {
+                is_protected_host_effect(&n) || env.effects.get(&n).is_some_and(|e| e.is_host)
+            });
             if !is_host {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04001"),

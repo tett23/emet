@@ -7,15 +7,18 @@
 //! - Mutual tail-call optimization (constant non-tail frame depth, `I3`)
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::check::check_module;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 pub use crate::effects::{HandlerKind, classify_handler_clause};
+use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::syntax::{
     BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
@@ -46,6 +49,8 @@ pub struct EvalConfig {
     pub record_trace: bool,
     pub assume_mode: AssumeMode,
     pub seed: u64,
+    pub max_return_spread: Option<u64>,
+    pub allowed_effects: Option<BTreeSet<String>>,
 }
 
 impl Default for EvalConfig {
@@ -56,6 +61,8 @@ impl Default for EvalConfig {
             record_trace: false,
             assume_mode: AssumeMode::Check,
             seed: 1,
+            max_return_spread: None,
+            allowed_effects: None,
         }
     }
 }
@@ -89,6 +96,10 @@ pub enum Value {
         field_names: Option<Vec<String>>,
     },
     Function(String),
+    HostOpaque {
+        type_tag: String,
+        handle: u64,
+    },
 }
 
 /// Result of successful evaluation together with execution statistics.
@@ -164,6 +175,10 @@ enum RuntimeVal {
     },
     Continuation(Rc<CapturedCont>),
     Thunk(Rc<RefCell<ThunkState>>),
+    HostOpaque {
+        type_tag: String,
+        handle: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +221,7 @@ struct CapturedCont {
 enum ListCell {
     Nil,
     Cons(RuntimeVal, Rc<ListCell>),
+    Append(Rc<ListCell>, Rc<ListCell>),
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +312,24 @@ struct ClassMethodDispatch {
     default_fn: Option<Rc<FnDef>>,
 }
 
+#[derive(Clone)]
+struct HostFnBinding {
+    canonical_key: String,
+    arity: usize,
+    required_effect: Option<String>,
+    callback: HostFnCallback,
+}
+
+impl std::fmt::Debug for HostFnBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostFnBinding")
+            .field("canonical_key", &self.canonical_key)
+            .field("arity", &self.arity)
+            .field("required_effect", &self.required_effect)
+            .finish()
+    }
+}
+
 struct Program {
     functions: BTreeMap<String, Rc<FnDef>>,
     qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>>,
@@ -304,14 +338,26 @@ struct Program {
     class_methods: BTreeMap<String, ClassMethodDispatch>,
     op_to_effect: BTreeMap<String, Vec<String>>,
     std_unqualified: BTreeMap<String, (&'static str, usize)>,
+    host_functions: BTreeMap<String, HostFnBinding>,
+    host_functions_by_key: BTreeMap<String, HostFnBinding>,
+    qualified_host_functions: BTreeMap<String, BTreeMap<String, HostFnBinding>>,
+    custom_host_effects: BTreeSet<String>,
 }
 
 impl Program {
     fn from_module(module: &Module) -> Self {
-        Self::from_modules_with_imports(module, &[])
+        Self::from_modules_and_host(module, &[], &[])
     }
 
     fn from_modules_with_imports(main_module: &Module, imported: &[ImportedEvalModule]) -> Self {
+        Self::from_modules_and_host(main_module, imported, &[])
+    }
+
+    fn from_modules_and_host(
+        main_module: &Module,
+        imported: &[ImportedEvalModule],
+        host_modules: &[HostModuleSpec],
+    ) -> Self {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
@@ -320,6 +366,46 @@ impl Program {
         let mut op_to_effect: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>> =
             BTreeMap::new();
+        let mut host_functions: BTreeMap<String, HostFnBinding> = BTreeMap::new();
+        let mut host_functions_by_key: BTreeMap<String, HostFnBinding> = BTreeMap::new();
+        let mut qualified_host_functions: BTreeMap<String, BTreeMap<String, HostFnBinding>> =
+            BTreeMap::new();
+        let mut custom_host_effects: BTreeSet<String> = BTreeSet::new();
+
+        for spec in host_modules {
+            for eff in &spec.effects {
+                custom_host_effects.insert(eff.name.clone());
+                for op_spec in &eff.ops {
+                    let entry = op_to_effect.entry(op_spec.op.clone()).or_default();
+                    if !entry.iter().any(|e| e == &eff.name) {
+                        entry.push(eff.name.clone());
+                    }
+                }
+            }
+            let mut mod_map = BTreeMap::new();
+            for f in &spec.functions {
+                let key = format!("__hostfn::{}::{}", spec.module_name, f.name);
+                let binding = HostFnBinding {
+                    canonical_key: key.clone(),
+                    arity: f.arity,
+                    required_effect: f.required_effect.clone(),
+                    callback: Arc::clone(&f.callback),
+                };
+                host_functions_by_key.insert(key, binding.clone());
+                mod_map.insert(f.name.clone(), binding.clone());
+                host_functions.entry(f.name.clone()).or_insert(binding);
+            }
+            qualified_host_functions
+                .entry(spec.module_name.clone())
+                .or_default()
+                .extend(mod_map.clone());
+            if let Some(last) = spec.module_name.rsplit("::").next() {
+                qualified_host_functions
+                    .entry(last.to_owned())
+                    .or_default()
+                    .extend(mod_map);
+            }
+        }
 
         for host_op in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
             let entry = op_to_effect.entry(host_op.op.to_owned()).or_default();
@@ -887,6 +973,10 @@ impl Program {
             class_methods,
             op_to_effect,
             std_unqualified,
+            host_functions,
+            host_functions_by_key,
+            qualified_host_functions,
+            custom_host_effects,
         }
     }
 
@@ -1246,8 +1336,33 @@ fn eval_function_inner(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<EvalOutcome, Diagnostic> {
-    let program = Program::from_module(module);
-    let Some(fn_def) = program.functions.get(fn_name).cloned() else {
+    eval_modules_with_host(module, &[], &[], fn_name, args, config, host)
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn eval_modules_with_host(
+    entry_module: &Module,
+    imported: &[ImportedEvalModule],
+    host_modules: &[HostModuleSpec],
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<EvalOutcome, Diagnostic> {
+    let program = Program::from_modules_and_host(entry_module, imported, host_modules);
+    let fn_def = if let Some(f) = program.functions.get(fn_name).cloned() {
+        f
+    } else if let Some((mod_part, sym)) = fn_name
+        .rsplit_once("::")
+        .or_else(|| fn_name.rsplit_once('.'))
+        && let Some(f) = program
+            .qualified_functions
+            .get(mod_part)
+            .and_then(|m| m.get(sym))
+            .cloned()
+    {
+        f
+    } else {
         return Err(Diagnostic::error(
             DiagnosticCode::from_static("E02102"),
             Span::new("<eval>", 1, 1, ByteRange::new(0, 0)),
@@ -1298,6 +1413,7 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
             field_names,
         },
         Value::Function(name) => RuntimeVal::Symbol(name),
+        Value::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque { type_tag, handle },
     }
 }
 
@@ -1312,20 +1428,12 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
         RuntimeVal::String(s) => Value::String(s.clone()),
         RuntimeVal::Symbol(s) => Value::Symbol(s.clone()),
         RuntimeVal::Tuple(xs) => Value::Tuple(xs.iter().map(runtime_to_value).collect()),
-        RuntimeVal::List(cell) => {
-            let mut out = Vec::new();
-            let mut cur = Rc::clone(cell);
-            loop {
-                match &*cur {
-                    ListCell::Nil => break,
-                    ListCell::Cons(h, t) => {
-                        out.push(runtime_to_value(h));
-                        cur = Rc::clone(t);
-                    }
-                }
-            }
-            Value::List(out)
-        }
+        RuntimeVal::List(cell) => Value::List(
+            list_cell_to_vec(cell)
+                .iter()
+                .map(runtime_to_value)
+                .collect(),
+        ),
         RuntimeVal::Data {
             type_name,
             ctor_name,
@@ -1346,6 +1454,10 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
         RuntimeVal::Thunk(cell) => match &*cell.borrow() {
             ThunkState::Done(inner) => runtime_to_value(inner),
             _ => Value::Unit,
+        },
+        RuntimeVal::HostOpaque { type_tag, handle } => Value::HostOpaque {
+            type_tag: type_tag.clone(),
+            handle: *handle,
         },
     }
 }
@@ -1635,12 +1747,123 @@ enum MatchStep {
     NeedForce(Rc<RefCell<ThunkState>>),
 }
 
+#[derive(Clone)]
+struct ReentrantBudget {
+    remaining_steps: u64,
+    steps_spent: u64,
+    allowed_effects: Option<BTreeSet<String>>,
+    max_return_spread: Option<u64>,
+}
+
+thread_local! {
+    static REENTRANT_BUDGETS: RefCell<Vec<ReentrantBudget>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ReentrantChildGuard {
+    steps_cell: Rc<Cell<u64>>,
+}
+
+impl Drop for ReentrantChildGuard {
+    fn drop(&mut self) {
+        let spent = self.steps_cell.get();
+        REENTRANT_BUDGETS.with(|cell| {
+            if let Some(top) = cell.borrow_mut().last_mut() {
+                top.steps_spent = top.steps_spent.saturating_add(spent);
+            }
+        });
+    }
+}
+
+struct ReentrantHostGuard {
+    active: bool,
+}
+
+impl ReentrantHostGuard {
+    fn push(
+        remaining_steps: u64,
+        allowed_effects: Option<BTreeSet<String>>,
+        max_return_spread: Option<u64>,
+    ) -> Self {
+        REENTRANT_BUDGETS.with(|cell| {
+            cell.borrow_mut().push(ReentrantBudget {
+                remaining_steps,
+                steps_spent: 0,
+                allowed_effects,
+                max_return_spread,
+            });
+        });
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.active = false;
+        REENTRANT_BUDGETS.with(|cell| {
+            cell.borrow_mut()
+                .pop()
+                .map_or(0, |budget| budget.steps_spent)
+        })
+    }
+}
+
+impl Drop for ReentrantHostGuard {
+    fn drop(&mut self) {
+        if self.active {
+            REENTRANT_BUDGETS.with(|cell| {
+                let _ = cell.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn effective_eval_config(requested: &EvalConfig) -> (EvalConfig, Option<Rc<Cell<u64>>>) {
+    let mut cfg = requested.clone();
+    let mut has_parent = false;
+    REENTRANT_BUDGETS.with(|cell| {
+        if let Some(top) = cell.borrow().last() {
+            has_parent = true;
+            let parent_rem = top.remaining_steps.saturating_sub(top.steps_spent);
+            cfg.step_limit = cfg.step_limit.min(parent_rem);
+            if let Some(parent_spread) = top.max_return_spread {
+                cfg.max_return_spread = Some(
+                    cfg.max_return_spread
+                        .map_or(parent_spread, |s| s.min(parent_spread)),
+                );
+            }
+            if let Some(parent_allowed) = &top.allowed_effects {
+                cfg.allowed_effects = Some(match &cfg.allowed_effects {
+                    Some(req_set) => req_set.intersection(parent_allowed).cloned().collect(),
+                    None => parent_allowed.clone(),
+                });
+            }
+        }
+    });
+    let steps_cell = if has_parent {
+        Some(Rc::new(Cell::new(0)))
+    } else {
+        None
+    };
+    (cfg, steps_cell)
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
 struct Machine<'a> {
     program: &'a Program,
     config: &'a EvalConfig,
+    effective_config: EvalConfig,
     host_handler: Option<&'a dyn HostEffectHandler>,
     rng: TestRng,
     stats: EvalStats,
+    steps_cell: Option<Rc<Cell<u64>>>,
+    _reentrant_guard: Option<ReentrantChildGuard>,
     non_tail_depth: usize,
     kont: Vec<Frame>,
     target_type_hints: Vec<String>,
@@ -1655,12 +1878,36 @@ impl<'a> Machine<'a> {
         config: &'a EvalConfig,
         host_handler: Option<&'a dyn HostEffectHandler>,
     ) -> Self {
+        let (effective_config, steps_cell) = effective_eval_config(config);
+        let reentrant_guard = steps_cell.as_ref().map(|c| ReentrantChildGuard {
+            steps_cell: Rc::clone(c),
+        });
         Self {
             program,
             config,
+            effective_config,
             host_handler,
             rng: TestRng::new(config.seed),
             stats: EvalStats::default(),
+            steps_cell,
+            _reentrant_guard: reentrant_guard,
+            non_tail_depth: 0,
+            kont: Vec::new(),
+            target_type_hints: Vec::new(),
+            exit_code: None,
+        }
+    }
+
+    fn new_sub(&self, host_handler: Option<&'a dyn HostEffectHandler>) -> Self {
+        Self {
+            program: self.program,
+            config: self.config,
+            effective_config: self.effective_config.clone(),
+            host_handler,
+            rng: TestRng::new(self.config.seed),
+            stats: EvalStats::default(),
+            steps_cell: None,
+            _reentrant_guard: None,
             non_tail_depth: 0,
             kont: Vec::new(),
             target_type_hints: Vec::new(),
@@ -1678,7 +1925,10 @@ impl<'a> Machine<'a> {
 
     fn tick(&mut self) -> EvalRes<()> {
         self.stats.steps += 1;
-        if self.stats.steps > self.config.step_limit {
+        if let Some(cell) = &self.steps_cell {
+            cell.set(self.stats.steps);
+        }
+        if self.stats.steps > self.effective_config.step_limit {
             Err(Self::err("E04100", "evaluation step limit exceeded"))
         } else {
             Ok(())
@@ -1690,7 +1940,7 @@ impl<'a> Machine<'a> {
         if self.non_tail_depth > self.stats.max_non_tail_depth {
             self.stats.max_non_tail_depth = self.non_tail_depth;
         }
-        if self.non_tail_depth > self.config.max_non_tail_depth {
+        if self.non_tail_depth > self.effective_config.max_non_tail_depth {
             Err(Self::err("E04101", "non-tail call depth limit exceeded"))
         } else {
             self.kont.push(Frame::CallReturn {
@@ -1706,6 +1956,7 @@ impl<'a> Machine<'a> {
         }
         if args.len() < fn_def.arity {
             let val = RuntimeVal::PartialFn { fn_def, args };
+            check_runtime_spread(&val, self.effective_config.max_return_spread)?;
             return Ok(EvalResult {
                 value: runtime_to_value(&val),
                 stats: self.stats.clone(),
@@ -1926,6 +2177,19 @@ impl<'a> Machine<'a> {
                             tail,
                         })
                     }
+                } else if let Some(binding) = self.program.host_functions.get(&name).cloned() {
+                    if binding.arity == 0 {
+                        self.eval_host_fn_control(&binding, Vec::new(), tail)
+                    } else {
+                        Ok(Control::ApplyVal {
+                            val: RuntimeVal::BuiltinFn {
+                                name: binding.canonical_key,
+                                arity: binding.arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        })
+                    }
                 } else {
                     Err(Self::err("E02102", format!("unbound identifier `{name}`")))
                 }
@@ -2138,6 +2402,28 @@ impl<'a> Machine<'a> {
                             "E02102",
                             format!("unbound qualified symbol `{mod_key}.{sym}`"),
                         ));
+                    } else if let Some(mod_fns) = self
+                        .program
+                        .qualified_host_functions
+                        .get(&mod_key)
+                        .or_else(|| {
+                            rest_segs.len().checked_sub(2).and_then(|idx| {
+                                self.program.qualified_host_functions.get(rest_segs[idx])
+                            })
+                        })
+                        && let Some(binding) = mod_fns.get(&sym).cloned()
+                    {
+                        if binding.arity == 0 {
+                            return self.eval_host_fn_control(&binding, Vec::new(), tail);
+                        }
+                        return Ok(Control::ApplyVal {
+                            val: RuntimeVal::BuiltinFn {
+                                name: binding.canonical_key,
+                                arity: binding.arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        });
                     }
                 }
                 self.kont.push(Frame::FieldAccess { field });
@@ -2262,6 +2548,27 @@ impl<'a> Machine<'a> {
                     && let Some(fn_def) = mod_fns.get(sym).cloned()
                 {
                     self.invoke_or_partial_fn(fn_def, tail)
+                } else if segs.len() >= 2
+                    && let Some(sym) = segs.last()
+                    && let Some(mod_fns) = self
+                        .program
+                        .qualified_host_functions
+                        .get(&segs[..segs.len() - 1].join("::"))
+                        .or_else(|| self.program.qualified_host_functions.get(&segs[0]))
+                    && let Some(binding) = mod_fns.get(sym).cloned()
+                {
+                    if binding.arity == 0 {
+                        self.eval_host_fn_control(&binding, Vec::new(), tail)
+                    } else {
+                        Ok(Control::ApplyVal {
+                            val: RuntimeVal::BuiltinFn {
+                                name: binding.canonical_key,
+                                arity: binding.arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        })
+                    }
                 } else {
                     Err(Self::err(
                         "E01013",
@@ -2307,6 +2614,10 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn is_host_effect(&self, eff_name: &str) -> bool {
+        is_protected_host_effect(eff_name) || self.program.custom_host_effects.contains(eff_name)
+    }
+
     fn build_handler_op_frames(
         &self,
         op_clauses: Vec<crate::syntax::Spanned<HandleOpClause>>,
@@ -2316,7 +2627,7 @@ impl<'a> Machine<'a> {
             let oc = oc.node;
             let resolved = self.resolve_effect_name(oc.effect, &oc.op);
             if let Some(ref eff_name) = resolved
-                && is_protected_host_effect(eff_name)
+                && self.is_host_effect(eff_name)
             {
                 return Err(Self::err(
                     "E04006",
@@ -2340,6 +2651,14 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
+        if let Some(allowed) = &self.effective_config.allowed_effects
+            && !allowed.contains(effect)
+        {
+            return Err(Self::err(
+                "E04001",
+                format!("host effect `{effect}.{op}` is not permitted by allowed_effects"),
+            ));
+        }
         let Some(host) = self.host_handler else {
             return Err(Self::err(
                 "E04001",
@@ -2347,9 +2666,38 @@ impl<'a> Machine<'a> {
             ));
         };
         let host_args: Vec<Value> = args.iter().map(runtime_to_value).collect();
-        let ret = host
-            .handle_host_effect(effect, op, &host_args)
-            .map_err(Box::new)?;
+        let remaining = self
+            .effective_config
+            .step_limit
+            .saturating_sub(self.stats.steps);
+        let guard = ReentrantHostGuard::push(
+            remaining,
+            self.effective_config.allowed_effects.clone(),
+            self.effective_config.max_return_spread,
+        );
+        let call_res = catch_unwind(AssertUnwindSafe(|| {
+            host.handle_host_effect(effect, op, &host_args)
+                .map_err(Box::new)
+        }));
+        let spent = guard.finish();
+        self.stats.steps = self.stats.steps.saturating_add(spent);
+        if let Some(cell) = &self.steps_cell {
+            cell.set(self.stats.steps);
+        }
+        if self.stats.steps > self.effective_config.step_limit {
+            return Err(Self::err("E04100", "evaluation step limit exceeded"));
+        }
+        let ret = match call_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(diag)) => return Err(diag),
+            Err(payload) => {
+                let msg = panic_payload_message(payload);
+                return Err(Self::err(
+                    "E04100",
+                    format!("host effect `{effect}.{op}` panicked: {msg}"),
+                ));
+            }
+        };
         if effect == "Exit" && op == "exitWith" {
             let code = value_to_i64_host(host_args.first())?;
             self.exit_code = Some(code);
@@ -2370,7 +2718,7 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<Control> {
         let resolved_effect = self.resolve_effect_name(effect, &op);
         if let Some(ref eff_name) = resolved_effect
-            && is_protected_host_effect(eff_name)
+            && self.is_host_effect(eff_name)
         {
             if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
                 let thunk = args[thunk_idx].clone();
@@ -2902,7 +3250,8 @@ impl<'a> Machine<'a> {
     fn step_frame(&mut self, frame: Frame, val: RuntimeVal, tail: bool) -> EvalRes<StepResult> {
         match frame {
             Frame::ForceTopResult => {
-                let forced = self.deep_force_runtime(val)?;
+                let forced =
+                    self.deep_force_and_check_spread(val, self.effective_config.max_return_spread)?;
                 Ok(StepResult::Done(forced))
             }
             Frame::CallReturn { saved_hint_len } => {
@@ -2957,7 +3306,13 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::BinOpRhs { op, lhs });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                let res = eval_binop(op, lhs, val, &self.program.ctor_order)?;
+                let res = eval_binop(
+                    op,
+                    lhs,
+                    val,
+                    &self.program.ctor_order,
+                    self.effective_config.max_return_spread,
+                )?;
                 Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
             }
             Frame::ShortCircuit {
@@ -3765,25 +4120,33 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         host_handler: Option<&dyn HostEffectHandler>,
     ) -> EvalRes<RuntimeVal> {
-        let mut sub = Machine::new(self.program, self.config, host_handler);
+        let mut sub = self.new_sub(host_handler);
         sub.rng = TestRng::new(self.rng.split_seed());
         sub.stats.steps = self.stats.steps;
         sub.non_tail_depth = self.non_tail_depth + 1;
         sub.kont.push(Frame::SubcallStop);
         let mut control = sub.apply_saturated_ctrl(fn_val, args, true)?;
-        let out = loop {
+        let res: EvalRes<RuntimeVal> = loop {
             if sub.exit_code.is_some() {
-                break RuntimeVal::Unit;
+                break Ok(RuntimeVal::Unit);
             }
-            sub.tick()?;
+            if let Err(e) = sub.tick() {
+                break Err(e);
+            }
             control = match control {
                 Control::Exit(code) => {
                     sub.exit_code = Some(code);
-                    break RuntimeVal::Unit;
+                    break Ok(RuntimeVal::Unit);
                 }
-                Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
+                Control::Eval { expr, env, tail } => match sub.step_eval(expr, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::InvokeFn { fn_def, args, tail } => {
-                    sub.step_invoke_fn(fn_def, args, tail)?
+                    match sub.step_invoke_fn(fn_def, args, tail) {
+                        Ok(c) => c,
+                        Err(e) => break Err(e),
+                    }
                 }
                 Control::MatchEqs {
                     fn_def,
@@ -3791,53 +4154,71 @@ impl<'a> Machine<'a> {
                     args,
                     fn_env,
                     tail,
-                } => sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail)?,
+                } => match sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::MatchCase {
                     scrutinee,
                     branches,
                     branch_idx,
                     env,
                     tail,
-                } => sub.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                } => match sub.step_match_case(scrutinee, branches, branch_idx, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::ApplyVal { val, tail } => match sub.kont.pop() {
-                    None => break val,
-                    Some(frame) => match sub.step_frame(frame, val, tail)? {
-                        StepResult::Next(next) => next,
-                        StepResult::Done(final_val) => break final_val,
+                    None => break Ok(val),
+                    Some(frame) => match sub.step_frame(frame, val, tail) {
+                        Ok(StepResult::Next(next)) => next,
+                        Ok(StepResult::Done(final_val)) => break Ok(final_val),
+                        Err(e) => break Err(e),
                     },
                 },
             };
         };
         self.stats.steps = sub.stats.steps;
+        if let Some(cell) = &self.steps_cell {
+            cell.set(self.stats.steps);
+        }
         self.stats.trace.extend(sub.stats.trace);
         if sub.exit_code.is_some() {
             self.exit_code = sub.exit_code;
         }
-        Ok(out)
+        res
     }
 
     fn force_single_thunk(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
         if !matches!(val, RuntimeVal::Thunk(_)) {
             return Ok(val);
         }
-        let mut sub = Machine::new(self.program, self.config, self.host_handler);
+        let mut sub = self.new_sub(self.host_handler);
         sub.stats.steps = self.stats.steps;
         sub.non_tail_depth = self.non_tail_depth + 1;
         sub.kont.push(Frame::SubcallStop);
         let mut control = sub.force_or_continue(val, true)?;
-        let out = loop {
+        let res: EvalRes<RuntimeVal> = loop {
             if sub.exit_code.is_some() {
-                break RuntimeVal::Unit;
+                break Ok(RuntimeVal::Unit);
             }
-            sub.tick()?;
+            if let Err(e) = sub.tick() {
+                break Err(e);
+            }
             control = match control {
                 Control::Exit(code) => {
                     sub.exit_code = Some(code);
-                    break RuntimeVal::Unit;
+                    break Ok(RuntimeVal::Unit);
                 }
-                Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
+                Control::Eval { expr, env, tail } => match sub.step_eval(expr, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::InvokeFn { fn_def, args, tail } => {
-                    sub.step_invoke_fn(fn_def, args, tail)?
+                    match sub.step_invoke_fn(fn_def, args, tail) {
+                        Ok(c) => c,
+                        Err(e) => break Err(e),
+                    }
                 }
                 Control::MatchEqs {
                     fn_def,
@@ -3845,68 +4226,198 @@ impl<'a> Machine<'a> {
                     args,
                     fn_env,
                     tail,
-                } => sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail)?,
+                } => match sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::MatchCase {
                     scrutinee,
                     branches,
                     branch_idx,
                     env,
                     tail,
-                } => sub.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                } => match sub.step_match_case(scrutinee, branches, branch_idx, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::ApplyVal { val, tail } => match sub.kont.pop() {
-                    None => break val,
-                    Some(frame) => match sub.step_frame(frame, val, tail)? {
-                        StepResult::Next(next) => next,
-                        StepResult::Done(final_val) => break final_val,
+                    None => break Ok(val),
+                    Some(frame) => match sub.step_frame(frame, val, tail) {
+                        Ok(StepResult::Next(next)) => next,
+                        Ok(StepResult::Done(final_val)) => break Ok(final_val),
+                        Err(e) => break Err(e),
                     },
                 },
             };
         };
         self.stats.steps = sub.stats.steps;
+        if let Some(cell) = &self.steps_cell {
+            cell.set(self.stats.steps);
+        }
         self.stats.trace.extend(sub.stats.trace);
         if sub.exit_code.is_some() {
             self.exit_code = sub.exit_code;
         }
-        Ok(out)
+        res
     }
 
     fn deep_force_runtime(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
-        let forced = self.force_single_thunk(val)?;
-        match forced {
-            RuntimeVal::Tuple(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(self.deep_force_runtime(x)?);
+        self.deep_force_and_check_spread(val, None)
+    }
+
+    fn deep_force_and_check_spread(
+        &mut self,
+        val: RuntimeVal,
+        max_spread: Option<u64>,
+    ) -> EvalRes<RuntimeVal> {
+        let mut budget = max_spread;
+        let charge = |b: &mut Option<u64>, cost: u64| -> EvalRes<()> {
+            if let Some(rem) = b.as_mut() {
+                if cost > *rem {
+                    return Err(Self::err(
+                        "E04107",
+                        "return value spread exceeds configured max_return_spread limit",
+                    ));
                 }
-                Ok(RuntimeVal::Tuple(out))
+                *rem -= cost;
             }
-            RuntimeVal::List(cell) => {
-                let items = list_cell_to_vec(&cell);
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.deep_force_runtime(item)?);
-                }
-                Ok(vec_to_list_val(out))
-            }
-            RuntimeVal::Data {
-                type_name,
-                ctor_name,
-                fields,
-                field_names,
-            } => {
-                let mut out = Vec::with_capacity(fields.len());
-                for f in fields {
-                    out.push(self.deep_force_runtime(f)?);
-                }
-                Ok(RuntimeVal::Data {
-                    type_name,
-                    ctor_name,
-                    fields: out,
-                    field_names,
-                })
-            }
-            other => Ok(other),
+            Ok(())
+        };
+
+        enum Work {
+            Val(RuntimeVal),
+            List(Rc<ListCell>),
         }
+
+        let root = self.force_single_thunk(val)?;
+        let mut work = vec![Work::Val(root.clone())];
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Val(v) => {
+                    let forced = self.force_single_thunk(v)?;
+                    match forced {
+                        RuntimeVal::String(s) => {
+                            charge(&mut budget, 1_u64.saturating_add(s.len() as u64))?;
+                        }
+                        RuntimeVal::Tuple(xs) => {
+                            charge(&mut budget, 1)?;
+                            for x in xs.into_iter().rev() {
+                                work.push(Work::Val(x));
+                            }
+                        }
+                        RuntimeVal::Data { fields, .. } => {
+                            charge(&mut budget, 1)?;
+                            for f in fields.into_iter().rev() {
+                                work.push(Work::Val(f));
+                            }
+                        }
+                        RuntimeVal::List(cell) => {
+                            charge(&mut budget, 1)?;
+                            work.push(Work::List(cell));
+                        }
+                        _ => {
+                            charge(&mut budget, 1)?;
+                        }
+                    }
+                }
+                Work::List(cell) => match &*cell {
+                    ListCell::Nil => {}
+                    ListCell::Cons(h, t) => {
+                        charge(&mut budget, 1)?;
+                        work.push(Work::List(Rc::clone(t)));
+                        work.push(Work::Val(h.clone()));
+                    }
+                    ListCell::Append(l, r) => {
+                        work.push(Work::List(Rc::clone(r)));
+                        work.push(Work::List(Rc::clone(l)));
+                    }
+                },
+            }
+        }
+        Ok(root)
+    }
+
+    fn eval_host_fn_control(
+        &mut self,
+        binding: &HostFnBinding,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        if let Some(req_eff) = &binding.required_effect
+            && let Some(allowed) = &self.effective_config.allowed_effects
+            && !allowed.contains(req_eff)
+        {
+            return Err(Self::err(
+                "E04001",
+                format!(
+                    "host function `{}` requires effect `{req_eff}` which is not in allowed_effects",
+                    binding.canonical_key
+                ),
+            ));
+        }
+
+        let host_args: Vec<Value> = args.iter().map(runtime_to_value).collect();
+        let remaining = self
+            .effective_config
+            .step_limit
+            .saturating_sub(self.stats.steps);
+        let guard = ReentrantHostGuard::push(
+            remaining,
+            self.effective_config.allowed_effects.clone(),
+            self.effective_config.max_return_spread,
+        );
+        let program = self.program;
+        let eff_cfg = &self.effective_config;
+        let host_handler = self.host_handler;
+        let mut invoker = |fn_name: &str,
+                           call_args: Vec<Value>|
+         -> Result<EvalResult, DiagnosticBag> {
+            let fn_def = program.functions.get(fn_name).cloned().ok_or_else(|| {
+                DiagnosticBag::new().with(Diagnostic::error(
+                    DiagnosticCode::from_static("E02102"),
+                    Span::new("<eval>", 1, 1, ByteRange::new(0, 0)),
+                    format!("undefined function `{fn_name}`"),
+                ))
+            })?;
+            let rt_args: Vec<RuntimeVal> = call_args.into_iter().map(value_to_runtime).collect();
+            let ret_ty = fn_def.return_type.clone();
+            let mut m = Machine::new(program, eff_cfg, host_handler);
+            let mut res = m
+                .run_function(fn_def, rt_args)
+                .map_err(|b| DiagnosticBag::new().with(*b))?;
+            if m.exit_code.is_none() {
+                res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
+            }
+            Ok(res)
+        };
+
+        let call_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut ctx = HostCallContext::new(remaining, &mut invoker);
+            (binding.callback)(&mut ctx, &host_args)
+        }));
+        let spent = guard.finish();
+        self.stats.steps = self.stats.steps.saturating_add(spent);
+        if let Some(cell) = &self.steps_cell {
+            cell.set(self.stats.steps);
+        }
+        if self.stats.steps > self.effective_config.step_limit {
+            return Err(Self::err("E04100", "evaluation step limit exceeded"));
+        }
+        let ret = match call_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(diag)) => return Err(diag),
+            Err(payload) => {
+                let msg = panic_payload_message(payload);
+                return Err(Self::err(
+                    "E04100",
+                    format!("host function panicked: {msg}"),
+                ));
+            }
+        };
+        Ok(Control::ApplyVal {
+            val: value_to_runtime(ret),
+            tail,
+        })
     }
 
     fn eval_builtin_fn_control(
@@ -3926,8 +4437,12 @@ impl<'a> Machine<'a> {
             return self.force_or_continue(thunk, false);
         }
 
+        if let Some(binding) = self.program.host_functions_by_key.get(name).cloned() {
+            return self.eval_host_fn_control(&binding, args, tail);
+        }
+
         if let Some((eff, op)) = name.split_once('.')
-            && is_protected_host_effect(eff)
+            && self.is_host_effect(eff)
         {
             return self.dispatch_perform(Some(eff.to_owned()), op.to_owned(), args, tail);
         }
@@ -4839,16 +5354,14 @@ impl<'a> Machine<'a> {
                 let len = list_cell_to_vec(c).len() as i64;
                 Ok(RuntimeVal::Int(BigInt::from_i64(len)))
             }
-            ("List.null", [RuntimeVal::List(c)]) => {
-                Ok(RuntimeVal::Bool(matches!(&**c, ListCell::Nil)))
-            }
-            ("List.head", [RuntimeVal::List(c)]) => match &**c {
-                ListCell::Nil => Ok(make_nothing()),
-                ListCell::Cons(h, _) => Ok(make_just(h.clone())),
+            ("List.null", [RuntimeVal::List(c)]) => Ok(RuntimeVal::Bool(list_uncons(c).is_none())),
+            ("List.head", [RuntimeVal::List(c)]) => match list_uncons(c) {
+                None => Ok(make_nothing()),
+                Some((h, _)) => Ok(make_just(h)),
             },
-            ("List.tail", [RuntimeVal::List(c)]) => match &**c {
-                ListCell::Nil => Ok(make_nothing()),
-                ListCell::Cons(_, t) => Ok(make_just(RuntimeVal::List(Rc::clone(t)))),
+            ("List.tail", [RuntimeVal::List(c)]) => match list_uncons(c) {
+                None => Ok(make_nothing()),
+                Some((_, t)) => Ok(make_just(RuntimeVal::List(t))),
             },
             ("List.last", [RuntimeVal::List(c)]) => {
                 let xs = list_cell_to_vec(c);
@@ -4885,13 +5398,27 @@ impl<'a> Machine<'a> {
             }
             ("List.take", [n, RuntimeVal::List(c)]) => {
                 let count = runtime_int_to_usize(n);
-                let xs: Vec<RuntimeVal> = list_cell_to_vec(c).into_iter().take(count).collect();
+                let mut xs = Vec::with_capacity(count.min(1024));
+                let mut cur = Rc::clone(c);
+                for _ in 0..count {
+                    let Some((h, t)) = list_uncons(&cur) else {
+                        break;
+                    };
+                    xs.push(h);
+                    cur = t;
+                }
                 Ok(vec_to_list_val(xs))
             }
             ("List.drop", [n, RuntimeVal::List(c)]) => {
                 let count = runtime_int_to_usize(n);
-                let xs: Vec<RuntimeVal> = list_cell_to_vec(c).into_iter().skip(count).collect();
-                Ok(vec_to_list_val(xs))
+                let mut cur = Rc::clone(c);
+                for _ in 0..count {
+                    let Some((_, t)) = list_uncons(&cur) else {
+                        return Ok(RuntimeVal::List(Rc::new(ListCell::Nil)));
+                    };
+                    cur = t;
+                }
+                Ok(RuntimeVal::List(cur))
             }
             ("List.elem", [needle, RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
@@ -5035,12 +5562,12 @@ impl<'a> Machine<'a> {
                 let count = runtime_int_to_usize(n);
                 Ok(vec_to_list_val(vec![elem.clone(); count]))
             }
-            ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match &**c {
-                ListCell::Nil => Ok(make_nothing()),
-                ListCell::Cons(h, t) => Ok(make_just(RuntimeVal::Data {
+            ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match list_uncons(c) {
+                None => Ok(make_nothing()),
+                Some((h, t)) => Ok(make_just(RuntimeVal::Data {
                     type_name: "NonEmpty".to_owned(),
                     ctor_name: "NonEmpty".to_owned(),
-                    fields: vec![h.clone(), RuntimeVal::List(Rc::clone(t))],
+                    fields: vec![h, RuntimeVal::List(t)],
                     field_names: None,
                 })),
             },
@@ -5745,14 +6272,147 @@ fn pop_list_vec(args: &mut Vec<RuntimeVal>) -> Vec<RuntimeVal> {
     }
 }
 
+fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
+    let mut stack: Vec<Rc<ListCell>> = Vec::new();
+    let mut cur = Rc::clone(cell);
+    loop {
+        match &*cur {
+            ListCell::Nil => {
+                let next = stack.pop()?;
+                cur = next;
+            }
+            ListCell::Cons(h, t) => {
+                let tail = if stack.is_empty() {
+                    Rc::clone(t)
+                } else {
+                    let mut acc = Rc::clone(t);
+                    while let Some(rhs) = stack.pop() {
+                        if !matches!(&*rhs, ListCell::Nil) {
+                            acc = if matches!(&*acc, ListCell::Nil) {
+                                rhs
+                            } else {
+                                Rc::new(ListCell::Append(acc, rhs))
+                            };
+                        }
+                    }
+                    acc
+                };
+                return Some((h.clone(), tail));
+            }
+            ListCell::Append(left, right) => {
+                stack.push(Rc::clone(right));
+                cur = Rc::clone(left);
+            }
+        }
+    }
+}
+
 fn list_cell_to_vec(cell: &Rc<ListCell>) -> Vec<RuntimeVal> {
     let mut out = Vec::new();
-    let mut cur = Rc::clone(cell);
-    while let ListCell::Cons(h, t) = &*cur {
-        out.push(h.clone());
-        cur = Rc::clone(t);
+    let mut stack = vec![Rc::clone(cell)];
+    while let Some(cur) = stack.pop() {
+        match &*cur {
+            ListCell::Nil => {}
+            ListCell::Cons(h, t) => {
+                out.push(h.clone());
+                stack.push(Rc::clone(t));
+            }
+            ListCell::Append(l, r) => {
+                stack.push(Rc::clone(r));
+                stack.push(Rc::clone(l));
+            }
+        }
     }
     out
+}
+
+fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()> {
+    let Some(mut rem) = max_spread else {
+        return Ok(());
+    };
+    enum Item<'a> {
+        Val(&'a RuntimeVal),
+        List(&'a Rc<ListCell>),
+    }
+    let mut stack = vec![Item::Val(val)];
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Val(v) => match v {
+                RuntimeVal::String(s) => {
+                    let cost = 1_u64.saturating_add(s.len() as u64);
+                    if cost > rem {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= cost;
+                }
+                RuntimeVal::Tuple(xs) => {
+                    if rem == 0 {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= 1;
+                    for x in xs.iter().rev() {
+                        stack.push(Item::Val(x));
+                    }
+                }
+                RuntimeVal::Data { fields, .. } => {
+                    if rem == 0 {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= 1;
+                    for f in fields.iter().rev() {
+                        stack.push(Item::Val(f));
+                    }
+                }
+                RuntimeVal::List(cell) => {
+                    if rem == 0 {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= 1;
+                    stack.push(Item::List(cell));
+                }
+                _ => {
+                    if rem == 0 {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= 1;
+                }
+            },
+            Item::List(cell) => match &**cell {
+                ListCell::Nil => {}
+                ListCell::Cons(h, t) => {
+                    if rem == 0 {
+                        return Err(Machine::err(
+                            "E04107",
+                            "return value spread exceeds configured max_return_spread limit",
+                        ));
+                    }
+                    rem -= 1;
+                    stack.push(Item::List(t));
+                    stack.push(Item::Val(h));
+                }
+                ListCell::Append(l, r) => {
+                    stack.push(Item::List(r));
+                    stack.push(Item::List(l));
+                }
+            },
+        }
+    }
+    Ok(())
 }
 
 fn vec_to_list_val(items: Vec<RuntimeVal>) -> RuntimeVal {
@@ -5979,6 +6639,7 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
         RuntimeVal::Symbol(_) => Some("Symbol"),
         RuntimeVal::List(_) => Some("List"),
         RuntimeVal::Data { type_name, .. } => Some(type_name.as_str()),
+        RuntimeVal::HostOpaque { type_tag, .. } => Some(type_tag.as_str()),
         _ => None,
     }
 }
@@ -5994,17 +6655,16 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
         RuntimeVal::Char(c) => format!("{c:?}"),
         RuntimeVal::String(s) => format!("{s:?}"),
         RuntimeVal::Symbol(s) => format!(":{s}"),
+        RuntimeVal::HostOpaque { type_tag, handle } => format!("<{type_tag}#{handle}>"),
         RuntimeVal::Tuple(xs) => {
             let parts: Vec<String> = xs.iter().map(show_runtime_val).collect();
             format!("({})", parts.join(", "))
         }
         RuntimeVal::List(cell) => {
-            let mut parts = Vec::new();
-            let mut cur = Rc::clone(cell);
-            while let ListCell::Cons(h, t) = &*cur {
-                parts.push(show_runtime_val(h));
-                cur = Rc::clone(t);
-            }
+            let parts: Vec<String> = list_cell_to_vec(cell)
+                .iter()
+                .map(show_runtime_val)
+                .collect();
             format!("[{}]", parts.join(", "))
         }
         RuntimeVal::Data {
@@ -6096,37 +6756,35 @@ fn try_match_pattern(pat: &Pattern, val: &RuntimeVal) -> MatchStep {
                     let mut cur = Rc::clone(cell);
                     let mut acc = BTreeMap::new();
                     for p in ps {
-                        match &*cur {
-                            ListCell::Nil => return MatchStep::Mismatch,
-                            ListCell::Cons(h, t) => {
-                                match try_match_pattern(&p.node, h) {
-                                    MatchStep::Matched(b) => acc.extend(b),
-                                    other => return other,
-                                }
-                                cur = Rc::clone(t);
-                            }
+                        let Some((h, t)) = list_uncons(&cur) else {
+                            return MatchStep::Mismatch;
+                        };
+                        match try_match_pattern(&p.node, &h) {
+                            MatchStep::Matched(b) => acc.extend(b),
+                            other => return other,
                         }
+                        cur = t;
                     }
-                    if matches!(&*cur, ListCell::Nil) {
+                    if list_uncons(&cur).is_none() {
                         MatchStep::Matched(acc)
                     } else {
                         MatchStep::Mismatch
                     }
                 }
-                (Pattern::Cons(hp, tp), RuntimeVal::List(cell)) => match &**cell {
-                    ListCell::Cons(h, t) => {
+                (Pattern::Cons(hp, tp), RuntimeVal::List(cell)) => match list_uncons(cell) {
+                    Some((h, t)) => {
                         let mut acc = BTreeMap::new();
-                        match try_match_pattern(&hp.node, h) {
+                        match try_match_pattern(&hp.node, &h) {
                             MatchStep::Matched(b) => acc.extend(b),
                             other => return other,
                         }
-                        match try_match_pattern(&tp.node, &RuntimeVal::List(Rc::clone(t))) {
+                        match try_match_pattern(&tp.node, &RuntimeVal::List(t)) {
                             MatchStep::Matched(b) => acc.extend(b),
                             other => return other,
                         }
                         MatchStep::Matched(acc)
                     }
-                    ListCell::Nil => MatchStep::Mismatch,
+                    None => MatchStep::Mismatch,
                 },
                 (
                     Pattern::Con { name, args },
@@ -6196,24 +6854,28 @@ fn eval_binop(
     lhs: RuntimeVal,
     rhs: RuntimeVal,
     ctor_order: &BTreeMap<String, usize>,
+    max_return_spread: Option<u64>,
 ) -> EvalRes<RuntimeVal> {
     match op {
         BinOp::Concat => match (lhs, rhs) {
             (RuntimeVal::String(a), RuntimeVal::String(b)) => {
+                let new_len = a.len().saturating_add(b.len());
+                if max_return_spread.is_some() && new_len > 16 * 1024 * 1024 {
+                    return Err(Machine::err(
+                        "E04107",
+                        "string concatenation exceeded return spread safety bound",
+                    ));
+                }
                 Ok(RuntimeVal::String(format!("{a}{b}")))
             }
             (RuntimeVal::List(a), RuntimeVal::List(b)) => {
-                let mut items = Vec::new();
-                let mut cur = a;
-                while let ListCell::Cons(h, t) = &*cur {
-                    items.push(h.clone());
-                    cur = Rc::clone(t);
+                if matches!(&*a, ListCell::Nil) {
+                    Ok(RuntimeVal::List(b))
+                } else if matches!(&*b, ListCell::Nil) {
+                    Ok(RuntimeVal::List(a))
+                } else {
+                    Ok(RuntimeVal::List(Rc::new(ListCell::Append(a, b))))
                 }
-                let mut acc = b;
-                for item in items.into_iter().rev() {
-                    acc = Rc::new(ListCell::Cons(item, acc));
-                }
-                Ok(RuntimeVal::List(acc))
             }
             _ => Err(Machine::err("E02101", "`++` operands must match")),
         },
@@ -6258,6 +6920,16 @@ fn compare_vals(
         (RuntimeVal::Char(x), RuntimeVal::Char(y)) => Ok(x.cmp(y)),
         (RuntimeVal::String(x), RuntimeVal::String(y)) => Ok(x.cmp(y)),
         (RuntimeVal::Symbol(x), RuntimeVal::Symbol(y)) => Ok(x.cmp(y)),
+        (
+            RuntimeVal::HostOpaque {
+                type_tag: t1,
+                handle: h1,
+            },
+            RuntimeVal::HostOpaque {
+                type_tag: t2,
+                handle: h2,
+            },
+        ) if t1 == t2 => Ok(h1.cmp(h2)),
         (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
             for (x, y) in xs.iter().zip(ys.iter()) {
                 let ord = compare_vals(x, y, ctor_order)?;
@@ -6271,17 +6943,17 @@ fn compare_vals(
             let mut cur1 = Rc::clone(c1);
             let mut cur2 = Rc::clone(c2);
             loop {
-                match (&*cur1, &*cur2) {
-                    (ListCell::Nil, ListCell::Nil) => return Ok(Ordering::Equal),
-                    (ListCell::Nil, ListCell::Cons(_, _)) => return Ok(Ordering::Less),
-                    (ListCell::Cons(_, _), ListCell::Nil) => return Ok(Ordering::Greater),
-                    (ListCell::Cons(h1, t1), ListCell::Cons(h2, t2)) => {
-                        let ord = compare_vals(h1, h2, ctor_order)?;
+                match (list_uncons(&cur1), list_uncons(&cur2)) {
+                    (None, None) => return Ok(Ordering::Equal),
+                    (None, Some(_)) => return Ok(Ordering::Less),
+                    (Some(_), None) => return Ok(Ordering::Greater),
+                    (Some((h1, t1)), Some((h2, t2))) => {
+                        let ord = compare_vals(&h1, &h2, ctor_order)?;
                         if ord != Ordering::Equal {
                             return Ok(ord);
                         }
-                        cur1 = Rc::clone(t1);
-                        cur2 = Rc::clone(t2);
+                        cur1 = t1;
+                        cur2 = t2;
                     }
                 }
             }
@@ -7202,6 +7874,10 @@ pub enum FrozenVal {
     Char(char),
     String(String),
     Symbol(String),
+    HostOpaque {
+        type_tag: String,
+        handle: u64,
+    },
     Tuple(Vec<FrozenVal>),
     List(Vec<FrozenVal>),
     Data {
@@ -7360,7 +8036,7 @@ pub fn eval_repl_expr_with_imports(
         });
     }
     let forced = machine
-        .deep_force_runtime(res)
+        .deep_force_and_check_spread(res, machine.effective_config.max_return_spread)
         .map_err(|d| DiagnosticBag::new().with(*d))?;
     Ok(ReplEvalResult {
         rendered: show_runtime_val(&forced),
@@ -7471,6 +8147,10 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
         RuntimeVal::Char(c) => FrozenVal::Char(*c),
         RuntimeVal::String(s) => FrozenVal::String(s.clone()),
         RuntimeVal::Symbol(s) => FrozenVal::Symbol(s.clone()),
+        RuntimeVal::HostOpaque { type_tag, handle } => FrozenVal::HostOpaque {
+            type_tag: type_tag.clone(),
+            handle: *handle,
+        },
         RuntimeVal::Tuple(xs) => FrozenVal::Tuple(
             xs.iter()
                 .map(|x| freeze_runtime_val(x, seen_envs))
@@ -7604,6 +8284,10 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
         FrozenVal::Char(c) => RuntimeVal::Char(*c),
         FrozenVal::String(s) => RuntimeVal::String(s.clone()),
         FrozenVal::Symbol(s) => RuntimeVal::Symbol(s.clone()),
+        FrozenVal::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque {
+            type_tag: type_tag.clone(),
+            handle: *handle,
+        },
         FrozenVal::Tuple(xs) => {
             RuntimeVal::Tuple(xs.iter().map(|x| thaw_frozen_val(x, program)).collect())
         }

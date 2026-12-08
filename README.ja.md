@@ -54,6 +54,10 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 - `emet explain`：診断およびエラーコードの一覧や詳細解説を表示する。
 - `emet help`：コマンドおよびサブコマンドのヘルプを表示する。
 
+## 組み込みライブラリと C ABI
+
+`emet` は外部クレート依存ゼロのまま `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI を提供する。
+
 ## 開発
 
 [adr-guard](https://github.com/tett23/adr-guard) の v0.13.1 以降をインストールし、クローンごとに Git のフックを有効化する。

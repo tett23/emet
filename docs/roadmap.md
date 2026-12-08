@@ -17,10 +17,6 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
-### 組み込みライブラリと他言語接続
-
-- **Golem 組み込み向けライブラリ API と C ABI（未実装）**：[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md) に基づき、`SourceProvider`、`EmbedEngine`、`Value::HostOpaque`、`max_return_spread` と `E04107`、純粋 IDE クエリ API、ならびに `staticlib` および `cdylib` と `include/emet.h` を実装する。
-
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

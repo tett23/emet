@@ -899,6 +899,10 @@ enum VmVal {
     Char(char),
     String(String),
     Symbol(String),
+    HostOpaque {
+        type_tag: String,
+        handle: u64,
+    },
     Tuple(Vec<VmVal>),
     List(Vec<VmVal>),
     Data {
@@ -1405,6 +1409,7 @@ fn value_to_vm(val: Value) -> VmVal {
             fields: fields.into_iter().map(value_to_vm).collect(),
         },
         Value::Function(name) => VmVal::Symbol(format!("__fn:{name}")),
+        Value::HostOpaque { type_tag, handle } => VmVal::HostOpaque { type_tag, handle },
     }
 }
 
@@ -1418,6 +1423,7 @@ fn vm_to_value(val: VmVal) -> Value {
         VmVal::Char(c) => Value::Char(c),
         VmVal::String(s) => Value::String(s),
         VmVal::Symbol(s) => Value::Symbol(s),
+        VmVal::HostOpaque { type_tag, handle } => Value::HostOpaque { type_tag, handle },
         VmVal::Tuple(xs) => Value::Tuple(xs.into_iter().map(vm_to_value).collect()),
         VmVal::List(xs) => Value::List(xs.into_iter().map(vm_to_value).collect()),
         VmVal::Data {
@@ -1604,6 +1610,16 @@ fn compare_vm_vals(
         (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(y)),
         (VmVal::String(x), VmVal::String(y)) => Ok(x.cmp(y)),
         (VmVal::Symbol(x), VmVal::Symbol(y)) => Ok(x.cmp(y)),
+        (
+            VmVal::HostOpaque {
+                type_tag: t1,
+                handle: h1,
+            },
+            VmVal::HostOpaque {
+                type_tag: t2,
+                handle: h2,
+            },
+        ) if t1 == t2 => Ok(h1.cmp(h2)),
         (VmVal::Tuple(xs), VmVal::Tuple(ys)) if xs.len() == ys.len() => {
             for (x, y) in xs.iter().zip(ys.iter()) {
                 let ord = compare_vm_vals(x, y, ctor_order)?;

@@ -199,6 +199,18 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 実行順序に関わらず出力は `TestTree` 定義順で決定論的に整列し、空スイートに対する `--format json` 出力でも指定された実 `seed` と実 `jobs` を出力し、複数失敗時も途中で停止せず全件報告し、各プロパティテストのシードはルート `--seed` と `test_id` のハッシュから導出する。
 なお、微小テスト結合閾値やワークスティーリングの詳細不変条件は実装を進めて実測を確認した段階で確定する。
 
+## 組み込みライブラリ API と C ABI
+
+外部ホストアプリケーション（`tett23/golem` 等）へ外部クレート依存なしでインプロセス組み込みを行うため、`emet::embed` ファサードおよびゼロ依存 C ABI を提供する（[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)）。
+
+- **仮想ファイルシステム（`SourceProvider`）**：`src/vfs.rs` のトレイト `SourceProvider` と実装 `MemorySourceProvider` および `OsSourceProvider` により、ルート外脱出や `..` 走査および絶対パスを拒否しつつ、`src/manifest.rs`、`src/module.rs`、`src/typesys.rs`、`src/lint.rs`、`src/compiler/mod.rs`、および `src/lsp.rs` を実ディスク非依存で解決できる。
+  同一内容のプロジェクトに対し、`MemorySourceProvider` と実ディスク解決は同じ値、統計、および診断を返す。
+- **組み込みエンジンとサンドボックス（`EmbedEngine` / `LoadedProgram`）**：`EmbedEngine` は `HostModuleSpec`（不透明型、ホスト関数、カスタムホストエフェクト）および `HostEffectHandler` を登録し、複数モジュールプロジェクトを一度検証およびロードして `LoadedProgram::call_function` を繰り返し実行できる。
+  `Value::HostOpaque { type_tag, handle }` はパターン分解を通過しつつホストコールバック間を往復し、`EvalConfig::max_return_spread` は共有展開木のノード数と文字列長の和を `O(limit)` で検査して超過時に `E04107` で停止し、`EvalConfig::allowed_effects` と再入 `step_limit` 継承および `catch_unwind` がホスト境界を保護する。
+  また、`EmbedEngine::emit_mcore_ir` および `LoadedProgram::emit_mcore_ir` は外部プロセスを起動せずインメモリ `Vec<u8>` として `mcore-ir v1`（`MCOR`）を返す。
+- **純粋 IDE クエリとゼロ依存 C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開する。
+  `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は空）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_ide_query_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する。
+
 ## ADR 一覧
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`）
@@ -224,4 +236,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合](adr/0021-lsp-full-features-workspace-and-utf16.md)（`accepted`）
 - [ADR 0022: REPL の対話支援完成と欠落ホストエフェクト実装](adr/0022-repl-completion-imports-and-missing-host-effects.md)（`accepted`）
 - [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`accepted`）
-- [ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)（`accepted-pending`）
+- [ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)（`accepted`）

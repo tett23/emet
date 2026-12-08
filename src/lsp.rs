@@ -5,14 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, Severity, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, BuiltinHostOp};
 use crate::fmt::format_source;
 use crate::json::{JsonValue, parse_json, render_json};
-use crate::lint::{WorkspaceLintAnalysis, emit_scope_lints, lint_project_with_overlay};
-use crate::manifest::find_manifest_root;
-use crate::module::{ModuleId, PackageOrigin, ProjectResolution, normalize_overlay_path};
+use crate::lint::{
+    WorkspaceLintAnalysis, emit_scope_lints, lint_project_with_provider_and_overlay,
+};
+use crate::manifest::find_manifest_root_with_provider;
+use crate::module::{
+    ModuleId, PackageOrigin, ProjectResolution, normalize_overlay_path_with_provider,
+};
 use crate::scope::{
     BinderId, BinderKind, ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey,
     TopLevelKind, resolve_module_scope,
@@ -29,6 +34,7 @@ use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts, format_scheme_for_hover,
     format_ty_for_hover,
 };
+use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
 
 pub const LSP_HELP: &str = "\
 Start the Emet Language Server Protocol (JSON-RPC 2.0) server
@@ -295,13 +301,28 @@ struct WorkspaceSnapshot {
 }
 
 /// Stateful JSON-RPC 2.0 LSP server for Emet.
-#[derive(Default)]
 pub struct LspServer {
     docs: BTreeMap<String, DocumentState>,
     workspaces: BTreeMap<PathBuf, WorkspaceSnapshot>,
+    provider: Arc<dyn SourceProvider>,
+    uri_scheme: &'static str,
     shutdown_requested: bool,
     pub exited: bool,
     pub exit_code: i32,
+}
+
+impl Default for LspServer {
+    fn default() -> Self {
+        Self {
+            docs: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            provider: Arc::new(OsSourceProvider::new()),
+            uri_scheme: "file://",
+            shutdown_requested: false,
+            exited: false,
+            exit_code: 0,
+        }
+    }
 }
 
 impl std::fmt::Debug for LspServer {
@@ -320,6 +341,220 @@ impl LspServer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub(crate) fn with_memory_provider(mem: MemorySourceProvider) -> Self {
+        Self {
+            docs: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            provider: Arc::new(mem),
+            uri_scheme: "mem:///",
+            shutdown_requested: false,
+            exited: false,
+            exit_code: 0,
+        }
+    }
+
+    pub(crate) fn open_memory_files(&mut self, files: &BTreeMap<String, String>) {
+        let mut roots_to_refresh = BTreeSet::new();
+        let mut standalone_uris = Vec::new();
+        for (rel_path, text) in files {
+            if !rel_path.ends_with(".emet") {
+                continue;
+            }
+            let uri = format!("{}{}", self.uri_scheme, rel_path);
+            let prefix = recover_parsed_prefix(&uri, text);
+            let manifest_root = uri_to_path(&uri).and_then(|p| {
+                let search_dir = p.parent().unwrap_or(&p);
+                find_manifest_root_with_provider(search_dir, self.provider.as_ref())
+                    .ok()
+                    .map(|r| normalize_overlay_path_with_provider(&r, self.provider.as_ref()))
+            });
+            let placeholder_scope = resolve_module_scope(
+                &ModuleId::root(PackageOrigin::Current),
+                Some(&prefix.prefix_source),
+                &prefix.module,
+                &BTreeMap::new(),
+            );
+            self.docs.insert(
+                uri.clone(),
+                DocumentState {
+                    uri: uri.clone(),
+                    version: 1,
+                    text: text.clone(),
+                    prefix,
+                    scope: placeholder_scope,
+                    diagnostics: Vec::new(),
+                    manifest_root: manifest_root.clone(),
+                    module_id: None,
+                    last_checked_text: None,
+                    last_checked_artifacts: None,
+                    last_checked_scope: None,
+                },
+            );
+            if let Some(root) = manifest_root {
+                roots_to_refresh.insert(root);
+            } else {
+                standalone_uris.push(uri);
+            }
+        }
+        for root in roots_to_refresh {
+            let _ = self.refresh_workspace(&root, None);
+        }
+        for uri in standalone_uris {
+            let _ = self.refresh_standalone(&uri);
+        }
+    }
+
+    fn text_doc_pos_params(uri: &str, line: usize, character: usize) -> JsonValue {
+        JsonValue::Object(vec![
+            (
+                "textDocument".into(),
+                JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+            ),
+            (
+                "position".into(),
+                JsonValue::Object(vec![
+                    ("line".into(), JsonValue::Number(line.to_string())),
+                    ("character".into(), JsonValue::Number(character.to_string())),
+                ]),
+            ),
+        ])
+    }
+
+    pub(crate) fn query_semantic_tokens(&self, uri: &str) -> JsonValue {
+        let p = JsonValue::Object(vec![(
+            "textDocument".into(),
+            JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+        )]);
+        self.handle_semantic_tokens_full(Some(&p))
+    }
+
+    pub(crate) fn query_document_symbols(&self, uri: &str) -> JsonValue {
+        let p = JsonValue::Object(vec![(
+            "textDocument".into(),
+            JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+        )]);
+        self.handle_document_symbol(Some(&p))
+    }
+
+    pub(crate) fn query_hover(&self, uri: &str, line: usize, character: usize) -> JsonValue {
+        let p = Self::text_doc_pos_params(uri, line, character);
+        self.handle_hover(Some(&p))
+    }
+
+    pub(crate) fn query_definition(&self, uri: &str, line: usize, character: usize) -> JsonValue {
+        let p = Self::text_doc_pos_params(uri, line, character);
+        self.handle_definition(Some(&p))
+    }
+
+    pub(crate) fn query_type_definition(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+    ) -> JsonValue {
+        let p = Self::text_doc_pos_params(uri, line, character);
+        self.handle_type_definition(Some(&p))
+    }
+
+    pub(crate) fn query_references(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+        include_declaration: bool,
+    ) -> JsonValue {
+        let p = JsonValue::Object(vec![
+            (
+                "textDocument".into(),
+                JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+            ),
+            (
+                "position".into(),
+                JsonValue::Object(vec![
+                    ("line".into(), JsonValue::Number(line.to_string())),
+                    ("character".into(), JsonValue::Number(character.to_string())),
+                ]),
+            ),
+            (
+                "context".into(),
+                JsonValue::Object(vec![(
+                    "includeDeclaration".into(),
+                    JsonValue::Bool(include_declaration),
+                )]),
+            ),
+        ]);
+        self.handle_references(Some(&p))
+    }
+
+    pub(crate) fn query_completions(&self, uri: &str, line: usize, character: usize) -> JsonValue {
+        let p = Self::text_doc_pos_params(uri, line, character);
+        self.handle_completion(Some(&p))
+    }
+
+    pub(crate) fn query_rename(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+        new_name: &str,
+    ) -> Result<JsonValue, (i32, String)> {
+        let p = JsonValue::Object(vec![
+            (
+                "textDocument".into(),
+                JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+            ),
+            (
+                "position".into(),
+                JsonValue::Object(vec![
+                    ("line".into(), JsonValue::Number(line.to_string())),
+                    ("character".into(), JsonValue::Number(character.to_string())),
+                ]),
+            ),
+            ("newName".into(), JsonValue::String(new_name.to_owned())),
+        ]);
+        self.handle_rename(Some(&p))
+    }
+
+    pub(crate) fn query_code_actions(
+        &self,
+        uri: &str,
+        start_line: usize,
+        start_char: usize,
+        end_line: usize,
+        end_char: usize,
+    ) -> JsonValue {
+        let p = JsonValue::Object(vec![
+            (
+                "textDocument".into(),
+                JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
+            ),
+            (
+                "range".into(),
+                JsonValue::Object(vec![
+                    (
+                        "start".into(),
+                        JsonValue::Object(vec![
+                            ("line".into(), JsonValue::Number(start_line.to_string())),
+                            (
+                                "character".into(),
+                                JsonValue::Number(start_char.to_string()),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "end".into(),
+                        JsonValue::Object(vec![
+                            ("line".into(), JsonValue::Number(end_line.to_string())),
+                            ("character".into(), JsonValue::Number(end_char.to_string())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        self.handle_code_action(Some(&p))
     }
 
     /// Handles a single decoded JSON-RPC message and returns outgoing JSON-RPC messages.
@@ -494,9 +729,9 @@ impl LspServer {
         let prefix = recover_parsed_prefix(uri, text);
         let manifest_root = uri_to_path(uri).and_then(|p| {
             let search_dir = p.parent().unwrap_or(&p);
-            find_manifest_root(search_dir)
+            find_manifest_root_with_provider(search_dir, self.provider.as_ref())
                 .ok()
-                .map(|r| normalize_overlay_path(&r))
+                .map(|r| normalize_overlay_path_with_provider(&r, self.provider.as_ref()))
         });
 
         let prev_doc = self.docs.get(uri).cloned();
@@ -590,7 +825,7 @@ impl LspServer {
             if doc.manifest_root.as_deref() == Some(root)
                 && let Some(p) = uri_to_path(open_uri)
             {
-                let norm = normalize_overlay_path(&p);
+                let norm = normalize_overlay_path_with_provider(&p, self.provider.as_ref());
                 path_to_open_uri.insert(norm.clone(), open_uri.clone());
                 let overlay_src = if doc.prefix.syntax_errors.has_errors(false)
                     && !doc.prefix.prefix_source.is_empty()
@@ -603,13 +838,14 @@ impl LspServer {
             }
         }
 
-        let analysis: WorkspaceLintAnalysis = lint_project_with_overlay(root, &overlay);
+        let analysis: WorkspaceLintAnalysis =
+            lint_project_with_provider_and_overlay(root, &overlay, self.provider.as_ref());
         let all_diags = analysis.bag.resolve();
 
         let mut mod_by_uri: BTreeMap<String, ModuleId> = BTreeMap::new();
         let mut label_by_uri: BTreeMap<String, String> = BTreeMap::new();
         for (mod_id, path) in &analysis.resolution.module_paths {
-            let norm = normalize_overlay_path(path);
+            let norm = normalize_overlay_path_with_provider(path, self.provider.as_ref());
             if let Some(open_uri) = path_to_open_uri.get(&norm)
                 && let Some(label) = analysis.resolution.module_files.get(mod_id)
             {
@@ -2519,9 +2755,14 @@ impl LspServer {
         label: &str,
     ) -> Option<String> {
         if let Some(path) = snap.resolution.module_paths.get(mod_id) {
-            return Some(path_to_uri(path));
+            return Some(self.path_to_uri(path));
         }
-        Some(path_to_uri(&snap.manifest_root.join(label)))
+        Some(self.path_to_uri(&snap.manifest_root.join(label)))
+    }
+
+    fn path_to_uri(&self, path: &Path) -> String {
+        let norm = normalize_overlay_path_with_provider(path, self.provider.as_ref());
+        format!("{}{}", self.uri_scheme, norm.to_string_lossy())
     }
 }
 
@@ -3981,9 +4222,10 @@ impl LspServer {
             return Some(doc.text.as_str());
         }
         let snap = ws?;
-        let target_path = uri_to_path(uri).map(|p| normalize_overlay_path(&p))?;
+        let target_path = uri_to_path(uri)
+            .map(|p| normalize_overlay_path_with_provider(&p, self.provider.as_ref()))?;
         for (mid, path) in &snap.resolution.module_paths {
-            if normalize_overlay_path(path) == target_path
+            if normalize_overlay_path_with_provider(path, self.provider.as_ref()) == target_path
                 && let Some((_, src, _)) = snap.parsed.get(mid)
             {
                 return Some(src.as_str());
@@ -4829,17 +5071,19 @@ fn is_any_builtin_ident(name: &str) -> bool {
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    if let Some(raw) = uri.strip_prefix("mem:///") {
+        let decoded = percent_decode(raw);
+        if decoded.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(decoded));
+    }
     let raw = uri.strip_prefix("file://")?;
     let decoded = percent_decode(raw);
     if decoded.is_empty() {
         return None;
     }
     Some(PathBuf::from(decoded))
-}
-
-fn path_to_uri(path: &Path) -> String {
-    let norm = normalize_overlay_path(path);
-    format!("file://{}", norm.to_string_lossy())
 }
 
 fn percent_decode(input: &str) -> String {

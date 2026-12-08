@@ -1,0 +1,1019 @@
+//! Zero-dependency C ABI boundary (`extern "C"`) and RFC 8949 CBOR bridge
+//! for embedding `emet` in host runtimes such as GHC Haskell (ADR 0024).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::slice;
+use std::sync::Arc;
+
+use crate::cbor::{encode_cbor, parse_cbor};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::embed::{
+    EmbedEngine, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation,
+    IdePosition, IdeRange, IdeTextEdit, LoadedProgram, code_actions_at, completions_at,
+    definition_at, document_symbols, format_text, hover_at, lint_project, references_at, rename_at,
+    semantic_tokens, type_definition_at,
+};
+use crate::eval::{EvalConfig, HostEffectHandler, Value};
+use crate::json::JsonValue;
+use crate::numeric::{BigInt, BigNat, BigRat};
+
+/// Heap-allocated byte buffer transferred across the C ABI boundary.
+///
+/// Must be released exactly once via [`emet_buffer_free`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmetBytes {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl EmetBytes {
+    /// Returns an empty null buffer requiring no heap deallocation.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    fn from_vec(v: Vec<u8>) -> Self {
+        if v.is_empty() {
+            return Self::empty();
+        }
+        let mut md = ManuallyDrop::new(v);
+        Self {
+            ptr: md.as_mut_ptr(),
+            len: md.len(),
+            cap: md.capacity(),
+        }
+    }
+}
+
+/// C callback function pointer for executing host effects across the C ABI.
+pub type EmetHostCallback = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        effect_ptr: *const u8,
+        effect_len: usize,
+        op_ptr: *const u8,
+        op_len: usize,
+        args_cbor_ptr: *const u8,
+        args_cbor_len: usize,
+        out_result_cbor: *mut EmetBytes,
+    ) -> i32,
+>;
+
+/// Opaque engine handle managed across the C ABI.
+pub struct EmetEngine {
+    inner: EmbedEngine,
+}
+
+/// Opaque loaded program handle managed across the C ABI.
+pub struct EmetProgram {
+    inner: LoadedProgram,
+}
+
+struct CAbiHostHandler {
+    callback: unsafe extern "C" fn(
+        *mut c_void,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *mut EmetBytes,
+    ) -> i32,
+    user_data_addr: usize,
+}
+
+impl HostEffectHandler for CAbiHostHandler {
+    fn handle_host_effect(
+        &self,
+        effect: &str,
+        op: &str,
+        args: &[Value],
+    ) -> Result<Value, Diagnostic> {
+        let encoded_args = encode_cbor(&JsonValue::Array(args.iter().map(value_to_json).collect()))
+            .map_err(|e| {
+                Diagnostic::error(
+                    DiagnosticCode::from_static("E04001"),
+                    Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                    format!("failed to encode host effect args to CBOR: {e}"),
+                )
+            })?;
+
+        let mut out = EmetBytes::empty();
+        let rc = unsafe {
+            (self.callback)(
+                self.user_data_addr as *mut c_void,
+                effect.as_ptr(),
+                effect.len(),
+                op.as_ptr(),
+                op.len(),
+                encoded_args.as_ptr(),
+                encoded_args.len(),
+                &mut out,
+            )
+        };
+
+        let result_json = if !out.ptr.is_null() && out.len > 0 {
+            let bytes = unsafe { slice::from_raw_parts(out.ptr, out.len) };
+            let parsed = parse_cbor(bytes);
+            unsafe { emet_buffer_free(out) };
+            Some(parsed)
+        } else {
+            unsafe { emet_buffer_free(out) };
+            None
+        };
+
+        if rc != 0 {
+            let msg = match result_json {
+                Some(Ok(JsonValue::String(s))) => s,
+                _ => format!("host callback returned error code {rc} for `{effect}.{op}`"),
+            };
+            return Err(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                msg,
+            ));
+        }
+
+        match result_json {
+            None => Ok(Value::Unit),
+            Some(Ok(j)) => json_to_value(&j).map_err(|msg| {
+                Diagnostic::error(
+                    DiagnosticCode::from_static("E04001"),
+                    Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                    msg,
+                )
+            }),
+            Some(Err(e)) => Err(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                format!("invalid CBOR returned by host callback: {e}"),
+            )),
+        }
+    }
+}
+
+/// Allocates a new opaque [`EmetEngine`] handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn emet_engine_new() -> *mut EmetEngine {
+    match catch_unwind(AssertUnwindSafe(|| {
+        Box::into_raw(Box::new(EmetEngine {
+            inner: EmbedEngine::new(),
+        }))
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Frees an [`EmetEngine`] previously created by [`emet_engine_new`].
+///
+/// # Safety
+///
+/// `engine` must either be null or a valid pointer returned by [`emet_engine_new`]
+/// that has not already been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_engine_free(engine: *mut EmetEngine) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !engine.is_null() {
+            unsafe {
+                drop(Box::from_raw(engine));
+            }
+        }
+    }));
+}
+
+/// Registers a C ABI host effect callback on `engine`.
+///
+/// # Safety
+///
+/// `engine` must be a valid non-null pointer to an [`EmetEngine`], and if
+/// `callback` is `Some`, `user_data` must remain valid for any calls performed
+/// by programs loaded from `engine`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_engine_set_host_callback(
+    engine: *mut EmetEngine,
+    callback: EmetHostCallback,
+    user_data: *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return 2;
+        }
+        let eng = unsafe { &mut *engine };
+        if let Some(cb) = callback {
+            eng.inner.set_host_handler(Arc::new(CAbiHostHandler {
+                callback: cb,
+                user_data_addr: user_data as usize,
+            }));
+        }
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// Loads and typechecks an in-memory project encoded as RFC 8949 CBOR.
+///
+/// # Safety
+///
+/// `engine`, `out_program`, and (when non-null) `out_diag_cbor` must point to
+/// valid memory. `files_cbor_ptr` must be readable for `files_cbor_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_load_memory_project(
+    engine: *const EmetEngine,
+    files_cbor_ptr: *const u8,
+    files_cbor_len: usize,
+    out_program: *mut *mut EmetProgram,
+    out_diag_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_program.is_null() {
+            unsafe {
+                *out_program = std::ptr::null_mut();
+            }
+        }
+        if !out_diag_cbor.is_null() {
+            unsafe {
+                *out_diag_cbor = EmetBytes::empty();
+            }
+        }
+        if engine.is_null() || out_program.is_null() {
+            write_err_cbor(out_diag_cbor, "null engine or output pointer", None);
+            return 2;
+        }
+        let Some(cbor_bytes) = (unsafe { read_cbor_slice(files_cbor_ptr, files_cbor_len) }) else {
+            write_err_cbor(out_diag_cbor, "null CBOR input pointer", None);
+            return 2;
+        };
+        let decoded = match parse_cbor(cbor_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_err_cbor(out_diag_cbor, &format!("invalid CBOR input: {e}"), None);
+                return 2;
+            }
+        };
+
+        let (files, cfg_override) = match parse_files_and_config(&decoded) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                write_err_cbor(out_diag_cbor, &msg, None);
+                return 2;
+            }
+        };
+
+        let eng = unsafe { &*engine };
+        let res = if let Some(cfg) = cfg_override {
+            let mut cloned = eng.inner.clone();
+            cloned.set_eval_config(cfg);
+            cloned.load_memory_project(&files)
+        } else {
+            eng.inner.load_memory_project(&files)
+        };
+
+        match res {
+            Ok(prog) => {
+                unsafe {
+                    *out_program = Box::into_raw(Box::new(EmetProgram { inner: prog }));
+                }
+                0
+            }
+            Err(bag) => {
+                write_err_cbor(out_diag_cbor, "project load failed", Some(&bag));
+                1
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_diag_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
+/// Frees an [`EmetProgram`] previously returned by [`emet_load_memory_project`].
+///
+/// # Safety
+///
+/// `program` must either be null or a valid pointer returned by
+/// [`emet_load_memory_project`] that has not already been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_program_free(program: *mut EmetProgram) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !program.is_null() {
+            unsafe {
+                drop(Box::from_raw(program));
+            }
+        }
+    }));
+}
+
+/// Invokes a function in `program` with CBOR-encoded request and response payloads.
+///
+/// # Safety
+///
+/// `program` must be a valid non-null pointer to [`EmetProgram`], `req_cbor_ptr`
+/// must be readable for `req_cbor_len` bytes, and `out_resp_cbor` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_call_cbor(
+    program: *const EmetProgram,
+    req_cbor_ptr: *const u8,
+    req_cbor_len: usize,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        if program.is_null() {
+            write_err_cbor(out_resp_cbor, "null program pointer", None);
+            return 2;
+        }
+        let Some(req_bytes) = (unsafe { read_cbor_slice(req_cbor_ptr, req_cbor_len) }) else {
+            write_err_cbor(out_resp_cbor, "null CBOR request pointer", None);
+            return 2;
+        };
+        let req = match parse_cbor(req_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_err_cbor(out_resp_cbor, &format!("invalid CBOR request: {e}"), None);
+                return 2;
+            }
+        };
+
+        let Some(fn_name) = req.get("fn").and_then(JsonValue::as_str) else {
+            write_err_cbor(out_resp_cbor, "missing string field `fn`", None);
+            return 2;
+        };
+        let raw_args = req.get("args").and_then(JsonValue::as_array).unwrap_or(&[]);
+        let mut args = Vec::with_capacity(raw_args.len());
+        for a in raw_args {
+            match json_to_value(a) {
+                Ok(v) => args.push(v),
+                Err(msg) => {
+                    write_err_cbor(out_resp_cbor, &msg, None);
+                    return 2;
+                }
+            }
+        }
+
+        let prog = unsafe { &*program };
+        let outcome_res = if let Some(cfg_json) = req.get("config") {
+            let cfg = parse_eval_config(cfg_json, &EvalConfig::default());
+            prog.inner.call_function_with_config(fn_name, args, &cfg)
+        } else {
+            prog.inner.call_function(fn_name, args)
+        };
+
+        match outcome_res {
+            Ok(outcome) => {
+                let stats_obj = JsonValue::Object(vec![
+                    (
+                        "steps".into(),
+                        JsonValue::Number(outcome.result.stats.steps.to_string()),
+                    ),
+                    (
+                        "tail_calls".into(),
+                        JsonValue::Number(outcome.result.stats.tail_calls.to_string()),
+                    ),
+                    (
+                        "max_non_tail_depth".into(),
+                        JsonValue::Number(outcome.result.stats.max_non_tail_depth.to_string()),
+                    ),
+                ]);
+                let exit_val = outcome
+                    .exit_code
+                    .map_or(JsonValue::Null, |c| JsonValue::Number(c.to_string()));
+                let resp = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("value".into(), value_to_json(&outcome.result.value)),
+                    ("stats".into(), stats_obj),
+                    ("exit_code".into(), exit_val),
+                ]);
+                write_json_as_cbor(out_resp_cbor, &resp);
+                0
+            }
+            Err(bag) => {
+                write_err_cbor(out_resp_cbor, "evaluation error", Some(&bag));
+                1
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
+/// Executes a pure IDE query (`format`, `lint`, `semantic_tokens`, `document_symbols`,
+/// `hover`, `definition`, `type_definition`, `references`, `completions`, `rename`,
+/// `code_actions`) over CBOR.
+///
+/// # Safety
+///
+/// `engine` must be a valid non-null pointer to [`EmetEngine`], `req_cbor_ptr`
+/// must be readable for `req_cbor_len` bytes, and `out_resp_cbor` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_ide_query_cbor(
+    engine: *const EmetEngine,
+    req_cbor_ptr: *const u8,
+    req_cbor_len: usize,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        if engine.is_null() {
+            write_err_cbor(out_resp_cbor, "null engine pointer", None);
+            return 2;
+        }
+        let Some(req_bytes) = (unsafe { read_cbor_slice(req_cbor_ptr, req_cbor_len) }) else {
+            write_err_cbor(out_resp_cbor, "null CBOR request pointer", None);
+            return 2;
+        };
+        let req = match parse_cbor(req_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_err_cbor(out_resp_cbor, &format!("invalid CBOR request: {e}"), None);
+                return 2;
+            }
+        };
+
+        let Some(kind) = req.get("kind").and_then(JsonValue::as_str) else {
+            write_err_cbor(out_resp_cbor, "missing string field `kind`", None);
+            return 2;
+        };
+
+        match dispatch_ide_query(kind, &req) {
+            Ok(result) => {
+                let resp = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("result".into(), result),
+                ]);
+                write_json_as_cbor(out_resp_cbor, &resp);
+                0
+            }
+            Err((code, msg, bag)) => {
+                write_err_cbor(out_resp_cbor, &msg, bag.as_ref());
+                code
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
+/// Frees an [`EmetBytes`] buffer previously allocated by the Emet C ABI.
+///
+/// # Safety
+///
+/// `buf` must have been returned by an Emet C ABI function or be `EmetBytes::empty()`,
+/// and must not be freed more than once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_buffer_free(buf: EmetBytes) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !buf.ptr.is_null() && buf.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(buf.ptr, buf.len, buf.cap));
+            }
+        }
+    }));
+}
+
+unsafe fn read_cbor_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+fn dispatch_ide_query(
+    kind: &str,
+    req: &JsonValue,
+) -> Result<JsonValue, (i32, String, Option<DiagnosticBag>)> {
+    let files = extract_files_map(req.get("files")).unwrap_or_default();
+    let file = req
+        .get("file")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("src/main.emet");
+    let line = req
+        .get("line")
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let character = req
+        .get("character")
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+
+    match kind {
+        "format" => {
+            let src = req
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .or_else(|| files.get(file).map(String::as_str))
+                .ok_or_else(|| (2, "missing `source` or matching file".to_owned(), None))?;
+            format_text(file, src)
+                .map(JsonValue::String)
+                .map_err(|bag| (1, "format error".to_owned(), Some(bag)))
+        }
+        "lint" => {
+            let bag = lint_project(&files);
+            Ok(diagnostics_to_json(&bag))
+        }
+        "semantic_tokens" => {
+            let tokens = semantic_tokens(&files, file);
+            Ok(JsonValue::Array(
+                tokens
+                    .into_iter()
+                    .map(|n| JsonValue::Number(n.to_string()))
+                    .collect(),
+            ))
+        }
+        "document_symbols" => {
+            let syms = document_symbols(&files, file);
+            Ok(JsonValue::Array(
+                syms.iter().map(doc_symbol_to_json).collect(),
+            ))
+        }
+        "hover" => {
+            Ok(hover_at(&files, file, line, character)
+                .map_or(JsonValue::Null, |h| hover_to_json(&h)))
+        }
+        "definition" => Ok(definition_at(&files, file, line, character)
+            .map_or(JsonValue::Null, |l| location_to_json(&l))),
+        "type_definition" => {
+            let locs = type_definition_at(&files, file, line, character);
+            Ok(JsonValue::Array(
+                locs.iter().map(location_to_json).collect(),
+            ))
+        }
+        "references" => {
+            let include_decl = req
+                .get("include_declaration")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let locs = references_at(&files, file, line, character, include_decl);
+            Ok(JsonValue::Array(
+                locs.iter().map(location_to_json).collect(),
+            ))
+        }
+        "completions" => {
+            let items = completions_at(&files, file, line, character);
+            Ok(JsonValue::Array(
+                items.iter().map(completion_to_json).collect(),
+            ))
+        }
+        "rename" => {
+            let new_name = req
+                .get("new_name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| (2, "missing `new_name` for rename query".to_owned(), None))?;
+            rename_at(&files, file, line, character, new_name)
+                .map(|m| changes_to_json(&m))
+                .map_err(|bag| (1, "rename failed".to_owned(), Some(bag)))
+        }
+        "code_actions" => {
+            let end_line = req
+                .get("end_line")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(line);
+            let end_char = req
+                .get("end_character")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(character);
+            let actions = code_actions_at(&files, file, line, character, end_line, end_char);
+            Ok(JsonValue::Array(
+                actions.iter().map(code_action_to_json).collect(),
+            ))
+        }
+        other => Err((2, format!("unknown IDE query kind `{other}`"), None)),
+    }
+}
+
+fn extract_files_map(val: Option<&JsonValue>) -> Result<BTreeMap<String, String>, String> {
+    let Some(JsonValue::Object(entries)) = val else {
+        return Err("expected CBOR map of relative paths to source strings".to_owned());
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        let Some(text) = v.as_str() else {
+            return Err(format!("file `{k}` content must be a UTF-8 string"));
+        };
+        out.insert(k.clone(), text.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_files_and_config(
+    val: &JsonValue,
+) -> Result<(BTreeMap<String, String>, Option<EvalConfig>), String> {
+    if let Some(files_val) = val.get("files")
+        && matches!(files_val, JsonValue::Object(_))
+    {
+        let files = extract_files_map(Some(files_val))?;
+        let cfg = val
+            .get("config")
+            .map(|c| parse_eval_config(c, &EvalConfig::default()));
+        return Ok((files, cfg));
+    }
+    let files = extract_files_map(Some(val))?;
+    Ok((files, None))
+}
+
+fn parse_eval_config(val: &JsonValue, base: &EvalConfig) -> EvalConfig {
+    let mut cfg = base.clone();
+    if let Some(steps) = val.get("step_limit").and_then(JsonValue::as_u64) {
+        cfg.step_limit = steps;
+    }
+    if let Some(depth) = val
+        .get("max_non_tail_depth")
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    {
+        cfg.max_non_tail_depth = depth;
+    }
+    if let Some(spread) = val.get("max_return_spread").and_then(JsonValue::as_u64) {
+        cfg.max_return_spread = Some(spread);
+    }
+    if let Some(arr) = val.get("allowed_effects").and_then(JsonValue::as_array) {
+        let mut set = BTreeSet::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                set.insert(s.to_owned());
+            }
+        }
+        cfg.allowed_effects = Some(set);
+    }
+    cfg
+}
+
+fn write_json_as_cbor(out: *mut EmetBytes, val: &JsonValue) {
+    if out.is_null() {
+        return;
+    }
+    if let Ok(bytes) = encode_cbor(val) {
+        unsafe {
+            *out = EmetBytes::from_vec(bytes);
+        }
+    }
+}
+
+fn write_err_cbor(out: *mut EmetBytes, message: &str, bag: Option<&DiagnosticBag>) {
+    if out.is_null() {
+        return;
+    }
+    let diags_json = bag.map_or_else(|| JsonValue::Array(Vec::new()), diagnostics_to_json);
+    let obj = JsonValue::Object(vec![
+        ("ok".into(), JsonValue::Bool(false)),
+        ("error".into(), JsonValue::String(message.to_owned())),
+        ("diagnostics".into(), diags_json),
+    ]);
+    write_json_as_cbor(out, &obj);
+}
+
+fn diagnostics_to_json(bag: &DiagnosticBag) -> JsonValue {
+    let arr = bag
+        .resolve()
+        .into_iter()
+        .map(|d| {
+            JsonValue::Object(vec![
+                (
+                    "code".into(),
+                    JsonValue::String(d.code().as_str().to_owned()),
+                ),
+                (
+                    "severity".into(),
+                    JsonValue::String(format!("{:?}", d.severity())),
+                ),
+                ("message".into(), JsonValue::String(d.message().to_owned())),
+                ("file".into(), JsonValue::String(d.span().file.clone())),
+                ("line".into(), JsonValue::Number(d.span().line.to_string())),
+                (
+                    "column".into(),
+                    JsonValue::Number(d.span().column.to_string()),
+                ),
+            ])
+        })
+        .collect();
+    JsonValue::Array(arr)
+}
+
+fn value_to_json(val: &Value) -> JsonValue {
+    match val {
+        Value::Unit => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::Nat(n) => {
+            let s = n.to_string();
+            if s.parse::<u64>().is_ok() {
+                JsonValue::Number(s)
+            } else {
+                JsonValue::Object(vec![("$nat".into(), JsonValue::String(s))])
+            }
+        }
+        Value::Int(i) => {
+            let s = i.to_string();
+            if s.parse::<i64>().is_ok() {
+                JsonValue::Number(s)
+            } else {
+                JsonValue::Object(vec![("$int".into(), JsonValue::String(s))])
+            }
+        }
+        Value::Rat(r) => JsonValue::Object(vec![("$rat".into(), JsonValue::String(r.to_string()))]),
+        Value::Char(c) => {
+            JsonValue::Object(vec![("$char".into(), JsonValue::String(c.to_string()))])
+        }
+        Value::String(s) => JsonValue::String(s.clone()),
+        Value::Symbol(s) => {
+            JsonValue::Object(vec![("$symbol".into(), JsonValue::String(s.clone()))])
+        }
+        Value::Tuple(xs) => JsonValue::Object(vec![(
+            "$tuple".into(),
+            JsonValue::Array(xs.iter().map(value_to_json).collect()),
+        )]),
+        Value::List(xs) => JsonValue::Array(xs.iter().map(value_to_json).collect()),
+        Value::Data {
+            type_name,
+            ctor_name,
+            fields,
+            field_names,
+        } => {
+            let mut entries = vec![
+                ("type".into(), JsonValue::String(type_name.clone())),
+                ("ctor".into(), JsonValue::String(ctor_name.clone())),
+                (
+                    "fields".into(),
+                    JsonValue::Array(fields.iter().map(value_to_json).collect()),
+                ),
+            ];
+            if let Some(names) = field_names {
+                entries.push((
+                    "field_names".into(),
+                    JsonValue::Array(names.iter().map(|n| JsonValue::String(n.clone())).collect()),
+                ));
+            }
+            JsonValue::Object(vec![("$data".into(), JsonValue::Object(entries))])
+        }
+        Value::Function(name) => {
+            JsonValue::Object(vec![("$function".into(), JsonValue::String(name.clone()))])
+        }
+        Value::HostOpaque { type_tag, handle } => JsonValue::Object(vec![(
+            "$host_opaque".into(),
+            JsonValue::Object(vec![
+                ("type_tag".into(), JsonValue::String(type_tag.clone())),
+                ("handle".into(), JsonValue::Number(handle.to_string())),
+            ]),
+        )]),
+    }
+}
+
+fn json_to_value(val: &JsonValue) -> Result<Value, String> {
+    match val {
+        JsonValue::Null => Ok(Value::Unit),
+        JsonValue::Bool(b) => Ok(Value::Bool(*b)),
+        JsonValue::Number(raw) => {
+            if let Ok(i) = raw.parse::<i64>() {
+                Ok(Value::Int(BigInt::from_i64(i)))
+            } else if let Ok(u) = raw.parse::<u64>() {
+                Ok(Value::Nat(BigNat::from_u64(u)))
+            } else {
+                BigInt::from_decimal(raw)
+                    .map(Value::Int)
+                    .map_err(|e| format!("invalid CBOR integer `{raw}`: {e}"))
+            }
+        }
+        JsonValue::String(s) => Ok(Value::String(s.clone())),
+        JsonValue::Array(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(json_to_value(x)?);
+            }
+            Ok(Value::List(out))
+        }
+        JsonValue::Object(_) => {
+            if let Some(nat_str) = val.get("$nat").and_then(JsonValue::as_str) {
+                return BigNat::from_decimal(nat_str)
+                    .map(Value::Nat)
+                    .map_err(|e| format!("invalid $nat `{nat_str}`: {e}"));
+            }
+            if let Some(int_str) = val.get("$int").and_then(JsonValue::as_str) {
+                return BigInt::from_decimal(int_str)
+                    .map(Value::Int)
+                    .map_err(|e| format!("invalid $int `{int_str}`: {e}"));
+            }
+            if let Some(rat_str) = val.get("$rat").and_then(JsonValue::as_str) {
+                return parse_rat_str(rat_str).map(Value::Rat);
+            }
+            if let Some(ch_str) = val.get("$char").and_then(JsonValue::as_str) {
+                let mut chars = ch_str.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    return Ok(Value::Char(c));
+                }
+                return Err(format!("invalid $char `{ch_str}`"));
+            }
+            if let Some(sym) = val.get("$symbol").and_then(JsonValue::as_str) {
+                return Ok(Value::Symbol(sym.to_owned()));
+            }
+            if let Some(tuple_arr) = val.get("$tuple").and_then(JsonValue::as_array) {
+                let mut out = Vec::with_capacity(tuple_arr.len());
+                for x in tuple_arr {
+                    out.push(json_to_value(x)?);
+                }
+                return Ok(Value::Tuple(out));
+            }
+            if let Some(opaque) = val.get("$host_opaque") {
+                let tag = opaque
+                    .get("type_tag")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "missing $host_opaque.type_tag".to_owned())?;
+                let handle = opaque
+                    .get("handle")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| "missing $host_opaque.handle".to_owned())?;
+                return Ok(Value::HostOpaque {
+                    type_tag: tag.to_owned(),
+                    handle,
+                });
+            }
+            if let Some(data) = val.get("$data") {
+                let type_name = data
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "missing $data.type".to_owned())?
+                    .to_owned();
+                let ctor_name = data
+                    .get("ctor")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "missing $data.ctor".to_owned())?
+                    .to_owned();
+                let raw_fields = data
+                    .get("fields")
+                    .and_then(JsonValue::as_array)
+                    .unwrap_or(&[]);
+                let mut fields = Vec::with_capacity(raw_fields.len());
+                for f in raw_fields {
+                    fields.push(json_to_value(f)?);
+                }
+                let field_names =
+                    data.get("field_names")
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|n| n.as_str().map(str::to_owned))
+                                .collect()
+                        });
+                return Ok(Value::Data {
+                    type_name,
+                    ctor_name,
+                    fields,
+                    field_names,
+                });
+            }
+            Err("unsupported CBOR object value representation".to_owned())
+        }
+    }
+}
+
+fn parse_rat_str(raw: &str) -> Result<BigRat, String> {
+    if let Some((num_s, den_s)) = raw.split_once('/') {
+        let num = BigInt::from_decimal(num_s.trim())
+            .map_err(|e| format!("invalid $rat numerator `{num_s}`: {e}"))?;
+        let den = BigNat::from_decimal(den_s.trim())
+            .map_err(|e| format!("invalid $rat denominator `{den_s}`: {e}"))?;
+        return BigRat::new(num, den).map_err(|e| format!("invalid $rat `{raw}`: {e}"));
+    }
+    if let Some(rest) = raw.strip_prefix('-') {
+        let r = BigRat::from_literal(rest).map_err(|e| format!("invalid $rat `{raw}`: {e}"))?;
+        return Ok(r.negate());
+    }
+    BigRat::from_literal(raw).map_err(|e| format!("invalid $rat `{raw}`: {e}"))
+}
+
+fn pos_to_json(p: IdePosition) -> JsonValue {
+    JsonValue::Object(vec![
+        ("line".into(), JsonValue::Number(p.line.to_string())),
+        (
+            "character".into(),
+            JsonValue::Number(p.character.to_string()),
+        ),
+    ])
+}
+
+fn range_to_json(r: IdeRange) -> JsonValue {
+    JsonValue::Object(vec![
+        ("start".into(), pos_to_json(r.start)),
+        ("end".into(), pos_to_json(r.end)),
+    ])
+}
+
+fn location_to_json(loc: &IdeLocation) -> JsonValue {
+    JsonValue::Object(vec![
+        ("file".into(), JsonValue::String(loc.file.clone())),
+        ("range".into(), range_to_json(loc.range)),
+    ])
+}
+
+fn hover_to_json(h: &IdeHover) -> JsonValue {
+    let mut entries = vec![("contents".into(), JsonValue::String(h.contents.clone()))];
+    if let Some(r) = h.range {
+        entries.push(("range".into(), range_to_json(r)));
+    }
+    JsonValue::Object(entries)
+}
+
+fn completion_to_json(c: &IdeCompletionItem) -> JsonValue {
+    let mut entries = vec![
+        ("label".into(), JsonValue::String(c.label.clone())),
+        ("kind".into(), JsonValue::Number(c.kind.to_string())),
+    ];
+    if let Some(d) = &c.detail {
+        entries.push(("detail".into(), JsonValue::String(d.clone())));
+    }
+    JsonValue::Object(entries)
+}
+
+fn edit_to_json(e: &IdeTextEdit) -> JsonValue {
+    JsonValue::Object(vec![
+        ("range".into(), range_to_json(e.range)),
+        ("new_text".into(), JsonValue::String(e.new_text.clone())),
+    ])
+}
+
+fn changes_to_json(changes: &BTreeMap<String, Vec<IdeTextEdit>>) -> JsonValue {
+    JsonValue::Object(
+        changes
+            .iter()
+            .map(|(file, edits)| {
+                (
+                    file.clone(),
+                    JsonValue::Array(edits.iter().map(edit_to_json).collect()),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn code_action_to_json(a: &IdeCodeAction) -> JsonValue {
+    JsonValue::Object(vec![
+        ("title".into(), JsonValue::String(a.title.clone())),
+        ("kind".into(), JsonValue::String(a.kind.clone())),
+        ("edits".into(), changes_to_json(&a.edits)),
+    ])
+}
+
+fn doc_symbol_to_json(s: &IdeDocumentSymbol) -> JsonValue {
+    let mut entries = vec![
+        ("name".into(), JsonValue::String(s.name.clone())),
+        ("kind".into(), JsonValue::Number(s.kind.to_string())),
+        ("range".into(), range_to_json(s.range)),
+        ("selection_range".into(), range_to_json(s.selection_range)),
+        (
+            "children".into(),
+            JsonValue::Array(s.children.iter().map(doc_symbol_to_json).collect()),
+        ),
+    ];
+    if let Some(d) = &s.detail {
+        entries.push(("detail".into(), JsonValue::String(d.clone())));
+    }
+    JsonValue::Object(entries)
+}
+
+fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
