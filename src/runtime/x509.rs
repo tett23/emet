@@ -8,7 +8,7 @@
 //! - Distrusted SPKI SHA-256 blocklist
 //! - Linux PEM root loading (6 files + 2 dirs with symlink dedup) and macOS Trust boundary
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_os = "linux"))]
 use std::fs;
@@ -16,14 +16,61 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::runtime::crypto::{
-    Sha256, ecdsa_p256_sha256_sign, ecdsa_p256_sha256_verify, p256_public_key_from_scalar,
-    rsa_pkcs1v15_sha256_verify,
+    Sha256, ecdsa_p256_sha256_sign, ecdsa_p256_sha256_verify, ecdsa_p384_sha384_sign,
+    ecdsa_p384_sha384_verify, ed25519_public_key_from_seed, ed25519_sign, ed25519_verify,
+    p256_public_key_from_scalar, p384_public_key_from_scalar, rsa_modulus_bit_len,
+    rsa_pkcs1v15_sha256_verify, rsa_pkcs1v15_sha384_verify, rsa_pkcs1v15_sha512_verify,
+    rsa_pss_sha256_verify, rsa_pss_sha384_verify, rsa_pss_sha512_verify,
 };
 
 /// Maximum signature checks allowed across X.509 path building/verification (Go `maxChainSignatureChecks`).
 pub const MAX_CHAIN_SIGNATURE_CHECKS: usize = 100;
 /// Maximum RSA modulus bit-length accepted during verification.
 pub const DEFAULT_MAX_RSA_KEY_SIZE: usize = 8192;
+
+/// Go standard library default distrusted SPKI SHA-256 hashes (8 entries).
+pub const DEFAULT_DISTRUSTED_SPKI_HASHES: [[u8; 32]; 8] = [
+    [
+        0xeb, 0xed, 0x64, 0x75, 0xc2, 0xc2, 0xd8, 0x0f, 0xcb, 0x19, 0x9f, 0x3f, 0xe8, 0xdd, 0x6e,
+        0x6b, 0x3c, 0xe6, 0x0b, 0x77, 0xeb, 0x15, 0xd4, 0xe4, 0x2c, 0x3d, 0xec, 0x0c, 0x6f, 0x5b,
+        0x51, 0x05,
+    ],
+    [
+        0x49, 0xdd, 0x35, 0x3d, 0xc2, 0xb9, 0x19, 0xa3, 0x77, 0x06, 0x45, 0x11, 0x7d, 0x0e, 0x60,
+        0xc1, 0x61, 0x15, 0xe7, 0xd1, 0xbc, 0x25, 0x9e, 0xef, 0xe7, 0x34, 0xb0, 0x0e, 0xa4, 0x34,
+        0xfe, 0x5f,
+    ],
+    [
+        0xe0, 0x25, 0x4c, 0x7f, 0xcd, 0xc2, 0x65, 0xe2, 0xf0, 0xf8, 0xa4, 0x28, 0xda, 0xbb, 0x75,
+        0xab, 0x4a, 0xe0, 0x39, 0xb4, 0x87, 0x2d, 0x62, 0xf5, 0xee, 0x57, 0xf0, 0x87, 0x7d, 0x5a,
+        0x8a, 0x41,
+    ],
+    [
+        0x5c, 0x06, 0x60, 0xa2, 0xb1, 0x64, 0x91, 0x0d, 0x8f, 0xf5, 0x89, 0xc1, 0x8e, 0x14, 0x55,
+        0x2e, 0x9e, 0x0e, 0xc2, 0x37, 0xdc, 0xef, 0xe2, 0xcb, 0x73, 0x6d, 0x41, 0xa4, 0x81, 0x1f,
+        0x81, 0xa0,
+    ],
+    [
+        0x43, 0xbf, 0xfa, 0x19, 0xd6, 0xef, 0x65, 0x14, 0x51, 0xf6, 0x84, 0x1e, 0x01, 0x99, 0x31,
+        0xe9, 0x6f, 0x6f, 0x2e, 0xae, 0xff, 0x28, 0xab, 0x4b, 0x6f, 0x1c, 0xe4, 0x57, 0x6d, 0xe2,
+        0x71, 0x7b,
+    ],
+    [
+        0x63, 0xec, 0xef, 0xee, 0x43, 0x1d, 0x49, 0x52, 0x3b, 0xc1, 0x13, 0x6c, 0x4e, 0x72, 0xd0,
+        0x20, 0x6a, 0x47, 0x70, 0x86, 0xca, 0xf6, 0x06, 0xcd, 0x5c, 0xf0, 0x25, 0x68, 0x6c, 0x10,
+        0x9c, 0xf8,
+    ],
+    [
+        0xec, 0x4f, 0xfa, 0x1a, 0xd0, 0xac, 0x88, 0x08, 0x13, 0x14, 0xb7, 0xaa, 0xff, 0xef, 0x6a,
+        0x91, 0xf9, 0x7c, 0xd5, 0x72, 0x91, 0xbb, 0x5b, 0xa6, 0x86, 0xc5, 0x41, 0x5f, 0x5e, 0xb4,
+        0xf6, 0xb6,
+    ],
+    [
+        0x92, 0xc0, 0x63, 0xd6, 0x7e, 0x8f, 0x14, 0xdb, 0x71, 0xd2, 0x88, 0xe1, 0x12, 0x66, 0xff,
+        0xda, 0xf6, 0x9c, 0xbf, 0x11, 0x5f, 0x7b, 0xab, 0x14, 0xf3, 0xbc, 0x2f, 0x68, 0xd2, 0x5e,
+        0x0e, 0x30,
+    ],
+];
 
 /// Standard Linux CA bundle file paths (matching Go `crypto/x509/root_linux.go`).
 pub const LINUX_CERT_FILES: &[&str] = &[
@@ -89,6 +136,9 @@ pub enum VerifyError {
     InvalidSignature,
     DistrustedSpki,
     WeakKey,
+    UnhandledCriticalExtension,
+    NameConstraintViolation,
+    PolicyViolation,
 }
 
 impl fmt::Display for VerifyError {
@@ -109,6 +159,15 @@ impl fmt::Display for VerifyError {
             Self::InvalidSignature => f.write_str("certificate signature verification failed"),
             Self::DistrustedSpki => f.write_str("certificate SPKI hash is distrusted"),
             Self::WeakKey => f.write_str("certificate public key violates size constraints"),
+            Self::UnhandledCriticalExtension => {
+                f.write_str("certificate contains unhandled critical extension")
+            }
+            Self::NameConstraintViolation => {
+                f.write_str("certificate name violates CA NameConstraints")
+            }
+            Self::PolicyViolation => {
+                f.write_str("certificate chain violates RFC 9618 policy constraints")
+            }
         }
     }
 }
@@ -121,6 +180,12 @@ pub enum PublicKey {
     EcP256 {
         uncompressed: Vec<u8>,
     },
+    EcP384 {
+        uncompressed: Vec<u8>,
+    },
+    Ed25519 {
+        key: [u8; 32],
+    },
     Rsa {
         modulus: Vec<u8>,
         exponent: Vec<u8>,
@@ -131,11 +196,24 @@ pub enum PublicKey {
     },
 }
 
+/// Supported hash algorithms for RSA-PSS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PssHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
 /// Parsed signature algorithm OID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
     EcdsaWithSha256,
+    EcdsaWithSha384,
+    Ed25519,
     RsaSha256,
+    RsaSha384,
+    RsaSha512,
+    RsaPss { hash: PssHash, salt_len: usize },
     Other(Vec<u8>),
 }
 
@@ -144,6 +222,21 @@ pub enum SignatureAlgorithm {
 pub enum SanEntry {
     Dns(String),
     Ip(IpAddr),
+    Email(String),
+    Uri(String),
+}
+
+/// Parsed X.509 `NameConstraints` (`2.5.29.30`) subtrees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameConstraints {
+    pub permitted_dns: Vec<String>,
+    pub excluded_dns: Vec<String>,
+    pub permitted_ips: Vec<(IpAddr, IpAddr)>,
+    pub excluded_ips: Vec<(IpAddr, IpAddr)>,
+    pub permitted_uris: Vec<String>,
+    pub excluded_uris: Vec<String>,
+    pub permitted_emails: Vec<String>,
+    pub excluded_emails: Vec<String>,
 }
 
 /// Parsed X.509 v3 certificate.
@@ -167,6 +260,15 @@ pub struct Certificate {
     pub key_usage_cert_sign: Option<bool>,
     pub ekus: Vec<ExtKeyUsage>,
     pub sans: Vec<SanEntry>,
+    pub san_ext_raw: Option<Vec<u8>>,
+    pub has_name_constraints: bool,
+    pub name_constraints: NameConstraints,
+    pub policies: Vec<Vec<u8>>,
+    pub policy_mappings: Vec<(Vec<u8>, Vec<u8>)>,
+    pub require_explicit_policy: Option<usize>,
+    pub inhibit_policy_mapping: Option<usize>,
+    pub inhibit_any_policy: Option<usize>,
+    pub unhandled_critical_extensions: Vec<Vec<u8>>,
 }
 
 impl Certificate {
@@ -212,7 +314,11 @@ impl Certificate {
         }
         let serial_number = serial_tlv.value.to_vec();
 
-        let (_tbs_alg_tlv, tc) = read_tlv(tc)?;
+        let (tbs_alg_tlv, tc) = read_tlv(tc)?;
+        let tbs_sig_alg = parse_sig_alg(tbs_alg_tlv)?;
+        if tbs_sig_alg != sig_alg {
+            return Err(VerifyError::MalformedCertificate);
+        }
         let (issuer_tlv, tc_after_issuer) = read_tlv(tc)?;
         let issuer_raw = tc[..tc.len() - tc_after_issuer.len()].to_vec();
         let (validity_tlv, tc) = read_tlv(tc_after_issuer)?;
@@ -226,12 +332,7 @@ impl Certificate {
         let spki_raw = tc_after_subject[..tc_after_subject.len() - tc.len()].to_vec();
         let public_key = parse_spki(spki_tlv)?;
 
-        let mut is_ca = false;
-        let mut has_basic_constraints = false;
-        let mut max_path_len = None;
-        let mut key_usage_cert_sign = None;
-        let mut ekus = Vec::new();
-        let mut sans = Vec::new();
+        let mut exts_state = ParsedExtensionsState::default();
 
         // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
         while !tc.is_empty() {
@@ -249,15 +350,7 @@ impl Certificate {
                     if ext_tlv.tag != 0x30 {
                         return Err(VerifyError::MalformedCertificate);
                     }
-                    parse_extension(
-                        ext_tlv.value,
-                        &mut is_ca,
-                        &mut has_basic_constraints,
-                        &mut max_path_len,
-                        &mut key_usage_cert_sign,
-                        &mut ekus,
-                        &mut sans,
-                    )?;
+                    parse_extension(ext_tlv.value, &mut exts_state)?;
                 }
             }
         }
@@ -276,12 +369,21 @@ impl Certificate {
             not_after,
             spki_raw,
             public_key,
-            is_ca,
-            has_basic_constraints,
-            max_path_len,
-            key_usage_cert_sign,
-            ekus,
-            sans,
+            is_ca: exts_state.is_ca,
+            has_basic_constraints: exts_state.has_basic_constraints,
+            max_path_len: exts_state.max_path_len,
+            key_usage_cert_sign: exts_state.key_usage_cert_sign,
+            ekus: exts_state.ekus,
+            sans: exts_state.sans,
+            san_ext_raw: exts_state.san_ext_raw,
+            has_name_constraints: exts_state.has_name_constraints,
+            name_constraints: exts_state.name_constraints,
+            policies: exts_state.policies,
+            policy_mappings: exts_state.policy_mappings,
+            require_explicit_policy: exts_state.require_explicit_policy,
+            inhibit_policy_mapping: exts_state.inhibit_policy_mapping,
+            inhibit_any_policy: exts_state.inhibit_any_policy,
+            unhandled_critical_extensions: exts_state.unhandled_critical_extensions,
         })
     }
 
@@ -315,13 +417,17 @@ impl Certificate {
     }
 
     /// Verifies `host` strictly against SAN (`SubjectAltName`) entries, ignoring legacy CN.
+    /// Strips IPv6 square brackets (`[::1]`) before parsing IP literals.
     pub fn verify_hostname(&self, host: &str) -> Result<(), VerifyError> {
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-        if normalized.is_empty() || self.sans.is_empty() {
+        if host.is_empty() || self.sans.is_empty() {
             return Err(VerifyError::HostnameMismatch);
         }
-
-        if let Ok(ip) = normalized.parse::<IpAddr>() {
+        let candidate_ip = if host.len() >= 3 && host.starts_with('[') && host.ends_with(']') {
+            &host[1..host.len() - 1]
+        } else {
+            host
+        };
+        if let Ok(ip) = candidate_ip.parse::<IpAddr>() {
             for san in &self.sans {
                 if let SanEntry::Ip(san_ip) = san
                     && *san_ip == ip
@@ -332,6 +438,10 @@ impl Certificate {
             return Err(VerifyError::HostnameMismatch);
         }
 
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(VerifyError::HostnameMismatch);
+        }
         for san in &self.sans {
             if let SanEntry::Dns(pattern) = san
                 && match_dns_hostname(&pattern.to_ascii_lowercase(), &normalized)
@@ -349,17 +459,59 @@ impl Certificate {
                 ecdsa_p256_sha256_verify(uncompressed, &self.tbs_der, &self.signature)
                     .map_err(|_| VerifyError::InvalidSignature)
             }
+            (SignatureAlgorithm::EcdsaWithSha384, PublicKey::EcP384 { uncompressed }) => {
+                ecdsa_p384_sha384_verify(uncompressed, &self.tbs_der, &self.signature)
+                    .map_err(|_| VerifyError::InvalidSignature)
+            }
+            (SignatureAlgorithm::Ed25519, PublicKey::Ed25519 { key }) => {
+                ed25519_verify(key, &self.tbs_der, &self.signature)
+                    .map_err(|_| VerifyError::InvalidSignature)
+            }
             (SignatureAlgorithm::RsaSha256, PublicKey::Rsa { modulus, exponent }) => {
-                let bits = modulus.iter().skip_while(|&&b| b == 0).count() * 8;
-                if !(1024..=DEFAULT_MAX_RSA_KEY_SIZE).contains(&bits) {
-                    return Err(VerifyError::WeakKey);
-                }
+                check_rsa_bits(modulus)?;
                 rsa_pkcs1v15_sha256_verify(modulus, exponent, &self.tbs_der, &self.signature)
                     .map_err(|_| VerifyError::InvalidSignature)
+            }
+            (SignatureAlgorithm::RsaSha384, PublicKey::Rsa { modulus, exponent }) => {
+                check_rsa_bits(modulus)?;
+                rsa_pkcs1v15_sha384_verify(modulus, exponent, &self.tbs_der, &self.signature)
+                    .map_err(|_| VerifyError::InvalidSignature)
+            }
+            (SignatureAlgorithm::RsaSha512, PublicKey::Rsa { modulus, exponent }) => {
+                check_rsa_bits(modulus)?;
+                rsa_pkcs1v15_sha512_verify(modulus, exponent, &self.tbs_der, &self.signature)
+                    .map_err(|_| VerifyError::InvalidSignature)
+            }
+            (
+                SignatureAlgorithm::RsaPss { hash, salt_len },
+                PublicKey::Rsa { modulus, exponent },
+            ) => {
+                check_rsa_bits(modulus)?;
+                match (hash, *salt_len) {
+                    (PssHash::Sha256, 32) => {
+                        rsa_pss_sha256_verify(modulus, exponent, &self.tbs_der, &self.signature)
+                    }
+                    (PssHash::Sha384, 48) => {
+                        rsa_pss_sha384_verify(modulus, exponent, &self.tbs_der, &self.signature)
+                    }
+                    (PssHash::Sha512, 64) => {
+                        rsa_pss_sha512_verify(modulus, exponent, &self.tbs_der, &self.signature)
+                    }
+                    _ => return Err(VerifyError::InvalidSignature),
+                }
+                .map_err(|_| VerifyError::InvalidSignature)
             }
             _ => Err(VerifyError::InvalidSignature),
         }
     }
+}
+
+fn check_rsa_bits(modulus: &[u8]) -> Result<(), VerifyError> {
+    let bits = rsa_modulus_bit_len(modulus);
+    if !(1024..=DEFAULT_MAX_RSA_KEY_SIZE).contains(&bits) {
+        return Err(VerifyError::WeakKey);
+    }
+    Ok(())
 }
 
 fn match_dns_hostname(pattern: &str, host: &str) -> bool {
@@ -431,7 +583,8 @@ impl CertPool {
     }
 
     /// Loads root PEM certificates from standard Linux paths and `SSL_CERT_FILE`/`SSL_CERT_DIR`,
-    /// deduplicating symlink targets.
+    /// deduplicating symlink targets. When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set and non-empty,
+    /// it overrides the default paths rather than appending (matching Go `crypto/x509/root.go`).
     #[must_use]
     pub fn load_linux_roots() -> Self {
         #[cfg(target_os = "linux")]
@@ -445,21 +598,25 @@ impl CertPool {
             std::env::var("SSL_CERT_DIR").ok(),
         );
 
-        let mut files: Vec<PathBuf> = Vec::new();
-        if let Some(f) = file_env {
-            files.push(PathBuf::from(f));
-        }
-        files.extend(LINUX_CERT_FILES.iter().map(PathBuf::from));
+        Self::load_linux_roots_with_env(file_env.as_deref(), dir_env.as_deref())
+    }
 
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(d) = dir_env {
-            for part in d.split(':') {
-                if !part.is_empty() {
-                    dirs.push(PathBuf::from(part));
-                }
-            }
-        }
-        dirs.extend(LINUX_CERT_DIRS.iter().map(PathBuf::from));
+    /// Loads Linux-style PEM roots using explicit `SSL_CERT_FILE` / `SSL_CERT_DIR` overrides.
+    #[must_use]
+    pub fn load_linux_roots_with_env(file_env: Option<&str>, dir_env: Option<&str>) -> Self {
+        let files: Vec<PathBuf> = match file_env.filter(|s| !s.is_empty()) {
+            Some(f) => vec![PathBuf::from(f)],
+            None => LINUX_CERT_FILES.iter().map(PathBuf::from).collect(),
+        };
+
+        let dirs: Vec<PathBuf> = match dir_env.filter(|s| !s.is_empty()) {
+            Some(d) => d
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+            None => LINUX_CERT_DIRS.iter().map(PathBuf::from).collect(),
+        };
 
         Self::load_linux_roots_from_paths(&files, &dirs)
     }
@@ -755,6 +912,15 @@ mod macos_trust {
     }
 }
 
+/// Policy verification options (RFC 9618) for [`verify_certificate_with_policies`].
+#[derive(Debug, Clone, Default)]
+pub struct VerifyPolicyOptions {
+    pub certificate_policies: Vec<Vec<u8>>,
+    pub inhibit_policy_mapping: bool,
+    pub require_explicit_policy: bool,
+    pub inhibit_any_policy: bool,
+}
+
 /// Verification options for [`verify_certificate`].
 pub struct VerifyOptions<'a> {
     pub roots: &'a CertPool,
@@ -772,12 +938,29 @@ pub struct VerifyReport {
     pub signature_checks: usize,
 }
 
+fn is_distrusted_spki(cert: &Certificate, extra: &[[u8; 32]]) -> bool {
+    let h = cert.spki_sha256();
+    DEFAULT_DISTRUSTED_SPKI_HASHES.contains(&h) || extra.contains(&h)
+}
+
 /// Verifies `leaf` against `opts` using Go-compatible X.509 path validation rules.
 pub fn verify_certificate(
     leaf: &Certificate,
     opts: &VerifyOptions<'_>,
 ) -> Result<VerifyReport, VerifyError> {
-    if opts.distrusted_spki_hashes.contains(&leaf.spki_sha256()) {
+    verify_certificate_with_policies(leaf, opts, &VerifyPolicyOptions::default())
+}
+
+/// Verifies `leaf` against `opts` and explicit RFC 9618 `policy_opts`.
+pub fn verify_certificate_with_policies(
+    leaf: &Certificate,
+    opts: &VerifyOptions<'_>,
+    policy_opts: &VerifyPolicyOptions,
+) -> Result<VerifyReport, VerifyError> {
+    if !leaf.unhandled_critical_extensions.is_empty() {
+        return Err(VerifyError::UnhandledCriticalExtension);
+    }
+    if is_distrusted_spki(leaf, opts.distrusted_spki_hashes) {
         return Err(VerifyError::DistrustedSpki);
     }
     if opts.current_time_secs < leaf.not_before {
@@ -787,7 +970,7 @@ pub fn verify_certificate(
         return Err(VerifyError::Expired);
     }
     check_key_size(leaf)?;
-    check_eku(leaf, opts.key_usages, true)?;
+    check_chain_for_key_usage(std::slice::from_ref(leaf), opts.key_usages)?;
 
     if let Some(host) = opts.dns_name {
         leaf.verify_hostname(host)?;
@@ -798,7 +981,7 @@ pub fn verify_certificate(
         let report = macos_trust::verify_system_trust(leaf, opts)?;
         for verified in &report.chains {
             check_chain_no_cycles(verified)?;
-            validate_chain_constraints(verified, opts)?;
+            validate_chain_constraints(verified, opts, policy_opts)?;
         }
         return Ok(report);
     }
@@ -808,59 +991,88 @@ pub fn verify_certificate(
     let mut chains = Vec::new();
     let mut last_err: Option<VerifyError> = None;
 
-    build_chains(
+    let build_res = build_chains(
         leaf,
         opts,
         &mut chain,
         &mut sig_checks,
         &mut chains,
         &mut last_err,
-    )?;
+    );
 
     if chains.is_empty() {
+        build_res?;
         return Err(last_err.unwrap_or(VerifyError::UnknownAuthority));
     }
 
-    // Check pathlen and nested EKU across the verified chain(s).
-    for verified in &chains {
-        validate_chain_constraints(verified, opts)?;
+    let mut valid_chains = Vec::new();
+    let mut constraint_err: Option<VerifyError> = None;
+    for candidate in chains {
+        match validate_chain_constraints(&candidate, opts, policy_opts) {
+            Ok(()) => valid_chains.push(candidate),
+            Err(e) => {
+                if constraint_err.is_none() {
+                    constraint_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if valid_chains.is_empty() {
+        return Err(constraint_err
+            .or(last_err)
+            .unwrap_or(VerifyError::UnknownAuthority));
     }
 
     Ok(VerifyReport {
-        chains,
+        chains: valid_chains,
         signature_checks: sig_checks,
     })
 }
 
 fn check_key_size(cert: &Certificate) -> Result<(), VerifyError> {
     if let PublicKey::Rsa { modulus, .. } = &cert.public_key {
-        let bits = modulus.iter().skip_while(|&&b| b == 0).count() * 8;
-        if !(1024..=DEFAULT_MAX_RSA_KEY_SIZE).contains(&bits) {
-            return Err(VerifyError::WeakKey);
-        }
+        check_rsa_bits(modulus)?;
     }
     Ok(())
 }
 
-fn check_eku(
-    cert: &Certificate,
-    requested: &[ExtKeyUsage],
-    is_leaf: bool,
+/// Go `checkChainForKeyUsage` (`verify.go:994-1046`): checks that the intersection
+/// of EKUs across all certificates in `chain` contains at least one requested usage.
+fn check_chain_for_key_usage(
+    chain: &[Certificate],
+    key_usages: &[ExtKeyUsage],
 ) -> Result<(), VerifyError> {
-    if requested.is_empty() || cert.ekus.is_empty() {
-        return Ok(());
-    }
-    if requested.contains(&ExtKeyUsage::Any) || cert.ekus.contains(&ExtKeyUsage::Any) {
-        return Ok(());
-    }
-    let ok = requested.iter().any(|req| cert.ekus.contains(req));
-    if ok {
-        Ok(())
-    } else if is_leaf {
-        Err(VerifyError::KeyUsageMismatch)
+    let effective: Vec<ExtKeyUsage> = if key_usages.is_empty() {
+        vec![ExtKeyUsage::ServerAuth]
     } else {
-        Err(VerifyError::NestedEkuMismatch)
+        key_usages.to_vec()
+    };
+    if effective.contains(&ExtKeyUsage::Any) {
+        return Ok(());
     }
+
+    let mut remaining: Vec<Option<ExtKeyUsage>> = effective.into_iter().map(Some).collect();
+    for (i, cert) in chain.iter().enumerate().rev() {
+        if cert.ekus.is_empty() || cert.ekus.contains(&ExtKeyUsage::Any) {
+            continue;
+        }
+        for slot in &mut remaining {
+            if let Some(req) = slot
+                && !cert.ekus.contains(req)
+            {
+                *slot = None;
+            }
+        }
+        if remaining.iter().all(Option::is_none) {
+            return if i == 0 {
+                Err(VerifyError::KeyUsageMismatch)
+            } else {
+                Err(VerifyError::NestedEkuMismatch)
+            };
+        }
+    }
+    Ok(())
 }
 
 fn already_in_chain(chain: &[Certificate], candidate: &Certificate) -> bool {
@@ -868,7 +1080,7 @@ fn already_in_chain(chain: &[Certificate], candidate: &Certificate) -> bool {
         c.raw_der == candidate.raw_der
             || (c.subject_raw == candidate.subject_raw
                 && c.spki_raw == candidate.spki_raw
-                && c.sans == candidate.sans)
+                && c.san_ext_raw == candidate.san_ext_raw)
     })
 }
 
@@ -885,10 +1097,14 @@ fn check_chain_no_cycles(chain: &[Certificate]) -> Result<(), VerifyError> {
 fn validate_chain_constraints(
     chain: &[Certificate],
     opts: &VerifyOptions<'_>,
+    policy_opts: &VerifyPolicyOptions,
 ) -> Result<(), VerifyError> {
     // chain[0] = leaf, chain[1..n-1] = intermediates, chain[n-1] = root
     for (idx, cert) in chain.iter().enumerate() {
-        if opts.distrusted_spki_hashes.contains(&cert.spki_sha256()) {
+        if !cert.unhandled_critical_extensions.is_empty() {
+            return Err(VerifyError::UnhandledCriticalExtension);
+        }
+        if is_distrusted_spki(cert, opts.distrusted_spki_hashes) {
             return Err(VerifyError::DistrustedSpki);
         }
         if opts.current_time_secs < cert.not_before {
@@ -908,8 +1124,12 @@ fn validate_chain_constraints(
                     return Err(VerifyError::InvalidPathLen);
                 }
             }
-            check_eku(cert, opts.key_usages, false)?;
         }
+    }
+    check_chain_for_key_usage(chain, opts.key_usages)?;
+    check_chain_name_constraints(chain)?;
+    if !policies_valid(chain, policy_opts) {
+        return Err(VerifyError::PolicyViolation);
     }
     Ok(())
 }
@@ -927,22 +1147,26 @@ fn build_chains(
         if root.subject_raw != current.issuer_raw {
             continue;
         }
+        if root.raw_der != current.raw_der && already_in_chain(chain, root) {
+            *last_err = Some(VerifyError::CycleDetected);
+            continue;
+        }
         *sig_checks += 1;
         if *sig_checks > MAX_CHAIN_SIGNATURE_CHECKS {
             return Err(VerifyError::TooManySignatureChecks);
         }
-        if current.check_signature_from(root).is_ok() {
-            let mut full = chain.clone();
-            if root.raw_der != current.raw_der {
-                full.push(root.clone());
-            }
-            out_chains.push(full);
-            return Ok(());
+        if let Err(e) = current.check_signature_from(root) {
+            *last_err = Some(e);
+            continue;
         }
-        *last_err = Some(VerifyError::InvalidSignature);
+        let mut full = chain.clone();
+        if root.raw_der != current.raw_der {
+            full.push(root.clone());
+        }
+        out_chains.push(full);
     }
 
-    // 2. Try intermediates.
+    // 2. Try intermediates (collect all valid candidates for backtracking within MAX_CHAIN_SIGNATURE_CHECKS).
     for inter in opts.intermediates {
         if inter.subject_raw != current.issuer_raw {
             continue;
@@ -960,14 +1184,448 @@ fn build_chains(
             continue;
         }
         chain.push(inter.clone());
-        build_chains(inter, opts, chain, sig_checks, out_chains, last_err)?;
+        let res = build_chains(inter, opts, chain, sig_checks, out_chains, last_err);
         chain.pop();
-        if !out_chains.is_empty() {
-            return Ok(());
+        if res == Err(VerifyError::TooManySignatureChecks) {
+            return res;
         }
     }
 
     Ok(())
+}
+
+// ============================================================================
+// NameConstraints (2.5.29.30) & RFC 9618 Policy Graph Verification
+// ============================================================================
+
+fn dns_has_suffix(constraint: &str, name: &str) -> bool {
+    let c = constraint.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase();
+    if c.is_empty() {
+        return true;
+    }
+    if c.len() > n.len() {
+        return false;
+    }
+    if !n.ends_with(&c) {
+        return false;
+    }
+    if !c.starts_with('.') && n.len() > c.len() && n.as_bytes()[n.len() - c.len() - 1] != b'.' {
+        return false;
+    }
+    true
+}
+
+fn match_dns_constraint_list(list: &[String], name: &str, permitted: bool) -> bool {
+    if list.iter().any(|c| dns_has_suffix(c, name)) {
+        return true;
+    }
+    if !permitted && let Some(rest) = name.strip_prefix("*.") {
+        for c in list {
+            if let Some((_, c_tail)) = c.split_once('.')
+                && c_tail.eq_ignore_ascii_case(rest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ip_in_subnet(ip: IpAddr, net_ip: IpAddr, mask: IpAddr) -> bool {
+    match (ip, net_ip, mask) {
+        (IpAddr::V4(a), IpAddr::V4(b), IpAddr::V4(m)) => {
+            let ao = a.octets();
+            let bo = b.octets();
+            let mo = m.octets();
+            (0..4).all(|i| (ao[i] & mo[i]) == (bo[i] & mo[i]))
+        }
+        (IpAddr::V6(a), IpAddr::V6(b), IpAddr::V6(m)) => {
+            let ao = a.octets();
+            let bo = b.octets();
+            let mo = m.octets();
+            (0..16).all(|i| (ao[i] & mo[i]) == (bo[i] & mo[i]))
+        }
+        _ => false,
+    }
+}
+
+fn extract_uri_host(uri: &str) -> Option<String> {
+    let (_, after_scheme) = uri.split_once("://")?;
+    let authority = after_scheme.split('/').next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        &host_port[1..end]
+    } else if let Some((h, _)) = host_port.rsplit_once(':') {
+        h
+    } else {
+        host_port
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn match_email_constraint(constraint: &str, email: &str) -> bool {
+    let Some((e_local, e_domain)) = email.split_once('@') else {
+        return false;
+    };
+    if let Some((c_local, c_domain)) = constraint.split_once('@') {
+        e_local == c_local && e_domain.eq_ignore_ascii_case(c_domain)
+    } else {
+        dns_has_suffix(constraint, e_domain)
+    }
+}
+
+fn check_san_against_nc(cert: &Certificate, nc: &NameConstraints) -> Result<(), VerifyError> {
+    for san in &cert.sans {
+        match san {
+            SanEntry::Dns(d) => {
+                if !nc.permitted_dns.is_empty()
+                    && !match_dns_constraint_list(&nc.permitted_dns, d, true)
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+                if match_dns_constraint_list(&nc.excluded_dns, d, false) {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+            }
+            SanEntry::Ip(ip) => {
+                if !nc.permitted_ips.is_empty()
+                    && !nc
+                        .permitted_ips
+                        .iter()
+                        .any(|&(net, mask)| ip_in_subnet(*ip, net, mask))
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+                if nc
+                    .excluded_ips
+                    .iter()
+                    .any(|&(net, mask)| ip_in_subnet(*ip, net, mask))
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+            }
+            SanEntry::Uri(uri) => {
+                let host = extract_uri_host(uri).ok_or(VerifyError::NameConstraintViolation)?;
+                if !nc.permitted_uris.is_empty()
+                    && !match_dns_constraint_list(&nc.permitted_uris, &host, true)
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+                if match_dns_constraint_list(&nc.excluded_uris, &host, false) {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+            }
+            SanEntry::Email(email) => {
+                if !nc.permitted_emails.is_empty()
+                    && !nc
+                        .permitted_emails
+                        .iter()
+                        .any(|c| match_email_constraint(c, email))
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+                if nc
+                    .excluded_emails
+                    .iter()
+                    .any(|c| match_email_constraint(c, email))
+                {
+                    return Err(VerifyError::NameConstraintViolation);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_chain_name_constraints(chain: &[Certificate]) -> Result<(), VerifyError> {
+    for i in 0..chain.len() {
+        if chain[i].san_ext_raw.is_none() {
+            continue;
+        }
+        for ancestor in &chain[i + 1..] {
+            if ancestor.has_name_constraints {
+                check_san_against_nc(&chain[i], &ancestor.name_constraints)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `2.5.29.32.0` (`anyPolicy`) DER OID value bytes.
+const ANY_POLICY_OID_VAL: &[u8] = &[0x55, 0x1d, 0x20, 0x00];
+
+struct PolicyNode {
+    valid_policy: Vec<u8>,
+    expected_policy_set: Vec<Vec<u8>>,
+    parents: BTreeSet<usize>,
+    children: BTreeSet<usize>,
+}
+
+struct PolicyGraph {
+    nodes: Vec<PolicyNode>,
+    strata: Vec<BTreeMap<Vec<u8>, usize>>,
+    parent_index: BTreeMap<Vec<u8>, Vec<usize>>,
+    depth: usize,
+}
+
+impl PolicyGraph {
+    fn new() -> Self {
+        let root = PolicyNode {
+            valid_policy: ANY_POLICY_OID_VAL.to_vec(),
+            expected_policy_set: vec![ANY_POLICY_OID_VAL.to_vec()],
+            parents: BTreeSet::new(),
+            children: BTreeSet::new(),
+        };
+        let mut strata0 = BTreeMap::new();
+        strata0.insert(ANY_POLICY_OID_VAL.to_vec(), 0);
+        Self {
+            nodes: vec![root],
+            strata: vec![strata0],
+            parent_index: BTreeMap::new(),
+            depth: 0,
+        }
+    }
+
+    fn incr_depth(&mut self) {
+        self.parent_index.clear();
+        for &node_id in self.strata[self.depth].values() {
+            for exp in &self.nodes[node_id].expected_policy_set {
+                self.parent_index
+                    .entry(exp.clone())
+                    .or_default()
+                    .push(node_id);
+            }
+        }
+        self.depth += 1;
+        self.strata.push(BTreeMap::new());
+    }
+
+    fn insert(&mut self, valid_policy: Vec<u8>, parents: &[usize]) -> usize {
+        let id = self.nodes.len();
+        let mut pset = BTreeSet::new();
+        for &pid in parents {
+            pset.insert(pid);
+            self.nodes[pid].children.insert(id);
+        }
+        self.nodes.push(PolicyNode {
+            valid_policy: valid_policy.clone(),
+            expected_policy_set: vec![valid_policy.clone()],
+            parents: pset,
+            children: BTreeSet::new(),
+        });
+        self.strata[self.depth].insert(valid_policy, id);
+        id
+    }
+
+    fn delete_leaf(&mut self, policy: &[u8]) {
+        let Some(id) = self.strata[self.depth].remove(policy) else {
+            return;
+        };
+        let parents: Vec<usize> = self.nodes[id].parents.iter().copied().collect();
+        for pid in parents {
+            self.nodes[pid].children.remove(&id);
+        }
+        let children: Vec<usize> = self.nodes[id].children.iter().copied().collect();
+        for cid in children {
+            self.nodes[cid].parents.remove(&id);
+        }
+    }
+
+    fn prune(&mut self) {
+        for level in (1..self.depth).rev() {
+            let entries: Vec<(Vec<u8>, usize)> = self.strata[level]
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            for (k, id) in entries {
+                if self.nodes[id].children.is_empty() {
+                    let parents: Vec<usize> = self.nodes[id].parents.iter().copied().collect();
+                    for pid in parents {
+                        self.nodes[pid].children.remove(&id);
+                    }
+                    self.strata[level].remove(&k);
+                }
+            }
+        }
+    }
+
+    fn valid_policy_nodes(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for level in (0..=self.depth).rev() {
+            for &id in self.strata[level].values() {
+                if self.nodes[id].valid_policy == ANY_POLICY_OID_VAL {
+                    continue;
+                }
+                if self.nodes[id].parents.len() == 1
+                    && let Some(&pid) = self.nodes[id].parents.iter().next()
+                    && self.nodes[pid].valid_policy == ANY_POLICY_OID_VAL
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Validates certificate policies along `chain` per RFC 5280 / RFC 9618 (Go `policiesValid`).
+fn policies_valid(chain: &[Certificate], opts: &VerifyPolicyOptions) -> bool {
+    if chain.len() <= 1 {
+        return true;
+    }
+    let n = chain.len() - 1;
+    let mut pg: Option<PolicyGraph> = Some(PolicyGraph::new());
+    let mut inhibit_any_policy = if opts.inhibit_any_policy { 0 } else { n + 1 };
+    let mut explicit_policy = if opts.require_explicit_policy {
+        0
+    } else {
+        n + 1
+    };
+    let mut policy_mapping = if opts.inhibit_policy_mapping {
+        0
+    } else {
+        n + 1
+    };
+
+    let mut initial_user_policy_set: BTreeSet<Vec<u8>> =
+        opts.certificate_policies.iter().cloned().collect();
+    if initial_user_policy_set.is_empty() {
+        initial_user_policy_set.insert(ANY_POLICY_OID_VAL.to_vec());
+    }
+
+    for i in (0..n).rev() {
+        let cert = &chain[i];
+        let is_self_signed = cert.issuer_raw == cert.subject_raw;
+
+        if cert.policies.is_empty() {
+            pg = None;
+        }
+        if explicit_policy == 0 && pg.is_none() {
+            return false;
+        }
+
+        if let Some(graph) = pg.as_mut() {
+            graph.incr_depth();
+            let mut policies = BTreeSet::new();
+
+            for policy in &cert.policies {
+                policies.insert(policy.clone());
+                if policy.as_slice() == ANY_POLICY_OID_VAL {
+                    continue;
+                }
+                let mut parents = graph.parent_index.get(policy).cloned().unwrap_or_default();
+                if parents.is_empty()
+                    && let Some(&any_parent) = graph.strata[graph.depth - 1].get(ANY_POLICY_OID_VAL)
+                {
+                    parents.push(any_parent);
+                }
+                if !parents.is_empty() {
+                    graph.insert(policy.clone(), &parents);
+                }
+            }
+
+            if policies.contains(ANY_POLICY_OID_VAL)
+                && (inhibit_any_policy > 0 || (n - i < n && is_self_signed))
+            {
+                let mut missing: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+                let parent_ids: Vec<usize> =
+                    graph.strata[graph.depth - 1].values().copied().collect();
+                for pid in parent_ids {
+                    let expected = graph.nodes[pid].expected_policy_set.clone();
+                    for exp in expected {
+                        if !graph.strata[graph.depth].contains_key(&exp) {
+                            missing.entry(exp).or_default().push(pid);
+                        }
+                    }
+                }
+                for (oid_bytes, parents) in missing {
+                    graph.insert(oid_bytes, &parents);
+                }
+            }
+
+            graph.prune();
+
+            if i != 0 && !cert.policy_mappings.is_empty() {
+                let mut mappings: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+                for (issuer_dom, subject_dom) in &cert.policy_mappings {
+                    if policy_mapping > 0 {
+                        if issuer_dom.as_slice() == ANY_POLICY_OID_VAL
+                            || subject_dom.as_slice() == ANY_POLICY_OID_VAL
+                        {
+                            return false;
+                        }
+                        mappings
+                            .entry(issuer_dom.clone())
+                            .or_default()
+                            .push(subject_dom.clone());
+                    } else {
+                        graph.delete_leaf(issuer_dom);
+                    }
+                }
+                graph.prune();
+                for (issuer_pol, subject_pols) in mappings {
+                    if let Some(&matching) = graph.strata[graph.depth].get(&issuer_pol) {
+                        graph.nodes[matching].expected_policy_set = subject_pols;
+                    } else if let Some(&any_leaf) =
+                        graph.strata[graph.depth].get(ANY_POLICY_OID_VAL)
+                    {
+                        let new_id = graph.insert(issuer_pol, &[any_leaf]);
+                        graph.nodes[new_id].expected_policy_set = subject_pols;
+                    }
+                }
+            }
+        }
+
+        if i != 0 {
+            if !is_self_signed {
+                explicit_policy = explicit_policy.saturating_sub(1);
+                policy_mapping = policy_mapping.saturating_sub(1);
+                inhibit_any_policy = inhibit_any_policy.saturating_sub(1);
+            }
+            if let Some(req) = cert.require_explicit_policy {
+                explicit_policy = explicit_policy.min(req);
+            }
+            if let Some(inh_pm) = cert.inhibit_policy_mapping {
+                policy_mapping = policy_mapping.min(inh_pm);
+            }
+            if let Some(inh_ap) = cert.inhibit_any_policy {
+                inhibit_any_policy = inhibit_any_policy.min(inh_ap);
+            }
+        }
+    }
+
+    explicit_policy = explicit_policy.saturating_sub(1);
+    if chain[0].require_explicit_policy == Some(0) {
+        explicit_policy = 0;
+    }
+
+    let mut authority_constrained = BTreeSet::new();
+    if let Some(graph) = &pg {
+        for nid in graph.valid_policy_nodes() {
+            authority_constrained.insert(graph.nodes[nid].valid_policy.clone());
+        }
+        if let Some(&any_id) = graph.strata[graph.depth].get(ANY_POLICY_OID_VAL) {
+            authority_constrained.insert(graph.nodes[any_id].valid_policy.clone());
+        }
+    }
+
+    let mut user_constrained = authority_constrained.clone();
+    if initial_user_policy_set.len() != 1 || !initial_user_policy_set.contains(ANY_POLICY_OID_VAL) {
+        user_constrained.retain(|p| initial_user_policy_set.contains(p));
+        if authority_constrained.contains(ANY_POLICY_OID_VAL) {
+            for p in &initial_user_policy_set {
+                user_constrained.insert(p.clone());
+            }
+        }
+    }
+
+    !(explicit_policy == 0 && user_constrained.is_empty())
 }
 
 // ============================================================================
@@ -1018,17 +1676,82 @@ fn parse_sig_alg(tlv: DerTlv<'_>) -> Result<SignatureAlgorithm, VerifyError> {
     if tlv.tag != 0x30 {
         return Err(VerifyError::MalformedCertificate);
     }
-    let (oid_tlv, _) = read_tlv(tlv.value)?;
+    let (oid_tlv, rem) = read_tlv(tlv.value)?;
     if oid_tlv.tag != 0x06 {
         return Err(VerifyError::MalformedCertificate);
     }
     match oid_tlv.value {
         // 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
         [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02] => Ok(SignatureAlgorithm::EcdsaWithSha256),
+        // 1.2.840.10045.4.3.3 (ecdsa-with-SHA384)
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03] => Ok(SignatureAlgorithm::EcdsaWithSha384),
+        // 1.3.101.112 (id-Ed25519)
+        [0x2b, 0x65, 0x70] => Ok(SignatureAlgorithm::Ed25519),
         // 1.2.840.113549.1.1.11 (sha256WithRSAEncryption)
         [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b] => Ok(SignatureAlgorithm::RsaSha256),
+        // 1.2.840.113549.1.1.12 (sha384WithRSAEncryption)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c] => Ok(SignatureAlgorithm::RsaSha384),
+        // 1.2.840.113549.1.1.13 (sha512WithRSAEncryption)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d] => Ok(SignatureAlgorithm::RsaSha512),
+        // 1.2.840.113549.1.1.10 (id-RSASSA-PSS)
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a] => parse_rsassa_pss_params(rem),
         other => Ok(SignatureAlgorithm::Other(other.to_vec())),
     }
+}
+
+fn parse_rsassa_pss_params(rem: &[u8]) -> Result<SignatureAlgorithm, VerifyError> {
+    let (seq, tail) = read_tlv(rem)?;
+    if seq.tag != 0x30 || !tail.is_empty() {
+        return Err(VerifyError::MalformedCertificate);
+    }
+    let mut hash = PssHash::Sha256;
+    let mut salt_len: Option<usize> = None;
+    let mut cur = seq.value;
+    while !cur.is_empty() {
+        let (field, next) = read_tlv(cur)?;
+        cur = next;
+        match field.tag {
+            // [0] hashAlgorithm
+            0xA0 => {
+                let (alg_seq, _) = read_tlv(field.value)?;
+                if alg_seq.tag != 0x30 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let (h_oid, _) = read_tlv(alg_seq.value)?;
+                if h_oid.tag != 0x06 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                hash = match h_oid.value {
+                    [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01] => PssHash::Sha256,
+                    [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02] => PssHash::Sha384,
+                    [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03] => PssHash::Sha512,
+                    _ => {
+                        return Ok(SignatureAlgorithm::Other(vec![
+                            0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a,
+                        ]));
+                    }
+                };
+            }
+            // [2] saltLength
+            0xA2 => {
+                let (int_tlv, _) = read_tlv(field.value)?;
+                if int_tlv.tag != 0x02 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                salt_len = Some(parse_non_negative_asn1_int(int_tlv.value)?);
+            }
+            _ => {}
+        }
+    }
+    let expected_salt = match hash {
+        PssHash::Sha256 => 32,
+        PssHash::Sha384 => 48,
+        PssHash::Sha512 => 64,
+    };
+    Ok(SignatureAlgorithm::RsaPss {
+        hash,
+        salt_len: salt_len.unwrap_or(expected_salt),
+    })
 }
 
 fn parse_spki(tlv: DerTlv<'_>) -> Result<PublicKey, VerifyError> {
@@ -1040,20 +1763,38 @@ fn parse_spki(tlv: DerTlv<'_>) -> Result<PublicKey, VerifyError> {
     if alg_seq.tag != 0x30 || bitstr.tag != 0x03 || !tail.is_empty() || bitstr.value.is_empty() {
         return Err(VerifyError::MalformedCertificate);
     }
+    if bitstr.value[0] != 0 {
+        return Err(VerifyError::MalformedCertificate);
+    }
     let key_bytes = &bitstr.value[1..];
     let (oid_tlv, alg_rest) = read_tlv(alg_seq.value)?;
     if oid_tlv.tag != 0x06 {
         return Err(VerifyError::MalformedCertificate);
     }
-    // 1.2.840.10045.2.1 (id-ecPublicKey) + 1.2.840.10045.3.1.7 (prime256v1)
+    // 1.2.840.10045.2.1 (id-ecPublicKey)
     if oid_tlv.value == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
         && let Ok((curve_oid, _)) = read_tlv(alg_rest)
         && curve_oid.tag == 0x06
-        && curve_oid.value == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
     {
-        return Ok(PublicKey::EcP256 {
-            uncompressed: key_bytes.to_vec(),
-        });
+        // 1.2.840.10045.3.1.7 (prime256v1)
+        if curve_oid.value == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
+            return Ok(PublicKey::EcP256 {
+                uncompressed: key_bytes.to_vec(),
+            });
+        }
+        // 1.3.132.0.34 (secp384r1)
+        if curve_oid.value == [0x2b, 0x81, 0x04, 0x00, 0x22] {
+            return Ok(PublicKey::EcP384 {
+                uncompressed: key_bytes.to_vec(),
+            });
+        }
+    }
+    // 1.3.101.112 (id-Ed25519)
+    if oid_tlv.value == [0x2b, 0x65, 0x70] {
+        let key: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| VerifyError::MalformedCertificate)?;
+        return Ok(PublicKey::Ed25519 { key });
     }
     // 1.2.840.113549.1.1.1 (rsaEncryption)
     if oid_tlv.value == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01] {
@@ -1090,10 +1831,16 @@ fn parse_validity(tlv: DerTlv<'_>) -> Result<(i64, i64), VerifyError> {
 }
 
 fn parse_asn1_time(tlv: DerTlv<'_>) -> Result<i64, VerifyError> {
+    if !tlv.value.is_ascii() {
+        return Err(VerifyError::MalformedCertificate);
+    }
     let s = std::str::from_utf8(tlv.value).map_err(|_| VerifyError::MalformedCertificate)?;
     let (year, rest) = match tlv.tag {
         // UTCTime: YYMMDDHHMMSSZ
-        0x17 if s.len() >= 13 && s.ends_with('Z') => {
+        0x17 if s.len() == 13 && s.ends_with('Z') => {
+            if !s.as_bytes()[..12].iter().all(u8::is_ascii_digit) {
+                return Err(VerifyError::MalformedCertificate);
+            }
             let yy: i64 = s[0..2]
                 .parse()
                 .map_err(|_| VerifyError::MalformedCertificate)?;
@@ -1101,7 +1848,10 @@ fn parse_asn1_time(tlv: DerTlv<'_>) -> Result<i64, VerifyError> {
             (yr, &s[2..12])
         }
         // GeneralizedTime: YYYYMMDDHHMMSSZ
-        0x18 if s.len() >= 15 && s.ends_with('Z') => {
+        0x18 if s.len() == 15 && s.ends_with('Z') => {
+            if !s.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
+                return Err(VerifyError::MalformedCertificate);
+            }
             let yr: i64 = s[0..4]
                 .parse()
                 .map_err(|_| VerifyError::MalformedCertificate)?;
@@ -1124,7 +1874,12 @@ fn parse_asn1_time(tlv: DerTlv<'_>) -> Result<i64, VerifyError> {
     let sec: i64 = rest[8..10]
         .parse()
         .map_err(|_| VerifyError::MalformedCertificate)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
         return Err(VerifyError::MalformedCertificate);
     }
     Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
@@ -1158,96 +1913,357 @@ fn extract_cn_from_name(mut name_seq: &[u8]) -> Option<String> {
     None
 }
 
-fn parse_extension(
-    ext_bytes: &[u8],
-    is_ca: &mut bool,
-    has_basic_constraints: &mut bool,
-    max_path_len: &mut Option<usize>,
-    key_usage_cert_sign: &mut Option<bool>,
-    ekus: &mut Vec<ExtKeyUsage>,
-    sans: &mut Vec<SanEntry>,
-) -> Result<(), VerifyError> {
+#[derive(Default)]
+struct ParsedExtensionsState {
+    is_ca: bool,
+    has_basic_constraints: bool,
+    max_path_len: Option<usize>,
+    key_usage_cert_sign: Option<bool>,
+    ekus: Vec<ExtKeyUsage>,
+    sans: Vec<SanEntry>,
+    san_ext_raw: Option<Vec<u8>>,
+    has_name_constraints: bool,
+    name_constraints: NameConstraints,
+    policies: Vec<Vec<u8>>,
+    policy_mappings: Vec<(Vec<u8>, Vec<u8>)>,
+    require_explicit_policy: Option<usize>,
+    inhibit_policy_mapping: Option<usize>,
+    inhibit_any_policy: Option<usize>,
+    unhandled_critical_extensions: Vec<Vec<u8>>,
+}
+
+fn parse_non_negative_asn1_int(bytes: &[u8]) -> Result<usize, VerifyError> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(VerifyError::MalformedCertificate);
+    }
+    if bytes.len() > 1 && bytes[0] == 0 && (bytes[1] & 0x80) == 0 {
+        return Err(VerifyError::MalformedCertificate);
+    }
+    let trimmed = if bytes.len() > 1 && bytes[0] == 0 {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if trimmed.len() > 8 {
+        return Err(VerifyError::MalformedCertificate);
+    }
+    let mut val = 0u64;
+    for &b in trimmed {
+        val = (val << 8) | u64::from(b);
+    }
+    if val > i64::MAX as u64 {
+        return Err(VerifyError::MalformedCertificate);
+    }
+    usize::try_from(val).map_err(|_| VerifyError::MalformedCertificate)
+}
+
+fn is_valid_ip_mask(mask: &[u8]) -> bool {
+    let mut saw_zero = false;
+    for &b in mask {
+        for bit in (0..8).rev() {
+            let one = ((b >> bit) & 1) == 1;
+            if saw_zero && one {
+                return false;
+            }
+            if !one {
+                saw_zero = true;
+            }
+        }
+    }
+    true
+}
+
+fn parse_name_constraint_subtrees(
+    subtrees_bytes: &[u8],
+    dns_out: &mut Vec<String>,
+    ips_out: &mut Vec<(IpAddr, IpAddr)>,
+    uris_out: &mut Vec<String>,
+    emails_out: &mut Vec<String>,
+) -> Result<bool, VerifyError> {
+    let mut cur = subtrees_bytes;
+    let mut unhandled = false;
+    while !cur.is_empty() {
+        let (subtree, next) = read_tlv(cur)?;
+        cur = next;
+        if subtree.tag != 0x30 {
+            return Err(VerifyError::MalformedCertificate);
+        }
+        let (base, _) = read_tlv(subtree.value)?;
+        match base.tag {
+            // rfc822Name [1]
+            0x81 => {
+                if !base.value.is_ascii() {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let s = std::str::from_utf8(base.value)
+                    .map_err(|_| VerifyError::MalformedCertificate)?;
+                emails_out.push(s.to_owned());
+            }
+            // dNSName [2]
+            0x82 => {
+                if !base.value.is_ascii() {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let s = std::str::from_utf8(base.value)
+                    .map_err(|_| VerifyError::MalformedCertificate)?;
+                dns_out.push(s.to_owned());
+            }
+            // uniformResourceIdentifier [6]
+            0x86 => {
+                if !base.value.is_ascii() {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let s = std::str::from_utf8(base.value)
+                    .map_err(|_| VerifyError::MalformedCertificate)?;
+                uris_out.push(s.to_owned());
+            }
+            // iPAddress [7]
+            0x87 => {
+                if base.value.len() == 8 {
+                    let ip: [u8; 4] = base.value[..4].try_into().unwrap();
+                    let mask: [u8; 4] = base.value[4..8].try_into().unwrap();
+                    if !is_valid_ip_mask(&mask) {
+                        return Err(VerifyError::MalformedCertificate);
+                    }
+                    ips_out.push((IpAddr::from(ip), IpAddr::from(mask)));
+                } else if base.value.len() == 32 {
+                    let ip: [u8; 16] = base.value[..16].try_into().unwrap();
+                    let mask: [u8; 16] = base.value[16..32].try_into().unwrap();
+                    if !is_valid_ip_mask(&mask) {
+                        return Err(VerifyError::MalformedCertificate);
+                    }
+                    ips_out.push((IpAddr::from(ip), IpAddr::from(mask)));
+                } else {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+            }
+            _ => {
+                unhandled = true;
+            }
+        }
+    }
+    Ok(unhandled)
+}
+
+fn parse_extension(ext_bytes: &[u8], st: &mut ParsedExtensionsState) -> Result<(), VerifyError> {
     let (oid_tlv, mut rem) = read_tlv(ext_bytes)?;
     if oid_tlv.tag != 0x06 {
         return Err(VerifyError::MalformedCertificate);
     }
+    let mut critical = false;
     if let Ok((crit_tlv, next)) = read_tlv(rem)
         && crit_tlv.tag == 0x01
     {
+        if crit_tlv.value.len() != 1 {
+            return Err(VerifyError::MalformedCertificate);
+        }
+        critical = crit_tlv.value[0] != 0;
         rem = next;
     }
     let (oct_tlv, tail) = read_tlv(rem)?;
     if oct_tlv.tag != 0x04 || !tail.is_empty() {
         return Err(VerifyError::MalformedCertificate);
     }
+
+    let mut unhandled = false;
     match oid_tlv.value {
         // BasicConstraints 2.5.29.19
         [0x55, 0x1d, 0x13] => {
-            *has_basic_constraints = true;
-            let (bc_seq, _) = read_tlv(oct_tlv.value)?;
-            if bc_seq.tag != 0x30 {
+            st.has_basic_constraints = true;
+            let (bc_seq, bc_tail) = read_tlv(oct_tlv.value)?;
+            if bc_seq.tag != 0x30 || !bc_tail.is_empty() {
                 return Err(VerifyError::MalformedCertificate);
             }
             let mut bcur = bc_seq.value;
             if let Ok((ca_tlv, next)) = read_tlv(bcur)
                 && ca_tlv.tag == 0x01
             {
-                *is_ca = ca_tlv.value.first().is_some_and(|&b| b != 0);
+                st.is_ca = ca_tlv.value.first().is_some_and(|&b| b != 0);
                 bcur = next;
             }
-            if let Ok((plen_tlv, _)) = read_tlv(bcur)
-                && plen_tlv.tag == 0x02
-            {
-                let mut plen = 0usize;
-                for &b in plen_tlv.value {
-                    plen = (plen << 8) | usize::from(b);
+            if !bcur.is_empty() {
+                let (plen_tlv, plen_tail) = read_tlv(bcur)?;
+                if plen_tlv.tag != 0x02 || !plen_tail.is_empty() {
+                    return Err(VerifyError::MalformedCertificate);
                 }
-                *max_path_len = Some(plen);
+                st.max_path_len = Some(parse_non_negative_asn1_int(plen_tlv.value)?);
             }
         }
         // KeyUsage 2.5.29.15
         [0x55, 0x1d, 0x0f] => {
-            let (ku_bs, _) = read_tlv(oct_tlv.value)?;
-            if ku_bs.tag == 0x03 && ku_bs.value.len() >= 2 {
+            let (ku_bs, ku_tail) = read_tlv(oct_tlv.value)?;
+            if ku_bs.tag != 0x03 || !ku_tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            if ku_bs.value.len() >= 2 {
                 // keyCertSign is bit 5 (0x04 in first byte)
-                *key_usage_cert_sign = Some((ku_bs.value[1] & 0x04) != 0);
+                st.key_usage_cert_sign = Some((ku_bs.value[1] & 0x04) != 0);
             }
         }
         // SubjectAltName 2.5.29.17
         [0x55, 0x1d, 0x11] => {
-            let (san_seq, _) = read_tlv(oct_tlv.value)?;
-            if san_seq.tag != 0x30 {
+            st.san_ext_raw = Some(oct_tlv.value.to_vec());
+            let (san_seq, san_tail) = read_tlv(oct_tlv.value)?;
+            if san_seq.tag != 0x30 || !san_tail.is_empty() {
                 return Err(VerifyError::MalformedCertificate);
             }
             let mut scur = san_seq.value;
+            let before = st.sans.len();
             while !scur.is_empty() {
                 let (gn, next) = read_tlv(scur)?;
                 scur = next;
                 match gn.tag {
+                    // rfc822Name [1]
+                    0x81 => {
+                        if let Ok(s) = std::str::from_utf8(gn.value) {
+                            st.sans.push(SanEntry::Email(s.to_owned()));
+                        }
+                    }
                     // dNSName [2]
                     0x82 => {
                         if let Ok(s) = std::str::from_utf8(gn.value) {
-                            sans.push(SanEntry::Dns(s.to_owned()));
+                            st.sans.push(SanEntry::Dns(s.to_owned()));
+                        }
+                    }
+                    // uniformResourceIdentifier [6]
+                    0x86 => {
+                        if let Ok(s) = std::str::from_utf8(gn.value) {
+                            st.sans.push(SanEntry::Uri(s.to_owned()));
                         }
                     }
                     // iPAddress [7]
                     0x87 => {
                         if gn.value.len() == 4 {
                             let b: [u8; 4] = gn.value.try_into().unwrap();
-                            sans.push(SanEntry::Ip(IpAddr::from(b)));
+                            st.sans.push(SanEntry::Ip(IpAddr::from(b)));
                         } else if gn.value.len() == 16 {
                             let b: [u8; 16] = gn.value.try_into().unwrap();
-                            sans.push(SanEntry::Ip(IpAddr::from(b)));
+                            st.sans.push(SanEntry::Ip(IpAddr::from(b)));
+                        } else {
+                            return Err(VerifyError::MalformedCertificate);
                         }
                     }
                     _ => {}
                 }
             }
+            if st.sans.len() == before {
+                unhandled = true;
+            }
+        }
+        // NameConstraints 2.5.29.30
+        [0x55, 0x1d, 0x1e] => {
+            st.has_name_constraints = true;
+            let (nc_seq, nc_tail) = read_tlv(oct_tlv.value)?;
+            if nc_seq.tag != 0x30 || !nc_tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            let mut ncur = nc_seq.value;
+            while !ncur.is_empty() {
+                let (sub, next) = read_tlv(ncur)?;
+                ncur = next;
+                match sub.tag {
+                    0xA0 => {
+                        if parse_name_constraint_subtrees(
+                            sub.value,
+                            &mut st.name_constraints.permitted_dns,
+                            &mut st.name_constraints.permitted_ips,
+                            &mut st.name_constraints.permitted_uris,
+                            &mut st.name_constraints.permitted_emails,
+                        )? {
+                            unhandled = true;
+                        }
+                    }
+                    0xA1 => {
+                        if parse_name_constraint_subtrees(
+                            sub.value,
+                            &mut st.name_constraints.excluded_dns,
+                            &mut st.name_constraints.excluded_ips,
+                            &mut st.name_constraints.excluded_uris,
+                            &mut st.name_constraints.excluded_emails,
+                        )? {
+                            unhandled = true;
+                        }
+                    }
+                    _ => return Err(VerifyError::MalformedCertificate),
+                }
+            }
+        }
+        // CertificatePolicies 2.5.29.32
+        [0x55, 0x1d, 0x20] => {
+            let (pol_seq, pol_tail) = read_tlv(oct_tlv.value)?;
+            if pol_seq.tag != 0x30 || !pol_tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            let mut pcur = pol_seq.value;
+            while !pcur.is_empty() {
+                let (pi, next) = read_tlv(pcur)?;
+                pcur = next;
+                if pi.tag != 0x30 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let (oid_tlv, _) = read_tlv(pi.value)?;
+                if oid_tlv.tag != 0x06 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                st.policies.push(oid_tlv.value.to_vec());
+            }
+        }
+        // PolicyMappings 2.5.29.33
+        [0x55, 0x1d, 0x21] => {
+            let (pm_seq, pm_tail) = read_tlv(oct_tlv.value)?;
+            if pm_seq.tag != 0x30 || !pm_tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            let mut pcur = pm_seq.value;
+            while !pcur.is_empty() {
+                let (pair, next) = read_tlv(pcur)?;
+                pcur = next;
+                if pair.tag != 0x30 {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                let (issuer_oid, rem2) = read_tlv(pair.value)?;
+                let (subj_oid, rem3) = read_tlv(rem2)?;
+                if issuer_oid.tag != 0x06 || subj_oid.tag != 0x06 || !rem3.is_empty() {
+                    return Err(VerifyError::MalformedCertificate);
+                }
+                st.policy_mappings
+                    .push((issuer_oid.value.to_vec(), subj_oid.value.to_vec()));
+            }
+        }
+        // PolicyConstraints 2.5.29.36
+        [0x55, 0x1d, 0x24] => {
+            let (pc_seq, pc_tail) = read_tlv(oct_tlv.value)?;
+            if pc_seq.tag != 0x30 || !pc_tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            let mut pcur = pc_seq.value;
+            while !pcur.is_empty() {
+                let (field, next) = read_tlv(pcur)?;
+                pcur = next;
+                match field.tag {
+                    0x80 => {
+                        st.require_explicit_policy =
+                            Some(parse_non_negative_asn1_int(field.value)?);
+                    }
+                    0x81 => {
+                        st.inhibit_policy_mapping = Some(parse_non_negative_asn1_int(field.value)?);
+                    }
+                    _ => return Err(VerifyError::MalformedCertificate),
+                }
+            }
+        }
+        // InhibitAnyPolicy 2.5.29.54
+        [0x55, 0x1d, 0x36] => {
+            let (int_tlv, tail) = read_tlv(oct_tlv.value)?;
+            if int_tlv.tag != 0x02 || !tail.is_empty() {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            st.inhibit_any_policy = Some(parse_non_negative_asn1_int(int_tlv.value)?);
         }
         // ExtKeyUsage 2.5.29.37
         [0x55, 0x1d, 0x25] => {
-            let (eku_seq, _) = read_tlv(oct_tlv.value)?;
-            if eku_seq.tag != 0x30 {
+            let (eku_seq, eku_tail) = read_tlv(oct_tlv.value)?;
+            if eku_seq.tag != 0x30 || !eku_tail.is_empty() {
                 return Err(VerifyError::MalformedCertificate);
             }
             let mut ecur = eku_seq.value;
@@ -1255,11 +2271,31 @@ fn parse_extension(
                 let (oid, next) = read_tlv(ecur)?;
                 ecur = next;
                 if oid.tag == 0x06 {
-                    ekus.push(ExtKeyUsage::from_oid_bytes(oid.value));
+                    st.ekus.push(ExtKeyUsage::from_oid_bytes(oid.value));
                 }
             }
         }
-        _ => {}
+        // SubjectKeyIdentifier 2.5.29.14 (RFC 5280 §4.2.1.2: MUST be non-critical)
+        [0x55, 0x1d, 0x0e] => {
+            if critical {
+                unhandled = true;
+            }
+        }
+        // CRLDistributionPoints 2.5.29.31 & AuthorityKeyIdentifier 2.5.29.35
+        [0x55, 0x1d, 0x1f] | [0x55, 0x1d, 0x23] => {}
+        // AuthorityInfoAccess 1.3.6.1.5.5.7.1.1 (MUST be non-critical)
+        [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01] => {
+            if critical {
+                unhandled = true;
+            }
+        }
+        _ => {
+            unhandled = true;
+        }
+    }
+    if critical && unhandled {
+        st.unhandled_critical_extensions
+            .push(oid_tlv.value.to_vec());
     }
     Ok(())
 }
@@ -1472,8 +2508,15 @@ fn encode_tbs(params: &CertBuilderParams, pubkey: &[u8; 65]) -> Vec<u8> {
     // SAN (2.5.29.17)
     if !params.san_dns.is_empty() {
         let mut san_body = Vec::new();
-        for dns in &params.san_dns {
-            san_body.extend_from_slice(&der_tlv(0x82, dns.as_bytes()));
+        for entry in &params.san_dns {
+            if let Ok(ip) = entry.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => san_body.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+                    IpAddr::V6(v6) => san_body.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+                }
+            } else {
+                san_body.extend_from_slice(&der_tlv(0x82, entry.as_bytes()));
+            }
         }
         let san_val = der_tlv(0x04, &der_tlv(0x30, &san_body));
         let mut san_ext = der_tlv(0x06, &[0x55, 0x1d, 0x11]);
@@ -1495,4 +2538,218 @@ fn encode_tbs(params: &CertBuilderParams, pubkey: &[u8; 65]) -> Vec<u8> {
 
     body.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &exts)));
     der_tlv(0x30, &body)
+}
+
+/// Key type used by [`build_custom_test_cert`].
+#[derive(Clone)]
+pub enum TestCertKey {
+    EcP256([u8; 32]),
+    EcP384([u8; 48]),
+    Ed25519([u8; 32]),
+}
+
+/// Raw X.509 extension specification for [`build_custom_test_cert`].
+#[derive(Clone)]
+pub struct RawExtensionSpec {
+    pub oid_der: Vec<u8>,
+    pub critical: bool,
+    pub value_der: Vec<u8>,
+}
+
+/// Parameters for [`build_custom_test_cert`].
+pub struct CustomCertBuilderParams {
+    pub subject_cn: String,
+    pub issuer_cn: String,
+    pub serial: u64,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub is_ca: bool,
+    pub max_path_len: Option<usize>,
+    pub sans: Vec<SanEntry>,
+    pub ekus: Vec<ExtKeyUsage>,
+    pub subject_key: TestCertKey,
+    pub issuer_key: TestCertKey,
+    pub extra_extensions: Vec<RawExtensionSpec>,
+}
+
+/// Builds and signs a DER-encoded X.509 v3 certificate supporting P-256, P-384, Ed25519, and custom extensions.
+#[must_use]
+pub fn build_custom_test_cert(params: &CustomCertBuilderParams) -> Certificate {
+    let mut body = Vec::new();
+    body.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[2])));
+
+    let serial_bytes = params.serial.to_be_bytes();
+    let first_nz = serial_bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    let mut s_slice = serial_bytes[first_nz..].to_vec();
+    if s_slice[0] & 0x80 != 0 {
+        s_slice.insert(0, 0);
+    }
+    body.extend_from_slice(&der_tlv(0x02, &s_slice));
+
+    let alg_id: Vec<u8> = match &params.issuer_key {
+        TestCertKey::EcP256(_) => vec![
+            0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+        ],
+        TestCertKey::EcP384(_) => vec![
+            0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03,
+        ],
+        TestCertKey::Ed25519(_) => vec![0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70],
+    };
+    body.extend_from_slice(&alg_id);
+    body.extend_from_slice(&encode_cn_name(&params.issuer_cn));
+    let mut val_body = format_generalized_time(params.not_before);
+    val_body.extend_from_slice(&format_generalized_time(params.not_after));
+    body.extend_from_slice(&der_tlv(0x30, &val_body));
+    body.extend_from_slice(&encode_cn_name(&params.subject_cn));
+
+    let spki = match &params.subject_key {
+        TestCertKey::EcP256(s) => {
+            let pk = p256_public_key_from_scalar(s).expect("valid P-256 scalar");
+            let mut bs = vec![0x00];
+            bs.extend_from_slice(&pk);
+            let mut spki_body = vec![
+                0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+                0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ];
+            spki_body.extend_from_slice(&der_tlv(0x03, &bs));
+            der_tlv(0x30, &spki_body)
+        }
+        TestCertKey::EcP384(s) => {
+            let pk = p384_public_key_from_scalar(s).expect("valid P-384 scalar");
+            let mut bs = vec![0x00];
+            bs.extend_from_slice(&pk);
+            let mut spki_body = vec![
+                0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+                0x81, 0x04, 0x00, 0x22,
+            ];
+            spki_body.extend_from_slice(&der_tlv(0x03, &bs));
+            der_tlv(0x30, &spki_body)
+        }
+        TestCertKey::Ed25519(seed) => {
+            let pk = ed25519_public_key_from_seed(seed);
+            let mut bs = vec![0x00];
+            bs.extend_from_slice(&pk);
+            let mut spki_body = vec![0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+            spki_body.extend_from_slice(&der_tlv(0x03, &bs));
+            der_tlv(0x30, &spki_body)
+        }
+    };
+    body.extend_from_slice(&spki);
+
+    let mut exts = Vec::new();
+    let mut bc_body = Vec::new();
+    if params.is_ca {
+        bc_body.extend_from_slice(&der_tlv(0x01, &[0xff]));
+        if let Some(plen) = params.max_path_len {
+            bc_body.extend_from_slice(&der_tlv(0x02, &[plen as u8]));
+        }
+    }
+    let mut bc_ext = der_tlv(0x06, &[0x55, 0x1d, 0x13]);
+    bc_ext.extend_from_slice(&der_tlv(0x01, &[0xff]));
+    bc_ext.extend_from_slice(&der_tlv(0x04, &der_tlv(0x30, &bc_body)));
+    exts.extend_from_slice(&der_tlv(0x30, &bc_ext));
+
+    let ku_byte = if params.is_ca { 0x06u8 } else { 0x80u8 };
+    let mut ku_ext = der_tlv(0x06, &[0x55, 0x1d, 0x0f]);
+    ku_ext.extend_from_slice(&der_tlv(0x04, &der_tlv(0x03, &[0x01, ku_byte])));
+    exts.extend_from_slice(&der_tlv(0x30, &ku_ext));
+
+    if !params.sans.is_empty() {
+        let mut san_body = Vec::new();
+        for san in &params.sans {
+            match san {
+                SanEntry::Email(s) => san_body.extend_from_slice(&der_tlv(0x81, s.as_bytes())),
+                SanEntry::Dns(s) => san_body.extend_from_slice(&der_tlv(0x82, s.as_bytes())),
+                SanEntry::Uri(s) => san_body.extend_from_slice(&der_tlv(0x86, s.as_bytes())),
+                SanEntry::Ip(IpAddr::V4(v4)) => {
+                    san_body.extend_from_slice(&der_tlv(0x87, &v4.octets()));
+                }
+                SanEntry::Ip(IpAddr::V6(v6)) => {
+                    san_body.extend_from_slice(&der_tlv(0x87, &v6.octets()));
+                }
+            }
+        }
+        let mut san_ext = der_tlv(0x06, &[0x55, 0x1d, 0x11]);
+        san_ext.extend_from_slice(&der_tlv(0x04, &der_tlv(0x30, &san_body)));
+        exts.extend_from_slice(&der_tlv(0x30, &san_ext));
+    }
+
+    if !params.ekus.is_empty() {
+        let mut eku_body = Vec::new();
+        for eku in &params.ekus {
+            eku_body.extend_from_slice(&der_tlv(0x06, &eku.to_oid_bytes()));
+        }
+        let mut eku_ext = der_tlv(0x06, &[0x55, 0x1d, 0x25]);
+        eku_ext.extend_from_slice(&der_tlv(0x04, &der_tlv(0x30, &eku_body)));
+        exts.extend_from_slice(&der_tlv(0x30, &eku_ext));
+    }
+
+    for extra in &params.extra_extensions {
+        let mut ext_seq = der_tlv(0x06, &extra.oid_der);
+        if extra.critical {
+            ext_seq.extend_from_slice(&der_tlv(0x01, &[0xff]));
+        }
+        ext_seq.extend_from_slice(&der_tlv(0x04, &extra.value_der));
+        exts.extend_from_slice(&der_tlv(0x30, &ext_seq));
+    }
+
+    body.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x30, &exts)));
+    let tbs = der_tlv(0x30, &body);
+
+    let sig = match &params.issuer_key {
+        TestCertKey::EcP256(s) => ecdsa_p256_sha256_sign(s, &tbs).expect("P-256 sign"),
+        TestCertKey::EcP384(s) => ecdsa_p384_sha384_sign(s, &tbs).expect("P-384 sign"),
+        TestCertKey::Ed25519(seed) => ed25519_sign(seed, &tbs).to_vec(),
+    };
+    let mut sig_bs = Vec::with_capacity(sig.len() + 1);
+    sig_bs.push(0x00);
+    sig_bs.extend_from_slice(&sig);
+    let sig_tlv = der_tlv(0x03, &sig_bs);
+
+    let mut outer_body = Vec::with_capacity(tbs.len() + alg_id.len() + sig_tlv.len());
+    outer_body.extend_from_slice(&tbs);
+    outer_body.extend_from_slice(&alg_id);
+    outer_body.extend_from_slice(&sig_tlv);
+    let full_der = der_tlv(0x30, &outer_body);
+    Certificate::from_der(&full_der).expect("custom X.509 certificate parses")
+}
+
+/// Encodes `der` as a standard PEM `CERTIFICATE` block.
+#[must_use]
+pub fn der_to_pem_cert(der: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            B64[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
 }

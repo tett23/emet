@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1403,4 +1404,95 @@ fn adr0007_a3_nist_bogo_and_x509_limbo_conformance_tests_pass() {
     )
     .expect_err("expired cert must fail");
     assert_eq!(expired_err, VerifyError::Expired);
+
+    // 5. Integrated BoGo shim + x509-limbo corpus fixtures (ADR 0013)
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bogo_cfg = fs::read_to_string(repo_root.join("tests/fixtures/bogo_config.json"))
+        .expect("read bogo_config.json");
+    let bogo_json = emet::json::parse_json(&bogo_cfg).expect("parse bogo_config.json");
+    assert!(bogo_json.get("DisabledTests").is_some());
+    let shim_out = Command::new(env!("CARGO_BIN_EXE_emet-bogo-shim"))
+        .arg("-is-handshaker-supported")
+        .output()
+        .expect("run emet-bogo-shim");
+    assert!(shim_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&shim_out.stdout).trim(), "No");
+
+    let limbo_raw = fs::read_to_string(repo_root.join("tests/fixtures/limbo_corpus.json"))
+        .expect("read limbo_corpus.json");
+    let limbo_json = emet::json::parse_json(&limbo_raw).expect("parse limbo_corpus.json");
+    let limbo_cases = limbo_json
+        .get("testcases")
+        .and_then(|v| v.as_array())
+        .expect("limbo testcases");
+    assert!(limbo_cases.len() >= 15);
+    for tc in limbo_cases {
+        let id = tc.get("id").and_then(|v| v.as_str()).unwrap();
+        let expected = tc.get("expected_result").and_then(|v| v.as_str()).unwrap();
+        let mut tc_roots = CertPool::new();
+        if let Some(arr) = tc.get("trusted_certs").and_then(|v| v.as_array()) {
+            for r in arr {
+                tc_roots.add_pem(r.as_str().unwrap());
+            }
+        }
+        let mut tc_inters = Vec::new();
+        if let Some(arr) = tc.get("untrusted_intermediates").and_then(|v| v.as_array()) {
+            for i in arr {
+                if let Ok(list) = emet::runtime::x509::Certificate::from_pem(i.as_str().unwrap()) {
+                    tc_inters.extend(list);
+                }
+            }
+        }
+        let peer_pem = tc.get("peer_certificate").and_then(|v| v.as_str()).unwrap();
+        let peer = emet::runtime::x509::Certificate::from_pem(peer_pem)
+            .expect("limbo peer pem")
+            .into_iter()
+            .next()
+            .expect("one peer cert");
+        let dns_name = tc
+            .get("expected_peer_name")
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str());
+        let check_time = tc
+            .get("validation_time_unix")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(now);
+        let policies: Vec<Vec<u8>> = tc
+            .get("certificate_policies")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| {
+                        let s = x.as_str().unwrap();
+                        (0..s.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let res = emet::runtime::x509::verify_certificate_with_policies(
+            &peer,
+            &VerifyOptions {
+                roots: &tc_roots,
+                intermediates: &tc_inters,
+                dns_name,
+                current_time_secs: check_time,
+                key_usages: &[ExtKeyUsage::ServerAuth],
+                distrusted_spki_hashes: &[],
+            },
+            &emet::runtime::x509::VerifyPolicyOptions {
+                certificate_policies: policies,
+                inhibit_policy_mapping: false,
+                require_explicit_policy: false,
+                inhibit_any_policy: false,
+            },
+        );
+        match expected {
+            "SUCCESS" => assert!(res.is_ok(), "limbo {id} failed: {res:?}"),
+            "FAILURE" => assert!(res.is_err(), "limbo {id} unexpectedly passed"),
+            other => panic!("unexpected expected_result {other}"),
+        }
+    }
 }
