@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::runtime::crypto::{
     Sha256, ecdsa_p256_sha256_sign, ecdsa_p256_sha256_verify, p256_public_key_from_scalar,
@@ -488,8 +488,8 @@ impl CertPool {
         #[cfg(target_os = "macos")]
         {
             let mac_files = [
-                Path::new("/etc/ssl/cert.pem").to_path_buf(),
-                Path::new("/private/etc/ssl/cert.pem").to_path_buf(),
+                PathBuf::from("/etc/ssl/cert.pem"),
+                PathBuf::from("/private/etc/ssl/cert.pem"),
             ];
             Self::load_linux_roots_from_paths(&mac_files, &[])
         }
