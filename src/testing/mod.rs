@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 pub use doc::{
     DoctestCase, extract_doctests_from_cst, extract_doctests_from_source, format_doctest_failure,
-    format_structured_diff,
+    format_structured_diff, source_to_cst,
 };
 pub use emet_bridge::{EmetTestRunOutcome, run_emet_tests};
 pub use exhaustive::{

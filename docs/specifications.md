@@ -108,8 +108,8 @@
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
-- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、および並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
-`lean-toolchain`（`leanprover/lean4:v4.7.0`）および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
+- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、および並列テストスケジューラとタイムアウトおよび状態機械出力照合の安全性仕様（`formal/TestScheduler.tla`、`formal/TestTimeoutAndModel.tla`、[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
+`lean-toolchain`（`leanprover/lean4:v4.7.0`）、`rust-toolchain.toml`（`1.100.0`、`rustfmt` および `clippy` 固定）、および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg`、`formal/TestTimeoutAndModel.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
 夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
 
 ## 診断コードと CLI
@@ -156,11 +156,12 @@
 - **統合モジュール構成と `TestTree`**：`Test`（`TestTree`, `WithResource`, `After`）、`Test.Assert`（基本表明）、`Test.Spec`（`describe`, `it`, `before`, `around`）、`Test.Prop`（統合シュリンク型 `Gen`, `Range`）、`Test.Prop.Exhaustive`（サイズ階層列 `tiers` による網羅検証）、`Test.Prop.StateMachine`（順次および並列状態機械検証）、`Test.Golden`（バイナリ比較、`--accept`, `--no-create`, `--size-cutoff`, `--delete-output`）、および `Test.Doc`（`-- >>>` と `:{`/`:}`）を共通の `TestTree` 中間表現へ正規化する。
 - **エフェクト許容規則（案 A＋サンドボックス）**：`it`, `prop`, `exhaustive` 等の標準テストには `<Fail, Rand, Trace>` のみを許可し、ファイルや時計が必要な場合はランナー提供の決定論的サンドボックスハンドラ（仮想 FS や仮想時計）内で並列安全に実行する。
 純粋テスト区分（`PureDeterministic`）の `GoldenString`、`GoldenStringDiff`、および `DocFile` からホストファイルシステムへの直接アクセスは禁止し、実ホスト OS リソースに触れるテストは専用の結合 API（`itHost`, `goldenVsFile` 等）へ型レベルで分離する（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
-- **`doctest` のわかりやすい診断**：`peg-hs` CST から抽出した位置情報を用い、失敗時は対象ファイル名、コメント行番号、周辺コード抜粋、`-- >>>` 入力式、期待出力、実測出力、および構造化差分を明瞭に表示する。
+- **`doctest` のわかりやすい診断**：`peg-hs` 互換 CST 経路（`extract_doctests_from_cst`）から抽出した位置情報を用い、失敗時は対象ファイル名、コメント行番号、周辺コード抜粋、`-- >>>` 入力式、期待出力、実測出力、および構造化差分を明瞭に表示する（[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）。
+- **並列状態機械の出力照合と実タイムアウト強制**：`check_state_machine_parallel` の線形化探索ではコマンド成否だけでなく戻り値 `O` と参照モデル期待出力の一致を照合し、`timeout_ms` 設定時は別スレッド実行と壁時計期限監視（`recv_timeout`）および協調キャンセル通知によって不応答テストを制限時間で `Timeout` 失敗へ確定させ、後続テストと決定論的木順報告を維持する（[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）。
 - **バイナリタイミングキャッシュ（案 T2）と並列スケジューリング**：過去の実行時間（`test_id`, `last_duration_us`, `ema_duration_us`, `sample_count`, `last_outcome`, `updated_at_epoch_s`）を `target/emet/test-timings.bin` へ記録し、`ema_duration_us` に基づく重み付き LPT（Longest Processing Time First、最長処理時間優先）整列でワーカースレッド（`-j`）へ分配する。
-バイナリ内容は `emet test timings [--format human|json]` で確認でき、`--no-history` と `--timings-read-only` で履歴参照と更新を制御できる。
-実行順序に関わらず出力は `TestTree` 定義順で決定論的に整列し、複数失敗時も途中で停止せず全件報告し、各プロパティテストのシードはルート `--seed` と `test_id` のハッシュから導出する。
-なお、微小テスト結合閾値や TLA+ または Lean 4 で検証するワークスティーリングの詳細不変条件は実装を進めて実測を確認した段階で確定する。
+バイナリ内容は `emet test timings [--format human|json]` で確認でき、`--no-history` と `--timings-read-only` で履歴参照と更新を制御でき、失敗およびタイムアウト時は `ema_duration_us` と `sample_count` を更新しない。
+実行順序に関わらず出力は `TestTree` 定義順で決定論的に整列し、空スイートに対する `--format json` 出力でも指定された実 `seed` と実 `jobs` を出力し、複数失敗時も途中で停止せず全件報告し、各プロパティテストのシードはルート `--seed` と `test_id` のハッシュから導出する。
+なお、微小テスト結合閾値やワークスティーリングの詳細不変条件は実装を進めて実測を確認した段階で確定する。
 
 ## ADR 一覧
 
@@ -177,5 +178,5 @@
 - [ADR 0011: Go 準拠 DNS リゾルバの DoS およびスプーフィング対策と解決網羅テスト](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)（`accepted-pending`）
 - [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted`）
 - [ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)（`accepted-pending`）
-- [ADR 0014: テストランナー実タイムアウトと状態機械検証強化、CI ツールチェーン固定、および並列形式仕様拡張](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)（`accepted-pending`）
+- [ADR 0014: テストランナー実タイムアウトと状態機械検証強化、CI ツールチェーン固定、および並列形式仕様拡張](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)（`accepted`）
 - [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted`）

@@ -1,6 +1,6 @@
 # ADR 0014: テストランナー実タイムアウトと状態機械照合強化、CI ツールチェーン固定、および並列形式仕様拡張
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
