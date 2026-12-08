@@ -24,11 +24,11 @@
 ### コア言語、評価器、標準ライブラリ、および CLI
 
 - **木構造評価器と言語核の実装**：[Emet 言語仕様の提案](research/language-specification-proposal.md) をもとに、初期実行系として Rust 製の木構造評価器を実装し、最小のコードがコンパイルできるようになった段階からコンパイル基盤への移行を始める。
-言語核には、字句および改行区切り構文、高階カインド（HKT）を採用した型システム（`Nat <: Int <: Rat` と型クラス）、最初から基礎として導入する依存型と精製型および `assume`、Rust 準拠のモジュール解決（循環参照はコンパイル時エラー）、ならびに `IO` と `unsafePerformIO` を廃した Koka 風 Algebraic Effect（未処理エフェクトのコンパイル時エラー検査を含む）を ADR ごとに定めて実装する。
+言語核には、字句および改行区切り構文、高階カインド（HKT）を採用した型システム（`Nat <: Int <: Rat` と型クラス）、最初から基礎として導入する依存型と精製型および `assume`、Rust 準拠のモジュール解決（循環参照はコンパイル時エラー）、ならびに `IO` と `unsafePerformIO` を廃した Koka 風 Algebraic Effect（`<|e>` と `<E1 | e>` による開放行変数明示記法と未処理エフェクトのコンパイル時エラー検査）を ADR ごとに定めて実装する。
 - **Haskell 準拠の標準ライブラリの実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、基本的には Haskell 標準ライブラリを踏襲して取り込み、使いながら収録範囲を調整する。
 - **libc 非依存および OpenSSL 非依存のランタイム基盤の実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、Go 標準ライブラリのコードとテストを手本として、システムコール直叩きの OS 境界、pure Rust の DNS リゾルバ、暗号プリミティブ、TLS、および X.509 検証を ADR ごとに実装する。
-- **`emet` CLI と `emet.toml` の実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、Rust に合わせたプロジェクト設定ファイル `emet.toml` とモジュール解決（循環参照のコンパイル時エラーを含む）を導入し、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（マルチスレッド実行と過去ログ最適化）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、`emet explain`（`E` と 5 桁の数字コード）、および `emet help` を実装する。
-- **標準テストライブラリと並列最適化ランナーの実装**：[標準テストライブラリの仕様調査](research/testing-library-specification.md) に基づき、`tasty`、`tasty-golden`、`HUnit`、`Hspec`、`QuickCheck`、`Hedgehog`、`SmallCheck`、`LeanCheck`、および `doctest`（`-- >>>`）の要素を Algebraic Effect の上に統合した標準テストライブラリと、過去実行ログに基づく自動負荷分割付き `emet test` ランナーを ADR ごとに実装する。
+- **`emet` CLI と `emet.toml` の実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、Rust に合わせたプロジェクト設定ファイル `emet.toml` とモジュール解決（循環参照のコンパイル時エラーを含む）を導入し、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（バイナリタイミングログ＋人間可読および JSON 出力コマンド付きの並列実行）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、`emet explain`（`E` と 5 桁の数字コード）、および `emet help` を実装する。
+- **標準テストライブラリと並列最適化ランナーの実装**：[標準テストライブラリの仕様調査](research/testing-library-specification.md) に基づき、`tasty`、`tasty-golden`、`HUnit`、`Hspec`、`QuickCheck`、`Hedgehog`、`SmallCheck`、`LeanCheck`、および `doctest`（`-- >>>`）の要素を本体ツールチェーンへ統合し、案 A＋サンドボックス型のエフェクト許容規則、わかりやすい `doctest` エラー表示、ならびに案 T2 のバイナリタイミングログと可読出力コマンドを備える `emet test` ランナーを ADR ごとに実装する。
 
 ### 形式検証（Lean 4 および TLA+）
 
@@ -37,7 +37,5 @@
 
 ## 未決事項
 
-- **エフェクト行変数の明示記法**：高階カインド（HKT）の `f a` との衝突を避けるための具体的な記法（Koka 準拠 `<e>` 系や先頭縦棒 `<|e>` 系など）は未定であり、[Emet 言語仕様の提案](research/language-specification-proposal.md) の複数案から ADR で確定する。
-- **テストにおけるエフェクト許容規則**：単体テストやプロパティテストと外部ホストエフェクトを型制約やサンドボックスハンドラでどこまで分離するかは未定であり、[標準テストライブラリの仕様調査](research/testing-library-specification.md) の複数案から ADR で確定する。
-- **`test-timings` の保存形式と運用方針**：過去実行時間ログの保存場所、ファイル形式（JSON、バイナリ、または JSONL）、および EMA 更新と外れ値抑制の規則は未定であり、[標準テストライブラリの仕様調査](research/testing-library-specification.md) の複数案から ADR で確定する。
 - **`explain` 診断コードの先頭 2 桁割当**：`emet explain` の診断コードは `tett23/golem` とほぼ同じく `E` と 5 桁の数字を採る方針だが、先頭 2 桁のカテゴリ割当は言語と検査系の仕様がもう少し固まった段階で決める（[emet CLI 仕様の提案](research/cli-specification-proposal.md)）。
+- **テスト自動分割パラメータとワークスティーリングの不変条件**：微小テストの結合閾値や、TLA+ または Lean 4 で検証するワークスティーリングおよび並列スケジューラの不変条件は、しばらくテストランナーの実装と運用を進めて挙動を確かめた後に決める（[標準テストライブラリの仕様調査](research/testing-library-specification.md)）。
