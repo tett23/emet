@@ -26,7 +26,6 @@
 ### 対話環境、ランタイム効果、および内蔵ビルド
 
 - **REPL の対話支援と欠落ホストエフェクト実装（未実装）**：[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md) に基づき、REPL の `--import-root` 解決、シグネチャ付き複数行宣言の空行確定、Tab 補完、`--allow-effect`、ならびに `RuntimeHostHandler` の `Console.readLine` および `Exit.exitWith` を実装する。
-- **内蔵ビルド経路のパッケージ統合とターゲット境界明確化（未実装）**：[ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md) に基づき、内蔵 `--emit wasm` への `emet.toml` 統合（`build_package_wasm`）、`wasm32-wasip1` の flavor 分岐、ならびに外部ドライバなしの内蔵ネイティブターゲットおよび `wasm32-wasip2` 拒否境界を実装する。
 
 ### 組み込みライブラリと他言語接続
 

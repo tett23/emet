@@ -690,4 +690,11 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         explanation: "Every `FrontendCtor` must have matching `arity`, `field_names`, and `field_types` lengths, and every `FrontendFunc` must have matching `params`/`param_types` lengths and valid `erased_params` indices.",
         example: "Ensure constructor and function metadata vectors have consistent lengths.",
     },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09009"),
+        title: "Unsupported target for built-in compiler backend",
+        cause: "Built-in code generation received a native target triple or wasm32-wasip2 component target without an external driver",
+        explanation: "The built-in backend emits core WebAssembly modules for `wasm32-unknown-unknown` and `wasm32-wasip1` only. Native targets and `wasm32-wasip2` require `--mimoid`, `--emetc`, or `--emit mcore-ir`.",
+        example: "emet build Main.emet --emit mcore-ir --target aarch64-apple-darwin -o Main.mcore",
+    },
 ];

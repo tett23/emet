@@ -668,7 +668,10 @@ fn adr0017_a3_real_mimoid_build_and_ci_formal_verification() {
         manifest_dir.join("docs/adr/0017-full-language-mcore-ir-lowering-and-package-build.md"),
     )
     .expect("ADR 0017");
-    assert!(adr_doc.contains("Status: accepted\n"));
+    assert!(
+        adr_doc.contains("Status: accepted\n") || adr_doc.contains("Status: superseded "),
+        "ADR 0017 must be accepted or superseded"
+    );
 
     let specs_doc =
         fs::read_to_string(manifest_dir.join("docs/specifications.md")).expect("specifications.md");
