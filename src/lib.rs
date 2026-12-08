@@ -18,6 +18,7 @@ pub mod pattern;
 pub mod peg_json;
 pub mod repl;
 pub mod runtime;
+pub mod scope;
 pub mod stdlib;
 pub mod syntax;
 pub mod testing;

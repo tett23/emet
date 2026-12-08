@@ -593,6 +593,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "constOne :: Int -> Int\nconstOne _ = 1",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E07103"),
+        title: "Unused private top-level declaration",
+        cause: "A private top-level function, data type, type alias, class, or effect is never referenced by any other declaration",
+        explanation: "Remove the unused private declaration or expose it as part of the module API with `pub` or `pub(...)`.",
+        example: "pub helper :: Int -> Int\nhelper x = x + 1",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E08001"),
         title: "Test assertion or property falsified",
         cause: "A unit test, specification check, or property test failed or performed `Fail.fail`",
