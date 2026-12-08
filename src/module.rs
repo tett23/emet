@@ -1,0 +1,2281 @@
+//! Rust-style module graph, path resolution, cycle detection, and `pub` visibility checking.
+//!
+//! Implements ADR 0002 rules:
+//! - 1-file-1-module tree anchored at `emet.toml` (`<name>.emet` or `<name>/mod.emet`).
+//! - `package::...`, `super::...`, `self::...`, `std::...`, and declared dependencies.
+//! - Deterministic cycle detection on the directed module dependency graph (`E03001`).
+//! - Rust-style visibility (`Private`, `pub`, `pub(package)`, `pub(super)`, `pub(in <path>)`)
+//!   for declarations, constructors, and record fields (`E03002`, `E03007`, `E03008`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::diagnostic::{
+    ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
+};
+use crate::manifest::{EmetManifest, find_manifest_root};
+
+const CODE_CYCLIC_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03001");
+const CODE_VISIBILITY_VIOLATION: DiagnosticCode = DiagnosticCode::from_static("E03002");
+const CODE_UNRESOLVED_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03006");
+const CODE_INVALID_VISIBILITY: DiagnosticCode = DiagnosticCode::from_static("E03007");
+const CODE_PRIVATE_IN_PUBLIC: DiagnosticCode = DiagnosticCode::from_static("E03008");
+
+/// Origin package of a module.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackageOrigin {
+    /// Current root package (`package::...`).
+    Current,
+    /// Built-in standard library (`std::...`).
+    Std,
+    /// Declared external dependency package (`<dep>::...`).
+    Dependency(String),
+}
+
+/// Canonical identifier for a module in the resolved project graph.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleId {
+    pub package: PackageOrigin,
+    pub segments: Vec<String>,
+}
+
+impl ModuleId {
+    /// Returns the root module of `package`.
+    #[must_use]
+    pub const fn root(package: PackageOrigin) -> Self {
+        Self {
+            package,
+            segments: Vec::new(),
+        }
+    }
+
+    /// Creates a module identifier from a package origin and path segments.
+    #[must_use]
+    pub const fn new(package: PackageOrigin, segments: Vec<String>) -> Self {
+        Self { package, segments }
+    }
+
+    /// Returns a child submodule identifier beneath `self`.
+    #[must_use]
+    pub fn child(&self, segment: impl Into<String>) -> Self {
+        let mut segments = self.segments.clone();
+        segments.push(segment.into());
+        Self {
+            package: self.package.clone(),
+            segments,
+        }
+    }
+
+    /// Returns the parent module identifier, or `None` if `self` is a package root.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        let (_, prefix) = self.segments.split_last()?;
+        Some(Self {
+            package: self.package.clone(),
+            segments: prefix.to_vec(),
+        })
+    }
+
+    /// Returns `true` when `self` and `other` are in the same package and `self`
+    /// is an ancestor of (or identical to) `other`.
+    #[must_use]
+    pub fn is_ancestor_of(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.segments.len() <= other.segments.len()
+            && other.segments.starts_with(&self.segments)
+    }
+}
+
+impl fmt::Display for ModuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let root_name = match &self.package {
+            PackageOrigin::Current => "package",
+            PackageOrigin::Std => "std",
+            PackageOrigin::Dependency(name) => name.as_str(),
+        };
+        f.write_str(root_name)?;
+        for seg in &self.segments {
+            f.write_str("::")?;
+            f.write_str(seg)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parsed `::`-delimited module path prior to resolution.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModulePath {
+    pub segments: Vec<String>,
+}
+
+impl ModulePath {
+    /// Parses a `::`-delimited module path, rejecting filesystem syntax and `crate`.
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("module path must not be empty".to_owned());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.ends_with(".emet") {
+            return Err(format!(
+                "invalid module path `{trimmed}` (use `::`-separated identifiers, not file paths)"
+            ));
+        }
+
+        let mut segments = Vec::new();
+        for raw_seg in trimmed.split("::") {
+            let seg = raw_seg.trim();
+            if seg.is_empty() {
+                return Err(format!("empty segment in module path `{trimmed}`"));
+            }
+            if !is_valid_module_segment(seg) {
+                return Err(format!(
+                    "invalid module segment `{seg}` in path `{trimmed}`"
+                ));
+            }
+            segments.push(seg.to_owned());
+        }
+
+        if segments.first().is_some_and(|s| s == "crate") {
+            return Err("`crate` is not used in Emet; use `package` instead".to_owned());
+        }
+
+        Ok(Self { segments })
+    }
+}
+
+impl fmt::Display for ModulePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.segments.join("::"))
+    }
+}
+
+/// Rust-style visibility modifier on a declaration, constructor, or record field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Visibility {
+    /// Default private visibility (visible in declaring module and descendants).
+    Private,
+    /// `pub`: visible everywhere, including external packages.
+    Public,
+    /// `pub(package)`: visible anywhere inside the declaring package.
+    Package,
+    /// `pub(super)`: visible in the parent module and its descendants.
+    Super,
+    /// `pub(in <path>)`: visible inside the specified ancestor module subtree.
+    In(ModulePath),
+}
+
+impl Visibility {
+    /// Parses a visibility modifier (`pub`, `pub(package)`, `pub(super)`, `pub(in <path>)`).
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Private);
+        }
+        if trimmed == "pub" {
+            return Ok(Self::Public);
+        }
+        let Some(rest) = trimmed.strip_prefix("pub") else {
+            return Err(format!("invalid visibility modifier `{trimmed}`"));
+        };
+        let rest = rest.trim();
+        let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return Err(format!("malformed visibility modifier `{trimmed}`"));
+        };
+        let scope = inner.trim();
+        match scope {
+            "package" => Ok(Self::Package),
+            "super" => Ok(Self::Super),
+            "crate" => Err("`pub(crate)` is not supported in Emet; use `pub(package)`".to_owned()),
+            _ if scope.starts_with("in") => {
+                let after_in = scope.strip_prefix("in").unwrap_or("");
+                if !after_in.starts_with(char::is_whitespace) {
+                    return Err(format!("expected whitespace after `in` in `{trimmed}`"));
+                }
+                let path = ModulePath::parse(after_in.trim())?;
+                Ok(Self::In(path))
+            }
+            other => Err(format!("unknown visibility scope `pub({other})`")),
+        }
+    }
+}
+
+/// Visibility resolved against a concrete `ModuleId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedVisibility {
+    Public,
+    Package(PackageOrigin),
+    Private(ModuleId),
+    Restricted(ModuleId),
+}
+
+impl ResolvedVisibility {
+    /// Returns `true` if `caller` is permitted to access an item with this visibility.
+    #[must_use]
+    pub fn is_visible_from(&self, caller: &ModuleId) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Package(pkg) => &caller.package == pkg,
+            Self::Private(owner) | Self::Restricted(owner) => owner.is_ancestor_of(caller),
+        }
+    }
+
+    /// Returns `true` if `self` is at least as visible as `required` (no private-in-public leak).
+    #[must_use]
+    pub fn is_contained_within(&self, enclosing: &Self) -> bool {
+        match (enclosing, self) {
+            (_, Self::Public) => true,
+            (Self::Public, _) => false,
+            (Self::Package(p1), Self::Package(p2)) => p1 == p2,
+            (Self::Package(_), Self::Private(_) | Self::Restricted(_)) => false,
+            (Self::Private(m1) | Self::Restricted(m1), Self::Package(p2)) => &m1.package == p2,
+            (
+                Self::Private(m1) | Self::Restricted(m1),
+                Self::Private(m2) | Self::Restricted(m2),
+            ) => m2.is_ancestor_of(m1),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Public => "`pub`".to_owned(),
+            Self::Package(_) => "`pub(package)`".to_owned(),
+            Self::Private(m) => format!("private to `{m}`"),
+            Self::Restricted(m) => format!("restricted to `{m}`"),
+        }
+    }
+}
+
+/// A declared record field on a `data` constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub visibility: Visibility,
+    pub span: Span,
+    pub type_refs: Vec<TypeRef>,
+}
+
+/// A constructor on a `data` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructorDecl {
+    pub name: String,
+    pub visibility: Visibility,
+    pub span: Span,
+    pub fields: Vec<FieldDecl>,
+    pub payload_type_refs: Vec<TypeRef>,
+}
+
+/// A type reference used in signatures, `type` aliases, or `data` definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRef {
+    pub module: Option<ModulePath>,
+    pub name: String,
+    pub span: Span,
+}
+
+/// Kind of top-level declaration inside a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclKind {
+    Function { type_refs: Vec<TypeRef> },
+    TypeAlias { type_refs: Vec<TypeRef> },
+    Data { constructors: Vec<ConstructorDecl> },
+    Class,
+    Effect,
+}
+
+/// Top-level declaration parsed from a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleDecl {
+    pub name: String,
+    pub visibility: Visibility,
+    pub span: Span,
+    pub kind: DeclKind,
+}
+
+/// Items imported by an `import` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportItems {
+    Module,
+    Named(Vec<(String, Span)>),
+    All,
+}
+
+/// Parsed `import` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: ModulePath,
+    pub items: ImportItems,
+    pub span: Span,
+}
+
+/// A cross-module symbol or record constructor reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolAccess {
+    pub target_module: Option<ModulePath>,
+    pub symbol: String,
+    pub constructor: Option<String>,
+    pub fields: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+/// Parsed representation of one `.emet` module file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleUnit {
+    pub id: ModuleId,
+    pub file_path: String,
+    pub imports: Vec<ImportDecl>,
+    pub decls: Vec<ModuleDecl>,
+    pub accesses: Vec<SymbolAccess>,
+}
+
+/// Directed module dependency graph with deterministic sorted edges.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModuleGraph {
+    nodes: BTreeSet<ModuleId>,
+    edges: BTreeMap<ModuleId, BTreeMap<ModuleId, Vec<Span>>>,
+}
+
+impl ModuleGraph {
+    /// Creates an empty module dependency graph.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a module node in the graph.
+    pub fn add_module(&mut self, id: ModuleId) {
+        self.nodes.insert(id.clone());
+        self.edges.entry(id).or_default();
+    }
+
+    /// Adds a directed dependency edge `from -> to` attributed to `span`.
+    pub fn add_edge(&mut self, from: ModuleId, to: ModuleId, span: Span) {
+        self.nodes.insert(from.clone());
+        self.nodes.insert(to.clone());
+        self.edges
+            .entry(from)
+            .or_default()
+            .entry(to)
+            .or_default()
+            .push(span);
+    }
+
+    /// Returns `true` if `id` is present in the graph.
+    #[must_use]
+    pub fn contains_module(&self, id: &ModuleId) -> bool {
+        self.nodes.contains(id)
+    }
+
+    /// Returns all registered module identifiers in sorted order.
+    #[must_use]
+    pub fn modules(&self) -> &BTreeSet<ModuleId> {
+        &self.nodes
+    }
+
+    /// Returns direct dependencies of `id` in sorted order.
+    #[must_use]
+    pub fn dependencies_of(&self, id: &ModuleId) -> Vec<&ModuleId> {
+        self.edges
+            .get(id)
+            .map(|targets| targets.keys().collect())
+            .unwrap_or_default()
+    }
+
+    /// Detects all directed cycles deterministically and records `E03001` diagnostics.
+    pub fn check_cycles(&self, bag: &mut DiagnosticBag) {
+        let cycles = self.find_cycles();
+        for cycle in cycles {
+            if cycle.is_empty() {
+                continue;
+            }
+            let mut chain: Vec<String> = cycle.iter().map(|(m, _)| m.to_string()).collect();
+            chain.push(cycle[0].0.to_string());
+            let primary_span = cycle[0].1.clone();
+            let mut diag = Diagnostic::error(
+                CODE_CYCLIC_MODULE,
+                primary_span,
+                format!("cyclic module dependency detected: {}", chain.join(" -> ")),
+            )
+            .with_help(
+                "break the import cycle by extracting shared definitions into a separate module",
+            );
+
+            for (idx, (from_mod, span)) in cycle.iter().enumerate().skip(1) {
+                let to_mod = &cycle[(idx + 1) % cycle.len()].0;
+                diag = diag.with_related(RelatedSpan::new(
+                    span.clone(),
+                    format!("`{from_mod}` imports `{to_mod}` here"),
+                ));
+            }
+            bag.push(diag);
+        }
+    }
+
+    /// Computes a deterministic topological order (dependencies first) if the graph is acyclic.
+    #[must_use]
+    pub fn topological_order(&self) -> Option<Vec<ModuleId>> {
+        let mut indegree: BTreeMap<ModuleId, usize> =
+            self.nodes.iter().map(|n| (n.clone(), 0)).collect();
+        let mut reverse_adj: BTreeMap<ModuleId, BTreeSet<ModuleId>> = BTreeMap::new();
+
+        for (from, targets) in &self.edges {
+            for to in targets.keys() {
+                if from == to {
+                    return None;
+                }
+                *indegree.entry(from.clone()).or_insert(0) += 1;
+                reverse_adj
+                    .entry(to.clone())
+                    .or_default()
+                    .insert(from.clone());
+            }
+        }
+
+        let mut ready: BTreeSet<ModuleId> = indegree
+            .iter()
+            .filter_map(|(node, &deg)| if deg == 0 { Some(node.clone()) } else { None })
+            .collect();
+        let mut order = Vec::with_capacity(self.nodes.len());
+
+        while let Some(next) = ready.pop_first() {
+            order.push(next.clone());
+            if let Some(dependents) = reverse_adj.get(&next) {
+                for dep in dependents {
+                    if let Some(deg) = indegree.get_mut(dep) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.insert(dep.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.len() == self.nodes.len() {
+            Some(order)
+        } else {
+            None
+        }
+    }
+
+    fn find_cycles(&self) -> Vec<Vec<(ModuleId, Span)>> {
+        let mut seen_signatures: BTreeSet<Vec<ModuleId>> = BTreeSet::new();
+        let mut detected: Vec<Vec<(ModuleId, Span)>> = Vec::new();
+
+        for start in &self.nodes {
+            if let Some(spans) = self.edges.get(start).and_then(|m| m.get(start))
+                && let Some(span) = spans.first()
+            {
+                let sig = vec![start.clone()];
+                if seen_signatures.insert(sig) {
+                    detected.push(vec![(start.clone(), span.clone())]);
+                }
+            }
+
+            let mut stack: Vec<(ModuleId, Span)> = Vec::new();
+            let mut on_stack: BTreeSet<ModuleId> = BTreeSet::new();
+            let mut blocked: BTreeSet<ModuleId> = BTreeSet::new();
+            self.dfs_cycles(
+                start,
+                start,
+                &mut stack,
+                &mut on_stack,
+                &mut blocked,
+                &mut seen_signatures,
+                &mut detected,
+            );
+        }
+
+        detected
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_cycles(
+        &self,
+        origin: &ModuleId,
+        current: &ModuleId,
+        stack: &mut Vec<(ModuleId, Span)>,
+        on_stack: &mut BTreeSet<ModuleId>,
+        visited_from_origin: &mut BTreeSet<ModuleId>,
+        seen_signatures: &mut BTreeSet<Vec<ModuleId>>,
+        detected: &mut Vec<Vec<(ModuleId, Span)>>,
+    ) {
+        let Some(neighbors) = self.edges.get(current) else {
+            return;
+        };
+
+        for (next, spans) in neighbors {
+            let Some(edge_span) = spans.first() else {
+                continue;
+            };
+            if next < origin || next == current {
+                continue;
+            }
+            if next == origin && !stack.is_empty() {
+                let mut cycle = Vec::with_capacity(stack.len() + 1);
+                cycle.extend(stack.iter().cloned());
+                cycle.push((current.clone(), edge_span.clone()));
+                let canonical = canonicalize_cycle(cycle);
+                let sig: Vec<ModuleId> = canonical.iter().map(|(m, _)| m.clone()).collect();
+                if seen_signatures.insert(sig) {
+                    detected.push(canonical);
+                }
+            } else if !on_stack.contains(next) && visited_from_origin.insert(next.clone()) {
+                on_stack.insert(current.clone());
+                stack.push((current.clone(), edge_span.clone()));
+                self.dfs_cycles(
+                    origin,
+                    next,
+                    stack,
+                    on_stack,
+                    visited_from_origin,
+                    seen_signatures,
+                    detected,
+                );
+                stack.pop();
+                on_stack.remove(current);
+            }
+        }
+    }
+}
+
+fn canonicalize_cycle(mut cycle: Vec<(ModuleId, Span)>) -> Vec<(ModuleId, Span)> {
+    if let Some((min_idx, _)) = cycle.iter().enumerate().min_by_key(|(_, (m, _))| m) {
+        cycle.rotate_left(min_idx);
+    }
+    cycle
+}
+
+/// Complete output of resolving a project directory anchored at `emet.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectResolution {
+    pub manifest_root: Option<PathBuf>,
+    pub manifest: EmetManifest,
+    pub entry_module: ModuleId,
+    pub graph: ModuleGraph,
+    pub topological_order: Option<Vec<ModuleId>>,
+    pub diagnostics: DiagnosticBag,
+    pub sources: SourceMap,
+}
+
+impl Default for ProjectResolution {
+    fn default() -> Self {
+        Self {
+            manifest_root: None,
+            manifest: EmetManifest {
+                package: crate::manifest::PackageConfig {
+                    name: String::new(),
+                    version: "0.0.0".to_owned(),
+                    edition: None,
+                    entry: None,
+                },
+                targets: Default::default(),
+                dependencies: BTreeMap::new(),
+                test: Default::default(),
+            },
+            entry_module: ModuleId::root(PackageOrigin::Current),
+            graph: ModuleGraph::new(),
+            topological_order: None,
+            diagnostics: DiagnosticBag::new(),
+            sources: SourceMap::new(),
+        }
+    }
+}
+
+/// Resolves an Emet package starting from any directory inside the project.
+///
+/// Walks upward to locate the nearest `emet.toml`, loads declared path
+/// dependencies, resolves all modules and `std` references, detects import
+/// cycles (`E03001`), and verifies `pub` visibility rules (`E03002`).
+#[must_use]
+pub fn resolve_project_from_dir(start_dir: &Path) -> ProjectResolution {
+    let mut res = ProjectResolution::default();
+
+    let manifest_root = match find_manifest_root(start_dir) {
+        Ok(root) => root,
+        Err(bag) => {
+            res.diagnostics.extend_bag(bag);
+            return res;
+        }
+    };
+    res.manifest_root = Some(manifest_root.clone());
+
+    let manifest = match EmetManifest::load_from_dir(&manifest_root) {
+        Ok(m) => m,
+        Err(bag) => {
+            res.diagnostics.extend_bag(bag);
+            return res;
+        }
+    };
+    res.manifest = manifest.clone();
+
+    let mut loader = ProjectLoader::new(manifest_root, manifest);
+    loader.resolve(&mut res);
+    res
+}
+
+struct PackageData {
+    root_dir: PathBuf,
+    manifest: EmetManifest,
+    entry_file: PathBuf,
+    src_dir: PathBuf,
+    /// Relative prefix prepended to diagnostic `Span.file` (empty for root package).
+    diag_prefix: String,
+    modules: BTreeMap<ModuleId, ModuleUnit>,
+    resolved_decls: BTreeMap<(ModuleId, String), ResolvedDecl>,
+    resolved_ctors: BTreeMap<(ModuleId, String), ResolvedCtor>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedDecl {
+    decl: ModuleDecl,
+    vis: ResolvedVisibility,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCtor {
+    owner_type: String,
+    ctor: ConstructorDecl,
+    vis: ResolvedVisibility,
+    fields: BTreeMap<String, (FieldDecl, ResolvedVisibility)>,
+}
+
+struct ProjectLoader {
+    packages: BTreeMap<PackageOrigin, PackageData>,
+    bag: DiagnosticBag,
+    sources: SourceMap,
+    graph: ModuleGraph,
+    checked_ambiguous: BTreeSet<(PackageOrigin, Vec<String>)>,
+}
+
+impl ProjectLoader {
+    fn new(root_dir: PathBuf, root_manifest: EmetManifest) -> Self {
+        let mut packages = BTreeMap::new();
+        let entry_file = root_manifest.resolve_entry_file(&root_dir);
+        let src_dir = entry_file.parent().unwrap_or(&root_dir).to_path_buf();
+
+        packages.insert(
+            PackageOrigin::Current,
+            PackageData {
+                root_dir,
+                manifest: root_manifest,
+                entry_file,
+                src_dir,
+                diag_prefix: String::new(),
+                modules: BTreeMap::new(),
+                resolved_decls: BTreeMap::new(),
+                resolved_ctors: BTreeMap::new(),
+            },
+        );
+
+        Self {
+            packages,
+            bag: DiagnosticBag::new(),
+            sources: SourceMap::new(),
+            graph: ModuleGraph::new(),
+            checked_ambiguous: BTreeSet::new(),
+        }
+    }
+
+    fn resolve(&mut self, out: &mut ProjectResolution) {
+        self.load_path_dependencies();
+        self.discover_and_parse_packages();
+        self.resolve_all_imports();
+        self.graph.check_cycles(&mut self.bag);
+        out.topological_order = if self.bag.has_errors(false) {
+            None
+        } else {
+            self.graph.topological_order()
+        };
+        self.resolve_visibilities();
+        self.check_cross_module_accesses();
+        self.check_private_in_public();
+
+        out.graph = std::mem::take(&mut self.graph);
+        out.diagnostics.extend_bag(std::mem::take(&mut self.bag));
+        out.sources = std::mem::take(&mut self.sources);
+    }
+
+    fn load_path_dependencies(&mut self) {
+        let Some(root_pkg) = self.packages.get(&PackageOrigin::Current) else {
+            return;
+        };
+        let root_dir = root_pkg.root_dir.clone();
+        let deps: Vec<(String, Option<String>)> = root_pkg
+            .manifest
+            .dependencies
+            .iter()
+            .map(|(k, v)| (k.clone(), v.path.clone()))
+            .collect();
+
+        for (dep_name, path_opt) in deps {
+            let Some(rel_path) = path_opt else {
+                continue;
+            };
+            let dep_dir_raw = root_dir.join(&rel_path);
+            let dep_dir = fs::canonicalize(&dep_dir_raw).unwrap_or(dep_dir_raw);
+            let dep_manifest = match EmetManifest::load_from_dir(&dep_dir) {
+                Ok(m) => m,
+                Err(err_bag) => {
+                    self.bag.extend_bag(err_bag);
+                    continue;
+                }
+            };
+            let entry_file = dep_manifest.resolve_entry_file(&dep_dir);
+            let src_dir = entry_file.parent().unwrap_or(&dep_dir).to_path_buf();
+            let origin = PackageOrigin::Dependency(dep_name.clone());
+            self.packages.insert(
+                origin.clone(),
+                PackageData {
+                    root_dir: dep_dir,
+                    manifest: dep_manifest,
+                    entry_file,
+                    src_dir,
+                    diag_prefix: format!("{dep_name}:"),
+                    modules: BTreeMap::new(),
+                    resolved_decls: BTreeMap::new(),
+                    resolved_ctors: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    fn discover_and_parse_packages(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            self.discover_package_modules(&origin);
+        }
+    }
+
+    fn discover_package_modules(&mut self, origin: &PackageOrigin) {
+        let Some(pkg) = self.packages.get(origin) else {
+            return;
+        };
+        let root_dir = pkg.root_dir.clone();
+        let entry_file = pkg.entry_file.clone();
+        let src_dir = pkg.src_dir.clone();
+        let diag_prefix = pkg.diag_prefix.clone();
+
+        if !entry_file.is_file() {
+            let rel = display_relative_path(&root_dir, &entry_file, &diag_prefix);
+            self.bag.push(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                Span::new(rel.clone(), 1, 1, ByteRange::new(0, 0)),
+                format!("package entry file `{rel}` does not exist"),
+            ));
+            return;
+        }
+
+        let root_id = ModuleId::root(origin.clone());
+        self.load_module_file(origin, root_id, &entry_file);
+
+        // Scan submodules inside `src_dir` when `src_dir` is a dedicated source directory
+        // (e.g. `src/`) rather than the package root itself.
+        if src_dir != root_dir {
+            let mut found_files = Vec::new();
+            collect_emet_files(&src_dir, &mut found_files);
+            found_files.sort();
+            for file in found_files {
+                if file == entry_file {
+                    continue;
+                }
+                if let Some(mod_id) = module_id_from_file(origin, &src_dir, &file) {
+                    if let Some(pkg_ref) = self.packages.get(origin)
+                        && pkg_ref.modules.contains_key(&mod_id)
+                    {
+                        let rel = display_relative_path(&root_dir, &file, &diag_prefix);
+                        self.bag.push(Diagnostic::error(
+                            CODE_UNRESOLVED_MODULE,
+                            Span::new(rel, 1, 1, ByteRange::new(0, 0)),
+                            format!(
+                                "ambiguous module file for `{mod_id}`: both `<name>.emet` and `<name>/mod.emet` exist"
+                            ),
+                        ));
+                        continue;
+                    }
+                    self.load_module_file(origin, mod_id, &file);
+                }
+            }
+        }
+    }
+
+    fn load_module_file(&mut self, origin: &PackageOrigin, id: ModuleId, path: &Path) {
+        let Some(pkg) = self.packages.get(origin) else {
+            return;
+        };
+        let rel_path = display_relative_path(&pkg.root_dir, path, &pkg.diag_prefix);
+        let source = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.bag.push(Diagnostic::error(
+                    CODE_UNRESOLVED_MODULE,
+                    Span::new(rel_path, 1, 1, ByteRange::new(0, 0)),
+                    format!("failed to read module `{id}`: {err}"),
+                ));
+                return;
+            }
+        };
+
+        self.sources.insert(rel_path.clone(), source.clone());
+        let unit = parse_module_unit(id.clone(), &rel_path, &source, &mut self.bag);
+        self.graph.add_module(id.clone());
+        if let Some(pkg_mut) = self.packages.get_mut(origin) {
+            pkg_mut.modules.insert(id, unit);
+        }
+    }
+
+    fn resolve_all_imports(&mut self) {
+        let mut queue: VecDeque<(PackageOrigin, ModuleId)> = VecDeque::new();
+        let mut processed: BTreeSet<ModuleId> = BTreeSet::new();
+
+        for (origin, pkg) in &self.packages {
+            for mod_id in pkg.modules.keys() {
+                queue.push_back((origin.clone(), mod_id.clone()));
+            }
+        }
+
+        while let Some((origin, mod_id)) = queue.pop_front() {
+            if !processed.insert(mod_id.clone()) {
+                continue;
+            }
+            let (imports, accesses) = self
+                .packages
+                .get(&origin)
+                .and_then(|p| p.modules.get(&mod_id))
+                .map(|u| (u.imports.clone(), u.accesses.clone()))
+                .unwrap_or_default();
+
+            for imp in imports {
+                match self.resolve_module_path(&origin, &mod_id, &imp.path, &imp.span) {
+                    Ok(target_id) => {
+                        self.graph
+                            .add_edge(mod_id.clone(), target_id.clone(), imp.span);
+                        if matches!(
+                            target_id.package,
+                            PackageOrigin::Current | PackageOrigin::Dependency(_)
+                        ) && !processed.contains(&target_id)
+                        {
+                            queue.push_back((target_id.package.clone(), target_id));
+                        }
+                    }
+                    Err(diag) => self.bag.push(*diag),
+                }
+            }
+
+            for access in accesses {
+                if let Some(mod_path) = access.target_module
+                    && matches!(
+                        mod_path.segments.first().map(String::as_str),
+                        Some("package" | "self" | "super" | "std")
+                    )
+                    && let Ok(target_id) =
+                        self.resolve_module_path(&origin, &mod_id, &mod_path, &access.span)
+                {
+                    self.graph
+                        .add_edge(mod_id.clone(), target_id.clone(), access.span);
+                    if matches!(
+                        target_id.package,
+                        PackageOrigin::Current | PackageOrigin::Dependency(_)
+                    ) && !processed.contains(&target_id)
+                    {
+                        queue.push_back((target_id.package.clone(), target_id));
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_module_path(
+        &mut self,
+        current_pkg: &PackageOrigin,
+        current_mod: &ModuleId,
+        path: &ModulePath,
+        span: &Span,
+    ) -> Result<ModuleId, Box<Diagnostic>> {
+        let Some((first, rest)) = path.segments.split_first() else {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                "empty module path",
+            )));
+        };
+
+        let candidate = match first.as_str() {
+            "package" => ModuleId::new(current_pkg.clone(), rest.to_vec()),
+            "self" => {
+                let mut segs = current_mod.segments.clone();
+                segs.extend(rest.iter().cloned());
+                ModuleId::new(current_pkg.clone(), segs)
+            }
+            "super" => {
+                let mut segs = current_mod.segments.clone();
+                let mut idx = 0usize;
+                while idx < path.segments.len() && path.segments[idx] == "super" {
+                    if segs.pop().is_none() {
+                        return Err(Box::new(Diagnostic::error(
+                            CODE_UNRESOLVED_MODULE,
+                            span.clone(),
+                            format!("`{path}` escapes above package root from `{current_mod}`"),
+                        )));
+                    }
+                    idx += 1;
+                }
+                segs.extend(path.segments[idx..].iter().cloned());
+                ModuleId::new(current_pkg.clone(), segs)
+            }
+            "std" => {
+                if rest.is_empty() || !is_std_module(rest) {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_UNRESOLVED_MODULE,
+                        span.clone(),
+                        format!("unknown standard library module `{path}`"),
+                    )));
+                }
+                let std_id = ModuleId::new(PackageOrigin::Std, rest.to_vec());
+                self.graph.add_module(std_id.clone());
+                return Ok(std_id);
+            }
+            other => {
+                let is_declared_dep = self
+                    .packages
+                    .get(current_pkg)
+                    .is_some_and(|p| p.manifest.dependencies.contains_key(other));
+                if is_declared_dep {
+                    let dep_origin = PackageOrigin::Dependency(other.to_owned());
+                    let dep_id = ModuleId::new(dep_origin.clone(), rest.to_vec());
+                    if self.packages.contains_key(&dep_origin) {
+                        return self.ensure_module_loaded(&dep_origin, dep_id, span);
+                    }
+                    // Version-only dependency not materialized on disk: treat declared dependency as external node.
+                    self.graph.add_module(dep_id.clone());
+                    return Ok(dep_id);
+                }
+                // Bare relative path: submodule of current module.
+                let mut segs = current_mod.segments.clone();
+                segs.extend(path.segments.iter().cloned());
+                ModuleId::new(current_pkg.clone(), segs)
+            }
+        };
+
+        self.ensure_module_loaded(current_pkg, candidate, span)
+    }
+
+    fn ensure_module_loaded(
+        &mut self,
+        origin: &PackageOrigin,
+        id: ModuleId,
+        span: &Span,
+    ) -> Result<ModuleId, Box<Diagnostic>> {
+        let Some(pkg) = self.packages.get(origin) else {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("unknown package for module `{id}`"),
+            )));
+        };
+        if pkg.modules.contains_key(&id) {
+            return Ok(id);
+        }
+
+        let Some(found_file) = self.find_module_file_on_disk(origin, &id, span)? else {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("unresolved module `{id}`"),
+            )));
+        };
+
+        self.load_module_file(origin, id.clone(), &found_file);
+        Ok(id)
+    }
+
+    fn find_module_file_on_disk(
+        &mut self,
+        origin: &PackageOrigin,
+        id: &ModuleId,
+        span: &Span,
+    ) -> Result<Option<PathBuf>, Box<Diagnostic>> {
+        let Some(pkg) = self.packages.get(origin) else {
+            return Ok(None);
+        };
+        if id.segments.is_empty() {
+            return if pkg.entry_file.is_file() {
+                Ok(Some(pkg.entry_file.clone()))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let mut dir = pkg.src_dir.clone();
+        for seg in &id.segments[..id.segments.len() - 1] {
+            dir.push(seg);
+        }
+        let leaf = &id.segments[id.segments.len() - 1];
+        let direct_file = dir.join(format!("{leaf}.emet"));
+        let mod_file = dir.join(leaf).join("mod.emet");
+
+        let direct_exists = direct_file.is_file();
+        let mod_exists = mod_file.is_file();
+        if direct_exists && mod_exists {
+            self.checked_ambiguous
+                .insert((origin.clone(), id.segments.clone()));
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!(
+                    "ambiguous module `{id}`: found both `{}` and `{}`",
+                    direct_file.display(),
+                    mod_file.display()
+                ),
+            )));
+        }
+
+        if direct_exists {
+            Ok(Some(direct_file))
+        } else if mod_exists {
+            Ok(Some(mod_file))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn resolve_visibilities(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            let units: Vec<ModuleUnit> = self
+                .packages
+                .get(&origin)
+                .map(|p| p.modules.values().cloned().collect())
+                .unwrap_or_default();
+
+            for unit in units {
+                for decl in unit.decls {
+                    let vis =
+                        self.resolve_single_visibility(&unit.id, &decl.visibility, &decl.span);
+                    if let DeclKind::Data { constructors } = &decl.kind {
+                        for ctor in constructors {
+                            let ctor_vis = if matches!(ctor.visibility, Visibility::Private)
+                                && ctor.fields.is_empty()
+                            {
+                                vis.clone()
+                            } else if matches!(ctor.visibility, Visibility::Private)
+                                && !ctor.fields.is_empty()
+                            {
+                                // Record constructors take the data type visibility while individual fields default to Private.
+                                vis.clone()
+                            } else {
+                                self.resolve_single_visibility(
+                                    &unit.id,
+                                    &ctor.visibility,
+                                    &ctor.span,
+                                )
+                            };
+
+                            let mut field_map = BTreeMap::new();
+                            for field in &ctor.fields {
+                                let field_vis = self.resolve_single_visibility(
+                                    &unit.id,
+                                    &field.visibility,
+                                    &field.span,
+                                );
+                                field_map.insert(field.name.clone(), (field.clone(), field_vis));
+                            }
+                            if let Some(pkg) = self.packages.get_mut(&origin) {
+                                pkg.resolved_ctors.insert(
+                                    (unit.id.clone(), ctor.name.clone()),
+                                    ResolvedCtor {
+                                        owner_type: decl.name.clone(),
+                                        ctor: ctor.clone(),
+                                        vis: ctor_vis,
+                                        fields: field_map,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(pkg) = self.packages.get_mut(&origin) {
+                        pkg.resolved_decls.insert(
+                            (unit.id.clone(), decl.name.clone()),
+                            ResolvedDecl { decl, vis },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_single_visibility(
+        &mut self,
+        owner_mod: &ModuleId,
+        vis: &Visibility,
+        span: &Span,
+    ) -> ResolvedVisibility {
+        match vis {
+            Visibility::Private => ResolvedVisibility::Private(owner_mod.clone()),
+            Visibility::Public => ResolvedVisibility::Public,
+            Visibility::Package => ResolvedVisibility::Package(owner_mod.package.clone()),
+            Visibility::Super => match owner_mod.parent() {
+                Some(parent) => ResolvedVisibility::Restricted(parent),
+                None => {
+                    self.bag.push(Diagnostic::error(
+                        CODE_INVALID_VISIBILITY,
+                        span.clone(),
+                        "`pub(super)` is not valid at the package root module",
+                    ));
+                    ResolvedVisibility::Private(owner_mod.clone())
+                }
+            },
+            Visibility::In(path) => {
+                match self.resolve_module_path(&owner_mod.package, owner_mod, path, span) {
+                    Ok(target) => {
+                        if target.is_ancestor_of(owner_mod) {
+                            ResolvedVisibility::Restricted(target)
+                        } else {
+                            self.bag.push(Diagnostic::error(
+                            CODE_INVALID_VISIBILITY,
+                            span.clone(),
+                            format!(
+                                "`pub(in {path})` target `{target}` must be an ancestor of `{owner_mod}`"
+                            ),
+                        ));
+                            ResolvedVisibility::Private(owner_mod.clone())
+                        }
+                    }
+                    Err(_) => {
+                        self.bag.push(Diagnostic::error(
+                            CODE_INVALID_VISIBILITY,
+                            span.clone(),
+                            format!("invalid `pub(in {path})` visibility scope"),
+                        ));
+                        ResolvedVisibility::Private(owner_mod.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_cross_module_accesses(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            let units: Vec<ModuleUnit> = self
+                .packages
+                .get(&origin)
+                .map(|p| p.modules.values().cloned().collect())
+                .unwrap_or_default();
+
+            for unit in units {
+                // Collect imported module targets and named symbol bindings in scope.
+                let mut imported_modules: BTreeMap<String, ModuleId> = BTreeMap::new();
+                let mut imported_symbols: BTreeMap<String, ModuleId> = BTreeMap::new();
+
+                for imp in &unit.imports {
+                    let Ok(target_mod) =
+                        self.resolve_module_path(&origin, &unit.id, &imp.path, &imp.span)
+                    else {
+                        continue;
+                    };
+
+                    if let Some(alias) = imp.path.segments.last() {
+                        imported_modules.insert(alias.clone(), target_mod.clone());
+                    }
+
+                    match &imp.items {
+                        ImportItems::Module => {}
+                        ImportItems::All => {
+                            if let Some(target_pkg) = self.packages.get(&target_mod.package) {
+                                for ((m_id, name), rdecl) in &target_pkg.resolved_decls {
+                                    if m_id == &target_mod && rdecl.vis.is_visible_from(&unit.id) {
+                                        imported_symbols.insert(name.clone(), target_mod.clone());
+                                    }
+                                }
+                            }
+                        }
+                        ImportItems::Named(items) => {
+                            for (name, item_span) in items {
+                                imported_symbols.insert(name.clone(), target_mod.clone());
+                                self.check_symbol_visibility(
+                                    &unit.id,
+                                    &target_mod,
+                                    name,
+                                    item_span,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                for access in &unit.accesses {
+                    if let Some(mod_path) = &access.target_module {
+                        let resolved_mod = match mod_path.segments.as_slice() {
+                            [alias] if imported_modules.contains_key(alias) => {
+                                Some(imported_modules[alias].clone())
+                            }
+                            _ => self
+                                .resolve_module_path(&origin, &unit.id, mod_path, &access.span)
+                                .ok(),
+                        };
+                        if let Some(target_mod) = resolved_mod {
+                            self.check_symbol_visibility(
+                                &unit.id,
+                                &target_mod,
+                                &access.symbol,
+                                &access.span,
+                            );
+                            if let Some(ctor_name) = &access.constructor {
+                                self.check_constructor_and_fields(
+                                    &unit.id,
+                                    &target_mod,
+                                    ctor_name,
+                                    &access.fields,
+                                    &access.span,
+                                );
+                            }
+                        }
+                    } else if let Some(ctor_name) = &access.constructor {
+                        let owner_mod = imported_symbols
+                            .get(ctor_name)
+                            .cloned()
+                            .unwrap_or_else(|| unit.id.clone());
+                        if owner_mod != unit.id {
+                            self.check_constructor_and_fields(
+                                &unit.id,
+                                &owner_mod,
+                                ctor_name,
+                                &access.fields,
+                                &access.span,
+                            );
+                        }
+                    }
+                }
+
+                for decl in &unit.decls {
+                    let type_refs: Vec<&TypeRef> = match &decl.kind {
+                        DeclKind::Function { type_refs } | DeclKind::TypeAlias { type_refs } => {
+                            type_refs.iter().collect()
+                        }
+                        DeclKind::Data { constructors } => constructors
+                            .iter()
+                            .flat_map(|c| {
+                                c.payload_type_refs
+                                    .iter()
+                                    .chain(c.fields.iter().flat_map(|f| f.type_refs.iter()))
+                            })
+                            .collect(),
+                        DeclKind::Class | DeclKind::Effect => Vec::new(),
+                    };
+                    for tref in type_refs {
+                        if let Some(mod_path) = &tref.module {
+                            let resolved_mod = match mod_path.segments.as_slice() {
+                                [alias] if imported_modules.contains_key(alias) => {
+                                    Some(imported_modules[alias].clone())
+                                }
+                                _ => self
+                                    .resolve_module_path(&origin, &unit.id, mod_path, &tref.span)
+                                    .ok(),
+                            };
+                            if let Some(target_mod) = resolved_mod {
+                                self.check_symbol_visibility(
+                                    &unit.id,
+                                    &target_mod,
+                                    &tref.name,
+                                    &tref.span,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_symbol_visibility(
+        &mut self,
+        caller: &ModuleId,
+        target_mod: &ModuleId,
+        symbol: &str,
+        span: &Span,
+    ) {
+        let Some(pkg) = self.packages.get(&target_mod.package) else {
+            return;
+        };
+
+        if let Some(rdecl) = pkg
+            .resolved_decls
+            .get(&(target_mod.clone(), symbol.to_owned()))
+        {
+            if !rdecl.vis.is_visible_from(caller) {
+                self.bag.push(
+                    Diagnostic::error(
+                        CODE_VISIBILITY_VIOLATION,
+                        span.clone(),
+                        format!(
+                            "symbol `{symbol}` in `{target_mod}` is {} and cannot be accessed from `{caller}`",
+                            rdecl.vis.describe()
+                        ),
+                    )
+                    .with_related(RelatedSpan::new(
+                        rdecl.decl.span.clone(),
+                        format!("`{symbol}` defined here"),
+                    )),
+                );
+            }
+            return;
+        }
+
+        if let Some(rctor) = pkg
+            .resolved_ctors
+            .get(&(target_mod.clone(), symbol.to_owned()))
+            && !rctor.vis.is_visible_from(caller)
+        {
+            self.bag.push(
+                Diagnostic::error(
+                    CODE_VISIBILITY_VIOLATION,
+                    span.clone(),
+                    format!(
+                        "constructor `{symbol}` in `{target_mod}` is {} and cannot be accessed from `{caller}`",
+                        rctor.vis.describe()
+                    ),
+                )
+                .with_related(RelatedSpan::new(
+                    rctor.ctor.span.clone(),
+                    format!("constructor `{symbol}` defined here"),
+                )),
+            );
+        }
+    }
+
+    fn check_constructor_and_fields(
+        &mut self,
+        caller: &ModuleId,
+        target_mod: &ModuleId,
+        ctor_name: &str,
+        accessed_fields: &[(String, Span)],
+        span: &Span,
+    ) {
+        let Some(pkg) = self.packages.get(&target_mod.package) else {
+            return;
+        };
+        let Some(rctor) = pkg
+            .resolved_ctors
+            .get(&(target_mod.clone(), ctor_name.to_owned()))
+        else {
+            return;
+        };
+
+        if !rctor.vis.is_visible_from(caller) {
+            self.bag.push(
+                Diagnostic::error(
+                    CODE_VISIBILITY_VIOLATION,
+                    span.clone(),
+                    format!(
+                        "constructor `{ctor_name}` of `{}` in `{target_mod}` is {} and cannot be used from `{caller}`",
+                        rctor.owner_type,
+                        rctor.vis.describe()
+                    ),
+                )
+                .with_related(RelatedSpan::new(
+                    rctor.ctor.span.clone(),
+                    format!("constructor `{ctor_name}` defined here"),
+                )),
+            );
+            return;
+        }
+
+        for (field_name, field_span) in accessed_fields {
+            if let Some((field_decl, field_vis)) = rctor.fields.get(field_name)
+                && !field_vis.is_visible_from(caller)
+            {
+                self.bag.push(
+                    Diagnostic::error(
+                        CODE_VISIBILITY_VIOLATION,
+                        field_span.clone(),
+                        format!(
+                            "field `{field_name}` of `{ctor_name}` in `{target_mod}` is {} and cannot be accessed from `{caller}`",
+                            field_vis.describe()
+                        ),
+                    )
+                    .with_related(RelatedSpan::new(
+                        field_decl.span.clone(),
+                        format!("field `{field_name}` declared here"),
+                    )),
+                );
+            }
+        }
+    }
+
+    fn check_private_in_public(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            let decls: Vec<(ModuleId, ResolvedDecl)> = self
+                .packages
+                .get(&origin)
+                .map(|p| {
+                    p.resolved_decls
+                        .iter()
+                        .map(|((m, _), d)| (m.clone(), d.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for (mod_id, rdecl) in decls {
+                if matches!(rdecl.vis, ResolvedVisibility::Private(_)) {
+                    continue;
+                }
+                match &rdecl.decl.kind {
+                    DeclKind::Function { type_refs } | DeclKind::TypeAlias { type_refs } => {
+                        for tref in type_refs {
+                            self.verify_type_not_more_private(
+                                &mod_id,
+                                &rdecl.decl.name,
+                                &rdecl.vis,
+                                tref,
+                            );
+                        }
+                    }
+                    DeclKind::Data { constructors } => {
+                        for ctor in constructors {
+                            for tref in &ctor.payload_type_refs {
+                                self.verify_type_not_more_private(
+                                    &mod_id,
+                                    &rdecl.decl.name,
+                                    &rdecl.vis,
+                                    tref,
+                                );
+                            }
+                            for field in &ctor.fields {
+                                let field_vis = self
+                                    .packages
+                                    .get(&origin)
+                                    .and_then(|p| {
+                                        p.resolved_ctors.get(&(mod_id.clone(), ctor.name.clone()))
+                                    })
+                                    .and_then(|rc| rc.fields.get(&field.name))
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or_else(|| ResolvedVisibility::Private(mod_id.clone()));
+                                if !matches!(field_vis, ResolvedVisibility::Private(_)) {
+                                    for tref in &field.type_refs {
+                                        self.verify_type_not_more_private(
+                                            &mod_id,
+                                            &field.name,
+                                            &field_vis,
+                                            tref,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DeclKind::Class | DeclKind::Effect => {}
+                }
+            }
+        }
+    }
+
+    fn verify_type_not_more_private(
+        &mut self,
+        owner_mod: &ModuleId,
+        item_name: &str,
+        item_vis: &ResolvedVisibility,
+        tref: &TypeRef,
+    ) {
+        let target_mod = match &tref.module {
+            Some(p) => match self.resolve_module_path(&owner_mod.package, owner_mod, p, &tref.span)
+            {
+                Ok(m) => m,
+                Err(_) => return,
+            },
+            None => owner_mod.clone(),
+        };
+
+        let Some(pkg) = self.packages.get(&target_mod.package) else {
+            return;
+        };
+        let Some(target_decl) = pkg
+            .resolved_decls
+            .get(&(target_mod.clone(), tref.name.clone()))
+        else {
+            return;
+        };
+
+        if !target_decl.vis.is_contained_within(item_vis) {
+            self.bag.push(
+                Diagnostic::error(
+                    CODE_PRIVATE_IN_PUBLIC,
+                    tref.span.clone(),
+                    format!(
+                        "public item `{item_name}` exposes type `{}` which is {}",
+                        tref.name,
+                        target_decl.vis.describe()
+                    ),
+                )
+                .with_related(RelatedSpan::new(
+                    target_decl.decl.span.clone(),
+                    format!("type `{}` declared here", tref.name),
+                )),
+            );
+        }
+    }
+}
+
+fn display_relative_path(root: &Path, full: &Path, prefix: &str) -> String {
+    let rel = full.strip_prefix(root).unwrap_or(full);
+    let normalized = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{prefix}{normalized}")
+}
+
+fn collect_emet_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted = Vec::new();
+    for entry in entries.flatten() {
+        sorted.push(entry.path());
+    }
+    sorted.sort();
+    for path in sorted {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_emet_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("emet") {
+            out.push(path);
+        }
+    }
+}
+
+fn module_id_from_file(origin: &PackageOrigin, src_dir: &Path, file: &Path) -> Option<ModuleId> {
+    let rel = file.strip_prefix(src_dir).ok()?;
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let last = parts.pop()?;
+    if last == "mod.emet" {
+        if parts.is_empty() {
+            return None;
+        }
+    } else {
+        let stem = last.strip_suffix(".emet")?;
+        parts.push(stem.to_owned());
+    }
+    Some(ModuleId::new(origin.clone(), parts))
+}
+
+fn is_valid_module_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_std_module(segments: &[String]) -> bool {
+    let joined = segments.join("::");
+    matches!(
+        joined.as_str(),
+        "Prelude"
+            | "Eq"
+            | "Ord"
+            | "Show"
+            | "Read"
+            | "Enum"
+            | "Bounded"
+            | "Num"
+            | "Real"
+            | "Integral"
+            | "Fractional"
+            | "RealFrac"
+            | "Semigroup"
+            | "Monoid"
+            | "Functor"
+            | "Applicative"
+            | "Monad"
+            | "MonadFail"
+            | "Foldable"
+            | "Traversable"
+            | "List"
+            | "String"
+            | "Symbol"
+            | "Bytes"
+            | "Map"
+            | "Set"
+            | "File"
+            | "Dir"
+            | "Path"
+            | "Env"
+            | "Exit"
+            | "Timeout"
+            | "Process"
+            | "Time"
+            | "Net"
+            | "Test"
+            | "Test::Assert"
+            | "Test::Spec"
+            | "Test::Prop"
+            | "Test::Prop::Exhaustive"
+            | "Test::Prop::StateMachine"
+            | "Test::Golden"
+            | "Test::Doc"
+            | "Data::List"
+            | "Data::Map"
+            | "Data::Set"
+            | "Data::String"
+            | "Data::Bytes"
+            | "Control::Monad"
+            | "Control::Applicative"
+            | "Control::Functor"
+            | "System::File"
+            | "System::Dir"
+            | "System::Path"
+            | "System::Env"
+            | "System::Exit"
+            | "System::Timeout"
+            | "System::Process"
+            | "System::Time"
+            | "System::Net"
+    )
+}
+
+/// Lightweight parser for `.emet` `import`, `pub(...)` declarations, and cross-module accesses.
+fn parse_module_unit(
+    id: ModuleId,
+    file_path: &str,
+    source: &str,
+    bag: &mut DiagnosticBag,
+) -> ModuleUnit {
+    let mut imports = Vec::new();
+    let mut decls = Vec::new();
+    let mut accesses = Vec::new();
+
+    let mut offset = 0usize;
+    for raw_line in source.split('\n') {
+        let line_start = offset;
+        offset += raw_line.len() + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let code_part = strip_line_comment(line);
+        let trimmed = code_part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = code_part.len() - code_part.trim_start().len();
+        let trimmed_start = line_start + indent;
+
+        if indent == 0 && trimmed.starts_with("import") && after_kw(trimmed, "import") {
+            if let Some(imp) = parse_import_line(file_path, source, trimmed_start, trimmed, bag) {
+                imports.push(imp);
+            }
+            continue;
+        }
+
+        if indent == 0
+            && let Some(decl) = parse_top_level_decl(file_path, source, trimmed_start, trimmed, bag)
+        {
+            decls.push(decl);
+            continue;
+        }
+
+        extract_accesses_from_line(file_path, source, trimmed_start, trimmed, &mut accesses);
+    }
+
+    ModuleUnit {
+        id,
+        file_path: file_path.to_owned(),
+        imports,
+        decls,
+        accesses,
+    }
+}
+
+fn after_kw(s: &str, kw: &str) -> bool {
+    s.strip_prefix(kw)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            idx += 1;
+            continue;
+        }
+        if b == b'-' && idx + 1 < bytes.len() && bytes[idx + 1] == b'-' {
+            return &line[..idx];
+        }
+        idx += 1;
+    }
+    line
+}
+
+fn parse_import_line(
+    file: &str,
+    source: &str,
+    line_start: usize,
+    trimmed: &str,
+    bag: &mut DiagnosticBag,
+) -> Option<ImportDecl> {
+    let rest = trimmed["import".len()..].trim_start();
+    let rest_offset = line_start + (trimmed.len() - rest.len());
+    let span = Span::from_source(file, source, line_start, line_start + trimmed.len());
+
+    // Form 1: `import foo::bar::{a, b}` or `import foo::bar::*`
+    if let Some(brace_pos) = rest.find("::{") {
+        let mod_raw = rest[..brace_pos].trim();
+        let after_brace = &rest[brace_pos + 3..];
+        let close_pos = after_brace.find('}')?;
+        let items_raw = &after_brace[..close_pos];
+        let path = match ModulePath::parse(mod_raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
+                return None;
+            }
+        };
+        let items_base = rest_offset + brace_pos + 3;
+        let items = parse_item_list(file, source, items_base, items_raw);
+        return Some(ImportDecl {
+            path,
+            items: ImportItems::Named(items),
+            span,
+        });
+    }
+
+    if let Some(mod_raw) = rest.strip_suffix("::*") {
+        let path = match ModulePath::parse(mod_raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
+                return None;
+            }
+        };
+        return Some(ImportDecl {
+            path,
+            items: ImportItems::All,
+            span,
+        });
+    }
+
+    // Form 2: `import foo::bar (a, b)`
+    if let Some(paren_pos) = rest.find('(') {
+        let mod_raw = rest[..paren_pos].trim();
+        let after_paren = &rest[paren_pos + 1..];
+        let close_pos = after_paren.find(')')?;
+        let items_raw = &after_paren[..close_pos];
+        let path = match ModulePath::parse(mod_raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
+                return None;
+            }
+        };
+        let items_base = rest_offset + paren_pos + 1;
+        let items = parse_item_list(file, source, items_base, items_raw);
+        return Some(ImportDecl {
+            path,
+            items: ImportItems::Named(items),
+            span,
+        });
+    }
+
+    // Form 3: `import foo::bar`
+    let path = match ModulePath::parse(rest) {
+        Ok(p) => p,
+        Err(msg) => {
+            bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
+            return None;
+        }
+    };
+    Some(ImportDecl {
+        path,
+        items: ImportItems::Module,
+        span,
+    })
+}
+
+fn parse_item_list(file: &str, source: &str, base_offset: usize, raw: &str) -> Vec<(String, Span)> {
+    let mut items = Vec::new();
+    let mut local_off = 0usize;
+    for chunk in raw.split(',') {
+        let chunk_start = local_off;
+        local_off += chunk.len() + 1;
+        let lead_ws = chunk.len() - chunk.trim_start().len();
+        let name = chunk.trim();
+        if !name.is_empty() {
+            let start = base_offset + chunk_start + lead_ws;
+            let end = start + name.len();
+            items.push((name.to_owned(), Span::from_source(file, source, start, end)));
+        }
+    }
+    items
+}
+
+fn split_visibility_prefix<'a>(
+    file: &str,
+    source: &str,
+    base_offset: usize,
+    trimmed: &'a str,
+    bag: &mut DiagnosticBag,
+) -> Option<(Visibility, usize, &'a str)> {
+    if !after_kw(trimmed, "pub") && !trimmed.starts_with("pub(") {
+        return Some((Visibility::Private, base_offset, trimmed));
+    }
+
+    if let Some(after) = trimmed.strip_prefix("pub(") {
+        let Some(close_idx) = after.find(')') else {
+            bag.push(Diagnostic::error(
+                CODE_INVALID_VISIBILITY,
+                Span::from_source(file, source, base_offset, base_offset + trimmed.len()),
+                "unterminated `pub(...)` visibility modifier",
+            ));
+            return None;
+        };
+        let vis_str = &trimmed[..4 + close_idx + 1];
+        let rest_raw = &trimmed[4 + close_idx + 1..];
+        let rest = rest_raw.trim_start();
+        let rest_off = base_offset + (trimmed.len() - rest.len());
+        let vis = match Visibility::parse(vis_str) {
+            Ok(v) => v,
+            Err(msg) => {
+                bag.push(Diagnostic::error(
+                    CODE_INVALID_VISIBILITY,
+                    Span::from_source(file, source, base_offset, base_offset + vis_str.len()),
+                    msg,
+                ));
+                Visibility::Private
+            }
+        };
+        Some((vis, rest_off, rest))
+    } else {
+        let rest_raw = &trimmed[3..];
+        let rest = rest_raw.trim_start();
+        let rest_off = base_offset + (trimmed.len() - rest.len());
+        Some((Visibility::Public, rest_off, rest))
+    }
+}
+
+fn parse_top_level_decl(
+    file: &str,
+    source: &str,
+    line_start: usize,
+    trimmed: &str,
+    bag: &mut DiagnosticBag,
+) -> Option<ModuleDecl> {
+    let (vis, rest_off, rest) = split_visibility_prefix(file, source, line_start, trimmed, bag)?;
+    let full_span = Span::from_source(file, source, line_start, line_start + trimmed.len());
+
+    if after_kw(rest, "data") {
+        let after_data = rest[4..].trim_start();
+        let name = after_data.split_whitespace().next()?.to_owned();
+        let constructors = if let Some(eq_pos) = after_data.find('=') {
+            let raw_rhs = &after_data[eq_pos + 1..];
+            let rhs_lead = raw_rhs.len() - raw_rhs.trim_start().len();
+            let rhs = raw_rhs.trim();
+            let rhs_off = rest_off + (rest.len() - after_data.len()) + eq_pos + 1 + rhs_lead;
+            parse_data_constructors(file, source, rhs_off, rhs, bag)
+        } else {
+            Vec::new()
+        };
+        return Some(ModuleDecl {
+            name,
+            visibility: vis,
+            span: full_span,
+            kind: DeclKind::Data { constructors },
+        });
+    }
+
+    if after_kw(rest, "type") {
+        let after_type = rest[4..].trim_start();
+        let name = after_type.split_whitespace().next()?.to_owned();
+        let type_refs = if let Some(eq_pos) = after_type.find('=') {
+            let rhs = &after_type[eq_pos + 1..];
+            let rhs_off = rest_off + (rest.len() - after_type.len()) + eq_pos + 1;
+            extract_type_refs(file, source, rhs_off, rhs)
+        } else {
+            Vec::new()
+        };
+        return Some(ModuleDecl {
+            name,
+            visibility: vis,
+            span: full_span,
+            kind: DeclKind::TypeAlias { type_refs },
+        });
+    }
+
+    if after_kw(rest, "class") {
+        let name = rest[5..].split_whitespace().next()?.to_owned();
+        return Some(ModuleDecl {
+            name,
+            visibility: vis,
+            span: full_span,
+            kind: DeclKind::Class,
+        });
+    }
+
+    if after_kw(rest, "effect") {
+        let name = rest[6..].split_whitespace().next()?.to_owned();
+        return Some(ModuleDecl {
+            name,
+            visibility: vis,
+            span: full_span,
+            kind: DeclKind::Effect,
+        });
+    }
+
+    // Function / value type signature: `[vis] name :: Type`
+    if let Some(sig_pos) = rest.find("::") {
+        let lhs = rest[..sig_pos].trim();
+        if is_valid_module_segment(lhs) {
+            let rhs = &rest[sig_pos + 2..];
+            let rhs_off = rest_off + sig_pos + 2;
+            let type_refs = extract_type_refs(file, source, rhs_off, rhs);
+            return Some(ModuleDecl {
+                name: lhs.to_owned(),
+                visibility: vis,
+                span: full_span,
+                kind: DeclKind::Function { type_refs },
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_data_constructors(
+    file: &str,
+    source: &str,
+    rhs_off: usize,
+    rhs: &str,
+    bag: &mut DiagnosticBag,
+) -> Vec<ConstructorDecl> {
+    let mut ctors = Vec::new();
+    let mut local_off = 0usize;
+    for branch in split_top_level_pipes(rhs) {
+        let branch_start = rhs_off + local_off;
+        local_off += branch.len() + 1;
+        let lead_ws = branch.len() - branch.trim_start().len();
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let start = branch_start + lead_ws;
+        let Some((vis, rest_off, rest)) =
+            split_visibility_prefix(file, source, start, trimmed, bag)
+        else {
+            continue;
+        };
+        let ctor_name = rest
+            .split(|c: char| c.is_whitespace() || c == '{')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if ctor_name.is_empty() {
+            continue;
+        }
+        let ctor_span = Span::from_source(file, source, start, start + trimmed.len());
+        if let (Some(open_b), Some(close_b)) = (rest.find('{'), rest.rfind('}'))
+            && open_b < close_b
+        {
+            let fields_str = &rest[open_b + 1..close_b];
+            let fields_off = rest_off + open_b + 1;
+            let fields = parse_record_fields(file, source, fields_off, fields_str, bag);
+            ctors.push(ConstructorDecl {
+                name: ctor_name.to_owned(),
+                visibility: vis,
+                span: ctor_span,
+                fields,
+                payload_type_refs: Vec::new(),
+            });
+        } else {
+            let after_name = &rest[ctor_name.len()..];
+            let payload_type_refs =
+                extract_type_refs(file, source, rest_off + ctor_name.len(), after_name);
+            ctors.push(ConstructorDecl {
+                name: ctor_name.to_owned(),
+                visibility: vis,
+                span: ctor_span,
+                fields: Vec::new(),
+                payload_type_refs,
+            });
+        }
+    }
+    ctors
+}
+
+fn split_top_level_pipes(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' | '(' | '[' => brace_depth += 1,
+            '}' | ')' | ']' => brace_depth = brace_depth.saturating_sub(1),
+            '|' if brace_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn parse_record_fields(
+    file: &str,
+    source: &str,
+    fields_off: usize,
+    fields_str: &str,
+    bag: &mut DiagnosticBag,
+) -> Vec<FieldDecl> {
+    let mut fields = Vec::new();
+    let mut local_off = 0usize;
+    for chunk in fields_str.split(',') {
+        let chunk_start = fields_off + local_off;
+        local_off += chunk.len() + 1;
+        let lead_ws = chunk.len() - chunk.trim_start().len();
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let start = chunk_start + lead_ws;
+        let Some((vis, rest_off, rest)) =
+            split_visibility_prefix(file, source, start, trimmed, bag)
+        else {
+            continue;
+        };
+        let Some(colon_pos) = rest.find("::") else {
+            continue;
+        };
+        let field_name = rest[..colon_pos].trim();
+        if field_name.is_empty() {
+            continue;
+        }
+        let ty_str = &rest[colon_pos + 2..];
+        let type_refs = extract_type_refs(file, source, rest_off + colon_pos + 2, ty_str);
+        fields.push(FieldDecl {
+            name: field_name.to_owned(),
+            visibility: vis,
+            span: Span::from_source(file, source, start, start + trimmed.len()),
+            type_refs,
+        });
+    }
+    fields
+}
+
+fn extract_type_refs(file: &str, source: &str, base_off: usize, expr: &str) -> Vec<TypeRef> {
+    let mut refs = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_' {
+            let tok_start = idx;
+            while idx < bytes.len() && is_path_char(bytes[idx]) {
+                idx += 1;
+            }
+            let token = &expr[tok_start..idx];
+            if let Some(last_sep) = token.rfind("::") {
+                let mod_part = &token[..last_sep];
+                let sym = &token[last_sep + 2..];
+                if let Ok(path) = ModulePath::parse(mod_part)
+                    && sym.starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    refs.push(TypeRef {
+                        module: Some(path),
+                        name: sym.to_owned(),
+                        span: Span::from_source(file, source, base_off + tok_start, base_off + idx),
+                    });
+                }
+            } else if token.starts_with(|c: char| c.is_ascii_uppercase()) {
+                refs.push(TypeRef {
+                    module: None,
+                    name: token.to_owned(),
+                    span: Span::from_source(file, source, base_off + tok_start, base_off + idx),
+                });
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    refs
+}
+
+fn extract_accesses_from_line(
+    file: &str,
+    source: &str,
+    base_off: usize,
+    line: &str,
+    out: &mut Vec<SymbolAccess>,
+) {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            idx += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let tok_start = idx;
+            while idx < bytes.len() && is_path_char(bytes[idx]) {
+                idx += 1;
+            }
+            let token = &line[tok_start..idx];
+            let after = &line[idx..];
+            let trimmed_after = after.trim_start();
+
+            // Check for record constructor literal `Ctor { f = ..., ... }`
+            let (ctor, fields, end_idx) = if trimmed_after.starts_with('{')
+                && token
+                    .split("::")
+                    .last()
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+            {
+                let brace_offset = idx + (after.len() - trimmed_after.len());
+                if let Some(close_rel) = find_matching_brace(&line[brace_offset..]) {
+                    let body = &line[brace_offset + 1..brace_offset + close_rel];
+                    let body_off = base_off + brace_offset + 1;
+                    let parsed_fields = parse_record_literal_fields(file, source, body_off, body);
+                    let ctor_name = token.split("::").last().map(str::to_owned);
+                    (ctor_name, parsed_fields, brace_offset + close_rel + 1)
+                } else {
+                    (None, Vec::new(), idx)
+                }
+            } else {
+                (None, Vec::new(), idx)
+            };
+
+            if let Some(last_sep) = token.rfind("::") {
+                let mod_part = &token[..last_sep];
+                let sym = &token[last_sep + 2..];
+                if let Ok(path) = ModulePath::parse(mod_part)
+                    && !sym.is_empty()
+                {
+                    out.push(SymbolAccess {
+                        target_module: Some(path),
+                        symbol: sym.to_owned(),
+                        constructor: ctor,
+                        fields,
+                        span: Span::from_source(
+                            file,
+                            source,
+                            base_off + tok_start,
+                            base_off + end_idx,
+                        ),
+                    });
+                }
+            } else if ctor.is_some() {
+                out.push(SymbolAccess {
+                    target_module: None,
+                    symbol: token.to_owned(),
+                    constructor: ctor,
+                    fields,
+                    span: Span::from_source(file, source, base_off + tok_start, base_off + end_idx),
+                });
+            }
+            idx = end_idx;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn find_matching_brace(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_record_literal_fields(
+    file: &str,
+    source: &str,
+    base_off: usize,
+    body: &str,
+) -> Vec<(String, Span)> {
+    let mut fields = Vec::new();
+    let mut local_off = 0usize;
+    for chunk in body.split(',') {
+        let chunk_start = base_off + local_off;
+        local_off += chunk.len() + 1;
+        let Some(eq_pos) = chunk.find('=') else {
+            continue;
+        };
+        let lhs = &chunk[..eq_pos];
+        let lead_ws = lhs.len() - lhs.trim_start().len();
+        let name = lhs.trim();
+        if is_valid_module_segment(name) {
+            let start = chunk_start + lead_ws;
+            let end = start + name.len();
+            fields.push((name.to_owned(), Span::from_source(file, source, start, end)));
+        }
+    }
+    fields
+}
+
+fn is_path_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b':'
+}
