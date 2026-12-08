@@ -16,6 +16,9 @@ const CODE_MANIFEST_SCHEMA: DiagnosticCode = DiagnosticCode::from_static("E03005
 
 const MANIFEST_FILENAME: &str = "emet.toml";
 
+/// Maximum nesting depth for TOML arrays, inline tables, and dotted key tables.
+pub const MAX_TOML_DEPTH: usize = 128;
+
 const RESERVED_PACKAGE_NAMES: &[&str] = &["std", "package", "self", "super", "crate"];
 
 /// A TOML value annotated with its UTF-8 source span.
@@ -158,24 +161,62 @@ impl EmetManifest {
         self.package.entry.as_deref().unwrap_or("src/main.emet")
     }
 
-    /// Resolves the package root source file relative to `root_dir`.
+    /// Resolves the package root source file relative to `root_dir`, rejecting
+    /// absolute paths, parent traversal (`..`), and symlinks escaping `root_dir`.
     ///
     /// When `[package].entry` is omitted, checks `src/main.emet` first and falls
     /// back to `src/lib.emet` if present on disk.
-    #[must_use]
-    pub fn resolve_entry_file(&self, root_dir: &Path) -> PathBuf {
+    pub fn resolve_entry_file(&self, root_dir: &Path) -> Result<PathBuf, DiagnosticBag> {
+        let make_err = |msg: String| {
+            let mut bag = DiagnosticBag::new();
+            bag.push(Diagnostic::error(
+                CODE_MANIFEST_SCHEMA,
+                Span::new(MANIFEST_FILENAME, 1, 1, ByteRange::new(0, 0)),
+                msg,
+            ));
+            bag
+        };
+
         if let Some(entry) = &self.package.entry {
-            return root_dir.join(entry);
+            if !is_valid_relative_path(entry) {
+                return Err(make_err(format!(
+                    "invalid `package.entry` path `{entry}` (must be a relative path inside the package root)"
+                )));
+            }
+            let canon_root = fs::canonicalize(root_dir).map_err(|err| {
+                make_err(format!(
+                    "failed to canonicalize package root `{}`: {err}",
+                    root_dir.display()
+                ))
+            })?;
+            return crate::runtime::resolve_contained_path(&canon_root, Path::new(entry)).map_err(
+                |reason| make_err(format!("invalid `package.entry` path `{entry}`: {reason}")),
+            );
         }
-        let main_path = root_dir.join("src/main.emet");
+
+        let canon_root = fs::canonicalize(root_dir).map_err(|err| {
+            make_err(format!(
+                "failed to canonicalize package root `{}`: {err}",
+                root_dir.display()
+            ))
+        })?;
+        let main_path =
+            crate::runtime::resolve_contained_path(&canon_root, Path::new("src/main.emet"))
+                .map_err(|reason| {
+                    make_err(format!("invalid default entry `src/main.emet`: {reason}"))
+                })?;
         if main_path.is_file() {
-            return main_path;
+            return Ok(main_path);
         }
-        let lib_path = root_dir.join("src/lib.emet");
+        let lib_path =
+            crate::runtime::resolve_contained_path(&canon_root, Path::new("src/lib.emet"))
+                .map_err(|reason| {
+                    make_err(format!("invalid default entry `src/lib.emet`: {reason}"))
+                })?;
         if lib_path.is_file() {
-            return lib_path;
+            return Ok(lib_path);
         }
-        main_path
+        Ok(main_path)
     }
 }
 
@@ -353,7 +394,7 @@ impl<'a> TomlParser<'a> {
         self.pos += 1; // '='
         self.skip_inline_ws();
 
-        let Some(value) = self.parse_value() else {
+        let Some(value) = self.parse_value(0) else {
             self.skip_to_eol();
             return;
         };
@@ -385,6 +426,16 @@ impl<'a> TomlParser<'a> {
         header_span: Span,
         is_explicit_header: bool,
     ) -> bool {
+        if path.len() > MAX_TOML_DEPTH {
+            let s = path.first().map_or(0, |p| p.span.range.start);
+            let e = path.last().map_or(s, |p| p.span.range.end);
+            self.push_syntax_error(
+                s,
+                e,
+                format!("TOML table nesting depth exceeds maximum of {MAX_TOML_DEPTH}"),
+            );
+            return false;
+        }
         if let Err((s, e, msg)) =
             ensure_table_recursive(&mut self.root, path, &header_span, is_explicit_header)
         {
@@ -396,6 +447,16 @@ impl<'a> TomlParser<'a> {
     }
 
     fn insert_path(&mut self, path: &[Spanned<String>], value: Spanned<TomlValue>) {
+        if path.len() > MAX_TOML_DEPTH {
+            let s = path.first().map_or(0, |p| p.span.range.start);
+            let e = path.last().map_or(s, |p| p.span.range.end);
+            self.push_syntax_error(
+                s,
+                e,
+                format!("TOML key nesting depth exceeds maximum of {MAX_TOML_DEPTH}"),
+            );
+            return;
+        }
         if let Err((s, e, msg)) = insert_recursive(&mut self.root, path, value) {
             self.push_syntax_error(s, e, msg);
         }
@@ -440,7 +501,7 @@ impl<'a> TomlParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Option<Spanned<TomlValue>> {
+    fn parse_value(&mut self, depth: usize) -> Option<Spanned<TomlValue>> {
         let start = self.pos;
         match self.peek() {
             Some(b'"') => self
@@ -449,8 +510,8 @@ impl<'a> TomlParser<'a> {
             Some(b'\'') => self
                 .parse_literal_string()
                 .map(|s| Spanned::new(TomlValue::String(s.value), s.span)),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_inline_table(),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'{') => self.parse_inline_table(depth),
             Some(b't' | b'f') => self.parse_boolean_or_invalid(),
             Some(b'+' | b'-' | b'0'..=b'9') => self.parse_integer(),
             _ => {
@@ -639,8 +700,17 @@ impl<'a> TomlParser<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> Option<Spanned<TomlValue>> {
+    fn parse_array(&mut self, depth: usize) -> Option<Spanned<TomlValue>> {
         let start = self.pos;
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_TOML_DEPTH {
+            self.push_syntax_error(
+                start,
+                (start + 1).min(self.bytes.len()),
+                format!("TOML nesting depth exceeds maximum of {MAX_TOML_DEPTH}"),
+            );
+            return None;
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
 
@@ -659,7 +729,7 @@ impl<'a> TomlParser<'a> {
                     ));
                 }
                 _ => {
-                    let elem = self.parse_value()?;
+                    let elem = self.parse_value(next_depth)?;
                     items.push(elem);
                     self.skip_ws_comments_and_newlines();
                     match self.peek() {
@@ -679,8 +749,17 @@ impl<'a> TomlParser<'a> {
         }
     }
 
-    fn parse_inline_table(&mut self) -> Option<Spanned<TomlValue>> {
+    fn parse_inline_table(&mut self, depth: usize) -> Option<Spanned<TomlValue>> {
         let start = self.pos;
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_TOML_DEPTH {
+            self.push_syntax_error(
+                start,
+                (start + 1).min(self.bytes.len()),
+                format!("TOML nesting depth exceeds maximum of {MAX_TOML_DEPTH}"),
+            );
+            return None;
+        }
         self.pos += 1; // '{'
         let mut table = BTreeMap::new();
 
@@ -700,6 +779,15 @@ impl<'a> TomlParser<'a> {
                 }
                 _ => {
                     let key_path = self.parse_dotted_key()?;
+                    if next_depth.saturating_add(key_path.len()) > MAX_TOML_DEPTH.saturating_add(1)
+                    {
+                        self.push_syntax_error(
+                            start,
+                            (self.pos + 1).min(self.bytes.len()),
+                            format!("TOML nesting depth exceeds maximum of {MAX_TOML_DEPTH}"),
+                        );
+                        return None;
+                    }
                     self.skip_inline_ws();
                     if self.peek() != Some(b'=') {
                         self.push_syntax_error(
@@ -711,7 +799,7 @@ impl<'a> TomlParser<'a> {
                     }
                     self.pos += 1;
                     self.skip_inline_ws();
-                    let val = self.parse_value()?;
+                    let val = self.parse_value(next_depth)?;
                     if !insert_into_map(
                         &mut table,
                         &key_path,

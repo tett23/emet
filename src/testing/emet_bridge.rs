@@ -12,8 +12,8 @@ use crate::diagnostic::{
     format_diagnostics, should_use_color_for_stderr,
 };
 use crate::eval::{
-    EvalConfig, FrozenVal, eval_doctest_expr, eval_module_binding_frozen, invoke_frozen_callable,
-    show_frozen_val,
+    EvalConfig, FrozenVal, Value, eval_doctest_expr, eval_module_binding_frozen,
+    invoke_frozen_callable, show_frozen_val,
 };
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::numeric::{BigInt, BigNat};
@@ -23,6 +23,7 @@ use crate::testing::doc::{extract_doctests_from_source, format_doctest_failure};
 use crate::testing::golden::{GoldenOptions, check_golden_bytes};
 use crate::testing::prop::{Gen, PropOutcome, Range, check_prop};
 use crate::testing::runner::{TestConfig, TestOutputFormat, TestReport, run_test_tree};
+use crate::testing::sandbox::DeterministicSandbox;
 use crate::testing::tree::{AfterScope, DependencyType, ResourceSpec, TestEffectClass, TestTree};
 use crate::typesys::test_tree_binding_names;
 
@@ -579,7 +580,7 @@ fn lower_frozen_tree(
                         seed: ctx.seed,
                         ..EvalConfig::default()
                     };
-                    for tier in tiers_owned.iter().take(depth + 1) {
+                    for tier in tiers_owned.iter().take(depth.saturating_add(1)) {
                         let FrozenVal::List(items) = tier else {
                             return Err("malformed tier in exhaustive test".to_owned());
                         };
@@ -635,13 +636,13 @@ fn lower_frozen_tree(
         ("GoldenString", [FrozenVal::String(name), FrozenVal::String(ref_p), action]) => {
             let m = Arc::clone(&module);
             let act = action.clone();
-            let ref_path = PathBuf::from(ref_p);
-            let gopts = golden_opts.clone();
+            let ref_path_str = ref_p.clone();
             let gname = name.clone();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
+                    use crate::eval::HostEffectHandler as _;
                     let cfg = EvalConfig {
                         seed: ctx.seed,
                         ..EvalConfig::default()
@@ -652,7 +653,28 @@ fn lower_frozen_tree(
                     let FrozenVal::String(actual_str) = val else {
                         return Err("goldenVsString action must return String".to_owned());
                     };
-                    check_golden_bytes(&gname, &ref_path, None, actual_str.as_bytes(), &gopts)
+                    let sandbox = DeterministicSandbox::new(ctx.seed);
+                    let expected = sandbox
+                        .handle_host_effect(
+                            "File",
+                            "read",
+                            &[Value::String(ref_path_str.clone())],
+                        )
+                        .map_err(|_| {
+                            format!(
+                                "[E08003] goldenVsString `{gname}` cannot access host path `{ref_path_str}` in PureDeterministic mode; use `goldenVsFile` for host filesystem golden tests"
+                            )
+                        })?;
+                    let Value::String(expected_str) = expected else {
+                        return Err("[E08003] invalid virtual golden payload".to_owned());
+                    };
+                    if expected_str == actual_str {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "[E08003] golden mismatch for `{gname}` ({ref_path_str})"
+                        ))
+                    }
                 },
             ))
         }
@@ -668,13 +690,13 @@ fn lower_frozen_tree(
             let m = Arc::clone(&module);
             let act = action.clone();
             let df = diff_fn.clone();
-            let ref_path = PathBuf::from(ref_p);
-            let gopts = golden_opts.clone();
+            let ref_path_str = ref_p.clone();
             let gname = name.clone();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
+                    use crate::eval::HostEffectHandler as _;
                     let cfg = EvalConfig {
                         seed: ctx.seed,
                         ..EvalConfig::default()
@@ -685,50 +707,77 @@ fn lower_frozen_tree(
                     let FrozenVal::String(actual_str) = val else {
                         return Err("goldenVsStringDiff action must return String".to_owned());
                     };
-                    match check_golden_bytes(&gname, &ref_path, None, actual_str.as_bytes(), &gopts)
-                    {
-                        Ok(()) => Ok(()),
-                        Err(base_err) => {
-                            if let Ok(exp_str) = fs::read_to_string(&ref_path)
-                                && let Ok((FrozenVal::String(custom), _)) = invoke_frozen_callable(
-                                    &m,
-                                    &df,
-                                    vec![FrozenVal::String(exp_str), FrozenVal::String(actual_str)],
-                                    &cfg,
-                                    None,
-                                )
-                            {
-                                return Err(format!("{base_err}\n{custom}"));
-                            }
-                            Err(base_err)
+                    let sandbox = DeterministicSandbox::new(ctx.seed);
+                    let expected = sandbox
+                        .handle_host_effect(
+                            "File",
+                            "read",
+                            &[Value::String(ref_path_str.clone())],
+                        )
+                        .map_err(|_| {
+                            format!(
+                                "[E08003] goldenVsStringDiff `{gname}` cannot access host path `{ref_path_str}` in PureDeterministic mode; use `goldenVsFile` for host filesystem golden tests"
+                            )
+                        })?;
+                    let Value::String(expected_str) = expected else {
+                        return Err("[E08003] invalid virtual golden payload".to_owned());
+                    };
+                    if expected_str == actual_str {
+                        Ok(())
+                    } else {
+                        let base_err =
+                            format!("[E08003] golden mismatch for `{gname}` ({ref_path_str})");
+                        if let Ok((FrozenVal::String(custom), _)) = invoke_frozen_callable(
+                            &m,
+                            &df,
+                            vec![
+                                FrozenVal::String(expected_str),
+                                FrozenVal::String(actual_str),
+                            ],
+                            &cfg,
+                            None,
+                        ) {
+                            return Err(format!("{base_err}\n{custom}"));
                         }
+                        Err(base_err)
                     }
                 },
             ))
         }
         ("DocFile", [FrozenVal::String(path)]) => {
-            let src = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read doctest file `{path}`: {e}"))?;
-            let cases = extract_doctests_from_source(path, &src);
-            let arc_src = Arc::new(src);
-            let mut parse_bag = DiagnosticBag::new();
-            let parsed_mod = parse_module(path, &arc_src, &mut parse_bag)
-                .map(Arc::new)
-                .unwrap_or_else(|| Arc::clone(&module));
-            let children = cases
-                .into_iter()
-                .map(|case| {
-                    let m = Arc::clone(&parsed_mod);
-                    let s = Arc::clone(&arc_src);
-                    let label = format!("line_{}", case.line);
-                    TestTree::single_test(label, TestEffectClass::PureDeterministic, move |ctx| {
-                        let cfg = EvalConfig {
-                            seed: ctx.seed,
-                            ..EvalConfig::default()
-                        };
-                        match eval_doctest_expr(&m, &case.input_expr, &cfg) {
-                            Ok(actual) if actual == case.expected_lines.join("\n") => Ok(()),
-                            Ok(actual) => Err(format_doctest_failure(&case, &s, &actual, false)),
+            let path_owned = path.clone();
+            let fallback_mod = Arc::clone(&module);
+            Ok(TestTree::single_test(
+                format!("doctest:{path_owned}"),
+                TestEffectClass::PureDeterministic,
+                move |ctx| {
+                    use crate::eval::HostEffectHandler as _;
+                    let sandbox = DeterministicSandbox::new(ctx.seed);
+                    let content = sandbox
+                        .handle_host_effect("File", "read", &[Value::String(path_owned.clone())])
+                        .map_err(|_| {
+                            format!(
+                                "[E08004] doctestFile cannot read host path `{path_owned}` in PureDeterministic mode"
+                            )
+                        })?;
+                    let Value::String(src) = content else {
+                        return Err("[E08004] invalid virtual doctest payload".to_owned());
+                    };
+                    let cases = extract_doctests_from_source(&path_owned, &src);
+                    let mut parse_bag = DiagnosticBag::new();
+                    let parsed_mod = parse_module(&path_owned, &src, &mut parse_bag)
+                        .map(Arc::new)
+                        .unwrap_or_else(|| Arc::clone(&fallback_mod));
+                    let cfg = EvalConfig {
+                        seed: ctx.seed,
+                        ..EvalConfig::default()
+                    };
+                    for case in cases {
+                        match eval_doctest_expr(&parsed_mod, &case.input_expr, &cfg) {
+                            Ok(actual) if actual == case.expected_lines.join("\n") => {}
+                            Ok(actual) => {
+                                return Err(format_doctest_failure(&case, &src, &actual, false));
+                            }
                             Err(bag) => {
                                 let txt = format_diagnostics(
                                     &bag,
@@ -736,13 +785,13 @@ fn lower_frozen_tree(
                                     OutputFormat::Human,
                                     false,
                                 );
-                                Err(format_doctest_failure(&case, &s, txt.trim(), false))
+                                return Err(format_doctest_failure(&case, &src, txt.trim(), false));
                             }
                         }
-                    })
-                })
-                .collect();
-            Ok(TestTree::group(format!("doctest:{path}"), children))
+                    }
+                    Ok(())
+                },
+            ))
         }
         (
             "StateMachine",

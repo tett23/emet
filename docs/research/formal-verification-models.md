@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md) および [ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md) に基づき、コンパイラの停止性証明モデルと並列テストランナーの安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、および [ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーの安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -16,6 +16,20 @@
 
 中レベル表現である [src/compiler/mssa.rs](../../src/compiler/mssa.rs) の CFG 降下では、`CoreExpr` の構文木を再帰的に 1 回ずつ走査して基本ブロック列を生成する。
 そのため、すべての変換は入力 `CoreExpr::size` に関して構造的再帰で終了する。
+
+## パス封じ込めおよびパーサ停止性モデル（Lean 4）
+
+サンドボックスおよびマニフェスト解決における正規化パス封じ込めと、再帰下降パーサの深度ガスによる有限停止性は、[formal/PathContainment.lean](../../formal/PathContainment.lean) で定義する。
+このモデルは、[src/runtime/mod.rs](../../src/runtime/mod.rs) の `RuntimeHostHandler` および `resolve_contained_path`、[src/manifest.rs](../../src/manifest.rs) の `EmetManifest::resolve_entry_file` および `TomlParser`（`MAX_TOML_DEPTH = 128`）、ならびに [src/syntax.rs](../../src/syntax.rs) の `Parser`（`MAX_SYNTAX_DEPTH = 256`）に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 対応する不変条件 |
+| --- | --- | --- |
+| `Emet.PathContainment.startsWithPath` | `src/runtime/mod.rs` の `resolve_contained_path` | 正規化後の解決パスが `canonical_sandbox_root` を接頭辞に持つ性質 |
+| `Emet.PathContainment.resolveContained_contains_root` | `src/manifest.rs` の `EmetManifest::resolve_entry_file` | 相対パス正規化によるパッケージルート外への越境拒否 |
+| `Emet.PathContainment.resolveWithHops_contains_root` | `src/runtime/mod.rs` の `RuntimeHostHandler::resolve_path` | ホップ上限付きシンボリックリンク解決後の封じ込め保証 |
+| `Emet.PathContainment.parseWithGas` | `src/manifest.rs` の `MAX_TOML_DEPTH` と `src/syntax.rs` の `MAX_SYNTAX_DEPTH` | 再帰下降ごとの残余深度の狭義単調減少と境界超過拒否 |
+| `Emet.PathContainment.toml_depth_boundary_verified` | `src/manifest.rs` の `TomlParser` | 深さ 128 受理と深さ 129 拒否の境界停止性 |
+| `Emet.PathContainment.syntax_depth_boundary_verified` | `src/syntax.rs` の `Parser` | 深さ 256 受理と深さ 257 拒否の境界停止性 |
 
 ## 並列実行安全性モデル（TLA+）
 
@@ -47,4 +61,4 @@ CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）�
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean` および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。

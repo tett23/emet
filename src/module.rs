@@ -618,7 +618,7 @@ pub fn resolve_project_from_dir(start_dir: &Path) -> ProjectResolution {
 struct PackageData {
     root_dir: PathBuf,
     manifest: EmetManifest,
-    entry_file: PathBuf,
+    entry_file: Option<PathBuf>,
     src_dir: PathBuf,
     /// Relative prefix prepended to diagnostic `Span.file` (empty for root package).
     diag_prefix: String,
@@ -652,8 +652,19 @@ struct ProjectLoader {
 impl ProjectLoader {
     fn new(root_dir: PathBuf, root_manifest: EmetManifest) -> Self {
         let mut packages = BTreeMap::new();
-        let entry_file = root_manifest.resolve_entry_file(&root_dir);
-        let src_dir = entry_file.parent().unwrap_or(&root_dir).to_path_buf();
+        let mut bag = DiagnosticBag::new();
+        let entry_file = match root_manifest.resolve_entry_file(&root_dir) {
+            Ok(p) => Some(p),
+            Err(err_bag) => {
+                bag.extend_bag(err_bag);
+                None
+            }
+        };
+        let src_dir = entry_file
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&root_dir)
+            .to_path_buf();
 
         packages.insert(
             PackageOrigin::Current,
@@ -671,7 +682,7 @@ impl ProjectLoader {
 
         Self {
             packages,
-            bag: DiagnosticBag::new(),
+            bag,
             sources: SourceMap::new(),
             graph: ModuleGraph::new(),
             checked_ambiguous: BTreeSet::new(),
@@ -722,7 +733,13 @@ impl ProjectLoader {
                     continue;
                 }
             };
-            let entry_file = dep_manifest.resolve_entry_file(&dep_dir);
+            let entry_file = match dep_manifest.resolve_entry_file(&dep_dir) {
+                Ok(p) => p,
+                Err(err_bag) => {
+                    self.bag.extend_bag(err_bag);
+                    continue;
+                }
+            };
             let src_dir = entry_file.parent().unwrap_or(&dep_dir).to_path_buf();
             let origin = PackageOrigin::Dependency(dep_name.clone());
             self.packages.insert(
@@ -730,7 +747,7 @@ impl ProjectLoader {
                 PackageData {
                     root_dir: dep_dir,
                     manifest: dep_manifest,
-                    entry_file,
+                    entry_file: Some(entry_file),
                     src_dir,
                     diag_prefix: format!("{dep_name}:"),
                     modules: BTreeMap::new(),
@@ -753,7 +770,9 @@ impl ProjectLoader {
             return;
         };
         let root_dir = pkg.root_dir.clone();
-        let entry_file = pkg.entry_file.clone();
+        let Some(entry_file) = pkg.entry_file.clone() else {
+            return;
+        };
         let src_dir = pkg.src_dir.clone();
         let diag_prefix = pkg.diag_prefix.clone();
 
@@ -1000,10 +1019,9 @@ impl ProjectLoader {
             return Ok(None);
         };
         if id.segments.is_empty() {
-            return if pkg.entry_file.is_file() {
-                Ok(Some(pkg.entry_file.clone()))
-            } else {
-                Ok(None)
+            return match &pkg.entry_file {
+                Some(entry) if entry.is_file() => Ok(Some(entry.clone())),
+                _ => Ok(None),
             };
         }
 
