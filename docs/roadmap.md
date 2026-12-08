@@ -28,6 +28,10 @@
 - **REPL の対話支援と欠落ホストエフェクト実装（未実装）**：[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md) に基づき、REPL の `--import-root` 解決、シグネチャ付き複数行宣言の空行確定、Tab 補完、`--allow-effect`、ならびに `RuntimeHostHandler` の `Console.readLine` および `Exit.exitWith` を実装する。
 - **内蔵ビルド経路のパッケージ統合とターゲット境界明確化（未実装）**：[ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md) に基づき、内蔵 `--emit wasm` への `emet.toml` 統合（`build_package_wasm`）、`wasm32-wasip1` の flavor 分岐、ならびに外部ドライバなしの内蔵ネイティブターゲットおよび `wasm32-wasip2` 拒否境界を実装する。
 
+### 組み込みライブラリと他言語接続
+
+- **Golem 組み込み向けライブラリ API と C ABI（未実装）**：[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md) に基づき、`SourceProvider`、`EmbedEngine`、`Value::HostOpaque`、`max_return_spread` と `E04107`、純粋 IDE クエリ API、ならびに `staticlib` および `cdylib` と `include/emet.h` を実装する。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
