@@ -1,9 +1,184 @@
 //! `emet`: a Haskell-like functional programming language implemented in Rust.
 
+pub mod diagnostic;
+pub mod explain;
+
+use std::io::Write;
+
+use crate::explain::{DiagnosticRegistry, run_explain};
+
 /// Returns the crate version string.
 #[must_use]
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+const GLOBAL_HELP: &str = "\
+emet - A Haskell-like functional programming language
+
+Usage:
+  emet [OPTIONS] <SUBCOMMAND> [ARGS]
+
+Options:
+  -h, --help       Print help information
+  -V, --version    Print version information
+  -q, --quiet      Suppress non-diagnostic output
+  -v, --verbose    Show additional diagnostic details
+
+Subcommands:
+  explain          List diagnostic codes or explain specific codes
+  help             Print help for emet or a subcommand
+";
+
+const EXPLAIN_HELP: &str = "\
+List diagnostic codes or explain specific codes
+
+Usage:
+  emet explain [<CODE>...]
+
+Arguments:
+  <CODE>...    One or more diagnostic codes (e.g. E01001)
+
+Options:
+  -h, --help   Print help information
+";
+
+const HELP_HELP: &str = "\
+Print help for emet or a subcommand
+
+Usage:
+  emet help [<SUBCOMMAND>]
+";
+
+/// Runs the `emet` CLI with explicit argument slice and output streams.
+///
+/// Returns the process exit code (`0` success, `1` diagnostic/runtime error,
+/// `2` CLI usage or invalid code error).
+pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "-h" | "--help" => {
+                let _ = stdout.write_all(GLOBAL_HELP.as_bytes());
+                let _ = stdout.flush();
+                return 0;
+            }
+            "-V" | "--version" => {
+                let _ = writeln!(stdout, "emet {}", version());
+                let _ = stdout.flush();
+                return 0;
+            }
+            "-q" | "--quiet" | "-v" | "--verbose" => {
+                idx += 1;
+            }
+            opt if opt.starts_with('-') => {
+                let _ = writeln!(stderr, "error: unknown option '{opt}'");
+                let _ = stderr.flush();
+                return 2;
+            }
+            subcommand => {
+                return dispatch_subcommand(subcommand, &args[idx + 1..], stdout, stderr);
+            }
+        }
+    }
+
+    let _ = stdout.write_all(GLOBAL_HELP.as_bytes());
+    let _ = stdout.flush();
+    0
+}
+
+fn dispatch_subcommand(
+    subcommand: &str,
+    rest: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    match subcommand {
+        "explain" => run_explain_cli(rest, stdout, stderr),
+        "help" => run_help_cli(rest, stdout, stderr),
+        other => {
+            let _ = writeln!(stderr, "error: unknown subcommand '{other}'");
+            let _ = stderr.flush();
+            2
+        }
+    }
+}
+
+fn run_explain_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let mut codes = Vec::new();
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if !after_double_dash {
+            match arg.as_str() {
+                "--" => {
+                    after_double_dash = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    let _ = stdout.write_all(EXPLAIN_HELP.as_bytes());
+                    let _ = stdout.flush();
+                    return 0;
+                }
+                opt if opt.starts_with('-') => {
+                    let _ = writeln!(stderr, "error: unknown option '{opt}' for 'explain'");
+                    let _ = stderr.flush();
+                    return 2;
+                }
+                _ => {}
+            }
+        }
+        codes.push(arg.clone());
+    }
+
+    let outcome = run_explain(DiagnosticRegistry::builtin(), &codes);
+    if !outcome.stdout.is_empty() {
+        let _ = stdout.write_all(outcome.stdout.as_bytes());
+        let _ = stdout.flush();
+    }
+    if !outcome.stderr.is_empty() {
+        let _ = stderr.write_all(outcome.stderr.as_bytes());
+        let _ = stderr.flush();
+    }
+    outcome.exit_code
+}
+
+fn run_help_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    match args {
+        [] => {
+            let _ = stdout.write_all(GLOBAL_HELP.as_bytes());
+            let _ = stdout.flush();
+            0
+        }
+        [flag] if flag == "-h" || flag == "--help" => {
+            let _ = stdout.write_all(HELP_HELP.as_bytes());
+            let _ = stdout.flush();
+            0
+        }
+        [target] => match target.as_str() {
+            "explain" => {
+                let _ = stdout.write_all(EXPLAIN_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "help" => {
+                let _ = stdout.write_all(HELP_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            other => {
+                let _ = writeln!(stderr, "error: unknown subcommand '{other}'");
+                let _ = stderr.flush();
+                2
+            }
+        },
+        [_, extra, ..] => {
+            let _ = writeln!(stderr, "error: unexpected argument '{extra}' for 'help'");
+            let _ = stderr.flush();
+            2
+        }
+    }
 }
 
 #[cfg(test)]
