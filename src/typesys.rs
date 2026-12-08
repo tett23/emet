@@ -858,6 +858,7 @@ struct InstanceInfo {
 pub struct TypeCheckArtifacts {
     pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
     pub fn_param_refinements: BTreeMap<String, Vec<Pred>>,
+    pub repl_expr_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -891,6 +892,7 @@ struct TypeEnv {
     builtin_sigs: BTreeMap<String, Scheme>,
     top_sigs: BTreeMap<String, Scheme>,
     qualified_sigs: BTreeMap<String, BTreeMap<String, Scheme>>,
+    qualified_private: BTreeMap<String, BTreeSet<String>>,
     default_types: Vec<Ty>,
 }
 
@@ -906,6 +908,7 @@ impl TypeEnv {
             builtin_sigs: BTreeMap::new(),
             top_sigs: BTreeMap::new(),
             qualified_sigs: BTreeMap::new(),
+            qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
         };
         for prim in [
@@ -3633,6 +3636,63 @@ impl<'a> TypeEngine<'a> {
                 subst_ty(&cdef.ret_type, &map)
             }
             Expr::FieldAccess { target, field } => {
+                if let Some((root_var, rest_segs)) = extract_field_chain_ty(&target.node, field)
+                    && !scope.contains_key(root_var)
+                    && !self.env.top_sigs.contains_key(root_var)
+                {
+                    let mod_key = if rest_segs.len() >= 2 {
+                        format!(
+                            "{root_var}::{}",
+                            rest_segs[..rest_segs.len() - 1].join("::")
+                        )
+                    } else {
+                        root_var.to_owned()
+                    };
+                    let fallback_alias = rest_segs
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|idx| rest_segs.get(idx).copied())
+                        .unwrap_or(root_var);
+                    if let Some(mod_map) = self
+                        .env
+                        .qualified_sigs
+                        .get(&mod_key)
+                        .or_else(|| self.env.qualified_sigs.get(fallback_alias))
+                    {
+                        if let Some(scheme) = mod_map.get(field) {
+                            let inst = self.instantiate_scheme(scheme, span);
+                            if let Ty::Eff(eff, inner) = inst {
+                                if let Err(err) =
+                                    self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                                {
+                                    self.emit_type_err(span, err);
+                                }
+                                return *inner;
+                            }
+                            return inst;
+                        }
+                        if self
+                            .env
+                            .qualified_private
+                            .get(&mod_key)
+                            .or_else(|| self.env.qualified_private.get(fallback_alias))
+                            .is_some_and(|privs| privs.contains(field))
+                        {
+                            self.bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E03002"),
+                                span_for(self.file, self.source, span),
+                                format!("cannot access private symbol `{mod_key}.{field}`"),
+                            ));
+                            return self.fresh_meta();
+                        }
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02102"),
+                            span_for(self.file, self.source, span),
+                            format!("unbound qualified symbol `{mod_key}.{field}`"),
+                        ));
+                        return self.fresh_meta();
+                    }
+                }
                 let target_ty = self.infer_expr(
                     &target.node,
                     target.span,
@@ -5519,6 +5579,196 @@ pub fn test_tree_binding_names(module: &Module) -> Vec<String> {
     out
 }
 
+/// Prepared external module metadata for REPL type checking (ADR 0022).
+#[derive(Debug, Clone)]
+pub struct ReplImportedModule<'a> {
+    pub module_key: &'a str,
+    pub aliases: &'a [String],
+    pub file: &'a str,
+    pub source: &'a str,
+    pub module: &'a Module,
+    pub import_all: bool,
+    pub import_named: Option<&'a [String]>,
+}
+
+/// Checks REPL declarations against resolved imported modules (ADR 0022).
+pub fn check_repl_decls(
+    file: &str,
+    source: &str,
+    module: &Module,
+    imported: &[ReplImportedModule<'_>],
+    bag: &mut DiagnosticBag,
+) {
+    let mut env = build_repl_type_env(imported, bag);
+    let artifacts = check_module_with_env_repl(file, source, module, &mut env, bag, None);
+    let ctx = PatternCheckContext {
+        case_scrutinee_types: artifacts.case_scrutinee_types,
+        fn_param_refinements: artifacts.fn_param_refinements,
+    };
+    check_all_patterns_with_context(file, source, module, &ctx, bag);
+}
+
+/// Checks a REPL expression wrapped as `expr_name` against `module`, `imported` modules,
+/// and `allowed_effects`, returning the inferred display type on success (ADR 0022).
+pub fn check_repl_expr(
+    file: &str,
+    source: &str,
+    module: &Module,
+    imported: &[ReplImportedModule<'_>],
+    expr_name: &str,
+    allowed_effects: &[String],
+    bag: &mut DiagnosticBag,
+) -> Option<String> {
+    let mut env = build_repl_type_env(imported, bag);
+    let artifacts = check_module_with_env_repl(
+        file,
+        source,
+        module,
+        &mut env,
+        bag,
+        Some((expr_name, allowed_effects)),
+    );
+    let ctx = PatternCheckContext {
+        case_scrutinee_types: artifacts.case_scrutinee_types,
+        fn_param_refinements: artifacts.fn_param_refinements,
+    };
+    check_all_patterns_with_context(file, source, module, &ctx, bag);
+    artifacts.repl_expr_type
+}
+
+fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut DiagnosticBag) -> TypeEnv {
+    let mut mod_envs: BTreeMap<String, (TypeEnv, &Module)> = BTreeMap::new();
+    for imp in imported {
+        let mut dep_env = TypeEnv::new(None);
+        for decl in &imp.module.decls {
+            if let Decl::Import {
+                target: ImportTarget::ModulePath(segs),
+                ..
+            } = &decl.node
+            {
+                let dep_key = segs.join("::");
+                let last_seg = segs.last().map(String::as_str).unwrap_or("");
+                let matched = mod_envs.get(&dep_key).or_else(|| {
+                    mod_envs
+                        .iter()
+                        .find(|(k, _)| k.rsplit("::").next().unwrap_or(k.as_str()) == last_seg)
+                        .map(|(_, v)| v)
+                });
+                if let Some((prev_env, prev_mod)) = matched {
+                    prev_env.export_public_into(&mut dep_env, prev_mod);
+                    let mut pub_sigs = BTreeMap::new();
+                    for d in &prev_mod.decls {
+                        if let Decl::TypeSig { vis, name, .. } = &d.node
+                            && *vis != VisibilitySpec::Private
+                            && let Some(sc) = prev_env.top_sigs.get(name)
+                        {
+                            pub_sigs.insert(name.clone(), sc.clone());
+                        }
+                    }
+                    dep_env
+                        .qualified_sigs
+                        .entry(dep_key)
+                        .or_default()
+                        .extend(pub_sigs.clone());
+                    if !last_seg.is_empty() {
+                        dep_env
+                            .qualified_sigs
+                            .entry(last_seg.to_owned())
+                            .or_default()
+                            .extend(pub_sigs);
+                    }
+                }
+            }
+        }
+        let artifacts = check_module_with_env(imp.file, imp.source, imp.module, &mut dep_env, bag);
+        let ctx = PatternCheckContext {
+            case_scrutinee_types: artifacts.case_scrutinee_types,
+            fn_param_refinements: artifacts.fn_param_refinements,
+        };
+        check_all_patterns_with_context(imp.file, imp.source, imp.module, &ctx, bag);
+        mod_envs.insert(imp.module_key.to_owned(), (dep_env, imp.module));
+    }
+
+    let mut env = TypeEnv::new(None);
+    for imp in imported {
+        let Some((dep_env, _)) = mod_envs.get(imp.module_key) else {
+            continue;
+        };
+        let saved_top = env.top_sigs.clone();
+        dep_env.export_public_into(&mut env, imp.module);
+        env.top_sigs = saved_top;
+
+        let mut pub_sigs = BTreeMap::new();
+        let mut priv_sigs = BTreeSet::new();
+        let mut pub_types_and_ctors = BTreeSet::new();
+        for d in &imp.module.decls {
+            match &d.node {
+                Decl::TypeSig { vis, name, .. } => {
+                    if *vis != VisibilitySpec::Private {
+                        if let Some(sc) = dep_env.top_sigs.get(name) {
+                            pub_sigs.insert(name.clone(), sc.clone());
+                        }
+                    } else {
+                        priv_sigs.insert(name.clone());
+                    }
+                }
+                Decl::Data {
+                    vis, name, ctors, ..
+                } if *vis != VisibilitySpec::Private => {
+                    pub_types_and_ctors.insert(name.clone());
+                    for c in ctors {
+                        pub_types_and_ctors.insert(c.node.name.clone());
+                    }
+                }
+                Decl::TypeAlias { vis, name, .. }
+                | Decl::Class { vis, name, .. }
+                | Decl::Effect { vis, name, .. }
+                    if *vis != VisibilitySpec::Private =>
+                {
+                    pub_types_and_ctors.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+        for alias in imp.aliases {
+            env.qualified_sigs
+                .entry(alias.clone())
+                .or_default()
+                .extend(pub_sigs.clone());
+            env.qualified_private
+                .entry(alias.clone())
+                .or_default()
+                .extend(priv_sigs.clone());
+        }
+
+        if imp.import_all {
+            env.top_sigs.extend(pub_sigs);
+        } else if let Some(named) = imp.import_named {
+            for sym in named {
+                if let Some(sc) = pub_sigs.get(sym) {
+                    env.top_sigs.insert(sym.clone(), sc.clone());
+                } else if priv_sigs.contains(sym) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03002"),
+                        Span::new("<repl>", 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "cannot import private symbol `{sym}` from `{}`",
+                            imp.module_key
+                        ),
+                    ));
+                } else if !pub_types_and_ctors.contains(sym) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03002"),
+                        Span::new("<repl>", 1, 1, ByteRange::new(0, 0)),
+                        format!("symbol `{sym}` is not exported by `{}`", imp.module_key),
+                    ));
+                }
+            }
+        }
+    }
+    env
+}
+
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
     let mut env = TypeEnv::new(None);
@@ -5645,6 +5895,17 @@ fn check_module_with_env(
     module: &Module,
     env: &mut TypeEnv,
     bag: &mut DiagnosticBag,
+) -> TypeCheckArtifacts {
+    check_module_with_env_repl(file, source, module, env, bag, None)
+}
+
+fn check_module_with_env_repl(
+    file: &str,
+    source: &str,
+    module: &Module,
+    env: &mut TypeEnv,
+    bag: &mut DiagnosticBag,
+    repl_expr: Option<(&str, &[String])>,
 ) -> TypeCheckArtifacts {
     let mut kc = KindChecker::new();
     let mut defined_types_here = BTreeSet::new();
@@ -6320,6 +6581,7 @@ fn check_module_with_env(
 
     // 5. Collect top-level `TypeSig`s and check their kinds
     let mut top_sig_exprs: BTreeMap<String, (TypeExpr, ByteRange)> = BTreeMap::new();
+    let mut seen_local_sigs: BTreeSet<String> = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
             check_type_expr_golem(file, source, &ty.node, ty.span, bag);
@@ -6345,7 +6607,7 @@ fn check_module_with_env(
                     format!("signature for `{name}` must have kind `{b}`, found `{a}`"),
                 ));
             }
-            if env.top_sigs.contains_key(name) {
+            if !seen_local_sigs.insert(name.clone()) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02104"),
                     span_for(file, source, decl.span),
@@ -6361,6 +6623,7 @@ fn check_module_with_env(
 
     let mut all_case_scrutinees = BTreeMap::new();
     let mut fn_param_refinements: BTreeMap<String, Vec<Pred>> = BTreeMap::new();
+    let mut repl_expr_type: Option<String> = None;
 
     // 6. Type-check instance method implementations
     for (cinfo, param_map, inst_constraints, methods) in instance_items {
@@ -6422,8 +6685,9 @@ fn check_module_with_env(
                 finished_fns.insert(fn_name.clone());
                 active_fn = None;
 
+                let is_repl_wrapper = repl_expr.is_some_and(|(w, _)| w == fn_name);
                 let sig = env.top_sigs.get(&fn_name).cloned();
-                if sig.is_none() {
+                if sig.is_none() && !is_repl_wrapper {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E01005"),
                         span_for(file, source, group[0].1),
@@ -6469,8 +6733,27 @@ fn check_module_with_env(
                     }
                 }
 
-                let (cases, param_preds) =
-                    check_fun_group(file, source, &group, sig.as_ref(), env, bag);
+                let ambient_override = if is_repl_wrapper {
+                    repl_expr.map(|(_, effs)| EffRow {
+                        effects: effs.iter().map(|e| Ty::Con(e.clone())).collect(),
+                        tail: RowTail::Closed,
+                    })
+                } else {
+                    None
+                };
+
+                let (cases, param_preds, inferred_ret) = check_fun_group_with_ambient(
+                    file,
+                    source,
+                    &group,
+                    sig.as_ref(),
+                    env,
+                    bag,
+                    ambient_override,
+                );
+                if is_repl_wrapper {
+                    repl_expr_type = inferred_ret;
+                }
                 all_case_scrutinees.extend(cases);
                 if !param_preds.is_empty() {
                     fn_param_refinements.insert(fn_name, param_preds);
@@ -6519,6 +6802,7 @@ fn check_module_with_env(
     TypeCheckArtifacts {
         case_scrutinee_types: all_case_scrutinees,
         fn_param_refinements,
+        repl_expr_type,
     }
 }
 
@@ -6530,6 +6814,19 @@ fn check_fun_group(
     env: &TypeEnv,
     bag: &mut DiagnosticBag,
 ) -> (BTreeMap<ByteRange, TypeExpr>, Vec<Pred>) {
+    let (cases, preds, _) = check_fun_group_with_ambient(file, source, group, sig, env, bag, None);
+    (cases, preds)
+}
+
+fn check_fun_group_with_ambient(
+    file: &str,
+    source: &str,
+    group: &[(&FunEq, ByteRange)],
+    sig: Option<&Scheme>,
+    env: &TypeEnv,
+    bag: &mut DiagnosticBag,
+    ambient_override: Option<EffRow>,
+) -> (BTreeMap<ByteRange, TypeExpr>, Vec<Pred>, Option<String>) {
     let mut engine = TypeEngine::new(file, source, env, bag);
     let mut base_scope = env.builtin_sigs.clone();
     for (k, v) in &env.top_sigs {
@@ -6711,6 +7008,7 @@ fn check_fun_group(
 
     // 2. Check each top-level equation in the group
     let mut referenced_vars: BTreeSet<String> = where_refs_in_where;
+    let mut last_body_ty: Option<Ty> = None;
     for (eq, span) in group {
         let mut eq_scope = base_scope.clone();
         let mut eq_assumptions = Vec::new();
@@ -6720,7 +7018,11 @@ fn check_fun_group(
             let (ps, eff, r) = split_ty_fun_params_with_eff(&rigid_sig_ty, eq.params.len());
             (ps, eff, Some(r))
         } else {
-            (Vec::new(), EffRow::pure(), None)
+            (
+                Vec::new(),
+                ambient_override.clone().unwrap_or_else(EffRow::pure),
+                None,
+            )
         };
 
         for (idx, pat) in eq.params.iter().enumerate() {
@@ -6762,7 +7064,7 @@ fn check_fun_group(
             subst_skolem(&r_sub, &eq_eqs)
         });
 
-        let _ = engine.check_eq_body(
+        let inferred_body_ty = engine.check_eq_body(
             &eq.body,
             *span,
             adjusted_ret.as_ref(),
@@ -6772,6 +7074,7 @@ fn check_fun_group(
             &mut referenced_vars,
             &body_ambient,
         );
+        last_body_ty = inferred_body_ty;
     }
 
     // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
@@ -6789,7 +7092,30 @@ fn check_fun_group(
         }
     }
 
-    (engine.case_scrutinees, sig_param_preds)
+    let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
+    (engine.case_scrutinees, sig_param_preds, resolved_ret_str)
+}
+
+fn extract_field_chain_ty<'a>(
+    target: &'a Expr,
+    last_field: &'a str,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut segs = vec![last_field];
+    let mut cur = target;
+    while let Expr::FieldAccess {
+        target: inner,
+        field,
+    } = cur
+    {
+        segs.push(field.as_str());
+        cur = &inner.node;
+    }
+    if let Expr::Var(root) = cur {
+        segs.reverse();
+        Some((root.as_str(), segs))
+    } else {
+        None
+    }
 }
 
 fn build_arrow_kind(params: &[(String, Kind)]) -> Kind {

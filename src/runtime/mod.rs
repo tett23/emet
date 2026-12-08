@@ -16,7 +16,7 @@ pub mod x509;
 use core::net::{IpAddr, SocketAddr};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -324,6 +324,9 @@ pub struct RuntimeHostHandler {
     env_overrides: Mutex<BTreeMap<String, String>>,
     resolver: dns::DnsResolver,
     tls_roots: Option<x509::CertPool>,
+    console_reader: Option<Mutex<Box<dyn BufRead + Send>>>,
+    console_writer: Option<Mutex<Box<dyn Write + Send>>>,
+    last_exit_code: Mutex<Option<i64>>,
 }
 
 impl Default for RuntimeHostHandler {
@@ -342,6 +345,9 @@ impl RuntimeHostHandler {
             env_overrides: Mutex::new(BTreeMap::new()),
             resolver: dns::DnsResolver::system(),
             tls_roots: None,
+            console_reader: None,
+            console_writer: None,
+            last_exit_code: Mutex::new(None),
         }
     }
 
@@ -355,6 +361,9 @@ impl RuntimeHostHandler {
             env_overrides: Mutex::new(BTreeMap::new()),
             resolver: dns::DnsResolver::system(),
             tls_roots: None,
+            console_reader: None,
+            console_writer: None,
+            last_exit_code: Mutex::new(None),
         }
     }
 
@@ -363,6 +372,37 @@ impl RuntimeHostHandler {
     pub fn with_tls_roots(mut self, roots: x509::CertPool) -> Self {
         self.tls_roots = Some(roots);
         self
+    }
+
+    /// Configures an injectable buffered reader for `Console.readLine`.
+    #[must_use]
+    pub fn with_console_reader<R: BufRead + Send + 'static>(mut self, reader: R) -> Self {
+        self.console_reader = Some(Mutex::new(Box::new(reader)));
+        self
+    }
+
+    /// Configures an injectable writer for `Console.print`.
+    #[must_use]
+    pub fn with_console_writer<W: Write + Send + 'static>(mut self, writer: W) -> Self {
+        self.console_writer = Some(Mutex::new(Box::new(writer)));
+        self
+    }
+
+    /// Returns the most recent structured exit code recorded by `Exit.exitWith`, if any.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i64> {
+        self.last_exit_code.lock().ok().and_then(|g| *g)
+    }
+
+    /// Takes and clears the recorded `Exit.exitWith` exit code, if any.
+    pub fn take_exit_code(&self) -> Option<i64> {
+        self.last_exit_code.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Executes a host effect operation directly (ADR 0022).
+    #[allow(clippy::result_large_err)]
+    pub fn perform(&self, effect: &str, op: &str, args: &[Value]) -> Result<Value, Diagnostic> {
+        self.handle_host_effect(effect, op, args)
     }
 
     fn effective_env(&self, key: &str) -> Option<String> {
@@ -724,7 +764,48 @@ impl HostEffectHandler for RuntimeHostHandler {
                 Ok(Value::Int(BigInt::from_i64(i64::from(code))))
             }
             ("Console", "print", [Value::String(msg)]) => {
-                println!("{msg}");
+                if let Some(writer_mtx) = &self.console_writer {
+                    let mut guard = writer_mtx
+                        .lock()
+                        .map_err(|_| host_err("console writer lock"))?;
+                    writeln!(guard, "{msg}").map_err(|e| host_err(e.to_string()))?;
+                    guard.flush().map_err(|e| host_err(e.to_string()))?;
+                } else {
+                    println!("{msg}");
+                }
+                Ok(Value::Unit)
+            }
+            ("Console", "readLine", [Value::Unit]) => {
+                let mut line = String::new();
+                if let Some(reader_mtx) = &self.console_reader {
+                    let mut guard = reader_mtx
+                        .lock()
+                        .map_err(|_| host_err("console reader lock"))?;
+                    guard
+                        .read_line(&mut line)
+                        .map_err(|e| host_err(format!("Console.readLine failed: {e}")))?;
+                } else {
+                    let stdin = std::io::stdin();
+                    let mut guard = stdin.lock();
+                    guard
+                        .read_line(&mut line)
+                        .map_err(|e| host_err(format!("Console.readLine failed: {e}")))?;
+                }
+                if line.ends_with('\n') {
+                    line.pop();
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                }
+                Ok(Value::String(line))
+            }
+            ("Exit", "exitWith", [val]) => {
+                let code = value_to_i64(val).map_err(|d| *d)?;
+                let mut guard = self
+                    .last_exit_code
+                    .lock()
+                    .map_err(|_| host_err("exit code lock"))?;
+                *guard = Some(code);
                 Ok(Value::Unit)
             }
             _ => Err(host_err(format!("unsupported host effect `{effect}.{op}`"))),

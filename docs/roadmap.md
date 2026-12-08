@@ -21,10 +21,6 @@
 
 - **LSP の全機能実装とワークスペース統合（未実装）**：[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md) に基づき、UTF-16 位置変換と `formal/LspUtf16.lean`、増分同期、セマンティックトークン、階層アウトライン、補完、コード整形連携、局所型ホバー、定義と型定義、参照検索、スコープ対応リネーム、および `E07102` コードアクションを実装する。
 
-### 対話環境、ランタイム効果、および内蔵ビルド
-
-- **REPL の対話支援と欠落ホストエフェクト実装（未実装）**：[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md) に基づき、REPL の `--import-root` 解決、シグネチャ付き複数行宣言の空行確定、Tab 補完、`--allow-effect`、ならびに `RuntimeHostHandler` の `Console.readLine` および `Exit.exitWith` を実装する。
-
 ### 組み込みライブラリと他言語接続
 
 - **Golem 組み込み向けライブラリ API と C ABI（未実装）**：[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md) に基づき、`SourceProvider`、`EmbedEngine`、`Value::HostOpaque`、`max_return_spread` と `E04107`、純粋 IDE クエリ API、ならびに `staticlib` および `cdylib` と `include/emet.h` を実装する。
