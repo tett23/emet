@@ -1,6 +1,6 @@
 # ADR 0001: 言語核と構文および数値と評価モデルの確定
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md"],"kind":"supplement","note":"パーサ再帰深度上限 MAX_SYNTAX_DEPTH と Lean 4 停止性検証を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md"],"kind":"supplement","note":"パーサ再帰深度上限 MAX_SYNTAX_DEPTH、Lean 4 停止性検証、および peg-hs rc8 CBOR 復号を追加"}]
 
 ## 文脈
 

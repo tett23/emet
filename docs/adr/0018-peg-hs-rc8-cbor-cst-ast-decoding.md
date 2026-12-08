@@ -1,6 +1,6 @@
 # ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
