@@ -19,6 +19,7 @@ README.ja.md はその日本語訳である。
 - [Emet 言語仕様の提案](docs/research/language-specification-proposal.md)
 - [emet CLI 仕様の提案](docs/research/cli-specification-proposal.md)
 - [標準ライブラリの仕様調査（Haskell 準拠 API と Go 準拠の libc 非依存および OpenSSL 非依存基盤）](docs/research/standard-library-specification.md)
+- [標準テストライブラリの仕様調査（Haskell テストライブラリ群の統合と過去ログ最適化並列ランナー）](docs/research/testing-library-specification.md)
 
 CST と AST の取得には [tett23/peg-hs](https://github.com/tett23/peg-hs) を用いる予定であり、現在 rc7 のリリース準備中で、rc7 が JSON 出力に対応した後にまず AST JSON を入力とし、コンパイラバックエンドに先立って Rust 製の木構造評価器を実装する計画である。
 また、コンパイラ停止性の証明には Lean 4 を、マルチスレッド動作保証の証明には TLA+ または Lean 4 を用いる計画をロードマップに加えている。
@@ -41,10 +42,12 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、現段階では少なくとも次のサブコマンドを持つ予定である（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
 - `emet build`：`tett23/mimoid` が生成した `emetc` を用いて `.emet` ソースをビルドする。
+- `emet test`：標準テスト、ゴールデンテスト、プロパティテスト、および `-- >>>` ドキュメントテストを過去ログ最適化付きのマルチスレッドで実行する。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
 - `emet fmt`：ソースコードを損失なく整形する（`--check` に対応）。
 - `emet lsp`：Language Server Protocol サーバーを起動する。
+- `emet explain`：診断およびエラーコードの一覧や詳細解説を表示する。
 - `emet help`：コマンドおよびサブコマンドのヘルプを表示する。
 
 ## 開発

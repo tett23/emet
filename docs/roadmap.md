@@ -26,7 +26,8 @@
 - **木構造評価器と言語核の実装**：[Emet 言語仕様の提案](research/language-specification-proposal.md) をもとに、初期実行系として Rust 製の木構造評価器を先に実装し、字句および改行区切り構文、高階カインド（HKT）を採用した型システム（`Nat <: Int <: Rat`、型クラス、段階的な依存型と精製型）、および `IO` と `unsafePerformIO` を廃した Koka 風 Algebraic Effect（未処理エフェクトのコンパイル時エラー検査を含む）を ADR ごとに定めて実装する。
 - **Haskell 準拠の標準ライブラリの実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、基本的には Haskell 標準ライブラリを踏襲して取り込み、使いながら収録範囲を調整する。
 - **libc 非依存および OpenSSL 非依存のランタイム基盤の実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、Go 標準ライブラリのコードとテストを手本として、システムコール直叩きの OS 境界、pure Rust の DNS リゾルバ、暗号プリミティブ、TLS、および X.509 検証を ADR ごとに実装する。
-- **`emet` CLI と `emet.toml` の実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、プロジェクト設定ファイル `emet.toml` を導入し、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、および `emet help` を実装する。
+- **`emet` CLI と `emet.toml` の実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、プロジェクト設定ファイル `emet.toml` を導入し、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（マルチスレッド実行と過去ログ最適化）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、`emet explain`、および `emet help` を実装する。
+- **標準テストライブラリと並列最適化ランナーの実装**：[標準テストライブラリの仕様調査](research/testing-library-specification.md) に基づき、`tasty`、`tasty-golden`、`HUnit`、`Hspec`、`QuickCheck`、`Hedgehog`、`SmallCheck`、`LeanCheck`、および `doctest`（`-- >>>`）の要素を Algebraic Effect の上に統合した標準テストライブラリと、過去実行ログに基づく自動負荷分割付き `emet test` ランナーを ADR ごとに実装する。
 
 ### 形式検証（Lean 4 および TLA+）
 

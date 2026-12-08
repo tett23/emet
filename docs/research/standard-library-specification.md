@@ -89,6 +89,7 @@ Go の暗号スタックは外部の OpenSSL や BoringSSL の動的リンクに
 ## 今後 ADR で確定すべき論点
 
 1. **Haskell 標準ライブラリの初期導入と段階調整**: 基本的に Haskell 標準ライブラリ（`base` 等）をそのまま踏襲して取り込み、実際の利用を通じて収録範囲を調整する（`IO` および `unsafePerformIO` の廃止と浮動小数点数の除外は維持する）。
+また、標準テストライブラリの統合設計については [標準テストライブラリの仕様調査](testing-library-specification.md) で別途整理している。
 2. **純粋標準モジュールと Algebraic Effect の統合設計**: `IO` モナドと `unsafePerformIO` を廃止した前提で、ホストエフェクト（`File`, `Net`, `Console` 等）の型体系、標準ハンドラ、およびハンドラ未定義時のコンパイル時エラー規則をどう定めるか。
 3. **システム境界のターゲット優先順位**: Linux（`x86_64` / `aarch64` 直接システムコール）、macOS（`libSystem` / `Security.framework`）、および WebAssembly（WASI）ごとの実装順序と `std` クレート分離構成。
 4. **暗号と TLS の外部テストハーネス導入**: Go 由来の単体テストベクタに加え、BoGo および `x509-limbo` の適合テストを CI のどの段階に組み込むか。

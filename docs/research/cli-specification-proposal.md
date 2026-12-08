@@ -1,7 +1,7 @@
 # `emet` CLI 仕様の提案
 
 本資料は、Rust で実装するコマンドラインツール `emet` の CLI 仕様案である。
-現段階で少なくとも備えるサブコマンドは `build`（`tett23/mimoid` が生成した `emetc` によるビルド）、`repl`、`lint`、`fmt`、`lsp`、および `help` であり、操作体系は Rust のツールチェーン（`cargo`、`rustc`、`rustfmt`、`clippy`）の雰囲気にならいつつ、`tett23/golem` および `tett23/mimoid` の既存仕様を踏まえて設計している。
+現段階で少なくとも備えるサブコマンドは `build`（`tett23/mimoid` が生成した `emetc` によるビルド）、`test`（マルチスレッドおよび過去ログ最適化付きテスト実行）、`repl`、`lint`、`fmt`、`lsp`、`explain`（診断コード解説）、および `help` であり、操作体系は Rust のツールチェーン（`cargo`、`rustc`、`rustfmt`、`clippy`）の雰囲気にならいつつ、`tett23/golem` および `tett23/mimoid` の既存仕様を踏まえて設計している。
 本資料は `docs/research/` に置く仕様案であり、実装に向けた決定は今後の ADR（`docs/adr/`）および `docs/specifications.md` で確定する。
 
 ## 基本方針と全体構成
@@ -26,24 +26,26 @@ emet [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS] [ARGS]
 
 | 終了コード | 意味 |
 | --- | --- |
-| `0` | 成功（`fmt --check` で差分なしを含む） |
-| `1` | コンパイルエラー、型エラー、lint 違反、`fmt --check` での未整形検出、評価または実行時エラー |
-| `2` | CLI 引数やオプションの指定誤り、必須ファイルや外部ドライバ `emetc` の解決失敗 |
+| `0` | 成功（`fmt --check` で差分なし、または `test` 全件合格を含む） |
+| `1` | コンパイルエラー、型エラー、lint 違反、テスト失敗、`fmt --check` での未整形検出、評価または実行時エラー |
+| `2` | CLI 引数やオプションの指定誤り、`explain` の未知または不正なコード指定、必須ファイルや外部ドライバ `emetc` の解決失敗 |
 
 ## サブコマンド一覧
 
-現段階で少なくとも実装対象とするサブコマンドは、次の六つである。
+現段階で少なくとも実装対象とするサブコマンドは、次の八つである。
 
 | サブコマンド | 役割 | 主な根拠と参考元 |
 | --- | --- | --- |
 | `emet build` | `emetc` を用いて Emet ソースをターゲット成果物（WebAssembly 等）へビルドする | `tett23/mimoid` `scripts/build-compiler.sh`, `src/main.rs` |
+| `emet test` | 標準テストライブラリ、ゴールデンテスト、および `-- >>>` ドキュメントテストを並列実行する | [標準テストライブラリの仕様調査](testing-library-specification.md) |
 | `emet repl` | 対話的に Emet の式と宣言を評価する | `tett23/golem` `docs/specifications.md:11531-11566` (`golem repl emet`) |
 | `emet lint` | 静的解析を行い、問題のある記述や警告を報告する | `tett23/golem` `docs/specifications.md:12936` (`golem lint`), `Golem.Emet.Lint` |
 | `emet fmt` | Emet ソースを損失なく整形し、`--check` で差分検査する | `tett23/golem` `docs/golem-emet/specifications.md:423-444` (`golem fmt`) |
 | `emet lsp` | Language Server Protocol サーバーを起動する | `tett23/golem` `docs/golem-emet/specifications.md:446-495` (`golem lsp`) |
+| `emet explain` | 診断およびエラーコード一覧または個別コードの詳細解説を表示する | `tett23/golem` `docs/specifications.md:13236-13249`, `tett23/golem ADR 0009` |
 | `emet help` | 全体または個別サブコマンドのヘルプを表示する | Rust CLI 規約 |
 
-将来的に Rust ツールチェーンへさらに寄せる場合は、`emet check`（成果物を出さず構文、型、および網羅性検査のみ）、`emet run`（ビルドまたは評価して直接実行）、`emet test`（`-- >>>` 等のテスト実行）、`emet explain <CODE>`（診断コード解説）、`emet new <DIR>`（雛形作成）を追加候補とする。
+将来的に Rust ツールチェーンへさらに寄せる場合は、`emet check`（成果物を出さず構文、型、および網羅性検査のみ）、`emet run`（ビルドまたは評価して直接実行）、および `emet new <DIR>`（雛形作成）を追加候補とする。
 
 ## 各サブコマンドの仕様案
 
@@ -124,6 +126,37 @@ emet lsp [--stdio]
   - 関数シグネチャ、局所変数、および `where` 束縛の型ホバー
   - 未使用変数削除などのコードアクション
 
+### `emet test`
+
+`emet test` は、標準テストライブラリ（単体テスト、BDD 仕様記述、網羅的および乱数ベースのプロパティテスト、ゴールデン比較テスト）と `-- >>>` 形式のドキュメントテストをマルチスレッドで実行する。
+詳細な設計方針は [標準テストライブラリの仕様調査](testing-library-specification.md) にまとめる。
+
+```text
+emet test [<PATH>...] [-p|--pattern <PATTERN>] [-j|--jobs <N>] [--seed <SEED>] [--timings-file <PATH>] [--no-history] [--accept] [--no-create] [--list] [--format human|json]
+```
+
+- **過去ログによる自動分割と並列実行**：起動時に前回の所要時間ログ（既定案は `.emet/test-timings.json`）を読み込み、推定所要時間の長い単位からワーカースレッド（`-j`、既定は利用可能コア数）へ割り当てる LPT（Longest Processing Time First、最長処理時間優先）方式とワークスティーリングで分割を最適化する。
+実行順に関わらず、結果報告はテストツリー定義順で決定論的に出力し、完了時には新しい所要時間ログを更新保存する（`--no-history` で無効化可能）。
+- **プロパティとゴールデンの制御**：`--seed` で全プロパティテストのルート乱数シードを固定でき、各テストのシードはルートシードとテスト識別子から導出されるため、スレッド数や分割が変わっても入力生成は不変である。
+ゴールデンテストに対しては期待出力を更新する `--accept` と期待ファイル未作成をエラーにする `--no-create` を備える。
+- **対象限定と終了コード**：`--list` で実行せず対象テスト一覧を表示し、`-p`（パターン式）で実行対象を絞り込む。
+全件合格時は終了コード 0、テスト失敗または未処理エフェクトエラー等の実行時検証失敗は 1、オプションやパターン構文の誤りは 2 で終了する。
+
+### `emet explain`
+
+`emet explain` は、コンパイラ、型検査器、エフェクト検査器、および `lint` が報告する診断コードとエラーコードの解説を出力する。
+基本仕様は `tett23/golem` の `explain`（`docs/specifications.md:13236-13249` および `tett23/golem ADR 0009`）を踏襲する。
+
+```text
+emet explain [<CODE>...]
+```
+
+- **一覧表示**：引数を指定しない場合、登録されているすべての診断コードとタイトルを 1 行につき 1 件ずつ標準出力へ一覧表示し、終了コード 0 で終了する。
+- **複数コードの整形と重複排除**：1 つ以上のコードを指定した場合、CLI 引数の指定順で各解説セクションを空行 1 行区切りで標準出力へ出力する。
+プレフィックス（`E` 等）の大文字小文字は正規化して比較し、重複した指定は先頭の 1 回だけを残す。
+- **未知コードと不正コードの扱い**：存在しないコードや形式不正なコードが含まれる場合、有効なコードの解説をすべて標準出力へ出した後に、未知または不正なコードを 1 行につき 1 件ずつ標準エラー出力へ出力する。
+このとき使用法（usage）は表示せず、終了コード 2 で終了する。
+
 ### `emet help`
 
 `emet help` は、全体の概要または各サブコマンドの使い方とオプション一覧を標準出力へ表示する。
@@ -149,3 +182,4 @@ CLI を実装へ移す前に、次の点を ADR で決定する必要がある�
 2. **`emet.toml` のスキーマ設計**: 導入が決まったプロジェクト設定ファイル `emet.toml` の必須キー（パッケージ名、バージョン、エントリポイント、ターゲット既定値など）をどう定義するか。
 3. **木構造評価器から `emetc` 連携への段階接続**: 初期の木構造評価器先行段階における CLI 実行経路（`repl`, `lint`, `fmt`, `lsp` と `peg-hs` rc7 の AST JSON 入力）から、`emetc` 連携および将来の Rust 内蔵バックエンドへ統合する際の契約をどう定めるか。
 4. **診断の JSON スキーマ**: `golem` の診断 JSON スキーマと揃えるか、`rustc --message-format=json` に近い形式にするか。
+5. **`emet test` のタイミングログ配置と診断コード体系**: `.emet/test-timings.json` の既定管理方法と、`emet explain` で扱う診断コード（型エラー、エフェクト未処理エラー、`lint` 警告）の番号体系をどう割り当てるか。
