@@ -1,6 +1,6 @@
 # ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0020-scope-resolved-linter-and-package-analysis.md"],"kind":"supplement","note":"スコープ解決リンタと未使用プライベート宣言診断コード E07103 を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0020-scope-resolved-linter-and-package-analysis.md","docs/adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md"],"kind":"supplement","note":"スコープ解決リンタ診断コード E07103 および返却展開上限超過診断コード E04107 を追加"}]
 
 ## 文脈
 

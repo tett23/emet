@@ -1,6 +1,6 @@
 # ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
