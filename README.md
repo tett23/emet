@@ -21,7 +21,7 @@ Design decisions will be recorded as ADRs (Architecture Decision Records) under 
 - [Standard library specification survey (Haskell-style API with Go-style libc-free and OpenSSL-free runtime)](docs/research/standard-library-specification.md) (in Japanese)
 - [Standard testing library specification survey (integrating Haskell test libraries and timing-optimized parallel runner)](docs/research/testing-library-specification.md) (in Japanese)
 
-CST and AST extraction is planned to use [tett23/peg-hs](https://github.com/tett23/peg-hs), which is currently preparing its rc7 release, starting with AST JSON input and a Rust tree-walking evaluator before moving to compiler backends.
+CST and AST extraction is planned to use [tett23/peg-hs](https://github.com/tett23/peg-hs), which is currently preparing its rc7 release, starting with AST JSON input and a Rust tree-walking evaluator and migrating progressively to compiler backends as soon as minimal code can be compiled.
 Formal verification is planned in Lean 4 for compiler termination and in TLA+ or Lean 4 for multithreaded execution safety.
 
 ## Overview
@@ -32,7 +32,8 @@ This project aims to extract and evolve Emet as a standalone Haskell-like progra
 Key characteristics inherited from the initial Emet specification include:
 
 - **Layout-independent syntax**: separates declarations, `where` bindings, and `case` branches by newlines without indentation rules or semicolons.
-- **Static typing with Hindley-Milner inference and higher-kinded types**: requires top-level type signatures while inferring local bindings, and supports type classes and higher-kinded polymorphism.
+- **Static typing with Hindley-Milner inference, higher-kinded types, and dependent refinements**: requires top-level type signatures while inferring local bindings, supports type classes and higher-kinded polymorphism, and incorporates dependent types, refinement types, and `assume` from the start.
+- **Rust-style project and module resolution**: configures packages with `emet.toml` following Rust module rules and rejects cyclic module dependencies at compile time.
 - **Strict evaluation with lazy `where` bindings**: evaluates function arguments eagerly from left to right and memoizes zero-argument `where` bindings on demand with cycle detection.
 - **Koka-style algebraic effects**: tracks side effects in function arrow signatures without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
 - **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically and guarantees mutual tail-call optimization without loop statements.

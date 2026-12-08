@@ -46,7 +46,7 @@ Haskell の API をそのまま取り込む場合でも、Emet 固有の言語�
 
 1. **正格評価への適合**: Haskell は非正格評価を前提として無限リスト（`cycle`, `repeat`, 遅延 `foldr`）を多用するが、Emet は正格評価を基本とするため、有限リストや末尾再帰ベースの `foldl'` 主体で安全な関数群を設計する必要がある。
 2. **数値型クラスの再構成**: Emet は決定性のために浮動小数点数（`Float`, `Double`）を持たず、`Nat <: Int <: Rat` を持つ。したがって Haskell の `Floating` と `RealFloat` は省き、`Nat`, `Int`, `Rat` および固定幅整数（システム境界や暗号計算向けの `Word8` や `Word64` 等）に合う数値型クラス階層を定義する。
-3. **高階カインド（HKT）の採用とエフェクト行表記**: 本言語では高階カインド（HKT）を採用するため、`Functor`、`Applicative`、`Monad`、`Foldable`、`Traversable` を導入する。型構築子変数 `f a` との衝突を避けるべく、エフェクト行変数は山括弧付き（`<e>` 等）の明示記法へ統一する方針とし、具体記法を ADR で決める。また、`handle ... with { return x -> ... }` 構文の `return` と `Monad` のメソッド名 `return` が衝突するため、`handle` 節内の `return` を文脈キーワードにするか `Monad` では `pure` を用いて `return` を持たないかを ADR で定める。
+3. **高階カインド（HKT）の採用とエフェクト行表記**: 本言語では高階カインド（HKT）を採用するため、`Functor`、`Applicative`、`Monad`、`Foldable`、`Traversable` を導入する。型構築子変数 `f a` との衝突を避けるべく、エフェクト行変数は [Emet 言語仕様の提案](language-specification-proposal.md) で比較している山括弧付き（`<e>` または `<|e>` 等）の明示記法へ統一する方針とし、具体記法を ADR で決める。また、`handle ... with { return x -> ... }` 構文の `return` と `Monad` のメソッド名 `return` が衝突するため、`handle` 節内の `return` を文脈キーワードにするか `Monad` では `pure` を用いて `return` を持たないかを ADR で定める。
 4. **`IO` と `unsafePerformIO` の廃止および Algebraic Effect への統一**: Emet では Haskell の `IO` モナド（`System.IO` の `IO a`）および `unsafePerformIO`（`System.IO.Unsafe`）を廃止し、すべての外部作用を Algebraic Effect に寄せる。Golem 版の仕様と同様にエフェクトの型は関数シグネチャの矢印に明示的に現れ、かつ対応するハンドラが定義されていないエフェクトはコンパイル時エラーとして検出する。
 
 ## Go 標準ライブラリに基づく libc 非依存および OpenSSL 非依存の実装方針
