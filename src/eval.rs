@@ -9,18 +9,19 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::check::check_module;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::effects::{BUILTIN_HOST_OPS, is_protected_host_effect};
+use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::syntax::{
     BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
     HandleReturnClause, ImportTarget, Module, Pattern, TypeExpr, WhereItem, parse_module,
 };
+use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 
 /// Default deterministic evaluation step budget.
 pub const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
@@ -44,6 +45,7 @@ pub struct EvalConfig {
     pub max_non_tail_depth: usize,
     pub record_trace: bool,
     pub assume_mode: AssumeMode,
+    pub seed: u64,
 }
 
 impl Default for EvalConfig {
@@ -53,6 +55,7 @@ impl Default for EvalConfig {
             max_non_tail_depth: DEFAULT_MAX_NON_TAIL_DEPTH,
             record_trace: false,
             assume_mode: AssumeMode::Check,
+            seed: 1,
         }
     }
 }
@@ -286,7 +289,7 @@ impl Program {
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
         let mut op_to_effect: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        for host_op in BUILTIN_HOST_OPS {
+        for host_op in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
             let entry = op_to_effect.entry(host_op.op.to_owned()).or_default();
             if !entry.iter().any(|e| e == host_op.effect) {
                 entry.push(host_op.effect.to_owned());
@@ -405,6 +408,34 @@ impl Program {
             },
         );
         ctor_order.insert("NonEmpty".to_owned(), 0);
+        for (idx, dep_ctor) in ["AllSucceed", "AllFinish"].iter().enumerate() {
+            ctors.insert(
+                (*dep_ctor).to_owned(),
+                CtorDef {
+                    type_name: "DependencyType".to_owned(),
+                    ctor_name: (*dep_ctor).to_owned(),
+                    arity: 0,
+                    field_names: None,
+                    type_params: Vec::new(),
+                    field_types: Vec::new(),
+                },
+            );
+            ctor_order.insert((*dep_ctor).to_owned(), idx);
+        }
+        for (idx, del_ctor) in ["Never", "OnPass", "Always"].iter().enumerate() {
+            ctors.insert(
+                (*del_ctor).to_owned(),
+                CtorDef {
+                    type_name: "DeleteOutput".to_owned(),
+                    ctor_name: (*del_ctor).to_owned(),
+                    arity: 0,
+                    field_names: None,
+                    type_params: Vec::new(),
+                    field_types: Vec::new(),
+                },
+            );
+            ctor_order.insert((*del_ctor).to_owned(), idx);
+        }
 
         let mut std_unqualified = BTreeMap::new();
         for exp in crate::stdlib::prelude_exports() {
@@ -1306,6 +1337,7 @@ struct Machine<'a> {
     program: &'a Program,
     config: &'a EvalConfig,
     host_handler: Option<&'a dyn HostEffectHandler>,
+    rng: TestRng,
     stats: EvalStats,
     non_tail_depth: usize,
     kont: Vec<Frame>,
@@ -1324,6 +1356,7 @@ impl<'a> Machine<'a> {
             program,
             config,
             host_handler,
+            rng: TestRng::new(config.seed),
             stats: EvalStats::default(),
             non_tail_depth: 0,
             kont: Vec::new(),
@@ -1971,6 +2004,15 @@ impl<'a> Machine<'a> {
             Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), &op),
             _ => false,
         }) else {
+            if let Some(ref eff_name) = resolved_effect
+                && matches!(eff_name.as_str(), "Fail" | "Rand" | "Trace")
+            {
+                let mut forced_args = Vec::with_capacity(args.len());
+                for a in args {
+                    forced_args.push(self.deep_force_runtime(a)?);
+                }
+                return self.invoke_test_effect(eff_name, &op, forced_args, tail);
+            }
             let label = match resolved_effect {
                 Some(e) => format!("{e}.{op}"),
                 None => op,
@@ -3279,12 +3321,66 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn invoke_test_effect(
+        &mut self,
+        effect: &str,
+        op: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        match (effect, op, args.as_slice()) {
+            ("Fail", "fail", [RuntimeVal::String(msg)]) => Err(Self::err("E08001", msg.clone())),
+            ("Rand", "nextInt", [lo_v, hi_v]) => {
+                let lo = runtime_to_i64(lo_v)?;
+                let hi = runtime_to_i64(hi_v)?;
+                let val = self.rng.next_int(lo, hi);
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Int(BigInt::from_i64(val)),
+                    tail,
+                })
+            }
+            ("Rand", "nextNat", [bound_v]) => {
+                let bound = runtime_to_u64(bound_v)?;
+                let val = self.rng.next_nat(bound);
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Nat(BigNat::from_u64(val)),
+                    tail,
+                })
+            }
+            ("Rand", "nextBool", [RuntimeVal::Unit]) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Bool(self.rng.next_bool()),
+                tail,
+            }),
+            ("Trace", "trace", [RuntimeVal::String(msg)]) => {
+                self.stats.trace.push(msg.clone());
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Unit,
+                    tail,
+                })
+            }
+            _ => Err(Self::err(
+                "E04001",
+                format!("unhandled test effect `{effect}.{op}`"),
+            )),
+        }
+    }
+
     fn eval_pure_subcall(
         &mut self,
         fn_val: RuntimeVal,
         args: Vec<RuntimeVal>,
     ) -> EvalRes<RuntimeVal> {
-        let mut sub = Machine::new(self.program, self.config, self.host_handler);
+        self.eval_subcall_with_host(fn_val, args, self.host_handler)
+    }
+
+    fn eval_subcall_with_host(
+        &mut self,
+        fn_val: RuntimeVal,
+        args: Vec<RuntimeVal>,
+        host_handler: Option<&dyn HostEffectHandler>,
+    ) -> EvalRes<RuntimeVal> {
+        let mut sub = Machine::new(self.program, self.config, host_handler);
+        sub.rng = TestRng::new(self.rng.split_seed());
         sub.stats.steps = self.stats.steps;
         sub.non_tail_depth = self.non_tail_depth + 1;
         sub.kont.push(Frame::SubcallStop);
@@ -3320,6 +3416,7 @@ impl<'a> Machine<'a> {
             };
         };
         self.stats.steps = sub.stats.steps;
+        self.stats.trace.extend(sub.stats.trace);
         Ok(out)
     }
 
@@ -3809,6 +3906,7 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
+            _ if name.starts_with("Test.") => self.eval_test_builtin_control(name, args, tail),
             _ => {
                 let res = self.eval_builtin_fn(name, &args)?;
                 Ok(Control::ApplyVal { val: res, tail })
@@ -5890,5 +5988,1230 @@ fn eval_numeric_binop(
             }
         },
         _ => unreachable!(),
+    }
+}
+
+fn runtime_to_i64(val: &RuntimeVal) -> EvalRes<i64> {
+    match val {
+        RuntimeVal::Nat(n) => n
+            .to_u64()
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| Machine::err("E04104", "integer out of i64 range")),
+        RuntimeVal::Int(i) => {
+            let mag = i
+                .magnitude()
+                .to_u64()
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| Machine::err("E04104", "integer out of i64 range"))?;
+            Ok(if i.is_neg() { -mag } else { mag })
+        }
+        _ => Err(Machine::err("E02101", "expected integer value")),
+    }
+}
+
+fn runtime_to_u64(val: &RuntimeVal) -> EvalRes<u64> {
+    match val {
+        RuntimeVal::Nat(n) => n
+            .to_u64()
+            .ok_or_else(|| Machine::err("E04104", "Nat out of u64 range")),
+        RuntimeVal::Int(i) if !i.is_neg() => i
+            .magnitude()
+            .to_u64()
+            .ok_or_else(|| Machine::err("E04104", "Int out of u64 range")),
+        _ => Err(Machine::err("E02101", "expected non-negative integer")),
+    }
+}
+
+fn test_data(type_name: &str, ctor_name: &str, fields: Vec<RuntimeVal>) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: type_name.to_owned(),
+        ctor_name: ctor_name.to_owned(),
+        fields,
+        field_names: None,
+    }
+}
+
+impl<'a> Machine<'a> {
+    fn eval_test_builtin_control(
+        &mut self,
+        name: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        let mut forced = Vec::with_capacity(args.len());
+        for a in args {
+            forced.push(self.deep_force_runtime(a)?);
+        }
+
+        match (name, forced.as_slice()) {
+            ("Test.Assert.assertBool", [RuntimeVal::String(msg), RuntimeVal::Bool(b)]) => {
+                if *b {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Unit,
+                        tail,
+                    })
+                } else {
+                    self.dispatch_perform(
+                        Some("Fail".to_owned()),
+                        "fail".to_owned(),
+                        vec![RuntimeVal::String(format!("assertion failed: {msg}"))],
+                        tail,
+                    )
+                }
+            }
+            ("Test.Assert.assertEqual", [RuntimeVal::String(msg), expected, actual]) => {
+                let ord = compare_vals(expected, actual, &self.program.ctor_order)?;
+                if ord == Ordering::Equal {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Unit,
+                        tail,
+                    })
+                } else {
+                    let err_msg = format!(
+                        "{msg}: expected {}, got {}",
+                        show_runtime_val(expected),
+                        show_runtime_val(actual)
+                    );
+                    self.dispatch_perform(
+                        Some("Fail".to_owned()),
+                        "fail".to_owned(),
+                        vec![RuntimeVal::String(err_msg)],
+                        tail,
+                    )
+                }
+            }
+            ("Test.Assert.assertNotEqual", [RuntimeVal::String(msg), unexpected, actual]) => {
+                let ord = compare_vals(unexpected, actual, &self.program.ctor_order)?;
+                if ord != Ordering::Equal {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Unit,
+                        tail,
+                    })
+                } else {
+                    let err_msg = format!(
+                        "{msg}: expected value not equal to {}",
+                        show_runtime_val(unexpected)
+                    );
+                    self.dispatch_perform(
+                        Some("Fail".to_owned()),
+                        "fail".to_owned(),
+                        vec![RuntimeVal::String(err_msg)],
+                        tail,
+                    )
+                }
+            }
+            ("Test.Assert.assertFailure", [RuntimeVal::String(msg)]) => self.dispatch_perform(
+                Some("Fail".to_owned()),
+                "fail".to_owned(),
+                vec![RuntimeVal::String(msg.clone())],
+                tail,
+            ),
+            ("Test.Assert.shouldBe", [actual, expected]) => {
+                let ord = compare_vals(actual, expected, &self.program.ctor_order)?;
+                if ord == Ordering::Equal {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Unit,
+                        tail,
+                    })
+                } else {
+                    let err_msg = format!(
+                        "expected {}, but got {}",
+                        show_runtime_val(expected),
+                        show_runtime_val(actual)
+                    );
+                    self.dispatch_perform(
+                        Some("Fail".to_owned()),
+                        "fail".to_owned(),
+                        vec![RuntimeVal::String(err_msg)],
+                        tail,
+                    )
+                }
+            }
+            ("Test.Assert.shouldNotBe", [actual, unexpected]) => {
+                let ord = compare_vals(actual, unexpected, &self.program.ctor_order)?;
+                if ord != Ordering::Equal {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Unit,
+                        tail,
+                    })
+                } else {
+                    let err_msg = format!(
+                        "expected value not equal to {}",
+                        show_runtime_val(unexpected)
+                    );
+                    self.dispatch_perform(
+                        Some("Fail".to_owned()),
+                        "fail".to_owned(),
+                        vec![RuntimeVal::String(err_msg)],
+                        tail,
+                    )
+                }
+            }
+            ("Test.withSandbox", [action, RuntimeVal::Unit]) => {
+                let sandbox = DeterministicSandbox::new(self.rng.split_seed());
+                let res = self.eval_subcall_with_host(
+                    action.clone(),
+                    vec![RuntimeVal::Unit],
+                    Some(&sandbox),
+                )?;
+                Ok(Control::ApplyVal { val: res, tail })
+            }
+            ("Test.sandbox", [group_or_name, action]) => {
+                let wrapped = RuntimeVal::BuiltinFn {
+                    name: "Test.withSandbox".to_owned(),
+                    arity: 2,
+                    args: vec![action.clone()],
+                };
+                Ok(Control::ApplyVal {
+                    val: test_data(
+                        "TestTree",
+                        "SingleTest",
+                        vec![
+                            group_or_name.clone(),
+                            RuntimeVal::String("pure".to_owned()),
+                            wrapped,
+                        ],
+                    ),
+                    tail,
+                })
+            }
+            ("Test.testGroup", [group_name, children])
+            | ("Test.Spec.describe", [group_name, children]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "Group",
+                    vec![group_name.clone(), children.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Spec.it", [test_name, body]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "SingleTest",
+                    vec![
+                        test_name.clone(),
+                        RuntimeVal::String("pure".to_owned()),
+                        body.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Spec.itHost", [test_name, body])
+            | ("Test.withHostEffects", [test_name, body]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "SingleTest",
+                    vec![
+                        test_name.clone(),
+                        RuntimeVal::String("host".to_owned()),
+                        body.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Spec.before", [setup, tree_fn]) => Ok(Control::ApplyVal {
+                val: test_data("TestTree", "Before", vec![setup.clone(), tree_fn.clone()]),
+                tail,
+            }),
+            ("Test.Spec.around", [wrapper, body]) => Ok(Control::ApplyVal {
+                val: test_data("TestTree", "Around", vec![wrapper.clone(), body.clone()]),
+                tail,
+            }),
+            ("Test.withResource", [acq, rel, tree_fn]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "WithResource",
+                    vec![acq.clone(), rel.clone(), tree_fn.clone()],
+                ),
+                tail,
+            }),
+            ("Test.after", [dep_type, pat, inner]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "After",
+                    vec![dep_type.clone(), pat.clone(), inner.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.constant", [x]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Constant", vec![x.clone(), x.clone(), x.clone()]),
+                tail,
+            }),
+            ("Test.Prop.constantFrom", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "ConstantFrom",
+                    vec![o.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.linear", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Linear", vec![lo.clone(), lo.clone(), hi.clone()]),
+                tail,
+            }),
+            ("Test.Prop.linearFrom", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "LinearFrom",
+                    vec![o.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.origin", [RuntimeVal::Data { fields, .. }]) if fields.len() == 3 => {
+                Ok(Control::ApplyVal {
+                    val: fields[0].clone(),
+                    tail,
+                })
+            }
+            ("Test.Prop.bounds", [RuntimeVal::Data { fields, .. }]) if fields.len() == 3 => {
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Tuple(vec![fields[1].clone(), fields[2].clone()]),
+                    tail,
+                })
+            }
+            ("Test.Prop.int", [r]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Int", vec![r.clone()]),
+                tail,
+            }),
+            ("Test.Prop.nat", [r]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Nat", vec![r.clone()]),
+                tail,
+            }),
+            ("Test.Prop.bool", []) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Bool", Vec::new()),
+                tail,
+            }),
+            ("Test.Prop.char", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Char", vec![lo.clone(), hi.clone()]),
+                tail,
+            }),
+            ("Test.Prop.string", [r, cg]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "String", vec![r.clone(), cg.clone()]),
+                tail,
+            }),
+            ("Test.Prop.list", [r, g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "List", vec![r.clone(), g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.maybe", [g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Maybe", vec![g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.either", [ga, gb]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Either", vec![ga.clone(), gb.clone()]),
+                tail,
+            }),
+            ("Test.Prop.tuple", [ga, gb]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Tuple", vec![ga.clone(), gb.clone()]),
+                tail,
+            }),
+            ("Test.Prop.constantGen", [x]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Constant", vec![x.clone()]),
+                tail,
+            }),
+            ("Test.Prop.element", [xs]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Element", vec![xs.clone()]),
+                tail,
+            }),
+            ("Test.Prop.choose", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Choose", vec![lo.clone(), hi.clone()]),
+                tail,
+            }),
+            ("Test.Prop.mapGen", [f, g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Map", vec![f.clone(), g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.bindGen", [g, f]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Bind", vec![g.clone(), f.clone()]),
+                tail,
+            }),
+            ("Test.Prop.filterGen", [p, g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Filter", vec![p.clone(), g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.prop", [pname, generator, prop_fn]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "Prop",
+                    vec![
+                        RuntimeVal::Nat(BigNat::from_u64(100)),
+                        pname.clone(),
+                        generator.clone(),
+                        prop_fn.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Prop.propN", [count, pname, generator, prop_fn]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "Prop",
+                    vec![
+                        count.clone(),
+                        pname.clone(),
+                        generator.clone(),
+                        prop_fn.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Prop.forAll", [generator, prop_fn]) => {
+                let sample = self.sample_runtime_gen(generator, 50)?;
+                let res = self.eval_pure_subcall(prop_fn.clone(), vec![sample])?;
+                Ok(Control::ApplyVal { val: res, tail })
+            }
+            ("Test.Prop.Exhaustive.tiersBool", []) => Ok(Control::ApplyVal {
+                val: vec_to_list_val(vec![vec_to_list_val(vec![
+                    RuntimeVal::Bool(false),
+                    RuntimeVal::Bool(true),
+                ])]),
+                tail,
+            }),
+            ("Test.Prop.Exhaustive.tiersNat", []) => {
+                let tiers: Vec<RuntimeVal> = (0u64..16)
+                    .map(|n| vec_to_list_val(vec![RuntimeVal::Nat(BigNat::from_u64(n))]))
+                    .collect();
+                Ok(Control::ApplyVal {
+                    val: vec_to_list_val(tiers),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.tiersInt", []) => {
+                let mut tiers = vec![vec_to_list_val(vec![RuntimeVal::Int(BigInt::from_i64(0))])];
+                for n in 1i64..16 {
+                    tiers.push(vec_to_list_val(vec![
+                        RuntimeVal::Int(BigInt::from_i64(n)),
+                        RuntimeVal::Int(BigInt::from_i64(-n)),
+                    ]));
+                }
+                Ok(Control::ApplyVal {
+                    val: vec_to_list_val(tiers),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.tiersList", [RuntimeVal::List(cell)]) => {
+                let elem_tiers = unpack_tiers(&RuntimeVal::List(Rc::clone(cell)))?;
+                let mut out: Vec<Vec<RuntimeVal>> = vec![vec![vec_to_list_val(Vec::new())]];
+                for size in 1..=6 {
+                    let mut tier = Vec::new();
+                    for head_sz in 0..size {
+                        let tail_sz = size - 1 - head_sz;
+                        if let (Some(hs), Some(ts)) = (elem_tiers.get(head_sz), out.get(tail_sz)) {
+                            for h in hs {
+                                for t in ts {
+                                    let mut items = match t {
+                                        RuntimeVal::List(tc) => list_cell_to_vec(tc),
+                                        _ => Vec::new(),
+                                    };
+                                    items.insert(0, h.clone());
+                                    tier.push(vec_to_list_val(items));
+                                }
+                            }
+                        }
+                    }
+                    out.push(tier);
+                }
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(out),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.tiersPair", [ta_v, tb_v]) => {
+                let ta = unpack_tiers(ta_v)?;
+                let tb = unpack_tiers(tb_v)?;
+                let max_sum = ta.len().saturating_add(tb.len());
+                let mut out = Vec::with_capacity(max_sum);
+                for total in 0..max_sum {
+                    let mut tier = Vec::new();
+                    for i in 0..=total {
+                        let j = total - i;
+                        if let (Some(as_t), Some(bs_t)) = (ta.get(i), tb.get(j)) {
+                            for a in as_t {
+                                for b in bs_t {
+                                    tier.push(RuntimeVal::Tuple(vec![a.clone(), b.clone()]));
+                                }
+                            }
+                        }
+                    }
+                    out.push(tier);
+                }
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(out),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.cons0", [x]) => Ok(Control::ApplyVal {
+                val: pack_tiers(vec![vec![x.clone()]]),
+                tail,
+            }),
+            ("Test.Prop.Exhaustive.cons1", [f, ta_v]) => {
+                let ta = unpack_tiers(ta_v)?;
+                let mut out = vec![Vec::new()];
+                for tier in ta {
+                    let mut mapped = Vec::with_capacity(tier.len());
+                    for item in tier {
+                        mapped.push(self.eval_pure_subcall(f.clone(), vec![item])?);
+                    }
+                    out.push(mapped);
+                }
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(out),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.cons2", [f, ta_v, tb_v]) => {
+                let ta = unpack_tiers(ta_v)?;
+                let tb = unpack_tiers(tb_v)?;
+                let mut out = vec![Vec::new()];
+                let max_sum = ta.len().saturating_add(tb.len());
+                for total in 0..max_sum {
+                    let mut tier = Vec::new();
+                    for i in 0..=total {
+                        let j = total - i;
+                        if let (Some(as_t), Some(bs_t)) = (ta.get(i), tb.get(j)) {
+                            for a in as_t {
+                                for b in bs_t {
+                                    tier.push(self.eval_pure_subcall(
+                                        f.clone(),
+                                        vec![a.clone(), b.clone()],
+                                    )?);
+                                }
+                            }
+                        }
+                    }
+                    if !tier.is_empty() || total + 1 < max_sum {
+                        out.push(tier);
+                    }
+                }
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(out),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.delay", [ts_v]) => {
+                let mut ts = unpack_tiers(ts_v)?;
+                ts.insert(0, Vec::new());
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(ts),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.concatTiers", [ta_v, tb_v]) => {
+                let ta = unpack_tiers(ta_v)?;
+                let tb = unpack_tiers(tb_v)?;
+                let max_len = ta.len().max(tb.len());
+                let mut out = Vec::with_capacity(max_len);
+                for i in 0..max_len {
+                    let mut tier = Vec::new();
+                    if let Some(xs) = ta.get(i) {
+                        tier.extend(xs.iter().cloned());
+                    }
+                    if let Some(ys) = tb.get(i) {
+                        tier.extend(ys.iter().cloned());
+                    }
+                    out.push(tier);
+                }
+                Ok(Control::ApplyVal {
+                    val: pack_tiers(out),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.holds", [depth_v, tiers_v, pred]) => {
+                let depth = runtime_to_u64(depth_v)? as usize;
+                let tiers = unpack_tiers(tiers_v)?;
+                let found = self.find_exhaustive_counterexample(depth, &tiers, pred)?;
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Bool(found.is_none()),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.fails", [depth_v, tiers_v, pred]) => {
+                let depth = runtime_to_u64(depth_v)? as usize;
+                let tiers = unpack_tiers(tiers_v)?;
+                let found = self.find_exhaustive_counterexample(depth, &tiers, pred)?;
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Bool(found.is_some()),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.counterExample", [depth_v, tiers_v, pred]) => {
+                let depth = runtime_to_u64(depth_v)? as usize;
+                let tiers = unpack_tiers(tiers_v)?;
+                let found = self.find_exhaustive_counterexample(depth, &tiers, pred)?;
+                Ok(Control::ApplyVal {
+                    val: match found {
+                        Some(v) => make_just(RuntimeVal::String(show_runtime_val(&v))),
+                        None => make_nothing(),
+                    },
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.exhaustive", [ename, tiers_v, prop_fn]) => {
+                Ok(Control::ApplyVal {
+                    val: test_data(
+                        "TestTree",
+                        "Exhaustive",
+                        vec![
+                            RuntimeVal::Nat(BigNat::from_u64(5)),
+                            ename.clone(),
+                            tiers_v.clone(),
+                            prop_fn.clone(),
+                        ],
+                    ),
+                    tail,
+                })
+            }
+            ("Test.Prop.Exhaustive.exhaustiveDepth", [depth, ename, tiers_v, prop_fn]) => {
+                Ok(Control::ApplyVal {
+                    val: test_data(
+                        "TestTree",
+                        "Exhaustive",
+                        vec![
+                            depth.clone(),
+                            ename.clone(),
+                            tiers_v.clone(),
+                            prop_fn.clone(),
+                        ],
+                    ),
+                    tail,
+                })
+            }
+            ("Test.Prop.StateMachine.command", [cname, req, generator, upd, exec]) => {
+                Ok(Control::ApplyVal {
+                    val: test_data(
+                        "StateCommand",
+                        "StateCommand",
+                        vec![
+                            cname.clone(),
+                            req.clone(),
+                            generator.clone(),
+                            upd.clone(),
+                            exec.clone(),
+                        ],
+                    ),
+                    tail,
+                })
+            }
+            ("Test.Prop.StateMachine.sequential", [sname, init, cmds]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "StateMachine",
+                    vec![
+                        RuntimeVal::Bool(false),
+                        sname.clone(),
+                        init.clone(),
+                        cmds.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Prop.StateMachine.parallel", [sname, init, cmds]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "StateMachine",
+                    vec![
+                        RuntimeVal::Bool(true),
+                        sname.clone(),
+                        init.clone(),
+                        cmds.clone(),
+                    ],
+                ),
+                tail,
+            }),
+            ("Test.Golden.goldenVsFile", [gname, ref_p, out_p, action]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "GoldenFile",
+                    vec![gname.clone(), ref_p.clone(), out_p.clone(), action.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Golden.goldenVsString", [gname, ref_p, action]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "GoldenString",
+                    vec![gname.clone(), ref_p.clone(), action.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Golden.goldenVsStringDiff", [gname, ref_p, diff_fn, action]) => {
+                Ok(Control::ApplyVal {
+                    val: test_data(
+                        "TestTree",
+                        "GoldenStringDiff",
+                        vec![
+                            gname.clone(),
+                            ref_p.clone(),
+                            diff_fn.clone(),
+                            action.clone(),
+                        ],
+                    ),
+                    tail,
+                })
+            }
+            ("Test.Doc.doctestFile", [path]) => Ok(Control::ApplyVal {
+                val: test_data("TestTree", "DocFile", vec![path.clone()]),
+                tail,
+            }),
+            _ => Err(Self::err(
+                "E02101",
+                format!("invalid Test builtin call `{name}`"),
+            )),
+        }
+    }
+
+    fn find_exhaustive_counterexample(
+        &mut self,
+        depth: usize,
+        tiers: &[Vec<RuntimeVal>],
+        pred: &RuntimeVal,
+    ) -> EvalRes<Option<RuntimeVal>> {
+        for tier in tiers.iter().take(depth + 1) {
+            for item in tier {
+                let res = self.eval_pure_subcall(pred.clone(), vec![item.clone()])?;
+                if matches!(res, RuntimeVal::Bool(false)) {
+                    return Ok(Some(item.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn sample_runtime_gen(&mut self, generator: &RuntimeVal, size: usize) -> EvalRes<RuntimeVal> {
+        let RuntimeVal::Data {
+            ctor_name, fields, ..
+        } = generator
+        else {
+            return Err(Self::err("E02101", "expected Gen value"));
+        };
+        match (ctor_name.as_str(), fields.as_slice()) {
+            (
+                "Int",
+                [
+                    RuntimeVal::Data {
+                        ctor_name: rk,
+                        fields: rf,
+                        ..
+                    },
+                ],
+            ) if rf.len() == 3 => {
+                let o = runtime_to_i64(&rf[0])?;
+                let lo = runtime_to_i64(&rf[1])?;
+                let hi = runtime_to_i64(&rf[2])?;
+                let range = match rk.as_str() {
+                    "Constant" => crate::testing::prop::Range::constant(o),
+                    "ConstantFrom" => crate::testing::prop::Range::constant_from(o, lo, hi),
+                    "Linear" => crate::testing::prop::Range::linear(lo, hi),
+                    _ => crate::testing::prop::Range::linear_from(o, lo, hi),
+                };
+                let (blo, bhi) = range.bounds(size);
+                Ok(RuntimeVal::Int(BigInt::from_i64(
+                    self.rng.next_int(blo, bhi),
+                )))
+            }
+            (
+                "Nat",
+                [
+                    RuntimeVal::Data {
+                        ctor_name: rk,
+                        fields: rf,
+                        ..
+                    },
+                ],
+            ) if rf.len() == 3 => {
+                let o = runtime_to_i64(&rf[0])?;
+                let lo = runtime_to_i64(&rf[1])?;
+                let hi = runtime_to_i64(&rf[2])?;
+                let range = match rk.as_str() {
+                    "Constant" => crate::testing::prop::Range::constant(o),
+                    "ConstantFrom" => crate::testing::prop::Range::constant_from(o, lo, hi),
+                    "Linear" => crate::testing::prop::Range::linear(lo, hi),
+                    _ => crate::testing::prop::Range::linear_from(o, lo, hi),
+                };
+                let (blo, bhi) = range.bounds(size);
+                let val = self.rng.next_int(blo.max(0), bhi.max(0)).max(0) as u64;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(val)))
+            }
+            ("Bool", []) => Ok(RuntimeVal::Bool(self.rng.next_bool())),
+            ("Choose", [lo_v, hi_v]) => {
+                let lo = runtime_to_i64(lo_v)?;
+                let hi = runtime_to_i64(hi_v)?;
+                Ok(RuntimeVal::Int(BigInt::from_i64(self.rng.next_int(lo, hi))))
+            }
+            ("Constant", [x]) => Ok(x.clone()),
+            ("Map", [f, inner]) => {
+                let v = self.sample_runtime_gen(inner, size)?;
+                self.eval_pure_subcall(f.clone(), vec![v])
+            }
+            ("Bind", [inner, f]) => {
+                let v = self.sample_runtime_gen(inner, size)?;
+                let next_gen = self.eval_pure_subcall(f.clone(), vec![v])?;
+                self.sample_runtime_gen(&next_gen, size)
+            }
+            ("Filter", [p, inner]) => {
+                for _ in 0..256 {
+                    let v = self.sample_runtime_gen(inner, size)?;
+                    if matches!(
+                        self.eval_pure_subcall(p.clone(), vec![v.clone()])?,
+                        RuntimeVal::Bool(true)
+                    ) {
+                        return Ok(v);
+                    }
+                }
+                self.sample_runtime_gen(inner, size)
+            }
+            _ => Err(Self::err("E02101", "unsupported Gen combinator")),
+        }
+    }
+}
+
+fn unpack_tiers(val: &RuntimeVal) -> EvalRes<Vec<Vec<RuntimeVal>>> {
+    let RuntimeVal::List(outer) = val else {
+        return Err(Machine::err("E02101", "expected List (List a) tiers"));
+    };
+    let rows = list_cell_to_vec(outer);
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let RuntimeVal::List(inner) = row else {
+            return Err(Machine::err("E02101", "expected List a inside tiers"));
+        };
+        out.push(list_cell_to_vec(&inner));
+    }
+    Ok(out)
+}
+
+fn pack_tiers(tiers: Vec<Vec<RuntimeVal>>) -> RuntimeVal {
+    vec_to_list_val(tiers.into_iter().map(vec_to_list_val).collect())
+}
+
+/// Thread-safe frozen runtime value preserving closures, partial applications,
+/// and `where` scopes across worker threads (ADR 0008).
+#[derive(Debug, Clone)]
+pub enum FrozenVal {
+    Unit,
+    Bool(bool),
+    Nat(BigNat),
+    Int(BigInt),
+    Rat(BigRat),
+    Char(char),
+    String(String),
+    Symbol(String),
+    Tuple(Vec<FrozenVal>),
+    List(Vec<FrozenVal>),
+    Data {
+        type_name: String,
+        ctor_name: String,
+        fields: Vec<FrozenVal>,
+        field_names: Option<Vec<String>>,
+    },
+    PartialFn {
+        name: String,
+        arity: usize,
+        lazy_params: Vec<bool>,
+        equations: Vec<FunEq>,
+        captured_layers: Vec<BTreeMap<String, FrozenVal>>,
+        args: Vec<FrozenVal>,
+    },
+    SelfWhereRef(String),
+    PartialCtor {
+        type_name: String,
+        ctor_name: String,
+        arity: usize,
+        field_names: Option<Vec<String>>,
+        args: Vec<FrozenVal>,
+    },
+    PartialClassMethod {
+        name: String,
+        arity: usize,
+        args: Vec<FrozenVal>,
+    },
+    BuiltinFn {
+        name: String,
+        arity: usize,
+        args: Vec<FrozenVal>,
+    },
+}
+
+/// Renders a [`FrozenVal`] using Emet's canonical `show` representation.
+#[must_use]
+pub fn show_frozen_val(val: &FrozenVal) -> String {
+    let rt = thaw_frozen_val(val, &Program::from_module(&Module::default()));
+    show_runtime_val(&rt)
+}
+
+/// Renders a [`Value`] using Emet's canonical `show` representation.
+#[must_use]
+pub fn show_value(val: &Value) -> String {
+    show_runtime_val(&value_to_runtime(val.clone()))
+}
+
+/// Evaluates top-level binding `fn_name` in `module` to a [`FrozenVal`]
+/// preserving closures and `TestTree` payloads.
+#[allow(clippy::result_large_err)]
+pub fn eval_module_binding_frozen(
+    module: &Module,
+    fn_name: &str,
+    config: &EvalConfig,
+) -> Result<FrozenVal, Diagnostic> {
+    let program = Program::from_module(module);
+    let Some(fn_def) = program.functions.get(fn_name).cloned() else {
+        return Err(Diagnostic::error(
+            DiagnosticCode::from_static("E02102"),
+            Span::new("<eval>", 1, 1, ByteRange::new(0, 0)),
+            format!("undefined binding `{fn_name}`"),
+        ));
+    };
+    let mut machine = Machine::new(&program, config, None);
+    let res = machine
+        .run_function_raw(fn_def, Vec::new())
+        .map_err(|b| *b)?;
+    Ok(freeze_runtime_val(&res, &mut BTreeSet::new()))
+}
+
+/// Invokes a [`FrozenVal`] callable against `module` with `args` under `host`.
+#[allow(clippy::result_large_err)]
+pub fn invoke_frozen_callable(
+    module: &Module,
+    callee: &FrozenVal,
+    args: Vec<FrozenVal>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<(FrozenVal, EvalStats), Diagnostic> {
+    let program = Program::from_module(module);
+    let mut machine = Machine::new(&program, config, host);
+    let rt_callee = thaw_frozen_val(callee, &program);
+    let rt_args: Vec<RuntimeVal> = args.iter().map(|a| thaw_frozen_val(a, &program)).collect();
+    let out = machine
+        .eval_pure_subcall(rt_callee, rt_args)
+        .map_err(|b| *b)?;
+    let forced = machine.deep_force_runtime(out).map_err(|b| *b)?;
+    Ok((
+        freeze_runtime_val(&forced, &mut BTreeSet::new()),
+        machine.stats,
+    ))
+}
+
+/// Parses and evaluates an arbitrary `-- >>>` doctest expression against `module`
+/// declarations, returning the rendered output string (`show`).
+pub fn eval_doctest_expr(
+    module: &Module,
+    expr_src: &str,
+    config: &EvalConfig,
+) -> Result<String, DiagnosticBag> {
+    let wrapper_name = "__emet_doctest_expr__";
+    let trimmed = expr_src.trim();
+    let paren_snippet = format!("{wrapper_name} = (\n{trimmed}\n)\n");
+    let mut bag = DiagnosticBag::new();
+    let parsed_tmp =
+        if let Some(m) = parse_module("<doctest>", &paren_snippet, &mut DiagnosticBag::new()) {
+            Some(m)
+        } else {
+            let indented = trimmed
+                .lines()
+                .enumerate()
+                .map(|(i, l)| {
+                    if i == 0 {
+                        l.to_owned()
+                    } else {
+                        format!("  {l}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let snippet = format!("{wrapper_name} = {indented}\n");
+            parse_module("<doctest>", &snippet, &mut bag)
+        };
+    let Some(mut tmp_mod) = parsed_tmp else {
+        return Err(bag);
+    };
+    let mut combined = module.clone();
+    combined.decls.append(&mut tmp_mod.decls);
+    let program = Program::from_module(&combined);
+    let Some(fn_def) = program.functions.get(wrapper_name).cloned() else {
+        return Err(bag);
+    };
+    let mut machine = Machine::new(&program, config, None);
+    let res = machine
+        .run_function_raw(fn_def, Vec::new())
+        .map_err(|d| DiagnosticBag::new().with(*d))?;
+    let forced = machine
+        .deep_force_runtime(res)
+        .map_err(|d| DiagnosticBag::new().with(*d))?;
+    Ok(show_runtime_val(&forced))
+}
+
+impl<'a> Machine<'a> {
+    fn run_function_raw(
+        &mut self,
+        fn_def: Rc<FnDef>,
+        args: Vec<RuntimeVal>,
+    ) -> EvalRes<RuntimeVal> {
+        let mut control = Control::InvokeFn {
+            fn_def,
+            args,
+            tail: true,
+        };
+        let raw_val = loop {
+            self.tick()?;
+            control = match control {
+                Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
+                Control::InvokeFn { fn_def, args, tail } => {
+                    self.step_invoke_fn(fn_def, args, tail)?
+                }
+                Control::MatchEqs {
+                    fn_def,
+                    eq_idx,
+                    args,
+                    fn_env,
+                    tail,
+                } => self.step_match_eqs(fn_def, eq_idx, args, fn_env, tail)?,
+                Control::MatchCase {
+                    scrutinee,
+                    branches,
+                    branch_idx,
+                    env,
+                    tail,
+                } => self.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                Control::ApplyVal { val, tail } => match self.kont.pop() {
+                    None => break val,
+                    Some(frame) => match self.step_frame(frame, val, tail)? {
+                        StepResult::Next(next) => next,
+                        StepResult::Done(final_val) => break final_val,
+                    },
+                },
+            };
+        };
+        self.deep_force_runtime(raw_val)
+    }
+}
+
+fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> FrozenVal {
+    match val {
+        RuntimeVal::Unit => FrozenVal::Unit,
+        RuntimeVal::Bool(b) => FrozenVal::Bool(*b),
+        RuntimeVal::Nat(n) => FrozenVal::Nat(n.clone()),
+        RuntimeVal::Int(i) => FrozenVal::Int(i.clone()),
+        RuntimeVal::Rat(r) => FrozenVal::Rat(r.clone()),
+        RuntimeVal::Char(c) => FrozenVal::Char(*c),
+        RuntimeVal::String(s) => FrozenVal::String(s.clone()),
+        RuntimeVal::Symbol(s) => FrozenVal::Symbol(s.clone()),
+        RuntimeVal::Tuple(xs) => FrozenVal::Tuple(
+            xs.iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        ),
+        RuntimeVal::List(cell) => FrozenVal::List(
+            list_cell_to_vec(cell)
+                .iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        ),
+        RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            fields,
+            field_names,
+        } => FrozenVal::Data {
+            type_name: type_name.clone(),
+            ctor_name: ctor_name.clone(),
+            fields: fields
+                .iter()
+                .map(|f| freeze_runtime_val(f, seen_envs))
+                .collect(),
+            field_names: field_names.clone(),
+        },
+        RuntimeVal::PartialFn { fn_def, args } => {
+            let captured_layers = match &fn_def.captured_env {
+                Some(env) => freeze_env(env, seen_envs),
+                None => Vec::new(),
+            };
+            FrozenVal::PartialFn {
+                name: fn_def.name.clone(),
+                arity: fn_def.arity,
+                lazy_params: fn_def.lazy_params.clone(),
+                equations: fn_def.equations.clone(),
+                captured_layers,
+                args: args
+                    .iter()
+                    .map(|a| freeze_runtime_val(a, seen_envs))
+                    .collect(),
+            }
+        }
+        RuntimeVal::PartialCtor {
+            type_name,
+            ctor_name,
+            arity,
+            field_names,
+            args,
+        } => FrozenVal::PartialCtor {
+            type_name: type_name.clone(),
+            ctor_name: ctor_name.clone(),
+            arity: *arity,
+            field_names: field_names.clone(),
+            args: args
+                .iter()
+                .map(|a| freeze_runtime_val(a, seen_envs))
+                .collect(),
+        },
+        RuntimeVal::PartialClassMethod { name, arity, args } => FrozenVal::PartialClassMethod {
+            name: name.clone(),
+            arity: *arity,
+            args: args
+                .iter()
+                .map(|a| freeze_runtime_val(a, seen_envs))
+                .collect(),
+        },
+        RuntimeVal::BuiltinFn { name, arity, args } => FrozenVal::BuiltinFn {
+            name: name.clone(),
+            arity: *arity,
+            args: args
+                .iter()
+                .map(|a| freeze_runtime_val(a, seen_envs))
+                .collect(),
+        },
+        RuntimeVal::Thunk(cell) => match &*cell.borrow() {
+            ThunkState::Done(inner) => freeze_runtime_val(inner, seen_envs),
+            _ => FrozenVal::Unit,
+        },
+        RuntimeVal::Continuation(_) => FrozenVal::Unit,
+    }
+}
+
+fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String, FrozenVal>> {
+    let mut layers = Vec::new();
+    let mut cur = Some(env);
+    while let Some(node) = cur {
+        let ptr = Rc::as_ptr(&node.0) as usize;
+        if !seen_envs.insert(ptr) {
+            break;
+        }
+        match &*node.0 {
+            EnvNode::Scope { bindings, parent } => {
+                // Skip top-level global scope when parent is None to avoid duplicating whole program
+                if parent.is_none() {
+                    break;
+                }
+                let frozen_map = bindings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), freeze_runtime_val(v, seen_envs)))
+                    .collect();
+                layers.push(frozen_map);
+                cur = parent.as_ref();
+            }
+            EnvNode::WhereFrame { bindings, parent } => {
+                let mut frozen_map = BTreeMap::new();
+                for (k, v) in bindings.borrow().iter() {
+                    if let RuntimeVal::PartialFn { fn_def, args } = v
+                        && fn_def.captured_env.is_some()
+                        && args.is_empty()
+                    {
+                        frozen_map.insert(k.clone(), FrozenVal::SelfWhereRef(k.clone()));
+                    } else {
+                        frozen_map.insert(k.clone(), freeze_runtime_val(v, seen_envs));
+                    }
+                }
+                layers.push(frozen_map);
+                cur = parent.as_ref();
+            }
+        }
+    }
+    layers
+}
+
+fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
+    match val {
+        FrozenVal::Unit => RuntimeVal::Unit,
+        FrozenVal::Bool(b) => RuntimeVal::Bool(*b),
+        FrozenVal::Nat(n) => RuntimeVal::Nat(n.clone()),
+        FrozenVal::Int(i) => RuntimeVal::Int(i.clone()),
+        FrozenVal::Rat(r) => RuntimeVal::Rat(r.clone()),
+        FrozenVal::Char(c) => RuntimeVal::Char(*c),
+        FrozenVal::String(s) => RuntimeVal::String(s.clone()),
+        FrozenVal::Symbol(s) => RuntimeVal::Symbol(s.clone()),
+        FrozenVal::Tuple(xs) => {
+            RuntimeVal::Tuple(xs.iter().map(|x| thaw_frozen_val(x, program)).collect())
+        }
+        FrozenVal::List(xs) => {
+            vec_to_list_val(xs.iter().map(|x| thaw_frozen_val(x, program)).collect())
+        }
+        FrozenVal::Data {
+            type_name,
+            ctor_name,
+            fields,
+            field_names,
+        } => RuntimeVal::Data {
+            type_name: type_name.clone(),
+            ctor_name: ctor_name.clone(),
+            fields: fields.iter().map(|f| thaw_frozen_val(f, program)).collect(),
+            field_names: field_names.clone(),
+        },
+        FrozenVal::PartialFn {
+            name,
+            arity,
+            lazy_params,
+            equations,
+            captured_layers,
+            args,
+        } => {
+            let fn_def = if captured_layers.is_empty() {
+                program.functions.get(name).cloned().unwrap_or_else(|| {
+                    Rc::new(FnDef {
+                        name: name.clone(),
+                        arity: *arity,
+                        lazy_params: lazy_params.clone(),
+                        return_type: None,
+                        equations: equations.clone(),
+                        captured_env: None,
+                    })
+                })
+            } else {
+                let mut env = program.top_env();
+                for layer in captured_layers.iter().rev() {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in layer {
+                        if !matches!(v, FrozenVal::SelfWhereRef(_)) {
+                            map.insert(k.clone(), thaw_frozen_val(v, program));
+                        }
+                    }
+                    env = Env::scope(map, Some(env));
+                }
+                Rc::new(FnDef {
+                    name: name.clone(),
+                    arity: *arity,
+                    lazy_params: lazy_params.clone(),
+                    return_type: None,
+                    equations: equations.clone(),
+                    captured_env: Some(env),
+                })
+            };
+            RuntimeVal::PartialFn {
+                fn_def,
+                args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
+            }
+        }
+        FrozenVal::SelfWhereRef(_) => RuntimeVal::Unit,
+        FrozenVal::PartialCtor {
+            type_name,
+            ctor_name,
+            arity,
+            field_names,
+            args,
+        } => RuntimeVal::PartialCtor {
+            type_name: type_name.clone(),
+            ctor_name: ctor_name.clone(),
+            arity: *arity,
+            field_names: field_names.clone(),
+            args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
+        },
+        FrozenVal::PartialClassMethod { name, arity, args } => RuntimeVal::PartialClassMethod {
+            name: name.clone(),
+            arity: *arity,
+            args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
+        },
+        FrozenVal::BuiltinFn { name, arity, args } => RuntimeVal::BuiltinFn {
+            name: name.clone(),
+            arity: *arity,
+            args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
+        },
     }
 }

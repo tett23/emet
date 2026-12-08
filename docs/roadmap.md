@@ -24,8 +24,7 @@
 ### コア言語、評価器、標準ライブラリ、および CLI
 
 - **木構造評価器と言語核の実装**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[仕様書](specifications.md) および採択済み ADR をもとに、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する（基本構文、`Nat <: Int <: Rat`、Maranget 網羅性検査、明示的 `lazy` と `where` メモ化、相互末尾再帰対応の木構造評価器、高階カインド、型クラス、GADTs、依存型、精製型、および `assume` の型システム、ならびに `<|e>` と `<E1 | e>` による Koka 風 Algebraic Effect と限定継続評価は実装済み）。
-- **`emet` CLI と `emet.toml` の実装**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[emet CLI 仕様の提案](research/cli-specification-proposal.md) および採択済み ADR をもとに、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（バイナリタイミングログ＋人間可読および JSON 出力コマンド付きの並列実行）、`emet repl`、`emet lint`、`emet fmt`、および `emet lsp` を実装する（`emet.toml` とモジュール解決基盤、診断基盤、および `emet explain` は実装済み）。
-- **標準テストライブラリと並列最適化ランナーの実装**（未実装、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）：[標準テストライブラリの仕様調査](research/testing-library-specification.md) および [ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md) に基づき、`tasty`、`tasty-golden`、`HUnit`、`Hspec`、`QuickCheck`、`Hedgehog`、`SmallCheck`、`LeanCheck`、および `doctest`（`-- >>>`）の要素を本体ツールチェーンへ統合し、案 A＋サンドボックス型のエフェクト許容規則、わかりやすい `doctest` エラー表示、ならびに案 T2 のバイナリタイミングログと可読出力コマンドを備える `emet test` ランナーを実装する。
+- **`emet` CLI と `emet.toml` の実装**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[emet CLI 仕様の提案](research/cli-specification-proposal.md) および採択済み ADR をもとに、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（バイナリタイミングログ＋人間可読および JSON 出力コマンド付きの並列実行）、`emet repl`、`emet lint`、`emet fmt`、および `emet lsp` を実装する（`emet.toml` とモジュール解決基盤、診断基盤、`emet explain`、および `emet test` は実装済み）。
 
 ### 形式検証（Lean 4 および TLA+）
 

@@ -16,6 +16,50 @@ pub fn is_protected_host_effect(name: &str) -> bool {
     PROTECTED_HOST_EFFECTS.contains(&name)
 }
 
+/// Built-in deterministic test effects allowed inside standard `it`, `prop`,
+/// and `exhaustive` tests (ADR 0008 Option A).
+pub const BUILTIN_TEST_EFFECTS: &[&str] = &["Fail", "Rand", "Trace"];
+
+/// Returns `true` if `name` is one of the built-in test effects (`Fail`, `Rand`, `Trace`).
+#[must_use]
+pub fn is_builtin_test_effect(name: &str) -> bool {
+    BUILTIN_TEST_EFFECTS.contains(&name)
+}
+
+/// Built-in operations for standard test effects (`Fail`, `Rand`, `Trace`).
+pub const BUILTIN_TEST_OPS: &[BuiltinHostOp] = &[
+    BuiltinHostOp {
+        effect: "Fail",
+        op: "fail",
+        args: &["String"],
+        ret: "a",
+    },
+    BuiltinHostOp {
+        effect: "Rand",
+        op: "nextInt",
+        args: &["Int", "Int"],
+        ret: "Int",
+    },
+    BuiltinHostOp {
+        effect: "Rand",
+        op: "nextNat",
+        args: &["Nat"],
+        ret: "Nat",
+    },
+    BuiltinHostOp {
+        effect: "Rand",
+        op: "nextBool",
+        args: &["Unit"],
+        ret: "Bool",
+    },
+    BuiltinHostOp {
+        effect: "Trace",
+        op: "trace",
+        args: &["String"],
+        ret: "Unit",
+    },
+];
+
 /// Built-in host operation signature specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinHostOp {

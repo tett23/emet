@@ -1,0 +1,655 @@
+//! Parallel `TestTree` scheduler with DAG dependency checks (`E08002`),
+//! weighted LPT ordering, work stealing, `StatusMap`-style deterministic
+//! tree-order reporting, and `test-timings.bin` updates (ADR 0008).
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::testing::golden::GoldenOptions;
+use crate::testing::sandbox::TestRng;
+use crate::testing::tree::{
+    AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter, TestContext,
+    TestTree, flatten_test_tree,
+};
+use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_epoch_secs};
+
+const CODE_CYCLIC_DEP: DiagnosticCode = DiagnosticCode::from_static("E08002");
+
+/// Output format for `emet test` and `emet test timings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TestOutputFormat {
+    #[default]
+    Human,
+    Json,
+}
+
+impl TestOutputFormat {
+    /// Parses `--format human|json`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "human" => Ok(Self::Human),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "invalid `--format` value `{other}` (expected `human` or `json`)"
+            )),
+        }
+    }
+}
+
+/// Configuration for executing a [`TestTree`].
+#[derive(Debug, Clone)]
+pub struct TestConfig {
+    pub jobs: usize,
+    pub seed: u64,
+    pub pattern: Option<PatternFilter>,
+    pub timings_file: PathBuf,
+    pub no_history: bool,
+    pub timings_read_only: bool,
+    pub list_only: bool,
+    pub format: TestOutputFormat,
+    pub golden: GoldenOptions,
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for TestConfig {
+    fn default() -> Self {
+        let cpus = thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        Self {
+            jobs: cpus.max(1),
+            seed: 1,
+            pattern: None,
+            timings_file: PathBuf::from(TIMINGS_DEFAULT_PATH),
+            no_history: false,
+            timings_read_only: false,
+            list_only: false,
+            format: TestOutputFormat::Human,
+            golden: GoldenOptions::default(),
+            timeout_ms: None,
+        }
+    }
+}
+
+/// Outcome kind for an individual test case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestOutcomeKind {
+    Pass,
+    Fail,
+    Timeout,
+    Skipped,
+}
+
+impl TestOutcomeKind {
+    /// Canonical lowercase status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Timeout => "timeout",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Recorded result for one leaf test in `TestTree` definition order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCaseResult {
+    pub tree_index: usize,
+    pub test_id: String,
+    pub outcome: TestOutcomeKind,
+    pub duration_us: u64,
+    pub estimated_us: u64,
+    pub message: Option<String>,
+}
+
+/// Complete deterministic report produced by [`run_test_tree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestReport {
+    pub seed: u64,
+    pub jobs: usize,
+    pub results: Vec<TestCaseResult>,
+}
+
+impl TestReport {
+    /// Number of passing tests.
+    #[must_use]
+    pub fn passed_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.outcome == TestOutcomeKind::Pass)
+            .count()
+    }
+
+    /// Number of failing or timed-out tests.
+    #[must_use]
+    pub fn failed_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| matches!(r.outcome, TestOutcomeKind::Fail | TestOutcomeKind::Timeout))
+            .count()
+    }
+
+    /// Number of skipped tests (e.g. failed `AllSucceed` dependency).
+    #[must_use]
+    pub fn skipped_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.outcome == TestOutcomeKind::Skipped)
+            .count()
+    }
+
+    /// Process exit code (`0` if no failures/timeouts, `1` otherwise).
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.failed_count() == 0 { 0 } else { 1 }
+    }
+
+    /// Renders results in exact `TestTree` definition order (`human` or `json`).
+    #[must_use]
+    pub fn render(&self, format: TestOutputFormat) -> String {
+        match format {
+            TestOutputFormat::Human => self.render_human(),
+            TestOutputFormat::Json => self.render_json(),
+        }
+    }
+
+    #[must_use]
+    fn render_human(&self) -> String {
+        let mut out = String::new();
+        for res in &self.results {
+            let tag = match res.outcome {
+                TestOutcomeKind::Pass => "PASS",
+                TestOutcomeKind::Fail => "FAIL",
+                TestOutcomeKind::Timeout => "TIMEOUT",
+                TestOutcomeKind::Skipped => "SKIP",
+            };
+            let _ = writeln!(out, "[{tag}] {} ({} us)", res.test_id, res.duration_us);
+            if let Some(msg) = &res.message {
+                for line in msg.lines() {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\nSummary (seed={}, jobs={}): {} passed, {} failed, {} skipped ({} total)",
+            self.seed,
+            self.jobs,
+            self.passed_count(),
+            self.failed_count(),
+            self.skipped_count(),
+            self.results.len()
+        );
+        out
+    }
+
+    #[must_use]
+    fn render_json(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"seed\":{},\"jobs\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"results\":[",
+            self.seed,
+            self.jobs,
+            self.passed_count(),
+            self.failed_count(),
+            self.skipped_count(),
+        );
+        for (idx, res) in self.results.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"test_id\":");
+            push_json_str(&mut out, &res.test_id);
+            let _ = write!(
+                out,
+                ",\"outcome\":{},\"duration_us\":{},\"estimated_us\":{},\"message\":",
+                format_json_str(res.outcome.as_str()),
+                res.duration_us,
+                res.estimated_us,
+            );
+            match &res.message {
+                Some(m) => push_json_str(&mut out, m),
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        out.push_str("]}\n");
+        out
+    }
+}
+
+/// Executes `tree` according to `config`, guaranteeing deterministic `TestTree`-order
+/// reporting, LPT scheduling, work-stealing, DAG dependency checks, and full execution
+/// across multiple independent failures (ADR 0008 I2, I3, I4, A1, A3).
+pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport, DiagnosticBag> {
+    if config.jobs == 0 {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            DiagnosticCode::from_static("E08006"),
+            Span::new("<cli>", 1, 1, ByteRange::new(0, 0)),
+            "`--jobs` must be at least 1",
+        )));
+    }
+
+    let timings = if config.no_history {
+        TimingsStore::new()
+    } else {
+        TimingsStore::load(&config.timings_file).map_err(|d| DiagnosticBag::new().with(*d))?
+    };
+
+    let suite = flatten_test_tree(tree, config.pattern.as_ref());
+    if config.list_only {
+        let results = suite
+            .tests
+            .iter()
+            .map(|t| TestCaseResult {
+                tree_index: t.tree_index,
+                test_id: t.test_id.clone(),
+                outcome: TestOutcomeKind::Pass,
+                duration_us: 0,
+                estimated_us: timings.estimate_duration_us(&t.test_id),
+                message: None,
+            })
+            .collect();
+        return Ok(TestReport {
+            seed: config.seed,
+            jobs: config.jobs,
+            results,
+        });
+    }
+
+    let dag = build_dag(&suite.tests)?;
+    let estimates: Vec<u64> = suite
+        .tests
+        .iter()
+        .map(|t| timings.estimate_duration_us(&t.test_id))
+        .collect();
+
+    let results = execute_dag(&suite, &dag, &estimates, config);
+
+    if !config.no_history && !config.timings_read_only {
+        let mut updated = timings;
+        let now = current_epoch_secs();
+        for res in &results {
+            let outcome = match res.outcome {
+                TestOutcomeKind::Pass => TestOutcome::Pass,
+                TestOutcomeKind::Fail => TestOutcome::Fail,
+                TestOutcomeKind::Timeout => TestOutcome::Timeout,
+                TestOutcomeKind::Skipped => continue,
+            };
+            updated.record_outcome(&res.test_id, res.duration_us, outcome, now);
+        }
+        updated
+            .save(&config.timings_file)
+            .map_err(|d| DiagnosticBag::new().with(*d))?;
+    }
+
+    Ok(TestReport {
+        seed: config.seed,
+        jobs: config.jobs,
+        results,
+    })
+}
+
+struct DagInfo {
+    /// For each test `i`, `(dep_idx, dep_type)` edges that `i` waits on.
+    deps_of: Vec<Vec<(usize, DependencyType)>>,
+    /// For each test `i`, downstream dependents notified when `i` finishes.
+    dependents_of: Vec<Vec<usize>>,
+}
+
+fn build_dag(tests: &[FlattenedTest]) -> Result<DagInfo, DiagnosticBag> {
+    let n = tests.len();
+    let mut deps_of = vec![Vec::new(); n];
+    let mut dependents_of = vec![Vec::new(); n];
+
+    for (idx, t) in tests.iter().enumerate() {
+        for req in &t.deps {
+            let AfterScope::Pattern(pat) = &req.scope;
+            for (cand_idx, cand) in tests.iter().enumerate() {
+                let matches = cand.test_id == *pat || cand.test_id.contains(pat.as_str());
+                if matches {
+                    if cand_idx == idx {
+                        return Err(cycle_error(&t.test_id));
+                    }
+                    if !deps_of[idx].iter().any(|(d, _)| *d == cand_idx) {
+                        deps_of[idx].push((cand_idx, req.dep_type));
+                        dependents_of[cand_idx].push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Kahn topological cycle check
+    let mut indeg: Vec<usize> = deps_of.iter().map(Vec::len).collect();
+    let mut q: VecDeque<usize> = indeg
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d == 0).then_some(i))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = q.pop_front() {
+        visited += 1;
+        for &v in &dependents_of[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    if visited != n {
+        let cyclic_id = indeg
+            .iter()
+            .enumerate()
+            .find(|&(_, &d)| d > 0)
+            .map_or("<unknown>", |(i, _)| tests[i].test_id.as_str());
+        return Err(cycle_error(cyclic_id));
+    }
+
+    Ok(DagInfo {
+        deps_of,
+        dependents_of,
+    })
+}
+
+fn cycle_error(test_id: &str) -> DiagnosticBag {
+    DiagnosticBag::new().with(Diagnostic::error(
+        CODE_CYCLIC_DEP,
+        Span::new(test_id, 1, 1, ByteRange::new(0, 0)),
+        format!("cyclic `After` dependency detected involving test `{test_id}`"),
+    ))
+}
+
+struct SchedulerState {
+    /// Per-worker deque ordered by LPT (front = heaviest, back = lightest).
+    worker_queues: Vec<VecDeque<usize>>,
+    remaining_deps: Vec<usize>,
+    /// `StatusMap`-style result slots indexed by `tree_index`.
+    results: Vec<Option<TestCaseResult>>,
+    remaining_tests: usize,
+    resource_remaining: Vec<usize>,
+    done: bool,
+}
+
+fn execute_dag(
+    suite: &FlattenedSuite,
+    dag: &DagInfo,
+    estimates: &[u64],
+    config: &TestConfig,
+) -> Vec<TestCaseResult> {
+    let n = suite.tests.len();
+    if n == 0 {
+        for res in &suite.resources {
+            let dummy = Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>;
+            (res.release)(dummy);
+        }
+        return Vec::new();
+    }
+
+    let jobs = config.jobs.clamp(1, n);
+    let mut resource_remaining = vec![0usize; suite.resources.len()];
+    for t in &suite.tests {
+        for &sc in &t.resource_scopes {
+            resource_remaining[sc] += 1;
+        }
+    }
+
+    let remaining_deps: Vec<usize> = dag.deps_of.iter().map(Vec::len).collect();
+    let mut initial_ready: Vec<usize> = (0..n).filter(|&i| remaining_deps[i] == 0).collect();
+    sort_lpt(&mut initial_ready, suite, estimates);
+
+    let mut worker_queues = vec![VecDeque::new(); jobs];
+    let mut worker_loads = vec![0u128; jobs];
+    for idx in initial_ready {
+        let lightest = worker_loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(w, load)| (**load, *w))
+            .map_or(0, |(w, _)| w);
+        worker_queues[lightest].push_back(idx);
+        worker_loads[lightest] += u128::from(estimates[idx]);
+    }
+
+    let shared = Arc::new((
+        Mutex::new(SchedulerState {
+            worker_queues,
+            remaining_deps,
+            results: vec![None; n],
+            remaining_tests: n,
+            resource_remaining,
+            done: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let next_worker = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..jobs {
+            let shared_ref = Arc::clone(&shared);
+            let worker_id = next_worker.fetch_add(1, Ordering::SeqCst);
+            scope.spawn(move || {
+                worker_loop(worker_id, suite, dag, estimates, config, &shared_ref);
+            });
+        }
+    });
+
+    let (lock, _) = &*shared;
+    let mut st = lock.lock().expect("scheduler lock");
+    st.results
+        .drain(..)
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| TestCaseResult {
+                tree_index: idx,
+                test_id: suite.tests[idx].test_id.clone(),
+                outcome: TestOutcomeKind::Fail,
+                duration_us: 0,
+                estimated_us: estimates[idx],
+                message: Some("internal scheduler error: missing result slot".to_owned()),
+            })
+        })
+        .collect()
+}
+
+fn worker_loop(
+    worker_id: usize,
+    suite: &FlattenedSuite,
+    dag: &DagInfo,
+    estimates: &[u64],
+    config: &TestConfig,
+    shared: &Arc<(Mutex<SchedulerState>, Condvar)>,
+) {
+    let (lock, cvar) = &**shared;
+    loop {
+        let task_idx = {
+            let mut st = lock.lock().expect("scheduler lock");
+            loop {
+                if let Some(idx) = pop_or_steal(worker_id, &mut st.worker_queues) {
+                    break Some(idx);
+                }
+                if st.done || st.remaining_tests == 0 {
+                    st.done = true;
+                    cvar.notify_all();
+                    break None;
+                }
+                st = cvar.wait(st).expect("scheduler condvar");
+            }
+        };
+
+        let Some(idx) = task_idx else {
+            return;
+        };
+
+        let test = &suite.tests[idx];
+        let skip_reason = {
+            let st = lock.lock().expect("scheduler lock");
+            check_dep_skip(idx, dag, &st.results)
+        };
+
+        let result = if let Some(reason) = skip_reason {
+            TestCaseResult {
+                tree_index: idx,
+                test_id: test.test_id.clone(),
+                outcome: TestOutcomeKind::Skipped,
+                duration_us: 0,
+                estimated_us: estimates[idx],
+                message: Some(reason),
+            }
+        } else {
+            let rng = TestRng::for_test(config.seed, &test.test_id);
+            let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
+            let ctx = TestContext {
+                test_id: test.test_id.clone(),
+                seed,
+                rng,
+                effect_class: test.effect_class,
+            };
+            let start = Instant::now();
+            let outcome_res = (test.body)(&ctx);
+            let duration_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let timed_out = config
+                .timeout_ms
+                .is_some_and(|ms| duration_us > ms.saturating_mul(1000));
+            match outcome_res {
+                Ok(()) if !timed_out => TestCaseResult {
+                    tree_index: idx,
+                    test_id: test.test_id.clone(),
+                    outcome: TestOutcomeKind::Pass,
+                    duration_us,
+                    estimated_us: estimates[idx],
+                    message: None,
+                },
+                Ok(()) => TestCaseResult {
+                    tree_index: idx,
+                    test_id: test.test_id.clone(),
+                    outcome: TestOutcomeKind::Timeout,
+                    duration_us,
+                    estimated_us: estimates[idx],
+                    message: Some("test exceeded configured timeout".to_owned()),
+                },
+                Err(msg) => TestCaseResult {
+                    tree_index: idx,
+                    test_id: test.test_id.clone(),
+                    outcome: if timed_out {
+                        TestOutcomeKind::Timeout
+                    } else {
+                        TestOutcomeKind::Fail
+                    },
+                    duration_us,
+                    estimated_us: estimates[idx],
+                    message: Some(msg),
+                },
+            }
+        };
+
+        // Release any `WithResource` scopes whose last test just finished.
+        let mut to_release = Vec::new();
+        {
+            let mut st = lock.lock().expect("scheduler lock");
+            st.results[idx] = Some(result);
+            st.remaining_tests -= 1;
+
+            for &sc in &test.resource_scopes {
+                st.resource_remaining[sc] -= 1;
+                if st.resource_remaining[sc] == 0 {
+                    to_release.push(sc);
+                }
+            }
+
+            let mut newly_ready = Vec::new();
+            for &dep in &dag.dependents_of[idx] {
+                st.remaining_deps[dep] -= 1;
+                if st.remaining_deps[dep] == 0 {
+                    newly_ready.push(dep);
+                }
+            }
+            if !newly_ready.is_empty() {
+                sort_lpt(&mut newly_ready, suite, estimates);
+                for r_idx in newly_ready {
+                    st.worker_queues[worker_id].push_back(r_idx);
+                }
+            }
+
+            if st.remaining_tests == 0 {
+                st.done = true;
+            }
+            cvar.notify_all();
+        }
+
+        for sc in to_release.into_iter().rev() {
+            let dummy = Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>;
+            (suite.resources[sc].release)(dummy);
+        }
+    }
+}
+
+fn pop_or_steal(worker_id: usize, queues: &mut [VecDeque<usize>]) -> Option<usize> {
+    if let Some(task) = queues[worker_id].pop_front() {
+        return Some(task);
+    }
+    // Work-stealing: steal from the busiest peer worker (preferring its heaviest ready item).
+    let victim = queues
+        .iter()
+        .enumerate()
+        .filter(|(id, q)| *id != worker_id && !q.is_empty())
+        .max_by_key(|(_, q)| q.len())
+        .map(|(id, _)| id)?;
+    queues[victim].pop_front()
+}
+
+fn sort_lpt(indices: &mut [usize], suite: &FlattenedSuite, estimates: &[u64]) {
+    indices.sort_by(|&a, &b| {
+        estimates[b]
+            .cmp(&estimates[a])
+            .then_with(|| suite.tests[a].test_id.cmp(&suite.tests[b].test_id))
+    });
+}
+
+fn check_dep_skip(idx: usize, dag: &DagInfo, results: &[Option<TestCaseResult>]) -> Option<String> {
+    for &(dep_idx, dep_type) in &dag.deps_of[idx] {
+        if dep_type == DependencyType::AllSucceed
+            && let Some(dep_res) = &results[dep_idx]
+            && dep_res.outcome != TestOutcomeKind::Pass
+        {
+            return Some(format!(
+                "skipped because dependency `{}` did not pass ({})",
+                dep_res.test_id,
+                dep_res.outcome.as_str()
+            ));
+        }
+    }
+    None
+}
+
+fn format_json_str(s: &str) -> String {
+    let mut out = String::new();
+    push_json_str(&mut out, s);
+    out
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
