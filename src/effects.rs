@@ -237,7 +237,7 @@ pub const BUILTIN_HOST_OPS: &[BuiltinHostOp] = &[
 
 /// Classification of an algebraic effect handler operation clause based on
 /// how `resume` is used (ADR 0004 A1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandlerKind {
     /// Calls `resume <expr>` once in strict tail position (no continuation capture needed).
     TailResumptive,

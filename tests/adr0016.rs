@@ -738,7 +738,10 @@ fn adr0016_a3_formal_models_doc_updated_and_mimoid_interop_hook() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let adr_doc = fs::read_to_string(manifest_dir.join("docs/adr/0016-emit-binary-mcore-ir.md"))
         .expect("ADR 0016 doc");
-    assert!(adr_doc.contains("Status: accepted\n"));
+    assert!(
+        adr_doc.contains("Status: accepted\n") || adr_doc.contains("Status: superseded "),
+        "ADR 0016 must be accepted or superseded"
+    );
 
     let formal_doc =
         fs::read_to_string(manifest_dir.join("docs/research/formal-verification-models.md"))

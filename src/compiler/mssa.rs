@@ -751,6 +751,37 @@ fn lower_val(
             });
             Ok(dst)
         }
+        CoreExpr::Closure { func, captures } => {
+            if captures.is_empty() {
+                let dst = b.fresh_vreg();
+                b.emit(SsaInst::ConstLit {
+                    dst,
+                    lit: CoreLit::Symbol(format!("__fn:{func}")),
+                });
+                Ok(dst)
+            } else {
+                let fn_reg = b.fresh_vreg();
+                b.emit(SsaInst::ConstLit {
+                    dst: fn_reg,
+                    lit: CoreLit::Symbol(format!("__fn:{func}")),
+                });
+                let mut fields = Vec::with_capacity(1 + captures.len());
+                fields.push(fn_reg);
+                for c in captures {
+                    fields.push(lower_val(b, c, env)?);
+                }
+                let dst = b.fresh_vreg();
+                b.emit(SsaInst::AllocCon {
+                    dst,
+                    type_name: "__Closure".to_owned(),
+                    tag: 0,
+                    ctor_name: "__Closure".to_owned(),
+                    field_names: None,
+                    fields,
+                });
+                Ok(dst)
+            }
+        }
         CoreExpr::CallClosure { callee, args, .. } => {
             let c_reg = lower_val(b, callee, env)?;
             let mut arg_regs = Vec::with_capacity(args.len());
@@ -764,6 +795,20 @@ fn lower_val(
                 args: arg_regs,
             });
             Ok(dst)
+        }
+        CoreExpr::Perform { op, .. } => Err(DiagnosticBag::new().with(Diagnostic::error(
+            DiagnosticCode::from_static("E04001"),
+            Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
+            format!(
+                "unhandled effect operation `{op}` is not supported by the built-in Wasm backend; use `--emit mcore-ir` or `--mimoid`"
+            ),
+        ))),
+        CoreExpr::Handle { .. } | CoreExpr::Resume(_) => {
+            Err(DiagnosticBag::new().with(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
+                "algebraic effect handlers are not supported by the built-in Wasm backend; use `--emit mcore-ir` or `--mimoid`",
+            )))
         }
         CoreExpr::Assume { cond, body } => {
             let c_reg = lower_val(b, cond, env)?;
@@ -1150,22 +1195,13 @@ impl<'a> Vm<'a> {
                             args: call_args,
                         } => {
                             let cval = self.force(regs[*callee].clone(), depth)?;
-                            let target_name = match cval {
-                                VmVal::Symbol(s) if s.starts_with("__fn:") => {
-                                    s.trim_start_matches("__fn:").to_owned()
-                                }
-                                _ => {
-                                    return Err(vm_err(
-                                        "E02101",
-                                        "attempted to invoke non-function value",
-                                    ));
-                                }
-                            };
+                            let (target_name, captured) = resolve_closure_target(cval)?;
                             let target_fn =
                                 self.funcs.get(&target_name).copied().ok_or_else(|| {
                                     vm_err("E02102", format!("undefined function `{target_name}`"))
                                 })?;
-                            let mut cvals = Vec::with_capacity(call_args.len());
+                            let mut cvals = Vec::with_capacity(captured.len() + call_args.len());
+                            cvals.extend(captured);
                             for r in call_args {
                                 cvals.push(self.force(regs[*r].clone(), depth)?);
                             }
@@ -1272,21 +1308,12 @@ impl<'a> Vm<'a> {
                         args: call_args,
                     } => {
                         let cval = self.force(regs[*callee].clone(), depth)?;
-                        let target_name = match cval {
-                            VmVal::Symbol(s) if s.starts_with("__fn:") => {
-                                s.trim_start_matches("__fn:").to_owned()
-                            }
-                            _ => {
-                                return Err(vm_err(
-                                    "E02101",
-                                    "attempted to invoke non-function value",
-                                ));
-                            }
-                        };
+                        let (target_name, captured) = resolve_closure_target(cval)?;
                         let target_fn = self.funcs.get(&target_name).copied().ok_or_else(|| {
                             vm_err("E02102", format!("undefined function `{target_name}`"))
                         })?;
-                        let mut cvals = Vec::with_capacity(call_args.len());
+                        let mut cvals = Vec::with_capacity(captured.len() + call_args.len());
+                        cvals.extend(captured);
                         for r in call_args {
                             cvals.push(self.force(regs[*r].clone(), depth)?);
                         }
@@ -1307,6 +1334,28 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+}
+
+fn resolve_closure_target(val: VmVal) -> Result<(String, Vec<VmVal>), Box<Diagnostic>> {
+    match val {
+        VmVal::Symbol(s) if s.starts_with("__fn:") => {
+            Ok((s.trim_start_matches("__fn:").to_owned(), Vec::new()))
+        }
+        VmVal::Data {
+            ctor_name, fields, ..
+        } if ctor_name == "__Closure" && !fields.is_empty() => {
+            let mut it = fields.into_iter();
+            let Some(VmVal::Symbol(s)) = it.next() else {
+                return Err(vm_err("E02101", "corrupt closure value"));
+            };
+            if let Some(name) = s.strip_prefix("__fn:") {
+                Ok((name.to_owned(), it.collect()))
+            } else {
+                Err(vm_err("E02101", "corrupt closure target symbol"))
+            }
+        }
+        _ => Err(vm_err("E02101", "attempted to invoke non-function value")),
     }
 }
 

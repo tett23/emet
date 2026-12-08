@@ -6,20 +6,27 @@ pub mod mcore_ir;
 pub mod mssa;
 pub mod wasm;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use crate::check::check_module;
+use crate::check::{check_module, check_project_dir};
 use crate::diagnostic::{DiagnosticBag, OutputFormat, SourceMap, format_diagnostics};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, Value};
 use crate::manifest::{EmetManifest, find_manifest_root};
-use crate::syntax::{Module, parse_module, validate_source_bytes};
+use crate::module::{
+    ImportItems, ModuleId, PackageOrigin, ProjectResolution, resolve_project_from_dir,
+};
+use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
 
-use mcore::{CoreProgram, OptimizationStats, dump_mcore, lower_module_to_mcore, optimize_mcore};
-use mcore_ir::emit_mcore_ir_artifacts;
+use mcore::{
+    CoreProgram, OptimizationStats, PackageModuleInput, dump_mcore, lower_module_to_mcore,
+    lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
+};
+use mcore_ir::{McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered};
 use mssa::{SsaProgram, dump_mssa, exec_ssa_program, lower_mcore_to_mssa};
 use wasm::{TailCallMode, WasmFlavor, emit_wasm};
 
@@ -38,6 +45,8 @@ Options:
       --no-tail-call     Disable WebAssembly return_call tail-call emission
       --wasm-compiler    Use WASI compiler mode when delegating to emetc
       --emetc <PATH>     Override compiler driver binary path
+      --emetc-mcore-ir   Pass MCOR v1 binary via stdin when invoking --emetc
+      --mimoid <PATH>    Compile via mimoid backend using MCOR v1 binary (or MIMOID env var)
       --dump-mcore       Print mCore IR to stderr
       --dump-mssa        Print mSSA IR to stderr
       --stats            Print optimization statistics to stderr
@@ -137,6 +146,8 @@ pub struct BuildConfig {
     pub tail_call: bool,
     pub wasm_compiler: bool,
     pub emetc_path: Option<PathBuf>,
+    pub emetc_mcore_ir: bool,
+    pub mimoid_path: Option<PathBuf>,
     pub dump_mcore: bool,
     pub dump_mssa: bool,
     pub stats: bool,
@@ -153,6 +164,8 @@ impl Default for BuildConfig {
             tail_call: true,
             wasm_compiler: false,
             emetc_path: None,
+            emetc_mcore_ir: false,
+            mimoid_path: None,
             dump_mcore: false,
             dump_mssa: false,
             stats: false,
@@ -318,6 +331,20 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
+                "--emetc-mcore-ir" => {
+                    cfg.emetc_mcore_ir = true;
+                    idx += 1;
+                    continue;
+                }
+                "--mimoid" => {
+                    let Some(val) = args.get(idx + 1) else {
+                        let _ = writeln!(stderr, "error: `--mimoid` requires a path");
+                        return 2;
+                    };
+                    cfg.mimoid_path = Some(PathBuf::from(val));
+                    idx += 2;
+                    continue;
+                }
                 "--dump-mcore" => {
                     cfg.dump_mcore = true;
                     idx += 1;
@@ -364,8 +391,8 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         idx += 1;
     }
 
-    let resolved_input = match resolve_build_input(input_path.as_deref()) {
-        Ok(p) => p,
+    let (resolved_input, project_root) = match resolve_build_input(input_path.as_deref()) {
+        Ok(pair) => pair,
         Err(msg) => {
             let _ = writeln!(stderr, "error: {msg}");
             return 2;
@@ -380,22 +407,94 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     let write_stdout = output_path.as_deref() == Some(Path::new("-"));
     let resolved_output = output_path.unwrap_or_else(|| resolved_input.with_extension(default_ext));
 
-    // Optional external `emetc` override (`--emetc` or `EMETC` env var), bypassed when emitting mcore-ir.
+    // Resolve external compiler driver (`--mimoid` / `MIMOID` or `--emetc` / `EMETC`).
+    let mut mimoid_driver: Option<PathBuf> = None;
     if cfg.emit != EmitKind::McoreIr {
-        let emetc_override = cfg
+        if let Some(m) = cfg
+            .mimoid_path
+            .clone()
+            .or_else(|| std::env::var_os("MIMOID").map(PathBuf::from))
+        {
+            mimoid_driver = Some(m);
+        } else if let Some(emetc) = cfg
             .emetc_path
             .clone()
-            .or_else(|| std::env::var_os("EMETC").map(PathBuf::from));
-        if let Some(emetc) = emetc_override {
-            return invoke_external_emetc(
-                &emetc,
-                &resolved_input,
+            .or_else(|| std::env::var_os("EMETC").map(PathBuf::from))
+        {
+            let is_mimoid_bin = emetc.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n == "mimoid" || n.starts_with("mimoid.") || n.starts_with("mimoid-")
+            });
+            if cfg.emetc_mcore_ir || is_mimoid_bin {
+                mimoid_driver = Some(emetc);
+            } else {
+                return invoke_external_emetc(
+                    &emetc,
+                    &resolved_input,
+                    &resolved_output,
+                    &cfg,
+                    stdout,
+                    stderr,
+                );
+            }
+        }
+    }
+
+    if cfg.emit == EmitKind::McoreIr || mimoid_driver.is_some() {
+        let ir_art = if let Some(root) = &project_root {
+            match build_package_mcore_ir(root, &cfg, stderr) {
+                Ok(a) => a,
+                Err(code) => return code,
+            }
+        } else {
+            match build_single_file_mcore_ir(&resolved_input, &cfg, stderr) {
+                Ok(a) => a,
+                Err(code) => return code,
+            }
+        };
+
+        if let Some(driver) = mimoid_driver {
+            return invoke_mimoid_mcore_ir(
+                &driver,
+                &ir_art.binary,
                 &resolved_output,
                 &cfg,
                 stdout,
                 stderr,
             );
         }
+
+        let ssa_opt = if cfg.dump_mssa {
+            let sm = SourceMap::new();
+            match lower_mcore_to_mssa(&ir_art.core) {
+                Ok(s) => Some(s),
+                Err(err_bag) => {
+                    let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                    let _ = stderr.write_all(rendered.as_bytes());
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
+
+        if cfg.dump_mcore {
+            let _ = stderr.write_all(dump_mcore(&ir_art.core).as_bytes());
+        }
+        if cfg.dump_mssa
+            && let Some(ssa) = &ssa_opt
+        {
+            let _ = stderr.write_all(dump_mssa(ssa).as_bytes());
+        }
+        if cfg.stats {
+            let _ = stderr.write_all(format_stats(&ir_art.stats).as_bytes());
+        }
+        return write_build_output(
+            &resolved_output,
+            write_stdout,
+            &ir_art.binary,
+            stdout,
+            stderr,
+        );
     }
 
     let bytes = match fs::read(&resolved_input) {
@@ -426,72 +525,57 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 1;
     };
 
-    let (core, ssa_opt, stats, output_bytes) = if cfg.emit == EmitKind::McoreIr {
-        let ir_art = match emit_mcore_ir_artifacts(&file_label, &source, &module, &cfg) {
-            Ok(a) => a,
-            Err(err_bag) => {
-                let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-                let _ = stderr.write_all(rendered.as_bytes());
-                return 1;
-            }
-        };
-        let ssa_opt = if cfg.dump_mssa {
-            match lower_mcore_to_mssa(&ir_art.core) {
-                Ok(s) => Some(s),
-                Err(err_bag) => {
-                    let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-                    let _ = stderr.write_all(rendered.as_bytes());
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-        (ir_art.core, ssa_opt, ir_art.stats, ir_art.binary)
-    } else {
-        let artifacts = match compile_module_to_artifacts(&file_label, &source, &module, &cfg) {
-            Ok(a) => a,
-            Err(err_bag) => {
-                let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-                let _ = stderr.write_all(rendered.as_bytes());
-                return 1;
-            }
-        };
-        (
-            artifacts.core,
-            Some(artifacts.ssa),
-            artifacts.stats,
-            artifacts.wasm,
-        )
+    let artifacts = match compile_module_to_artifacts(&file_label, &source, &module, &cfg) {
+        Ok(a) => a,
+        Err(err_bag) => {
+            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            return 1;
+        }
     };
 
     if cfg.dump_mcore {
-        let _ = stderr.write_all(dump_mcore(&core).as_bytes());
+        let _ = stderr.write_all(dump_mcore(&artifacts.core).as_bytes());
     }
-    if cfg.dump_mssa
-        && let Some(ssa) = &ssa_opt
-    {
-        let _ = stderr.write_all(dump_mssa(ssa).as_bytes());
+    if cfg.dump_mssa {
+        let _ = stderr.write_all(dump_mssa(&artifacts.ssa).as_bytes());
     }
     if cfg.stats {
-        let mut s = String::new();
-        let _ = writeln!(
-            s,
-            "; stats: passes={} dead_lets={} promoted_thunks={} folded={} tail_calls={}",
-            stats.passes_run,
-            stats.eliminated_dead_lets,
-            stats.promoted_thunks,
-            stats.folded_constants,
-            stats.tail_calls_marked
-        );
-        let _ = stderr.write_all(s.as_bytes());
+        let _ = stderr.write_all(format_stats(&artifacts.stats).as_bytes());
     }
 
+    write_build_output(
+        &resolved_output,
+        write_stdout,
+        &artifacts.wasm,
+        stdout,
+        stderr,
+    )
+}
+
+fn format_stats(stats: &OptimizationStats) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "; stats: passes={} dead_lets={} promoted_thunks={} folded={} tail_calls={}",
+        stats.passes_run,
+        stats.eliminated_dead_lets,
+        stats.promoted_thunks,
+        stats.folded_constants,
+        stats.tail_calls_marked
+    );
+    s
+}
+
+fn write_build_output(
+    resolved_output: &Path,
+    write_stdout: bool,
+    output_bytes: &[u8],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     if write_stdout {
-        if let Err(err) = stdout
-            .write_all(&output_bytes)
-            .and_then(|()| stdout.flush())
-        {
+        if let Err(err) = stdout.write_all(output_bytes).and_then(|()| stdout.flush()) {
             let _ = writeln!(stderr, "error: failed to write output to stdout: {err}");
             return 2;
         }
@@ -501,7 +585,7 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         {
             let _ = fs::create_dir_all(parent);
         }
-        if let Err(err) = fs::write(&resolved_output, &output_bytes) {
+        if let Err(err) = fs::write(resolved_output, output_bytes) {
             let _ = writeln!(
                 stderr,
                 "error: failed to write `{}`: {err}",
@@ -514,12 +598,231 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     0
 }
 
-fn resolve_build_input(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        if path.exists() {
-            return Ok(path.to_path_buf());
+fn build_single_file_mcore_ir(
+    resolved_input: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<McoreIrArtifacts, i32> {
+    let bytes = fs::read(resolved_input).map_err(|err| {
+        let _ = writeln!(
+            stderr,
+            "error: failed to read `{}`: {err}",
+            resolved_input.display()
+        );
+        2
+    })?;
+    let file_label = resolved_input.to_string_lossy().into_owned();
+    let mut bag = DiagnosticBag::new();
+    let Some(source) = validate_source_bytes(&file_label, &bytes, &mut bag) else {
+        let sm = SourceMap::new();
+        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    };
+    let sm = SourceMap::new().with(&file_label, &source);
+    let Some(module) = parse_module(&file_label, &source, &mut bag) else {
+        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    };
+    emit_mcore_ir_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })
+}
+
+fn build_package_mcore_ir(
+    project_root: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<McoreIrArtifacts, i32> {
+    let res = resolve_project_from_dir(project_root);
+    if res.diagnostics.has_errors(false) || res.topological_order.is_none() {
+        let rendered = format_diagnostics(&res.diagnostics, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let check_bag = check_project_dir(project_root);
+    if check_bag.has_errors(false) {
+        let rendered = format_diagnostics(&check_bag, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let order = res.topological_order.as_deref().unwrap_or(&[]);
+    let mut parsed_modules: BTreeMap<ModuleId, Module> = BTreeMap::new();
+    let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
+    let mut parse_bag = DiagnosticBag::new();
+
+    for mod_id in order {
+        if mod_id.package == PackageOrigin::Std {
+            continue;
         }
-        return Err(format!("input file `{}` does not exist", path.display()));
+        let Some(file_label) = res.module_files.get(mod_id) else {
+            continue;
+        };
+        let Some(src) = res.sources.get(file_label) else {
+            continue;
+        };
+        if let Some(m) = parse_module(file_label, src, &mut parse_bag) {
+            let mut pub_names = BTreeSet::new();
+            for decl in &m.decls {
+                if let Decl::TypeSig { vis, name, .. } = &decl.node
+                    && *vis != VisibilitySpec::Private
+                {
+                    pub_names.insert(name.clone());
+                }
+            }
+            pub_fn_names.insert(mod_id.clone(), pub_names);
+            parsed_modules.insert(mod_id.clone(), m);
+        }
+    }
+    if parse_bag.has_errors(false) {
+        let rendered = format_diagnostics(&parse_bag, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let mut inputs: Vec<PackageModuleInput<'_>> = Vec::new();
+    for mod_id in order {
+        let Some(module) = parsed_modules.get(mod_id) else {
+            continue;
+        };
+        let is_entry = *mod_id == res.entry_module;
+        let (imported_symbols, qualified_aliases) =
+            collect_module_import_bindings(mod_id, &res, &pub_fn_names);
+        inputs.push(PackageModuleInput {
+            module_id: mod_id.to_string(),
+            is_entry,
+            module,
+            imported_symbols,
+            qualified_aliases,
+        });
+    }
+
+    let lowered = lower_modules_to_mcore(&inputs).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    emit_mcore_ir_from_lowered(lowered, cfg).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })
+}
+
+fn collect_module_import_bindings(
+    mod_id: &ModuleId,
+    res: &ProjectResolution,
+    pub_fn_names: &BTreeMap<ModuleId, BTreeSet<String>>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut imported_symbols = BTreeMap::new();
+    let mut qualified_aliases = BTreeMap::new();
+    let Some(imports) = res.module_imports.get(mod_id) else {
+        return (imported_symbols, qualified_aliases);
+    };
+
+    for imp in imports {
+        let Some(dep_id) = resolve_import_target_id(mod_id, &imp.path.segments, res) else {
+            continue;
+        };
+        if dep_id.package == PackageOrigin::Std {
+            continue;
+        }
+        let dep_is_entry = dep_id == res.entry_module;
+        let dep_id_str = dep_id.to_string();
+        if let Some(last_seg) = dep_id.segments.last() {
+            qualified_aliases.insert(last_seg.clone(), dep_id_str.clone());
+            let mut chars = last_seg.chars();
+            if let Some(first) = chars.next() {
+                let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                qualified_aliases.insert(cap, dep_id_str.clone());
+            }
+            qualified_aliases.insert(dep_id.segments.join("::"), dep_id_str.clone());
+        }
+
+        let Some(pub_fns) = pub_fn_names.get(&dep_id) else {
+            continue;
+        };
+        match &imp.items {
+            ImportItems::Named(names) => {
+                for (sym, _) in names {
+                    if pub_fns.contains(sym) {
+                        imported_symbols.insert(
+                            sym.clone(),
+                            mangle_module_symbol(&dep_id_str, dep_is_entry, sym),
+                        );
+                    }
+                }
+            }
+            ImportItems::Module | ImportItems::All => {
+                for sym in pub_fns {
+                    imported_symbols.insert(
+                        sym.clone(),
+                        mangle_module_symbol(&dep_id_str, dep_is_entry, sym),
+                    );
+                }
+            }
+        }
+    }
+
+    (imported_symbols, qualified_aliases)
+}
+
+fn resolve_import_target_id(
+    current_mod: &ModuleId,
+    segments: &[String],
+    res: &ProjectResolution,
+) -> Option<ModuleId> {
+    let (first, rest) = segments.split_first()?;
+    let id = match first.as_str() {
+        "package" => ModuleId::new(current_mod.package.clone(), rest.to_vec()),
+        "self" => {
+            let mut segs = current_mod.segments.clone();
+            segs.extend(rest.iter().cloned());
+            ModuleId::new(current_mod.package.clone(), segs)
+        }
+        "super" => {
+            let mut segs = current_mod.segments.clone();
+            let mut idx = 0usize;
+            while idx < segments.len() && segments[idx] == "super" {
+                segs.pop()?;
+                idx += 1;
+            }
+            segs.extend(segments[idx..].iter().cloned());
+            ModuleId::new(current_mod.package.clone(), segs)
+        }
+        "std" => ModuleId::new(PackageOrigin::Std, rest.to_vec()),
+        other if res.manifest.dependencies.contains_key(other) => {
+            ModuleId::new(PackageOrigin::Dependency(other.to_owned()), rest.to_vec())
+        }
+        _ => {
+            let mut segs = current_mod.segments.clone();
+            segs.extend(segments.iter().cloned());
+            ModuleId::new(current_mod.package.clone(), segs)
+        }
+    };
+    Some(id)
+}
+
+fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(path) = explicit {
+        if !path.exists() {
+            return Err(format!("input file `{}` does not exist", path.display()));
+        }
+        let search_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let project_root = find_manifest_root(search_dir).ok().filter(|root| {
+            let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            abs_path.starts_with(&abs_root)
+        });
+        return Ok((path.to_path_buf(), project_root));
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
     let root = find_manifest_root(&cwd).map_err(|bag| {
@@ -540,12 +843,98 @@ fn resolve_build_input(explicit: Option<&Path>) -> Result<PathBuf, String> {
         .unwrap_or_else(|| "src/main.emet".to_owned());
     let candidate = root.join(&entry);
     if candidate.exists() {
-        Ok(candidate)
+        Ok((candidate, Some(root)))
     } else {
         Err(format!(
             "entry file `{}` does not exist",
             candidate.display()
         ))
+    }
+}
+
+fn invoke_mimoid_mcore_ir(
+    driver: &Path,
+    mcor_bytes: &[u8],
+    output: &Path,
+    cfg: &BuildConfig,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if !driver.exists() {
+        let _ = writeln!(
+            stderr,
+            "error: external `mimoid` driver `{}` not found",
+            driver.display()
+        );
+        return 2;
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut cmd = Command::new(driver);
+    cmd.arg("compile")
+        .arg("-")
+        .arg("--input-format")
+        .arg("mcore-ir")
+        .arg("-o")
+        .arg(output)
+        .arg("--target")
+        .arg(cfg.target.as_str());
+    if output.extension().and_then(|e| e.to_str()) == Some("o") {
+        cmd.arg("--emit").arg("obj");
+    }
+    if !cfg.optimize {
+        cmd.arg("--no-opt");
+    }
+    if !cfg.tail_call {
+        cmd.arg("--no-tail-call");
+    }
+    if cfg.dump_mcore {
+        cmd.arg("--dump-mcore");
+    }
+    if cfg.dump_mssa {
+        cmd.arg("--dump-mssa");
+    }
+    if cfg.stats {
+        cmd.arg("--stats");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "error: failed to execute `mimoid` at `{}`: {err}",
+                driver.display()
+            );
+            return 2;
+        }
+    };
+    if let Some(mut stdin_pipe) = child.stdin.take()
+        && let Err(err) = stdin_pipe.write_all(mcor_bytes)
+    {
+        let _ = writeln!(stderr, "error: failed to write MCOR to `mimoid`: {err}");
+        return 1;
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let _ = stdout.write_all(&out.stdout);
+            let _ = stderr.write_all(&out.stderr);
+            out.status.code().unwrap_or(1)
+        }
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "error: failed waiting for `mimoid` at `{}`: {err}",
+                driver.display()
+            );
+            2
+        }
     }
 }
 
