@@ -188,11 +188,11 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let (block, rest) = data.split_at(64);
-            compress_sha256_block(&mut self.h, block.try_into().expect("64 bytes"));
-            data = rest;
+        let (chunks, rem) = data.as_chunks::<64>();
+        for blk in chunks {
+            compress_sha256_block(&mut self.h, blk);
         }
+        data = rem;
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
             self.buf_len = data.len();
@@ -259,42 +259,133 @@ impl Sha256 {
 }
 
 fn compress_sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, dst) in w[..16].iter_mut().enumerate() {
-        let off = i * 4;
-        *dst = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
+    let mut w = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
+        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
+        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
+        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
+        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
+        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
+        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
+        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
+        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
+        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
+        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
+        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
+    ];
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(SHA256_K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
 
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
+    macro_rules! round {
+        ($i:expr, $wi:expr) => {{
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[$i])
+                .wrapping_add($wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }};
     }
+
+    macro_rules! expand_round {
+        ($i:expr) => {{
+            let w0 = w[$i & 15];
+            let w1 = w[($i + 1) & 15];
+            let w9 = w[($i + 9) & 15];
+            let w14 = w[($i + 14) & 15];
+            let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+            let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+            let wi = w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
+            w[$i & 15] = wi;
+            round!($i, wi);
+        }};
+    }
+
+    macro_rules! rounds_16 {
+        ($base:expr) => {
+            expand_round!($base);
+            expand_round!($base + 1);
+            expand_round!($base + 2);
+            expand_round!($base + 3);
+            expand_round!($base + 4);
+            expand_round!($base + 5);
+            expand_round!($base + 6);
+            expand_round!($base + 7);
+            expand_round!($base + 8);
+            expand_round!($base + 9);
+            expand_round!($base + 10);
+            expand_round!($base + 11);
+            expand_round!($base + 12);
+            expand_round!($base + 13);
+            expand_round!($base + 14);
+            expand_round!($base + 15);
+        };
+    }
+
+    macro_rules! expand_round_last {
+        ($i:expr) => {{
+            let w0 = w[$i & 15];
+            let w1 = w[($i + 1) & 15];
+            let w9 = w[($i + 9) & 15];
+            let w14 = w[($i + 14) & 15];
+            let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+            let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+            let wi = w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
+            round!($i, wi);
+        }};
+    }
+
+    round!(0, w[0]);
+    round!(1, w[1]);
+    round!(2, w[2]);
+    round!(3, w[3]);
+    round!(4, w[4]);
+    round!(5, w[5]);
+    round!(6, w[6]);
+    round!(7, w[7]);
+    round!(8, w[8]);
+    round!(9, w[9]);
+    round!(10, w[10]);
+    round!(11, w[11]);
+    round!(12, w[12]);
+    round!(13, w[13]);
+    round!(14, w[14]);
+    round!(15, w[15]);
+    rounds_16!(16);
+    rounds_16!(32);
+    expand_round!(48);
+    expand_round!(49);
+    expand_round!(50);
+    expand_round!(51);
+    expand_round!(52);
+    expand_round!(53);
+    expand_round!(54);
+    expand_round!(55);
+    expand_round!(56);
+    expand_round!(57);
+    expand_round!(58);
+    expand_round!(59);
+    expand_round!(60);
+    expand_round!(61);
+    expand_round_last!(62);
+    expand_round_last!(63);
 
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);
@@ -818,25 +909,141 @@ pub fn chacha20_poly1305_open(
 // AES-128-GCM (NIST SP 800-38D)
 // ============================================================================
 
-#[rustfmt::skip]
-const AES_SBOX: [u8; 256] = [
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
-];
+/// Constant-time bitsliced AES S-box (Boyar-Peralta pure combinational bit logic, zero table lookup).
+#[must_use]
+pub fn aes_sbox_bitslice(input: u8) -> u8 {
+    let x0 = (input >> 7) & 1;
+    let x1 = (input >> 6) & 1;
+    let x2 = (input >> 5) & 1;
+    let x3 = (input >> 4) & 1;
+    let x4 = (input >> 3) & 1;
+    let x5 = (input >> 2) & 1;
+    let x6 = (input >> 1) & 1;
+    let x7 = input & 1;
+
+    // Top linear transformation
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+
+    // Non-linear middle layer
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+
+    // Bottom linear transformation (with ^ 1 for affine constant 0x63)
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ t62 ^ 1;
+    let s7 = t48 ^ t60 ^ 1;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ s3 ^ 1;
+    let s2 = t55 ^ t67 ^ 1;
+
+    (s0 << 7) | (s1 << 6) | (s2 << 5) | (s3 << 4) | (s4 << 3) | (s5 << 2) | (s6 << 1) | s7
+}
 
 const RCON: [u8; 11] = [
     0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
@@ -854,10 +1061,10 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
         let prev = rk[round - 1];
         let mut next = [0u8; 16];
         let temp = [
-            AES_SBOX[usize::from(prev[13])] ^ RCON[round],
-            AES_SBOX[usize::from(prev[14])],
-            AES_SBOX[usize::from(prev[15])],
-            AES_SBOX[usize::from(prev[12])],
+            aes_sbox_bitslice(prev[13]) ^ RCON[round],
+            aes_sbox_bitslice(prev[14]),
+            aes_sbox_bitslice(prev[15]),
+            aes_sbox_bitslice(prev[12]),
         ];
         for i in 0..4 {
             next[i] = prev[i] ^ temp[i];
@@ -877,7 +1084,7 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
     }
     for (round, round_key) in rk.iter().enumerate().skip(1) {
         for b in &mut s {
-            *b = AES_SBOX[usize::from(*b)];
+            *b = aes_sbox_bitslice(*b);
         }
         // ShiftRows
         let tmp = [
@@ -903,18 +1110,20 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
     s
 }
 
-fn gf128_mul(x: u128, y: u128) -> u128 {
+/// Constant-time GF(2^128) multiplication used by GHASH (NIST SP 800-38D).
+#[must_use]
+pub fn gf128_mul(x: u128, y: u128) -> u128 {
+    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
     let mut z = 0u128;
     let mut v = y;
     for i in (0..128).rev() {
-        if ((x >> i) & 1) != 0 {
-            z ^= v;
-        }
+        let x_bit = (x >> i) & 1;
+        let x_mask = 0u128.wrapping_sub(x_bit);
+        z ^= v & x_mask;
+
         let lsb = v & 1;
-        v >>= 1;
-        if lsb != 0 {
-            v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000;
-        }
+        let lsb_mask = 0u128.wrapping_sub(lsb);
+        v = (v >> 1) ^ (R & lsb_mask);
     }
     z
 }
@@ -1010,6 +1219,39 @@ pub fn aes128_gcm_open(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct U256([u64; 4]);
 
+#[inline]
+fn ct_is_zero_u64(x: u64) -> u64 {
+    let nz = (x | x.wrapping_neg()) >> 63;
+    1 ^ nz
+}
+
+#[inline]
+fn ct_eq_u64(a: u64, b: u64) -> u64 {
+    ct_is_zero_u64(a ^ b)
+}
+
+fn ct_add_raw(a: U256, b: U256) -> (U256, u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in (0..4).rev() {
+        let sum = u128::from(a.0[i]) + u128::from(b.0[i]) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    (U256(out), carry as u64)
+}
+
+fn ct_sub_raw(a: U256, b: U256) -> (U256, u64) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    for i in (0..4).rev() {
+        let diff = (1u128 << 64) + u128::from(a.0[i]) - u128::from(b.0[i]) - u128::from(borrow);
+        out[i] = diff as u64;
+        borrow = 1 - ((diff >> 64) as u64);
+    }
+    (U256(out), borrow)
+}
+
 impl U256 {
     const ZERO: Self = Self([0, 0, 0, 0]);
     const ONE: Self = Self([0, 0, 0, 1]);
@@ -1040,35 +1282,54 @@ impl U256 {
         out
     }
 
+    #[cfg(test)]
     fn bit(&self, idx: usize) -> bool {
+        self.bit_u64(idx) != 0
+    }
+
+    #[inline]
+    fn bit_u64(&self, idx: usize) -> u64 {
         let limb = 3 - (idx / 64);
         let shift = idx % 64;
-        ((self.0[limb] >> shift) & 1) != 0
+        (self.0[limb] >> shift) & 1
+    }
+
+    #[inline]
+    fn ct_is_zero(self) -> u64 {
+        ct_is_zero_u64(self.0[0] | self.0[1] | self.0[2] | self.0[3])
+    }
+
+    #[inline]
+    fn ct_eq(self, other: Self) -> u64 {
+        ct_is_zero_u64(
+            (self.0[0] ^ other.0[0])
+                | (self.0[1] ^ other.0[1])
+                | (self.0[2] ^ other.0[2])
+                | (self.0[3] ^ other.0[3]),
+        )
+    }
+
+    #[inline]
+    fn ct_select(when_false: Self, when_true: Self, take_true: u64) -> Self {
+        let mask = 0u64.wrapping_sub(take_true & 1);
+        Self([
+            when_false.0[0] ^ (mask & (when_false.0[0] ^ when_true.0[0])),
+            when_false.0[1] ^ (mask & (when_false.0[1] ^ when_true.0[1])),
+            when_false.0[2] ^ (mask & (when_false.0[2] ^ when_true.0[2])),
+            when_false.0[3] ^ (mask & (when_false.0[3] ^ when_true.0[3])),
+        ])
     }
 
     fn add_mod(self, rhs: Self, m: Self) -> Self {
-        let mut out = [0u64; 4];
-        let mut carry = 0u128;
-        for i in (0..4).rev() {
-            let sum = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
-            out[i] = sum as u64;
-            carry = sum >> 64;
-        }
-        let s = Self(out);
-        if carry != 0 || s >= m {
-            sub_raw_or_borrow(s, m)
-        } else {
-            s
-        }
+        let (s, carry) = ct_add_raw(self, rhs);
+        let (subbed, borrow) = ct_sub_raw(s, m);
+        Self::ct_select(s, subbed, carry | (1 ^ borrow))
     }
 
     fn sub_mod(self, rhs: Self, m: Self) -> Self {
-        if self >= rhs {
-            sub_raw(self, rhs)
-        } else {
-            let diff = sub_raw(rhs, self);
-            sub_raw(m, diff)
-        }
+        let (diff, borrow) = ct_sub_raw(self, rhs);
+        let (wrapped, _) = ct_add_raw(diff, m);
+        Self::ct_select(diff, wrapped, borrow)
     }
 
     fn mul_mod(self, rhs: Self, m: Self) -> Self {
@@ -1078,9 +1339,8 @@ impl U256 {
         let mut acc = Self::ZERO;
         for i in (0..256).rev() {
             acc = acc.add_mod(acc, m);
-            if self.bit(i) {
-                acc = acc.add_mod(rhs, m);
-            }
+            let added = acc.add_mod(rhs, m);
+            acc = Self::ct_select(acc, added, self.bit_u64(i));
         }
         acc
     }
@@ -1089,9 +1349,8 @@ impl U256 {
         let mut base = self.mul_mod(Self::ONE, m);
         let mut res = Self::ONE;
         for i in 0..256 {
-            if exp.bit(i) {
-                res = res.mul_mod(base, m);
-            }
+            let prod = res.mul_mod(base, m);
+            res = Self::ct_select(res, prod, exp.bit_u64(i));
             base = base.mul_mod(base, m);
         }
         res
@@ -1099,7 +1358,7 @@ impl U256 {
 
     fn inv_mod_prime(self, p: Self) -> Self {
         // p - 2
-        let p_minus_2 = sub_raw(p, Self([0, 0, 0, 2]));
+        let (p_minus_2, _) = ct_sub_raw(p, Self([0, 0, 0, 2]));
         self.pow_mod(p_minus_2, p)
     }
 }
@@ -1119,40 +1378,31 @@ fn mul_mod_p256_p(a: U256, b: U256) -> U256 {
         p[i + 4] = carry as u64;
     }
 
-    // NIST FIPS 186-4 D.2.3 reduction for p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
-    let mut c = [0i64; 16];
+    // NIST FIPS 186-4 D.2.3 constant-time reduction for p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+    let mut w = [0i128; 16];
     for i in 0..8 {
-        c[2 * i] = (p[i] & 0xffff_ffff) as i64;
-        c[2 * i + 1] = (p[i] >> 32) as i64;
+        w[2 * i] = i128::from(p[i] & 0xffff_ffff);
+        w[2 * i + 1] = i128::from(p[i] >> 32);
     }
 
-    // Fold 32-bit words c[15..8] down using 2^256 ≡ 2^224 - 2^192 - 2^96 + 1 (mod P256_P).
-    let mut w = [0i128; 16];
-    for (dst, &src) in w.iter_mut().zip(c.iter()) {
-        *dst = i128::from(src);
-    }
+    // Unconditionally fold 32-bit words w[15..8] down using 2^256 ≡ 2^224 - 2^192 - 2^96 + 1 (mod P256_P).
     for k in (8..16).rev() {
         let v = w[k];
-        if v != 0 {
-            w[k] = 0;
-            let t = k - 8;
-            w[t] += v;
-            w[t + 3] -= v;
-            w[t + 6] -= v;
-            w[t + 7] += v;
-        }
+        w[k] = 0;
+        let t = k - 8;
+        w[t] += v;
+        w[t + 3] -= v;
+        w[t + 6] -= v;
+        w[t + 7] += v;
     }
 
-    loop {
+    // Four fixed carry-propagation and folding passes are guaranteed to settle carry to 0.
+    for _ in 0..4 {
         let mut carry = 0i128;
         for limb in &mut w[..8] {
             let cur = *limb + carry;
-            let rem = cur.rem_euclid(1i128 << 32);
-            carry = cur.div_euclid(1i128 << 32);
-            *limb = rem;
-        }
-        if carry == 0 {
-            break;
+            *limb = cur & 0xffff_ffff;
+            carry = cur >> 32;
         }
         w[0] += carry;
         w[3] -= carry;
@@ -1160,36 +1410,14 @@ fn mul_mod_p256_p(a: U256, b: U256) -> U256 {
         w[7] += carry;
     }
 
-    let mut res = U256([
+    let res = U256([
         ((w[7] as u64) << 32) | (w[6] as u64),
         ((w[5] as u64) << 32) | (w[4] as u64),
         ((w[3] as u64) << 32) | (w[2] as u64),
         ((w[1] as u64) << 32) | (w[0] as u64),
     ]);
-    while res >= P256_P {
-        res = sub_raw(res, P256_P);
-    }
-    res
-}
-
-fn sub_raw(a: U256, b: U256) -> U256 {
-    let mut out = [0u64; 4];
-    let mut borrow = 0i128;
-    for i in (0..4).rev() {
-        let diff = i128::from(a.0[i]) - i128::from(b.0[i]) - borrow;
-        if diff < 0 {
-            out[i] = (diff + (1i128 << 64)) as u64;
-            borrow = 1;
-        } else {
-            out[i] = diff as u64;
-            borrow = 0;
-        }
-    }
-    U256(out)
-}
-
-fn sub_raw_or_borrow(a: U256, b: U256) -> U256 {
-    sub_raw(a, b)
+    let (subbed, borrow) = ct_sub_raw(res, P256_P);
+    U256::ct_select(subbed, res, borrow)
 }
 
 const P256_P: U256 = U256([
@@ -1248,36 +1476,39 @@ impl P256Jac {
         z: U256::ZERO,
     };
 
-    fn from_affine(p: P256Point) -> Self {
-        if p.infinity {
-            Self::INFINITY
-        } else {
-            Self {
-                x: p.x,
-                y: p.y,
-                z: U256::ONE,
-            }
+    #[inline]
+    fn ct_select(when_false: Self, when_true: Self, take_true: u64) -> Self {
+        Self {
+            x: U256::ct_select(when_false.x, when_true.x, take_true),
+            y: U256::ct_select(when_false.y, when_true.y, take_true),
+            z: U256::ct_select(when_false.z, when_true.z, take_true),
         }
+    }
+
+    fn from_affine(p: P256Point) -> Self {
+        let finite = Self {
+            x: p.x,
+            y: p.y,
+            z: U256::ONE,
+        };
+        Self::ct_select(finite, Self::INFINITY, u64::from(p.infinity))
     }
 
     fn to_affine(self) -> P256Point {
-        if self.z == U256::ZERO {
-            return P256Point::INFINITY;
-        }
+        let is_inf = self.z.ct_is_zero();
         let z_inv = self.z.inv_mod_prime(P256_P);
         let z_inv2 = z_inv.mul_mod(z_inv, P256_P);
         let z_inv3 = z_inv2.mul_mod(z_inv, P256_P);
-        P256Point {
+        let finite = P256Point {
             x: self.x.mul_mod(z_inv2, P256_P),
             y: self.y.mul_mod(z_inv3, P256_P),
             infinity: false,
-        }
+        };
+        P256Point::ct_select(finite, P256Point::INFINITY, is_inf)
     }
 
     fn double(self) -> Self {
-        if self.z == U256::ZERO || self.y == U256::ZERO {
-            return Self::INFINITY;
-        }
+        let is_inf = self.z.ct_is_zero() | self.y.ct_is_zero();
         let delta = self.z.mul_mod(self.z, P256_P);
         let gamma = self.y.mul_mod(self.y, P256_P);
         let beta = self.x.mul_mod(gamma, P256_P);
@@ -1301,32 +1532,28 @@ impl P256Jac {
         let y3 = alpha
             .mul_mod(beta4.sub_mod(x3, P256_P), P256_P)
             .sub_mod(gamma_sq8, P256_P);
-        Self {
+        let doubled = Self {
             x: x3,
             y: y3,
             z: z3,
-        }
+        };
+        Self::ct_select(doubled, Self::INFINITY, is_inf)
     }
 
     fn add(self, other: Self) -> Self {
-        if self.z == U256::ZERO {
-            return other;
-        }
-        if other.z == U256::ZERO {
-            return self;
-        }
+        let self_inf = self.z.ct_is_zero();
+        let other_inf = other.z.ct_is_zero();
+
         let z1z1 = self.z.mul_mod(self.z, P256_P);
         let z2z2 = other.z.mul_mod(other.z, P256_P);
         let u1 = self.x.mul_mod(z2z2, P256_P);
         let u2 = other.x.mul_mod(z1z1, P256_P);
         let s1 = self.y.mul_mod(other.z, P256_P).mul_mod(z2z2, P256_P);
         let s2 = other.y.mul_mod(self.z, P256_P).mul_mod(z1z1, P256_P);
-        if u1 == u2 {
-            if s1 != s2 {
-                return Self::INFINITY;
-            }
-            return self.double();
-        }
+
+        let u_eq = u1.ct_eq(u2);
+        let s_eq = s1.ct_eq(s2);
+
         let h = u2.sub_mod(u1, P256_P);
         let h2 = h.add_mod(h, P256_P);
         let i = h2.mul_mod(h2, P256_P);
@@ -1347,11 +1574,17 @@ impl P256Jac {
             .sub_mod(z1z1, P256_P)
             .sub_mod(z2z2, P256_P)
             .mul_mod(h, P256_P);
-        Self {
+        let added = Self {
             x: x3,
             y: y3,
             z: z3,
-        }
+        };
+        let doubled = self.double();
+
+        let res = Self::ct_select(added, Self::INFINITY, u_eq & (1 ^ s_eq));
+        let res = Self::ct_select(res, doubled, u_eq & s_eq);
+        let res = Self::ct_select(res, self, other_inf);
+        Self::ct_select(res, other, self_inf)
     }
 }
 
@@ -1367,6 +1600,20 @@ impl P256Point {
         y: P256_GY,
         infinity: false,
     };
+
+    #[inline]
+    fn ct_select(when_false: Self, when_true: Self, take_true: u64) -> Self {
+        let mask = take_true & 1;
+        Self {
+            x: U256::ct_select(when_false.x, when_true.x, mask),
+            y: U256::ct_select(when_false.y, when_true.y, mask),
+            infinity: if mask != 0 {
+                when_true.infinity
+            } else {
+                when_false.infinity
+            },
+        }
+    }
 
     fn is_on_curve(self) -> bool {
         if self.infinity {
@@ -1390,20 +1637,31 @@ impl P256Point {
     }
 
     fn scalar_mul(self, k: U256) -> Self {
+        let base = P256Jac::from_affine(self);
+        let mut table = [P256Jac::INFINITY; 16];
+        table[1] = base;
+        for j in 2..16 {
+            table[j] = table[j - 1].add(base);
+        }
         let mut acc = P256Jac::INFINITY;
-        let mut base = P256Jac::from_affine(self);
-        for i in 0..256 {
-            if k.bit(i) {
-                acc = acc.add(base);
+        for nibble_idx in (0..64).rev() {
+            acc = acc.double().double().double().double();
+            let word = k.0[3 - (nibble_idx / 16)];
+            let shift = (nibble_idx % 16) * 4;
+            let w = (word >> shift) & 0xf;
+            let mut selected = P256Jac::INFINITY;
+            for (j, &entry) in table.iter().enumerate() {
+                selected = P256Jac::ct_select(selected, entry, ct_eq_u64(j as u64, w));
             }
-            base = base.double();
+            acc = acc.add(selected);
         }
         acc.to_affine()
     }
 }
 
 fn reduce_mod_n(z: U256) -> U256 {
-    if z >= P256_N { sub_raw(z, P256_N) } else { z }
+    let (subbed, borrow) = ct_sub_raw(z, P256_N);
+    U256::ct_select(subbed, z, borrow)
 }
 
 /// Derives the uncompressed SEC1 (`0x04 || X || Y`, 65 bytes) P-256 public key for a scalar.
@@ -1420,7 +1678,7 @@ pub fn p256_public_key_from_scalar(scalar: &[u8; 32]) -> Result<[u8; 65], Crypto
     Ok(out)
 }
 
-/// Signs `msg` with ECDSA P-256 SHA-256 using RFC 6979-like deterministic `k`, returning DER-encoded `(r, s)`.
+/// Signs `msg` with ECDSA P-256 SHA-256 using RFC 6979 deterministic `k`, returning DER-encoded `(r, s)`.
 pub fn ecdsa_p256_sha256_sign(scalar: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let d = reduce_mod_n(U256::from_be_bytes(scalar));
     if d == U256::ZERO {
@@ -1428,32 +1686,51 @@ pub fn ecdsa_p256_sha256_sign(scalar: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>, 
     }
     let hash = Sha256::digest(msg);
     let z = reduce_mod_n(U256::from_be_bytes(&hash));
+    let x_octets = d.to_be_bytes();
+    let z_octets = z.to_be_bytes();
 
-    for ctr in 1u8..=16 {
-        let mut seed = Vec::with_capacity(65);
-        seed.extend_from_slice(scalar);
-        seed.extend_from_slice(&hash);
-        seed.push(ctr);
-        let k_bytes = hmac_sha256(scalar, &seed);
-        let k = reduce_mod_n(U256::from_be_bytes(&k_bytes));
-        if k == U256::ZERO {
-            continue;
+    // RFC 6979 §3.2 HMAC-DRBG initialization with SHA-256 (hlen = qlen = 256 bits).
+    let mut v = [0x01u8; 32];
+    let mut k_hmac = [0x00u8; 32];
+
+    let mut buf = Vec::with_capacity(32 + 1 + 32 + 32);
+    buf.extend_from_slice(&v);
+    buf.push(0x00);
+    buf.extend_from_slice(&x_octets);
+    buf.extend_from_slice(&z_octets);
+    k_hmac = hmac_sha256(&k_hmac, &buf);
+    v = hmac_sha256(&k_hmac, &v);
+
+    buf.clear();
+    buf.extend_from_slice(&v);
+    buf.push(0x01);
+    buf.extend_from_slice(&x_octets);
+    buf.extend_from_slice(&z_octets);
+    k_hmac = hmac_sha256(&k_hmac, &buf);
+    v = hmac_sha256(&k_hmac, &v);
+
+    for _ in 0..64 {
+        v = hmac_sha256(&k_hmac, &v);
+        let k = U256::from_be_bytes(&v);
+        if k != U256::ZERO && k < P256_N {
+            let r_pt = P256Point::G.scalar_mul(k);
+            if !r_pt.infinity {
+                let r = reduce_mod_n(r_pt.x);
+                if r != U256::ZERO {
+                    let s = k
+                        .inv_mod_prime(P256_N)
+                        .mul_mod(z.add_mod(r.mul_mod(d, P256_N), P256_N), P256_N);
+                    if s != U256::ZERO {
+                        return Ok(encode_der_ecdsa_sig(&r.to_be_bytes(), &s.to_be_bytes()));
+                    }
+                }
+            }
         }
-        let r_pt = P256Point::G.scalar_mul(k);
-        if r_pt.infinity {
-            continue;
-        }
-        let r = reduce_mod_n(r_pt.x);
-        if r == U256::ZERO {
-            continue;
-        }
-        let s = k
-            .inv_mod_prime(P256_N)
-            .mul_mod(z.add_mod(r.mul_mod(d, P256_N), P256_N), P256_N);
-        if s == U256::ZERO {
-            continue;
-        }
-        return Ok(encode_der_ecdsa_sig(&r.to_be_bytes(), &s.to_be_bytes()));
+        let mut retry_buf = [0u8; 33];
+        retry_buf[..32].copy_from_slice(&v);
+        retry_buf[32] = 0x00;
+        k_hmac = hmac_sha256(&k_hmac, &retry_buf);
+        v = hmac_sha256(&k_hmac, &v);
     }
     Err(CryptoError::InvalidSignature)
 }
@@ -1526,7 +1803,7 @@ fn encode_der_ecdsa_sig(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
 }
 
 fn decode_der_ecdsa_sig(der: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
-    if der.len() < 8 || der[0] != 0x30 {
+    if der.len() < 8 || der[0] != 0x30 || (der[1] & 0x80) != 0 {
         return Err(CryptoError::InvalidSignature);
     }
     let seq_len = usize::from(der[1]);
@@ -1541,8 +1818,9 @@ fn decode_der_ecdsa_sig(der: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
     Ok((r, s))
 }
 
-fn parse_der_uint(input: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
-    if input.len() < 3 || input[0] != 0x02 {
+/// Parses a strictly canonical non-negative DER `INTEGER` (rejecting redundant leading `0x00` bytes).
+pub fn parse_der_uint(input: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
+    if input.len() < 3 || input[0] != 0x02 || (input[1] & 0x80) != 0 {
         return Err(CryptoError::InvalidSignature);
     }
     let len = usize::from(input[1]);
@@ -1554,6 +1832,9 @@ fn parse_der_uint(input: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
         return Err(CryptoError::InvalidSignature);
     }
     let trimmed = if bytes.len() > 1 && bytes[0] == 0 {
+        if (bytes[1] & 0x80) == 0 {
+            return Err(CryptoError::InvalidSignature);
+        }
         &bytes[1..]
     } else {
         bytes

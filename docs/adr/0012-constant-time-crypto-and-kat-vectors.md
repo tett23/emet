@@ -1,6 +1,6 @@
 # ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
