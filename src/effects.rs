@@ -5,8 +5,10 @@
 use crate::syntax::{EqBody, Expr, GuardCond};
 
 /// Built-in host effects that cannot be spoofed or redeclared by user code
-/// (ADR 0004 §5, ADR 0008).
-pub const PROTECTED_HOST_EFFECTS: &[&str] = &["File", "Net", "Console", "Clock", "Process"];
+/// (ADR 0004 §5, ADR 0007, ADR 0008).
+pub const PROTECTED_HOST_EFFECTS: &[&str] = &[
+    "File", "Dir", "Path", "Env", "Exit", "Timeout", "Process", "Time", "Net", "Console", "Clock",
+];
 
 /// Returns `true` if `name` is a protected runtime built-in host effect.
 #[must_use]
@@ -23,7 +25,7 @@ pub struct BuiltinHostOp {
     pub ret: &'static str,
 }
 
-/// Built-in operations for protected host effects (`File`, `Net`, `Console`, `Clock`, `Process`).
+/// Built-in operations for protected host effects.
 pub const BUILTIN_HOST_OPS: &[BuiltinHostOp] = &[
     BuiltinHostOp {
         effect: "File",
@@ -38,8 +40,116 @@ pub const BUILTIN_HOST_OPS: &[BuiltinHostOp] = &[
         ret: "Unit",
     },
     BuiltinHostOp {
+        effect: "File",
+        op: "exists",
+        args: &["String"],
+        ret: "Bool",
+    },
+    BuiltinHostOp {
+        effect: "File",
+        op: "remove",
+        args: &["String"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "File",
+        op: "readBytes",
+        args: &["String"],
+        ret: "Bytes",
+    },
+    BuiltinHostOp {
+        effect: "File",
+        op: "writeBytes",
+        args: &["String", "Bytes"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "Dir",
+        op: "listDir",
+        args: &["String"],
+        ret: "ListString",
+    },
+    BuiltinHostOp {
+        effect: "Dir",
+        op: "createDir",
+        args: &["String"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "Dir",
+        op: "currentDir",
+        args: &["Unit"],
+        ret: "String",
+    },
+    BuiltinHostOp {
+        effect: "Dir",
+        op: "removeDir",
+        args: &["String"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "Path",
+        op: "canonicalize",
+        args: &["String"],
+        ret: "String",
+    },
+    BuiltinHostOp {
+        effect: "Path",
+        op: "pathExists",
+        args: &["String"],
+        ret: "Bool",
+    },
+    BuiltinHostOp {
+        effect: "Env",
+        op: "lookupEnv",
+        args: &["String"],
+        ret: "MaybeString",
+    },
+    BuiltinHostOp {
+        effect: "Env",
+        op: "setEnv",
+        args: &["String", "String"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "Env",
+        op: "getArgs",
+        args: &["Unit"],
+        ret: "ListString",
+    },
+    BuiltinHostOp {
+        effect: "Time",
+        op: "unixSecs",
+        args: &["Unit"],
+        ret: "Int",
+    },
+    BuiltinHostOp {
+        effect: "Time",
+        op: "monotonicNanos",
+        args: &["Unit"],
+        ret: "Int",
+    },
+    BuiltinHostOp {
+        effect: "Time",
+        op: "sleepMs",
+        args: &["Int"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
         effect: "Net",
         op: "fetch",
+        args: &["String"],
+        ret: "String",
+    },
+    BuiltinHostOp {
+        effect: "Net",
+        op: "resolve",
+        args: &["String"],
+        ret: "ListString",
+    },
+    BuiltinHostOp {
+        effect: "Net",
+        op: "tlsGet",
         args: &["String"],
         ret: "String",
     },
@@ -66,6 +176,18 @@ pub const BUILTIN_HOST_OPS: &[BuiltinHostOp] = &[
         op: "run",
         args: &["String", "ListString"],
         ret: "Int",
+    },
+    BuiltinHostOp {
+        effect: "Exit",
+        op: "exitWith",
+        args: &["Int"],
+        ret: "Unit",
+    },
+    BuiltinHostOp {
+        effect: "Timeout",
+        op: "afterMs",
+        args: &["Int"],
+        ret: "Unit",
     },
 ];
 

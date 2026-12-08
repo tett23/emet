@@ -19,7 +19,7 @@ pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::syntax::{
     BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
-    HandleReturnClause, Module, Pattern, TypeExpr, WhereItem, parse_module,
+    HandleReturnClause, ImportTarget, Module, Pattern, TypeExpr, WhereItem, parse_module,
 };
 
 /// Default deterministic evaluation step budget.
@@ -274,6 +274,7 @@ struct Program {
     ctor_order: BTreeMap<String, usize>,
     class_methods: BTreeMap<String, ClassMethodDispatch>,
     op_to_effect: BTreeMap<String, Vec<String>>,
+    std_unqualified: BTreeMap<String, (&'static str, usize)>,
 }
 
 impl Program {
@@ -342,9 +343,88 @@ impl Program {
         ctor_order.insert("Nothing".to_owned(), 0);
         ctor_order.insert("Just".to_owned(), 1);
 
+        for (ord_idx, ord_ctor) in ["LT", "EQ", "GT"].iter().enumerate() {
+            ctors.insert(
+                (*ord_ctor).to_owned(),
+                CtorDef {
+                    type_name: "Ordering".to_owned(),
+                    ctor_name: (*ord_ctor).to_owned(),
+                    arity: 0,
+                    field_names: None,
+                    type_params: Vec::new(),
+                    field_types: Vec::new(),
+                },
+            );
+            ctor_order.insert((*ord_ctor).to_owned(), ord_idx);
+        }
+        ctors.insert(
+            "Left".to_owned(),
+            CtorDef {
+                type_name: "Either".to_owned(),
+                ctor_name: "Left".to_owned(),
+                arity: 1,
+                field_names: None,
+                type_params: vec!["a".to_owned(), "b".to_owned()],
+                field_types: vec![TypeExpr::Var("a".to_owned())],
+            },
+        );
+        ctors.insert(
+            "Right".to_owned(),
+            CtorDef {
+                type_name: "Either".to_owned(),
+                ctor_name: "Right".to_owned(),
+                arity: 1,
+                field_names: None,
+                type_params: vec!["a".to_owned(), "b".to_owned()],
+                field_types: vec![TypeExpr::Var("b".to_owned())],
+            },
+        );
+        ctor_order.insert("Left".to_owned(), 0);
+        ctor_order.insert("Right".to_owned(), 1);
+        ctors.insert(
+            "NonEmpty".to_owned(),
+            CtorDef {
+                type_name: "NonEmpty".to_owned(),
+                ctor_name: "NonEmpty".to_owned(),
+                arity: 2,
+                field_names: None,
+                type_params: vec!["a".to_owned()],
+                field_types: vec![
+                    TypeExpr::Var("a".to_owned()),
+                    TypeExpr::App(
+                        Box::new(crate::syntax::Spanned::new(
+                            TypeExpr::Con("List".to_owned()),
+                            ByteRange::new(0, 0),
+                        )),
+                        Box::new(crate::syntax::Spanned::new(
+                            TypeExpr::Var("a".to_owned()),
+                            ByteRange::new(0, 0),
+                        )),
+                    ),
+                ],
+            },
+        );
+        ctor_order.insert("NonEmpty".to_owned(), 0);
+
+        let mut std_unqualified = BTreeMap::new();
+        for exp in crate::stdlib::prelude_exports() {
+            std_unqualified.insert(exp.name.to_owned(), (exp.canonical, exp.arity));
+        }
+
         let mut eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
         for decl in &module.decls {
             match &decl.node {
+                Decl::Import {
+                    target: ImportTarget::ModulePath(segs),
+                    ..
+                } if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 => {
+                    let mod_name = segs[1..].join(".");
+                    for exp in crate::stdlib::module_exports(&mod_name) {
+                        std_unqualified
+                            .entry(exp.name.to_owned())
+                            .or_insert((exp.canonical, exp.arity));
+                    }
+                }
                 Decl::TypeSig { name, ty, .. } => {
                     sig_lazy.insert(name.clone(), extract_sig_laziness(&ty.node));
                     sig_ret.insert(name.clone(), ty.node.clone());
@@ -504,6 +584,7 @@ impl Program {
             ctor_order,
             class_methods,
             op_to_effect,
+            std_unqualified,
         }
     }
 
@@ -671,8 +752,36 @@ fn widen_value_for_type(
             },
             app_ty,
         ) => {
-            if let Some(cdef) = ctors.get(&ctor_name) {
-                let ty_args = collect_type_expr_args(app_ty);
+            let ty_args = collect_type_expr_args(app_ty);
+            if type_name == "Map" && ty_args.len() == 2 && fields.len() == 1 {
+                if let Value::List(entries) = std::mem::replace(&mut fields[0], Value::Unit) {
+                    fields[0] = Value::List(
+                        entries
+                            .into_iter()
+                            .map(|entry| match entry {
+                                Value::Tuple(mut kv) if kv.len() == 2 => {
+                                    let v = kv.pop().unwrap();
+                                    let k = kv.pop().unwrap();
+                                    Value::Tuple(vec![
+                                        widen_value_for_type(k, Some(&ty_args[0]), ctors),
+                                        widen_value_for_type(v, Some(&ty_args[1]), ctors),
+                                    ])
+                                }
+                                other => other,
+                            })
+                            .collect(),
+                    );
+                }
+            } else if type_name == "Set" && ty_args.len() == 1 && fields.len() == 1 {
+                if let Value::List(items) = std::mem::replace(&mut fields[0], Value::Unit) {
+                    fields[0] = Value::List(
+                        items
+                            .into_iter()
+                            .map(|x| widen_value_for_type(x, Some(&ty_args[0]), ctors))
+                            .collect(),
+                    );
+                }
+            } else if let Some(cdef) = ctors.get(&ctor_name) {
                 let map: BTreeMap<String, TypeExpr> =
                     cdef.type_params.iter().cloned().zip(ty_args).collect();
                 for (fval, fty) in fields.iter_mut().zip(cdef.field_types.iter()) {
@@ -1084,7 +1193,107 @@ enum Frame {
         call_return_count: usize,
         captured_hints: Vec<String>,
     },
+    ForceBuiltinArgs {
+        name: String,
+        args: Vec<RuntimeVal>,
+        idx: usize,
+        tail: bool,
+    },
+    StdHo(StdHoState),
+    SubcallStop,
     ForceTopResult,
+}
+
+#[derive(Debug, Clone)]
+enum StdHoState {
+    ApplyOuter {
+        outer: RuntimeVal,
+        tail: bool,
+    },
+    OnStep1 {
+        op: RuntimeVal,
+        f: RuntimeVal,
+        y: RuntimeVal,
+        tail: bool,
+    },
+    OnStep2 {
+        op: RuntimeVal,
+        fx: RuntimeVal,
+        tail: bool,
+    },
+    WrapJust,
+    Map {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    Foldl {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    Foldr {
+        f: RuntimeVal,
+        rem: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    Select {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    ConcatMap {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    Any {
+        p: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    All {
+        p: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    Find {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    TakeWhile {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    DropWhile {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    ZipWith {
+        f: RuntimeVal,
+        rem_a: VecDeque<RuntimeVal>,
+        rem_b: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    MapMap {
+        f: RuntimeVal,
+        cur_k: RuntimeVal,
+        rem: VecDeque<(RuntimeVal, RuntimeVal)>,
+        acc: Vec<(RuntimeVal, RuntimeVal)>,
+        tail: bool,
+    },
 }
 
 enum MatchStep {
@@ -1354,6 +1563,19 @@ impl<'a> Machine<'a> {
                         },
                         tail,
                     })
+                } else if let Some(&(canonical, arity)) = self.program.std_unqualified.get(&name) {
+                    if arity == 0 {
+                        self.eval_builtin_fn_control(canonical, Vec::new(), tail)
+                    } else {
+                        Ok(Control::ApplyVal {
+                            val: RuntimeVal::BuiltinFn {
+                                name: canonical.to_owned(),
+                                arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        })
+                    }
                 } else {
                     Err(Self::err("E02102", format!("unbound identifier `{name}`")))
                 }
@@ -1635,10 +1857,27 @@ impl<'a> Machine<'a> {
                 };
                 Ok(Control::ApplyVal { val, tail })
             }
-            Expr::Qualified(segs) => Err(Self::err(
-                "E01013",
-                format!("unsupported qualified symbol `{}`", segs.join(".")),
-            )),
+            Expr::Qualified(segs) => {
+                if let Some(spec) = crate::stdlib::lookup_qualified_segs(&segs) {
+                    if spec.arity == 0 {
+                        self.eval_builtin_fn_control(spec.canonical, Vec::new(), tail)
+                    } else {
+                        Ok(Control::ApplyVal {
+                            val: RuntimeVal::BuiltinFn {
+                                name: spec.canonical.to_owned(),
+                                arity: spec.arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        })
+                    }
+                } else {
+                    Err(Self::err(
+                        "E01013",
+                        format!("unsupported qualified symbol `{}`", segs.join(".")),
+                    ))
+                }
+            }
         }
     }
 
@@ -2235,11 +2474,8 @@ impl<'a> Machine<'a> {
     fn step_frame(&mut self, frame: Frame, val: RuntimeVal, tail: bool) -> EvalRes<StepResult> {
         match frame {
             Frame::ForceTopResult => {
-                if matches!(val, RuntimeVal::Thunk(_)) {
-                    self.kont.push(Frame::ForceTopResult);
-                    return Ok(StepResult::Next(self.force_or_continue(val, true)?));
-                }
-                Ok(StepResult::Done(val))
+                let forced = self.deep_force_runtime(val)?;
+                Ok(StepResult::Done(forced))
             }
             Frame::CallReturn { saved_hint_len } => {
                 self.non_tail_depth = self.non_tail_depth.saturating_sub(1);
@@ -2779,6 +3015,35 @@ impl<'a> Machine<'a> {
                     Vec::new(),
                 )?))
             }
+            Frame::ForceBuiltinArgs {
+                name,
+                mut args,
+                idx,
+                tail: b_tail,
+            } => {
+                args[idx] = val;
+                if let Some(next_idx) = args
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 1)
+                    .find_map(|(i, a)| matches!(a, RuntimeVal::Thunk(_)).then_some(i))
+                {
+                    let thunk = args[next_idx].clone();
+                    self.kont.push(Frame::ForceBuiltinArgs {
+                        name,
+                        args,
+                        idx: next_idx,
+                        tail: b_tail,
+                    });
+                    Ok(StepResult::Next(self.force_or_continue(thunk, false)?))
+                } else {
+                    Ok(StepResult::Next(
+                        self.eval_builtin_fn_control(&name, args, b_tail)?,
+                    ))
+                }
+            }
+            Frame::StdHo(state) => self.step_std_ho(state, val),
+            Frame::SubcallStop => Ok(StepResult::Done(val)),
         }
     }
 
@@ -2940,9 +3205,16 @@ impl<'a> Machine<'a> {
                         val: RuntimeVal::BuiltinFn { name, arity, args },
                         tail,
                     }))
+                } else if args.len() == arity {
+                    Ok(StepResult::Next(
+                        self.eval_builtin_fn_control(&name, args, tail)?,
+                    ))
                 } else {
-                    let res = self.eval_builtin_fn(&name, &args)?;
-                    Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
+                    let rest = args.split_off(arity);
+                    self.kont.push(Frame::ApplyExcess { extra: rest, tail });
+                    Ok(StepResult::Next(
+                        self.eval_builtin_fn_control(&name, args, false)?,
+                    ))
                 }
             }
             RuntimeVal::Continuation(cont) => {
@@ -2995,6 +3267,904 @@ impl<'a> Machine<'a> {
         ))
     }
 
+    fn apply_saturated_ctrl(
+        &mut self,
+        callee: RuntimeVal,
+        new_args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        match self.apply_saturated(callee, new_args, tail)? {
+            StepResult::Next(ctrl) => Ok(ctrl),
+            StepResult::Done(val) => Ok(Control::ApplyVal { val, tail }),
+        }
+    }
+
+    fn eval_pure_subcall(
+        &mut self,
+        fn_val: RuntimeVal,
+        args: Vec<RuntimeVal>,
+    ) -> EvalRes<RuntimeVal> {
+        let mut sub = Machine::new(self.program, self.config, self.host_handler);
+        sub.stats.steps = self.stats.steps;
+        sub.non_tail_depth = self.non_tail_depth + 1;
+        sub.kont.push(Frame::SubcallStop);
+        let mut control = sub.apply_saturated_ctrl(fn_val, args, true)?;
+        let out = loop {
+            sub.tick()?;
+            control = match control {
+                Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
+                Control::InvokeFn { fn_def, args, tail } => {
+                    sub.step_invoke_fn(fn_def, args, tail)?
+                }
+                Control::MatchEqs {
+                    fn_def,
+                    eq_idx,
+                    args,
+                    fn_env,
+                    tail,
+                } => sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail)?,
+                Control::MatchCase {
+                    scrutinee,
+                    branches,
+                    branch_idx,
+                    env,
+                    tail,
+                } => sub.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                Control::ApplyVal { val, tail } => match sub.kont.pop() {
+                    None => break val,
+                    Some(frame) => match sub.step_frame(frame, val, tail)? {
+                        StepResult::Next(next) => next,
+                        StepResult::Done(final_val) => break final_val,
+                    },
+                },
+            };
+        };
+        self.stats.steps = sub.stats.steps;
+        Ok(out)
+    }
+
+    fn force_single_thunk(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
+        if !matches!(val, RuntimeVal::Thunk(_)) {
+            return Ok(val);
+        }
+        let mut sub = Machine::new(self.program, self.config, self.host_handler);
+        sub.stats.steps = self.stats.steps;
+        sub.non_tail_depth = self.non_tail_depth + 1;
+        sub.kont.push(Frame::SubcallStop);
+        let mut control = sub.force_or_continue(val, true)?;
+        let out = loop {
+            sub.tick()?;
+            control = match control {
+                Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
+                Control::InvokeFn { fn_def, args, tail } => {
+                    sub.step_invoke_fn(fn_def, args, tail)?
+                }
+                Control::MatchEqs {
+                    fn_def,
+                    eq_idx,
+                    args,
+                    fn_env,
+                    tail,
+                } => sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail)?,
+                Control::MatchCase {
+                    scrutinee,
+                    branches,
+                    branch_idx,
+                    env,
+                    tail,
+                } => sub.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                Control::ApplyVal { val, tail } => match sub.kont.pop() {
+                    None => break val,
+                    Some(frame) => match sub.step_frame(frame, val, tail)? {
+                        StepResult::Next(next) => next,
+                        StepResult::Done(final_val) => break final_val,
+                    },
+                },
+            };
+        };
+        self.stats.steps = sub.stats.steps;
+        self.stats.trace.extend(sub.stats.trace);
+        Ok(out)
+    }
+
+    fn deep_force_runtime(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
+        let forced = self.force_single_thunk(val)?;
+        match forced {
+            RuntimeVal::Tuple(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.deep_force_runtime(x)?);
+                }
+                Ok(RuntimeVal::Tuple(out))
+            }
+            RuntimeVal::List(cell) => {
+                let items = list_cell_to_vec(&cell);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.deep_force_runtime(item)?);
+                }
+                Ok(vec_to_list_val(out))
+            }
+            RuntimeVal::Data {
+                type_name,
+                ctor_name,
+                fields,
+                field_names,
+            } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields {
+                    out.push(self.deep_force_runtime(f)?);
+                }
+                Ok(RuntimeVal::Data {
+                    type_name,
+                    ctor_name,
+                    fields: out,
+                    field_names,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn eval_builtin_fn_control(
+        &mut self,
+        name: &str,
+        mut args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
+            let thunk = args[thunk_idx].clone();
+            self.kont.push(Frame::ForceBuiltinArgs {
+                name: name.to_owned(),
+                args,
+                idx: thunk_idx,
+                tail,
+            });
+            return self.force_or_continue(thunk, false);
+        }
+
+        if let Some((eff, op)) = name.split_once('.')
+            && is_protected_host_effect(eff)
+        {
+            return self.dispatch_perform(Some(eff.to_owned()), op.to_owned(), args, tail);
+        }
+
+        match (name, args.as_slice()) {
+            ("Function.apply", [_, _]) => {
+                let x = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                self.apply_saturated_ctrl(f, vec![x], tail)
+            }
+            ("Function.compose", [_, _, _]) => {
+                let x = args.pop().unwrap();
+                let g = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::ApplyOuter { outer: f, tail }));
+                self.apply_saturated_ctrl(g, vec![x], false)
+            }
+            ("Function.flip", [_, _, _]) => {
+                let a = args.pop().unwrap();
+                let b = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                self.apply_saturated_ctrl(f, vec![a, b], tail)
+            }
+            ("Function.on", [_, _, _, _]) => {
+                let y = args.pop().unwrap();
+                let x = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let op = args.pop().unwrap();
+                self.kont.push(Frame::StdHo(StdHoState::OnStep1 {
+                    op,
+                    f: f.clone(),
+                    y,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(f, vec![x], false)
+            }
+            ("Tuple.curry", [_, _, _]) => {
+                let b = args.pop().unwrap();
+                let a = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Tuple(vec![a, b])], tail)
+            }
+            ("Tuple.uncurry", [_, RuntimeVal::Tuple(_)]) => {
+                let tup = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let RuntimeVal::Tuple(elems) = tup else {
+                    unreachable!();
+                };
+                self.apply_saturated_ctrl(f, elems, tail)
+            }
+            ("Maybe.maybe", [_, _, _]) => {
+                let m = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let def = args.pop().unwrap();
+                match m {
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Nothing" && fields.is_empty() => {
+                        Ok(Control::ApplyVal { val: def, tail })
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.apply_saturated_ctrl(f, vec![x], tail)
+                    }
+                    _ => Err(Self::err("E02101", "Maybe.maybe expects Maybe")),
+                }
+            }
+            ("Maybe.map", [_, _]) => {
+                let m = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                match m {
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Nothing" && fields.is_empty() => Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    }),
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::WrapJust));
+                        self.apply_saturated_ctrl(f, vec![x], false)
+                    }
+                    _ => Err(Self::err("E02101", "Maybe.map expects Maybe")),
+                }
+            }
+            ("Either.either", [_, _, _]) => {
+                let e = args.pop().unwrap();
+                let fr = args.pop().unwrap();
+                let fl = args.pop().unwrap();
+                match e {
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Left" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.apply_saturated_ctrl(fl, vec![x], tail)
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.apply_saturated_ctrl(fr, vec![x], tail)
+                    }
+                    _ => Err(Self::err("E02101", "Either.either expects Either")),
+                }
+            }
+            ("List.map", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Map {
+                        f: f.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.foldl'", [_, _, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let init = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![init, first], false)
+                } else {
+                    Ok(Control::ApplyVal { val: init, tail })
+                }
+            }
+            ("List.foldr", [_, _, RuntimeVal::List(_)]) => {
+                let mut rem = pop_list_vec(&mut args);
+                let init = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                if let Some(last) = rem.pop() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![last, init], false)
+                } else {
+                    Ok(Control::ApplyVal { val: init, tail })
+                }
+            }
+            ("List.select", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Select {
+                        p: p.clone(),
+                        cur: first.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.concatMap", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::ConcatMap {
+                        f: f.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.any", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Any {
+                        p: p.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Bool(false),
+                        tail,
+                    })
+                }
+            }
+            ("List.all", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::All {
+                        p: p.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Bool(true),
+                        tail,
+                    })
+                }
+            }
+            ("List.find", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Find {
+                        p: p.clone(),
+                        cur: first.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    })
+                }
+            }
+            ("List.takeWhile", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::TakeWhile {
+                        p: p.clone(),
+                        cur: first.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.dropWhile", [_, RuntimeVal::List(_)]) => {
+                let xs = pop_list_vec(&mut args);
+                let p = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = xs.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::DropWhile {
+                        p: p.clone(),
+                        cur: first.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.zipWith", [_, RuntimeVal::List(_), RuntimeVal::List(_)]) => {
+                let ys = pop_list_vec(&mut args);
+                let xs = pop_list_vec(&mut args);
+                let f = args.pop().unwrap();
+                let mut rem_a: VecDeque<RuntimeVal> = xs.into();
+                let mut rem_b: VecDeque<RuntimeVal> = ys.into();
+                if let (Some(a), Some(b)) = (rem_a.pop_front(), rem_b.pop_front()) {
+                    self.kont.push(Frame::StdHo(StdHoState::ZipWith {
+                        f: f.clone(),
+                        rem_a,
+                        rem_b,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![a, b], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("Map.map", [_, _]) => {
+                let m = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<(RuntimeVal, RuntimeVal)> = unpack_map_entries(&m)?.into();
+                if let Some((k, v)) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::MapMap {
+                        f: f.clone(),
+                        cur_k: k,
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![v], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: pack_map_entries(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.sortBy", [_, RuntimeVal::List(_)]) => {
+                let mut xs = pop_list_vec(&mut args);
+                let cmp = args.pop().unwrap();
+                let mut err: Option<Box<Diagnostic>> = None;
+                xs.sort_by(|a, b| {
+                    if err.is_some() {
+                        return Ordering::Equal;
+                    }
+                    match self.eval_pure_subcall(cmp.clone(), vec![a.clone(), b.clone()]) {
+                        Ok(val) => match to_numeric(&val).and_then(|n| n.widen_to_int()) {
+                            Some(i) => {
+                                if i.is_neg() {
+                                    Ordering::Less
+                                } else if i.is_zero() {
+                                    Ordering::Equal
+                                } else {
+                                    Ordering::Greater
+                                }
+                            }
+                            None => {
+                                err = Some(Self::err(
+                                    "E02101",
+                                    "List.sortBy comparator must return Int",
+                                ));
+                                Ordering::Equal
+                            }
+                        },
+                        Err(e) => {
+                            err = Some(e);
+                            Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(Control::ApplyVal {
+                    val: vec_to_list_val(xs),
+                    tail,
+                })
+            }
+            _ => {
+                let res = self.eval_builtin_fn(name, &args)?;
+                Ok(Control::ApplyVal { val: res, tail })
+            }
+        }
+    }
+
+    fn step_std_ho(&mut self, state: StdHoState, val: RuntimeVal) -> EvalRes<StepResult> {
+        match state {
+            StdHoState::ApplyOuter { outer, tail } => Ok(StepResult::Next(
+                self.apply_saturated_ctrl(outer, vec![val], tail)?,
+            )),
+            StdHoState::OnStep1 { op, f, y, tail } => {
+                self.kont
+                    .push(Frame::StdHo(StdHoState::OnStep2 { op, fx: val, tail }));
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    f,
+                    vec![y],
+                    false,
+                )?))
+            }
+            StdHoState::OnStep2 { op, fx, tail } => Ok(StepResult::Next(
+                self.apply_saturated_ctrl(op, vec![fx, val], tail)?,
+            )),
+            StdHoState::WrapJust => Ok(StepResult::Next(Control::ApplyVal {
+                val: make_just(val),
+                tail: false,
+            })),
+            StdHoState::Map {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Map {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Foldl { f, mut rem, tail } => {
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![val, next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+                }
+            }
+            StdHoState::Foldr { f, mut rem, tail } => {
+                if let Some(next) = rem.pop() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next, val],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+                }
+            }
+            StdHoState::Select {
+                p,
+                cur,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                if matches!(val, RuntimeVal::Bool(true)) {
+                    acc.push(cur);
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Select {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::ConcatMap {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                let RuntimeVal::List(cell) = val else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.concatMap callback must return List",
+                    ));
+                };
+                acc.extend(list_cell_to_vec(&cell));
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::ConcatMap {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Any { p, mut rem, tail } => {
+                if matches!(val, RuntimeVal::Bool(true)) {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Bool(true),
+                        tail,
+                    }));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Any {
+                        p: p.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Bool(false),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::All { p, mut rem, tail } => {
+                if matches!(val, RuntimeVal::Bool(false)) {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Bool(false),
+                        tail,
+                    }));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::All {
+                        p: p.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Bool(true),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Find {
+                p,
+                cur,
+                mut rem,
+                tail,
+            } => {
+                if matches!(val, RuntimeVal::Bool(true)) {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: make_just(cur),
+                        tail,
+                    }));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Find {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::TakeWhile {
+                p,
+                cur,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                if !matches!(val, RuntimeVal::Bool(true)) {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }));
+                }
+                acc.push(cur);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::TakeWhile {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::DropWhile {
+                p,
+                cur,
+                mut rem,
+                tail,
+            } => {
+                if !matches!(val, RuntimeVal::Bool(true)) {
+                    let mut out = Vec::with_capacity(1 + rem.len());
+                    out.push(cur);
+                    out.extend(rem);
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(out),
+                        tail,
+                    }));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::DropWhile {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::ZipWith {
+                f,
+                mut rem_a,
+                mut rem_b,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val);
+                if let (Some(a), Some(b)) = (rem_a.pop_front(), rem_b.pop_front()) {
+                    self.kont.push(Frame::StdHo(StdHoState::ZipWith {
+                        f: f.clone(),
+                        rem_a,
+                        rem_b,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![a, b],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::MapMap {
+                f,
+                cur_k,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.push((cur_k, val));
+                if let Some((nk, nv)) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::MapMap {
+                        f: f.clone(),
+                        cur_k: nk,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![nv],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: pack_map_entries(acc),
+                        tail,
+                    }))
+                }
+            }
+        }
+    }
+
     fn eval_builtin_fn(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
         match (name, args) {
             ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
@@ -3002,6 +4172,10 @@ impl<'a> Machine<'a> {
             ("eq", [a, b]) => {
                 let ord = compare_vals(a, b, &self.program.ctor_order)?;
                 Ok(RuntimeVal::Bool(ord == Ordering::Equal))
+            }
+            ("Eq.neq", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                Ok(RuntimeVal::Bool(ord != Ordering::Equal))
             }
             ("compare", [a, b]) => {
                 let ord = compare_vals(a, b, &self.program.ctor_order)?;
@@ -3012,12 +4186,1281 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Int(BigInt::from_i64(v)))
             }
+            ("Ord.ordering", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                let ctor = match ord {
+                    Ordering::Less => "LT",
+                    Ordering::Equal => "EQ",
+                    Ordering::Greater => "GT",
+                };
+                Ok(RuntimeVal::Data {
+                    type_name: "Ordering".to_owned(),
+                    ctor_name: ctor.to_owned(),
+                    fields: Vec::new(),
+                    field_names: None,
+                })
+            }
+            ("Ord.min", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                Ok(if ord == Ordering::Greater { b } else { a }.clone())
+            }
+            ("Ord.max", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                Ok(if ord == Ordering::Less { b } else { a }.clone())
+            }
+            ("Function.id", [x]) => Ok(x.clone()),
+            ("Function.const", [a, _]) => Ok(a.clone()),
+            ("Tuple.fst", [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[0].clone()),
+            ("Tuple.snd", [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[1].clone()),
+            ("Tuple.swap", [RuntimeVal::Tuple(xs)]) if xs.len() == 2 => {
+                Ok(RuntimeVal::Tuple(vec![xs[1].clone(), xs[0].clone()]))
+            }
+            (
+                "Maybe.fromMaybe",
+                [
+                    def,
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) => {
+                if ctor_name == "Just" && fields.len() == 1 {
+                    Ok(fields[0].clone())
+                } else {
+                    Ok(def.clone())
+                }
+            }
+            ("Maybe.isJust", [RuntimeVal::Data { ctor_name, .. }]) => {
+                Ok(RuntimeVal::Bool(ctor_name == "Just"))
+            }
+            ("Maybe.isNothing", [RuntimeVal::Data { ctor_name, .. }]) => {
+                Ok(RuntimeVal::Bool(ctor_name == "Nothing"))
+            }
+            ("Maybe.catMaybes", [RuntimeVal::List(c)]) => {
+                let out: Vec<RuntimeVal> = list_cell_to_vec(c)
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Just" && fields.len() == 1 => fields.pop(),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(vec_to_list_val(out))
+            }
+            (
+                "Maybe.maybeToList",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) => {
+                if ctor_name == "Just" && fields.len() == 1 {
+                    Ok(vec_to_list_val(vec![fields[0].clone()]))
+                } else {
+                    Ok(vec_to_list_val(Vec::new()))
+                }
+            }
+            ("Maybe.pure", [x]) => Ok(make_just(x.clone())),
+            ("Maybe.fail", [_]) => Ok(make_nothing()),
+            ("Either.isLeft", [RuntimeVal::Data { ctor_name, .. }]) => {
+                Ok(RuntimeVal::Bool(ctor_name == "Left"))
+            }
+            ("Either.isRight", [RuntimeVal::Data { ctor_name, .. }]) => {
+                Ok(RuntimeVal::Bool(ctor_name == "Right"))
+            }
+            (
+                "Either.fromLeft",
+                [
+                    def,
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) => {
+                if ctor_name == "Left" && fields.len() == 1 {
+                    Ok(fields[0].clone())
+                } else {
+                    Ok(def.clone())
+                }
+            }
+            (
+                "Either.fromRight",
+                [
+                    def,
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) => {
+                if ctor_name == "Right" && fields.len() == 1 {
+                    Ok(fields[0].clone())
+                } else {
+                    Ok(def.clone())
+                }
+            }
+            ("Either.lefts", [RuntimeVal::List(c)]) => {
+                let out = list_cell_to_vec(c)
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Left" && fields.len() == 1 => fields.pop(),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(vec_to_list_val(out))
+            }
+            ("Either.rights", [RuntimeVal::List(c)]) => {
+                let out = list_cell_to_vec(c)
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Right" && fields.len() == 1 => fields.pop(),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(vec_to_list_val(out))
+            }
+            ("List.empty", []) => Ok(vec_to_list_val(Vec::new())),
+            ("List.length", [RuntimeVal::List(c)]) => {
+                let len = list_cell_to_vec(c).len() as i64;
+                Ok(RuntimeVal::Int(BigInt::from_i64(len)))
+            }
+            ("List.null", [RuntimeVal::List(c)]) => {
+                Ok(RuntimeVal::Bool(matches!(&**c, ListCell::Nil)))
+            }
+            ("List.head", [RuntimeVal::List(c)]) => match &**c {
+                ListCell::Nil => Ok(make_nothing()),
+                ListCell::Cons(h, _) => Ok(make_just(h.clone())),
+            },
+            ("List.tail", [RuntimeVal::List(c)]) => match &**c {
+                ListCell::Nil => Ok(make_nothing()),
+                ListCell::Cons(_, t) => Ok(make_just(RuntimeVal::List(Rc::clone(t)))),
+            },
+            ("List.last", [RuntimeVal::List(c)]) => {
+                let xs = list_cell_to_vec(c);
+                Ok(xs.last().cloned().map_or_else(make_nothing, make_just))
+            }
+            ("List.init", [RuntimeVal::List(c)]) => {
+                let mut xs = list_cell_to_vec(c);
+                if xs.is_empty() {
+                    Ok(make_nothing())
+                } else {
+                    xs.pop();
+                    Ok(make_just(vec_to_list_val(xs)))
+                }
+            }
+            ("List.reverse", [RuntimeVal::List(c)]) => {
+                let mut xs = list_cell_to_vec(c);
+                xs.reverse();
+                Ok(vec_to_list_val(xs))
+            }
+            ("List.concat", [RuntimeVal::List(c)]) => {
+                let mut out = Vec::new();
+                for inner in list_cell_to_vec(c) {
+                    let RuntimeVal::List(ic) = inner else {
+                        return Err(Self::err("E02101", "List.concat expects List (List a)"));
+                    };
+                    out.extend(list_cell_to_vec(&ic));
+                }
+                Ok(vec_to_list_val(out))
+            }
+            ("List.append", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+                let mut out = list_cell_to_vec(a);
+                out.extend(list_cell_to_vec(b));
+                Ok(vec_to_list_val(out))
+            }
+            ("List.take", [n, RuntimeVal::List(c)]) => {
+                let count = runtime_int_to_usize(n);
+                let xs: Vec<RuntimeVal> = list_cell_to_vec(c).into_iter().take(count).collect();
+                Ok(vec_to_list_val(xs))
+            }
+            ("List.drop", [n, RuntimeVal::List(c)]) => {
+                let count = runtime_int_to_usize(n);
+                let xs: Vec<RuntimeVal> = list_cell_to_vec(c).into_iter().skip(count).collect();
+                Ok(vec_to_list_val(xs))
+            }
+            ("List.elem", [needle, RuntimeVal::List(c)]) => {
+                for item in list_cell_to_vec(c) {
+                    if compare_vals(needle, &item, &self.program.ctor_order)? == Ordering::Equal {
+                        return Ok(RuntimeVal::Bool(true));
+                    }
+                }
+                Ok(RuntimeVal::Bool(false))
+            }
+            ("List.zip", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+                let xs = list_cell_to_vec(a);
+                let ys = list_cell_to_vec(b);
+                let zipped = xs
+                    .into_iter()
+                    .zip(ys)
+                    .map(|(x, y)| RuntimeVal::Tuple(vec![x, y]))
+                    .collect();
+                Ok(vec_to_list_val(zipped))
+            }
+            ("List.unzip", [RuntimeVal::List(c)]) => {
+                let mut lefts = Vec::new();
+                let mut rights = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Tuple(mut pair) = item else {
+                        return Err(Self::err("E02101", "List.unzip expects tuples"));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "List.unzip expects 2-tuples"));
+                    }
+                    rights.push(pair.pop().unwrap());
+                    lefts.push(pair.pop().unwrap());
+                }
+                Ok(RuntimeVal::Tuple(vec![
+                    vec_to_list_val(lefts),
+                    vec_to_list_val(rights),
+                ]))
+            }
+            ("List.sum", [RuntimeVal::List(c)]) => {
+                let mut acc = BigInt::from_i64(0);
+                for item in list_cell_to_vec(c) {
+                    let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
+                        return Err(Self::err("E02101", "List.sum expects integers"));
+                    };
+                    acc = acc.checked_add(&i).map_err(map_num_err)?;
+                }
+                Ok(RuntimeVal::Int(acc))
+            }
+            ("List.product", [RuntimeVal::List(c)]) => {
+                let mut acc = BigInt::from_i64(1);
+                for item in list_cell_to_vec(c) {
+                    let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
+                        return Err(Self::err("E02101", "List.product expects integers"));
+                    };
+                    acc = acc.checked_mul(&i).map_err(map_num_err)?;
+                }
+                Ok(RuntimeVal::Int(acc))
+            }
+            ("List.and", [RuntimeVal::List(c)]) => {
+                for item in list_cell_to_vec(c) {
+                    if !matches!(item, RuntimeVal::Bool(true)) {
+                        return Ok(RuntimeVal::Bool(false));
+                    }
+                }
+                Ok(RuntimeVal::Bool(true))
+            }
+            ("List.or", [RuntimeVal::List(c)]) => {
+                for item in list_cell_to_vec(c) {
+                    if matches!(item, RuntimeVal::Bool(true)) {
+                        return Ok(RuntimeVal::Bool(true));
+                    }
+                }
+                Ok(RuntimeVal::Bool(false))
+            }
+            ("List.sort", [RuntimeVal::List(c)]) => {
+                let mut xs = list_cell_to_vec(c);
+                let mut err: Option<Box<Diagnostic>> = None;
+                xs.sort_by(|a, b| {
+                    if err.is_some() {
+                        return Ordering::Equal;
+                    }
+                    match compare_vals(a, b, &self.program.ctor_order) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            err = Some(e);
+                            Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(vec_to_list_val(xs))
+            }
+            ("List.nub", [RuntimeVal::List(c)]) => {
+                let mut out: Vec<RuntimeVal> = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let mut seen = false;
+                    for existing in &out {
+                        if compare_vals(&item, existing, &self.program.ctor_order)?
+                            == Ordering::Equal
+                        {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        out.push(item);
+                    }
+                }
+                Ok(vec_to_list_val(out))
+            }
+            ("List.intersperse", [sep, RuntimeVal::List(c)]) => {
+                let xs = list_cell_to_vec(c);
+                let mut out = Vec::new();
+                for (i, item) in xs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(sep.clone());
+                    }
+                    out.push(item);
+                }
+                Ok(vec_to_list_val(out))
+            }
+            ("List.intercalate", [RuntimeVal::List(sep_c), RuntimeVal::List(c)]) => {
+                let sep = list_cell_to_vec(sep_c);
+                let mut out = Vec::new();
+                for (i, inner) in list_cell_to_vec(c).into_iter().enumerate() {
+                    if i > 0 {
+                        out.extend(sep.clone());
+                    }
+                    let RuntimeVal::List(ic) = inner else {
+                        return Err(Self::err(
+                            "E02101",
+                            "List.intercalate expects List (List a)",
+                        ));
+                    };
+                    out.extend(list_cell_to_vec(&ic));
+                }
+                Ok(vec_to_list_val(out))
+            }
+            ("List.replicate", [n, elem]) => {
+                let count = runtime_int_to_usize(n);
+                Ok(vec_to_list_val(vec![elem.clone(); count]))
+            }
+            ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match &**c {
+                ListCell::Nil => Ok(make_nothing()),
+                ListCell::Cons(h, t) => Ok(make_just(RuntimeVal::Data {
+                    type_name: "NonEmpty".to_owned(),
+                    ctor_name: "NonEmpty".to_owned(),
+                    fields: vec![h.clone(), RuntimeVal::List(Rc::clone(t))],
+                    field_names: None,
+                })),
+            },
+            (
+                "NonEmpty.toList",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "NonEmpty" && fields.len() == 2 => {
+                let RuntimeVal::List(tail) = &fields[1] else {
+                    return Err(Self::err("E02101", "invalid NonEmpty tail"));
+                };
+                Ok(RuntimeVal::List(Rc::new(ListCell::Cons(
+                    fields[0].clone(),
+                    Rc::clone(tail),
+                ))))
+            }
+            (
+                "NonEmpty.head",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "NonEmpty" && fields.len() == 2 => Ok(fields[0].clone()),
+            (
+                "NonEmpty.tail",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "NonEmpty" && fields.len() == 2 => Ok(fields[1].clone()),
+            ("Char.ord", [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(u32::from(*c)))))
+            }
+            ("Char.chr", [n]) => {
+                let Some(v) = runtime_int_to_i64(n) else {
+                    return Ok(make_nothing());
+                };
+                match u32::try_from(v).ok().and_then(char::from_u32) {
+                    Some(c) => Ok(make_just(RuntimeVal::Char(c))),
+                    None => Ok(make_nothing()),
+                }
+            }
+            ("Char.isAlpha", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphabetic())),
+            ("Char.isDigit", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_ascii_digit())),
+            ("Char.isAlphaNum", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphanumeric())),
+            ("Char.isSpace", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_whitespace())),
+            ("Char.isUpper", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_uppercase())),
+            ("Char.isLower", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_lowercase())),
+            ("Char.toUpper", [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Char(c.to_uppercase().next().unwrap_or(*c)))
+            }
+            ("Char.toLower", [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Char(c.to_lowercase().next().unwrap_or(*c)))
+            }
+            ("String.length", [RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(s.chars().count() as i64)))
+            }
+            ("String.null", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Bool(s.is_empty())),
+            ("String.concat", [RuntimeVal::List(c)]) => {
+                let mut out = String::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::String(s) = item else {
+                        return Err(Self::err("E02101", "String.concat expects List String"));
+                    };
+                    out.push_str(&s);
+                }
+                Ok(RuntimeVal::String(out))
+            }
+            ("String.intercalate", [RuntimeVal::String(sep), RuntimeVal::List(c)]) => {
+                let mut parts = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::String(s) = item else {
+                        return Err(Self::err(
+                            "E02101",
+                            "String.intercalate expects List String",
+                        ));
+                    };
+                    parts.push(s);
+                }
+                Ok(RuntimeVal::String(parts.join(sep)))
+            }
+            ("String.split", [RuntimeVal::String(sep), RuntimeVal::String(s)]) => {
+                let parts: Vec<RuntimeVal> = if sep.is_empty() {
+                    s.chars()
+                        .map(|ch| RuntimeVal::String(ch.to_string()))
+                        .collect()
+                } else {
+                    s.split(sep.as_str())
+                        .map(|p| RuntimeVal::String(p.to_owned()))
+                        .collect()
+                };
+                Ok(vec_to_list_val(parts))
+            }
+            ("String.lines", [RuntimeVal::String(s)]) => {
+                let parts: Vec<RuntimeVal> = s
+                    .lines()
+                    .map(|l| RuntimeVal::String(l.to_owned()))
+                    .collect();
+                Ok(vec_to_list_val(parts))
+            }
+            ("String.unlines", [RuntimeVal::List(c)]) => {
+                let mut out = String::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::String(s) = item else {
+                        return Err(Self::err("E02101", "String.unlines expects List String"));
+                    };
+                    out.push_str(&s);
+                    out.push('\n');
+                }
+                Ok(RuntimeVal::String(out))
+            }
+            ("String.words", [RuntimeVal::String(s)]) => {
+                let parts: Vec<RuntimeVal> = s
+                    .split_whitespace()
+                    .map(|w| RuntimeVal::String(w.to_owned()))
+                    .collect();
+                Ok(vec_to_list_val(parts))
+            }
+            ("String.unwords", [RuntimeVal::List(c)]) => {
+                let mut parts = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::String(s) = item else {
+                        return Err(Self::err("E02101", "String.unwords expects List String"));
+                    };
+                    parts.push(s);
+                }
+                Ok(RuntimeVal::String(parts.join(" ")))
+            }
+            ("String.trim", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.trim().to_owned())),
+            ("String.toUpper", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_uppercase())),
+            ("String.toLower", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_lowercase())),
+            ("String.startsWith", [RuntimeVal::String(pfx), RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::Bool(s.starts_with(pfx.as_str())))
+            }
+            ("String.endsWith", [RuntimeVal::String(sfx), RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::Bool(s.ends_with(sfx.as_str())))
+            }
+            ("String.contains", [RuntimeVal::String(sub), RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::Bool(s.contains(sub.as_str())))
+            }
+            (
+                "String.replace",
+                [
+                    RuntimeVal::String(from),
+                    RuntimeVal::String(to),
+                    RuntimeVal::String(s),
+                ],
+            ) => Ok(RuntimeVal::String(s.replace(from.as_str(), to.as_str()))),
+            ("String.chars", [RuntimeVal::String(s)]) => {
+                let cs: Vec<RuntimeVal> = s.chars().map(RuntimeVal::Char).collect();
+                Ok(vec_to_list_val(cs))
+            }
+            ("String.fromChars", [RuntimeVal::List(c)]) => {
+                let mut out = String::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Char(ch) = item else {
+                        return Err(Self::err("E02101", "String.fromChars expects List Char"));
+                    };
+                    out.push(ch);
+                }
+                Ok(RuntimeVal::String(out))
+            }
+            ("String.take", [n, RuntimeVal::String(s)]) => {
+                let count = runtime_int_to_usize(n);
+                Ok(RuntimeVal::String(s.chars().take(count).collect()))
+            }
+            ("String.drop", [n, RuntimeVal::String(s)]) => {
+                let count = runtime_int_to_usize(n);
+                Ok(RuntimeVal::String(s.chars().skip(count).collect()))
+            }
+            ("String.reverse", [RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::String(s.chars().rev().collect()))
+            }
+            ("String.append", [RuntimeVal::String(a), RuntimeVal::String(b)]) => {
+                Ok(RuntimeVal::String(format!("{a}{b}")))
+            }
+            ("Symbol.name", [RuntimeVal::Symbol(s)]) => Ok(RuntimeVal::String(s.clone())),
+            ("Symbol.fromString", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Symbol(s.clone())),
+            ("Bytes.empty", []) => Ok(pack_bytes(&[])),
+            ("Bytes.singleton", [b]) => {
+                let byte = runtime_int_to_u8(b)?;
+                Ok(pack_bytes(&[byte]))
+            }
+            ("Bytes.fromList", [RuntimeVal::List(c)]) => {
+                let mut bytes = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    bytes.push(runtime_int_to_u8(&item)?);
+                }
+                Ok(pack_bytes(&bytes))
+            }
+            ("Bytes.toList", [b]) => {
+                let bytes = unpack_bytes(b)?;
+                let vals = bytes
+                    .into_iter()
+                    .map(|byte| RuntimeVal::Nat(BigNat::from_u64(u64::from(byte))))
+                    .collect();
+                Ok(vec_to_list_val(vals))
+            }
+            ("Bytes.fromString", [RuntimeVal::String(s)]) => Ok(pack_bytes(s.as_bytes())),
+            ("Bytes.toString", [b]) => {
+                let bytes = unpack_bytes(b)?;
+                match String::from_utf8(bytes) {
+                    Ok(s) => Ok(make_just(RuntimeVal::String(s))),
+                    Err(_) => Ok(make_nothing()),
+                }
+            }
+            ("Bytes.length", [b]) => {
+                let bytes = unpack_bytes(b)?;
+                Ok(RuntimeVal::Int(BigInt::from_i64(bytes.len() as i64)))
+            }
+            ("Bytes.null", [b]) => {
+                let bytes = unpack_bytes(b)?;
+                Ok(RuntimeVal::Bool(bytes.is_empty()))
+            }
+            ("Bytes.concat", [a, b]) => {
+                let mut out = unpack_bytes(a)?;
+                out.extend(unpack_bytes(b)?);
+                Ok(pack_bytes(&out))
+            }
+            ("Bytes.concatList", [RuntimeVal::List(c)]) => {
+                let mut out = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    out.extend(unpack_bytes(&item)?);
+                }
+                Ok(pack_bytes(&out))
+            }
+            ("Bytes.slice", [start, end, b]) => {
+                let bytes = unpack_bytes(b)?;
+                let s = runtime_int_to_usize(start).min(bytes.len());
+                let e = runtime_int_to_usize(end).min(bytes.len());
+                let slice = if s <= e { &bytes[s..e] } else { &[] };
+                Ok(pack_bytes(slice))
+            }
+            ("Bytes.index", [b, idx]) => {
+                let bytes = unpack_bytes(b)?;
+                let Some(raw) = runtime_int_to_i64(idx) else {
+                    return Ok(make_nothing());
+                };
+                if raw < 0 {
+                    return Ok(make_nothing());
+                }
+                Ok(bytes.get(raw as usize).map_or_else(make_nothing, |&byte| {
+                    make_just(RuntimeVal::Nat(BigNat::from_u64(u64::from(byte))))
+                }))
+            }
+            ("Bytes.sha256", [b]) => {
+                let bytes = unpack_bytes(b)?;
+                let digest = crate::runtime::crypto::Sha256::digest(&bytes);
+                Ok(pack_bytes(&digest))
+            }
+            ("Map.empty", []) => Ok(pack_map_entries(Vec::new())),
+            ("Map.singleton", [k, v]) => Ok(pack_map_entries(vec![(k.clone(), v.clone())])),
+            ("Map.insert", [k, v, m]) => {
+                let entries = unpack_map_entries(m)?;
+                let updated =
+                    map_insert_sorted(entries, k.clone(), v.clone(), &self.program.ctor_order)?;
+                Ok(pack_map_entries(updated))
+            }
+            ("Map.lookup", [k, m]) => {
+                for (ek, ev) in unpack_map_entries(m)? {
+                    if compare_vals(k, &ek, &self.program.ctor_order)? == Ordering::Equal {
+                        return Ok(make_just(ev));
+                    }
+                }
+                Ok(make_nothing())
+            }
+            ("Map.delete", [k, m]) => {
+                let mut kept = Vec::new();
+                for (ek, ev) in unpack_map_entries(m)? {
+                    if compare_vals(k, &ek, &self.program.ctor_order)? != Ordering::Equal {
+                        kept.push((ek, ev));
+                    }
+                }
+                Ok(pack_map_entries(kept))
+            }
+            ("Map.member", [k, m]) => {
+                for (ek, _) in unpack_map_entries(m)? {
+                    if compare_vals(k, &ek, &self.program.ctor_order)? == Ordering::Equal {
+                        return Ok(RuntimeVal::Bool(true));
+                    }
+                }
+                Ok(RuntimeVal::Bool(false))
+            }
+            ("Map.size", [m]) => {
+                let n = unpack_map_entries(m)?.len() as i64;
+                Ok(RuntimeVal::Int(BigInt::from_i64(n)))
+            }
+            ("Map.null", [m]) => Ok(RuntimeVal::Bool(unpack_map_entries(m)?.is_empty())),
+            ("Map.fromList", [RuntimeVal::List(c)]) => {
+                let mut acc = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Tuple(mut pair) = item else {
+                        return Err(Self::err("E02101", "Map.fromList expects (k, v) tuples"));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "Map.fromList expects 2-tuples"));
+                    }
+                    let v = pair.pop().unwrap();
+                    let k = pair.pop().unwrap();
+                    acc = map_insert_sorted(acc, k, v, &self.program.ctor_order)?;
+                }
+                Ok(pack_map_entries(acc))
+            }
+            ("Map.toList", [m]) => {
+                let pairs = unpack_map_entries(m)?
+                    .into_iter()
+                    .map(|(k, v)| RuntimeVal::Tuple(vec![k, v]))
+                    .collect();
+                Ok(vec_to_list_val(pairs))
+            }
+            ("Map.keys", [m]) => {
+                let ks = unpack_map_entries(m)?.into_iter().map(|(k, _)| k).collect();
+                Ok(vec_to_list_val(ks))
+            }
+            ("Map.elems", [m]) => {
+                let vs = unpack_map_entries(m)?.into_iter().map(|(_, v)| v).collect();
+                Ok(vec_to_list_val(vs))
+            }
+            ("Map.union", [a, b]) => {
+                let mut acc = unpack_map_entries(b)?;
+                for (k, v) in unpack_map_entries(a)? {
+                    acc = map_insert_sorted(acc, k, v, &self.program.ctor_order)?;
+                }
+                Ok(pack_map_entries(acc))
+            }
+            ("Set.empty", []) => Ok(pack_set_items(Vec::new())),
+            ("Set.singleton", [x]) => Ok(pack_set_items(vec![x.clone()])),
+            ("Set.insert", [x, s]) => {
+                let items = unpack_set_items(s)?;
+                let updated = set_insert_sorted(items, x.clone(), &self.program.ctor_order)?;
+                Ok(pack_set_items(updated))
+            }
+            ("Set.delete", [x, s]) => {
+                let mut out = Vec::new();
+                for item in unpack_set_items(s)? {
+                    if compare_vals(x, &item, &self.program.ctor_order)? != Ordering::Equal {
+                        out.push(item);
+                    }
+                }
+                Ok(pack_set_items(out))
+            }
+            ("Set.member", [x, s]) => {
+                for item in unpack_set_items(s)? {
+                    if compare_vals(x, &item, &self.program.ctor_order)? == Ordering::Equal {
+                        return Ok(RuntimeVal::Bool(true));
+                    }
+                }
+                Ok(RuntimeVal::Bool(false))
+            }
+            ("Set.size", [s]) => Ok(RuntimeVal::Int(BigInt::from_i64(
+                unpack_set_items(s)?.len() as i64,
+            ))),
+            ("Set.null", [s]) => Ok(RuntimeVal::Bool(unpack_set_items(s)?.is_empty())),
+            ("Set.fromList", [RuntimeVal::List(c)]) => {
+                let mut acc = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    acc = set_insert_sorted(acc, item, &self.program.ctor_order)?;
+                }
+                Ok(pack_set_items(acc))
+            }
+            ("Set.toList", [s]) => Ok(vec_to_list_val(unpack_set_items(s)?)),
+            ("Set.union", [a, b]) => {
+                let mut acc = unpack_set_items(a)?;
+                for item in unpack_set_items(b)? {
+                    acc = set_insert_sorted(acc, item, &self.program.ctor_order)?;
+                }
+                Ok(pack_set_items(acc))
+            }
+            ("Set.intersection", [a, b]) => {
+                let bs = unpack_set_items(b)?;
+                let mut out = Vec::new();
+                for item in unpack_set_items(a)? {
+                    for b_item in &bs {
+                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
+                        {
+                            out.push(item);
+                            break;
+                        }
+                    }
+                }
+                Ok(pack_set_items(out))
+            }
+            ("Set.difference", [a, b]) => {
+                let bs = unpack_set_items(b)?;
+                let mut out = Vec::new();
+                for item in unpack_set_items(a)? {
+                    let mut in_b = false;
+                    for b_item in &bs {
+                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
+                        {
+                            in_b = true;
+                            break;
+                        }
+                    }
+                    if !in_b {
+                        out.push(item);
+                    }
+                }
+                Ok(pack_set_items(out))
+            }
+            ("Set.isSubsetOf", [a, b]) => {
+                let bs = unpack_set_items(b)?;
+                for item in unpack_set_items(a)? {
+                    let mut found = false;
+                    for b_item in &bs {
+                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Ok(RuntimeVal::Bool(false));
+                    }
+                }
+                Ok(RuntimeVal::Bool(true))
+            }
+            ("Read.readInt", [RuntimeVal::String(s)]) => match s.trim().parse::<i64>() {
+                Ok(v) => Ok(make_just(RuntimeVal::Int(BigInt::from_i64(v)))),
+                Err(_) => Ok(make_nothing()),
+            },
+            ("Enum.succ", [n]) => {
+                let i = expect_int(n)?;
+                Ok(RuntimeVal::Int(
+                    i.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?,
+                ))
+            }
+            ("Enum.pred", [n]) => {
+                let i = expect_int(n)?;
+                Ok(RuntimeVal::Int(
+                    i.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?,
+                ))
+            }
+            ("Int.abs", [n]) => {
+                let i = expect_int(n)?;
+                Ok(RuntimeVal::Int(if i.is_neg() { i.negate() } else { i }))
+            }
+            ("Int.negate", [n]) => Ok(RuntimeVal::Int(expect_int(n)?.negate())),
+            ("Int.signum", [n]) => {
+                let i = expect_int(n)?;
+                let s = if i.is_zero() {
+                    0
+                } else if i.is_neg() {
+                    -1
+                } else {
+                    1
+                };
+                Ok(RuntimeVal::Int(BigInt::from_i64(s)))
+            }
+            ("Int.minBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MIN))),
+            ("Int.maxBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MAX))),
+            ("Int.toRat", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
+            ("Integral.even", [n]) => {
+                let (_, rem) = expect_int(n)?
+                    .div_rem_trunc(&BigInt::from_i64(2))
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Bool(rem.is_zero()))
+            }
+            ("Integral.odd", [n]) => {
+                let (_, rem) = expect_int(n)?
+                    .div_rem_trunc(&BigInt::from_i64(2))
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Bool(!rem.is_zero()))
+            }
+            ("Integral.quot", [a, b]) => {
+                let (q, _) = expect_int(a)?
+                    .div_rem_trunc(&expect_int(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Int(q))
+            }
+            ("Integral.rem", [a, b]) => {
+                let (_, r) = expect_int(a)?
+                    .div_rem_trunc(&expect_int(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Int(r))
+            }
+            ("Integral.div", [a, b]) => {
+                let ia =
+                    runtime_int_to_i64(a).ok_or_else(|| Self::err("E04104", "int overflow"))?;
+                let ib =
+                    runtime_int_to_i64(b).ok_or_else(|| Self::err("E04104", "int overflow"))?;
+                if ib == 0 {
+                    return Err(Self::err("E04103", "division by zero"));
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(ia.div_euclid(ib))))
+            }
+            ("Integral.mod", [a, b]) => {
+                let ia =
+                    runtime_int_to_i64(a).ok_or_else(|| Self::err("E04104", "int overflow"))?;
+                let ib =
+                    runtime_int_to_i64(b).ok_or_else(|| Self::err("E04104", "int overflow"))?;
+                if ib == 0 {
+                    return Err(Self::err("E04103", "modulo by zero"));
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(ia.rem_euclid(ib))))
+            }
+            ("Integral.gcd", [a, b]) => {
+                let mut x = runtime_int_to_i64(a)
+                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
+                    .unsigned_abs();
+                let mut y = runtime_int_to_i64(b)
+                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
+                    .unsigned_abs();
+                while y != 0 {
+                    let r = x % y;
+                    x = y;
+                    y = r;
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(x as i64)))
+            }
+            ("Integral.lcm", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
+                    .unsigned_abs();
+                let y = runtime_int_to_i64(b)
+                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
+                    .unsigned_abs();
+                if x == 0 || y == 0 {
+                    return Ok(RuntimeVal::Int(BigInt::from_i64(0)));
+                }
+                let (mut gx, mut gy) = (x, y);
+                while gy != 0 {
+                    let r = gx % gy;
+                    gx = gy;
+                    gy = r;
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(((x / gx) * y) as i64)))
+            }
+            ("Word.fromNat", [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
+            ("Word.toWord8", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as u8;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }
+            ("Word.toWord64", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as u64;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(v)))
+            }
+            ("Word.add64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Word.sub64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Word.mul64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.bitAnd", [a, b]) => {
+                let x = runtime_int_to_i64(a).unwrap_or(0) & runtime_int_to_i64(b).unwrap_or(0);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.bitOr", [a, b]) => {
+                let x = runtime_int_to_i64(a).unwrap_or(0) | runtime_int_to_i64(b).unwrap_or(0);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.bitXor", [a, b]) => {
+                let x = runtime_int_to_i64(a).unwrap_or(0) ^ runtime_int_to_i64(b).unwrap_or(0);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.bitNot", [a]) => {
+                let x = !runtime_int_to_i64(a).unwrap_or(0);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.shiftL", [a, b]) => {
+                let s = runtime_int_to_usize(b) as u32;
+                let x = runtime_int_to_i64(a).unwrap_or(0).wrapping_shl(s);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.shiftR", [a, b]) => {
+                let s = runtime_int_to_usize(b) as u32;
+                let x = runtime_int_to_i64(a).unwrap_or(0).wrapping_shr(s);
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.popCount", [a]) => {
+                let c = runtime_int_to_i64(a).unwrap_or(0).count_ones();
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(c))))
+            }
+            ("Bits.testBit", [a, b]) => {
+                let idx = runtime_int_to_usize(b);
+                let x = runtime_int_to_i64(a).unwrap_or(0);
+                Ok(RuntimeVal::Bool(idx < 64 && ((x >> idx) & 1) != 0))
+            }
+            ("Ratio.make", [a, b]) => {
+                let num = expect_int(a)?;
+                let den = expect_int(b)?;
+                if den.is_zero() {
+                    Ok(make_nothing())
+                } else {
+                    let r = BigRat::from_int(num)
+                        .checked_div(&BigRat::from_int(den))
+                        .map_err(map_num_err)?;
+                    Ok(make_just(RuntimeVal::Rat(r)))
+                }
+            }
+            ("Ratio.numerator", [v]) => {
+                let r = expect_rat(v)?;
+                Ok(RuntimeVal::Int(r.numerator().clone()))
+            }
+            ("Ratio.denominator", [v]) => {
+                let r = expect_rat(v)?;
+                Ok(RuntimeVal::Int(BigInt::from_nat(r.denominator().clone())))
+            }
+            ("Ratio.recip", [v]) => {
+                let r = expect_rat(v)?;
+                let inv = BigRat::from_int(BigInt::from_i64(1))
+                    .checked_div(&r)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(inv))
+            }
+            ("Ratio.floor", [v]) => {
+                let r = expect_rat(v)?;
+                let den = BigInt::from_nat(r.denominator().clone());
+                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let adjusted = if r.numerator().is_neg() && !rem.is_zero() {
+                    q.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?
+                } else {
+                    q
+                };
+                Ok(RuntimeVal::Int(adjusted))
+            }
+            ("Ratio.ceiling", [v]) => {
+                let r = expect_rat(v)?;
+                let den = BigInt::from_nat(r.denominator().clone());
+                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let adjusted = if !r.numerator().is_neg() && !rem.is_zero() {
+                    q.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?
+                } else {
+                    q
+                };
+                Ok(RuntimeVal::Int(adjusted))
+            }
+            ("Ratio.truncate", [v]) => {
+                let r = expect_rat(v)?;
+                let den = BigInt::from_nat(r.denominator().clone());
+                let (q, _) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                Ok(RuntimeVal::Int(q))
+            }
+            ("Ratio.round", [v]) => {
+                let r = expect_rat(v)?;
+                let den = BigInt::from_nat(r.denominator().clone());
+                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let two_rem = rem.checked_mul(&BigInt::from_i64(2)).map_err(map_num_err)?;
+                let abs_two_rem = if two_rem.is_neg() {
+                    two_rem.negate()
+                } else {
+                    two_rem
+                };
+                let adjusted = if abs_two_rem >= den {
+                    if r.numerator().is_neg() {
+                        q.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?
+                    } else {
+                        q.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?
+                    }
+                } else {
+                    q
+                };
+                Ok(RuntimeVal::Int(adjusted))
+            }
             _ => Err(Self::err(
                 "E02101",
                 format!("invalid builtin call `{name}`"),
             )),
         }
     }
+}
+
+fn make_nothing() -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Maybe".to_owned(),
+        ctor_name: "Nothing".to_owned(),
+        fields: Vec::new(),
+        field_names: None,
+    }
+}
+
+fn make_just(v: RuntimeVal) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Maybe".to_owned(),
+        ctor_name: "Just".to_owned(),
+        fields: vec![v],
+        field_names: None,
+    }
+}
+
+fn pop_list_vec(args: &mut Vec<RuntimeVal>) -> Vec<RuntimeVal> {
+    match args.pop().unwrap() {
+        RuntimeVal::List(c) => list_cell_to_vec(&c),
+        _ => unreachable!(),
+    }
+}
+
+fn list_cell_to_vec(cell: &Rc<ListCell>) -> Vec<RuntimeVal> {
+    let mut out = Vec::new();
+    let mut cur = Rc::clone(cell);
+    while let ListCell::Cons(h, t) = &*cur {
+        out.push(h.clone());
+        cur = Rc::clone(t);
+    }
+    out
+}
+
+fn vec_to_list_val(items: Vec<RuntimeVal>) -> RuntimeVal {
+    let mut acc = Rc::new(ListCell::Nil);
+    for item in items.into_iter().rev() {
+        acc = Rc::new(ListCell::Cons(item, acc));
+    }
+    RuntimeVal::List(acc)
+}
+
+fn runtime_int_to_i64(val: &RuntimeVal) -> Option<i64> {
+    let int_val = to_numeric(val)?.widen_to_int()?;
+    let mag = int_val.magnitude().to_u64()?;
+    if int_val.is_neg() {
+        i64::try_from(mag).ok().map(|v| -v)
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+fn runtime_int_to_usize(val: &RuntimeVal) -> usize {
+    runtime_int_to_i64(val)
+        .filter(|&v| v > 0)
+        .map_or(0, |v| v as usize)
+}
+
+fn runtime_int_to_u8(val: &RuntimeVal) -> EvalRes<u8> {
+    let Some(i) = runtime_int_to_i64(val) else {
+        return Err(Machine::err(
+            "E02101",
+            "byte value must be an integer 0..255",
+        ));
+    };
+    u8::try_from(i).map_err(|_| Machine::err("E02101", "byte value out of range 0..255"))
+}
+
+fn expect_int(val: &RuntimeVal) -> EvalRes<BigInt> {
+    to_numeric(val)
+        .and_then(|n| n.widen_to_int())
+        .ok_or_else(|| Machine::err("E02101", "expected integer value"))
+}
+
+fn expect_rat(val: &RuntimeVal) -> EvalRes<BigRat> {
+    to_numeric(val)
+        .map(|n| n.widen_to_rat())
+        .ok_or_else(|| Machine::err("E02101", "expected rational value"))
+}
+
+fn pack_bytes(bytes: &[u8]) -> RuntimeVal {
+    let list = bytes
+        .iter()
+        .map(|&b| RuntimeVal::Nat(BigNat::from_u64(u64::from(b))))
+        .collect();
+    RuntimeVal::Data {
+        type_name: "Bytes".to_owned(),
+        ctor_name: "Bytes".to_owned(),
+        fields: vec![vec_to_list_val(list)],
+        field_names: None,
+    }
+}
+
+fn unpack_bytes(val: &RuntimeVal) -> EvalRes<Vec<u8>> {
+    let RuntimeVal::Data {
+        type_name, fields, ..
+    } = val
+    else {
+        return Err(Machine::err("E02101", "expected Bytes"));
+    };
+    if type_name != "Bytes" || fields.len() != 1 {
+        return Err(Machine::err("E02101", "expected Bytes"));
+    }
+    let RuntimeVal::List(cell) = &fields[0] else {
+        return Err(Machine::err("E02101", "corrupt Bytes payload"));
+    };
+    let mut out = Vec::new();
+    for item in list_cell_to_vec(cell) {
+        out.push(runtime_int_to_u8(&item)?);
+    }
+    Ok(out)
+}
+
+fn pack_map_entries(pairs: Vec<(RuntimeVal, RuntimeVal)>) -> RuntimeVal {
+    let tuples = pairs
+        .into_iter()
+        .map(|(k, v)| RuntimeVal::Tuple(vec![k, v]))
+        .collect();
+    RuntimeVal::Data {
+        type_name: "Map".to_owned(),
+        ctor_name: "Map".to_owned(),
+        fields: vec![vec_to_list_val(tuples)],
+        field_names: None,
+    }
+}
+
+fn unpack_map_entries(val: &RuntimeVal) -> EvalRes<Vec<(RuntimeVal, RuntimeVal)>> {
+    let RuntimeVal::Data {
+        type_name, fields, ..
+    } = val
+    else {
+        return Err(Machine::err("E02101", "expected Map"));
+    };
+    if type_name != "Map" || fields.len() != 1 {
+        return Err(Machine::err("E02101", "expected Map"));
+    }
+    let RuntimeVal::List(cell) = &fields[0] else {
+        return Err(Machine::err("E02101", "corrupt Map payload"));
+    };
+    let mut out = Vec::new();
+    for item in list_cell_to_vec(cell) {
+        let RuntimeVal::Tuple(mut kv) = item else {
+            return Err(Machine::err("E02101", "corrupt Map entry"));
+        };
+        if kv.len() != 2 {
+            return Err(Machine::err("E02101", "corrupt Map entry"));
+        }
+        let v = kv.pop().unwrap();
+        let k = kv.pop().unwrap();
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn map_insert_sorted(
+    entries: Vec<(RuntimeVal, RuntimeVal)>,
+    k: RuntimeVal,
+    v: RuntimeVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<Vec<(RuntimeVal, RuntimeVal)>> {
+    let mut out = Vec::with_capacity(entries.len() + 1);
+    let mut inserted = false;
+    for (ek, ev) in entries {
+        if !inserted {
+            match compare_vals(&k, &ek, ctor_order)? {
+                Ordering::Less => {
+                    out.push((k.clone(), v.clone()));
+                    out.push((ek, ev));
+                    inserted = true;
+                }
+                Ordering::Equal => {
+                    out.push((k.clone(), v.clone()));
+                    inserted = true;
+                }
+                Ordering::Greater => {
+                    out.push((ek, ev));
+                }
+            }
+        } else {
+            out.push((ek, ev));
+        }
+    }
+    if !inserted {
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn pack_set_items(items: Vec<RuntimeVal>) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Set".to_owned(),
+        ctor_name: "Set".to_owned(),
+        fields: vec![vec_to_list_val(items)],
+        field_names: None,
+    }
+}
+
+fn unpack_set_items(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    let RuntimeVal::Data {
+        type_name, fields, ..
+    } = val
+    else {
+        return Err(Machine::err("E02101", "expected Set"));
+    };
+    if type_name != "Set" || fields.len() != 1 {
+        return Err(Machine::err("E02101", "expected Set"));
+    }
+    let RuntimeVal::List(cell) = &fields[0] else {
+        return Err(Machine::err("E02101", "corrupt Set payload"));
+    };
+    Ok(list_cell_to_vec(cell))
+}
+
+fn set_insert_sorted(
+    items: Vec<RuntimeVal>,
+    x: RuntimeVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<Vec<RuntimeVal>> {
+    let mut out = Vec::with_capacity(items.len() + 1);
+    let mut inserted = false;
+    for elem in items {
+        if !inserted {
+            match compare_vals(&x, &elem, ctor_order)? {
+                Ordering::Less => {
+                    out.push(x.clone());
+                    out.push(elem);
+                    inserted = true;
+                }
+                Ordering::Equal => {
+                    out.push(elem);
+                    inserted = true;
+                }
+                Ordering::Greater => {
+                    out.push(elem);
+                }
+            }
+        } else {
+            out.push(elem);
+        }
+    }
+    if !inserted {
+        out.push(x);
+    }
+    Ok(out)
 }
 
 fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {

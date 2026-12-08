@@ -907,7 +907,9 @@ impl TypeEnv {
             default_types: vec![Ty::Rat],
         };
         for prim in [
-            "Nat", "Int", "Rat", "Bool", "Unit", "Char", "String", "Symbol",
+            "Nat", "Int", "Rat", "Bool", "Unit", "Char", "String", "Symbol", "Ordering", "Bytes",
+            "Word", "Word8", "Word16", "Word32", "Word64", "Int8", "Int16", "Int32", "Int64",
+            "Ratio",
         ] {
             env.types.insert(
                 prim.to_owned(),
@@ -918,12 +920,25 @@ impl TypeEnv {
                 },
             );
         }
-        for hkt in ["List", "Maybe"] {
+        for hkt in ["List", "Maybe", "NonEmpty", "Set"] {
             env.types.insert(
                 hkt.to_owned(),
                 DataInfo {
                     kind: Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                     params: vec![("a".to_owned(), Kind::Star)],
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+        }
+        for hkt2 in ["Either", "Map"] {
+            env.types.insert(
+                hkt2.to_owned(),
+                DataInfo {
+                    kind: Kind::Arrow(
+                        Box::new(Kind::Star),
+                        Box::new(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                    ),
+                    params: vec![("a".to_owned(), Kind::Star), ("b".to_owned(), Kind::Star)],
                     nonneg_indices: BTreeSet::new(),
                 },
             );
@@ -970,10 +985,89 @@ impl TypeEnv {
                 ret_type: Ty::Maybe(Box::new(Ty::Var("a".to_owned()))),
             },
         );
+        for ord_ctor in ["LT", "EQ", "GT"] {
+            env.ctors.insert(
+                ord_ctor.to_owned(),
+                CtorDef {
+                    type_name: "Ordering".to_owned(),
+                    quantified_vars: BTreeSet::new(),
+                    field_names: None,
+                    field_types: Vec::new(),
+                    ret_type: Ty::Con("Ordering".to_owned()),
+                },
+            );
+        }
+        let mut either_q = BTreeSet::new();
+        either_q.insert("a".to_owned());
+        either_q.insert("b".to_owned());
+        let either_ret = Ty::App(
+            Box::new(Ty::App(
+                Box::new(Ty::Con("Either".to_owned())),
+                Box::new(Ty::Var("a".to_owned())),
+            )),
+            Box::new(Ty::Var("b".to_owned())),
+        );
+        env.ctors.insert(
+            "Left".to_owned(),
+            CtorDef {
+                type_name: "Either".to_owned(),
+                quantified_vars: either_q.clone(),
+                field_names: None,
+                field_types: vec![Ty::Var("a".to_owned())],
+                ret_type: either_ret.clone(),
+            },
+        );
+        env.ctors.insert(
+            "Right".to_owned(),
+            CtorDef {
+                type_name: "Either".to_owned(),
+                quantified_vars: either_q,
+                field_names: None,
+                field_types: vec![Ty::Var("b".to_owned())],
+                ret_type: either_ret,
+            },
+        );
+        let mut ne_q = BTreeSet::new();
+        ne_q.insert("a".to_owned());
+        env.ctors.insert(
+            "NonEmpty".to_owned(),
+            CtorDef {
+                type_name: "NonEmpty".to_owned(),
+                quantified_vars: ne_q,
+                field_names: None,
+                field_types: vec![
+                    Ty::Var("a".to_owned()),
+                    Ty::List(Box::new(Ty::Var("a".to_owned()))),
+                ],
+                ret_type: Ty::App(
+                    Box::new(Ty::Con("NonEmpty".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                ),
+            },
+        );
 
         env.register_builtin_classes();
         env.register_builtin_host_effects();
+        env.register_stdlib_prelude();
         env
+    }
+
+    fn register_stdlib_prelude(&mut self) {
+        for sig in crate::stdlib::prelude_exports() {
+            if !self.builtin_sigs.contains_key(sig.name) {
+                self.builtin_sigs
+                    .insert(sig.name.to_owned(), stdlib_scheme(sig.signature, self));
+            }
+        }
+    }
+
+    fn load_std_module_imports(&mut self, module_name: &str) {
+        for sig in crate::stdlib::module_exports(module_name) {
+            if !self.builtin_sigs.contains_key(sig.name) {
+                self.builtin_sigs
+                    .insert(sig.name.to_owned(), stdlib_scheme(sig.signature, self));
+            }
+        }
     }
 
     fn register_builtin_host_effects(&mut self) {
@@ -981,7 +1075,9 @@ impl TypeEnv {
             "String" => Ty::String,
             "Unit" => Ty::Unit,
             "Int" => Ty::Int,
+            "Bool" => Ty::Bool,
             "ListString" => Ty::List(Box::new(Ty::String)),
+            "MaybeString" => Ty::Maybe(Box::new(Ty::String)),
             other => Ty::Con(other.to_owned()),
         };
         for spec in BUILTIN_HOST_OPS {
@@ -1135,6 +1231,18 @@ impl TypeEnv {
                 Ty::Char,
                 Ty::String,
                 Ty::Symbol,
+                Ty::Con("Ordering".to_owned()),
+                Ty::Con("Bytes".to_owned()),
+                Ty::Con("Word".to_owned()),
+                Ty::Con("Word8".to_owned()),
+                Ty::Con("Word16".to_owned()),
+                Ty::Con("Word32".to_owned()),
+                Ty::Con("Word64".to_owned()),
+                Ty::Con("Int8".to_owned()),
+                Ty::Con("Int16".to_owned()),
+                Ty::Con("Int32".to_owned()),
+                Ty::Con("Int64".to_owned()),
+                Ty::Con("Ratio".to_owned()),
             ] {
                 list.push(InstanceInfo {
                     constraints: Vec::new(),
@@ -1159,6 +1267,72 @@ impl TypeEnv {
                 }],
                 class_name: cls.to_owned(),
                 args: vec![Ty::Maybe(Box::new(Ty::Var("a".to_owned())))],
+                span: ByteRange::new(0, 0),
+            });
+            list.push(InstanceInfo {
+                constraints: vec![ClassConstraint {
+                    class_name: cls.to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                class_name: cls.to_owned(),
+                args: vec![Ty::App(
+                    Box::new(Ty::Con("NonEmpty".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                )],
+                span: ByteRange::new(0, 0),
+            });
+            list.push(InstanceInfo {
+                constraints: vec![ClassConstraint {
+                    class_name: cls.to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                class_name: cls.to_owned(),
+                args: vec![Ty::App(
+                    Box::new(Ty::Con("Set".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                )],
+                span: ByteRange::new(0, 0),
+            });
+            list.push(InstanceInfo {
+                constraints: vec![
+                    ClassConstraint {
+                        class_name: cls.to_owned(),
+                        args: vec![Ty::Var("a".to_owned())],
+                    },
+                    ClassConstraint {
+                        class_name: cls.to_owned(),
+                        args: vec![Ty::Var("b".to_owned())],
+                    },
+                ],
+                class_name: cls.to_owned(),
+                args: vec![Ty::App(
+                    Box::new(Ty::App(
+                        Box::new(Ty::Con("Either".to_owned())),
+                        Box::new(Ty::Var("a".to_owned())),
+                    )),
+                    Box::new(Ty::Var("b".to_owned())),
+                )],
+                span: ByteRange::new(0, 0),
+            });
+            list.push(InstanceInfo {
+                constraints: vec![
+                    ClassConstraint {
+                        class_name: cls.to_owned(),
+                        args: vec![Ty::Var("k".to_owned())],
+                    },
+                    ClassConstraint {
+                        class_name: cls.to_owned(),
+                        args: vec![Ty::Var("v".to_owned())],
+                    },
+                ],
+                class_name: cls.to_owned(),
+                args: vec![Ty::App(
+                    Box::new(Ty::App(
+                        Box::new(Ty::Con("Map".to_owned())),
+                        Box::new(Ty::Var("k".to_owned())),
+                    )),
+                    Box::new(Ty::Var("v".to_owned())),
+                )],
                 span: ByteRange::new(0, 0),
             });
         }
@@ -1932,6 +2106,40 @@ fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
     Scheme {
         constraints,
         ty: lower_type_expr(cur, env),
+    }
+}
+
+fn stdlib_scheme(sig_str: &str, env: &TypeEnv) -> Scheme {
+    use std::sync::OnceLock;
+    static PARSED_CACHE: OnceLock<BTreeMap<String, TypeExpr>> = OnceLock::new();
+    let cache = PARSED_CACHE.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for spec in crate::stdlib::all_exported_signatures() {
+            if !map.contains_key(spec.signature) {
+                let src = format!("_std :: {}\n", spec.signature);
+                let mut bag = DiagnosticBag::new();
+                if let Some(m) = parse_module("<stdlib>", &src, &mut bag)
+                    && let Some(Decl::TypeSig { ty, .. }) = m.decls.first().map(|d| &d.node)
+                {
+                    map.insert(spec.signature.to_owned(), ty.node.clone());
+                }
+            }
+        }
+        map
+    });
+    if let Some(ty_expr) = cache.get(sig_str) {
+        return lower_scheme(ty_expr, env);
+    }
+    let src = format!("_std :: {sig_str}\n");
+    let mut bag = DiagnosticBag::new();
+    if let Some(m) = parse_module("<stdlib>", &src, &mut bag)
+        && let Some(Decl::TypeSig { ty, .. }) = m.decls.first().map(|d| &d.node)
+    {
+        return lower_scheme(&ty.node, env);
+    }
+    Scheme {
+        constraints: Vec::new(),
+        ty: Ty::Unit,
     }
 }
 
@@ -3185,7 +3393,25 @@ impl<'a> TypeEngine<'a> {
                             segs.join(".")
                         ),
                     ));
+                    return self.fresh_meta();
                 }
+                if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
+                    let scheme = stdlib_scheme(spec.signature, self.env);
+                    let inst = self.instantiate_scheme(&scheme, span);
+                    if let Ty::Eff(eff, inner) = inst {
+                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(span, err);
+                        }
+                        return *inner;
+                    }
+                    return inst;
+                }
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02102"),
+                    span_for(self.file, self.source, span),
+                    format!("unbound qualified symbol `{}`", segs.join(".")),
+                ));
                 self.fresh_meta()
             }
             Expr::Con(name) => {
@@ -5286,6 +5512,25 @@ fn check_module_with_env(
     let mut kc = KindChecker::new();
     let mut defined_types_here = BTreeSet::new();
     let mut defined_classes_here = BTreeSet::new();
+
+    for decl in &module.decls {
+        if let Decl::Import {
+            target: ImportTarget::ModulePath(segs),
+            ..
+        } = &decl.node
+            && segs.first().is_some_and(|s| s == "std")
+        {
+            if segs.len() < 2 || !crate::stdlib::is_std_module(&segs[1..]) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E03006"),
+                    span_for(file, source, decl.span),
+                    format!("unresolved standard library module `{}`", segs.join("::")),
+                ));
+            } else {
+                env.load_std_module_imports(&segs[1..].join("."));
+            }
+        }
+    }
 
     // Pre-register `data` and `type` names + kinds so recursive/mutually recursive types resolve cleanly
     let mut seen_local_types = BTreeSet::new();
