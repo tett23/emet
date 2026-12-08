@@ -23,7 +23,6 @@
 
 ### 形式検証（Lean 4 および TLA+）
 
-- **PR 時形式検証ゲート、夜間定期検証、および自動 Issue 起票（未実装）**：[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、`lean-toolchain`、`formal/TestScheduler.cfg`、および `.github/workflows/formal.yml` を実装する。
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
 - **TLA+ または Lean 4 によるマルチスレッド動作保証の完全証明**：並列テストスケジューラの TLA+ 仕様（`formal/TestScheduler.tla`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）をもとに、生成コードと並列ランタイム全体のデータ競合および決定性をモデル検査と証明で検証する。
 

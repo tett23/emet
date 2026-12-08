@@ -107,6 +107,8 @@
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
 - **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）と、並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
+`lean-toolchain`（`leanprover/lean4:v4.7.0`）および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
+夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
 
 ## 診断コードと CLI
 
@@ -172,4 +174,4 @@
 - [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted-pending`）
 - [ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)（`accepted-pending`）
 - [ADR 0014: テストランナー実タイムアウトと状態機械検証強化、CI ツールチェーン固定、および並列形式仕様拡張](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)（`accepted-pending`）
-- [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted-pending`）
+- [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted`）

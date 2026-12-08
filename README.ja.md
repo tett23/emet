@@ -24,7 +24,7 @@ README.ja.md はその日本語訳である。
 - [形式検証対象モデルの境界と実装対応](docs/research/formal-verification-models.md)
 
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON デコーダに加え、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
-また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla`）を定義している。
+また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
 ## 概要
 
@@ -69,7 +69,7 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、および `cargo test --locked --all-targets`）と [Docs ワークフロー](.github/workflows/docs.yml) を実行する。
+CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、および `cargo test --locked --all-targets`）、[Docs ワークフロー](.github/workflows/docs.yml)、および [Formal ワークフロー](.github/workflows/formal.yml)（文書限定でないプルリクエストと夜間スケジュールでの Lean 4 証明検査および TLC モデル検査）を実行する。
 変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する構成としている。
 
 全テストスイートは次のコマンドで実行できる。

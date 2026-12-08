@@ -6,11 +6,13 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-  Tests,      \* Finite sequence/order of TestIds (1..N)
+  Tests,      \* Finite set of TestIds
   Workers,    \* Set of worker thread IDs
-  EmaWeight   \* Function mapping each test ID to estimated duration_us
+  EmaWeight,  \* Function mapping each test ID to estimated duration_us
+  Durations   \* Finite set of observed test durations (Nat)
 
 ASSUME Cardinality(Workers) >= 1
+ASSUME Durations \subseteq Nat /\ Durations # {}
 
 VARIABLES
   pending,    \* Sequence of queued tests ordered by descending EmaWeight (LPT)
@@ -25,8 +27,14 @@ TypeInvariant ==
   /\ \A t \in Tests   : results[t] \in {"none", "pass", "fail"}
   /\ \A t \in Tests   : timings[t] \in Nat
 
+LptOrders ==
+  { s \in [1..Cardinality(Tests) -> Tests] :
+      /\ \A t \in Tests : \E i \in 1..Cardinality(Tests) : s[i] = t
+      /\ \A i, j \in 1..Cardinality(Tests) : i < j => EmaWeight[s[i]] >= EmaWeight[s[j]]
+  }
+
 Init ==
-  /\ pending = Tests
+  /\ pending \in LptOrders
   /\ running = [w \in Workers |-> "idle"]
   /\ results = [t \in Tests |-> "none"]
   /\ timings = [t \in Tests |-> EmaWeight[t]]
@@ -42,22 +50,26 @@ Dispatch(w) ==
 Finish(w, outcome, dur) ==
   /\ running[w] # "idle"
   /\ outcome \in {"pass", "fail"}
-  /\ dur \in Nat
+  /\ dur \in Durations
   /\ LET tid == running[w]
      IN /\ results' = [results EXCEPT ![tid] = outcome]
         /\ timings' = [timings EXCEPT ![tid] = (timings[tid] + dur) \div 2]
         /\ running' = [running EXCEPT ![w] = "idle"]
         /\ UNCHANGED pending
 
-Next ==
-  \E w \in Workers :
-    Dispatch(w) \/ (\E o \in {"pass", "fail"}, d \in Nat : Finish(w, o, d))
-
-Spec == Init /\ [][Next]_vars
-
 (* Safety: Every test finishes without duplication or loss once queue & workers drain. *)
 AllDone ==
   (Len(pending) = 0 /\ \A w \in Workers : running[w] = "idle")
+
+Done ==
+  AllDone /\ UNCHANGED vars
+
+Next ==
+  \/ \E w \in Workers :
+       Dispatch(w) \/ (\E o \in {"pass", "fail"}, d \in Durations : Finish(w, o, d))
+  \/ Done
+
+Spec == Init /\ [][Next]_vars
 
 NoLostTests ==
   AllDone => (\A t \in Tests : results[t] # "none")
@@ -66,5 +78,10 @@ NoLostTests ==
    independent of worker count or execution interleaving. *)
 DeterministicResults ==
   AllDone => (\A t \in Tests : results[t] \in {"pass", "fail"})
+
+ModelTests == {"t1", "t2", "t3"}
+ModelWorkers == {"w1", "w2"}
+ModelEmaWeight == [t \in ModelTests |-> CASE t = "t1" -> 30 [] t = "t2" -> 20 [] OTHER -> 10]
+ModelDurations == {2, 10}
 
 =============================================================================
