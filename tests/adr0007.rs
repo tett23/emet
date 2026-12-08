@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -380,8 +380,7 @@ fn adr0007_i3_dns_resolver_falls_back_to_tcp_on_tc_flag() {
         "nameserver {}\noptions ndots:1 timeout:2 attempts:2\n",
         tcp_addr
     );
-    let mut cfg = DnsConfig::parse_resolv_conf(&resolv);
-    cfg.single_request = true;
+    let cfg = DnsConfig::parse_resolv_conf(&resolv);
     let resolver = DnsResolver::with_config(cfg, HostsTable::default());
 
     let msg = resolver
@@ -1099,6 +1098,55 @@ fn adr0007_a2_direct_syscall_os_boundary_and_dns_tests_pass() {
         resolver.resolve("db.internal").expect("resolve from hosts"),
         vec![IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))]
     );
+
+    // Real concurrent A + AAAA socket resolution (`single_request = false`).
+    let par_udp = UdpSocket::bind("127.0.0.1:0").expect("bind mock parallel UDP DNS");
+    let par_addr = par_udp.local_addr().expect("par local addr");
+    par_udp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set par timeout");
+    let par_handle = thread::spawn(move || {
+        let mut pending = Vec::new();
+        for _ in 0..2 {
+            let mut buf = [0u8; MAX_DNS_PACKET_SIZE];
+            let (n, peer) = par_udp.recv_from(&mut buf).expect("recv parallel A/AAAA");
+            pending.push((buf[..n].to_vec(), peer));
+        }
+        for (qbuf, peer) in pending {
+            let qmsg = decode_message(&qbuf).expect("decode query");
+            let resp = match qmsg.questions[0].qtype {
+                1 => build_mock_dns_response(&qbuf, false, &[(1, vec![93, 184, 216, 34])]),
+                28 => build_mock_dns_response(
+                    &qbuf,
+                    false,
+                    &[(
+                        28,
+                        Ipv6Addr::new(
+                            0x2606, 0x2800, 0x0220, 0x0001, 0x0248, 0x1893, 0x25c8, 0x1946,
+                        )
+                        .octets()
+                        .to_vec(),
+                    )],
+                ),
+                _ => build_mock_dns_response(&qbuf, false, &[]),
+            };
+            par_udp.send_to(&resp, peer).expect("send parallel resp");
+        }
+    });
+    let mut par_cfg = DnsConfig::parse_resolv_conf(&format!(
+        "nameserver {par_addr}\noptions timeout:2 attempts:1\n"
+    ));
+    par_cfg.search.clear();
+    assert!(!par_cfg.single_request);
+    let par_resolver = DnsResolver::with_config(par_cfg, HostsTable::default());
+    let resolved_dual = par_resolver
+        .resolve("dual.adr0007.local")
+        .expect("parallel A + AAAA resolution");
+    par_handle.join().expect("par handle join");
+    assert!(resolved_dual.contains(&IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    assert!(resolved_dual.contains(&IpAddr::V6(Ipv6Addr::new(
+        0x2606, 0x2800, 0x0220, 0x0001, 0x0248, 0x1893, 0x25c8, 0x1946
+    ))));
 }
 
 #[test]

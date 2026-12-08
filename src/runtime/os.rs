@@ -471,6 +471,7 @@ pub mod linux {
         pub const SYS_WAIT4: usize = 61;
         pub const SYS_FCNTL: usize = 72;
         pub const SYS_GETCWD: usize = 79;
+        pub const SYS_UNAME: usize = 63;
         pub const SYS_GETTIMEOFDAY: usize = 96;
         pub const SYS_GETDENTS64: usize = 217;
         pub const SYS_CLOCK_GETTIME: usize = 228;
@@ -502,6 +503,7 @@ pub mod linux {
         pub const SYS_EXIT_GROUP: usize = 94;
         pub const SYS_NANOSLEEP: usize = 101;
         pub const SYS_CLOCK_GETTIME: usize = 113;
+        pub const SYS_UNAME: usize = 160;
         pub const SYS_GETTIMEOFDAY: usize = 169;
         pub const SYS_GETPID: usize = 172;
         pub const SYS_SOCKET: usize = 198;
@@ -1736,20 +1738,88 @@ pub mod linux {
         packet: &[u8],
         resp_buf: &mut [u8],
     ) -> Result<usize, OsError> {
+        udp_exchange_validated(ns, timeout, packet, resp_buf, |_| true)
+    }
+
+    /// Sends a UDP packet and loops receiving responses until `accept` returns `true`
+    /// or `timeout` elapses, discarding mismatched/spoofed datagrams.
+    pub fn udp_exchange_validated<F>(
+        ns: SocketAddr,
+        timeout: Duration,
+        packet: &[u8],
+        resp_buf: &mut [u8],
+        mut accept: F,
+    ) -> Result<usize, OsError>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
         let domain = match ns.ip() {
             IpAddr::V4(_) => AF_INET,
             IpAddr::V6(_) => AF_INET6,
         };
         let fd = socket(domain, SOCK_DGRAM | SOCK_CLOEXEC, 0)?;
         let _guard = OwnedFd(fd);
-        set_sock_timeout(fd, SO_RCVTIMEO, timeout)?;
         set_sock_timeout(fd, SO_SNDTIMEO, timeout)?;
         connect_sockaddr(fd, ns)?;
         let sent = sendto(fd, packet, 0, 0, 0)?;
         if sent != packet.len() {
             return Err(OsError { errno: super::EIO });
         }
-        recvfrom(fd, resp_buf, 0, 0, 0)
+
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let start_ns = clock_gettime_monotonic()?;
+        let deadline_ns = start_ns.saturating_add(timeout_ns);
+        loop {
+            let now_ns = clock_gettime_monotonic()?;
+            if now_ns >= deadline_ns {
+                return Err(OsError { errno: ETIMEDOUT });
+            }
+            let rem_ns = deadline_ns - now_ns;
+            let rem_ms = i32::try_from(rem_ns.div_ceil(1_000_000))
+                .unwrap_or(i32::MAX)
+                .max(1);
+            let mut pfd = [PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            }];
+            let ready = poll(&mut pfd, rem_ms)?;
+            if ready == 0 {
+                return Err(OsError { errno: ETIMEDOUT });
+            }
+            set_sock_timeout(fd, SO_RCVTIMEO, Duration::from_nanos(rem_ns))?;
+            match recvfrom(fd, resp_buf, 0, 0, 0) {
+                Ok(n) => {
+                    if accept(&resp_buf[..n]) {
+                        return Ok(n);
+                    }
+                }
+                Err(e) if e.errno == super::EAGAIN => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Reads the local hostname via `SYS_UNAME` (`nodename`), falling back to `/proc/sys/kernel/hostname`.
+    pub fn hostname() -> Option<String> {
+        let mut uts = [0u8; 390];
+        if unsafe { syscall6(nr::SYS_UNAME, uts.as_mut_ptr() as usize, 0, 0, 0, 0, 0) }.is_ok() {
+            let nodename = &uts[65..130];
+            let nul = nodename
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(nodename.len());
+            if let Ok(s) = core::str::from_utf8(&nodename[..nul]) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        read_to_string(Path::new("/proc/sys/kernel/hostname"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
     }
 
     /// Connects a TCP socket with `timeout`, sends a 2-byte length-prefixed DNS query,
@@ -1854,6 +1924,7 @@ pub mod darwin {
         fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
         fn arc4random_buf(buf: *mut u8, nbytes: usize);
         fn nanosleep(rqtp: *const Timespec, rmtp: *mut Timespec) -> i32;
+        fn gethostname(name: *mut u8, namelen: usize) -> i32;
         fn __error() -> *mut i32;
     }
 
@@ -1979,6 +2050,19 @@ pub mod darwin {
                 return Err(OsError { errno: e });
             }
         }
+    }
+
+    pub fn hostname() -> Option<String> {
+        let mut buf = [0u8; 256];
+        if unsafe { gethostname(buf.as_mut_ptr(), buf.len()) } != 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        core::str::from_utf8(&buf[..nul])
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 }
 
@@ -2175,5 +2259,18 @@ pub fn sleep_ms(ms: u64) -> Result<(), OsError> {
     #[cfg(target_os = "macos")]
     {
         darwin::sleep_ms(ms)
+    }
+}
+
+/// Returns the system hostname, if available.
+#[must_use]
+pub fn hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::hostname()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin::hostname()
     }
 }
