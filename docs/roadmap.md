@@ -23,6 +23,11 @@
 - **スコープ解決リンタの完全化（未実装）**：[ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md) に基づき、共通レキシカルスコープ解決、`E07101` および `E07102` の厳密化、未使用プライベート最上位宣言 `E07103`、ならびに `emet.toml` プロジェクト横断 lint を実装する。
 - **LSP の全機能実装とワークスペース統合（未実装）**：[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md) に基づき、UTF-16 位置変換と `formal/LspUtf16.lean`、増分同期、セマンティックトークン、階層アウトライン、補完、コード整形連携、局所型ホバー、定義と型定義、参照検索、スコープ対応リネーム、および `E07102` コードアクションを実装する。
 
+### 対話環境、ランタイム効果、および内蔵ビルド
+
+- **REPL の対話支援と欠落ホストエフェクト実装（未実装）**：[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md) に基づき、REPL の `--import-root` 解決、シグネチャ付き複数行宣言の空行確定、Tab 補完、`--allow-effect`、ならびに `RuntimeHostHandler` の `Console.readLine` および `Exit.exitWith` を実装する。
+- **内蔵ビルド経路のパッケージ統合とターゲット境界明確化（未実装）**：[ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md) に基づき、内蔵 `--emit wasm` への `emet.toml` 統合（`build_package_wasm`）、`wasm32-wasip1` の flavor 分岐、ならびに外部ドライバなしの内蔵ネイティブターゲットおよび `wasm32-wasip2` 拒否境界を実装する。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

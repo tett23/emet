@@ -1,6 +1,6 @@
 # ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md","docs/adr/0015-ci-formal-verification-and-nightly-issues.md","docs/adr/0016-emit-binary-mcore-ir.md","docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md","docs/adr/0019-lossless-cst-formatter-and-layout-completion.md","docs/adr/0020-scope-resolved-linter-and-package-analysis.md","docs/adr/0021-lsp-full-features-workspace-and-utf16.md"],"kind":"supplement","note":"CIツールチェーン固定、夜間形式検証自動化、バイナリmcore-ir生成、peg-hs rc8 CBOR連携、およびformatterとlinterとLSPの完全化を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md","docs/adr/0015-ci-formal-verification-and-nightly-issues.md","docs/adr/0016-emit-binary-mcore-ir.md","docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md","docs/adr/0019-lossless-cst-formatter-and-layout-completion.md","docs/adr/0020-scope-resolved-linter-and-package-analysis.md","docs/adr/0021-lsp-full-features-workspace-and-utf16.md","docs/adr/0022-repl-completion-imports-and-missing-host-effects.md","docs/adr/0023-builtin-package-wasm-build-and-target-boundaries.md"],"kind":"supplement","note":"CIツールチェーン固定、夜間形式検証自動化、バイナリmcore-ir生成、peg-hs rc8 CBOR連携、formatterとlinterとLSPとREPLの完全化、および内蔵ビルド経路境界を追加"}]
 
 ## 文脈
 
