@@ -18,6 +18,7 @@ README.ja.md はその日本語訳である。
 - [tett23/mimoid における Emet 拡張仕様とバックエンド要件の抽出](docs/research/mimoid-emet-extensions-and-backend.md)
 - [Emet 言語仕様の提案](docs/research/language-specification-proposal.md)
 - [emet CLI 仕様の提案](docs/research/cli-specification-proposal.md)
+- [標準ライブラリの仕様調査（Haskell 準拠 API と Go 準拠の libc 非依存および OpenSSL 非依存基盤）](docs/research/standard-library-specification.md)
 
 CST と AST の取得には [tett23/peg-hs](https://github.com/tett23/peg-hs) を用いる予定であり、現在 rc7 のリリース準備中で、rc7 が CST と AST の JSON 出力に対応した後に接続する。
 また、Lean 4 によるコンパイラ停止性とマルチスレッド動作保証の証明もロードマップに加えている。
@@ -32,7 +33,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 - **字下げに依存しない構文**：オフサイドルールやセミコロンを持たず、改行によって宣言、`where` の束縛、および `case` の分岐を区切る。
 - **静的型検査と Hindley-Milner 型推論**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、将来の型クラス追加に向けた余地を持つ。
 - **正格評価と遅延 `where` 束縛**：関数の引数を左から右へ正格に評価し、引数なしの `where` 束縛は初回参照時に一度だけ評価して循環を検出する。
-- **Koka 風のエフェクト行**：外部への要求や副作用を関数型の矢印の上で追跡する。
+- **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印のシグネチャに表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
 - **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
 
 ## 予定している CLI

@@ -18,8 +18,9 @@ Design decisions will be recorded as ADRs (Architecture Decision Records) under 
 - [Emet extensions and compiler backend requirements extracted from tett23/mimoid](docs/research/mimoid-emet-extensions-and-backend.md) (in Japanese)
 - [Language specification proposal for emet](docs/research/language-specification-proposal.md) (in Japanese)
 - [CLI specification proposal for emet](docs/research/cli-specification-proposal.md) (in Japanese)
+- [Standard library specification survey (Haskell-style API with Go-style libc-free and OpenSSL-free runtime)](docs/research/standard-library-specification.md) (in Japanese)
 
-CST and AST extraction is planned to use [tett23/peg-hs](https://github.com/tett23/peg-hs) once its rc7 release supports JSON output for CST and AST.
+CST and AST extraction is planned to use [tett23/peg-hs](https://github.com/tett23/peg-hs), which is currently preparing its rc7 release, once rc7 supports JSON output for CST and AST.
 Formal verification in Lean 4 for compiler termination and multithreaded execution safety is also planned on the roadmap.
 
 ## Overview
@@ -32,7 +33,7 @@ Key characteristics inherited from the initial Emet specification include:
 - **Layout-independent syntax**: separates declarations, `where` bindings, and `case` branches by newlines without indentation rules or semicolons.
 - **Static typing and Hindley-Milner inference**: requires top-level type signatures while inferring local bindings, with room reserved for future type classes.
 - **Strict evaluation with lazy `where` bindings**: evaluates function arguments eagerly from left to right and memoizes zero-argument `where` bindings on demand with cycle detection.
-- **Koka-style effect rows**: tracks side effects and external requirements in function arrow signatures.
+- **Koka-style algebraic effects**: tracks side effects in function arrow signatures without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
 - **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically and guarantees mutual tail-call optimization without loop statements.
 
 ## Planned CLI

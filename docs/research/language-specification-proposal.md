@@ -38,7 +38,7 @@
 - **ファイル単位**: 1 ファイル 1 モジュールとし、`module` 宣言を書かない。文字コードは UTF-8（BOM なし）、改行コードは LF のみとする。
 - **識別子とコメント**: コメントは `--` から行末までとする。小文字または `_` で始まる識別子は値、関数、型変数、およびエフェクト変数を表し、大文字で始まる識別子は型とコンストラクタを表す。一文字の `_` はワイルドカードパターンとする。
 - **予約語**:
-  - 構文キーワード: `pub`, `data`, `type`, `import`, `where`, `case`, `of`, `otherwise`, `class`, `instance`, `deriving`, `default`, `effect`, `perform`, `handle`, `with`, `resume`, `return`, `assume`, `in`（`assume ... in` を採用する場合）。
+  - 構文キーワード: `pub`, `data`, `type`, `import`, `where`, `case`, `of`, `otherwise`, `class`, `instance`, `deriving`, `default`, `effect`, `perform`, `handle`, `with`, `resume`, `assume`, `in`（`assume ... in` を採用する場合）。なお、`handle ... with { return x -> ... }` の `return` は `Monad` クラス等のメソッド名 `return` と衝突し得るため、文脈キーワードとするか `Monad` では `pure` のみを用いるかを ADR で決める。
   - 非採用の予約語（診断対象）: `as`, `if`, `then`, `else`, `for`, `while`, `let`, `lazy`（加えて `assume ... in` を採らない場合は `in` も含める）。誤用時に専用の診断を出し、使えない構文であることを知らせる。
   - Golem 固有の `.gm` 向け公開語 `inline`, `block`, `filter`, `fn` は予約語から外すか、移行期のみ警告対象とするかを ADR で決める。
 - **改行区切り**: `( )`、`[ ]`、レコードの `{ }`、および要求やエフェクトの `< >` の内部と、継続を示す行末トークン（二項演算子、`=`、`->`、`=>`、`::`、`,`、`?`、`:`）の後の改行は空白とする。また、行頭側のトークン（`|`、`-` を除く二項演算子、`?`、`:`、`where`、`->`、`=>`）の前の改行は、後ろの字句に一致する場合に空白として読む。それ以外の改行は項目の区切り `SepNl` とする。
@@ -98,12 +98,13 @@ Golem 版の `Nat <: Int <: Rat` 暗黙拡大と、`mimoid` の 63 ビット Sma
 
 ## エフェクトシステム（Koka 風行多相と Algebraic Effect）
 
-Golem 版の要求行 `<...|e>` と `mimoid` のユーザー定義 Algebraic Effect（`effect`, `perform`, `handle`, `resume`）を単一の型システムに統合する。
+Emet では Haskell の `IO` モナドおよび `unsafePerformIO` を廃止し、すべての外部作用と制御効果を Algebraic Effect に統一する。
+Golem 版の仕様と同様に、エフェクトの型は関数シグネチャの矢印に明示的に現れ、対応するハンドラ（`handle ... with`、またはホスト環境が提供する組み込みハンドラ）が定義されていないエフェクトが残る場合はコンパイル時エラーとする。
 
-- **統一的なエフェクト表現**: 関数の矢印 `A -> <E1, E2|e> B` の山括弧内に、ユーザー定義エフェクト（例：`State Int`、`Choice`）と処理系が提供するホスト効果（例：`File`、`Console` 等）を同列に並べる。
+- **統一的なエフェクト表現**: 関数の矢印 `A -> <E1, E2|e> B` の山括弧内に、ユーザー定義エフェクト（例：`State Int`、`Choice`）と処理系が提供するホスト効果（例：`File`、`Net`、`Console` 等）を同列に並べる。
 - **宣言と操作**: `effect Name params* { op :: ArgTy -> RetTy ... }` でエフェクトと操作を宣言し、`perform Name.op arg...`（一意なら `perform op arg...`）で発行する。
-- **ハンドラと純粋性の回復**: `handle expr with { return x -> ... ; op pat... -> ... }` によってエフェクトを捕捉し、捕捉されたエフェクトは外側の型シグネチャのエフェクト行から除去される（Effect Masking）。
-- **ホスト効果の隔離**: `File.read` や標準入出力などの外部 I/O 効果は、処理系固有の組み込みエフェクトとして定義し、ユーザーコードの `handle` では捕捉および偽装できない（トップレベルのエントリポイントやホストランタイムが処理する）規則とする（`tett23/mimoid` `docs/research/backend-specification-draft.md:152` 準拠）。
+- **ハンドラとコンパイル時検査**: `handle expr with { return x -> ... ; op pat... -> ... }` によってエフェクトを捕捉し、捕捉されたエフェクトは外側の型シグネチャのエフェクト行から除去される（Effect Masking）。対応するハンドラが定義されていないエフェクトを含む関数やエントリポイントは、未処理エフェクトとしてコンパイル時エラーにする。
+- **ホスト効果の隔離**: `File.read` や標準入出力、ネットワークなどの外部 I/O 効果は処理系固有の組み込みエフェクトとして定義し、ユーザーコードの `handle` では偽装できない（ランタイムのエントリポイントでのみ標準ハンドラを提供する、またはテスト用差し替え方針を ADR で明示的に定める）規則とする（`tett23/mimoid` `docs/research/backend-specification-draft.md:152` 準拠）。
 - **コンパイル最適化**: `mimoid` 仕様案に従い、ハンドラは `resume` の使い方に従って `TailResumptive`（継続なし直接化）、`Abortive`（直和型早期脱出）、および `GeneralCont`（CPS 限定継続）へ分類低下する。
 
 ただし、`mimoid` の `grammar/Emet.hpeg:493` の `Handle` 規則では、複数の `return` 節が書かれた場合に先頭以外を黙って捨てているため、正式仕様では `return` 節は多くても 1 つ（超過時は構文または検査エラー）とすべきである。
@@ -119,7 +120,8 @@ Golem 版の要求行 `<...|e>` と `mimoid` のユーザー定義 Algebraic Eff
 
 ## 標準ライブラリと拡張構文の整理
 
-Golem の組み込みモジュールのうち、汎用的な `List`、`String`、`Symbol`、および基本入出力（`File` 等）をコア標準ライブラリとして継承する。
+Golem の組み込みモジュールのうち、汎用的な `List`、`String`、`Symbol`、および基本入出力（`File` 等）を出発点とし、標準ライブラリの全体設計は Haskell 標準ライブラリ（GHC `base` 群）に準拠する（詳細は [standard-library-specification.md](standard-library-specification.md)）。
+また、下位の OS 境界、DNS、暗号、TLS、および証明書検証は、Go 標準ライブラリの libc 非依存および OpenSSL 非依存の実装方針とテストをもとに Rust で自前実装する。
 一方で、`Inline.*`、`Block.*`、`Layout.*`、`Host` および `extensions/` 内の組版専用関数は本言語の標準仕様には含めず、必要に応じて外部パッケージまたはホスト連携の例として扱う。
 
 また、型クラスの導入により、Golem 版で「型クラスがないために組み込み型専用になっていた操作」（`List.sort`、`List.elem`、汎用的な `show` 相当の文字列変換など、`tett23/golem ADR 0160:210`）を多相な標準ライブラリ関数として開放できる。
