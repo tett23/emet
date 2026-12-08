@@ -86,6 +86,44 @@ impl ModuleId {
             && self.segments.len() <= other.segments.len()
             && other.segments.starts_with(&self.segments)
     }
+
+    /// Resolves a `::`-delimited import path relative to `self` and `declared_deps`.
+    #[must_use]
+    pub fn resolve_import(
+        &self,
+        segments: &[String],
+        declared_deps: &BTreeSet<String>,
+    ) -> Option<Self> {
+        let (first, rest) = segments.split_first()?;
+        match first.as_str() {
+            "package" => Some(Self::new(self.package.clone(), rest.to_vec())),
+            "self" => {
+                let mut segs = self.segments.clone();
+                segs.extend(rest.iter().cloned());
+                Some(Self::new(self.package.clone(), segs))
+            }
+            "super" => {
+                let mut segs = self.segments.clone();
+                let mut idx = 0usize;
+                while idx < segments.len() && segments[idx] == "super" {
+                    segs.pop()?;
+                    idx += 1;
+                }
+                segs.extend(segments[idx..].iter().cloned());
+                Some(Self::new(self.package.clone(), segs))
+            }
+            "std" => Some(Self::new(PackageOrigin::Std, rest.to_vec())),
+            other if declared_deps.contains(other) => Some(Self::new(
+                PackageOrigin::Dependency(other.to_owned()),
+                rest.to_vec(),
+            )),
+            _ => {
+                let mut segs = self.segments.clone();
+                segs.extend(segments.iter().cloned());
+                Some(Self::new(self.package.clone(), segs))
+            }
+        }
+    }
 }
 
 impl fmt::Display for ModuleId {

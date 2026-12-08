@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
-use crate::module::{ModuleId, resolve_project_from_dir};
+use crate::module::{ModuleId, ProjectResolution, resolve_project_from_dir};
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
 use crate::syntax::{
@@ -5530,17 +5530,35 @@ pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut Di
     check_all_patterns_with_context(file, source, module, &ctx, bag);
 }
 
+/// Output of resolving and checking all modules in an `emet.toml` project.
+pub(crate) struct ProjectCheckOutput {
+    pub resolution: ProjectResolution,
+    pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
+    pub bag: DiagnosticBag,
+}
+
 /// Resolves and checks all modules in an `emet.toml` project directory,
 /// including cross-module HKT type classes, instances, and orphan detection (`E02113`).
 #[must_use]
 pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
+    check_project_modules(dir).bag
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project directory, returning
+/// both the diagnostic bag and the parsed module map for downstream lint/analysis passes.
+pub(crate) fn check_project_modules(dir: &Path) -> ProjectCheckOutput {
     let res = resolve_project_from_dir(dir);
     let mut bag = res.diagnostics.clone();
-    let Some(order) = res.topological_order else {
-        return bag;
+    let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
+    let Some(order) = res.topological_order.clone() else {
+        return ProjectCheckOutput {
+            resolution: res,
+            parsed,
+            bag,
+        };
     };
 
-    let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
+    let declared_deps: BTreeSet<String> = res.manifest.dependencies.keys().cloned().collect();
     let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
 
     for mod_id in &order {
@@ -5552,7 +5570,10 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
         let Some(src) = res.sources.get(&file_label) else {
             continue;
         };
-        if let Some(m) = parse_module(&file_label, src, &mut bag) {
+        let mut parse_bag = DiagnosticBag::new();
+        let parsed_mod = parse_module(&file_label, src, &mut parse_bag);
+        bag.extend_bag(parse_bag);
+        if let Some(m) = parsed_mod {
             parsed.insert(mod_id.clone(), (file_label, src.to_owned(), m));
         }
     }
@@ -5567,7 +5588,7 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
                 target: ImportTarget::ModulePath(segs),
                 ..
             } = &decl.node
-                && let Some(dep_id) = resolve_import_segs(mod_id, segs)
+                && let Some(dep_id) = mod_id.resolve_import(segs, &declared_deps)
                 && let (Some(dep_env), Some((_, _, dep_mod))) =
                     (mod_envs.get(&dep_id), parsed.get(&dep_id))
             {
@@ -5603,7 +5624,11 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
         mod_envs.insert(mod_id.clone(), env);
     }
 
-    bag
+    ProjectCheckOutput {
+        resolution: res,
+        parsed,
+        bag,
+    }
 }
 
 fn module_id_file_label(id: &ModuleId) -> String {
@@ -5611,14 +5636,6 @@ fn module_id_file_label(id: &ModuleId) -> String {
         "src/main.emet".to_owned()
     } else {
         format!("src/{}.emet", id.segments.join("/"))
-    }
-}
-
-fn resolve_import_segs(current: &ModuleId, segs: &[String]) -> Option<ModuleId> {
-    if segs.first().is_some_and(|s| s == "package") {
-        Some(ModuleId::new(current.package.clone(), segs[1..].to_vec()))
-    } else {
-        Some(ModuleId::new(current.package.clone(), segs.to_vec()))
     }
 }
 

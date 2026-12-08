@@ -1,6 +1,6 @@
 # ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

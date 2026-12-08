@@ -144,11 +144,19 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 | `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | バイナリ履歴最適化（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、補完、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
-| `emet lint` | 静的解析を行い診断を報告する | `--deny warnings` で警告時も終了コード 1（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md)） |
 | `emet fmt` | ソースを損失なく整形し `--check` で差分を検査する | `SepNl`/`Nl` に基づく 2 スペース字下げ、冪等性（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
 | `emet lsp` | Language Server Protocol サーバーを起動する | `--stdio` JSON-RPC 2.0、`parsedPrefix` 部分復旧（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
 | `emet explain [<CODE>...]` | 診断コードの一覧または詳細解説を表示する | 引数なし一覧、重複排除、未知および不正コード時終了コード 2（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)） |
 | `emet help [<SUBCOMMAND>]` | 全体または個別サブコマンドのヘルプを表示する | `emet --help` および `emet <subcommand> --help` と同価（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+
+### 静的リンタ規則とパッケージ横断検査
+
+`emet lint` は、`src/scope.rs` のレキシカルスコープ解決器（`resolve_module_scope`）を用いて、シャドーイングを含む局所束縛とモジュール間の公開シンボル参照を厳密に追跡する（[ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md)）。
+未使用 `import` 警告（`E07101`）は `Prelude` を除外し、対象モジュールからの非修飾参照または修飾参照が 1 件も解決されない場合にだけ報告する。
+未使用パターンおよび仮引数警告（`E07102`）は `_` 始まりを除外し、レキシカルな束縛 `BinderId` 単位で参照が 0 件の束縛だけを報告する。
+未使用プライベート最上位宣言警告（`E07103`）は `pub` および限定公開、`main`、ならびに `test_tree_binding_names` に含まれるテスト宣言を除外し、他宣言から参照されない関数、データ型（構築子とフィールドを含む）、型別名、型クラス、およびエフェクトへ報告する。
+引数省略（`.`）またはディレクトリ指定時に `emet.toml` を検出した場合はプロジェクト全体をトポロジカル順に型検査およびリンタ検査し、`E02113`、`E03001`、`E03002`、`E02109`、および `E07100` から `E07103` を決定論的順で報告する。
 
 ## 標準ライブラリと独立ランタイム基盤
 
@@ -202,7 +210,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)（`superseded`）
 - [ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)（`accepted`）
 - [ADR 0019: ロスレス CST フォーマッタの完全化と構造改行およびレイアウト整合](adr/0019-lossless-cst-formatter-and-layout-completion.md)（`accepted-pending`）
-- [ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化](adr/0020-scope-resolved-linter-and-package-analysis.md)（`accepted-pending`）
+- [ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化](adr/0020-scope-resolved-linter-and-package-analysis.md)（`accepted`）
 - [ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合](adr/0021-lsp-full-features-workspace-and-utf16.md)（`accepted-pending`）
 - [ADR 0022: REPL の対話支援完成と欠落ホストエフェクト実装](adr/0022-repl-completion-imports-and-missing-host-effects.md)（`accepted-pending`）
 - [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`accepted`）
