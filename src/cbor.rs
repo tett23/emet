@@ -1,0 +1,302 @@
+//! Pure-Rust RFC 8949 Section 4.1 preferred-serialization CBOR decoder
+//! for the `tett23/peg-hs` rc8 subset (`tett23/peg-hs ADR 0107`).
+//!
+//! Accepts only:
+//! - Major type 0 (`u64` unsigned integers)
+//! - Major type 1 (`-1 - n`, checked to fit `i64`)
+//! - Major type 3 (definite-length valid UTF-8 text strings)
+//! - Major type 4 (definite-length arrays)
+//! - Major type 5 (definite-length maps with UTF-8 text keys, preserving member order)
+//! - Simple values `0xf4` (`false`), `0xf5` (`true`), and `0xf6` (`null`)
+//!
+//! Strictly rejects non-shortest encodings, indefinite lengths, byte strings,
+//! tags, floats, other simple values, reserved additional info, non-string
+//! map keys, invalid UTF-8, truncated EOF, trailing bytes, and nesting deeper
+//! than `max_depth`.
+
+use std::fmt;
+
+use crate::json::JsonValue;
+
+/// Default maximum nesting depth for CBOR arrays and maps, matching `DEFAULT_MAX_JSON_DEPTH`.
+pub const DEFAULT_MAX_CBOR_DEPTH: usize = 256;
+
+/// Error returned when decoding an RFC 8949 CBOR payload fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CborError {
+    pub offset: usize,
+    pub message: String,
+}
+
+impl fmt::Display for CborError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (byte {})", self.message, self.offset)
+    }
+}
+
+impl std::error::Error for CborError {}
+
+/// Decodes a single RFC 8949 CBOR data item using [`DEFAULT_MAX_CBOR_DEPTH`].
+pub fn parse_cbor(bytes: &[u8]) -> Result<JsonValue, CborError> {
+    parse_cbor_with_depth(bytes, DEFAULT_MAX_CBOR_DEPTH)
+}
+
+/// Decodes a single RFC 8949 CBOR data item enforcing nesting limit `max_depth`.
+pub fn parse_cbor_with_depth(bytes: &[u8], max_depth: usize) -> Result<JsonValue, CborError> {
+    let mut decoder = CborDecoder {
+        bytes,
+        pos: 0,
+        max_depth,
+    };
+    let val = decoder.parse_item(0)?;
+    if decoder.pos < decoder.bytes.len() {
+        return Err(decoder.err_here("unexpected trailing bytes after CBOR data item"));
+    }
+    Ok(val)
+}
+
+struct CborDecoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    max_depth: usize,
+}
+
+impl<'a> CborDecoder<'a> {
+    fn err_at(&self, offset: usize, message: impl Into<String>) -> CborError {
+        CborError {
+            offset: offset.min(self.bytes.len()),
+            message: message.into(),
+        }
+    }
+
+    fn err_here(&self, message: impl Into<String>) -> CborError {
+        self.err_at(self.pos, message)
+    }
+
+    fn read_byte(&mut self) -> Result<u8, CborError> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(self.err_here("unexpected end of CBOR input"));
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_exact<const N: usize>(&mut self, start: usize) -> Result<[u8; N], CborError> {
+        let end = self.pos.saturating_add(N);
+        let Some(slice) = self.bytes.get(self.pos..end) else {
+            return Err(self.err_at(start, "unexpected end of CBOR input"));
+        };
+        self.pos = end;
+        let mut buf = [0u8; N];
+        buf.copy_from_slice(slice);
+        Ok(buf)
+    }
+
+    fn read_uint_arg(&mut self, start: usize, info: u8) -> Result<u64, CborError> {
+        match info {
+            0..=23 => Ok(u64::from(info)),
+            24 => {
+                let b = self.read_exact::<1>(start)?[0];
+                if b <= 23 {
+                    return Err(self.err_at(
+                        start,
+                        format!("non-shortest CBOR encoding: {b} encoded with additional info 24"),
+                    ));
+                }
+                Ok(u64::from(b))
+            }
+            25 => {
+                let val = u16::from_be_bytes(self.read_exact::<2>(start)?);
+                if val <= 0xff {
+                    return Err(self.err_at(
+                        start,
+                        format!(
+                            "non-shortest CBOR encoding: {val} encoded with additional info 25"
+                        ),
+                    ));
+                }
+                Ok(u64::from(val))
+            }
+            26 => {
+                let val = u32::from_be_bytes(self.read_exact::<4>(start)?);
+                if val <= 0xffff {
+                    return Err(self.err_at(
+                        start,
+                        format!(
+                            "non-shortest CBOR encoding: {val} encoded with additional info 26"
+                        ),
+                    ));
+                }
+                Ok(u64::from(val))
+            }
+            27 => {
+                let val = u64::from_be_bytes(self.read_exact::<8>(start)?);
+                if val <= 0xffff_ffff {
+                    return Err(self.err_at(
+                        start,
+                        format!(
+                            "non-shortest CBOR encoding: {val} encoded with additional info 27"
+                        ),
+                    ));
+                }
+                Ok(val)
+            }
+            28..=30 => Err(self.err_at(start, format!("reserved CBOR additional info {info}"))),
+            31 => Err(self.err_at(start, "indefinite-length CBOR encoding is not supported")),
+            _ => unreachable!("5-bit additional info is always <= 31"),
+        }
+    }
+
+    fn read_len(
+        &mut self,
+        start: usize,
+        info: u8,
+        min_bytes_per_elem: usize,
+    ) -> Result<usize, CborError> {
+        let len_u64 = self.read_uint_arg(start, info)?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| self.err_at(start, "CBOR length exceeds platform address space"))?;
+        let remaining = self.bytes.len() - self.pos;
+        if min_bytes_per_elem > 0 && len.saturating_mul(min_bytes_per_elem) > remaining {
+            return Err(self.err_at(start, "unexpected end of CBOR input"));
+        }
+        Ok(len)
+    }
+
+    fn read_text_body(&mut self, start: usize, info: u8) -> Result<String, CborError> {
+        let len = self.read_len(start, info, 1)?;
+        let body_start = self.pos;
+        let body_end = body_start + len;
+        let slice = &self.bytes[body_start..body_end];
+        let s = std::str::from_utf8(slice)
+            .map_err(|_| self.err_at(body_start, "invalid UTF-8 in CBOR text string"))?;
+        self.pos = body_end;
+        Ok(s.to_owned())
+    }
+
+    fn parse_item(&mut self, depth: usize) -> Result<JsonValue, CborError> {
+        let start = self.pos;
+        let ib = self.read_byte()?;
+        let major = ib >> 5;
+        let info = ib & 0x1f;
+
+        match major {
+            0 => {
+                let n = self.read_uint_arg(start, info)?;
+                Ok(JsonValue::Number(n.to_string()))
+            }
+            1 => {
+                let n = self.read_uint_arg(start, info)?;
+                let signed = -1_i128 - i128::from(n);
+                let val = i64::try_from(signed).map_err(|_| {
+                    self.err_at(
+                        start,
+                        format!("negative CBOR integer {signed} overflows signed 64-bit range"),
+                    )
+                })?;
+                Ok(JsonValue::Number(val.to_string()))
+            }
+            2 => Err(self.err_at(start, "CBOR byte strings (major type 2) are not supported")),
+            3 => self.read_text_body(start, info).map(JsonValue::String),
+            4 => self.parse_array(start, info, depth),
+            5 => self.parse_map(start, info, depth),
+            6 => Err(self.err_at(start, "CBOR semantic tags (major type 6) are not supported")),
+            7 => self.parse_simple_or_float(start, info),
+            _ => unreachable!("3-bit major type is always <= 7"),
+        }
+    }
+
+    fn parse_array(
+        &mut self,
+        start: usize,
+        info: u8,
+        depth: usize,
+    ) -> Result<JsonValue, CborError> {
+        let next_depth = depth + 1;
+        if next_depth > self.max_depth {
+            return Err(self.err_at(
+                start,
+                format!("CBOR nesting depth exceeds maximum of {}", self.max_depth),
+            ));
+        }
+        let len = self.read_len(start, info, 1)?;
+        let mut items = Vec::with_capacity(len);
+        for _ in 0..len {
+            items.push(self.parse_item(next_depth)?);
+        }
+        Ok(JsonValue::Array(items))
+    }
+
+    fn parse_map(&mut self, start: usize, info: u8, depth: usize) -> Result<JsonValue, CborError> {
+        let next_depth = depth + 1;
+        if next_depth > self.max_depth {
+            return Err(self.err_at(
+                start,
+                format!("CBOR nesting depth exceeds maximum of {}", self.max_depth),
+            ));
+        }
+        let len = self.read_len(start, info, 2)?;
+        let mut members = Vec::with_capacity(len);
+        for _ in 0..len {
+            let key_start = self.pos;
+            let key_ib = self.read_byte()?;
+            let key_major = key_ib >> 5;
+            let key_info = key_ib & 0x1f;
+            if key_major != 3 {
+                return Err(self.err_at(
+                    key_start,
+                    format!(
+                        "CBOR map key must be a UTF-8 text string (major type 3), found major type {key_major}"
+                    ),
+                ));
+            }
+            let key = self.read_text_body(key_start, key_info)?;
+            let val = self.parse_item(next_depth)?;
+            members.push((key, val));
+        }
+        Ok(JsonValue::Object(members))
+    }
+
+    fn parse_simple_or_float(&mut self, start: usize, info: u8) -> Result<JsonValue, CborError> {
+        match info {
+            20 => Ok(JsonValue::Bool(false)),
+            21 => Ok(JsonValue::Bool(true)),
+            22 => Ok(JsonValue::Null),
+            25 => Err(self.err_at(start, "CBOR half-precision floats (0xf9) are not supported")),
+            26 => Err(self.err_at(
+                start,
+                "CBOR single-precision floats (0xfa) are not supported",
+            )),
+            27 => Err(self.err_at(
+                start,
+                "CBOR double-precision floats (0xfb) are not supported",
+            )),
+            28..=30 => Err(self.err_at(start, format!("reserved CBOR additional info {info}"))),
+            31 => Err(self.err_at(
+                start,
+                "unexpected CBOR indefinite-length break stop code (0xff)",
+            )),
+            other => Err(self.err_at(
+                start,
+                format!("unsupported CBOR simple value (additional info {other})"),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbor_doctest_smoke() {
+        let val = parse_cbor(b"\xa1\x61\x61\x82\x01\xf6").expect("parse doctest cbor");
+        assert_eq!(
+            val,
+            JsonValue::Object(vec![(
+                "a".to_owned(),
+                JsonValue::Array(vec![JsonValue::Number("1".to_owned()), JsonValue::Null])
+            )])
+        );
+    }
+}
