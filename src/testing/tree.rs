@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
 use crate::testing::sandbox::TestRng;
@@ -81,6 +82,15 @@ pub struct TestContext {
     pub seed: u64,
     pub rng: TestRng,
     pub effect_class: TestEffectClass,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl TestContext {
+    /// Returns `true` once the runner has signalled timeout cancellation for this test.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) type TestBodyFn = Arc<dyn Fn(&TestContext) -> Result<(), String> + Send + Sync>;
