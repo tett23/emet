@@ -2,6 +2,7 @@
 
 pub mod check;
 pub mod diagnostic;
+pub mod effects;
 pub mod eval;
 pub mod explain;
 pub mod json;

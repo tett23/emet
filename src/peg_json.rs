@@ -5,9 +5,10 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::json::{JsonValue, parse_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
-    BinOp, CaseBranch, ClassMethodSig, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardBranch,
-    GuardCond, ImportTarget, KindExpr, Module, Pattern, RecordField, Spanned, TypeArithOp,
-    TypeConstraint, TypeExpr, TypeParam, VisibilitySpec, WhereItem,
+    BinOp, CaseBranch, ClassMethodSig, CtorKind, DataCtor, Decl, EffectOpSig, EffectRowExpr,
+    EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause, HandleReturnClause, ImportTarget,
+    KindExpr, Module, Pattern, RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr,
+    TypeParam, VisibilitySpec, WhereItem,
 };
 
 /// Source coordinate in `peg-hs` JSON (`offset` 0-based UTF-8 bytes, 1-based line/column).
@@ -500,6 +501,36 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 defaults: Vec::new(),
             })
         }
+        "EffectDecl" => {
+            let name = ast_text(fields.first().ok_or("EffectDecl missing name")?)?.to_owned();
+            let params = ast_list(fields.get(1).ok_or("EffectDecl missing params")?)?
+                .iter()
+                .map(convert_type_param)
+                .collect::<Result<Vec<_>, _>>()?;
+            let ops = ast_list(fields.get(2).ok_or("EffectDecl missing ops")?)?
+                .iter()
+                .map(|op| {
+                    let pair = ast_list(op)?;
+                    let op_name =
+                        ast_text(pair.first().ok_or("EffectOp missing name")?)?.to_owned();
+                    let op_ty = convert_type(pair.get(1).ok_or("EffectOp missing type")?)?;
+                    Ok(Spanned::new(
+                        EffectOpSig {
+                            name: op_name,
+                            ty: Spanned::new(op_ty, zero_span()),
+                        },
+                        zero_span(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let vis = convert_vis(fields.get(3));
+            Ok(Decl::Effect {
+                vis,
+                name,
+                params,
+                ops,
+            })
+        }
         "InstanceDecl" => {
             let constraints = ast_list(fields.first().ok_or("InstanceDecl missing constraints")?)?
                 .iter()
@@ -841,9 +872,13 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
         "TyFun" => {
             let p = convert_type(fields.first().ok_or("TyFun missing param")?)?;
             let r = convert_type(fields.get(1).ok_or("TyFun missing ret")?)?;
+            let effect = match fields.get(2) {
+                Some(AstValue::Null) | None => None,
+                Some(ev) => Some(convert_effect_row(ev)?),
+            };
             Ok(TypeExpr::Fun {
                 param: Box::new(Spanned::new(p, zero_span())),
-                effect: None,
+                effect,
                 ret: Box::new(Spanned::new(r, zero_span())),
             })
         }
@@ -852,11 +887,23 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
                 ast_text(fields.first().ok_or("TyDepFun missing param_name")?)?.to_owned();
             let p = convert_type(fields.get(1).ok_or("TyDepFun missing param")?)?;
             let r = convert_type(fields.get(2).ok_or("TyDepFun missing ret")?)?;
+            let effect = match fields.get(3) {
+                Some(AstValue::Null) | None => None,
+                Some(ev) => Some(convert_effect_row(ev)?),
+            };
             Ok(TypeExpr::DepFun {
                 param_name,
                 param: Box::new(Spanned::new(p, zero_span())),
-                effect: None,
+                effect,
                 ret: Box::new(Spanned::new(r, zero_span())),
+            })
+        }
+        "TyEffectAnnotated" => {
+            let row = convert_effect_row(fields.first().ok_or("TyEffectAnnotated missing row")?)?;
+            let inner = convert_type(fields.get(1).ok_or("TyEffectAnnotated missing ty")?)?;
+            Ok(TypeExpr::EffectAnnotated {
+                effect: row,
+                ty: Box::new(Spanned::new(inner, zero_span())),
             })
         }
         "TyConstrained" => {
@@ -1133,6 +1180,92 @@ fn convert_expr(v: &AstValue) -> Result<Expr, String> {
                 body: Box::new(Spanned::new(body, zero_span())),
             })
         }
+        "ExprPerform" => {
+            let effect = match fields.first() {
+                Some(AstValue::Null) | None => None,
+                Some(v) => Some(ast_text(v)?.to_owned()),
+            };
+            let op = ast_text(fields.get(1).ok_or("ExprPerform missing op")?)?.to_owned();
+            let args = ast_list(fields.get(2).ok_or("ExprPerform missing args")?)?
+                .iter()
+                .map(|a| convert_expr(a).map(|e| Spanned::new(e, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Expr::Perform { effect, op, args })
+        }
+        "ExprHandle" => {
+            let body = convert_expr(fields.first().ok_or("ExprHandle missing body")?)?;
+            let ret_arr = ast_list(fields.get(1).ok_or("ExprHandle missing return_clauses")?)?;
+            let mut return_clauses = Vec::with_capacity(ret_arr.len());
+            for rc in ret_arr {
+                let pair = ast_list(rc)?;
+                let pat = convert_pat(pair.first().ok_or("ReturnClause missing pat")?)?;
+                let rbody = convert_expr(pair.get(1).ok_or("ReturnClause missing body")?)?;
+                return_clauses.push(Spanned::new(
+                    HandleReturnClause {
+                        pat: Spanned::new(pat, zero_span()),
+                        body: Spanned::new(rbody, zero_span()),
+                    },
+                    zero_span(),
+                ));
+            }
+            let op_arr = ast_list(fields.get(2).ok_or("ExprHandle missing op_clauses")?)?;
+            let mut op_clauses = Vec::with_capacity(op_arr.len());
+            for oc in op_arr {
+                let items = ast_list(oc)?;
+                let eff = match items.first() {
+                    Some(AstValue::Null) | None => None,
+                    Some(v) => Some(ast_text(v)?.to_owned()),
+                };
+                let op = ast_text(items.get(1).ok_or("OpClause missing op")?)?.to_owned();
+                let params = ast_list(items.get(2).ok_or("OpClause missing params")?)?
+                    .iter()
+                    .map(|p| convert_pat(p).map(|pat| Spanned::new(pat, zero_span())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let obody = convert_expr(items.get(3).ok_or("OpClause missing body")?)?;
+                op_clauses.push(Spanned::new(
+                    HandleOpClause {
+                        effect: eff,
+                        op,
+                        params,
+                        body: Spanned::new(obody, zero_span()),
+                    },
+                    zero_span(),
+                ));
+            }
+            Ok(Expr::Handle {
+                body: Box::new(Spanned::new(body, zero_span())),
+                return_clauses,
+                op_clauses,
+            })
+        }
+        "ExprResume" => Ok(Expr::Resume),
         other => Err(format!("unknown Expr constructor `{other}`")),
     }
+}
+
+fn convert_effect_row(v: &AstValue) -> Result<EffectRowExpr, String> {
+    let AstValue::Node {
+        constructor,
+        fields,
+        ..
+    } = v
+    else {
+        return Err(format!("expected EffRow node, found {v:?}"));
+    };
+    if constructor != "EffRow" {
+        return Err(format!("unknown EffRow constructor `{constructor}`"));
+    }
+    let effs = ast_list(fields.first().ok_or("EffRow missing effects")?)?
+        .iter()
+        .map(|e| convert_type(e).map(|t| Spanned::new(t, zero_span())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tail = match fields.get(1) {
+        Some(AstValue::Null) | None => None,
+        Some(tv) => Some(Spanned::new(ast_text(tv)?.to_owned(), zero_span())),
+    };
+    Ok(EffectRowExpr {
+        effects: effs,
+        tail,
+        bare_vars: Vec::new(),
+    })
 }
