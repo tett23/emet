@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -87,10 +87,36 @@ DNS ワイヤー形式の圧縮名前復号における有限停止性、非圧�
 | `Emet.DnsName.decodeLoop_rejects_over_254` | `src/runtime/dns.rs` の `254` バイト超過検査 | `254` バイト境界を超えるラベルを即時 `.malformed` として拒否する性質 |
 | `Emet.DnsName.embedded_dot_rejected` | `src/runtime/dns.rs` のラベル内 `.` 検査 | ラベル内ドットを含む入力を `.malformed` として拒否する性質 |
 
+## TLS 1.2/1.3 ハンドシェイク安全性モデル（TLA+）
+
+TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は、[formal/TlsHandshake.tla](../../formal/TlsHandshake.tla) および有界モデル設定 [formal/TlsHandshake.cfg](../../formal/TlsHandshake.cfg) で定義する（[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)）。
+このモデルは、純粋 Rust 実装である [src/runtime/tls.rs](../../src/runtime/tls.rs) の `pull_app_data`、`MAX_USELESS_RECORDS`、`TrafficKey::next_nonce`、ダウングレードセンチネル検査、および X25519 共有秘密ゼロ検査に対応する。
+
+| TLA+ モデル要素 | Rust 実装シンボル | 検証する安全性 |
+| --- | --- | --- |
+| `NoPlaintextCloseNotifyAfterKeys` | `src/runtime/tls.rs` の `pull_app_data` | 鍵確立後に AEAD 認証を通らない平文 `CloseNotify` を受理しない不変条件 |
+| `UselessRecordsBounded` | `src/runtime/tls.rs` の `MAX_USELESS_RECORDS` | 連続する空レコードおよび無用 `ChangeCipherSpec` を `16` 回で打ち切る不変条件 |
+| `NoSequenceWrap` | `src/runtime/tls.rs` の `TrafficKey::next_nonce` | レコード連番が上限でオーバーフロー折り返しを起こさない不変条件 |
+| `NoDowngradeBypass` | `src/runtime/tls.rs` のダウングレードセンチネル検査 | TLS 1.3 対応クライアントが `\x01` / `\x00` センチネル付き TLS 1.2 へ接続しない安全性 |
+| `ZeroShareRejected` | `src/runtime/tls.rs` のオールゼロ共有秘密拒否 | X25519 のオールゼロ共有秘密を常に拒否する安全性 |
+
+## X.509 検証停止性および拡張拒否モデル（Lean 4）
+
+未知の `critical` 拡張拒否、`alreadyInChain` 循環検出、複数候補チェーン探索の有限停止性、および RFC 9618 ポリシーグラフの停止性は、[formal/X509Verify.lean](../../formal/X509Verify.lean) で定義する（[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)）。
+このモデルは、[src/runtime/x509.rs](../../src/runtime/x509.rs) の `verify_certificate`、`already_in_chain`、`build_chains`、`MAX_CHAIN_SIGNATURE_CHECKS`、および `policies_valid` に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `X509Verify.criticalUnknownRejected` | `src/runtime/x509.rs` の `unhandled_critical_extensions` | 未知かつ `critical = true` の拡張を含む証明書を必ず拒否する定理 |
+| `X509Verify.alreadyInChain_iff_mem` | `src/runtime/x509.rs` の `already_in_chain` | `Subject + SPKI + SAN` 一致に基づく循環検出と連鎖重複排除の同値性 |
+| `X509Verify.buildChains` | `src/runtime/x509.rs` の `build_chains` | `maxChainSignatureChecks = 100` 上限下での多経路探索の構造的停止性 |
+| `X509Verify.exploreParents_le` | `src/runtime/x509.rs` の `MAX_CHAIN_SIGNATURE_CHECKS` | 署名検証予算が初期値 `100` を超過しない単調性 |
+| `X509Verify.policy_rejects_missing_when_explicit_zero` | `src/runtime/x509.rs` の `policies_valid` | `requireExplicitPolicy = 0` 下での空ポリシー連鎖拒否と有限深さ停止性 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
-一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
+一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg)、[formal/TlsHandshake.cfg](../../formal/TlsHandshake.cfg)）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。

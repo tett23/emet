@@ -1,0 +1,33 @@
+{
+  "DisabledTests": {
+    "*-Async": "emet TLS exposes synchronous Read/Write streams",
+    "*QUIC*": "QUIC is outside emet's TLS 1.2/1.3 scope",
+    "V2ClientHello-*": "SSLv2 ClientHello is unsupported by policy",
+    "SendV2ClientHello*": "SSLv2 ClientHello is unsupported by policy",
+    "*_SHA1-*": "SHA-1 signatures are rejected by policy",
+    "TLS-ECH-*": "ECH is not part of the ADR 0007 / ADR 0013 TLS scope",
+    "*-EarlyData*": "0-RTT early data is disabled by policy",
+    "*-ALPN*": "ALPN negotiation is not exposed by the shim",
+    "*-DTLS*": "DTLS is unsupported"
+  },
+  "SupportedVersions": [
+    "TLS12",
+    "TLS13"
+  ],
+  "SupportedKeyExchanges": [
+    "X25519"
+  ],
+  "SupportedSignatureSchemes": [
+    "ECDSA_SECP256R1_SHA256",
+    "ECDSA_SECP384R1_SHA384",
+    "ED25519",
+    "RSA_PSS_RSAE_SHA256",
+    "RSA_PSS_RSAE_SHA384",
+    "RSA_PSS_RSAE_SHA512",
+    "RSA_PKCS1_SHA256",
+    "RSA_PKCS1_SHA384",
+    "RSA_PKCS1_SHA512"
+  ],
+  "MaxRSAKeySize": 8192,
+  "MaxUselessRecords": 16
+}

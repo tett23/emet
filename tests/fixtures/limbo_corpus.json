@@ -1,0 +1,400 @@
+{
+  "testcases": [
+    {
+      "id": "rfc5280::ext::unknown-critical-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBizCCATGgAwIBAgIBZTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGzEZ\nMBcGA1UEAwwQY3JpdC5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABCRkoviBPgBymbnAvu+cjW2NF0cLMrugMpwUXwz8YLaD+DGjUgWGjbmE2nKK\nag4RKeiUDotzV5jmU2Da2pNFdkWjYzBhMAwGA1UdEwEB/wQCMAAwCwYDVR0PBAQD\nAgGAMBsGA1UdEQQUMBKCEGNyaXQuZXhhbXBsZS5jb20wEwYDVR0lBAwwCgYIKwYB\nBQUHAwEwEgYJKoZIhvcNAWMBAQH/BAIFADAKBggqhkjOPQQDAgNIADBFAiEAymzD\njB46WqP0qZkzrhrqGUWc/qFVrlSn64yqgiODrfoCIBFLAYTr4chHttbnXj/C3yY4\nGDZXgUO0CN5M0UJSmcCl\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "crit.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::ext::unknown-noncritical-accepted",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBjjCCATSgAwIBAgIBZjAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowHjEc\nMBoGA1UEAwwTbm9uY3JpdC5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABCRkoviBPgBymbnAvu+cjW2NF0cLMrugMpwUXwz8YLaD+DGjUgWGjbmE\n2nKKag4RKeiUDotzV5jmU2Da2pNFdkWjYzBhMAwGA1UdEwEB/wQCMAAwCwYDVR0P\nBAQDAgGAMB4GA1UdEQQXMBWCE25vbmNyaXQuZXhhbXBsZS5jb20wEwYDVR0lBAww\nCgYIKwYBBQUHAwEwDwYJKoZIhvcNAWMCBAIFADAKBggqhkjOPQQDAgNIADBFAiAe\nTSDESzOEqUidd426/FnJrHwu0hzeg6EdDirDVKuNmgIhAMUtUKP3CwvUe2j5g/5a\nMr8FZzLkj8ksj8J1Xu4ozSiH\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "noncrit.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::permitted-dns-match",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIBZzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFzEV\nMBMGA1UEAwwMTkMgRE5TIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz\n/dtnVfBb1QfDxTP86ckShaNtMGswEgYDVR0TAQH/BAgwBgEB/wIBATALBgNVHQ8E\nBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwMwYDVR0eAQH/BCkwJ6AQMA6CDC5l\neGFtcGxlLmNvbaETMBGCD2JhZC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAgNIADBF\nAiEA4B6hFuS2Y5qlsOvwSlTnjPqlMzo6GRE313sd5VlBKNACIA6lOUiRKkNHz2KW\nZ9/z2atb3tsGGljiul1O4r9IuhP1\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBcjCCARigAwIBAgIBaDAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxOQyBETlMg\nSW50ZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEYMBYG\nA1UEAwwPc3ViLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nJGSi+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp\n6JQOi3NXmOZTYNrak0V2RaNOMEwwDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAw\nGgYDVR0RBBMwEYIPc3ViLmV4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsGAQUFBwMB\nMAoGCCqGSM49BAMCA0gAMEUCIQCg153geXHEMP5AYQiq3tvZc4+lqjgQ7VHoqR8v\nqa/RNAIgOfY1j2k8R7EmTcPM7wurRzsvE6GpxBzCLABCxgvXR4w=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "sub.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::excluded-dns-match",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIBZzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFzEV\nMBMGA1UEAwwMTkMgRE5TIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz\n/dtnVfBb1QfDxTP86ckShaNtMGswEgYDVR0TAQH/BAgwBgEB/wIBATALBgNVHQ8E\nBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwMwYDVR0eAQH/BCkwJ6AQMA6CDC5l\neGFtcGxlLmNvbaETMBGCD2JhZC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAgNIADBF\nAiEA4B6hFuS2Y5qlsOvwSlTnjPqlMzo6GRE313sd5VlBKNACIA6lOUiRKkNHz2KW\nZ9/z2atb3tsGGljiul1O4r9IuhP1\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBdjCCARygAwIBAgIBaTAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxOQyBETlMg\nSW50ZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowHDEaMBgG\nA1UEAwwRYS5iYWQuZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQkZKL4gT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoO\nESnolA6Lc1eY5lNg2tqTRXZFo1AwTjAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIB\ngDAcBgNVHREEFTATghFhLmJhZC5leGFtcGxlLmNvbTATBgNVHSUEDDAKBggrBgEF\nBQcDATAKBggqhkjOPQQDAgNIADBFAiEA8xl6Jzur16T3VX6Mh71IVqqyqpVvRcvN\ntxW/G0lOr/sCIAKRkzUHOqZMizwAjdBgFHRemS7V4MYQx0D7m1I0AzXG\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "a.bad.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::permitted-dns-mismatch",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIBZzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFzEV\nMBMGA1UEAwwMTkMgRE5TIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz\n/dtnVfBb1QfDxTP86ckShaNtMGswEgYDVR0TAQH/BAgwBgEB/wIBATALBgNVHQ8E\nBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwMwYDVR0eAQH/BCkwJ6AQMA6CDC5l\neGFtcGxlLmNvbaETMBGCD2JhZC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAgNIADBF\nAiEA4B6hFuS2Y5qlsOvwSlTnjPqlMzo6GRE313sd5VlBKNACIA6lOUiRKkNHz2KW\nZ9/z2atb3tsGGljiul1O4r9IuhP1\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBZjCCAQygAwIBAgIBajAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxOQyBETlMg\nSW50ZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFDESMBAG\nA1UEAwwJb3RoZXIub3JnMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJGSi+IE+\nAHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp6JQOi3NX\nmOZTYNrak0V2RaNIMEYwDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwFAYDVR0R\nBA0wC4IJb3RoZXIub3JnMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMC\nA0gAMEUCIC+EVNHgjitWngPnFZ+oxvPfICE0z+AjRGiPEQckXgx2AiEA1f/K8xzC\nlOdAey4EUvo8dGcCFdBxLaNxlMVBRaT/nCg=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "other.org"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::permitted-ip-and-uri-match",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBoDCCAUagAwIBAgIBazAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFjEU\nMBIGA1UEAwwLTkMgSVAgSW50ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATW\nWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX5HP9\n22dV8FvVB8PFM/zpyRKFo30wezASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1UdDwQE\nAwIBBjATBgNVHSUEDDAKBggrBgEFBQcDATBDBgNVHR4BAf8EOTA3oBwwCocIwAAC\nAP///wAwDoYMLmV4YW1wbGUuY29toRcwFYETYmxvY2tlZC5leGFtcGxlLmNvbTAK\nBggqhkjOPQQDAgNIADBFAiAEgratKLynM9ThFbwtinnED4CjgvkEP5QE+L5PxFsC\nMgIhAM9Sdok2qXu7us+zxh+j+aIzhMlbj9NygVSe09763OUi\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBfjCCASOgAwIBAgIBbDAKBggqhkjOPQQDAjAWMRQwEgYDVQQDDAtOQyBJUCBJ\nbnRlcjAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAVMRMwEQYD\nVQQDDAoxOTIuMC4yLjQyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJGSi+IE+\nAHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp6JQOi3NX\nmOZTYNrak0V2RaNfMF0wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwKwYDVR0R\nBCQwIocEwAACKoYaaHR0cHM6Ly9hcHAuZXhhbXBsZS5jb20vdjEwEwYDVR0lBAww\nCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAMayt9JBKpdAhLx3vcQKMFPJ\naMu7N/4zd4QvtVhL0rsgAiEA+rZ/axnemF+2rqoLwwLi+IshzSKmTi1XTN1Metr/\nUco=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "IP",
+        "value": "192.0.2.42"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::permitted-ip-mismatch",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBoDCCAUagAwIBAgIBazAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFjEU\nMBIGA1UEAwwLTkMgSVAgSW50ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATW\nWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX5HP9\n22dV8FvVB8PFM/zpyRKFo30wezASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1UdDwQE\nAwIBBjATBgNVHSUEDDAKBggrBgEFBQcDATBDBgNVHR4BAf8EOTA3oBwwCocIwAAC\nAP///wAwDoYMLmV4YW1wbGUuY29toRcwFYETYmxvY2tlZC5leGFtcGxlLmNvbTAK\nBggqhkjOPQQDAgNIADBFAiAEgratKLynM9ThFbwtinnED4CjgvkEP5QE+L5PxFsC\nMgIhAM9Sdok2qXu7us+zxh+j+aIzhMlbj9NygVSe09763OUi\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBZDCCAQmgAwIBAgIBbTAKBggqhkjOPQQDAjAWMRQwEgYDVQQDDAtOQyBJUCBJ\nbnRlcjAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAXMRUwEwYD\nVQQDDAwxOTguNTEuMTAwLjcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkZKL4\ngT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoOESnolA6L\nc1eY5lNg2tqTRXZFo0MwQTAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIBgDAPBgNV\nHREECDAGhwTGM2QHMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0kA\nMEYCIQC/YLtNJPRTKU8MILUMc7OJ7CjLOqLSDY+vn12FVkCQcgIhAITR4d4jskyA\nTWzaBVz4YiWYy841En3NxgmuvGsNg4io\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "IP",
+        "value": "198.51.100.7"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::nc::excluded-email-match",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBoDCCAUagAwIBAgIBazAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFjEU\nMBIGA1UEAwwLTkMgSVAgSW50ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATW\nWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX5HP9\n22dV8FvVB8PFM/zpyRKFo30wezASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1UdDwQE\nAwIBBjATBgNVHSUEDDAKBggrBgEFBQcDATBDBgNVHR4BAf8EOTA3oBwwCocIwAAC\nAP///wAwDoYMLmV4YW1wbGUuY29toRcwFYETYmxvY2tlZC5leGFtcGxlLmNvbTAK\nBggqhkjOPQQDAgNIADBFAiAEgratKLynM9ThFbwtinnED4CjgvkEP5QE+L5PxFsC\nMgIhAM9Sdok2qXu7us+zxh+j+aIzhMlbj9NygVSe09763OUi\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBezCCASKgAwIBAgIBbjAKBggqhkjOPQQDAjAWMRQwEgYDVQQDDAtOQyBJUCBJ\nbnRlcjAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAVMRMwEQYD\nVQQDDAoxOTIuMC4yLjQzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJGSi+IE+\nAHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp6JQOi3NX\nmOZTYNrak0V2RaNeMFwwDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwKgYDVR0R\nBCMwIYcEwAACK4EZYWxpY2VAYmxvY2tlZC5leGFtcGxlLmNvbTATBgNVHSUEDDAK\nBggrBgEFBQcDATAKBggqhkjOPQQDAgNHADBEAiBjpg6+LUBew8vnSVXExBOvGSDG\nuj4/sI7wVJrRtgzVlAIgCk0u11VeXOIdYBX5HLFTOVXyz3vfeEAspLCQkY+xJh0=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "IP",
+        "value": "192.0.2.43"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc9618::policies::mapping-valid",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBlDCCATmgAwIBAgIBbzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFDES\nMBAGA1UEAwwJUG9sIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lqT\nl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz/dtn\nVfBb1QfDxTP86ckShaNyMHAwEgYDVR0TAQH/BAgwBgEB/wIBATALBgNVHQ8EBAMC\nAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwEAYDVR0gBAkwBzAFBgMqAwQwFQYDVR0h\nBA4wDDAKBgMqAwQGAyoDBTAPBgNVHSQBAf8EBTADgAEAMAoGCCqGSM49BAMCA0kA\nMEYCIQDPTFnTAgKB34rrjM6/7pBRaoReTzNWjyxr75WwEYOPPgIhAL1ij5/1YF0Q\nnFS9UoHuyZfb4cK9n/MmXtwO/7XqIzAF\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBgDCCASegAwIBAgIBcDAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlQb2wgSW50\nZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEYMBYGA1UE\nAwwPcG9sLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJGSi\n+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp6JQO\ni3NXmOZTYNrak0V2RaNgMF4wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwGgYD\nVR0RBBMwEYIPcG9sLmV4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBAG\nA1UdIAQJMAcwBQYDKgMFMAoGCCqGSM49BAMCA0cAMEQCIGUOrJlTb6cl3J/gI4/+\nYD2hbg/mgr7jNAhw8ii/U7VRAiBTP6M/jhuxU7sKAKBjfo/v/asH8DPYablTS/C3\nyjCA9Q==\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "pol.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": [
+        "2a0304"
+      ]
+    },
+    {
+      "id": "rfc9618::policies::explicit-mismatch-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBlDCCATmgAwIBAgIBbzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFDES\nMBAGA1UEAwwJUG9sIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lqT\nl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz/dtn\nVfBb1QfDxTP86ckShaNyMHAwEgYDVR0TAQH/BAgwBgEB/wIBATALBgNVHQ8EBAMC\nAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwEAYDVR0gBAkwBzAFBgMqAwQwFQYDVR0h\nBA4wDDAKBgMqAwQGAyoDBTAPBgNVHSQBAf8EBTADgAEAMAoGCCqGSM49BAMCA0kA\nMEYCIQDPTFnTAgKB34rrjM6/7pBRaoReTzNWjyxr75WwEYOPPgIhAL1ij5/1YF0Q\nnFS9UoHuyZfb4cK9n/MmXtwO/7XqIzAF\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBgDCCASegAwIBAgIBcDAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlQb2wgSW50\nZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEYMBYGA1UE\nAwwPcG9sLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJGSi\n+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp6JQO\ni3NXmOZTYNrak0V2RaNgMF4wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwGgYD\nVR0RBBMwEYIPcG9sLmV4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBAG\nA1UdIAQJMAcwBQYDKgMFMAoGCCqGSM49BAMCA0cAMEQCIGUOrJlTb6cl3J/gI4/+\nYD2hbg/mgr7jNAhw8ii/U7VRAiBTP6M/jhuxU7sKAKBjfo/v/asH8DPYablTS/C3\nyjCA9Q==\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "pol.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": [
+        "2a0309"
+      ]
+    },
+    {
+      "id": "rfc9618::policies::require-explicit-missing-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBgDCCASagAwIBAgIBcTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGDEW\nMBQGA1UEAwwNUG9sIFJlcSBJbnRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\nBNZak5d8qj0bCBhS/1ennkZfFmBXcwS66tUF3TpIWJzzUBheiVNy32Ih6joTdVfk\nc/3bZ1XwW9UHw8Uz/OnJEoWjWzBZMBIGA1UdEwEB/wQIMAYBAf8CAQEwCwYDVR0P\nBAQDAgEGMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBAGA1UdIAQJMAcwBQYDKgMEMA8G\nA1UdJAEB/wQFMAOAAQAwCgYIKoZIzj0EAwIDSAAwRQIhALRuWOElBxqk6A6KOcnP\nfrlw6dO2tYS+0GdJx7tr5llrAiBGQmbQ96G+ZmMtkR2uznqZ/U7NU3ut1Zwmjv79\nen0+ag==\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBeDCCAR2gAwIBAgIBcjAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1Qb2wgUmVx\nIEludGVyMCIYDzIwMjMxMTE0MjIxMzIwWhgPMjA0OTAzMjIwNDI2NDBaMBwxGjAY\nBgNVBAMMEW5vcG9sLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAEJGSi+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopq\nDhEp6JQOi3NXmOZTYNrak0V2RaNQME4wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMC\nAYAwHAYDVR0RBBUwE4IRbm9wb2wuZXhhbXBsZS5jb20wEwYDVR0lBAwwCgYIKwYB\nBQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAPbn460jSErSAg2Ri5nh0yxrppy+sZdI\njOniXN8MTTYxAiEA8KtPF4/iPTzatwhWvVTgLN1AMHB+rlzsRXGY2BIDiqI=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "nopol.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::eku::chain-intersection-valid",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBaTCCAQ6gAwIBAgIBczAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGTEX\nMBUGA1UEAwwORUtVIEJvdGggSW50ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAATWWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX\n5HP922dV8FvVB8PFM/zpyRKFo0IwQDASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1Ud\nDwQEAwIBBjAdBgNVHSUEFjAUBggrBgEFBQcDAwYIKwYBBQUHAwEwCgYIKoZIzj0E\nAwIDSQAwRgIhAKEdSdfqKdRR7soh3ry25S7j/pLRjA6fqgMidCWXEZ0HAiEAq5qH\nzRvsRHiLZ9IrXbHm6jcIL2FNEWOw1P4+kHbm5uM=\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBdDCCARqgAwIBAgIBdTAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5FS1UgQm90\naCBJbnRlcjAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9la3UuZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQkZKL4gT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoO\nESnolA6Lc1eY5lNg2tqTRXZFo04wTDAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIB\ngDAaBgNVHREEEzARgg9la3UuZXhhbXBsZS5jb20wEwYDVR0lBAwwCgYIKwYBBQUH\nAwEwCgYIKoZIzj0EAwIDSAAwRQIgIecQnOBMBFPIgtxNRlIbuc3Se7xBMAcEeu+6\nae9KPy4CIQD4yz9E9vcXiTyO35+5WqttWuK9tTAqFfgTirW3eDk4Ig==\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "eku.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::eku::chain-disjoint-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBXjCCAQSgAwIBAgIBdDAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGTEX\nMBUGA1UEAwwORUtVIENvZGUgSW50ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAATWWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX\n5HP922dV8FvVB8PFM/zpyRKFozgwNjASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1Ud\nDwQEAwIBBjATBgNVHSUEDDAKBggrBgEFBQcDAzAKBggqhkjOPQQDAgNIADBFAiEA\ntnGKN7qlTW7n8Dg4J6NLViyIGewAmqHsgs0zcaYaTXkCIE7mwMcf6/EFWscPnoN4\nMMJQaGlwWsCBoQ8wE+ORZ/YX\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBczCCARqgAwIBAgIBdjAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5FS1UgQ29k\nZSBJbnRlcjAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9la3UuZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQkZKL4gT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoO\nESnolA6Lc1eY5lNg2tqTRXZFo04wTDAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIB\ngDAaBgNVHREEEzARgg9la3UuZXhhbXBsZS5jb20wEwYDVR0lBAwwCgYIKwYBBQUH\nAwEwCgYIKoZIzj0EAwIDRwAwRAIgIPTOwC6hsZuX4caMW5BNr9WFszS2ZUY/DXmO\noDkn2rECIBvJWXtcXWxsVkUsS23c5++xngCOXjqHZCukvzBwJneS\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "eku.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::chain::alternate-path-backtrack",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBXzCCAQWgAwIBAgIBdzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAxNzA3MTQwMjQwMDBaGA8yMDIwMDkxMzEyMjY0MFowGjEY\nMBYGA1UEAwwPQmFja3RyYWNrIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAE1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1\nV+Rz/dtnVfBb1QfDxTP86ckShaM4MDYwEgYDVR0TAQH/BAgwBgEB/wIBATALBgNV\nHQ8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIg\nVioheS2PJFVbiZFZBaPhCy94vBVZy8yokduA6yNIOP0CIQDr6dciBgBmfWqgK99t\nM/QweqfqAY3VWgNVDQkDbrjd/w==\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nMIIBXzCCAQWgAwIBAgIBeDAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEY\nMBYGA1UEAwwPQmFja3RyYWNrIEludGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAE1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1\nV+Rz/dtnVfBb1QfDxTP86ckShaM4MDYwEgYDVR0TAQH/BAgwBgEB/wIBATALBgNV\nHQ8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIg\nUgPimpTCk1taIRG+RCCF1Y3+pS7RPWSzIVhQxoZTmfkCIQDlzY/xvsy5V9fPma+0\nx1Sv3eHfc9BX28AAC/yBP4UKhw==\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBczCCARmgAwIBAgIBeTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9CYWNrdHJh\nY2sgSW50ZXIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGTEX\nMBUGA1UEAwwOYnQuZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQkZKL4gT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoO\nESnolA6Lc1eY5lNg2tqTRXZFo00wSzAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIB\ngDAZBgNVHREEEjAQgg5idC5leGFtcGxlLmNvbTATBgNVHSUEDDAKBggrBgEFBQcD\nATAKBggqhkjOPQQDAgNIADBFAiBfZ8ha1Uk+u57mt8HAE4hhC5CQLPncXv6LO3gD\nP4HI1gIhAJbduWxS7vp9IStJtn+RiKPYbonwA1KTr6hJHydlP98F\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "bt.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::chain::cycle-already-in-chain",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBUDCB96ADAgECAgF6MAoGCCqGSM49BAMCMBMxETAPBgNVBAMMCEN5Y2xlIENB\nMCIYDzIwMjMxMTE0MjIxMzIwWhgPMjA0OTAzMjIwNDI2NDBaMBMxETAPBgNVBAMM\nCEN5Y2xlIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lqTl3yqPRsIGFL/\nV6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz/dtnVfBb1QfDxTP8\n6ckShaM4MDYwEgYDVR0TAQH/BAgwBgEB/wIBAjALBgNVHQ8EBAMCAQYwEwYDVR0l\nBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIgAO8O5PZ8Nz+oFFzJfHat\nqFwiHZUwr5sKxW/71prgCLgCIQDypPwp2DRl3zpNZuqD92AjE6fHj/tFjMK3a+q0\n/jqw5w==\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBbTCCARSgAwIBAgIBezAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhDeWNsZSBD\nQTAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgwFgYDVQQD\nDA9jeWMuZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkZKL4\ngT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoOESnolA6L\nc1eY5lNg2tqTRXZFo04wTDAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIBgDAaBgNV\nHREEEzARgg9jeWMuZXhhbXBsZS5jb20wEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYI\nKoZIzj0EAwIDRwAwRAIgZCD2A8QISAGQe7wjX4DWsa64Sa50yii0AxW2nBV2skUC\nIGRWHmQumuXSGS2Rvrcfu0etgjzLS249dCbir+MxM2Nu\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "cyc.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::san::ipv6-bracketed-localhost",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBbjCCARWgAwIBAgIBfDAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowEzER\nMA8GA1UEAwwIbG9vcGJhY2swWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQkZKL4\ngT4Acpm5wL7vnI1tjRdHCzK7oDKcFF8M/GC2g/gxo1IFho25hNpyimoOESnolA6L\nc1eY5lNg2tqTRXZFo08wTTAMBgNVHRMBAf8EAjAAMAsGA1UdDwQEAwIBgDAbBgNV\nHREEFDAShxAAAAAAAAAAAAAAAAAAAAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoG\nCCqGSM49BAMCA0cAMEQCICj08V0H21IvE52OMl/fDphQXgDITYEIrKG9CFpgy6pC\nAiBoPH69qaDM0gu4mZ7gfF/CY0vMsHMMJ/Y+gzReIFXHxw==\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "IP",
+        "value": "[::1]"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::san::cn-only-fallback-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBXDCCAQKgAwIBAgIBfTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMjU2IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowHTEb\nMBkGA1UEAwwSY25vbmx5LmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEJGSi+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTa\ncopqDhEp6JQOi3NXmOZTYNrak0V2RaMyMDAwDAYDVR0TAQH/BAIwADALBgNVHQ8E\nBAMCAYAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIgSaPG\nQ2kpax5/4eBgl3IeD4kgg8eZKVfwpO8SXyCSfsQCIQCzLt666v8lnxrjKrnzGiAp\nkBWkyd/lwpL2r0tzermdXw==\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "cnonly.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::crypto::ecdsa-p384-valid",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBgzCCAQqgAwIBAgIBfjAKBggqhkjOPQQDAzAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMzg0IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEY\nMBYGA1UEAwwPTGltYm8gUDM4NCBSb290MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE\nOv9i6iwnKDxQChaeVJUjf6W1WwZ6YHrXg7w5JdWMO4+hdFdht7Qq4ALKYwkHgL9U\nYyrnIhPFeLrWBGpPD+dm8C5YqoosOIEEDNr5Z1+NHCeLRl3DzoXO7vYQUIU67Wmp\noyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQEAwIBBjAKBggqhkjOPQQDAwNn\nADBkAjBndPKzCrqLoQx3llxZDrlGq0QzwLaEpR/TBDNyVkS/Ec/mX/OQS5CYzV3M\nYxtyZH8CMDUJNLXrx+OHz0ZSQB1jH78pK0G/FU8RpSfZhcW8ZWuSnmt6yXlTQVU7\nFFfzZnAyiw==\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBtTCCATqgAwIBAgIBfzAKBggqhkjOPQQDAzAaMRgwFgYDVQQDDA9MaW1ibyBQ\nMzg0IFJvb3QwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGzEZ\nMBcGA1UEAwwQcDM4NC5leGFtcGxlLmNvbTB2MBAGByqGSM49AgEGBSuBBAAiA2IA\nBMztPoX5Gz2EMXTSu99KCWs0no/yBGnSx+X9CBQhCgJgIZLR6PDA5dbDtllPwlE2\ndooSU9vQTgr4gEFiEJYeH6xwSiZi5gqOgbVkjUrUj4bL5Vv3cTKab2/K46luucG+\nFKNPME0wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAwGwYDVR0RBBQwEoIQcDM4\nNC5leGFtcGxlLmNvbTATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAwNp\nADBmAjEA9z/48oCXHEiBfbhzm/WlKW6T/Dxt7195m8UxK+k+7r88TyDPSp/OBw33\n3ykgoUmlAjEAwTDIuJ9Z/WVQJ1eeLELR+GTGUtLapUF8mtn2uLAVkkeVfG4o+JvF\nHARqefzhtNbD\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "p384.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::crypto::ed25519-valid",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBDTCBwKADAgECAgIAgDAFBgMrZXAwHTEbMBkGA1UEAwwSTGltYm8gRWQyNTUx\nOSBSb290MCIYDzIwMjMxMTE0MjIxMzIwWhgPMjA0OTAzMjIwNDI2NDBaMB0xGzAZ\nBgNVBAMMEkxpbWJvIEVkMjU1MTkgUm9vdDAqMAUGAytlcAMhANuZX+JRadFByrm7\nupK6oB+fLh7OffTLKsBRkPN/zB+doyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1Ud\nDwQEAwIBBjAFBgMrZXADQQBZhAegmz9p3L/pHeaXHZklWVsgjHvMwifT5PsKPcFp\nujt4fcx41vxfoCpmz+r8IFutg4+tXEhXWrdr2pBDwV8A\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBQDCB86ADAgECAgIAgTAFBgMrZXAwHTEbMBkGA1UEAwwSTGltYm8gRWQyNTUx\nOSBSb290MCIYDzIwMjMxMTE0MjIxMzIwWhgPMjA0OTAzMjIwNDI2NDBaMB4xHDAa\nBgNVBAMME2VkMjU1MTkuZXhhbXBsZS5jb20wKjAFBgMrZXADIQAhUvjRm3kdJEUy\nQuFfLqtst8/6e2pe0wCXlg4GmIHbEqNSMFAwDAYDVR0TAQH/BAIwADALBgNVHQ8E\nBAMCAYAwHgYDVR0RBBcwFYITZWQyNTUxOS5leGFtcGxlLmNvbTATBgNVHSUEDDAK\nBggrBgEFBQcDATAFBgMrZXADQQCjTrM8Rjar7Iw4aDlXzizTdA7MICU/NTT9aw7M\nzgUPJ459/NdjGwYFc5ftYjgJXwYY5o4VIpcbkiJDJ5IOXPoF\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "ed25519.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc5280::validity::expired-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBdTCCARygAwIBAgICAIIwCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwPTGltYm8g\nUDI1NiBSb290MCIYDzIwMTcwNzE0MDI0MDAwWhgPMjAyMDA5MTMxMjI2NDBaMBox\nGDAWBgNVBAMMD2V4cC5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABCRkoviBPgBymbnAvu+cjW2NF0cLMrugMpwUXwz8YLaD+DGjUgWGjbmE2nKK\nag4RKeiUDotzV5jmU2Da2pNFdkWjTjBMMAwGA1UdEwEB/wQCMAAwCwYDVR0PBAQD\nAgGAMBoGA1UdEQQTMBGCD2V4cC5leGFtcGxlLmNvbTATBgNVHSUEDDAKBggrBgEF\nBQcDATAKBggqhkjOPQQDAgNHADBEAiAfqpikLon4sJySwWFzfiUWDlBIpW5Ioft/\n4yyO1ZN6WQIgWBeqg4WAUF9OOT+2o6IF086oTUG7/8oNUZjpPk8mz0s=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "exp.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::crypto::rsa-2048-valid",
+      "expected_result": "SUCCESS",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIC+TCCAeGgAwIBAgIJAL+CVTWJgZBDMA0GCSqGSIb3DQEBCwUAMBoxGDAWBgNV\nBAMMD1JTQTIwNDggUm9vdCBDQTAeFw0yNjEyMDgxNTIyMTBaFw0zNjEyMDUxNTIy\nMTBaMBoxGDAWBgNVBAMMD1JTQTIwNDggUm9vdCBDQTCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMOoNcsjalgHMdxztGV1fBHk8GUuI6BjlxpcwXnMof4p\n+fzhPDYVnT4m5PkOkJ13RS6vBGaLvlyRrEmlgJFbU0jcr1IxOpgRN+e3yD9C9EOk\nH5SO4kPwtoO9Fyc8TUtGpE5rK0fC2HjOa3ro2hpMzHIW8yV/1cUgjonon/aNtMXr\npe1SFvSxH7yFtunv0bDPsE8xmDT/JgB3RLZmVmJM8X4REweMCalEnRWSdQ+tFqu2\nFjOO5ueeIvpP9acx3Di2xO0yjW8ZYTYS8YQtgOXAx71dP5PjpOf89Yk8EpsO6cnv\nsHUrLR8gtbxvHkHXNEMtFEi7LLU678H5/Pw87ZItYuECAwEAAaNCMEAwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFHc+uVeEOGxaj3Wr\nq4IVsuc3aamWMA0GCSqGSIb3DQEBCwUAA4IBAQB2uSrDWZeOT9ldbz7eVMYs79Pk\n7RE5H31Y7K5H1SPW8O4OKdfz4UZvnniaAnRihljJqRhVznuSBrHtUUI8/9kt2g6z\nVZ7JkxPPsVlxlY1TEq3dI/LrVlFeGcIQNmNPHauHxk+MK6fiGAn5dGi7GSSgXu5y\nkGGBo0B+ENehuAGofmZYsdbmz4jorfTOqWuppgfGbmQ+A/2GpRpDtmbLdILdCn1i\nGKovk+DQg9d/kE/hMpLg738A5qJMdVaNYcv3Gp1TH6dHOnd3YHQ02a3XdhAQhUfs\nFR73feQQdOxqPQui7Q8/91qOv0hg3f54VkLLqOlYEuryNmRmQrTNpm9Xa6E0\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIDCDCCAfCgAwIBAgIJAKFqvQgOrfzzMA0GCSqGSIb3DQEBCwUAMBoxGDAWBgNV\nBAMMD1JTQTIwNDggUm9vdCBDQTAeFw0yNjEyMDgxNTIyMTBaFw0zNjEyMDUxNTIy\nMTBaMBoxGDAWBgNVBAMMD3JzYS5leGFtcGxlLmNvbTCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMOoNcsjalgHMdxztGV1fBHk8GUuI6BjlxpcwXnMof4p\n+fzhPDYVnT4m5PkOkJ13RS6vBGaLvlyRrEmlgJFbU0jcr1IxOpgRN+e3yD9C9EOk\nH5SO4kPwtoO9Fyc8TUtGpE5rK0fC2HjOa3ro2hpMzHIW8yV/1cUgjonon/aNtMXr\npe1SFvSxH7yFtunv0bDPsE8xmDT/JgB3RLZmVmJM8X4REweMCalEnRWSdQ+tFqu2\nFjOO5ueeIvpP9acx3Di2xO0yjW8ZYTYS8YQtgOXAx71dP5PjpOf89Yk8EpsO6cnv\nsHUrLR8gtbxvHkHXNEMtFEi7LLU678H5/Pw87ZItYuECAwEAAaNRME8wDAYDVR0T\nAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYD\nVR0RBBMwEYIPcnNhLmV4YW1wbGUuY29tMA0GCSqGSIb3DQEBCwUAA4IBAQBBzgS6\nPcpqi0m7iLL9QhPMt7cMxT4cTamT1xPK+FCEYO02diwjLWPQYg2ebGd/hsXJoHFr\nV9n6ANlk1CqLJhoe4NDJKbMO/6Q412dUh6ylEOAu58E9EY+rSkhY/YvXwj9/JzsJ\n7VZ6l1o5d7KYXkrUFfRldxhUkYJOQ2djcEp6Kr/hFFCNl+v/xUwquaviyaVgDAXX\nAKNusJDsDKg+w6ZLYRQamMDbddAHOnzi4lXqWtIYhUZ2dOmQ7+J4ezgvCxYJseC2\ngcEWzGPLbmybV37sWKr7X9fSkfkfiw5tJ1ebJdG7g/qlljFqGnXVbbrAZ8MExR6R\n50yPslR3qzKlDJuc\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "rsa.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::crypto::rsa-1017-weak-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIC+TCCAeGgAwIBAgIJAL+CVTWJgZBDMA0GCSqGSIb3DQEBCwUAMBoxGDAWBgNV\nBAMMD1JTQTIwNDggUm9vdCBDQTAeFw0yNjEyMDgxNTIyMTBaFw0zNjEyMDUxNTIy\nMTBaMBoxGDAWBgNVBAMMD1JTQTIwNDggUm9vdCBDQTCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMOoNcsjalgHMdxztGV1fBHk8GUuI6BjlxpcwXnMof4p\n+fzhPDYVnT4m5PkOkJ13RS6vBGaLvlyRrEmlgJFbU0jcr1IxOpgRN+e3yD9C9EOk\nH5SO4kPwtoO9Fyc8TUtGpE5rK0fC2HjOa3ro2hpMzHIW8yV/1cUgjonon/aNtMXr\npe1SFvSxH7yFtunv0bDPsE8xmDT/JgB3RLZmVmJM8X4REweMCalEnRWSdQ+tFqu2\nFjOO5ueeIvpP9acx3Di2xO0yjW8ZYTYS8YQtgOXAx71dP5PjpOf89Yk8EpsO6cnv\nsHUrLR8gtbxvHkHXNEMtFEi7LLU678H5/Pw87ZItYuECAwEAAaNCMEAwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFHc+uVeEOGxaj3Wr\nq4IVsuc3aamWMA0GCSqGSIb3DQEBCwUAA4IBAQB2uSrDWZeOT9ldbz7eVMYs79Pk\n7RE5H31Y7K5H1SPW8O4OKdfz4UZvnniaAnRihljJqRhVznuSBrHtUUI8/9kt2g6z\nVZ7JkxPPsVlxlY1TEq3dI/LrVlFeGcIQNmNPHauHxk+MK6fiGAn5dGi7GSSgXu5y\nkGGBo0B+ENehuAGofmZYsdbmz4jorfTOqWuppgfGbmQ+A/2GpRpDtmbLdILdCn1i\nGKovk+DQg9d/kE/hMpLg738A5qJMdVaNYcv3Gp1TH6dHOnd3YHQ02a3XdhAQhUfs\nFR73feQQdOxqPQui7Q8/91qOv0hg3f54VkLLqOlYEuryNmRmQrTNpm9Xa6E0\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIICgzCCAWugAwIBAgIJAKFqvQgOrfz0MA0GCSqGSIb3DQEBCwUAMBoxGDAWBgNV\nBAMMD1JTQTIwNDggUm9vdCBDQTAeFw0yNjEyMDgxNTIyMTBaFw0zNjEyMDUxNTIy\nMTBaMBoxGDAWBgNVBAMMD3JzYS5leGFtcGxlLmNvbTCBnjANBgkqhkiG9w0BAQEF\nAAOBjAAwgYgCgYABRwlMT6lRo+L7pnMQcLZpIQ6abE+JhaWJupxRQe6/LO1EYqCl\nvyjvs1RU7qJBl2p+H1DCuqxW2IPtrg9ojrVAZybH9l3YcGJOJ5jhOy1Dcf4XFJiL\nAy/m5XK0cNd/fA1pl/Y04u0iu/mBf30NkuiZ6EdX+sgF+1IRixgepb6c7wIDAQAB\no1EwTzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggr\nBgEFBQcDATAaBgNVHREEEzARgg9yc2EuZXhhbXBsZS5jb20wDQYJKoZIhvcNAQEL\nBQADggEBACtTlwhcYtvUlWaeY/5ES+POXE0f4zPsidx6Wo4YUYbPV3avEefw9B8O\n1674pTEVVihl+oACZ6gYoOobi2DC34cZKdv/4n4upOk+ofNLX54pDVTCJq4lWbSW\n7DL75ZmX8/NUynFX+xwA/Tc3dOSatiQzYqN8ol+R8WLpZ0BQnGFB4lwzY/sxR5/n\nNxTK71NQqZ3YeB4VcSvptHG3VGKUL4sqm5309wpcL1DpVfjpj2GuA+m3Q3I3Ji11\nDM98pTWc75Ethi/xcAMdnFAbUz5o3QOk+G/iiCYPva3+xMcd+OQKb9X1c0xWBTS7\n9srl40/mxS1Aa0zz1SFvl3LqStGZeGE=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "rsa.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "webpki::crypto::rsa-8193-oversized-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIC+TCCAeGgAwIBAgIJAL+CVTWJgZBDMA0GCSqGSIb3DQEBCwUAMBoxGDAWBgNV\nBAMMD1JTQTIwNDggUm9vdCBDQTAeFw0yNjEyMDgxNTIyMTBaFw0zNjEyMDUxNTIy\nMTBaMBoxGDAWBgNVBAMMD1JTQTIwNDggUm9vdCBDQTCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMOoNcsjalgHMdxztGV1fBHk8GUuI6BjlxpcwXnMof4p\n+fzhPDYVnT4m5PkOkJ13RS6vBGaLvlyRrEmlgJFbU0jcr1IxOpgRN+e3yD9C9EOk\nH5SO4kPwtoO9Fyc8TUtGpE5rK0fC2HjOa3ro2hpMzHIW8yV/1cUgjonon/aNtMXr\npe1SFvSxH7yFtunv0bDPsE8xmDT/JgB3RLZmVmJM8X4REweMCalEnRWSdQ+tFqu2\nFjOO5ueeIvpP9acx3Di2xO0yjW8ZYTYS8YQtgOXAx71dP5PjpOf89Yk8EpsO6cnv\nsHUrLR8gtbxvHkHXNEMtFEi7LLU678H5/Pw87ZItYuECAwEAAaNCMEAwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFHc+uVeEOGxaj3Wr\nq4IVsuc3aamWMA0GCSqGSIb3DQEBCwUAA4IBAQB2uSrDWZeOT9ldbz7eVMYs79Pk\n7RE5H31Y7K5H1SPW8O4OKdfz4UZvnniaAnRihljJqRhVznuSBrHtUUI8/9kt2g6z\nVZ7JkxPPsVlxlY1TEq3dI/LrVlFeGcIQNmNPHauHxk+MK6fiGAn5dGi7GSSgXu5y\nkGGBo0B+ENehuAGofmZYsdbmz4jorfTOqWuppgfGbmQ+A/2GpRpDtmbLdILdCn1i\nGKovk+DQg9d/kE/hMpLg738A5qJMdVaNYcv3Gp1TH6dHOnd3YHQ02a3XdhAQhUfs\nFR73feQQdOxqPQui7Q8/91qOv0hg3f54VkLLqOlYEuryNmRmQrTNpm9Xa6E0\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\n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\ncAM2k1BtSKPOwsP4\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "rsa.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": []
+    },
+    {
+      "id": "rfc9618::policies::inhibit-mapping-rejected",
+      "expected_result": "FAILURE",
+      "trusted_certs": [
+        "-----BEGIN CERTIFICATE-----\nMIIBRTCB7aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0xpbWJvIFAy\nNTYgUm9vdDAiGA8yMDIzMTExNDIyMTMyMFoYDzIwNDkwMzIyMDQyNjQwWjAaMRgw\nFgYDVQQDDA9MaW1ibyBQMjU2IFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARGLboa5PwalotNrPIM3W2+H640qpcVFKY9NAXD0c/Tg7WLuwjBM4NCjFhTxxxM\nhR4TSwVoIeRo/gqXer9DE93hoyAwHjAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQE\nAwIBBjAKBggqhkjOPQQDAgNHADBEAiBkOqtgrolb8X/mSpAdPBuHf7JmTH73up9J\n8vmyTcRkagIgdYpy/qpaTIvqjnzBMQyhfeka1BtBJMGMUunggTAvx5I=\n-----END CERTIFICATE-----\n"
+      ],
+      "untrusted_intermediates": [
+        "-----BEGIN CERTIFICATE-----\nMIIBhDCCASugAwIBAgICAIMwCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwPTGltYm8g\nUDI1NiBSb290MCIYDzIwMjMxMTE0MjIxMzIwWhgPMjA0OTAzMjIwNDI2NDBaMBkx\nFzAVBgNVBAMMDlBvbCBJbmggUGFyZW50MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAE1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1\nV+Rz/dtnVfBb1QfDxTP86ckShaNeMFwwEgYDVR0TAQH/BAgwBgEB/wIBAjALBgNV\nHQ8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwEwEAYDVR0gBAkwBzAFBgMqAwQw\nEgYDVR0kAQH/BAgwBoABAIEBADAKBggqhkjOPQQDAgNHADBEAiBJw8dgTKGeU6Io\nVv1DOeWnNgIukXYA32o2h3Tjt611GQIgWo4dLRzQUa3fHYLLQf2dvOIcTioaHybn\n4ZDaZ1clRQc=\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\nMIIBhTCCASqgAwIBAgICAIQwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOUG9sIElu\naCBQYXJlbnQwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowFjEU\nMBIGA1UEAwwLUG9sIEluaCBTdWIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARe\nC4iVVHh1LyC1LIb3z3amovZeNQKTsJtbxIr+Eu9tiIj84L3dnawtelIsqEXLQAoR\ntBUCih+D422XEEvTUF4po2EwXzASBgNVHRMBAf8ECDAGAQH/AgEBMAsGA1UdDwQE\nAwIBBjATBgNVHSUEDDAKBggrBgEFBQcDATAQBgNVHSAECTAHMAUGAyoDBDAVBgNV\nHSEEDjAMMAoGAyoDBAYDKgMFMAoGCCqGSM49BAMCA0kAMEYCIQC3c91pUWrABy+z\nyFedsVd9uG8+1ZPqn8C1aNqIuyA7/AIhALXW3EAW7UycBRGUSXuy/FdnAM4Rw3c+\nPn6Twie9A7p4\n-----END CERTIFICATE-----\n"
+      ],
+      "peer_certificate": "-----BEGIN CERTIFICATE-----\nMIIBhDCCASqgAwIBAgICAIUwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLUG9sIElu\naCBTdWIwIhgPMjAyMzExMTQyMjEzMjBaGA8yMDQ5MDMyMjA0MjY0MFowGjEYMBYG\nA1UEAwwPaW5oLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nJGSi+IE+AHKZucC+75yNbY0XRwsyu6AynBRfDPxgtoP4MaNSBYaNuYTacopqDhEp\n6JQOi3NXmOZTYNrak0V2RaNgMF4wDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCAYAw\nGgYDVR0RBBMwEYIPaW5oLmV4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsGAQUFBwMB\nMBAGA1UdIAQJMAcwBQYDKgMFMAoGCCqGSM49BAMCA0gAMEUCIQDKPPq+Lg5/Gji1\ng7JnAZxQZnLREoNwE/3rk8cRCiwQdgIgM2/gN+DKk0YHuiHJV+tLg1LQbjh6pO99\nBpgXH7qHAN4=\n-----END CERTIFICATE-----\n",
+      "expected_peer_name": {
+        "kind": "DNS",
+        "value": "inh.example.com"
+      },
+      "validation_time_unix": 1796743400,
+      "certificate_policies": [
+        "2a0304"
+      ]
+    }
+  ]
+}

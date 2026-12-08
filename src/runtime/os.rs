@@ -1822,21 +1822,15 @@ pub mod linux {
             .filter(|s| !s.is_empty())
     }
 
-    /// Connects a TCP socket with `timeout`, sends a 2-byte length-prefixed DNS query,
-    /// and reads the length-prefixed DNS response via direct Linux syscalls.
-    pub fn tcp_dns_exchange(
-        ns: SocketAddr,
-        timeout: Duration,
-        packet: &[u8],
-    ) -> Result<Vec<u8>, OsError> {
-        let domain = match ns.ip() {
+    fn connect_tcp_fd(addr: SocketAddr, timeout: Duration) -> Result<OwnedFd, OsError> {
+        let domain = match addr.ip() {
             IpAddr::V4(_) => AF_INET,
             IpAddr::V6(_) => AF_INET6,
         };
         let fd = socket(domain, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)?;
-        let _guard = OwnedFd(fd);
+        let guard = OwnedFd(fd);
 
-        match connect_sockaddr(fd, ns) {
+        match connect_sockaddr(fd, addr) {
             Ok(()) => {}
             Err(e) if e.errno == EINPROGRESS => {
                 let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
@@ -1869,6 +1863,47 @@ pub mod linux {
         fcntl(fd, F_SETFL, flags & !O_NONBLOCK)?;
         set_sock_timeout(fd, SO_RCVTIMEO, timeout)?;
         set_sock_timeout(fd, SO_SNDTIMEO, timeout)?;
+        Ok(guard)
+    }
+
+    /// Blocking TCP stream backed directly by Linux socket syscalls (`ADR 0010`).
+    pub struct LinuxTcpStream {
+        fd: OwnedFd,
+    }
+
+    impl LinuxTcpStream {
+        /// Connects a TCP socket to `addr` with `timeout` via direct Linux syscalls.
+        pub fn connect_timeout(addr: SocketAddr, timeout: Duration) -> Result<Self, OsError> {
+            let fd = connect_tcp_fd(addr, timeout)?;
+            Ok(Self { fd })
+        }
+    }
+
+    impl std::io::Read for LinuxTcpStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            read_fd(self.fd.0, buf).map_err(|e| std::io::Error::from_raw_os_error(e.errno))
+        }
+    }
+
+    impl std::io::Write for LinuxTcpStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            write_fd(self.fd.0, buf).map_err(|e| std::io::Error::from_raw_os_error(e.errno))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Connects a TCP socket with `timeout`, sends a 2-byte length-prefixed DNS query,
+    /// and reads the length-prefixed DNS response via direct Linux syscalls.
+    pub fn tcp_dns_exchange(
+        ns: SocketAddr,
+        timeout: Duration,
+        packet: &[u8],
+    ) -> Result<Vec<u8>, OsError> {
+        let guard = connect_tcp_fd(ns, timeout)?;
+        let fd = guard.0;
 
         let len_prefix = (packet.len() as u16).to_be_bytes();
         write_all_fd(fd, &len_prefix)?;
