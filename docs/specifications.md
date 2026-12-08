@@ -1,0 +1,168 @@
+# emet 言語仕様書
+
+この仕様書は、Rust で実装する Haskell ライクな純粋関数型プログラミング言語 `emet` の言語核、型およびエフェクト体系、標準ライブラリ、標準テストライブラリ、ならびに `emet` CLI（Command Line Interface、コマンドラインインターフェース）の規範仕様を定める。
+現在 `emet` は設計仕様と基礎 ADR が採択された未実装の段階にあり、各節の規範判断は対応する `docs/adr/`（`Status: accepted-pending`）で定義し、未実装項目の実装順序と未決事項は [docs/roadmap.md](roadmap.md) で管理する。
+本仕様書と ADR の記述が食い違うときは ADR が正であり、どの節も対応する ADR から再構成できる粒度で記述する。
+
+## 設計原則
+
+`emet` の言語、処理系、およびツールチェーン全体の設計は、次の八つの原則に従う（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)）。
+
+1. **字下げに依存しない構文**：オフサイドルールおよび文末セミコロンを持たず、括弧の入れ子と継続トークンに基づく改行判定のみで宣言とブロックを区切る。
+2. **純粋第一級と Algebraic Effect への統一**：`IO` モナド、抜け道関数 `unsafePerformIO`、代入、可変変数、および言語例外を廃し、すべての作用を Koka 風のエフェクト行で静的に追跡する。
+3. **正格評価を基本とした予測可能性と明示的 `lazy`**：関数引数を左から右へ正格に評価し、`where` 内の 0 引数束縛および明示的に `lazy` キーワードを付けた対象を呼び出し単位の遅延メモ化（循環検出付き）とする。
+4. **厳密数値と末尾呼び出し保証**：浮動小数点数（`Float`、`Double`）を持たない任意精度階層（`Nat <: Int <: Rat`）と、相互再帰を含む末尾呼び出し最適化（TCO: Tail Call Optimization）を言語仕様として保証する。
+5. **型クラス、高階カインド、GADTs、および依存精製型の最初から導入**：高階カインド（HKT: Higher-Kinded Types）、型クラス、および GADTs（Generalized Algebraic Data Types、一般化代数的データ型）に加え、依存型、精製型、および `assume` を言語の基礎として最初から組み込む。
+6. **一つの原因に一つのエラーコード**：異なる原因の誤りを一つの診断コードにまとめず、利用者が診断コードから修正方法を一意に引けるよう原因ごとにコードを分ける。
+7. **diagnostics の決定性**：同じ入力ソースと設定からは、ワーカースレッド数、実行順序、マシン、および実行環境によらず、常に同じコード、メッセージ、スパン、並び順で診断を出力する。
+8. **もぐらの数がわからないもぐら叩きをさせない**：一回の実行で判定できる独立した誤り（回復可能な構文エラー、複数宣言および複数ファイル間の型、エフェクト、網羅性、lint、テスト失敗）は最初の誤りで停止せずすべて報告し、一つの根本原因から生じた派生エラーを重ねて件数を水増ししない。
+
+## プロジェクト構成とモジュール解決
+
+プロジェクト構成とモジュール解決は、Rust（Cargo）の規則にならって統一し、モジュール間の循環参照を静的エラーとして防ぐ（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md)）。
+
+- **プロジェクトマニフェスト（`emet.toml`）**：パッケージ名、バージョン、エントリポイント、ターゲット既定値、依存パッケージ、およびテスト設定をパッケージルートの `emet.toml` で管理する。
+サブディレクトリから CLI を実行した場合でも、親階層を辿って最寄りの `emet.toml` を基準にパッケージツリーを一意に解決する。
+- **1 ファイル 1 モジュール**：各 `.emet` ファイルが 1 つのモジュールを構成し、ソース先頭に `module` 宣言を書かない（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
+- **可視性（Rust 準拠 `pub`）**：修飾のない宣言は既定でプライベート（現モジュールおよび子孫モジュール内から可視）とする。
+可視範囲を広げる際は Rust に合わせて `pub`（全体公開）、`pub(package)`（パッケージ内公開）、`pub(super)`（親モジュール公開）、および `pub(in <path>)`（指定祖先モジュール配下公開）を用い、データ型やレコードのフィールド可視性も同じ規則に従う（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md)）。
+権限範囲を超えた越境アクセスは静的エラーとする。
+- **循環参照の禁止**：モジュール間の参照有向グラフを構築し、自己参照または 2 モジュール以上にまたがる閉路を検出した場合は、コンパイル時エラーとして拒否する。
+
+## 字句、レイアウト、および構文規則
+
+ソースコードの解析入力として、`tett23/peg-hs`（rc7 準備中、`tett23/peg-hs ADR 0105` にて `accepted-pending`）が出力する AST（Abstract Syntax Tree、抽象構文木）JSON および CST（Concrete Syntax Tree、具象構文木）JSON を使用する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
+
+### 文字コード、コメント、識別子、および予約語
+
+- **文字コードと改行**：ソースファイルは BOM なしの UTF-8 とし、改行コードは LF のみを受理する。
+先頭 BOM、不正な UTF-8 バイト列、および CR を含む改行は読み込み段階で構文前のエラーとする。
+- **コメント**：`--` から行末までの単一行コメントのみを持ち、ブロックコメントは持たない。
+- **識別子**：ASCII 英字、数字、および `_` からなり、識別子内に `-` は書けない。
+小文字または `_` で始まる識別子は値、関数、型変数、およびエフェクト行変数を表し、大文字で始まる識別子は型、データコンストラクタ、およびエフェクト名を表す。
+一文字の `_` はパターンのワイルドカードとする。
+- **予約語**：
+  - 構文キーワード：`pub`, `data`, `type`, `import`, `where`, `case`, `of`, `otherwise`, `class`, `instance`, `deriving`, `default`, `effect`, `perform`, `handle`, `with`, `resume`, `assume`, `in`（`assume ... in` 構文の一部）, `lazy`（明示的遅延評価の指定）。
+なお、`handle ... with` の `return` 節と `Monad` の衝突回避規則は型クラス細部仕様で確定する。
+  - 非採用の予約語（診断対象）：`as`, `if`, `then`, `else`, `for`, `while`, `let`（および `assume ... in` 以外の文脈における単独の `in`）。
+誤って記述された場合は専用診断として報告する。
+  - Golem 固有の `.gm` 向け公開修飾語（`inline`, `block`, `filter`, `fn`）および Golem 意味論 IR 型（`Inline.*`, `Block.*`, `Layout.Drawing`, `Host`）は、汎用言語仕様の核から除外する。
+
+### リテラルと演算子
+
+- **数リテラル**：数字列（`[0-9]+`）は `Nat`、小数点 `.` または小文字指数 `e` を含む数値は任意精度有理数 `Rat` として解析する。
+`1.`、`.5`、大文字 `1E3`、および負の数リテラル自体は認めず、負数は単項 `-` または負数パターンとして扱う。
+- **文字と文字列**：文字列は `"`、文字は `'` で囲み、直接の改行は認めない。
+エスケープは `\"`、`\'`、`\\`、`\n`、`\t`、および `\u{16進数}` のみに限定し、閉じ引用符欠落やサロゲートおよび `U+10FFFF` 超過は構文エラーとする。
+- **単位値と記号**：単位型 `Unit` の値とパターンとして `()` を持ち、`Symbol` リテラル（`:name`、`: "文字列"`）を持つ。
+- **演算子順位と結合性**：1 関数適用（左結合）、2 `**`（右結合）、3 単項 `-`（前置）、4 `*` および `/` および `%`（左結合）、5 `+` および `-`（左結合）、6 `++` および `:`（右結合）、7 `==`、`/=`、`<`、`<=`、`>`、`>=`（非結合、`1 < x < 3` の連鎖はエラー）、8 `&&`（右結合、短絡評価）、9 `||`（右結合、短絡評価）、10 `? :`（偽の枝で右結合、真の枝で括弧なし `:` と `?` を禁止）。
+
+### 改行区切り（レイアウト非依存）
+
+トークン種別と括弧の入れ子によって、改行を項目の区切り `SepNl` と空白 `Nl` に分類する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
+
+- 最上位の宣言、`where { ... }` 内の束縛、および `case ... of { ... }` 内の選択肢は `SepNl` で区切る。
+- `( )`、`[ ]`、`{ }`、および型文脈の `< >` の内部の改行は常に空白 `Nl` として読む。
+- 二項演算子、`=`、`->`、`=>`、`::`、`,`、`?`、`:` の直後の改行、ならびに `|`、`-` を除く二項演算子、`?`、`:`、`where`、`->`、`=>` の直前の改行は `Nl` とする。
+- 二項演算子 `-` は直前の改行を読まず、行頭の `-` は負数または新しい項目として扱う。
+
+### 最上位宣言、局所束縛、および網羅性
+
+- **最上位宣言**：取り込み（`import`）、代数的データ型（`data`、レコード構文、および GADTs を含む）、型別名（`type`）、型クラス（`class`）、インスタンス（`instance`）、エフェクト（`effect`）、最上位型シグネチャ（必須、欠落はエラー）、および等式の八種類からなる。
+- **`where` 局所束縛**：関数の最後の等式の末尾にのみ `where { ... }` を配置でき、同じ関数の全等式から可視である一方、等式引数のパターン変数は `where` スコープから不可視とする。
+0 引数束縛のうち全等式で未参照のものは情報診断の対象とする。
+- **分岐と網羅性**：`if` と無名ラムダ式を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
+パターン網羅性と到達不能分岐は Maranget のベクトル有用性アルゴリズムで検査し、ガード列の末尾は後続無条件等式がない限り `otherwise` を必須とする。
+
+## 型システム
+
+`emet` の型システムは、最上位シグネチャ必須と局所 Hindley-Milner 型推論を土台に、高階カインド（HKT）、型クラス、GADTs、ならびに依存型、精製型、および `assume` を最初から統合する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0003](adr/0003-type-system-hkt-dependent-refinements.md)）。
+
+- **数値階層と基本型**：浮動小数点数を除いた任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、および 2 要素以上タプルを基本型とする。
+- **高階カインド（HKT）**：値型カインド `*`、型構築子カインド `* -> *`、および依存型用値種別（`Int -> * -> *` 等）を静的に検査し、`Functor f`、`Applicative f`、`Monad m`、`Foldable t`、`Traversable t` などの高階型多相を表現する。
+- **型クラスと導出**：`class`（スーパークラス制約およびメソッド型内のエフェクト行を含む）、`instance`（重複および非整合検出）、制約矢印 `=>`、`deriving`（`Eq`, `Ord`, `Show` 等）、および算術制約曖昧性解決の `default`（既定 `Rat`）を提供する。
+- **GADTs、依存型、精製型、および `assume`**：コンストラクタごとに明示的な結果型を定義できる GADTs（パターンマッチ時の局所型等式精製と型不整合による到達不能判定を含む）、値パラメータ `(n :: Int)`、インデックス付きデータ型（`Vec (n :: Int) a` 等）、依存関数型、および精製型（`{k :: Int | k > 0}`）を最初から言語核に組み込む。
+型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
+
+## Algebraic Effect システム
+
+`emet` は `IO` モナドおよび `unsafePerformIO` を持たず、すべての作用を Koka 風の行多相 Algebraic Effect として型表現する（[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)）。
+
+- **開放行変数の明示記法（案 2）**：HKT の型適用 `f a` との衝突を完全に防ぐため、エフェクト行は次の記法に統一する。
+  - **空エフェクト行（純粋関数）**：空エフェクト `<>` は省略可能であり、省略した `a -> b`（0 引数は `x :: Int`）と明示した `a -> <> b`（0 引数は `x :: <> Int`）を同一の純粋型として扱う。
+  - **閉鎖エフェクト集合**：`a -> <E1, E2> b`。
+  - **開放エフェクト行変数のみ**：先頭縦棒を伴う `a -> <|e> b`（例：`map :: (a -> <|e> b) -> List a -> <|e> List b`）。
+  - **具体エフェクトと行変数の合成**：`a -> <E1, E2 | e> b`。
+- **宣言、発生、および捕捉**：`effect Name param* { op :: ArgTy -> RetTy ... }` でエフェクトを宣言し、`perform Name.op arg...`（一意解決時は `perform op arg...`）で作用を発行し、`handle expr with { return pat -> ... ; op pat... -> ... }` と限定継続 `resume` で捕捉（Effect Masking）する。
+`handle` 内の `return` 節は多くても 1 個に限る。
+- **エフェクト配置と未処理エフェクトのコンパイル時エラー**：等式引数数 `n` に対する `n` 番目の矢印より前の部分適用位置にはエフェクトを記述できず、またエントリポイントおよび閉鎖境界で対応ハンドラが定義されていないエフェクトが残る場合はコンパイル時エラーとする。
+外部環境にアクセスするホストエフェクト（`File`, `Net`, `Console`, `Clock`, `Process` 等）はランタイム組み込みエフェクトとして保護し、一般コードからの無断偽装を禁止する。
+
+## 評価モデル、実行段階移行、および形式検証
+
+言語意味論の確定からネイティブおよび WebAssembly 実行基盤への展開までは、段階的パイプラインで進める（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）。
+
+- **評価戦略と TCO**：関数引数は左から右へ正格に評価し、`&&` と `||` のみ短絡評価とする。
+`where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
+等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
+- **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
+- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性は Lean 4 で証明し、コンパイラ、生成コード、およびランタイム（並列テストスケジューラを含む）のマルチスレッド動作保証は TLA+ または Lean 4 のうち適した手法で証明する計画である。
+
+## 診断コードと CLI
+
+単一バイナリ `emet` の配下に 8 つの主要サブコマンドを備え、すべての診断は前述の診断三原則（1 つの原因に 1 つのコード、diagnostics の決定性、一括収集）に従う（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）。
+
+### 診断コードと出力規約
+
+- **コード書式**：診断コードは `tett23/golem` とほぼ同じ `E` と 5 桁の数字（`^E[0-9]{5}$`、例：`E01001`）とする。
+なお、先頭 2 桁のカテゴリ番号割当は仕様のさらなる確定後に別 ADR で決定する。
+- **出力先分離と形式**：生成成果物、整形結果、および `explain` 本文は標準出力へ出力し、すべての診断メッセージは標準エラー出力へ出力する。
+`--format human` はスパン下線と修正ヒント付きで表示し（非 TTY および `NO_COLOR` 環境下では ANSI 色なし）、`--format json` は UTF-8 バイト範囲 `[start, end)` を持つ JSON Lines を出力する。
+- **共通終了コード**：`0` は成功、`1` はコンパイル、型、エフェクト、網羅性、lint、テスト、未整形検出、および評価時のエラー、`2` は CLI 引数誤り、`explain` の未知または不正コード、および構成解決エラーを表す。
+
+### サブコマンド一覧
+
+| サブコマンド | 役割 | 主な仕様と参照 ADR |
+| --- | --- | --- |
+| `emet build` | `emetc` 等でターゲット成果物へビルドする | `emet.toml` 起点解決、`-o`, `--target`, `--stats`, `--format`（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | バイナリ履歴最適化（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
+| `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
+| `emet repl` | 対話的評価環境を起動する | 端末プロンプト、補完、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet lint` | 静的解析を行い診断を報告する | `--deny warnings` で警告時も終了コード 1（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet fmt` | ソースを損失なく整形し `--check` で差分を検査する | `SepNl`/`Nl` に基づく 2 スペース字下げ、冪等性（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet lsp` | Language Server Protocol サーバーを起動する | `--stdio` JSON-RPC 2.0、`parsedPrefix` 部分復旧（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+| `emet explain [<CODE>...]` | 診断コードの一覧または詳細解説を表示する | 引数なし一覧、重複排除、未知および不正コード時終了コード 2（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)） |
+| `emet help [<SUBCOMMAND>]` | 全体または個別サブコマンドのヘルプを表示する | `emet --help` および `emet <subcommand> --help` と同価（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
+
+## 標準ライブラリと独立ランタイム基盤
+
+標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
+
+- **言語側標準ライブラリ**：`Prelude`、`Eq`、`Ord`、`Show`、`Read`、`Enum`、`Bounded`、数値および制御型クラス（`Functor`, `Applicative`, `Monad`, `Foldable`, `Traversable`）、`List`、`String`、`Symbol`、`Bytes`、`Map`、`Set`、ならびにエフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net` 等）を Haskell 標準ライブラリにならって提供し、実際の利用に応じて収録範囲を調整する。
+ただし正格評価に合わせた設計とし、`Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
+- **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では C の libc に一切依存せず直接システムコール（`Syscall6` 等）と vDSO を呼び出し、macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と async-signal-safe な `pipe` 通知を用いる。
+- **pure Rust ネットワーク、暗号、TLS、および X.509**：`/etc/hosts` と `/etc/resolv.conf` を直接読む DNS リゾルバ（UDP EDNS0 `1232` バイトと `Truncated` 時 TCP フォールバック）、pure Rust 暗号プリミティブ（`openssl` や FFI 非依存）、TLS 1.2 および TLS 1.3、ならびに SAN 検証（CN 無視）と循環および検証回数上限（`maxChainSignatureChecks = 100`）を備えた X.509 パス検証を Go の実装と適合テスト群を手本に実装する。
+
+## 標準テストライブラリと並列最適化ランナー
+
+標準テストライブラリは本体ツールチェーンに統合し、単一サブコマンド `emet test` から全種類のテストを並列実行する（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）。
+
+- **統合モジュール構成と `TestTree`**：`Test`（`TestTree`, `WithResource`, `After`）、`Test.Assert`（基本表明）、`Test.Spec`（`describe`, `it`, `before`, `around`）、`Test.Prop`（統合シュリンク型 `Gen`, `Range`）、`Test.Prop.Exhaustive`（サイズ階層列 `tiers` による網羅検証）、`Test.Prop.StateMachine`（順次および並列状態機械検証）、`Test.Golden`（バイナリ比較、`--accept`, `--no-create`, `--size-cutoff`, `--delete-output`）、および `Test.Doc`（`-- >>>` と `:{`/`:}`）を共通の `TestTree` 中間表現へ正規化する。
+- **エフェクト許容規則（案 A＋サンドボックス）**：`it`, `prop`, `exhaustive` 等の標準テストには `<Fail, Rand, Trace>` のみを許可し、ファイルや時計が必要な場合はランナー提供の決定論的サンドボックスハンドラ（仮想 FS や仮想時計）内で並列安全に実行する。
+実ホスト OS リソースに触れるテストは専用の結合 API（`itHost`, `goldenVsFile` 等）へ型レベルで分離する。
+- **`doctest` のわかりやすい診断**：`peg-hs` CST から抽出した位置情報を用い、失敗時は対象ファイル名、コメント行番号、周辺コード抜粋、`-- >>>` 入力式、期待出力、実測出力、および構造化差分を明瞭に表示する。
+- **バイナリタイミングキャッシュ（案 T2）と並列スケジューリング**：過去の実行時間（`test_id`, `last_duration_us`, `ema_duration_us`, `sample_count`, `last_outcome`, `updated_at_epoch_s`）を `target/emet/test-timings.bin` へ記録し、`ema_duration_us` に基づく重み付き LPT（Longest Processing Time First、最長処理時間優先）整列でワーカースレッド（`-j`）へ分配する。
+バイナリ内容は `emet test timings [--format human|json]` で確認でき、`--no-history` と `--timings-read-only` で履歴参照と更新を制御できる。
+実行順序に関わらず出力は `TestTree` 定義順で決定論的に整列し、複数失敗時も途中で停止せず全件報告し、各プロパティテストのシードはルート `--seed` と `test_id` のハッシュから導出する。
+なお、微小テスト結合閾値や TLA+ または Lean 4 で検証するワークスティーリングの詳細不変条件は実装を進めて実測を確認した段階で確定する。
+
+## ADR 一覧
+
+- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`accepted-pending`）
+- [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`accepted-pending`）
+- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`accepted-pending`）
+- [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`accepted-pending`）
+- [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`accepted-pending`）
+- [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`accepted-pending`）
+- [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`accepted-pending`）
+- [ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化](adr/0008-integrated-testing-library-and-parallel-runner.md)（`accepted-pending`）
