@@ -1,0 +1,151 @@
+name: Formal
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  classify:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/ci/classify-changes.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  lean:
+    needs: classify
+    if: github.event_name != 'pull_request' || needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Lean 4.7.0 with SHA-256 verification
+        run: |
+          set -eu
+          toolchain=$(tr -d '[:space:]' < lean-toolchain)
+          if [ "$toolchain" != "leanprover/lean4:v4.7.0" ]; then
+            echo "unexpected lean-toolchain: $toolchain" >&2
+            exit 1
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive="$RUNNER_TEMP/lean-4.7.0-linux.tar.zst"
+          curl -fsSL -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.7.0/lean-4.7.0-linux.tar.zst
+          printf '6d7e1c6f951009b7f277df996c196c9747c0b6b80b30b74e61acc894577a3106  %s\n' "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --strip-components=1 -C "$RUNNER_TEMP/lean" -xf "$archive"
+          printf '%s/bin\n' "$RUNNER_TEMP/lean" >> "$GITHUB_PATH"
+      - name: Verify Lean proofs and forbid sorry/admit
+        run: |
+          set -eu
+          found=0
+          for f in formal/*.lean; do
+            [ -e "$f" ] || continue
+            found=1
+            if grep -nE '(^|[^[:alnum:]_])(sorry|admit)([^[:alnum:]_]|$)' "$f"; then
+              echo "forbidden sorry/admit found in $f" >&2
+              exit 1
+            fi
+            lean "$f"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "no formal/*.lean files found" >&2
+            exit 1
+          fi
+
+  tlc:
+    needs: classify
+    if: github.event_name != 'pull_request' || needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download tla2tools.jar v1.8.0 with SHA-256 verification
+        run: |
+          set -eu
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          printf '28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  %s\n' "$jar" | sha256sum -c -
+      - name: Run TLC model checker on all formal/*.tla specifications
+        run: |
+          set -eu
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          found=0
+          for tla in formal/*.tla; do
+            [ -e "$tla" ] || continue
+            found=1
+            cfg="${tla%.tla}.cfg"
+            if [ ! -f "$cfg" ]; then
+              echo "missing TLC config for $tla: expected $cfg" >&2
+              exit 1
+            fi
+            meta=$(mktemp -d "$RUNNER_TEMP/tlc-meta.XXXXXX")
+            java -cp "$jar" tlc2.TLC -workers auto -cleanup -metadir "$meta" -config "$cfg" "$tla"
+            rm -rf "$meta"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "no formal/*.tla files found" >&2
+            exit 1
+          fi
+
+  report-failure:
+    needs: [lean, tlc]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Create or update nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          existing_issue=$(gh issue list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --label formal-verification-failure \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // empty')
+          if [ -n "$existing_issue" ]; then
+            body=$(printf 'Nightly formal verification failed again on `%s`.\n\nWorkflow run: %s\n' "${GITHUB_SHA}" "${run_url}")
+            gh issue comment "$existing_issue" \
+              --repo "$GITHUB_REPOSITORY" \
+              --body "$body"
+          else
+            gh label create formal-verification-failure \
+              --repo "$GITHUB_REPOSITORY" \
+              --color d73a4a \
+              --description "Nightly formal verification failure" || true
+            body=$(printf 'Nightly formal verification workflow failed on `%s`.\n\nWorkflow run: %s\n' "${GITHUB_SHA}" "${run_url}")
+            gh issue create \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Nightly formal verification failed (${GITHUB_SHA})" \
+              --label formal-verification-failure \
+              --body "$body"
+          fi

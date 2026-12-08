@@ -24,7 +24,7 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 - [Formal verification models and traceability boundaries](docs/research/formal-verification-models.md) (in Japanese)
 
 CST and AST JSON decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7, alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
-Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling).
+Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
 ## Overview
 
@@ -69,7 +69,7 @@ The hooks enforce two repository rules locally:
 - `.githooks/pre-commit` runs `adr-guard` to ensure committed ADRs are immutable except for status lines and links, and that ADR references have links.
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
-CI runs both the [CI workflow](.github/workflows/ci.yml) (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked --all-targets`) and the [Docs workflow](.github/workflows/docs.yml).
+CI runs the [CI workflow](.github/workflows/ci.yml) (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked --all-targets`), the [Docs workflow](.github/workflows/docs.yml), and the [Formal workflow](.github/workflows/formal.yml) (Lean 4 proof checking and TLC model checking on non-doc pull requests and nightly schedules).
 A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds and tests.
 
 Run the full test suite with Cargo:
