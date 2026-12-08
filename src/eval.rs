@@ -98,6 +98,31 @@ pub struct EvalResult {
     pub stats: EvalStats,
 }
 
+/// Evaluation result paired with an optional structured host exit code (`Exit.exitWith`, ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalOutcome {
+    pub result: EvalResult,
+    pub exit_code: Option<i64>,
+}
+
+/// Rendered REPL evaluation result paired with an optional structured exit code (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplEvalResult {
+    pub rendered: String,
+    pub exit_code: Option<i64>,
+}
+
+/// Prepared imported module unit for multi-module evaluation (ADR 0022).
+#[derive(Debug, Clone)]
+pub struct ImportedEvalModule {
+    pub module_key: String,
+    pub aliases: Vec<String>,
+    pub module: Module,
+    pub import_all: bool,
+    pub import_named: Option<Vec<String>>,
+    pub export_unqualified: bool,
+}
+
 #[derive(Debug, Clone)]
 enum RuntimeVal {
     Unit,
@@ -273,6 +298,7 @@ struct ClassMethodDispatch {
 
 struct Program {
     functions: BTreeMap<String, Rc<FnDef>>,
+    qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>>,
     ctors: BTreeMap<String, CtorDef>,
     ctor_order: BTreeMap<String, usize>,
     class_methods: BTreeMap<String, ClassMethodDispatch>,
@@ -282,12 +308,18 @@ struct Program {
 
 impl Program {
     fn from_module(module: &Module) -> Self {
+        Self::from_modules_with_imports(module, &[])
+    }
+
+    fn from_modules_with_imports(main_module: &Module, imported: &[ImportedEvalModule]) -> Self {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
         let mut op_to_effect: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>> =
+            BTreeMap::new();
 
         for host_op in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
             let entry = op_to_effect.entry(host_op.op.to_owned()).or_default();
@@ -442,8 +474,247 @@ impl Program {
             std_unqualified.insert(exp.name.to_owned(), (exp.canonical, exp.arity));
         }
 
+        let mut functions = BTreeMap::new();
+
+        for imp_mod in imported {
+            let mut dep_sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+            let mut dep_sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
+            let mut dep_pub_names = BTreeSet::new();
+            let mut dep_eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+            let mut dep_parent_bindings: BTreeMap<String, RuntimeVal> = BTreeMap::new();
+
+            for exp in crate::stdlib::prelude_exports() {
+                dep_parent_bindings.insert(
+                    exp.name.to_owned(),
+                    RuntimeVal::BuiltinFn {
+                        name: exp.canonical.to_owned(),
+                        arity: exp.arity,
+                        args: Vec::new(),
+                    },
+                );
+            }
+
+            for decl in &imp_mod.module.decls {
+                match &decl.node {
+                    Decl::Import {
+                        target: ImportTarget::ModulePath(segs),
+                        ..
+                    } => {
+                        if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
+                            let mod_name = segs[1..].join(".");
+                            for exp in crate::stdlib::module_exports(&mod_name) {
+                                dep_parent_bindings
+                                    .entry(exp.name.to_owned())
+                                    .or_insert_with(|| RuntimeVal::BuiltinFn {
+                                        name: exp.canonical.to_owned(),
+                                        arity: exp.arity,
+                                        args: Vec::new(),
+                                    });
+                            }
+                        } else if let Some(last) = segs.last()
+                            && let Some(prev_fns) = qualified_functions.get(last)
+                        {
+                            for (fname, fdef) in prev_fns {
+                                dep_parent_bindings.entry(fname.clone()).or_insert_with(|| {
+                                    RuntimeVal::PartialFn {
+                                        fn_def: Rc::clone(fdef),
+                                        args: Vec::new(),
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Decl::TypeSig { vis, name, ty, .. } => {
+                        if *vis != crate::syntax::VisibilitySpec::Private {
+                            dep_pub_names.insert(name.clone());
+                        }
+                        dep_sig_lazy.insert(name.clone(), extract_sig_laziness(&ty.node));
+                        dep_sig_ret.insert(name.clone(), ty.node.clone());
+                    }
+                    Decl::Data {
+                        vis,
+                        name,
+                        params,
+                        ctors: cs,
+                        ..
+                    } if *vis != crate::syntax::VisibilitySpec::Private => {
+                        let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                        for (ord_idx, c) in cs.iter().enumerate() {
+                            ctor_order.insert(c.node.name.clone(), ord_idx);
+                            let (arity, field_names, field_types) = match &c.node.kind {
+                                CtorKind::Positional(args) => (
+                                    args.len(),
+                                    None,
+                                    args.iter().map(|a| a.node.clone()).collect(),
+                                ),
+                                CtorKind::Record(fields) => (
+                                    fields.len(),
+                                    Some(fields.iter().map(|f| f.node.name.clone()).collect()),
+                                    fields.iter().map(|f| f.node.ty.node.clone()).collect(),
+                                ),
+                                CtorKind::Gadt(ty) => {
+                                    let ftys = extract_gadt_field_types(&ty.node);
+                                    (ftys.len(), None, ftys)
+                                }
+                            };
+                            ctors.insert(
+                                c.node.name.clone(),
+                                CtorDef {
+                                    type_name: name.clone(),
+                                    ctor_name: c.node.name.clone(),
+                                    arity,
+                                    field_names,
+                                    type_params: pnames.clone(),
+                                    field_types,
+                                },
+                            );
+                        }
+                    }
+                    Decl::Class {
+                        vis,
+                        params,
+                        methods,
+                        defaults,
+                        ..
+                    } if *vis != crate::syntax::VisibilitySpec::Private => {
+                        let class_param_names: Vec<&str> =
+                            params.iter().map(|p| p.name.as_str()).collect();
+                        let mut def_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+                        for d in defaults {
+                            def_groups
+                                .entry(d.node.name.clone())
+                                .or_default()
+                                .push(d.node.clone());
+                        }
+                        for m in methods {
+                            let arity = count_type_arrows(&m.node.ty.node);
+                            let dispatch_arg_pos =
+                                find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
+                            let default_fn = def_groups.remove(&m.node.name).map(|eqs| {
+                                Rc::new(FnDef {
+                                    name: m.node.name.clone(),
+                                    arity,
+                                    lazy_params: vec![false; arity],
+                                    return_type: None,
+                                    equations: eqs,
+                                    captured_env: None,
+                                })
+                            });
+                            class_methods.insert(
+                                m.node.name.clone(),
+                                ClassMethodDispatch {
+                                    arity,
+                                    dispatch_arg_pos,
+                                    instances: BTreeMap::new(),
+                                    default_fn,
+                                },
+                            );
+                        }
+                    }
+                    Decl::Instance { args, methods, .. } => {
+                        let head_name = args
+                            .first()
+                            .and_then(|a| type_expr_head_name(&a.node))
+                            .unwrap_or_default();
+                        let mut inst_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+                        for m in methods {
+                            inst_groups
+                                .entry(m.node.name.clone())
+                                .or_default()
+                                .push(m.node.clone());
+                        }
+                        for (mname, eqs) in inst_groups {
+                            let arity = eqs.first().map_or(0, |e| e.params.len());
+                            let fn_def = Rc::new(FnDef {
+                                name: format!("{mname}@{head_name}"),
+                                arity,
+                                lazy_params: vec![false; arity],
+                                return_type: None,
+                                equations: eqs,
+                                captured_env: None,
+                            });
+                            if let Some(disp) = class_methods.get_mut(&mname) {
+                                disp.instances.insert(head_name.clone(), fn_def);
+                            }
+                        }
+                    }
+                    Decl::Effect { vis, name, ops, .. }
+                        if *vis != crate::syntax::VisibilitySpec::Private =>
+                    {
+                        for op_sig in ops {
+                            let entry = op_to_effect.entry(op_sig.node.name.clone()).or_default();
+                            if !entry.contains(name) {
+                                entry.push(name.clone());
+                            }
+                        }
+                    }
+                    Decl::FunEq(eq) => {
+                        dep_eq_groups
+                            .entry(eq.name.clone())
+                            .or_default()
+                            .push(eq.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            let dep_map = Rc::new(RefCell::new(BTreeMap::new()));
+            let dep_parent = Env::scope(dep_parent_bindings, None);
+            let dep_env = Env::where_frame(Rc::clone(&dep_map), Some(dep_parent));
+            let mut dep_fns: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
+            for (name, eqs) in dep_eq_groups {
+                let arity = eqs.first().map_or(0, |e| e.params.len());
+                let mut lazy_params = dep_sig_lazy.get(&name).cloned().unwrap_or_default();
+                lazy_params.resize(arity, false);
+                for eq in &eqs {
+                    for (i, p) in eq.params.iter().enumerate() {
+                        if matches!(p.node, Pattern::Lazy(_)) {
+                            lazy_params[i] = true;
+                        }
+                    }
+                }
+                let return_type = dep_sig_ret.get(&name).map(|t| extract_ret_type(t, arity));
+                let fn_def = Rc::new(FnDef {
+                    name: name.clone(),
+                    arity,
+                    lazy_params,
+                    return_type,
+                    equations: eqs,
+                    captured_env: Some(dep_env.clone()),
+                });
+                dep_map.borrow_mut().insert(
+                    name.clone(),
+                    RuntimeVal::PartialFn {
+                        fn_def: Rc::clone(&fn_def),
+                        args: Vec::new(),
+                    },
+                );
+                dep_fns.insert(name, fn_def);
+            }
+
+            for pub_name in dep_pub_names {
+                if let Some(fn_def) = dep_fns.get(&pub_name) {
+                    for alias in &imp_mod.aliases {
+                        qualified_functions
+                            .entry(alias.clone())
+                            .or_default()
+                            .insert(pub_name.clone(), Rc::clone(fn_def));
+                    }
+                    let expose_unqualified = imp_mod.export_unqualified
+                        || imp_mod.import_all
+                        || imp_mod
+                            .import_named
+                            .as_ref()
+                            .is_some_and(|names| names.contains(&pub_name));
+                    if expose_unqualified {
+                        functions.insert(pub_name, Rc::clone(fn_def));
+                    }
+                }
+            }
+        }
+
         let mut eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
-        for decl in &module.decls {
+        for decl in &main_module.decls {
             match &decl.node {
                 Decl::Import {
                     target: ImportTarget::ModulePath(segs),
@@ -583,7 +854,6 @@ impl Program {
             }
         }
 
-        let mut functions = BTreeMap::new();
         for (name, eqs) in eq_groups {
             let arity = eqs.first().map_or(0, |e| e.params.len());
             let mut lazy_params = sig_lazy.get(&name).cloned().unwrap_or_default();
@@ -611,6 +881,7 @@ impl Program {
 
         Self {
             functions,
+            qualified_functions,
             ctors,
             ctor_order,
             class_methods,
@@ -885,7 +1156,7 @@ pub fn compile_and_eval(
     args: Vec<Value>,
     config: &EvalConfig,
 ) -> Result<EvalResult, DiagnosticBag> {
-    compile_and_eval_inner(file, source, fn_name, args, config, None)
+    compile_and_eval_inner(file, source, fn_name, args, config, None).map(|o| o.result)
 }
 
 /// Parses, statically checks, and evaluates `fn_name(args)` using `host` for host effects.
@@ -897,7 +1168,19 @@ pub fn compile_and_eval_with_host(
     config: &EvalConfig,
     host: &dyn HostEffectHandler,
 ) -> Result<EvalResult, DiagnosticBag> {
-    compile_and_eval_inner(file, source, fn_name, args, config, Some(host))
+    compile_and_eval_inner(file, source, fn_name, args, config, Some(host)).map(|o| o.result)
+}
+
+/// Parses, statically checks, and evaluates `fn_name(args)`, propagating any structured `Exit.exitWith` code.
+pub fn compile_and_eval_outcome(
+    file: &str,
+    source: &str,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<EvalOutcome, DiagnosticBag> {
+    compile_and_eval_inner(file, source, fn_name, args, config, host)
 }
 
 fn compile_and_eval_inner(
@@ -907,7 +1190,7 @@ fn compile_and_eval_inner(
     args: Vec<Value>,
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
-) -> Result<EvalResult, DiagnosticBag> {
+) -> Result<EvalOutcome, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
     let Some(module) = parse_module(file, source, &mut bag) else {
         return Err(bag);
@@ -928,7 +1211,7 @@ pub fn eval_function(
     args: Vec<Value>,
     config: &EvalConfig,
 ) -> Result<EvalResult, Diagnostic> {
-    eval_function_inner(module, fn_name, args, config, None)
+    eval_function_inner(module, fn_name, args, config, None).map(|o| o.result)
 }
 
 /// Evaluates `fn_name` against a parsed [`Module`] using `host` for host effects.
@@ -940,7 +1223,19 @@ pub fn eval_function_with_host(
     config: &EvalConfig,
     host: &dyn HostEffectHandler,
 ) -> Result<EvalResult, Diagnostic> {
-    eval_function_inner(module, fn_name, args, config, Some(host))
+    eval_function_inner(module, fn_name, args, config, Some(host)).map(|o| o.result)
+}
+
+/// Evaluates `fn_name` against a parsed [`Module`], returning [`EvalOutcome`] with optional exit code.
+#[allow(clippy::result_large_err)]
+pub fn eval_function_outcome(
+    module: &Module,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<EvalOutcome, Diagnostic> {
+    eval_function_inner(module, fn_name, args, config, host)
 }
 
 #[allow(clippy::result_large_err)]
@@ -950,7 +1245,7 @@ fn eval_function_inner(
     args: Vec<Value>,
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
-) -> Result<EvalResult, Diagnostic> {
+) -> Result<EvalOutcome, Diagnostic> {
     let program = Program::from_module(module);
     let Some(fn_def) = program.functions.get(fn_name).cloned() else {
         return Err(Diagnostic::error(
@@ -963,8 +1258,14 @@ fn eval_function_inner(
     let ret_ty = fn_def.return_type.clone();
     let mut machine = Machine::new(&program, config, host);
     let mut res = machine.run_function(fn_def, runtime_args).map_err(|b| *b)?;
-    res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
-    Ok(res)
+    let exit_code = machine.exit_code;
+    if exit_code.is_none() {
+        res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
+    }
+    Ok(EvalOutcome {
+        result: res,
+        exit_code,
+    })
 }
 
 fn value_to_runtime(val: Value) -> RuntimeVal {
@@ -1078,6 +1379,7 @@ enum Control {
         env: Env,
         tail: bool,
     },
+    Exit(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -1342,6 +1644,7 @@ struct Machine<'a> {
     non_tail_depth: usize,
     kont: Vec<Frame>,
     target_type_hints: Vec<String>,
+    exit_code: Option<i64>,
 }
 
 type EvalRes<T> = Result<T, Box<Diagnostic>>;
@@ -1361,6 +1664,7 @@ impl<'a> Machine<'a> {
             non_tail_depth: 0,
             kont: Vec::new(),
             target_type_hints: Vec::new(),
+            exit_code: None,
         }
     }
 
@@ -1419,8 +1723,21 @@ impl<'a> Machine<'a> {
         };
 
         loop {
+            if self.exit_code.is_some() {
+                return Ok(EvalResult {
+                    value: Value::Unit,
+                    stats: self.stats.clone(),
+                });
+            }
             self.tick()?;
             control = match control {
+                Control::Exit(code) => {
+                    self.exit_code = Some(code);
+                    return Ok(EvalResult {
+                        value: Value::Unit,
+                        stats: self.stats.clone(),
+                    });
+                }
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
                 Control::InvokeFn { fn_def, args, tail } => {
                     self.step_invoke_fn(fn_def, args, tail)?
@@ -1792,6 +2109,37 @@ impl<'a> Machine<'a> {
                 }
             }
             Expr::FieldAccess { target, field } => {
+                if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, &field)
+                    && env.lookup(root_var).is_none()
+                    && !self.program.functions.contains_key(root_var)
+                {
+                    let (mod_key, sym) = match rest_segs.split_last() {
+                        Some((last, prefix)) => {
+                            let key = if prefix.is_empty() {
+                                root_var.to_owned()
+                            } else {
+                                format!("{root_var}::{}", prefix.join("::"))
+                            };
+                            (key, (*last).to_owned())
+                        }
+                        None => (root_var.to_owned(), field.clone()),
+                    };
+                    if let Some(mod_fns) =
+                        self.program.qualified_functions.get(&mod_key).or_else(|| {
+                            rest_segs.len().checked_sub(2).and_then(|idx| {
+                                self.program.qualified_functions.get(rest_segs[idx])
+                            })
+                        })
+                    {
+                        if let Some(fn_def) = mod_fns.get(&sym).cloned() {
+                            return self.invoke_or_partial_fn(fn_def, tail);
+                        }
+                        return Err(Self::err(
+                            "E02102",
+                            format!("unbound qualified symbol `{mod_key}.{sym}`"),
+                        ));
+                    }
+                }
                 self.kont.push(Frame::FieldAccess { field });
                 Ok(Control::Eval {
                     expr: target.node,
@@ -1904,6 +2252,16 @@ impl<'a> Machine<'a> {
                             tail,
                         })
                     }
+                } else if segs.len() >= 2
+                    && let Some(sym) = segs.last()
+                    && let Some(mod_fns) = self
+                        .program
+                        .qualified_functions
+                        .get(&segs[..segs.len() - 1].join("::"))
+                        .or_else(|| self.program.qualified_functions.get(&segs[0]))
+                    && let Some(fn_def) = mod_fns.get(sym).cloned()
+                {
+                    self.invoke_or_partial_fn(fn_def, tail)
                 } else {
                     Err(Self::err(
                         "E01013",
@@ -1911,6 +2269,29 @@ impl<'a> Machine<'a> {
                     ))
                 }
             }
+        }
+    }
+
+    fn invoke_or_partial_fn(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
+        if fn_def.arity == 0 {
+            if tail {
+                self.stats.tail_calls += 1;
+            } else {
+                self.push_non_tail_call()?;
+            }
+            Ok(Control::InvokeFn {
+                fn_def,
+                args: Vec::new(),
+                tail: true,
+            })
+        } else {
+            Ok(Control::ApplyVal {
+                val: RuntimeVal::PartialFn {
+                    fn_def,
+                    args: Vec::new(),
+                },
+                tail,
+            })
         }
     }
 
@@ -1953,7 +2334,7 @@ impl<'a> Machine<'a> {
     }
 
     fn invoke_host_effect(
-        &self,
+        &mut self,
         effect: &str,
         op: &str,
         args: Vec<RuntimeVal>,
@@ -1969,6 +2350,11 @@ impl<'a> Machine<'a> {
         let ret = host
             .handle_host_effect(effect, op, &host_args)
             .map_err(Box::new)?;
+        if effect == "Exit" && op == "exitWith" {
+            let code = value_to_i64_host(host_args.first())?;
+            self.exit_code = Some(code);
+            return Ok(Control::Exit(code));
+        }
         Ok(Control::ApplyVal {
             val: value_to_runtime(ret),
             tail,
@@ -3386,8 +3772,15 @@ impl<'a> Machine<'a> {
         sub.kont.push(Frame::SubcallStop);
         let mut control = sub.apply_saturated_ctrl(fn_val, args, true)?;
         let out = loop {
+            if sub.exit_code.is_some() {
+                break RuntimeVal::Unit;
+            }
             sub.tick()?;
             control = match control {
+                Control::Exit(code) => {
+                    sub.exit_code = Some(code);
+                    break RuntimeVal::Unit;
+                }
                 Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
                 Control::InvokeFn { fn_def, args, tail } => {
                     sub.step_invoke_fn(fn_def, args, tail)?
@@ -3417,6 +3810,9 @@ impl<'a> Machine<'a> {
         };
         self.stats.steps = sub.stats.steps;
         self.stats.trace.extend(sub.stats.trace);
+        if sub.exit_code.is_some() {
+            self.exit_code = sub.exit_code;
+        }
         Ok(out)
     }
 
@@ -3430,8 +3826,15 @@ impl<'a> Machine<'a> {
         sub.kont.push(Frame::SubcallStop);
         let mut control = sub.force_or_continue(val, true)?;
         let out = loop {
+            if sub.exit_code.is_some() {
+                break RuntimeVal::Unit;
+            }
             sub.tick()?;
             control = match control {
+                Control::Exit(code) => {
+                    sub.exit_code = Some(code);
+                    break RuntimeVal::Unit;
+                }
                 Control::Eval { expr, env, tail } => sub.step_eval(expr, env, tail)?,
                 Control::InvokeFn { fn_def, args, tail } => {
                     sub.step_invoke_fn(fn_def, args, tail)?
@@ -3461,6 +3864,9 @@ impl<'a> Machine<'a> {
         };
         self.stats.steps = sub.stats.steps;
         self.stats.trace.extend(sub.stats.trace);
+        if sub.exit_code.is_some() {
+            self.exit_code = sub.exit_code;
+        }
         Ok(out)
     }
 
@@ -6898,6 +7304,19 @@ pub fn eval_doctest_expr(
     expr_src: &str,
     config: &EvalConfig,
 ) -> Result<String, DiagnosticBag> {
+    eval_repl_expr_with_imports(module, &[], expr_src, config, None).map(|r| r.rendered)
+}
+
+/// Parses and evaluates a REPL expression against `module` and `imported` modules,
+/// optionally using `host` for allowed host effects, and returning the rendered value
+/// together with any structured `Exit.exitWith` code (ADR 0022).
+pub fn eval_repl_expr_with_imports(
+    module: &Module,
+    imported: &[ImportedEvalModule],
+    expr_src: &str,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<ReplEvalResult, DiagnosticBag> {
     let wrapper_name = "__emet_doctest_expr__";
     let trimmed = expr_src.trim();
     let paren_snippet = format!("{wrapper_name} = (\n{trimmed}\n)\n");
@@ -6926,18 +7345,68 @@ pub fn eval_doctest_expr(
     };
     let mut combined = module.clone();
     combined.decls.append(&mut tmp_mod.decls);
-    let program = Program::from_module(&combined);
+    let program = Program::from_modules_with_imports(&combined, imported);
     let Some(fn_def) = program.functions.get(wrapper_name).cloned() else {
         return Err(bag);
     };
-    let mut machine = Machine::new(&program, config, None);
+    let mut machine = Machine::new(&program, config, host);
     let res = machine
         .run_function_raw(fn_def, Vec::new())
         .map_err(|d| DiagnosticBag::new().with(*d))?;
+    if let Some(code) = machine.exit_code {
+        return Ok(ReplEvalResult {
+            rendered: "()".to_owned(),
+            exit_code: Some(code),
+        });
+    }
     let forced = machine
         .deep_force_runtime(res)
         .map_err(|d| DiagnosticBag::new().with(*d))?;
-    Ok(show_runtime_val(&forced))
+    Ok(ReplEvalResult {
+        rendered: show_runtime_val(&forced),
+        exit_code: None,
+    })
+}
+
+fn extract_field_chain<'a>(
+    target: &'a Expr,
+    last_field: &'a str,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut segs = vec![last_field];
+    let mut cur = target;
+    while let Expr::FieldAccess {
+        target: inner,
+        field,
+    } = cur
+    {
+        segs.push(field.as_str());
+        cur = &inner.node;
+    }
+    if let Expr::Var(root) = cur {
+        segs.reverse();
+        Some((root.as_str(), segs))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn value_to_i64_host(val: Option<&Value>) -> EvalRes<i64> {
+    match val {
+        Some(Value::Nat(n)) => n
+            .to_u64()
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| Machine::err("E04001", "exit code out of range")),
+        Some(Value::Int(i)) => {
+            let mag = i
+                .magnitude()
+                .to_u64()
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| Machine::err("E04001", "exit code out of range"))?;
+            Ok(if i.is_neg() { -mag } else { mag })
+        }
+        _ => Err(Machine::err("E04001", "Exit.exitWith expects Int")),
+    }
 }
 
 impl<'a> Machine<'a> {
@@ -6952,8 +7421,15 @@ impl<'a> Machine<'a> {
             tail: true,
         };
         let raw_val = loop {
+            if self.exit_code.is_some() {
+                return Ok(RuntimeVal::Unit);
+            }
             self.tick()?;
             control = match control {
+                Control::Exit(code) => {
+                    self.exit_code = Some(code);
+                    return Ok(RuntimeVal::Unit);
+                }
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
                 Control::InvokeFn { fn_def, args, tail } => {
                     self.step_invoke_fn(fn_def, args, tail)?

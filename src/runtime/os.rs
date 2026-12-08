@@ -470,6 +470,7 @@ pub mod linux {
         pub const SYS_EXECVE: usize = 59;
         pub const SYS_WAIT4: usize = 61;
         pub const SYS_FCNTL: usize = 72;
+        pub const SYS_IOCTL: usize = 16;
         pub const SYS_GETCWD: usize = 79;
         pub const SYS_UNAME: usize = 63;
         pub const SYS_GETTIMEOFDAY: usize = 96;
@@ -489,6 +490,7 @@ pub mod linux {
     mod nr {
         pub const SYS_GETCWD: usize = 17;
         pub const SYS_FCNTL: usize = 25;
+        pub const SYS_IOCTL: usize = 29;
         pub const SYS_MKDIRAT: usize = 34;
         pub const SYS_UNLINKAT: usize = 35;
         pub const SYS_OPENAT: usize = 56;
@@ -1371,6 +1373,82 @@ pub mod linux {
         Ok(())
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KernelTermios {
+        pub c_iflag: u32,
+        pub c_oflag: u32,
+        pub c_cflag: u32,
+        pub c_lflag: u32,
+        pub c_line: u8,
+        pub c_cc: [u8; 48],
+    }
+
+    impl Default for KernelTermios {
+        fn default() -> Self {
+            Self {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_line: 0,
+                c_cc: [0; 48],
+            }
+        }
+    }
+
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+    const ICANON: u32 = 0x0002;
+    const ECHO: u32 = 0x0008;
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
+
+    pub fn enable_raw_termios(fd: i32) -> Result<KernelTermios, OsError> {
+        let mut orig = KernelTermios::default();
+        unsafe {
+            syscall6(
+                nr::SYS_IOCTL,
+                fd as usize,
+                TCGETS,
+                (&raw mut orig) as usize,
+                0,
+                0,
+                0,
+            )
+        }?;
+        let mut raw = orig;
+        raw.c_lflag &= !(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        unsafe {
+            syscall6(
+                nr::SYS_IOCTL,
+                fd as usize,
+                TCSETS,
+                (&raw const raw) as usize,
+                0,
+                0,
+                0,
+            )
+        }?;
+        Ok(orig)
+    }
+
+    pub fn restore_termios(fd: i32, orig: &KernelTermios) {
+        let _ = unsafe {
+            syscall6(
+                nr::SYS_IOCTL,
+                fd as usize,
+                TCSETS,
+                (orig as *const KernelTermios) as usize,
+                0,
+                0,
+                0,
+            )
+        };
+    }
+
     // =========================================================================
     // High-level libc-free FS, Env, Process, and Socket helpers for Linux
     // =========================================================================
@@ -1946,6 +2024,23 @@ pub mod darwin {
     pub const POLLIN: i16 = 0x0001;
     pub const CLOCK_REALTIME: i32 = 0;
     pub const CLOCK_MONOTONIC: i32 = 6;
+    const TCSANOW: i32 = 0;
+    const ICANON: u64 = 0x0100;
+    const ECHO: u64 = 0x0008;
+    const VMIN: usize = 16;
+    const VTIME: usize = 17;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DarwinTermios {
+        pub c_iflag: u64,
+        pub c_oflag: u64,
+        pub c_cflag: u64,
+        pub c_lflag: u64,
+        pub c_cc: [u8; 20],
+        pub c_ispeed: u64,
+        pub c_ospeed: u64,
+    }
 
     #[link(name = "System")]
     unsafe extern "C" {
@@ -1960,7 +2055,32 @@ pub mod darwin {
         fn arc4random_buf(buf: *mut u8, nbytes: usize);
         fn nanosleep(rqtp: *const Timespec, rmtp: *mut Timespec) -> i32;
         fn gethostname(name: *mut u8, namelen: usize) -> i32;
+        fn tcgetattr(fd: i32, termios_p: *mut DarwinTermios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const DarwinTermios) -> i32;
         fn __error() -> *mut i32;
+    }
+
+    pub fn enable_raw_termios(fd: i32) -> Result<DarwinTermios, OsError> {
+        let mut orig = DarwinTermios::default();
+        if unsafe { tcgetattr(fd, &raw mut orig) } != 0 {
+            return Err(OsError {
+                errno: last_errno(),
+            });
+        }
+        let mut raw = orig;
+        raw.c_lflag &= !(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        if unsafe { tcsetattr(fd, TCSANOW, &raw const raw) } != 0 {
+            return Err(OsError {
+                errno: last_errno(),
+            });
+        }
+        Ok(orig)
+    }
+
+    pub fn restore_termios(fd: i32, orig: &DarwinTermios) {
+        let _ = unsafe { tcsetattr(fd, TCSANOW, orig) };
     }
 
     #[inline]
@@ -2307,5 +2427,39 @@ pub fn hostname() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         darwin::hostname()
+    }
+}
+
+/// RAII guard switching a TTY file descriptor to raw non-canonical mode and restoring on drop.
+pub struct RawTermiosGuard {
+    fd: i32,
+    #[cfg(target_os = "linux")]
+    orig: linux::KernelTermios,
+    #[cfg(target_os = "macos")]
+    orig: darwin::DarwinTermios,
+}
+
+impl RawTermiosGuard {
+    /// Enables raw input mode (`!ICANON & !ECHO`) on `fd` (typically `0` for stdin).
+    pub fn enter(fd: i32) -> Result<Self, OsError> {
+        #[cfg(target_os = "linux")]
+        {
+            let orig = linux::enable_raw_termios(fd)?;
+            Ok(Self { fd, orig })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let orig = darwin::enable_raw_termios(fd)?;
+            Ok(Self { fd, orig })
+        }
+    }
+}
+
+impl Drop for RawTermiosGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        linux::restore_termios(self.fd, &self.orig);
+        #[cfg(target_os = "macos")]
+        darwin::restore_termios(self.fd, &self.orig);
     }
 }

@@ -1,6 +1,6 @@
 # ADR 0022: REPL の対話支援完成と欠落ホストエフェクト実装
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
