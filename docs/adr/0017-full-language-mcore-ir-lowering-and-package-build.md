@@ -1,6 +1,6 @@
 # ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
