@@ -2,6 +2,8 @@
 
 pub mod diagnostic;
 pub mod explain;
+pub mod manifest;
+pub mod module;
 
 use std::io::Write;
 
