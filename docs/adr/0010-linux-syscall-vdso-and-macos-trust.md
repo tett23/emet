@@ -1,6 +1,6 @@
 # ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

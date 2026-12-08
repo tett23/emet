@@ -1,6 +1,6 @@
 # ADR 0011: Go 準拠 DNS リゾルバの DoS およびスプーフィング対策と解決網羅テスト
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

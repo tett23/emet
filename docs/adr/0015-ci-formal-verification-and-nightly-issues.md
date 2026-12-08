@@ -1,6 +1,6 @@
 # ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

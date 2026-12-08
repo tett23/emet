@@ -1,6 +1,6 @@
 # ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md"],"kind":"supplement","note":"純粋テスト区分FS境界強化と実タイムアウトおよび並列状態機械出力照合を追加"}]
 
 ## 文脈
 

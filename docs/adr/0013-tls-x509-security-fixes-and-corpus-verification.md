@@ -1,6 +1,6 @@
 # ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

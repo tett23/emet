@@ -1,6 +1,6 @@
 # ADR 0009: パス封じ込め強制、パーサ再帰深度上限、および境界形式検証
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
