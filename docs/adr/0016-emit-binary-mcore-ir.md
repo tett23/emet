@@ -1,6 +1,6 @@
 # ADR 0016: バイナリ形式 `mcore-ir` の生成、`--emit mcore-ir`、および形式検証
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
