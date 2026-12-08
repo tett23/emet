@@ -182,7 +182,7 @@
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
 - [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`accepted`）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`accepted`）
-- [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`accepted`）
+- [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`superseded`）
 - [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`superseded`）
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`superseded`）
 - [ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化](adr/0008-integrated-testing-library-and-parallel-runner.md)（`superseded`）
@@ -196,3 +196,6 @@
 - [ADR 0016: バイナリ形式 `mcore-ir` の生成、`--emit mcore-ir`、および形式検証](adr/0016-emit-binary-mcore-ir.md)（`superseded`）
 - [ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)（`accepted`）
 - [ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)（`accepted-pending`）
+- [ADR 0019: ロスレス CST フォーマッタの完全化と構造改行およびレイアウト整合](adr/0019-lossless-cst-formatter-and-layout-completion.md)（`accepted-pending`）
+- [ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化](adr/0020-scope-resolved-linter-and-package-analysis.md)（`accepted-pending`）
+- [ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合](adr/0021-lsp-full-features-workspace-and-utf16.md)（`accepted-pending`）
