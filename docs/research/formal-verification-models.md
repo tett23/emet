@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -73,10 +73,24 @@
 | `Emet.VdsoAndSyscall.resolveDynamicSymbolOffset_in_bounds` | `src/runtime/os.rs` の `parse_elf64_vdso_symbol` | `PT_LOAD` と `PT_DYNAMIC` によるシンボル解決結果の境界内収束と短画像時 `none` 返却 |
 | `Emet.VdsoAndSyscall.checkedTimespecNanos_le_u64Cap` | `src/runtime/os.rs` の `checked_timespec_nanos` | 検査付き `sec * 10^9 + nsec` 演算の `u64` 上限遵守と桁溢れ時 `none` 返却 |
 
+## DNS 圧縮名前復号の停止性および上限モデル（Lean 4）
+
+DNS ワイヤー形式の圧縮名前復号における有限停止性、非圧縮ドメイン名長上限（`254` バイト）、圧縮ポインタ追跡回数上限（`64` 回）、および単一ラベル内 `.` 拒否は、[formal/DnsName.lean](../../formal/DnsName.lean) で定義する（[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)）。
+このモデルは、純粋 Rust 実装である [src/runtime/dns.rs](../../src/runtime/dns.rs) の `read_name`、`NON_ENCODED_NAME_MAX`、および `MAX_POINTER_JUMPS` に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.DnsName.potential` | `src/runtime/dns.rs` の `read_name` ループ測度 | 各ジャンプまたはラベル消費ステップで狭義単調減少するポテンシャル |
+| `Emet.DnsName.decodeLoop_bounds` | `src/runtime/dns.rs` の `read_name` | 任意の悪意ある入力で `hops <= 64` かつ `decodedLen <= 254` を維持して停止する性質 |
+| `Emet.DnsName.decodeName_bounds` | `src/runtime/dns.rs` の `NON_ENCODED_NAME_MAX` と `MAX_POINTER_JUMPS` | 初期状態 `(offset, 0, 0)` からの有限停止および両上限遵守の主定理 |
+| `Emet.DnsName.pointer_cycle_rejected` | `src/runtime/dns.rs` の循環ポインタ検査 | 自己参照ポインタが `64` 回で `.malformed` 停止する性質 |
+| `Emet.DnsName.decodeLoop_rejects_over_254` | `src/runtime/dns.rs` の `254` バイト超過検査 | `254` バイト境界を超えるラベルを即時 `.malformed` として拒否する性質 |
+| `Emet.DnsName.embedded_dot_rejected` | `src/runtime/dns.rs` のラベル内 `.` 検査 | ラベル内ドットを含む入力を `.malformed` として拒否する性質 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。

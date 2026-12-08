@@ -4,21 +4,29 @@
 //! with EDNS0 `1232`-byte UDP payload advertisements, falls back to TCP when the
 //! `Truncated` (`TC`) flag is set, and runs parallel `A`/`AAAA` lookups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_os = "linux"))]
 use std::fs;
 #[cfg(not(target_os = "linux"))]
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(not(target_os = "linux"))]
 use std::net::{TcpStream, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::time::Duration;
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
 
 /// Maximum EDNS0 UDP payload size (aligned with Go `maxDNSPacketSize = 1232`).
 pub const MAX_DNS_PACKET_SIZE: usize = 1232;
+/// Maximum non-encoded DNS domain name length (aligned with Go `nonEncodedNameMax = 254`).
+pub const NON_ENCODED_NAME_MAX: usize = 254;
+/// Maximum compression pointer jumps allowed while decoding a DNS name.
+pub const MAX_POINTER_JUMPS: usize = 64;
+/// Maximum CNAME hops followed during name resolution.
+pub const MAX_CNAME_HOPS: usize = 8;
 /// Default `ndots` option in `/etc/resolv.conf`.
 pub const DEFAULT_NDOTS: u8 = 1;
 /// Default query timeout in seconds.
@@ -198,7 +206,10 @@ impl DnsConfig {
                     }
                 }
                 "search" => {
-                    cfg.search = fields.map(str::to_owned).collect();
+                    cfg.search = fields
+                        .filter(|s| !s.trim_end_matches('.').is_empty())
+                        .map(str::to_owned)
+                        .collect();
                 }
                 "options" => {
                     for opt in fields {
@@ -220,7 +231,7 @@ impl DnsConfig {
                                 "single-request" | "single-request-reopen" => {
                                     cfg.single_request = true;
                                 }
-                                "use-vc" | "tcp" => cfg.use_vc = true,
+                                "use-vc" | "usevc" | "tcp" => cfg.use_vc = true,
                                 "trust-ad" => cfg.trust_ad = true,
                                 _ => {}
                             }
@@ -234,8 +245,31 @@ impl DnsConfig {
         if cfg.nameservers.is_empty() {
             cfg.nameservers = Self::default().nameservers;
         }
+        if cfg.search.is_empty() {
+            cfg.search = dns_default_search();
+        }
         cfg
     }
+}
+
+/// Derives default DNS search domain from a hostname (Go `dnsDefaultSearch`).
+#[must_use]
+pub fn dns_default_search_from_hostname(hostname: &str) -> Vec<String> {
+    if let Some((_, domain)) = hostname.split_once('.') {
+        let trimmed = domain.trim_end_matches('.');
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_owned()];
+        }
+    }
+    Vec::new()
+}
+
+/// Derives default DNS search domain from the system hostname.
+#[must_use]
+pub fn dns_default_search() -> Vec<String> {
+    crate::runtime::os::hostname()
+        .map(|hn| dns_default_search_from_hostname(&hn))
+        .unwrap_or_default()
 }
 
 /// DNS resource record type codes.
@@ -270,6 +304,7 @@ pub struct DnsHeader {
     pub tc: bool,
     pub rd: bool,
     pub ra: bool,
+    pub ad: bool,
     pub rcode: u8,
     pub qdcount: u16,
     pub ancount: u16,
@@ -338,6 +373,18 @@ impl DnsMessage {
             })
             .collect()
     }
+
+    /// Extracts all `CNAME` target names from answer records.
+    #[must_use]
+    pub fn cname_targets(&self) -> Vec<String> {
+        self.answers
+            .iter()
+            .filter_map(|r| match &r.rdata {
+                DnsRdata::Cname(target) => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Encodes an RFC 1035 DNS query packet with an EDNS0 OPT record (`edns_udp_size`).
@@ -347,14 +394,30 @@ pub fn encode_query(
     qtype: RecordType,
     edns_udp_size: u16,
 ) -> Result<Vec<u8>, DnsError> {
+    encode_query_with_options(id, name, qtype, edns_udp_size, false)
+}
+
+/// Encodes an RFC 1035 DNS query packet with optional `AD` (`trust_ad`) flag.
+pub fn encode_query_with_options(
+    id: u16,
+    name: &str,
+    qtype: RecordType,
+    edns_udp_size: u16,
+    trust_ad: bool,
+) -> Result<Vec<u8>, DnsError> {
     let trimmed = name.trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(DnsError::InvalidName(name.to_owned()));
     }
 
+    let mut flags: u16 = 0x0100; // RD=1
+    if trust_ad {
+        flags |= 0x0020; // AD=1
+    }
+
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
     out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
@@ -401,6 +464,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<DnsMessage, DnsError> {
         tc: (flags & 0x0200) != 0,
         rd: (flags & 0x0100) != 0,
         ra: (flags & 0x0080) != 0,
+        ad: (flags & 0x0020) != 0,
         rcode: (flags & 0x000F) as u8,
         qdcount,
         ancount,
@@ -469,11 +533,16 @@ fn read_u32_be(bytes: &[u8], pos: &mut usize) -> Result<u32, DnsError> {
     Ok(val)
 }
 
-fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, DnsError> {
+/// Decodes a compressed or uncompressed DNS domain name from `bytes` starting at `*pos`.
+///
+/// Enforces Go-compatible limits: `NON_ENCODED_NAME_MAX = 254`, `MAX_POINTER_JUMPS = 64`,
+/// no `.` inside a single label (Go #56246), and `"."` for the root label.
+pub fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, DnsError> {
     let mut labels = Vec::new();
     let mut cur = *pos;
     let mut jumped = false;
     let mut jumps = 0usize;
+    let mut decoded_len = 0usize;
 
     loop {
         if cur >= bytes.len() {
@@ -499,7 +568,7 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, DnsError> {
                 jumped = true;
             }
             jumps += 1;
-            if jumps > 64 {
+            if jumps > MAX_POINTER_JUMPS {
                 return Err(DnsError::MalformedPacket("compression pointer loop"));
             }
             cur = offset;
@@ -513,13 +582,25 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, DnsError> {
         if cur + llen > bytes.len() {
             return Err(DnsError::MalformedPacket("truncated label"));
         }
-        let label = std::str::from_utf8(&bytes[cur..cur + llen])
+        let raw_label = &bytes[cur..cur + llen];
+        if raw_label.contains(&b'.') {
+            return Err(DnsError::MalformedPacket("DNS label contains dot"));
+        }
+        if decoded_len + llen >= NON_ENCODED_NAME_MAX {
+            return Err(DnsError::MalformedPacket("DNS name exceeds 254 bytes"));
+        }
+        let label = std::str::from_utf8(raw_label)
             .map_err(|_| DnsError::MalformedPacket("non-UTF-8 DNS label"))?;
+        decoded_len += llen + 1;
         labels.push(label.to_owned());
         cur += llen;
     }
 
-    Ok(labels.join("."))
+    if labels.is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(labels.join("."))
+    }
 }
 
 fn read_rr(bytes: &[u8], pos: &mut usize) -> Result<DnsRecord, DnsError> {
@@ -612,58 +693,141 @@ impl DnsResolver {
         if !host_ips.is_empty() {
             return Ok(host_ips);
         }
+        if self.config.nameservers.is_empty() {
+            return Err(DnsError::NoNameservers);
+        }
 
         let candidates = self.expand_search_names(host);
         let mut last_err = None;
-        for name in candidates {
-            let (res_a, res_aaaa) = if self.config.single_request {
-                (
-                    self.query(&name, RecordType::A),
-                    self.query(&name, RecordType::Aaaa),
-                )
-            } else {
-                std::thread::scope(|s| {
-                    let h_a = s.spawn(|| self.query(&name, RecordType::A));
-                    let h_aaaa = s.spawn(|| self.query(&name, RecordType::Aaaa));
-                    (
-                        h_a.join().unwrap_or_else(|_| {
-                            Err(DnsError::Io("A query thread panicked".into()))
-                        }),
-                        h_aaaa.join().unwrap_or_else(|_| {
-                            Err(DnsError::Io("AAAA query thread panicked".into()))
-                        }),
-                    )
-                })
-            };
+        let mut saw_any_noerror = false;
 
-            let mut addrs = Vec::new();
-            if let Ok(m) = res_a {
-                addrs.extend(m.ipv4_addrs().into_iter().map(IpAddr::V4));
-            } else if let Err(e) = res_a {
-                last_err = Some(e);
-            }
-            if let Ok(m) = res_aaaa {
-                addrs.extend(m.ipv6_addrs().into_iter().map(IpAddr::V6));
-            } else if let Err(e) = res_aaaa {
-                last_err = Some(e);
-            }
-            if !addrs.is_empty() {
-                return Ok(addrs);
+        for name in candidates {
+            match self.resolve_single_name(&name) {
+                Ok(Some(addrs)) => return Ok(addrs),
+                Ok(None) => {
+                    saw_any_noerror = true;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
         }
-        Err(last_err.unwrap_or(DnsError::NoNameservers))
+        if saw_any_noerror {
+            Ok(Vec::new())
+        } else {
+            Err(last_err.unwrap_or(DnsError::NoNameservers))
+        }
+    }
+
+    fn query_a_and_aaaa(
+        &self,
+        name: &str,
+    ) -> (Result<DnsMessage, DnsError>, Result<DnsMessage, DnsError>) {
+        if self.config.single_request {
+            (
+                self.query(name, RecordType::A),
+                self.query(name, RecordType::Aaaa),
+            )
+        } else {
+            std::thread::scope(|s| {
+                let h_a = s.spawn(|| self.query(name, RecordType::A));
+                let h_aaaa = s.spawn(|| self.query(name, RecordType::Aaaa));
+                (
+                    h_a.join()
+                        .unwrap_or_else(|_| Err(DnsError::Io("A query thread panicked".into()))),
+                    h_aaaa
+                        .join()
+                        .unwrap_or_else(|_| Err(DnsError::Io("AAAA query thread panicked".into()))),
+                )
+            })
+        }
+    }
+
+    fn resolve_single_name(&self, initial_name: &str) -> Result<Option<Vec<IpAddr>>, DnsError> {
+        let mut current = initial_name.to_owned();
+        let mut visited = BTreeSet::new();
+        visited.insert(normalize_qname(&current));
+
+        for hop in 0..=MAX_CNAME_HOPS {
+            let (res_a, res_aaaa) = self.query_a_and_aaaa(&current);
+            let mut addrs = Vec::new();
+            let mut cnames = Vec::new();
+            let mut saw_noerror = false;
+            let mut last_err = None;
+
+            match res_a {
+                Ok(m) => {
+                    saw_noerror = true;
+                    addrs.extend(m.ipv4_addrs().into_iter().map(IpAddr::V4));
+                    cnames.extend(m.cname_targets());
+                }
+                Err(e) => last_err = Some(e),
+            }
+            match res_aaaa {
+                Ok(m) => {
+                    saw_noerror = true;
+                    addrs.extend(m.ipv6_addrs().into_iter().map(IpAddr::V6));
+                    cnames.extend(m.cname_targets());
+                }
+                Err(e) => last_err = Some(e),
+            }
+
+            if !addrs.is_empty() {
+                return Ok(Some(addrs));
+            }
+
+            if let Some(next_cname) = cnames
+                .iter()
+                .find(|c| visited.insert(normalize_qname(c)))
+                .cloned()
+            {
+                if hop == MAX_CNAME_HOPS {
+                    return Err(DnsError::MalformedPacket("DNS CNAME hop limit exceeded"));
+                }
+                current = next_cname;
+                continue;
+            }
+            if !cnames.is_empty() {
+                return Err(DnsError::MalformedPacket("DNS CNAME loop detected"));
+            }
+            if saw_noerror {
+                return Ok(None);
+            }
+            return Err(last_err.unwrap_or(DnsError::NoNameservers));
+        }
+
+        Err(DnsError::MalformedPacket("DNS CNAME hop limit exceeded"))
     }
 
     /// Executes a single DNS query for `(name, qtype)` across configured nameservers,
     /// falling back from UDP (EDNS0 `1232`) to TCP whenever `TC=1` is received.
     pub fn query(&self, name: &str, qtype: RecordType) -> Result<DnsMessage, DnsError> {
+        self.query_with_rng(name, qtype, crate::runtime::os::random_bytes)
+    }
+
+    /// Executes a single DNS query using a caller-supplied CSPRNG filler (for fault-injection and deterministic tests).
+    pub fn query_with_rng<F>(
+        &self,
+        name: &str,
+        qtype: RecordType,
+        mut fill_random: F,
+    ) -> Result<DnsMessage, DnsError>
+    where
+        F: FnMut(&mut [u8]) -> Result<(), crate::runtime::os::OsError>,
+    {
         if self.config.nameservers.is_empty() {
             return Err(DnsError::NoNameservers);
         }
         let mut rnd = [0u8; 2];
-        let _ = crate::runtime::os::random_bytes(&mut rnd);
+        fill_random(&mut rnd).map_err(|e| DnsError::Io(format!("DNS CSPRNG failure: {e}")))?;
         let query_id = u16::from_be_bytes(rnd);
-        let packet = encode_query(query_id, name, qtype, MAX_DNS_PACKET_SIZE as u16)?;
+        let packet = encode_query_with_options(
+            query_id,
+            name,
+            qtype,
+            MAX_DNS_PACKET_SIZE as u16,
+            self.config.trust_ad,
+        )?;
 
         let mut last_err = DnsError::NoNameservers;
         let ns_count = self.config.nameservers.len();
@@ -677,10 +841,12 @@ impl DnsResolver {
             for offset in 0..ns_count {
                 let ns = self.config.nameservers[(start_idx + offset) % ns_count];
                 let res = if self.config.use_vc {
-                    self.exchange_tcp(ns, query_id, &packet)
+                    self.exchange_tcp(ns, query_id, name, qtype, &packet)
                 } else {
-                    match self.exchange_udp(ns, query_id, &packet) {
-                        Ok(msg) if msg.header.tc => self.exchange_tcp(ns, query_id, &packet),
+                    match self.exchange_udp(ns, query_id, name, qtype, &packet) {
+                        Ok(msg) if msg.header.tc => {
+                            self.exchange_tcp(ns, query_id, name, qtype, &packet)
+                        }
                         other => other,
                     }
                 };
@@ -703,37 +869,77 @@ impl DnsResolver {
         &self,
         ns: SocketAddr,
         expected_id: u16,
+        expected_name: &str,
+        expected_qtype: RecordType,
         packet: &[u8],
     ) -> Result<DnsMessage, DnsError> {
         let mut buf = [0u8; MAX_DNS_PACKET_SIZE];
         #[cfg(target_os = "linux")]
-        let n = crate::runtime::os::linux::udp_exchange(ns, self.config.timeout, packet, &mut buf)
-            .map_err(|e| DnsError::Io(e.to_string()))?;
+        let n = crate::runtime::os::linux::udp_exchange_validated(
+            ns,
+            self.config.timeout,
+            packet,
+            &mut buf,
+            |raw| {
+                decode_message(raw).is_ok_and(|msg| {
+                    check_response(expected_id, expected_name, expected_qtype, &msg)
+                })
+            },
+        )
+        .map_err(|e| DnsError::Io(e.to_string()))?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let msg = decode_message(&buf[..n])?;
+            if !check_response(expected_id, expected_name, expected_qtype, &msg) {
+                return Err(DnsError::MalformedPacket("DNS UDP response mismatch"));
+            }
+            Ok(msg)
+        }
 
         #[cfg(not(target_os = "linux"))]
-        let n = {
+        {
             let bind_addr = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
             let sock = UdpSocket::bind(bind_addr).map_err(|e| DnsError::Io(e.to_string()))?;
-            sock.set_read_timeout(Some(self.config.timeout))
-                .map_err(|e| DnsError::Io(e.to_string()))?;
             sock.set_write_timeout(Some(self.config.timeout))
                 .map_err(|e| DnsError::Io(e.to_string()))?;
             sock.connect(ns).map_err(|e| DnsError::Io(e.to_string()))?;
             sock.send(packet).map_err(|e| DnsError::Io(e.to_string()))?;
-            sock.recv(&mut buf)
-                .map_err(|e| DnsError::Io(e.to_string()))?
-        };
-        let msg = decode_message(&buf[..n])?;
-        if msg.header.id != expected_id {
-            return Err(DnsError::MalformedPacket("DNS transaction ID mismatch"));
+
+            let deadline = Instant::now() + self.config.timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(DnsError::Io("DNS UDP receive timed out".to_owned()));
+                }
+                sock.set_read_timeout(Some(remaining))
+                    .map_err(|e| DnsError::Io(e.to_string()))?;
+                match sock.recv(&mut buf) {
+                    Ok(n) => {
+                        if let Ok(msg) = decode_message(&buf[..n])
+                            && check_response(expected_id, expected_name, expected_qtype, &msg)
+                        {
+                            return Ok(msg);
+                        }
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        if Instant::now() >= deadline {
+                            return Err(DnsError::Io(e.to_string()));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(DnsError::Io(e.to_string())),
+                }
+            }
         }
-        Ok(msg)
     }
 
     fn exchange_tcp(
         &self,
         ns: SocketAddr,
         expected_id: u16,
+        expected_name: &str,
+        expected_qtype: RecordType,
         packet: &[u8],
     ) -> Result<DnsMessage, DnsError> {
         #[cfg(target_os = "linux")]
@@ -770,8 +976,10 @@ impl DnsResolver {
             resp_buf
         };
         let msg = decode_message(&resp_buf)?;
-        if msg.header.id != expected_id {
-            return Err(DnsError::MalformedPacket("DNS transaction ID mismatch"));
+        if !check_response(expected_id, expected_name, expected_qtype, &msg) {
+            return Err(DnsError::MalformedPacket(
+                "DNS response header/question mismatch",
+            ));
         }
         Ok(msg)
     }
@@ -797,4 +1005,28 @@ impl DnsResolver {
         }
         out
     }
+}
+
+fn normalize_qname(name: &str) -> String {
+    let trimmed = name.trim_end_matches('.');
+    if trimmed.is_empty() {
+        ".".to_owned()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn check_response(
+    expected_id: u16,
+    expected_name: &str,
+    expected_qtype: RecordType,
+    msg: &DnsMessage,
+) -> bool {
+    if !msg.header.qr || msg.header.id != expected_id || msg.questions.len() != 1 {
+        return false;
+    }
+    let q = &msg.questions[0];
+    q.qtype == expected_qtype as u16
+        && q.qclass == 1
+        && normalize_qname(&q.name) == normalize_qname(expected_name)
 }
