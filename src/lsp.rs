@@ -1,14 +1,34 @@
-//! Language Server Protocol (`emet lsp --stdio`) with `parsedPrefix`
-//! syntax-error recovery (ADR 0006).
+//! Language Server Protocol (`emet lsp --stdio`) with UTF-16 position encoding,
+//! workspace overlay resolution, `parsedPrefix` recovery, and full IDE handlers
+//! (ADR 0006, ADR 0021).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 
-use crate::check::check_module;
-use crate::diagnostic::{Diagnostic, DiagnosticBag, Severity, Span};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, Severity, Span};
+use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, BuiltinHostOp};
+use crate::fmt::format_source;
 use crate::json::{JsonValue, parse_json, render_json};
-use crate::lint::lint_source;
-use crate::syntax::{Decl, Module, TypeExpr, parse_module};
+use crate::lint::{WorkspaceLintAnalysis, emit_scope_lints, lint_project_with_overlay};
+use crate::manifest::find_manifest_root;
+use crate::module::{ModuleId, PackageOrigin, ProjectResolution, normalize_overlay_path};
+use crate::scope::{
+    BinderId, BinderKind, ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey,
+    TopLevelKind, resolve_module_scope,
+};
+use crate::stdlib::{
+    all_module_names, lookup_qualified_segs, module_exports, normalize_module_name, prelude_exports,
+};
+use crate::syntax::{
+    CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl, EqBody, Expr, FunEq, GuardCond,
+    ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern, TypeExpr, WhereItem,
+    parse_module, scan_lossless_tokens,
+};
+use crate::typesys::{
+    Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts, format_scheme_for_hover,
+    format_ty_for_hover,
+};
 
 pub const LSP_HELP: &str = "\
 Start the Emet Language Server Protocol (JSON-RPC 2.0) server
@@ -20,6 +40,119 @@ Options:
       --stdio  Communicate over stdin/stdout using JSON-RPC 2.0 (default)
   -h, --help   Print help information
 ";
+
+/// Maximum accepted LSP JSON-RPC payload frame size (16 MiB).
+pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "comment",
+    "keyword",
+    "function",
+    "parameter",
+    "variable",
+    "type",
+    "typeParameter",
+    "enumMember",
+    "namespace",
+    "property",
+    "string",
+    "number",
+    "operator",
+    "macro",
+];
+
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &["declaration", "definition", "readonly"];
+
+const TOK_COMMENT: u32 = 0;
+const TOK_KEYWORD: u32 = 1;
+const TOK_FUNCTION: u32 = 2;
+const TOK_PARAMETER: u32 = 3;
+const TOK_VARIABLE: u32 = 4;
+const TOK_TYPE: u32 = 5;
+const TOK_TYPE_PARAM: u32 = 6;
+const TOK_ENUM_MEMBER: u32 = 7;
+const TOK_NAMESPACE: u32 = 8;
+const TOK_PROPERTY: u32 = 9;
+const TOK_STRING: u32 = 10;
+const TOK_NUMBER: u32 = 11;
+const TOK_OPERATOR: u32 = 12;
+const TOK_MACRO: u32 = 13;
+
+const MOD_DECLARATION: u32 = 1;
+
+// ============================================================================
+// UTF-16 Position Codec (LSP positionEncoding: "utf-16")
+// ============================================================================
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Converts a UTF-8 byte offset in `text` to a zero-based LSP `(line, character)`
+/// position counting UTF-16 code units (`char::len_utf16`), handling `\n`, `\r\n`,
+/// and astral surrogate pairs.
+#[must_use]
+pub fn utf8_offset_to_lsp_pos(text: &str, offset: usize) -> (usize, usize) {
+    let clamped = floor_char_boundary(text, offset);
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let mut line_slice = &prefix[line_start..];
+    if line_slice.ends_with('\r') && text.as_bytes().get(clamped) == Some(&b'\n') {
+        line_slice = &line_slice[..line_slice.len() - 1];
+    }
+    let col: usize = line_slice.chars().map(char::len_utf16).sum();
+    (line, col)
+}
+
+/// Converts a zero-based LSP `(line, character)` UTF-16 position to a clamped UTF-8
+/// byte offset on a scalar boundary, handling `\n`, `\r\n`, and surrogate pairs.
+#[must_use]
+pub fn lsp_pos_to_utf8_offset(text: &str, line: usize, character: usize) -> usize {
+    let mut line_idx = 0usize;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let content = raw_line
+            .strip_suffix('\n')
+            .map_or(raw_line, |s| s.strip_suffix('\r').unwrap_or(s));
+        if line_idx == line {
+            return offset + utf16_col_to_utf8_in_line(content, character);
+        }
+        line_idx += 1;
+        offset += raw_line.len();
+    }
+
+    if line_idx == line {
+        return text.len();
+    }
+    text.len()
+}
+
+fn utf16_col_to_utf8_in_line(line_content: &str, character: usize) -> usize {
+    let mut u16_col = 0usize;
+    let mut byte_col = 0usize;
+    for ch in line_content.chars() {
+        let len16 = ch.len_utf16();
+        if u16_col + len16 > character {
+            break;
+        }
+        u16_col += len16;
+        byte_col += ch.len_utf8();
+        if u16_col == character {
+            break;
+        }
+    }
+    byte_col
+}
+
+// ============================================================================
+// `parsedPrefix` Recovery
+// ============================================================================
 
 /// Result of `parsedPrefix` syntax-error recovery for an editing buffer.
 #[derive(Debug, Clone)]
@@ -86,7 +219,31 @@ fn top_level_decl_boundaries(source: &str) -> Vec<usize> {
         if offset > 0 && starts_col0 && !is_comment && paren == 0 && bracket == 0 && brace == 0 {
             boundaries.push(offset);
         }
-        for b in line.bytes() {
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q || b == b'\n' || b == b'\r' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
             match b {
                 b'(' => paren += 1,
                 b')' => paren = paren.saturating_sub(1),
@@ -96,26 +253,67 @@ fn top_level_decl_boundaries(source: &str) -> Vec<usize> {
                 b'}' => brace = brace.saturating_sub(1),
                 _ => {}
             }
+            i += 1;
         }
         offset += line.len();
     }
     boundaries
 }
 
+// ============================================================================
+// Server State & Workspace Overlay
+// ============================================================================
+
 #[derive(Debug, Clone)]
 struct DocumentState {
+    uri: String,
+    version: i64,
     text: String,
     prefix: ParsedPrefix,
+    scope: ScopeIndex,
     diagnostics: Vec<Diagnostic>,
+    manifest_root: Option<PathBuf>,
+    module_id: Option<ModuleId>,
+    last_checked_text: Option<String>,
+    last_checked_artifacts: Option<TypeCheckArtifacts>,
+    last_checked_scope: Option<ScopeIndex>,
+}
+
+impl DocumentState {
+    fn has_fresh_snapshot(&self) -> bool {
+        self.last_checked_text.as_deref() == Some(self.text.as_str())
+    }
+}
+
+struct WorkspaceSnapshot {
+    manifest_root: PathBuf,
+    resolution: ProjectResolution,
+    parsed: BTreeMap<ModuleId, (String, String, Module)>,
+    artifacts: BTreeMap<ModuleId, TypeCheckArtifacts>,
+    scopes: BTreeMap<ModuleId, ScopeIndex>,
+    exports: BTreeMap<ModuleId, ExportedModuleSymbols>,
 }
 
 /// Stateful JSON-RPC 2.0 LSP server for Emet.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LspServer {
     docs: BTreeMap<String, DocumentState>,
+    workspaces: BTreeMap<PathBuf, WorkspaceSnapshot>,
     shutdown_requested: bool,
     pub exited: bool,
     pub exit_code: i32,
+}
+
+impl std::fmt::Debug for LspServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LspServer")
+            .field("doc_count", &self.docs.len())
+            .field("workspace_count", &self.workspaces.len())
+            .field("shutdown_requested", &self.shutdown_requested)
+            .field("exited", &self.exited)
+            .field("exit_code", &self.exit_code)
+            .finish()
+    }
 }
 
 impl LspServer {
@@ -135,20 +333,7 @@ impl LspServer {
         };
 
         match method {
-            "initialize" => {
-                let result = JsonValue::Object(vec![(
-                    "capabilities".into(),
-                    JsonValue::Object(vec![
-                        ("textDocumentSync".into(), JsonValue::Number("1".into())),
-                        ("hoverProvider".into(), JsonValue::Bool(true)),
-                        ("definitionProvider".into(), JsonValue::Bool(true)),
-                        ("documentSymbolProvider".into(), JsonValue::Bool(true)),
-                        ("renameProvider".into(), JsonValue::Bool(true)),
-                        ("codeActionProvider".into(), JsonValue::Bool(true)),
-                    ]),
-                )]);
-                vec![json_response(id, result)]
-            }
+            "initialize" => vec![json_response(id, initialize_result())],
             "initialized" => Vec::new(),
             "shutdown" => {
                 self.shutdown_requested = true;
@@ -159,58 +344,24 @@ impl LspServer {
                 self.exit_code = i32::from(!self.shutdown_requested);
                 Vec::new()
             }
-            "textDocument/didOpen" => {
-                let Some(td) = params.and_then(|p| p.get("textDocument")) else {
-                    return Vec::new();
-                };
-                let (Some(uri), Some(text)) = (
-                    td.get("uri").and_then(JsonValue::as_str),
-                    td.get("text").and_then(JsonValue::as_str),
-                ) else {
-                    return Vec::new();
-                };
-                vec![self.update_document(uri, text)]
-            }
-            "textDocument/didChange" => {
-                let Some(uri) = params
-                    .and_then(|p| p.get("textDocument"))
-                    .and_then(|td| td.get("uri"))
-                    .and_then(JsonValue::as_str)
-                else {
-                    return Vec::new();
-                };
-                let text = params
-                    .and_then(|p| p.get("contentChanges"))
-                    .and_then(JsonValue::as_array)
-                    .and_then(|arr| arr.last())
-                    .and_then(|c| c.get("text"))
-                    .and_then(JsonValue::as_str);
-                let Some(text) = text else {
-                    return Vec::new();
-                };
-                vec![self.update_document(uri, text)]
-            }
-            "textDocument/didClose" => {
-                if let Some(uri) = params
-                    .and_then(|p| p.get("textDocument"))
-                    .and_then(|td| td.get("uri"))
-                    .and_then(JsonValue::as_str)
-                {
-                    self.docs.remove(uri);
-                    return vec![publish_diagnostics_notif(uri, &[], "")];
-                }
-                Vec::new()
-            }
+            "textDocument/didOpen" => self.handle_did_open(params),
+            "textDocument/didChange" => self.handle_did_change(params),
+            "textDocument/didSave" => self.handle_did_save(params),
+            "textDocument/didClose" => self.handle_did_close(params),
             "textDocument/documentSymbol" => {
-                let uri = params
-                    .and_then(|p| p.get("textDocument"))
-                    .and_then(|td| td.get("uri"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let result = self
-                    .docs
-                    .get(uri)
-                    .map_or_else(|| JsonValue::Array(Vec::new()), document_symbols_json);
+                let result = self.handle_document_symbol(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/semanticTokens/full" => {
+                let result = self.handle_semantic_tokens_full(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/formatting" => {
+                let result = self.handle_formatting(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/completion" => {
+                let result = self.handle_completion(params);
                 vec![json_response(id, result)]
             }
             "textDocument/hover" => {
@@ -221,10 +372,24 @@ impl LspServer {
                 let result = self.handle_definition(params);
                 vec![json_response(id, result)]
             }
-            "textDocument/rename" => {
-                let result = self.handle_rename(params);
+            "textDocument/typeDefinition" => {
+                let result = self.handle_type_definition(params);
                 vec![json_response(id, result)]
             }
+            "textDocument/references" => {
+                let result = self.handle_references(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/prepareRename" => {
+                let result = self.handle_prepare_rename(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/rename" => match self.handle_rename(params) {
+                Ok(val) => vec![json_response(id, val)],
+                Err((code, msg_text)) => {
+                    vec![json_error(id.unwrap_or(JsonValue::Null), code, msg_text)]
+                }
+            },
             "textDocument/codeAction" => {
                 let result = self.handle_code_action(params);
                 vec![json_response(id, result)]
@@ -243,150 +408,1151 @@ impl LspServer {
         }
     }
 
-    fn update_document(&mut self, uri: &str, text: &str) -> JsonValue {
-        let prefix = recover_parsed_prefix(uri, text);
-        let mut bag = prefix.syntax_errors.clone();
+    fn handle_did_open(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
+        let Some(td) = params.and_then(|p| p.get("textDocument")) else {
+            return Vec::new();
+        };
+        let (Some(uri), Some(text)) = (
+            td.get("uri").and_then(JsonValue::as_str),
+            td.get("text").and_then(JsonValue::as_str),
+        ) else {
+            return Vec::new();
+        };
+        let version = td.get("version").and_then(JsonValue::as_i64).unwrap_or(0);
+        self.update_document(uri, text, version)
+    }
 
-        if !prefix.prefix_source.is_empty() {
-            if !prefix.syntax_errors.has_errors(false) {
-                let lint_bag = lint_source(uri, text);
-                bag.extend_bag(lint_bag);
-            } else {
-                check_module(uri, &prefix.prefix_source, &prefix.module, &mut bag);
-            }
+    fn handle_did_change(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
+        let Some(td) = params.and_then(|p| p.get("textDocument")) else {
+            return Vec::new();
+        };
+        let Some(uri) = td.get("uri").and_then(JsonValue::as_str) else {
+            return Vec::new();
+        };
+        let Some(changes) = params
+            .and_then(|p| p.get("contentChanges"))
+            .and_then(JsonValue::as_array)
+        else {
+            return Vec::new();
+        };
+        let existing = self
+            .docs
+            .get(uri)
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
+        let Some(new_text) = apply_content_changes(&existing, changes) else {
+            return Vec::new();
+        };
+        let prev_version = self.docs.get(uri).map_or(0, |d| d.version);
+        let version = td
+            .get("version")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(prev_version + 1);
+        self.update_document(uri, &new_text, version)
+    }
+
+    fn handle_did_save(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
+        let Some(uri) = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+        else {
+            return Vec::new();
+        };
+        if let Some(text) = params
+            .and_then(|p| p.get("text"))
+            .and_then(JsonValue::as_str)
+        {
+            let version = self.docs.get(uri).map_or(0, |d| d.version);
+            return self.update_document(uri, text, version);
         }
+        if let Some(doc) = self.docs.get(uri).cloned() {
+            return self.update_document(uri, &doc.text, doc.version);
+        }
+        Vec::new()
+    }
 
-        let diagnostics = bag.resolve();
-        let notif = publish_diagnostics_notif(uri, &diagnostics, text);
+    fn handle_did_close(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
+        let Some(uri) = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+        else {
+            return Vec::new();
+        };
+        let removed = self.docs.remove(uri);
+        let mut notifs = vec![publish_diagnostics_notif(uri, &[], "")];
+        if let Some(doc) = removed
+            && let Some(root) = doc.manifest_root
+        {
+            notifs.extend(self.refresh_workspace(&root, None));
+        }
+        notifs
+    }
+
+    fn update_document(&mut self, uri: &str, text: &str, version: i64) -> Vec<JsonValue> {
+        let prefix = recover_parsed_prefix(uri, text);
+        let manifest_root = uri_to_path(uri).and_then(|p| {
+            let search_dir = p.parent().unwrap_or(&p);
+            find_manifest_root(search_dir)
+                .ok()
+                .map(|r| normalize_overlay_path(&r))
+        });
+
+        let prev_doc = self.docs.get(uri).cloned();
+        let last_checked_text = prev_doc.as_ref().and_then(|d| d.last_checked_text.clone());
+        let last_checked_artifacts = prev_doc
+            .as_ref()
+            .and_then(|d| d.last_checked_artifacts.clone());
+        let last_checked_scope = prev_doc.as_ref().and_then(|d| d.last_checked_scope.clone());
+
+        let placeholder_scope = resolve_module_scope(
+            &ModuleId::root(PackageOrigin::Current),
+            Some(&prefix.prefix_source),
+            &prefix.module,
+            &BTreeMap::new(),
+        );
+
         self.docs.insert(
             uri.to_owned(),
             DocumentState {
+                uri: uri.to_owned(),
+                version,
                 text: text.to_owned(),
                 prefix,
-                diagnostics,
+                scope: placeholder_scope,
+                diagnostics: Vec::new(),
+                manifest_root: manifest_root.clone(),
+                module_id: None,
+                last_checked_text,
+                last_checked_artifacts,
+                last_checked_scope,
             },
         );
-        notif
+
+        if let Some(root) = manifest_root {
+            return self.refresh_workspace(&root, Some(uri));
+        }
+
+        self.refresh_standalone(uri)
     }
 
-    fn handle_hover(&self, params: Option<&JsonValue>) -> JsonValue {
-        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
-            return JsonValue::Null;
+    fn refresh_standalone(&mut self, uri: &str) -> Vec<JsonValue> {
+        let Some(doc) = self.docs.get_mut(uri) else {
+            return Vec::new();
         };
-        let Some(doc) = self.docs.get(uri) else {
-            return JsonValue::Null;
-        };
-        let Some((ident, _)) = word_at_position(&doc.text, line, ch) else {
-            return JsonValue::Null;
-        };
+        let mut bag = doc.prefix.syntax_errors.clone();
+        if !doc.prefix.prefix_source.is_empty() {
+            if !doc.prefix.syntax_errors.has_errors(false) {
+                let artifacts =
+                    check_module_with_artifacts(uri, &doc.text, &doc.prefix.module, &mut bag);
+                let mod_id = ModuleId::root(PackageOrigin::Current);
+                let scope = resolve_module_scope(
+                    &mod_id,
+                    Some(&doc.text),
+                    &doc.prefix.module,
+                    &BTreeMap::new(),
+                );
+                emit_scope_lints(uri, &doc.text, &doc.prefix.module, &scope, None, &mut bag);
+                doc.scope = scope.clone();
+                doc.module_id = Some(mod_id);
+                doc.last_checked_text = Some(doc.text.clone());
+                doc.last_checked_artifacts = Some(artifacts);
+                doc.last_checked_scope = Some(scope);
+            } else {
+                let _ = check_module_with_artifacts(
+                    uri,
+                    &doc.prefix.prefix_source,
+                    &doc.prefix.module,
+                    &mut bag,
+                );
+                let mod_id = ModuleId::root(PackageOrigin::Current);
+                let scope = resolve_module_scope(
+                    &mod_id,
+                    Some(&doc.prefix.prefix_source),
+                    &doc.prefix.module,
+                    &BTreeMap::new(),
+                );
+                doc.scope = scope;
+                doc.module_id = Some(mod_id);
+            }
+        }
+        let diagnostics = bag.resolve();
+        let notif = publish_diagnostics_notif(uri, &diagnostics, &doc.text);
+        doc.diagnostics = diagnostics;
+        vec![notif]
+    }
 
-        let mut hover_lines = Vec::new();
-        for decl in &doc.prefix.module.decls {
-            match &decl.node {
-                Decl::TypeSig { name, ty, .. } if name == &ident => {
-                    hover_lines.push(format!("`{name} :: {}`", render_type_expr(&ty.node)));
-                }
-                Decl::Data { name, ctors, .. } if name == &ident => {
-                    let ctor_names: Vec<&str> =
-                        ctors.iter().map(|c| c.node.name.as_str()).collect();
-                    hover_lines.push(format!("`data {name} = {}`", ctor_names.join(" | ")));
-                }
-                Decl::TypeAlias { name, ty, .. } if name == &ident => {
-                    hover_lines.push(format!("`type {name} = {}`", render_type_expr(&ty.node)));
-                }
-                Decl::Class { name, .. } if name == &ident => {
-                    hover_lines.push(format!("`class {name}`"));
-                }
-                Decl::Effect { name, .. } if name == &ident => {
-                    hover_lines.push(format!("`effect {name}`"));
-                }
-                _ => {}
+    fn refresh_workspace(&mut self, root: &Path, primary_uri: Option<&str>) -> Vec<JsonValue> {
+        let mut overlay: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut path_to_open_uri: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for (open_uri, doc) in &self.docs {
+            if doc.manifest_root.as_deref() == Some(root)
+                && let Some(p) = uri_to_path(open_uri)
+            {
+                let norm = normalize_overlay_path(&p);
+                path_to_open_uri.insert(norm.clone(), open_uri.clone());
+                let overlay_src = if doc.prefix.syntax_errors.has_errors(false)
+                    && !doc.prefix.prefix_source.is_empty()
+                {
+                    doc.prefix.prefix_source.clone()
+                } else {
+                    doc.text.clone()
+                };
+                overlay.insert(norm, overlay_src);
             }
         }
 
-        if hover_lines.is_empty() {
-            return JsonValue::Null;
-        }
-        JsonValue::Object(vec![(
-            "contents".into(),
-            JsonValue::Object(vec![
-                ("kind".into(), JsonValue::String("markdown".into())),
-                ("value".into(), JsonValue::String(hover_lines.join("\n\n"))),
-            ]),
-        )])
-    }
+        let analysis: WorkspaceLintAnalysis = lint_project_with_overlay(root, &overlay);
+        let all_diags = analysis.bag.resolve();
 
-    fn handle_definition(&self, params: Option<&JsonValue>) -> JsonValue {
-        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
-            return JsonValue::Null;
-        };
-        let Some(doc) = self.docs.get(uri) else {
-            return JsonValue::Null;
-        };
-        let Some((ident, _)) = word_at_position(&doc.text, line, ch) else {
-            return JsonValue::Null;
-        };
-
-        for decl in &doc.prefix.module.decls {
-            let matches = match &decl.node {
-                Decl::TypeSig { name, .. }
-                | Decl::Data { name, .. }
-                | Decl::TypeAlias { name, .. }
-                | Decl::Class { name, .. }
-                | Decl::Effect { name, .. } => name == &ident,
-                Decl::FunEq(eq) => eq.name == ident,
-                _ => false,
-            };
-            if matches {
-                return JsonValue::Object(vec![
-                    ("uri".into(), JsonValue::String(uri.to_owned())),
-                    (
-                        "range".into(),
-                        byte_range_to_lsp_range(&doc.text, decl.span.start, decl.span.end),
-                    ),
-                ]);
+        let mut mod_by_uri: BTreeMap<String, ModuleId> = BTreeMap::new();
+        let mut label_by_uri: BTreeMap<String, String> = BTreeMap::new();
+        for (mod_id, path) in &analysis.resolution.module_paths {
+            let norm = normalize_overlay_path(path);
+            if let Some(open_uri) = path_to_open_uri.get(&norm)
+                && let Some(label) = analysis.resolution.module_files.get(mod_id)
+            {
+                mod_by_uri.insert(open_uri.clone(), mod_id.clone());
+                label_by_uri.insert(open_uri.clone(), label.clone());
             }
         }
-        JsonValue::Null
-    }
 
-    fn handle_rename(&self, params: Option<&JsonValue>) -> JsonValue {
-        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
-            return JsonValue::Null;
-        };
-        let Some(new_name) = params
-            .and_then(|p| p.get("newName"))
-            .and_then(JsonValue::as_str)
-        else {
-            return JsonValue::Null;
-        };
-        let Some(doc) = self.docs.get(uri) else {
-            return JsonValue::Null;
-        };
-        let Some((ident, _)) = word_at_position(&doc.text, line, ch) else {
-            return JsonValue::Null;
-        };
-
-        let edits: Vec<JsonValue> = find_ident_occurrences(&doc.text, &ident)
-            .into_iter()
-            .map(|(start, end)| {
-                JsonValue::Object(vec![
-                    (
-                        "range".into(),
-                        byte_range_to_lsp_range(&doc.text, start, end),
-                    ),
-                    ("newText".into(), JsonValue::String(new_name.to_owned())),
-                ])
-            })
+        let declared_deps: BTreeSet<String> = analysis
+            .resolution
+            .manifest
+            .dependencies
+            .keys()
+            .cloned()
             .collect();
 
-        JsonValue::Object(vec![(
-            "changes".into(),
-            JsonValue::Object(vec![(uri.to_owned(), JsonValue::Array(edits))]),
-        )])
+        let mut open_uris: Vec<String> = path_to_open_uri.values().cloned().collect();
+        open_uris.sort();
+        if let Some(p) = primary_uri
+            && let Some(pos) = open_uris.iter().position(|u| u == p)
+        {
+            open_uris.remove(pos);
+            open_uris.insert(0, p.to_owned());
+        }
+
+        let mut notifs = Vec::new();
+        for open_uri in open_uris {
+            let mod_id = mod_by_uri
+                .get(&open_uri)
+                .cloned()
+                .unwrap_or_else(|| ModuleId::root(PackageOrigin::Current));
+            let label = label_by_uri.get(&open_uri).cloned();
+
+            let Some(doc) = self.docs.get_mut(&open_uri) else {
+                continue;
+            };
+            doc.module_id = Some(mod_id.clone());
+
+            let has_syntax_err = doc.prefix.syntax_errors.has_errors(false);
+            if has_syntax_err {
+                let mut bag = doc.prefix.syntax_errors.clone();
+                let mut ext = BTreeMap::new();
+                for (dep_id, (_, _, dep_mod)) in &analysis.parsed {
+                    if dep_id != &mod_id {
+                        ext.insert(
+                            dep_id.clone(),
+                            ExportedModuleSymbols::from_module_for_caller(
+                                dep_id,
+                                &mod_id,
+                                dep_mod,
+                                &declared_deps,
+                            ),
+                        );
+                    }
+                }
+                if !doc.prefix.prefix_source.is_empty() {
+                    let _ = check_module_with_artifacts(
+                        &open_uri,
+                        &doc.prefix.prefix_source,
+                        &doc.prefix.module,
+                        &mut bag,
+                    );
+                }
+                doc.scope = crate::scope::resolve_module_scope_with_deps(
+                    &mod_id,
+                    Some(&doc.prefix.prefix_source),
+                    &doc.prefix.module,
+                    &ext,
+                    &declared_deps,
+                );
+                let diags = bag.resolve();
+                notifs.push(publish_diagnostics_notif(&open_uri, &diags, &doc.text));
+                doc.diagnostics = diags;
+            } else {
+                if let Some(ws_scope) = analysis.scopes.get(&mod_id) {
+                    doc.scope = ws_scope.clone();
+                    doc.last_checked_text = Some(doc.text.clone());
+                    doc.last_checked_artifacts = analysis.artifacts.get(&mod_id).cloned();
+                    doc.last_checked_scope = Some(ws_scope.clone());
+                }
+                let file_diags: Vec<Diagnostic> = all_diags
+                    .iter()
+                    .filter(|d| label.as_deref() == Some(d.span().file.as_str()))
+                    .cloned()
+                    .collect();
+                notifs.push(publish_diagnostics_notif(&open_uri, &file_diags, &doc.text));
+                doc.diagnostics = file_diags;
+            }
+        }
+
+        self.workspaces.insert(
+            root.to_path_buf(),
+            WorkspaceSnapshot {
+                manifest_root: root.to_path_buf(),
+                resolution: analysis.resolution,
+                parsed: analysis.parsed,
+                artifacts: analysis.artifacts,
+                scopes: analysis.scopes,
+                exports: analysis.exports,
+            },
+        );
+
+        notifs
     }
 
-    fn handle_code_action(&self, params: Option<&JsonValue>) -> JsonValue {
+    fn workspace_for_doc(&self, doc: &DocumentState) -> Option<&WorkspaceSnapshot> {
+        doc.manifest_root
+            .as_ref()
+            .and_then(|r| self.workspaces.get(r))
+    }
+}
+
+fn initialize_result() -> JsonValue {
+    JsonValue::Object(vec![(
+        "capabilities".into(),
+        JsonValue::Object(vec![
+            (
+                "positionEncoding".into(),
+                JsonValue::String("utf-16".into()),
+            ),
+            (
+                "textDocumentSync".into(),
+                JsonValue::Object(vec![
+                    ("openClose".into(), JsonValue::Bool(true)),
+                    ("change".into(), JsonValue::Number("2".into())),
+                    ("save".into(), JsonValue::Bool(true)),
+                ]),
+            ),
+            ("hoverProvider".into(), JsonValue::Bool(true)),
+            ("definitionProvider".into(), JsonValue::Bool(true)),
+            ("typeDefinitionProvider".into(), JsonValue::Bool(true)),
+            ("referencesProvider".into(), JsonValue::Bool(true)),
+            ("documentSymbolProvider".into(), JsonValue::Bool(true)),
+            (
+                "semanticTokensProvider".into(),
+                JsonValue::Object(vec![
+                    (
+                        "legend".into(),
+                        JsonValue::Object(vec![
+                            (
+                                "tokenTypes".into(),
+                                JsonValue::Array(
+                                    SEMANTIC_TOKEN_TYPES
+                                        .iter()
+                                        .map(|s| JsonValue::String((*s).to_owned()))
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "tokenModifiers".into(),
+                                JsonValue::Array(
+                                    SEMANTIC_TOKEN_MODIFIERS
+                                        .iter()
+                                        .map(|s| JsonValue::String((*s).to_owned()))
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                    ("full".into(), JsonValue::Bool(true)),
+                ]),
+            ),
+            ("documentFormattingProvider".into(), JsonValue::Bool(true)),
+            (
+                "completionProvider".into(),
+                JsonValue::Object(vec![(
+                    "triggerCharacters".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String(":".into()),
+                        JsonValue::String(".".into()),
+                    ]),
+                )]),
+            ),
+            (
+                "renameProvider".into(),
+                JsonValue::Object(vec![("prepareProvider".into(), JsonValue::Bool(true))]),
+            ),
+            (
+                "codeActionProvider".into(),
+                JsonValue::Object(vec![(
+                    "codeActionKinds".into(),
+                    JsonValue::Array(vec![JsonValue::String("quickfix".into())]),
+                )]),
+            ),
+        ]),
+    )])
+}
+
+fn apply_content_changes(initial: &str, changes: &[JsonValue]) -> Option<String> {
+    let mut text = initial.to_owned();
+    for change in changes {
+        let new_text = change.get("text").and_then(JsonValue::as_str)?;
+        if let Some(range) = change.get("range") {
+            let start = range.get("start")?;
+            let end = range.get("end")?;
+            let sl = usize::try_from(start.get("line")?.as_u64()?).ok()?;
+            let sc = usize::try_from(start.get("character")?.as_u64()?).ok()?;
+            let el = usize::try_from(end.get("line")?.as_u64()?).ok()?;
+            let ec = usize::try_from(end.get("character")?.as_u64()?).ok()?;
+            let start_byte = lsp_pos_to_utf8_offset(&text, sl, sc);
+            let end_byte = lsp_pos_to_utf8_offset(&text, el, ec).max(start_byte);
+            text.replace_range(start_byte..end_byte, new_text);
+        } else {
+            text = new_text.to_owned();
+        }
+    }
+    Some(text)
+}
+
+// ============================================================================
+// Semantic Tokens (`textDocument/semanticTokens/full`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct RawSemToken {
+    start: usize,
+    end: usize,
+    kind: u32,
+    mods: u32,
+}
+
+impl LspServer {
+    fn handle_semantic_tokens_full(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some(uri) = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+        else {
+            return JsonValue::Object(vec![("data".into(), JsonValue::Array(Vec::new()))]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Object(vec![("data".into(), JsonValue::Array(Vec::new()))]);
+        };
+
+        let target_src = if doc.prefix.prefix_source.is_empty() {
+            ""
+        } else {
+            doc.prefix.prefix_source.as_str()
+        };
+        let raw_tokens = collect_semantic_tokens(target_src, &doc.prefix.module, &doc.scope);
+        let data = encode_semantic_tokens_utf16(target_src, &raw_tokens);
+        JsonValue::Object(vec![(
+            "data".into(),
+            JsonValue::Array(
+                data.into_iter()
+                    .map(|n| JsonValue::Number(n.to_string()))
+                    .collect(),
+            ),
+        )])
+    }
+}
+
+fn collect_semantic_tokens(src: &str, module: &Module, scope: &ScopeIndex) -> Vec<RawSemToken> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let lex_toks = scan_lossless_tokens(src);
+    let mut decl_kinds: BTreeMap<ByteRange, u32> = BTreeMap::new();
+    collect_decl_ident_spans(src, module, &mut decl_kinds);
+    for b in &scope.binders {
+        if b.kind == BinderKind::WhereBinding {
+            let id_span = find_ident_span_in(src, b.span, &b.name);
+            decl_kinds.entry(id_span).or_insert(TOK_VARIABLE);
+        } else if b.kind != BinderKind::TypeParam && b.kind != BinderKind::RefinementVar {
+            let kind = if b.kind == BinderKind::FunParam {
+                TOK_PARAMETER
+            } else {
+                TOK_VARIABLE
+            };
+            decl_kinds.entry(b.span).or_insert(kind);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, tok) in lex_toks.iter().enumerate() {
+        match &tok.kind {
+            LosslessTokKind::Comment(_) => {
+                out.push(RawSemToken {
+                    start: tok.span.start,
+                    end: tok.span.end,
+                    kind: TOK_COMMENT,
+                    mods: 0,
+                });
+            }
+            LosslessTokKind::Number(_) => {
+                out.push(RawSemToken {
+                    start: tok.span.start,
+                    end: tok.span.end,
+                    kind: TOK_NUMBER,
+                    mods: 0,
+                });
+            }
+            LosslessTokKind::Quoted(_) | LosslessTokKind::Symbol(_) => {
+                out.push(RawSemToken {
+                    start: tok.span.start,
+                    end: tok.span.end,
+                    kind: TOK_STRING,
+                    mods: 0,
+                });
+            }
+            LosslessTokKind::Op(_) => {
+                out.push(RawSemToken {
+                    start: tok.span.start,
+                    end: tok.span.end,
+                    kind: TOK_OPERATOR,
+                    mods: 0,
+                });
+            }
+            LosslessTokKind::Word(w) => {
+                if w == "()" {
+                    continue;
+                }
+                if CORE_KEYWORDS.contains(&w.as_str()) || DISALLOWED_KEYWORDS.contains(&w.as_str())
+                {
+                    out.push(RawSemToken {
+                        start: tok.span.start,
+                        end: tok.span.end,
+                        kind: TOK_KEYWORD,
+                        mods: 0,
+                    });
+                    continue;
+                }
+                if let Some(&decl_ty) = decl_kinds.get(&tok.span) {
+                    out.push(RawSemToken {
+                        start: tok.span.start,
+                        end: tok.span.end,
+                        kind: decl_ty,
+                        mods: MOD_DECLARATION,
+                    });
+                    continue;
+                }
+                let next_is_cc = lex_toks
+                    .get(idx + 1)
+                    .is_some_and(|t| matches!(&t.kind, LosslessTokKind::Op(o) if o == "::"));
+                let prev_is_dot = idx > 0 && matches!(lex_toks[idx - 1].kind, LosslessTokKind::Dot);
+                let next_is_dot = lex_toks
+                    .get(idx + 1)
+                    .is_some_and(|t| matches!(t.kind, LosslessTokKind::Dot));
+
+                let tok_type = if next_is_cc {
+                    if is_type_sig_colon_at(&lex_toks, idx) {
+                        TOK_FUNCTION
+                    } else {
+                        TOK_NAMESPACE
+                    }
+                } else if let Some(r) = scope.ref_at_offset(tok.span.start) {
+                    classify_ref_token(r, w, prev_is_dot, next_is_dot, scope)
+                } else if prev_is_dot {
+                    if w.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        TOK_TYPE
+                    } else {
+                        TOK_PROPERTY
+                    }
+                } else if w.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    TOK_TYPE
+                } else {
+                    TOK_VARIABLE
+                };
+                out.push(RawSemToken {
+                    start: tok.span.start,
+                    end: tok.span.end,
+                    kind: tok_type,
+                    mods: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_type_sig_colon_at(toks: &[LosslessToken], word_idx: usize) -> bool {
+    let at_line_start = word_idx == 0
+        || matches!(
+            toks[word_idx - 1].kind,
+            LosslessTokKind::Newline | LosslessTokKind::LBrace | LosslessTokKind::Semi
+        )
+        || matches!(&toks[word_idx - 1].kind, LosslessTokKind::Word(w) if w == "pub" || w == "lazy")
+        || matches!(toks[word_idx - 1].kind, LosslessTokKind::RParen);
+    let tight_left =
+        word_idx + 1 < toks.len() && toks[word_idx].span.end == toks[word_idx + 1].span.start;
+    at_line_start && !tight_left
+}
+
+fn classify_ref_token(
+    r: &crate::scope::ScopeRef,
+    word: &str,
+    prev_is_dot: bool,
+    next_is_dot: bool,
+    scope: &ScopeIndex,
+) -> u32 {
+    if next_is_dot && word.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return match r.namespace {
+            Namespace::EffectOp => TOK_MACRO,
+            _ => TOK_NAMESPACE,
+        };
+    }
+    if prev_is_dot && r.namespace == Namespace::Field {
+        return TOK_PROPERTY;
+    }
+    match &r.target {
+        ScopeTarget::Local(id) => match scope.binder(*id).map(|b| b.kind) {
+            Some(BinderKind::FunParam) => TOK_PARAMETER,
+            Some(BinderKind::TypeParam) => TOK_TYPE_PARAM,
+            _ => TOK_VARIABLE,
+        },
+        _ => match r.namespace {
+            Namespace::Constructor => TOK_ENUM_MEMBER,
+            Namespace::Type | Namespace::Class => TOK_TYPE,
+            Namespace::Field => TOK_PROPERTY,
+            Namespace::Effect | Namespace::EffectOp => TOK_MACRO,
+            Namespace::Module => TOK_NAMESPACE,
+            Namespace::Value => TOK_FUNCTION,
+        },
+    }
+}
+
+fn collect_decl_ident_spans(src: &str, module: &Module, out: &mut BTreeMap<ByteRange, u32>) {
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::Import { .. } => {
+                for tok in scan_lossless_tokens(&src[decl.span.start..decl.span.end]) {
+                    if let LosslessTokKind::Word(w) = tok.kind
+                        && w != "import"
+                        && w != "pub"
+                        && w != "package"
+                        && w != "super"
+                        && w != "self"
+                    {
+                        out.insert(
+                            ByteRange::new(
+                                decl.span.start + tok.span.start,
+                                decl.span.start + tok.span.end,
+                            ),
+                            TOK_NAMESPACE,
+                        );
+                    }
+                }
+            }
+            Decl::Data { name, ctors, .. } => {
+                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+                for ctor in ctors {
+                    out.insert(
+                        find_ident_span_in(src, ctor.span, &ctor.node.name),
+                        TOK_ENUM_MEMBER,
+                    );
+                    if let CtorKind::Record(fields) = &ctor.node.kind {
+                        for f in fields {
+                            out.insert(find_ident_span_in(src, f.span, &f.node.name), TOK_PROPERTY);
+                        }
+                    }
+                }
+            }
+            Decl::TypeAlias { name, .. } => {
+                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+            }
+            Decl::Class {
+                name,
+                methods,
+                defaults,
+                ..
+            } => {
+                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+                for m in methods {
+                    out.insert(find_ident_span_in(src, m.span, &m.node.name), TOK_FUNCTION);
+                }
+                for d in defaults {
+                    out.insert(find_ident_span_in(src, d.span, &d.node.name), TOK_FUNCTION);
+                }
+            }
+            Decl::Effect { name, ops, .. } => {
+                out.insert(find_ident_span_in(src, decl.span, name), TOK_MACRO);
+                for op in ops {
+                    out.insert(find_ident_span_in(src, op.span, &op.node.name), TOK_MACRO);
+                }
+            }
+            Decl::Instance { methods, .. } => {
+                for m in methods {
+                    out.insert(find_ident_span_in(src, m.span, &m.node.name), TOK_FUNCTION);
+                }
+            }
+            Decl::TypeSig { name, .. } => {
+                out.insert(find_ident_span_in(src, decl.span, name), TOK_FUNCTION);
+            }
+            Decl::FunEq(eq) => {
+                out.insert(find_ident_span_in(src, decl.span, &eq.name), TOK_FUNCTION);
+                for wc in &eq.where_clauses {
+                    for item in &wc.node {
+                        match &item.node {
+                            WhereItem::Sig { name, .. } => {
+                                out.insert(find_ident_span_in(src, item.span, name), TOK_FUNCTION);
+                            }
+                            WhereItem::Eq(weq) => {
+                                let kind = if weq.params.is_empty() {
+                                    TOK_VARIABLE
+                                } else {
+                                    TOK_FUNCTION
+                                };
+                                out.insert(find_ident_span_in(src, item.span, &weq.name), kind);
+                            }
+                        }
+                    }
+                }
+            }
+            Decl::Default { .. } => {}
+        }
+    }
+}
+
+fn encode_semantic_tokens_utf16(src: &str, tokens: &[RawSemToken]) -> Vec<u32> {
+    let mut per_line: Vec<(usize, usize, usize, u32, u32)> = Vec::new();
+    for tok in tokens {
+        let s = tok.start.min(src.len());
+        let e = tok.end.clamp(s, src.len());
+        if s >= e {
+            continue;
+        }
+        let mut cursor = s;
+        for part in src[s..e].split_inclusive('\n') {
+            let trimmed = part.trim_end_matches(['\r', '\n']);
+            let u16_len: usize = trimmed.chars().map(char::len_utf16).sum();
+            if u16_len > 0 {
+                let (line, col) = utf8_offset_to_lsp_pos(src, cursor);
+                per_line.push((line, col, u16_len, tok.kind, tok.mods));
+            }
+            cursor += part.len();
+        }
+    }
+    per_line.sort_by_key(|t| (t.0, t.1));
+
+    let mut data = Vec::with_capacity(per_line.len() * 5);
+    let mut prev_line = 0usize;
+    let mut prev_col = 0usize;
+    for (line, col, len, kind, mods) in per_line {
+        let delta_line = line - prev_line;
+        let delta_start = if delta_line == 0 { col - prev_col } else { col };
+        data.push(u32::try_from(delta_line).unwrap_or(0));
+        data.push(u32::try_from(delta_start).unwrap_or(0));
+        data.push(u32::try_from(len).unwrap_or(0));
+        data.push(kind);
+        data.push(mods);
+        prev_line = line;
+        prev_col = col;
+    }
+    data
+}
+
+// ============================================================================
+// Hierarchical Document Symbols (`textDocument/documentSymbol`)
+// ============================================================================
+
+impl LspServer {
+    fn handle_document_symbol(&self, params: Option<&JsonValue>) -> JsonValue {
+        let uri = params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        self.docs
+            .get(uri)
+            .map_or_else(|| JsonValue::Array(Vec::new()), document_symbols_json)
+    }
+}
+
+fn document_symbols_json(doc: &DocumentState) -> JsonValue {
+    let text = &doc.text;
+    let decls = &doc.prefix.module.decls;
+    let mut sig_by_fn: BTreeMap<&str, (&TypeExpr, ByteRange)> = BTreeMap::new();
+    let mut fn_has_eq: BTreeSet<&str> = BTreeSet::new();
+    for d in decls {
+        match &d.node {
+            Decl::TypeSig { name, ty, .. } => {
+                sig_by_fn.entry(name.as_str()).or_insert((&ty.node, d.span));
+            }
+            Decl::FunEq(eq) => {
+                fn_has_eq.insert(eq.name.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut emitted_fns: BTreeSet<String> = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < decls.len() {
+        let decl = &decls[idx];
+        match &decl.node {
+            Decl::Import { target, .. } => {
+                let name = match target {
+                    ImportTarget::ModulePath(segs) => segs.join("::"),
+                    ImportTarget::RelativePath(p) => p.clone(),
+                };
+                let sel = find_import_target_span(text, decl.span);
+                items.push(make_doc_symbol(
+                    text,
+                    &name,
+                    None,
+                    2, // Module
+                    decl.span,
+                    sel,
+                    Vec::new(),
+                ));
+                idx += 1;
+            }
+            Decl::Data { name, ctors, .. } => {
+                let is_single_record =
+                    ctors.len() == 1 && matches!(ctors[0].node.kind, CtorKind::Record(_));
+                let kind = if is_single_record { 23 } else { 10 }; // Struct vs Enum
+                let mut children = Vec::new();
+                if is_single_record {
+                    if let CtorKind::Record(fields) = &ctors[0].node.kind {
+                        for f in fields {
+                            let fsel = find_ident_span_in(text, f.span, &f.node.name);
+                            children.push(make_doc_symbol(
+                                text,
+                                &f.node.name,
+                                Some(render_type_expr(&f.node.ty.node)),
+                                8, // Field
+                                f.span,
+                                fsel,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                } else {
+                    for c in ctors {
+                        let csel = find_ident_span_in(text, c.span, &c.node.name);
+                        let c_children = match &c.node.kind {
+                            CtorKind::Record(fields) => fields
+                                .iter()
+                                .map(|f| {
+                                    let fsel = find_ident_span_in(text, f.span, &f.node.name);
+                                    make_doc_symbol(
+                                        text,
+                                        &f.node.name,
+                                        Some(render_type_expr(&f.node.ty.node)),
+                                        8, // Field
+                                        f.span,
+                                        fsel,
+                                        Vec::new(),
+                                    )
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        children.push(make_doc_symbol(
+                            text,
+                            &c.node.name,
+                            None,
+                            22, // EnumMember
+                            c.span,
+                            csel,
+                            c_children,
+                        ));
+                    }
+                }
+                let sel = find_ident_span_in(text, decl.span, name);
+                items.push(make_doc_symbol(
+                    text, name, None, kind, decl.span, sel, children,
+                ));
+                idx += 1;
+            }
+            Decl::TypeAlias { name, ty, .. } => {
+                let sel = find_ident_span_in(text, decl.span, name);
+                items.push(make_doc_symbol(
+                    text,
+                    name,
+                    Some(render_type_expr(&ty.node)),
+                    5, // Class
+                    decl.span,
+                    sel,
+                    Vec::new(),
+                ));
+                idx += 1;
+            }
+            Decl::Class {
+                name,
+                methods,
+                defaults,
+                ..
+            } => {
+                let mut children = Vec::new();
+                for m in methods {
+                    let msel = find_ident_span_in(text, m.span, &m.node.name);
+                    children.push(make_doc_symbol(
+                        text,
+                        &m.node.name,
+                        Some(render_type_expr(&m.node.ty.node)),
+                        6, // Method
+                        m.span,
+                        msel,
+                        Vec::new(),
+                    ));
+                }
+                for d in defaults {
+                    if methods.iter().all(|m| m.node.name != d.node.name) {
+                        let dsel = find_ident_span_in(text, d.span, &d.node.name);
+                        children.push(make_doc_symbol(
+                            text,
+                            &d.node.name,
+                            None,
+                            6,
+                            d.span,
+                            dsel,
+                            Vec::new(),
+                        ));
+                    }
+                }
+                let sel = find_ident_span_in(text, decl.span, name);
+                items.push(make_doc_symbol(
+                    text, name, None, 11, // Interface
+                    decl.span, sel, children,
+                ));
+                idx += 1;
+            }
+            Decl::Effect { name, ops, .. } => {
+                let children = ops
+                    .iter()
+                    .map(|op| {
+                        let osel = find_ident_span_in(text, op.span, &op.node.name);
+                        make_doc_symbol(
+                            text,
+                            &op.node.name,
+                            Some(render_type_expr(&op.node.ty.node)),
+                            6, // Method
+                            op.span,
+                            osel,
+                            Vec::new(),
+                        )
+                    })
+                    .collect();
+                let sel = find_ident_span_in(text, decl.span, name);
+                items.push(make_doc_symbol(
+                    text, name, None, 11, // Interface
+                    decl.span, sel, children,
+                ));
+                idx += 1;
+            }
+            Decl::Instance {
+                class_name,
+                args,
+                methods,
+                ..
+            } => {
+                let arg_str: Vec<String> = args.iter().map(|a| render_type_expr(&a.node)).collect();
+                let label = if arg_str.is_empty() {
+                    format!("instance {class_name}")
+                } else {
+                    format!("instance {class_name} {}", arg_str.join(" "))
+                };
+                let children = methods
+                    .iter()
+                    .map(|m| {
+                        let msel = find_ident_span_in(text, m.span, &m.node.name);
+                        make_doc_symbol(text, &m.node.name, None, 6, m.span, msel, Vec::new())
+                    })
+                    .collect();
+                let sel = find_ident_span_in(text, decl.span, class_name);
+                items.push(make_doc_symbol(
+                    text, &label, None, 5, // Class
+                    decl.span, sel, children,
+                ));
+                idx += 1;
+            }
+            Decl::TypeSig { name, ty, .. } => {
+                if !fn_has_eq.contains(name.as_str()) {
+                    let sel = find_ident_span_in(text, decl.span, name);
+                    items.push(make_doc_symbol(
+                        text,
+                        name,
+                        Some(render_type_expr(&ty.node)),
+                        12, // Function
+                        decl.span,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+                idx += 1;
+            }
+            Decl::FunEq(first_eq) => {
+                let fn_name = first_eq.name.clone();
+                if !emitted_fns.insert(fn_name.clone()) {
+                    idx += 1;
+                    continue;
+                }
+                let mut start_byte = decl.span.start;
+                let mut end_byte = decl.span.end;
+                let mut sel_span = find_ident_span_in(text, decl.span, &fn_name);
+                let mut detail = None;
+
+                if let Some((sig_ty, sig_span)) = sig_by_fn.get(fn_name.as_str()) {
+                    start_byte = start_byte.min(sig_span.start);
+                    end_byte = end_byte.max(sig_span.end);
+                    sel_span = find_ident_span_in(text, *sig_span, &fn_name);
+                    detail = Some(render_type_expr(sig_ty));
+                } else if doc.has_fresh_snapshot()
+                    && let Some(art) = &doc.last_checked_artifacts
+                    && let Some(sc) = art.top_level_schemes.get(&fn_name)
+                {
+                    detail = Some(format_scheme_for_hover(sc));
+                }
+
+                let mut where_children = Vec::new();
+                for d in decls {
+                    if let Decl::FunEq(eq) = &d.node
+                        && eq.name == fn_name
+                    {
+                        start_byte = start_byte.min(d.span.start);
+                        end_byte = end_byte.max(d.span.end);
+                        collect_where_symbols(text, eq, &mut where_children);
+                    }
+                }
+
+                items.push(make_doc_symbol(
+                    text,
+                    &fn_name,
+                    detail,
+                    12, // Function
+                    ByteRange::new(start_byte, end_byte),
+                    sel_span,
+                    where_children,
+                ));
+                idx += 1;
+            }
+            Decl::Default { .. } => {
+                idx += 1;
+            }
+        }
+    }
+    JsonValue::Array(items)
+}
+
+fn collect_where_symbols(text: &str, eq: &FunEq, out: &mut Vec<JsonValue>) {
+    let mut where_sigs: BTreeMap<&str, (&TypeExpr, ByteRange)> = BTreeMap::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for wc in &eq.where_clauses {
+        for item in &wc.node {
+            if let WhereItem::Sig { name, ty, .. } = &item.node {
+                where_sigs
+                    .entry(name.as_str())
+                    .or_insert((&ty.node, item.span));
+            }
+        }
+    }
+    for wc in &eq.where_clauses {
+        for item in &wc.node {
+            if let WhereItem::Eq(weq) = &item.node {
+                if !seen_names.insert(weq.name.clone()) {
+                    continue;
+                }
+                let kind = if weq.params.is_empty() { 13 } else { 12 }; // Variable vs Function
+                let (detail, full_start, sel_span) =
+                    if let Some((ty, sig_span)) = where_sigs.get(weq.name.as_str()) {
+                        (
+                            Some(render_type_expr(ty)),
+                            sig_span.start.min(item.span.start),
+                            find_ident_span_in(text, *sig_span, &weq.name),
+                        )
+                    } else {
+                        (
+                            None,
+                            item.span.start,
+                            find_ident_span_in(text, item.span, &weq.name),
+                        )
+                    };
+                out.push(make_doc_symbol(
+                    text,
+                    &weq.name,
+                    detail,
+                    kind,
+                    ByteRange::new(full_start, item.span.end),
+                    sel_span,
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+}
+
+fn make_doc_symbol(
+    text: &str,
+    name: &str,
+    detail: Option<String>,
+    kind: u64,
+    range: ByteRange,
+    selection_range: ByteRange,
+    children: Vec<JsonValue>,
+) -> JsonValue {
+    let clamped_sel = ByteRange::new(
+        selection_range.start.clamp(range.start, range.end),
+        selection_range.end.clamp(range.start, range.end),
+    );
+    let mut fields = vec![
+        ("name".into(), JsonValue::String(name.to_owned())),
+        ("kind".into(), JsonValue::Number(kind.to_string())),
+        (
+            "range".into(),
+            byte_range_to_lsp_range(text, range.start, range.end),
+        ),
+        (
+            "selectionRange".into(),
+            byte_range_to_lsp_range(text, clamped_sel.start, clamped_sel.end),
+        ),
+    ];
+    if let Some(d) = detail {
+        fields.push(("detail".into(), JsonValue::String(d)));
+    }
+    if !children.is_empty() {
+        fields.push(("children".into(), JsonValue::Array(children)));
+    }
+    JsonValue::Object(fields)
+}
+
+fn find_import_target_span(source: &str, span: ByteRange) -> ByteRange {
+    let slice = source.get(span.start..span.end).unwrap_or("");
+    let toks = scan_lossless_tokens(slice);
+    let mut first_start = None;
+    let mut last_end = None;
+    for tok in toks {
+        match &tok.kind {
+            LosslessTokKind::Word(w) if w == "pub" || w == "import" => {}
+            LosslessTokKind::LParen | LosslessTokKind::RParen => {}
+            LosslessTokKind::Word(_) | LosslessTokKind::Quoted(_) => {
+                if first_start.is_none() {
+                    first_start = Some(span.start + tok.span.start);
+                }
+                last_end = Some(span.start + tok.span.end);
+            }
+            _ => {}
+        }
+    }
+    match (first_start, last_end) {
+        (Some(s), Some(e)) => ByteRange::new(s, e),
+        _ => span,
+    }
+}
+
+// ============================================================================
+// Formatting (`textDocument/formatting`)
+// ============================================================================
+
+impl LspServer {
+    fn handle_formatting(&self, params: Option<&JsonValue>) -> JsonValue {
         let Some(uri) = params
             .and_then(|p| p.get("textDocument"))
             .and_then(|td| td.get("uri"))
@@ -398,66 +1564,3023 @@ impl LspServer {
             return JsonValue::Array(Vec::new());
         };
 
-        let mut actions = Vec::new();
-        for diag in &doc.diagnostics {
-            if matches!(diag.code().as_str(), "E07101" | "E02109") {
-                let edit = JsonValue::Object(vec![
-                    (
-                        "range".into(),
-                        byte_range_to_lsp_range(
-                            &doc.text,
-                            diag.span().range.start,
-                            diag.span().range.end,
-                        ),
-                    ),
-                    ("newText".into(), JsonValue::String(String::new())),
-                ]);
-                actions.push(JsonValue::Object(vec![
-                    (
-                        "title".into(),
-                        JsonValue::String(format!("Remove unused binding ({})", diag.code())),
-                    ),
-                    ("kind".into(), JsonValue::String("quickfix".into())),
-                    (
-                        "edit".into(),
-                        JsonValue::Object(vec![(
-                            "changes".into(),
-                            JsonValue::Object(vec![(uri.to_owned(), JsonValue::Array(vec![edit]))]),
-                        )]),
-                    ),
-                ]));
+        let Ok(formatted) = format_source(uri, &doc.text) else {
+            return JsonValue::Array(Vec::new());
+        };
+        if formatted == doc.text {
+            return JsonValue::Array(Vec::new());
+        }
+
+        JsonValue::Array(vec![JsonValue::Object(vec![
+            (
+                "range".into(),
+                byte_range_to_lsp_range(&doc.text, 0, doc.text.len()),
+            ),
+            ("newText".into(), JsonValue::String(formatted)),
+        ])])
+    }
+}
+
+// ============================================================================
+// Completion (`textDocument/completion`)
+// ============================================================================
+
+impl LspServer {
+    fn handle_completion(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Object(vec![
+                ("isIncomplete".into(), JsonValue::Bool(false)),
+                ("items".into(), JsonValue::Array(Vec::new())),
+            ]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Object(vec![
+                ("isIncomplete".into(), JsonValue::Bool(false)),
+                ("items".into(), JsonValue::Array(Vec::new())),
+            ]);
+        };
+
+        let cursor_byte = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let items = compute_completions(doc, ws, cursor_byte);
+        JsonValue::Object(vec![
+            ("isIncomplete".into(), JsonValue::Bool(false)),
+            ("items".into(), JsonValue::Array(items)),
+        ])
+    }
+}
+
+fn compute_completions(
+    doc: &DocumentState,
+    ws: Option<&WorkspaceSnapshot>,
+    cursor_byte: usize,
+) -> Vec<JsonValue> {
+    let clamped = floor_char_boundary(&doc.text, cursor_byte);
+    let line_start = doc.text[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let line_prefix = &doc.text[line_start..clamped];
+
+    let mut items = Vec::new();
+    let mut seen: BTreeSet<(String, u64)> = BTreeSet::new();
+    let mut push_item = |label: String, kind: u64, detail: Option<String>| {
+        if label.is_empty() || !seen.insert((label.clone(), kind)) {
+            return;
+        }
+        let mut fields = vec![
+            ("label".into(), JsonValue::String(label)),
+            ("kind".into(), JsonValue::Number(kind.to_string())),
+        ];
+        if let Some(d) = detail {
+            fields.push(("detail".into(), JsonValue::String(d)));
+        }
+        items.push(JsonValue::Object(fields));
+    };
+
+    // 1. `import ...` context
+    let trimmed_line = line_prefix.trim_start();
+    if let Some(after_import) = trimmed_line.strip_prefix("import")
+        && (after_import.is_empty() || after_import.starts_with(char::is_whitespace))
+    {
+        let mod_prefix = after_import.trim_start();
+        if let Some(partial) = mod_prefix.strip_prefix("std::") {
+            for std_mod in all_module_names() {
+                let colon_name = std_mod.replace('.', "::");
+                if colon_name.starts_with(partial) {
+                    push_item(colon_name, 9, Some(format!("std::{std_mod}")));
+                }
+            }
+            return items;
+        }
+        if let Some(partial) = mod_prefix.strip_prefix("package::") {
+            if let Some(snap) = ws {
+                for mod_id in snap.parsed.keys() {
+                    if mod_id.package == PackageOrigin::Current && !mod_id.segments.is_empty() {
+                        let seg_path = mod_id.segments.join("::");
+                        if seg_path.starts_with(partial) {
+                            push_item(seg_path, 9, Some(mod_id.to_string()));
+                        }
+                    }
+                }
+            }
+            return items;
+        }
+        if "std::".starts_with(mod_prefix) {
+            push_item("std::".to_owned(), 9, Some("Standard library".to_owned()));
+        }
+        if "package::".starts_with(mod_prefix) {
+            push_item(
+                "package::".to_owned(),
+                9,
+                Some("Current package".to_owned()),
+            );
+        }
+        return items;
+    }
+
+    // 2. Qualified `Mod::partial` completion
+    if let Some((mod_qual, partial)) = split_qualified_completion_prefix(line_prefix) {
+        let segs: Vec<String> = mod_qual.split("::").map(str::to_owned).collect();
+        if let Some(std_exp) = ExportedModuleSymbols::from_std_module(&segs) {
+            add_exported_completions(&std_exp, partial, &mut push_item);
+            let sub = if segs.first().is_some_and(|s| s == "std") {
+                &segs[1..]
+            } else {
+                segs.as_slice()
+            };
+            let joined = sub.join(".");
+            let norm = normalize_module_name(&joined);
+            for sig in module_exports(norm) {
+                if sig.name.starts_with(partial) {
+                    push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+                }
             }
         }
+        for imp in &doc.scope.imports {
+            let mod_matches = imp.display_name().eq_ignore_ascii_case(mod_qual)
+                || matches!(&imp.target, ImportTarget::ModulePath(s) if s.join("::") == mod_qual || s.last().is_some_and(|l| l.eq_ignore_ascii_case(mod_qual)));
+            if mod_matches && let Some(ref target_id) = imp.resolved_module {
+                if target_id.package == PackageOrigin::Std
+                    && let Some(std_exp) =
+                        ExportedModuleSymbols::from_std_module(&target_id.segments)
+                {
+                    add_exported_completions(&std_exp, partial, &mut push_item);
+                } else if let Some(snap) = ws
+                    && let Some(exp) = snap.exports.get(target_id)
+                {
+                    add_exported_completions(exp, partial, &mut push_item);
+                }
+            }
+        }
+        return items;
+    }
+
+    // 3. Dot completion: `Effect.partial` or `expr.field_partial`
+    if let Some((lhs_word, partial)) = split_dot_completion_prefix(line_prefix) {
+        if lhs_word.starts_with(|c: char| c.is_ascii_uppercase()) {
+            for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
+                if spec.effect == lhs_word && spec.op.starts_with(partial) {
+                    push_item(spec.op.to_owned(), 2, Some(format_builtin_op_sig(spec)));
+                }
+            }
+            for decl in &doc.prefix.module.decls {
+                if let Decl::Effect { name, ops, .. } = &decl.node
+                    && name == lhs_word
+                {
+                    for op in ops {
+                        if op.node.name.starts_with(partial) {
+                            push_item(
+                                op.node.name.clone(),
+                                2,
+                                Some(render_type_expr(&op.node.ty.node)),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for tl in &doc.scope.top_levels {
+                if tl.kind == TopLevelKind::Field && tl.name.starts_with(partial) {
+                    push_item(tl.name.clone(), 5, None);
+                }
+            }
+            if let Some(snap) = ws {
+                for imp in &doc.scope.imports {
+                    if let Some(ref tid) = imp.resolved_module
+                        && let Some(exp) = snap.exports.get(tid)
+                    {
+                        for f in &exp.fields {
+                            if f.starts_with(partial) {
+                                push_item(f.clone(), 5, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return items;
+    }
+
+    // 4. General completion with partial AST recovery for cursor line
+    let partial = trailing_ident_prefix(line_prefix);
+    let recovered = recover_for_completion(&doc.uri, &doc.text, clamped);
+    let active_module = if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
+        &recovered.module
+    } else {
+        &doc.prefix.module
+    };
+    let active_src = if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
+        recovered.prefix_source.as_str()
+    } else {
+        doc.prefix.prefix_source.as_str()
+    };
+    let active_scope = resolve_module_scope(
+        doc.module_id
+            .as_ref()
+            .unwrap_or(&ModuleId::root(PackageOrigin::Current)),
+        Some(active_src),
+        active_module,
+        &BTreeMap::new(),
+    );
+
+    // Local binders & `where` bindings whose function/scope covers cursor
+    for decl in &active_module.decls {
+        if let Decl::FunEq(eq) = &decl.node
+            && decl.span.start <= clamped
+            && clamped <= decl.span.end.saturating_add(line_prefix.len())
+        {
+            for p in &eq.params {
+                collect_pattern_var_names(&p.node, &mut |v| {
+                    if v.starts_with(partial) {
+                        push_item(v.to_owned(), 6, Some("parameter".to_owned()));
+                    }
+                });
+            }
+            for wc in &eq.where_clauses {
+                for item in &wc.node {
+                    if let WhereItem::Eq(weq) = &item.node
+                        && weq.name.starts_with(partial)
+                    {
+                        let kind = if weq.params.is_empty() { 6 } else { 3 };
+                        push_item(weq.name.clone(), kind, Some("where".to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    for b in &active_scope.binders {
+        if b.span.start <= clamped && b.name.starts_with(partial) {
+            let kind = match b.kind {
+                BinderKind::WhereBinding
+                | BinderKind::FunParam
+                | BinderKind::CasePattern
+                | BinderKind::HandleReturnPattern
+                | BinderKind::HandleOpPattern => 6,
+                _ => continue,
+            };
+            push_item(b.name.clone(), kind, None);
+        }
+    }
+
+    // Current file declarations
+    for tl in &active_scope.top_levels {
+        if !tl.name.starts_with(partial) {
+            continue;
+        }
+        let kind = match tl.kind {
+            TopLevelKind::Function | TopLevelKind::ClassMethod => 3,
+            TopLevelKind::Data | TopLevelKind::TypeAlias => 7,
+            TopLevelKind::Constructor => 20,
+            TopLevelKind::Field => 5,
+            TopLevelKind::Class => 8,
+            TopLevelKind::Effect => 23,
+            TopLevelKind::EffectOp => 2,
+        };
+        let detail = doc
+            .last_checked_artifacts
+            .as_ref()
+            .filter(|_| doc.has_fresh_snapshot())
+            .and_then(|a| a.top_level_schemes.get(&tl.name))
+            .map(format_scheme_for_hover);
+        push_item(tl.name.clone(), kind, detail);
+    }
+
+    // Imported modules (unqualified exports + module alias names)
+    for imp in &doc.scope.imports {
+        let alias = imp.display_name();
+        if alias.starts_with(partial) {
+            push_item(alias, 9, Some("module".to_owned()));
+        }
+        if let Some(ref tid) = imp.resolved_module {
+            if tid.package == PackageOrigin::Std
+                && let Some(std_exp) = ExportedModuleSymbols::from_std_module(&tid.segments)
+            {
+                add_exported_completions(&std_exp, partial, &mut push_item);
+            } else if let Some(snap) = ws
+                && let Some(exp) = snap.exports.get(tid)
+            {
+                add_exported_completions(exp, partial, &mut push_item);
+            }
+        }
+    }
+
+    // Prelude, std:: module names, built-in types/ctors/classes/effects, and keywords
+    for sig in prelude_exports() {
+        if sig.name.starts_with(partial) {
+            push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+        }
+    }
+    for std_mod in all_module_names() {
+        let full = format!("std::{}", std_mod.replace('.', "::"));
+        if full.starts_with(partial) {
+            push_item(full, 9, Some("std module".to_owned()));
+        }
+    }
+    for t in [
+        "Int", "Nat", "Rat", "Bool", "Unit", "Char", "String", "Symbol", "List", "Maybe",
+        "Ordering", "Either",
+    ] {
+        if t.starts_with(partial) {
+            push_item(t.to_owned(), 7, None);
+        }
+    }
+    for c in [
+        "True", "False", "Nothing", "Just", "Left", "Right", "LT", "EQ", "GT",
+    ] {
+        if c.starts_with(partial) {
+            push_item(c.to_owned(), 20, None);
+        }
+    }
+    for eff in [
+        "File", "Dir", "Path", "Env", "Exit", "Timeout", "Process", "Time", "Net", "Console",
+        "Clock",
+    ] {
+        if eff.starts_with(partial) {
+            push_item(eff.to_owned(), 23, Some("effect".to_owned()));
+        }
+    }
+    for kw in CORE_KEYWORDS {
+        if kw.starts_with(partial) {
+            push_item((*kw).to_owned(), 14, Some("keyword".to_owned()));
+        }
+    }
+
+    items
+}
+
+fn add_exported_completions(
+    exp: &ExportedModuleSymbols,
+    partial: &str,
+    push_item: &mut impl FnMut(String, u64, Option<String>),
+) {
+    for v in &exp.values {
+        if v.starts_with(partial) {
+            push_item(v.clone(), 3, None);
+        }
+    }
+    for c in &exp.constructors {
+        if c.starts_with(partial) {
+            push_item(c.clone(), 20, None);
+        }
+    }
+    for t in &exp.types {
+        if t.starts_with(partial) {
+            push_item(t.clone(), 7, None);
+        }
+    }
+    for cls in &exp.classes {
+        if cls.starts_with(partial) {
+            push_item(cls.clone(), 8, None);
+        }
+    }
+    for eff in &exp.effects {
+        if eff.starts_with(partial) {
+            push_item(eff.clone(), 23, None);
+        }
+    }
+    for op in &exp.effect_ops {
+        if op.starts_with(partial) {
+            push_item(op.clone(), 2, None);
+        }
+    }
+    for f in &exp.fields {
+        if f.starts_with(partial) {
+            push_item(f.clone(), 5, None);
+        }
+    }
+}
+
+fn recover_for_completion(uri: &str, source: &str, cursor_byte: usize) -> ParsedPrefix {
+    let line_start = source[..cursor_byte].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[cursor_byte..]
+        .find('\n')
+        .map_or(source.len(), |i| cursor_byte + i);
+
+    // Try replacing the cursor line's trailing incomplete RHS with `_` or cutting the line.
+    let prefix_before_line = &source[..line_start];
+    let current_before_cursor = &source[line_start..cursor_byte];
+    if let Some(eq_idx) = current_before_cursor.find('=') {
+        let patched = format!(
+            "{prefix_before_line}{} _\n{}",
+            &current_before_cursor[..=eq_idx],
+            &source[line_end..]
+        );
+        let mut bag = DiagnosticBag::new();
+        if let Some(module) = parse_module(uri, &patched, &mut bag)
+            && !bag.has_errors(false)
+        {
+            return ParsedPrefix {
+                prefix_source: patched,
+                module,
+                syntax_errors: bag,
+            };
+        }
+    }
+
+    let cut = format!("{prefix_before_line}\n");
+    recover_parsed_prefix(uri, &cut)
+}
+
+fn trailing_ident_prefix(line_prefix: &str) -> &str {
+    let bytes = line_prefix.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    &line_prefix[start..]
+}
+
+fn split_qualified_completion_prefix(line_prefix: &str) -> Option<(&str, &str)> {
+    let partial = trailing_ident_prefix(line_prefix);
+    let before_partial = &line_prefix[..line_prefix.len() - partial.len()];
+    let before_cc = before_partial.strip_suffix("::")?;
+    let mut start = before_cc.len();
+    let bytes = before_cc.as_bytes();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if is_ident_byte(b) || b == b':' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let qual = before_cc[start..].trim_matches(':');
+    if qual.is_empty() {
+        None
+    } else {
+        Some((qual, partial))
+    }
+}
+
+fn split_dot_completion_prefix(line_prefix: &str) -> Option<(&str, &str)> {
+    let partial = trailing_ident_prefix(line_prefix);
+    let before_partial = &line_prefix[..line_prefix.len() - partial.len()];
+    let before_dot = before_partial.strip_suffix('.')?;
+    let lhs = trailing_ident_prefix(before_dot);
+    if lhs.is_empty() {
+        None
+    } else {
+        Some((lhs, partial))
+    }
+}
+
+fn collect_pattern_var_names(pat: &Pattern, f: &mut impl FnMut(&str)) {
+    match pat {
+        Pattern::Var(name) => f(name),
+        Pattern::Lazy(inner) => collect_pattern_var_names(&inner.node, f),
+        Pattern::Tuple(xs) | Pattern::List(xs) => {
+            for x in xs {
+                collect_pattern_var_names(&x.node, f);
+            }
+        }
+        Pattern::Cons(h, t) => {
+            collect_pattern_var_names(&h.node, f);
+            collect_pattern_var_names(&t.node, f);
+        }
+        Pattern::Con { args, .. } => {
+            for a in args {
+                collect_pattern_var_names(&a.node, f);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, fp) in fields {
+                collect_pattern_var_names(&fp.node, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Unified Symbol Resolution + Hover / Definition / TypeDefinition / References
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum ResolvedTarget {
+    Local {
+        binder_id: BinderId,
+        name: String,
+        def_span: ByteRange,
+        owner_decl: Option<TopLevelKey>,
+        kind: BinderKind,
+        namespace: Namespace,
+    },
+    TopLevel {
+        module_id: ModuleId,
+        namespace: Namespace,
+        name: String,
+        is_user_package: bool,
+    },
+    Builtin {
+        namespace: Namespace,
+        name: String,
+    },
+    ImportTarget {
+        target_module: Option<ModuleId>,
+    },
+    NonRenameable,
+}
+
+impl LspServer {
+    fn handle_hover(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Null;
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((tok_span, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return JsonValue::Null;
+        };
+
+        let mut hover_lines = Vec::new();
+        match resolved {
+            ResolvedTarget::Local {
+                name,
+                def_span,
+                kind,
+                ..
+            } => {
+                // Local type hover ONLY when buffer matches last_checked_text (tett23/golem ADR 0170).
+                if doc.has_fresh_snapshot()
+                    && let Some(art) = &doc.last_checked_artifacts
+                {
+                    if let Some((_, ty)) = art.local_types.get(&def_span) {
+                        hover_lines.push(format!("`{name} :: {}`", format_ty_for_hover(ty)));
+                    } else if kind == BinderKind::WhereBinding
+                        && let Some((_, ty)) = art.local_types.values().find(|(n, _)| n == &name)
+                    {
+                        hover_lines.push(format!("`{name} :: {}`", format_ty_for_hover(ty)));
+                    }
+                }
+            }
+            ResolvedTarget::TopLevel {
+                module_id,
+                namespace,
+                name,
+                ..
+            } => {
+                if module_id.package == PackageOrigin::Std {
+                    collect_std_hover(&module_id, &name, &mut hover_lines);
+                } else if Some(&module_id) == doc.module_id.as_ref()
+                    || (doc.module_id.is_none()
+                        && module_id == ModuleId::root(PackageOrigin::Current))
+                {
+                    collect_module_decl_hover(
+                        &doc.prefix.module,
+                        if doc.has_fresh_snapshot() {
+                            doc.last_checked_artifacts.as_ref()
+                        } else {
+                            None
+                        },
+                        namespace,
+                        &name,
+                        &mut hover_lines,
+                    );
+                } else if let Some(snap) = ws
+                    && let Some((_, _, target_mod)) = snap.parsed.get(&module_id)
+                {
+                    collect_module_decl_hover(
+                        target_mod,
+                        snap.artifacts.get(&module_id),
+                        namespace,
+                        &name,
+                        &mut hover_lines,
+                    );
+                }
+            }
+            ResolvedTarget::Builtin { name, .. } => {
+                collect_builtin_hover(&name, &mut hover_lines);
+            }
+            ResolvedTarget::ImportTarget {
+                target_module: Some(mod_id),
+                ..
+            } => {
+                hover_lines.push(format!("`import {mod_id}`"));
+            }
+            _ => {}
+        }
+
+        if hover_lines.is_empty() {
+            return JsonValue::Null;
+        }
+        JsonValue::Object(vec![
+            (
+                "contents".into(),
+                JsonValue::Object(vec![
+                    ("kind".into(), JsonValue::String("markdown".into())),
+                    ("value".into(), JsonValue::String(hover_lines.join("\n\n"))),
+                ]),
+            ),
+            (
+                "range".into(),
+                byte_range_to_lsp_range(&doc.text, tok_span.start, tok_span.end),
+            ),
+        ])
+    }
+
+    fn handle_definition(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Null;
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return JsonValue::Null;
+        };
+
+        match resolved {
+            ResolvedTarget::Local {
+                def_span,
+                name,
+                kind,
+                ..
+            } => {
+                let exact = if kind == BinderKind::WhereBinding {
+                    find_ident_span_in(&doc.text, def_span, &name)
+                } else {
+                    def_span
+                };
+                make_location(uri, &doc.text, exact)
+            }
+            ResolvedTarget::TopLevel {
+                module_id,
+                namespace,
+                name,
+                ..
+            } => {
+                if let Some((target_uri, target_text, target_mod)) =
+                    self.resolve_module_text_and_ast(doc, ws, &module_id)
+                {
+                    let spans =
+                        find_top_level_decl_spans(target_text, target_mod, namespace, &name);
+                    if let Some(first) = spans.first() {
+                        return make_location(&target_uri, target_text, *first);
+                    }
+                }
+                JsonValue::Null
+            }
+            ResolvedTarget::ImportTarget {
+                target_module: Some(mod_id),
+                ..
+            } => {
+                if let Some((target_uri, target_text, _)) =
+                    self.resolve_module_text_and_ast(doc, ws, &mod_id)
+                {
+                    return make_location(&target_uri, target_text, ByteRange::new(0, 0));
+                }
+                JsonValue::Null
+            }
+            _ => JsonValue::Null,
+        }
+    }
+
+    fn handle_type_definition(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Null;
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Null;
+        };
+        // Enforce tett23/golem ADR 0170 freshness check before using type artifacts.
+        if !doc.has_fresh_snapshot() {
+            return JsonValue::Null;
+        }
+        let Some(art) = &doc.last_checked_artifacts else {
+            return JsonValue::Null;
+        };
+
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return JsonValue::Null;
+        };
+
+        let mut type_names = Vec::new();
+        match resolved {
+            ResolvedTarget::Local { def_span, name, .. } => {
+                if let Some((_, ty)) = art.local_types.get(&def_span) {
+                    collect_ty_con_names(ty, &mut type_names);
+                } else if let Some((_, ty)) = art.local_types.values().find(|(n, _)| n == &name) {
+                    collect_ty_con_names(ty, &mut type_names);
+                }
+            }
+            ResolvedTarget::TopLevel {
+                module_id,
+                namespace,
+                name,
+                ..
+            } => {
+                if let Some(sc) = self.resolve_module_scheme(doc, ws, &module_id, &name) {
+                    collect_ty_con_names(&sc.ty, &mut type_names);
+                } else if matches!(
+                    namespace,
+                    Namespace::Type | Namespace::Class | Namespace::Effect
+                ) {
+                    type_names.push(name);
+                } else if let Some((_, _, target_mod)) =
+                    self.resolve_module_text_and_ast(doc, ws, &module_id)
+                {
+                    collect_decl_type_names(target_mod, namespace, &name, &mut type_names);
+                }
+            }
+            _ => {}
+        }
+
+        let mut locs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for tname in type_names {
+            if let Some(loc) = self.find_type_decl_location(doc, ws, &tname)
+                && seen.insert(render_json(&loc))
+            {
+                locs.push(loc);
+            }
+        }
+
+        match locs.len() {
+            0 => JsonValue::Null,
+            1 => locs.into_iter().next().unwrap_or(JsonValue::Null),
+            _ => JsonValue::Array(locs),
+        }
+    }
+
+    fn handle_references(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Array(Vec::new());
+        };
+        let include_declaration = params
+            .and_then(|p| p.get("context"))
+            .and_then(|c| c.get("includeDeclaration"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return JsonValue::Array(Vec::new());
+        };
+
+        let mut locations = Vec::new();
+        let mut seen: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+        let mut push_loc = |target_uri: &str, text: &str, span: ByteRange| {
+            if seen.insert((target_uri.to_owned(), span.start, span.end)) {
+                locations.push(make_location(target_uri, text, span));
+            }
+        };
+
+        match resolved {
+            ResolvedTarget::Local {
+                binder_id,
+                def_span,
+                name,
+                kind,
+                ..
+            } => {
+                if include_declaration {
+                    let decl_span = if kind == BinderKind::WhereBinding {
+                        find_ident_span_in(&doc.text, def_span, &name)
+                    } else {
+                        def_span
+                    };
+                    push_loc(uri, &doc.text, decl_span);
+                }
+                for r in doc.scope.refs_to_binder(binder_id) {
+                    push_loc(uri, &doc.text, r.span);
+                }
+            }
+            ResolvedTarget::TopLevel {
+                module_id,
+                namespace,
+                name,
+                ..
+            } => {
+                let target_is_local = doc.module_id.as_ref() == Some(&module_id)
+                    || (doc.module_id.is_none()
+                        && module_id == ModuleId::root(PackageOrigin::Current));
+                if let Some(snap) = ws {
+                    for (mid, (label, mod_src, mod_ast)) in &snap.parsed {
+                        let Some(mod_uri) = self.uri_for_workspace_module(snap, mid, label) else {
+                            continue;
+                        };
+                        let mod_text = self
+                            .docs
+                            .get(&mod_uri)
+                            .map_or(mod_src.as_str(), |d| d.text.as_str());
+                        if include_declaration && mid == &module_id {
+                            for sp in find_top_level_decl_spans(mod_text, mod_ast, namespace, &name)
+                            {
+                                push_loc(&mod_uri, mod_text, sp);
+                            }
+                        }
+                        if let Some(mod_scope) = snap.scopes.get(mid) {
+                            collect_matching_top_refs(
+                                &mod_uri,
+                                mod_text,
+                                mod_ast,
+                                mod_scope,
+                                &module_id,
+                                namespace,
+                                &name,
+                                &mut push_loc,
+                            );
+                        }
+                    }
+                } else if target_is_local {
+                    if include_declaration {
+                        for sp in find_top_level_decl_spans(
+                            &doc.text,
+                            &doc.prefix.module,
+                            namespace,
+                            &name,
+                        ) {
+                            push_loc(uri, &doc.text, sp);
+                        }
+                    }
+                    collect_matching_top_refs(
+                        uri,
+                        &doc.text,
+                        &doc.prefix.module,
+                        &doc.scope,
+                        &module_id,
+                        namespace,
+                        &name,
+                        &mut push_loc,
+                    );
+                }
+            }
+            ResolvedTarget::Builtin { namespace, name } => {
+                collect_matching_builtin_refs(
+                    uri,
+                    &doc.text,
+                    &doc.scope,
+                    namespace,
+                    &name,
+                    &mut push_loc,
+                );
+            }
+            _ => {}
+        }
+
+        JsonValue::Array(locations)
+    }
+
+    fn resolve_module_text_and_ast<'a>(
+        &'a self,
+        current_doc: &'a DocumentState,
+        ws: Option<&'a WorkspaceSnapshot>,
+        target_mod: &ModuleId,
+    ) -> Option<(String, &'a str, &'a Module)> {
+        if current_doc.module_id.as_ref() == Some(target_mod)
+            || (current_doc.module_id.is_none()
+                && *target_mod == ModuleId::root(PackageOrigin::Current))
+        {
+            return Some((
+                current_doc.uri.clone(),
+                current_doc.text.as_str(),
+                &current_doc.prefix.module,
+            ));
+        }
+        let snap = ws?;
+        let (label, src, ast) = snap.parsed.get(target_mod)?;
+        let target_uri = self.uri_for_workspace_module(snap, target_mod, label)?;
+        if let Some(open_doc) = self.docs.get(&target_uri) {
+            return Some((target_uri, open_doc.text.as_str(), &open_doc.prefix.module));
+        }
+        Some((target_uri, src.as_str(), ast))
+    }
+
+    fn resolve_module_scheme<'a>(
+        &'a self,
+        current_doc: &'a DocumentState,
+        ws: Option<&'a WorkspaceSnapshot>,
+        target_mod: &ModuleId,
+        name: &str,
+    ) -> Option<&'a Scheme> {
+        if current_doc.module_id.as_ref() == Some(target_mod)
+            || (current_doc.module_id.is_none()
+                && *target_mod == ModuleId::root(PackageOrigin::Current))
+        {
+            return current_doc
+                .last_checked_artifacts
+                .as_ref()
+                .and_then(|a| a.top_level_schemes.get(name));
+        }
+        ws?.artifacts
+            .get(target_mod)
+            .and_then(|a| a.top_level_schemes.get(name))
+    }
+
+    fn find_type_decl_location(
+        &self,
+        current_doc: &DocumentState,
+        ws: Option<&WorkspaceSnapshot>,
+        type_name: &str,
+    ) -> Option<JsonValue> {
+        for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
+            let spans = find_top_level_decl_spans(
+                &current_doc.text,
+                &current_doc.prefix.module,
+                ns,
+                type_name,
+            );
+            if let Some(sp) = spans.first() {
+                return Some(make_location(&current_doc.uri, &current_doc.text, *sp));
+            }
+        }
+        if let Some(snap) = ws {
+            for imp in &current_doc.scope.imports {
+                if let Some(ref tid) = imp.resolved_module
+                    && let Some((target_uri, target_text, target_mod)) =
+                        self.resolve_module_text_and_ast(current_doc, Some(snap), tid)
+                {
+                    for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
+                        let spans =
+                            find_top_level_decl_spans(target_text, target_mod, ns, type_name);
+                        if let Some(sp) = spans.first() {
+                            return Some(make_location(&target_uri, target_text, *sp));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn uri_for_workspace_module(
+        &self,
+        snap: &WorkspaceSnapshot,
+        mod_id: &ModuleId,
+        label: &str,
+    ) -> Option<String> {
+        if let Some(path) = snap.resolution.module_paths.get(mod_id) {
+            return Some(path_to_uri(path));
+        }
+        Some(path_to_uri(&snap.manifest_root.join(label)))
+    }
+}
+
+fn resolve_symbol_at(
+    doc: &DocumentState,
+    ws: Option<&WorkspaceSnapshot>,
+    offset: usize,
+) -> Option<(ByteRange, ResolvedTarget)> {
+    let cur_mod_id = doc
+        .module_id
+        .clone()
+        .unwrap_or_else(|| ModuleId::root(PackageOrigin::Current));
+
+    let tok = token_at_offset(&doc.text, offset)?;
+    match &tok.kind {
+        LosslessTokKind::Number(_)
+        | LosslessTokKind::Quoted(_)
+        | LosslessTokKind::Symbol(_)
+        | LosslessTokKind::Comment(_)
+        | LosslessTokKind::Op(_) => {
+            return Some((tok.span, ResolvedTarget::NonRenameable));
+        }
+        LosslessTokKind::Word(w) => {
+            if CORE_KEYWORDS.contains(&w.as_str()) || DISALLOWED_KEYWORDS.contains(&w.as_str()) {
+                return Some((tok.span, ResolvedTarget::NonRenameable));
+            }
+        }
+        _ => return None,
+    }
+
+    let ident = match &tok.kind {
+        LosslessTokKind::Word(w) => w.as_str(),
+        _ => return None,
+    };
+
+    // 1. Check import declarations
+    for imp in &doc.scope.imports {
+        if imp.span.start <= offset && offset < imp.span.end {
+            return Some((
+                tok.span,
+                ResolvedTarget::ImportTarget {
+                    target_module: imp.resolved_module.clone(),
+                },
+            ));
+        }
+    }
+
+    // 2. Check exact local binder definitions (`FunParam`, `CasePattern`, `WhereBinding`, etc.)
+    for b in &doc.scope.binders {
+        if b.kind == BinderKind::TypeParam || b.kind == BinderKind::RefinementVar {
+            continue;
+        }
+        let id_span = if b.kind == BinderKind::WhereBinding {
+            find_ident_span_in(&doc.text, b.span, &b.name)
+        } else {
+            b.span
+        };
+        if id_span.start <= offset && offset < id_span.end && b.name == ident {
+            let owner_decl = find_enclosing_top_level(&doc.prefix.module, id_span);
+            return Some((
+                id_span,
+                ResolvedTarget::Local {
+                    binder_id: b.id,
+                    name: b.name.clone(),
+                    def_span: b.span,
+                    owner_decl,
+                    kind: b.kind,
+                    namespace: b.namespace,
+                },
+            ));
+        }
+    }
+
+    // 3. Check exact top-level declaration identifier positions (TypeSig, FunEq, Data, etc.)
+    if let Some(ns) = find_exact_top_level_decl_at(&doc.text, &doc.prefix.module, tok.span, ident) {
+        return Some((
+            tok.span,
+            ResolvedTarget::TopLevel {
+                module_id: cur_mod_id,
+                namespace: ns,
+                name: ident.to_owned(),
+                is_user_package: true,
+            },
+        ));
+    }
+
+    // 4. Check record field labels inside Record expressions/patterns
+    if let Some(field_target) = find_record_field_at(
+        &doc.text,
+        &doc.prefix.module,
+        &doc.scope,
+        tok.span,
+        ident,
+        &cur_mod_id,
+        ws,
+    ) {
+        return Some((tok.span, field_target));
+    }
+
+    // 5. Check resolved references in ScopeIndex
+    if let Some(r) = doc.scope.ref_at_offset(offset) {
+        match &r.target {
+            ScopeTarget::Local(bid) => {
+                if let Some(b) = doc.scope.binder(*bid) {
+                    let owner_decl = r
+                        .owner_decl
+                        .clone()
+                        .or_else(|| find_enclosing_top_level(&doc.prefix.module, b.span));
+                    return Some((
+                        tok.span,
+                        ResolvedTarget::Local {
+                            binder_id: *bid,
+                            name: b.name.clone(),
+                            def_span: b.span,
+                            owner_decl,
+                            kind: b.kind,
+                            namespace: b.namespace,
+                        },
+                    ));
+                }
+            }
+            ScopeTarget::TopLevel(mod_id, ns, sym_name) => {
+                if sym_name == ident || r.name.ends_with(ident) {
+                    return Some((
+                        tok.span,
+                        ResolvedTarget::TopLevel {
+                            module_id: mod_id.clone(),
+                            namespace: *ns,
+                            name: sym_name.clone(),
+                            is_user_package: mod_id.package == PackageOrigin::Current,
+                        },
+                    ));
+                }
+                // Cursor on module qualifier segment (e.g. `types` in `types::helper`)
+                if let Some(imp_idx) = r.import_index
+                    && let Some(imp) = doc.scope.imports.get(imp_idx)
+                {
+                    return Some((
+                        tok.span,
+                        ResolvedTarget::ImportTarget {
+                            target_module: imp.resolved_module.clone(),
+                        },
+                    ));
+                }
+            }
+            ScopeTarget::Builtin(ns, sym_name) => {
+                if sym_name == ident || sym_name.ends_with(ident) {
+                    return Some((
+                        tok.span,
+                        ResolvedTarget::Builtin {
+                            namespace: *ns,
+                            name: sym_name.clone(),
+                        },
+                    ));
+                }
+            }
+            ScopeTarget::Imported(_) => {
+                return Some((
+                    tok.span,
+                    ResolvedTarget::ImportTarget {
+                        target_module: None,
+                    },
+                ));
+            }
+            ScopeTarget::Unresolved(ns, name) => {
+                return Some((
+                    tok.span,
+                    ResolvedTarget::TopLevel {
+                        module_id: cur_mod_id,
+                        namespace: *ns,
+                        name: name.clone(),
+                        is_user_package: true,
+                    },
+                ));
+            }
+        }
+    }
+
+    // 6. Fallback: check `doc.scope.top_levels` by name
+    if let Some(tl) = doc.scope.top_levels.iter().find(|t| t.name == ident) {
+        return Some((
+            tok.span,
+            ResolvedTarget::TopLevel {
+                module_id: cur_mod_id,
+                namespace: tl.namespace,
+                name: tl.name.clone(),
+                is_user_package: true,
+            },
+        ));
+    }
+
+    // 7. Fallback: check built-in prelude / types / constructors / effects
+    if is_any_builtin_ident(ident) {
+        return Some((
+            tok.span,
+            ResolvedTarget::Builtin {
+                namespace: Namespace::Value,
+                name: ident.to_owned(),
+            },
+        ));
+    }
+
+    None
+}
+
+fn find_exact_top_level_decl_at(
+    src: &str,
+    module: &Module,
+    tok_span: ByteRange,
+    ident: &str,
+) -> Option<Namespace> {
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::Data { name, ctors, .. } => {
+                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                    return Some(Namespace::Type);
+                }
+                for c in ctors {
+                    if c.node.name == ident
+                        && find_ident_span_in(src, c.span, &c.node.name) == tok_span
+                    {
+                        return Some(Namespace::Constructor);
+                    }
+                    if let CtorKind::Record(fields) = &c.node.kind {
+                        for f in fields {
+                            if f.node.name == ident
+                                && find_ident_span_in(src, f.span, &f.node.name) == tok_span
+                            {
+                                return Some(Namespace::Field);
+                            }
+                        }
+                    }
+                }
+            }
+            Decl::TypeAlias { name, .. }
+                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span =>
+            {
+                return Some(Namespace::Type);
+            }
+            Decl::Class { name, methods, .. } => {
+                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                    return Some(Namespace::Class);
+                }
+                for m in methods {
+                    if m.node.name == ident
+                        && find_ident_span_in(src, m.span, &m.node.name) == tok_span
+                    {
+                        return Some(Namespace::Value);
+                    }
+                }
+            }
+            Decl::Effect { name, ops, .. } => {
+                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                    return Some(Namespace::Effect);
+                }
+                for op in ops {
+                    if op.node.name == ident
+                        && find_ident_span_in(src, op.span, &op.node.name) == tok_span
+                    {
+                        return Some(Namespace::EffectOp);
+                    }
+                }
+            }
+            Decl::TypeSig { name, .. }
+                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span =>
+            {
+                return Some(Namespace::Value);
+            }
+            Decl::FunEq(eq)
+                if eq.name == ident && find_ident_span_in(src, decl.span, &eq.name) == tok_span =>
+            {
+                return Some(Namespace::Value);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_record_field_at(
+    src: &str,
+    module: &Module,
+    scope: &ScopeIndex,
+    tok_span: ByteRange,
+    ident: &str,
+    cur_mod: &ModuleId,
+    ws: Option<&WorkspaceSnapshot>,
+) -> Option<ResolvedTarget> {
+    let mut found_ctor: Option<String> = None;
+    for decl in &module.decls {
+        if let Decl::FunEq(eq) = &decl.node {
+            find_record_field_in_eq(eq, src, tok_span, ident, &mut found_ctor);
+        }
+    }
+    let ctor_name = found_ctor?;
+    // Determine which module defines this constructor/field
+    if scope
+        .top_levels
+        .iter()
+        .any(|t| t.kind == TopLevelKind::Field && t.name == ident)
+    {
+        return Some(ResolvedTarget::TopLevel {
+            module_id: cur_mod.clone(),
+            namespace: Namespace::Field,
+            name: ident.to_owned(),
+            is_user_package: true,
+        });
+    }
+    if let Some(snap) = ws {
+        for imp in &scope.imports {
+            if let Some(ref tid) = imp.resolved_module
+                && let Some(exp) = snap.exports.get(tid)
+                && exp.constructors.contains(&ctor_name)
+                && exp.fields.contains(ident)
+            {
+                return Some(ResolvedTarget::TopLevel {
+                    module_id: tid.clone(),
+                    namespace: Namespace::Field,
+                    name: ident.to_owned(),
+                    is_user_package: tid.package == PackageOrigin::Current,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_record_field_in_eq(
+    eq: &FunEq,
+    src: &str,
+    tok_span: ByteRange,
+    ident: &str,
+    out_ctor: &mut Option<String>,
+) {
+    for p in &eq.params {
+        find_record_field_in_pat(&p.node, p.span, src, tok_span, ident, out_ctor);
+    }
+    match &eq.body {
+        EqBody::Simple(e) => {
+            find_record_field_in_expr(&e.node, e.span, src, tok_span, ident, out_ctor)
+        }
+        EqBody::Guarded(brs) => {
+            for b in brs {
+                if let GuardCond::Expr(c) = &b.node.cond.node {
+                    find_record_field_in_expr(&c.node, c.span, src, tok_span, ident, out_ctor);
+                }
+                find_record_field_in_expr(
+                    &b.node.body.node,
+                    b.node.body.span,
+                    src,
+                    tok_span,
+                    ident,
+                    out_ctor,
+                );
+            }
+        }
+    }
+    for wc in &eq.where_clauses {
+        for item in &wc.node {
+            if let WhereItem::Eq(weq) = &item.node {
+                find_record_field_in_eq(weq, src, tok_span, ident, out_ctor);
+            }
+        }
+    }
+}
+
+fn find_record_field_in_pat(
+    pat: &Pattern,
+    span: ByteRange,
+    src: &str,
+    tok_span: ByteRange,
+    ident: &str,
+    out_ctor: &mut Option<String>,
+) {
+    match pat {
+        Pattern::Record { name, fields } => {
+            for (fname, fpat) in fields {
+                if fname == ident {
+                    let label_span = find_record_label_span(src, span, fpat.span, fname);
+                    if label_span == Some(tok_span) {
+                        *out_ctor = Some(name.clone());
+                        return;
+                    }
+                }
+                find_record_field_in_pat(&fpat.node, fpat.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        Pattern::Lazy(inner) => {
+            find_record_field_in_pat(&inner.node, inner.span, src, tok_span, ident, out_ctor);
+        }
+        Pattern::Tuple(xs) | Pattern::List(xs) => {
+            for x in xs {
+                find_record_field_in_pat(&x.node, x.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        Pattern::Cons(h, t) => {
+            find_record_field_in_pat(&h.node, h.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_pat(&t.node, t.span, src, tok_span, ident, out_ctor);
+        }
+        Pattern::Con { args, .. } => {
+            for a in args {
+                find_record_field_in_pat(&a.node, a.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_record_field_in_expr(
+    expr: &Expr,
+    span: ByteRange,
+    src: &str,
+    tok_span: ByteRange,
+    ident: &str,
+    out_ctor: &mut Option<String>,
+) {
+    match expr {
+        Expr::Record { name, fields } => {
+            for (fname, fval) in fields {
+                if fname == ident {
+                    let label_span = find_record_label_span(src, span, fval.span, fname);
+                    if label_span == Some(tok_span) {
+                        *out_ctor = Some(name.clone());
+                        return;
+                    }
+                }
+                find_record_field_in_expr(&fval.node, fval.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        Expr::Tuple(xs) | Expr::List(xs) => {
+            for x in xs {
+                find_record_field_in_expr(&x.node, x.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        Expr::FieldAccess { target, .. } | Expr::Neg(target) | Expr::Lazy(target) => {
+            find_record_field_in_expr(&target.node, target.span, src, tok_span, ident, out_ctor);
+        }
+        Expr::App(f, a) => {
+            find_record_field_in_expr(&f.node, f.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_expr(&a.node, a.span, src, tok_span, ident, out_ctor);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            find_record_field_in_expr(&lhs.node, lhs.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_expr(&rhs.node, rhs.span, src, tok_span, ident, out_ctor);
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            find_record_field_in_expr(&cond.node, cond.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_expr(&then_br.node, then_br.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_expr(&else_br.node, else_br.span, src, tok_span, ident, out_ctor);
+        }
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            find_record_field_in_expr(
+                &scrutinee.node,
+                scrutinee.span,
+                src,
+                tok_span,
+                ident,
+                out_ctor,
+            );
+            for b in branches {
+                find_record_field_in_pat(
+                    &b.node.pat.node,
+                    b.node.pat.span,
+                    src,
+                    tok_span,
+                    ident,
+                    out_ctor,
+                );
+                match &b.node.body {
+                    EqBody::Simple(e) => {
+                        find_record_field_in_expr(&e.node, e.span, src, tok_span, ident, out_ctor);
+                    }
+                    EqBody::Guarded(gs) => {
+                        for g in gs {
+                            if let GuardCond::Expr(c) = &g.node.cond.node {
+                                find_record_field_in_expr(
+                                    &c.node, c.span, src, tok_span, ident, out_ctor,
+                                );
+                            }
+                            find_record_field_in_expr(
+                                &g.node.body.node,
+                                g.node.body.span,
+                                src,
+                                tok_span,
+                                ident,
+                                out_ctor,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Assume { cond, body } => {
+            find_record_field_in_expr(&cond.node, cond.span, src, tok_span, ident, out_ctor);
+            find_record_field_in_expr(&body.node, body.span, src, tok_span, ident, out_ctor);
+        }
+        Expr::Perform { args, .. } => {
+            for a in args {
+                find_record_field_in_expr(&a.node, a.span, src, tok_span, ident, out_ctor);
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            find_record_field_in_expr(&body.node, body.span, src, tok_span, ident, out_ctor);
+            for rc in return_clauses {
+                find_record_field_in_expr(
+                    &rc.node.body.node,
+                    rc.node.body.span,
+                    src,
+                    tok_span,
+                    ident,
+                    out_ctor,
+                );
+            }
+            for oc in op_clauses {
+                find_record_field_in_expr(
+                    &oc.node.body.node,
+                    oc.node.body.span,
+                    src,
+                    tok_span,
+                    ident,
+                    out_ctor,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_record_label_span(
+    src: &str,
+    container: ByteRange,
+    val_span: ByteRange,
+    fname: &str,
+) -> Option<ByteRange> {
+    let search_start = container.start.min(val_span.start);
+    let search_end = val_span.end.min(src.len());
+    let slice = src.get(search_start..search_end)?;
+    let toks = scan_lossless_tokens(slice);
+    // Walk backwards from `val_span.start` for the matching `Word(fname)` before `=` (or punned).
+    for tok in toks.iter().rev() {
+        let abs_start = search_start + tok.span.start;
+        let abs_end = search_start + tok.span.end;
+        if abs_start > val_span.start {
+            continue;
+        }
+        if let LosslessTokKind::Word(w) = &tok.kind
+            && w == fname
+        {
+            return Some(ByteRange::new(abs_start, abs_end));
+        }
+    }
+    None
+}
+
+fn find_enclosing_top_level(module: &Module, span: ByteRange) -> Option<TopLevelKey> {
+    for decl in &module.decls {
+        if decl.span.start <= span.start && span.end <= decl.span.end {
+            match &decl.node {
+                Decl::FunEq(eq) => return Some(TopLevelKey::Function(eq.name.clone())),
+                Decl::TypeSig { name, .. } => return Some(TopLevelKey::Function(name.clone())),
+                Decl::Data { name, .. } => return Some(TopLevelKey::Data(name.clone())),
+                Decl::TypeAlias { name, .. } => return Some(TopLevelKey::TypeAlias(name.clone())),
+                Decl::Class { name, .. } => return Some(TopLevelKey::Class(name.clone())),
+                Decl::Effect { name, .. } => return Some(TopLevelKey::Effect(name.clone())),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn collect_module_decl_hover(
+    module: &Module,
+    artifacts: Option<&TypeCheckArtifacts>,
+    ns: Namespace,
+    name: &str,
+    hover_lines: &mut Vec<String>,
+) {
+    let mut found_explicit_sig = false;
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeSig {
+                name: dname, ty, ..
+            } if dname == name && ns == Namespace::Value => {
+                hover_lines.push(format!("`{dname} :: {}`", render_type_expr(&ty.node)));
+                found_explicit_sig = true;
+            }
+            Decl::Data {
+                name: dname,
+                params,
+                ctors,
+                ..
+            } => {
+                if dname == name && ns == Namespace::Type {
+                    let pstr: String = params.iter().map(|p| format!(" {}", p.name)).collect();
+                    let ctor_names: Vec<&str> =
+                        ctors.iter().map(|c| c.node.name.as_str()).collect();
+                    hover_lines.push(format!("`data {dname}{pstr} = {}`", ctor_names.join(" | ")));
+                }
+                for c in ctors {
+                    if c.node.name == name && ns == Namespace::Constructor {
+                        hover_lines.push(format!("`{} :: {dname}`", c.node.name));
+                    }
+                    if let CtorKind::Record(fields) = &c.node.kind {
+                        for f in fields {
+                            if f.node.name == name && ns == Namespace::Field {
+                                hover_lines.push(format!(
+                                    "`{} :: {}` (field of `{}`)",
+                                    f.node.name,
+                                    render_type_expr(&f.node.ty.node),
+                                    c.node.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Decl::TypeAlias {
+                name: dname,
+                params,
+                ty,
+                ..
+            } if dname == name && ns == Namespace::Type => {
+                let pstr: String = params.iter().map(|p| format!(" {}", p.name)).collect();
+                hover_lines.push(format!(
+                    "`type {dname}{pstr} = {}`",
+                    render_type_expr(&ty.node)
+                ));
+            }
+            Decl::Class {
+                name: dname,
+                methods,
+                ..
+            } => {
+                if dname == name && ns == Namespace::Class {
+                    hover_lines.push(format!("`class {dname}`"));
+                }
+                for m in methods {
+                    if m.node.name == name && ns == Namespace::Value {
+                        hover_lines.push(format!(
+                            "`{} :: {}` (method of `{dname}`)",
+                            m.node.name,
+                            render_type_expr(&m.node.ty.node)
+                        ));
+                    }
+                }
+            }
+            Decl::Effect {
+                name: dname, ops, ..
+            } => {
+                if dname == name && ns == Namespace::Effect {
+                    hover_lines.push(format!("`effect {dname}`"));
+                }
+                for op in ops {
+                    if op.node.name == name && ns == Namespace::EffectOp {
+                        hover_lines.push(format!(
+                            "`{dname}.{} :: {}`",
+                            op.node.name,
+                            render_type_expr(&op.node.ty.node)
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !found_explicit_sig
+        && ns == Namespace::Value
+        && let Some(art) = artifacts
+        && let Some(sc) = art.top_level_schemes.get(name)
+    {
+        hover_lines.push(format!("`{name} :: {}`", format_scheme_for_hover(sc)));
+    }
+}
+
+fn collect_std_hover(mod_id: &ModuleId, name: &str, hover_lines: &mut Vec<String>) {
+    let mod_joined = mod_id.segments.join(".");
+    let norm = normalize_module_name(&mod_joined);
+    for sig in module_exports(norm) {
+        if sig.name == name {
+            hover_lines.push(format!("`{} :: {}`", sig.canonical, sig.signature));
+            return;
+        }
+    }
+    for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
+        if spec.effect == norm && spec.op == name {
+            hover_lines.push(format!(
+                "`{}.{} :: {}`",
+                spec.effect,
+                spec.op,
+                format_builtin_op_sig(spec)
+            ));
+            return;
+        }
+    }
+    let segs: Vec<String> = mod_id
+        .segments
+        .iter()
+        .cloned()
+        .chain(std::iter::once(name.to_owned()))
+        .collect();
+    if let Some(sig) = lookup_qualified_segs(&segs) {
+        hover_lines.push(format!("`{} :: {}`", sig.canonical, sig.signature));
+    } else if hover_lines.is_empty() {
+        hover_lines.push(format!("`{mod_id}::{name}`"));
+    }
+}
+
+fn collect_builtin_hover(name: &str, hover_lines: &mut Vec<String>) {
+    for sig in prelude_exports() {
+        if sig.name == name {
+            hover_lines.push(format!("`{} :: {}`", sig.name, sig.signature));
+            return;
+        }
+    }
+    for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
+        if spec.op == name || format!("{}.{}", spec.effect, spec.op) == name {
+            hover_lines.push(format!(
+                "`{}.{} :: {}`",
+                spec.effect,
+                spec.op,
+                format_builtin_op_sig(spec)
+            ));
+            return;
+        }
+        if spec.effect == name {
+            hover_lines.push(format!("`effect {}`", spec.effect));
+            return;
+        }
+    }
+    if matches!(
+        name,
+        "Nat"
+            | "Int"
+            | "Rat"
+            | "Bool"
+            | "Unit"
+            | "Char"
+            | "String"
+            | "Symbol"
+            | "List"
+            | "Maybe"
+            | "Ordering"
+            | "Either"
+            | "Map"
+            | "Set"
+    ) {
+        hover_lines.push(format!("`data {name}` (built-in)"));
+    } else if matches!(
+        name,
+        "Eq" | "Ord"
+            | "Show"
+            | "Read"
+            | "Enum"
+            | "Bounded"
+            | "Num"
+            | "Semigroup"
+            | "Monoid"
+            | "Functor"
+            | "Applicative"
+            | "Monad"
+            | "Foldable"
+            | "Traversable"
+    ) {
+        hover_lines.push(format!("`class {name}` (built-in)"));
+    } else if matches!(
+        name,
+        "True" | "False" | "Nothing" | "Just" | "Left" | "Right" | "LT" | "EQ" | "GT"
+    ) {
+        hover_lines.push(format!("constructor `{name}` (built-in)"));
+    }
+}
+
+fn format_builtin_op_sig(spec: &BuiltinHostOp) -> String {
+    if spec.args.is_empty() {
+        format!("<{}> {}", spec.effect, spec.ret)
+    } else {
+        format!(
+            "{} -> <{}> {}",
+            spec.args.join(" -> "),
+            spec.effect,
+            spec.ret
+        )
+    }
+}
+
+fn find_top_level_decl_spans(
+    src: &str,
+    module: &Module,
+    ns: Namespace,
+    name: &str,
+) -> Vec<ByteRange> {
+    let mut out = Vec::new();
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeSig { name: dname, .. } if ns == Namespace::Value && dname == name => {
+                out.push(find_ident_span_in(src, decl.span, dname));
+            }
+            Decl::FunEq(eq) if ns == Namespace::Value && eq.name == name => {
+                out.push(find_ident_span_in(src, decl.span, &eq.name));
+            }
+            Decl::Data {
+                name: dname, ctors, ..
+            } => {
+                if ns == Namespace::Type && dname == name {
+                    out.push(find_ident_span_in(src, decl.span, dname));
+                }
+                for c in ctors {
+                    if ns == Namespace::Constructor && c.node.name == name {
+                        out.push(find_ident_span_in(src, c.span, &c.node.name));
+                    }
+                    if ns == Namespace::Field
+                        && let CtorKind::Record(fields) = &c.node.kind
+                    {
+                        for f in fields {
+                            if f.node.name == name {
+                                out.push(find_ident_span_in(src, f.span, &f.node.name));
+                            }
+                        }
+                    }
+                }
+            }
+            Decl::TypeAlias { name: dname, .. } if ns == Namespace::Type && dname == name => {
+                out.push(find_ident_span_in(src, decl.span, dname));
+            }
+            Decl::Class {
+                name: dname,
+                methods,
+                ..
+            } => {
+                if ns == Namespace::Class && dname == name {
+                    out.push(find_ident_span_in(src, decl.span, dname));
+                }
+                if ns == Namespace::Value {
+                    for m in methods {
+                        if m.node.name == name {
+                            out.push(find_ident_span_in(src, m.span, &m.node.name));
+                        }
+                    }
+                }
+            }
+            Decl::Effect {
+                name: dname, ops, ..
+            } => {
+                if ns == Namespace::Effect && dname == name {
+                    out.push(find_ident_span_in(src, decl.span, dname));
+                }
+                if ns == Namespace::EffectOp {
+                    for op in ops {
+                        if op.node.name == name {
+                            out.push(find_ident_span_in(src, op.span, &op.node.name));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_matching_top_refs(
+    uri: &str,
+    text: &str,
+    module: &Module,
+    scope: &ScopeIndex,
+    target_mod: &ModuleId,
+    ns: Namespace,
+    name: &str,
+    push_loc: &mut impl FnMut(&str, &str, ByteRange),
+) {
+    for r in &scope.refs {
+        if let ScopeTarget::TopLevel(ref r_mod, r_ns, ref r_name) = r.target
+            && r_mod == target_mod
+            && r_ns == ns
+            && r_name == name
+        {
+            let exact = exact_ident_span_for_ref(text, r.span, name);
+            push_loc(uri, text, exact);
+        }
+    }
+    // Also collect explicit record field label occurrences (`Ctor { field = ... }`) when `ns == Field`.
+    if ns == Namespace::Field {
+        for decl in &module.decls {
+            if let Decl::FunEq(eq) = &decl.node {
+                collect_record_field_label_spans_in_eq(eq, text, name, &mut |sp| {
+                    push_loc(uri, text, sp);
+                });
+            }
+        }
+    }
+}
+
+fn collect_record_field_label_spans_in_eq(
+    eq: &FunEq,
+    src: &str,
+    fname: &str,
+    out: &mut impl FnMut(ByteRange),
+) {
+    for p in &eq.params {
+        collect_record_field_label_spans_in_pat(&p.node, p.span, src, fname, out);
+    }
+    match &eq.body {
+        EqBody::Simple(e) => {
+            collect_record_field_label_spans_in_expr(&e.node, e.span, src, fname, out);
+        }
+        EqBody::Guarded(brs) => {
+            for b in brs {
+                if let GuardCond::Expr(c) = &b.node.cond.node {
+                    collect_record_field_label_spans_in_expr(&c.node, c.span, src, fname, out);
+                }
+                collect_record_field_label_spans_in_expr(
+                    &b.node.body.node,
+                    b.node.body.span,
+                    src,
+                    fname,
+                    out,
+                );
+            }
+        }
+    }
+    for wc in &eq.where_clauses {
+        for item in &wc.node {
+            if let WhereItem::Eq(weq) = &item.node {
+                collect_record_field_label_spans_in_eq(weq, src, fname, out);
+            }
+        }
+    }
+}
+
+fn collect_record_field_label_spans_in_pat(
+    pat: &Pattern,
+    span: ByteRange,
+    src: &str,
+    fname: &str,
+    out: &mut impl FnMut(ByteRange),
+) {
+    match pat {
+        Pattern::Record { fields, .. } => {
+            for (f, fp) in fields {
+                if f == fname
+                    && let Some(sp) = find_record_label_span(src, span, fp.span, f)
+                {
+                    out(sp);
+                }
+                collect_record_field_label_spans_in_pat(&fp.node, fp.span, src, fname, out);
+            }
+        }
+        Pattern::Lazy(inner) => {
+            collect_record_field_label_spans_in_pat(&inner.node, inner.span, src, fname, out);
+        }
+        Pattern::Tuple(xs) | Pattern::List(xs) => {
+            for x in xs {
+                collect_record_field_label_spans_in_pat(&x.node, x.span, src, fname, out);
+            }
+        }
+        Pattern::Cons(h, t) => {
+            collect_record_field_label_spans_in_pat(&h.node, h.span, src, fname, out);
+            collect_record_field_label_spans_in_pat(&t.node, t.span, src, fname, out);
+        }
+        Pattern::Con { args, .. } => {
+            for a in args {
+                collect_record_field_label_spans_in_pat(&a.node, a.span, src, fname, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_record_field_label_spans_in_expr(
+    expr: &Expr,
+    span: ByteRange,
+    src: &str,
+    fname: &str,
+    out: &mut impl FnMut(ByteRange),
+) {
+    match expr {
+        Expr::Record { fields, .. } => {
+            for (f, fv) in fields {
+                if f == fname
+                    && let Some(sp) = find_record_label_span(src, span, fv.span, f)
+                {
+                    out(sp);
+                }
+                collect_record_field_label_spans_in_expr(&fv.node, fv.span, src, fname, out);
+            }
+        }
+        Expr::Tuple(xs) | Expr::List(xs) => {
+            for x in xs {
+                collect_record_field_label_spans_in_expr(&x.node, x.span, src, fname, out);
+            }
+        }
+        Expr::FieldAccess { target, .. } | Expr::Neg(target) | Expr::Lazy(target) => {
+            collect_record_field_label_spans_in_expr(&target.node, target.span, src, fname, out);
+        }
+        Expr::App(f, a) => {
+            collect_record_field_label_spans_in_expr(&f.node, f.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&a.node, a.span, src, fname, out);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_record_field_label_spans_in_expr(&lhs.node, lhs.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&rhs.node, rhs.span, src, fname, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_record_field_label_spans_in_expr(&cond.node, cond.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&then_br.node, then_br.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&else_br.node, else_br.span, src, fname, out);
+        }
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            collect_record_field_label_spans_in_expr(
+                &scrutinee.node,
+                scrutinee.span,
+                src,
+                fname,
+                out,
+            );
+            for b in branches {
+                collect_record_field_label_spans_in_pat(
+                    &b.node.pat.node,
+                    b.node.pat.span,
+                    src,
+                    fname,
+                    out,
+                );
+                match &b.node.body {
+                    EqBody::Simple(e) => {
+                        collect_record_field_label_spans_in_expr(&e.node, e.span, src, fname, out);
+                    }
+                    EqBody::Guarded(gs) => {
+                        for g in gs {
+                            if let GuardCond::Expr(c) = &g.node.cond.node {
+                                collect_record_field_label_spans_in_expr(
+                                    &c.node, c.span, src, fname, out,
+                                );
+                            }
+                            collect_record_field_label_spans_in_expr(
+                                &g.node.body.node,
+                                g.node.body.span,
+                                src,
+                                fname,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Assume { cond, body } => {
+            collect_record_field_label_spans_in_expr(&cond.node, cond.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&body.node, body.span, src, fname, out);
+        }
+        Expr::Perform { args, .. } => {
+            for a in args {
+                collect_record_field_label_spans_in_expr(&a.node, a.span, src, fname, out);
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            collect_record_field_label_spans_in_expr(&body.node, body.span, src, fname, out);
+            for rc in return_clauses {
+                collect_record_field_label_spans_in_expr(
+                    &rc.node.body.node,
+                    rc.node.body.span,
+                    src,
+                    fname,
+                    out,
+                );
+            }
+            for oc in op_clauses {
+                collect_record_field_label_spans_in_expr(
+                    &oc.node.body.node,
+                    oc.node.body.span,
+                    src,
+                    fname,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_matching_builtin_refs(
+    uri: &str,
+    text: &str,
+    scope: &ScopeIndex,
+    ns: Namespace,
+    name: &str,
+    push_loc: &mut impl FnMut(&str, &str, ByteRange),
+) {
+    for r in &scope.refs {
+        if let ScopeTarget::Builtin(r_ns, ref r_name) = r.target
+            && r_ns == ns
+            && (r_name == name || r_name.ends_with(&format!(".{name}")))
+        {
+            push_loc(uri, text, exact_ident_span_for_ref(text, r.span, name));
+        }
+    }
+}
+
+fn exact_ident_span_for_ref(text: &str, span: ByteRange, ident: &str) -> ByteRange {
+    let slice = text.get(span.start..span.end).unwrap_or("");
+    if slice == ident {
+        return span;
+    }
+    let toks = scan_lossless_tokens(slice);
+    for tok in toks {
+        if let LosslessTokKind::Word(w) = tok.kind
+            && w == ident
+        {
+            return ByteRange::new(span.start + tok.span.start, span.start + tok.span.end);
+        }
+    }
+    span
+}
+
+fn collect_ty_con_names(ty: &Ty, out: &mut Vec<String>) {
+    match ty {
+        Ty::Con(c) => out.push(c.clone()),
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => collect_ty_con_names(a, out),
+        Ty::Tuple(xs) => {
+            for x in xs {
+                collect_ty_con_names(x, out);
+            }
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            collect_ty_con_names(param, out);
+            for e in &effect.effects {
+                collect_ty_con_names(e, out);
+            }
+            collect_ty_con_names(ret, out);
+        }
+        Ty::Eff(eff, inner) => {
+            for e in &eff.effects {
+                collect_ty_con_names(e, out);
+            }
+            collect_ty_con_names(inner, out);
+        }
+        Ty::App(f, a) => {
+            collect_ty_con_names(f, out);
+            collect_ty_con_names(a, out);
+        }
+        Ty::Refined { base, .. } => collect_ty_con_names(base, out),
+        _ => {}
+    }
+}
+
+fn collect_decl_type_names(module: &Module, ns: Namespace, name: &str, out: &mut Vec<String>) {
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeSig {
+                name: dname, ty, ..
+            } if ns == Namespace::Value && dname == name => {
+                collect_type_expr_con_names(&ty.node, out);
+            }
+            Decl::Data {
+                name: dname, ctors, ..
+            } => {
+                if ns == Namespace::Constructor && ctors.iter().any(|c| c.node.name == name) {
+                    out.push(dname.clone());
+                }
+                for c in ctors {
+                    if let CtorKind::Record(fields) = &c.node.kind
+                        && ns == Namespace::Field
+                    {
+                        for f in fields {
+                            if f.node.name == name {
+                                collect_type_expr_con_names(&f.node.ty.node, out);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_type_expr_con_names(ty: &TypeExpr, out: &mut Vec<String>) {
+    match ty {
+        TypeExpr::Con(c) => out.push(c.clone()),
+        TypeExpr::QualifiedCon(segs) => {
+            if let Some(last) = segs.last() {
+                out.push(last.clone());
+            }
+        }
+        TypeExpr::App(f, a) => {
+            collect_type_expr_con_names(&f.node, out);
+            collect_type_expr_con_names(&a.node, out);
+        }
+        TypeExpr::Tuple(xs) => {
+            for x in xs {
+                collect_type_expr_con_names(&x.node, out);
+            }
+        }
+        TypeExpr::Fun { param, effect, ret }
+        | TypeExpr::DepFun {
+            param, effect, ret, ..
+        } => {
+            collect_type_expr_con_names(&param.node, out);
+            if let Some(row) = effect {
+                for e in &row.effects {
+                    collect_type_expr_con_names(&e.node, out);
+                }
+            }
+            collect_type_expr_con_names(&ret.node, out);
+        }
+        TypeExpr::EffectAnnotated { effect, ty } => {
+            for e in &effect.effects {
+                collect_type_expr_con_names(&e.node, out);
+            }
+            collect_type_expr_con_names(&ty.node, out);
+        }
+        TypeExpr::Constrained { ty, .. }
+        | TypeExpr::Refined { base: ty, .. }
+        | TypeExpr::Lazy(ty) => collect_type_expr_con_names(&ty.node, out),
+        _ => {}
+    }
+}
+
+// ============================================================================
+// PrepareRename & Scope-Aware Rename (`textDocument/prepareRename`, `rename`)
+// ============================================================================
+
+impl LspServer {
+    fn handle_prepare_rename(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return JsonValue::Null;
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((span, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return JsonValue::Null;
+        };
+
+        let placeholder = match &resolved {
+            ResolvedTarget::Local { name, .. } => name.clone(),
+            ResolvedTarget::TopLevel {
+                is_user_package: true,
+                name,
+                ..
+            } => name.clone(),
+            ResolvedTarget::Builtin { .. }
+            | ResolvedTarget::ImportTarget { .. }
+            | ResolvedTarget::NonRenameable
+            | ResolvedTarget::TopLevel {
+                is_user_package: false,
+                ..
+            } => return JsonValue::Null,
+        };
+
+        JsonValue::Object(vec![
+            (
+                "range".into(),
+                byte_range_to_lsp_range(&doc.text, span.start, span.end),
+            ),
+            ("placeholder".into(), JsonValue::String(placeholder)),
+        ])
+    }
+
+    fn handle_rename(&self, params: Option<&JsonValue>) -> Result<JsonValue, (i32, String)> {
+        let Some((uri, line, ch)) = extract_text_doc_pos(params) else {
+            return Err((-32602, "missing textDocument or position".to_owned()));
+        };
+        let Some(new_name) = params
+            .and_then(|p| p.get("newName"))
+            .and_then(JsonValue::as_str)
+        else {
+            return Err((-32602, "missing newName parameter".to_owned()));
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return Err((-32602, "document is not open".to_owned()));
+        };
+        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let ws = self.workspace_for_doc(doc);
+        let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
+            return Err((-32602, "no renameable symbol at position".to_owned()));
+        };
+
+        let target_ns = match &resolved {
+            ResolvedTarget::Local { namespace, .. } => *namespace,
+            ResolvedTarget::TopLevel {
+                is_user_package: true,
+                namespace,
+                ..
+            } => *namespace,
+            _ => {
+                return Err((
+                    -32602,
+                    "cannot rename built-in, keyword, literal, or external symbol".to_owned(),
+                ));
+            }
+        };
+
+        validate_new_ident(new_name, target_ns)?;
+
+        let mut edits_by_uri: BTreeMap<String, Vec<ByteRange>> = BTreeMap::new();
+        match resolved {
+            ResolvedTarget::Local {
+                binder_id,
+                name: old_name,
+                def_span,
+                owner_decl,
+                kind,
+                ..
+            } => {
+                if new_name != old_name {
+                    check_local_rename_collision(
+                        doc,
+                        binder_id,
+                        &old_name,
+                        new_name,
+                        owner_decl.as_ref(),
+                    )?;
+                }
+                let decl_span = if kind == BinderKind::WhereBinding {
+                    find_ident_span_in(&doc.text, def_span, &old_name)
+                } else {
+                    def_span
+                };
+                let list = edits_by_uri.entry(uri.to_owned()).or_default();
+                list.push(decl_span);
+                for r in doc.scope.refs_to_binder(binder_id) {
+                    list.push(r.span);
+                }
+            }
+            ResolvedTarget::TopLevel {
+                module_id,
+                namespace,
+                name: old_name,
+                ..
+            } => {
+                if let Some(snap) = ws {
+                    if new_name != old_name {
+                        check_workspace_top_level_collision(
+                            snap, &module_id, namespace, &old_name, new_name, &self.docs,
+                        )?;
+                    }
+                    for (mid, (label, mod_src, mod_ast)) in &snap.parsed {
+                        let Some(mod_uri) = self.uri_for_workspace_module(snap, mid, label) else {
+                            continue;
+                        };
+                        let mod_text = self
+                            .docs
+                            .get(&mod_uri)
+                            .map_or(mod_src.as_str(), |d| d.text.as_str());
+                        let mut spans = Vec::new();
+                        if mid == &module_id {
+                            spans.extend(find_top_level_decl_spans(
+                                mod_text, mod_ast, namespace, &old_name,
+                            ));
+                        }
+                        if let Some(mod_scope) = snap.scopes.get(mid) {
+                            collect_matching_top_refs(
+                                &mod_uri,
+                                mod_text,
+                                mod_ast,
+                                mod_scope,
+                                &module_id,
+                                namespace,
+                                &old_name,
+                                &mut |_, _, sp| spans.push(sp),
+                            );
+                            collect_named_import_item_spans(
+                                mod_text, mod_scope, &module_id, &old_name, &mut spans,
+                            );
+                        }
+                        if !spans.is_empty() {
+                            edits_by_uri.entry(mod_uri).or_default().extend(spans);
+                        }
+                    }
+                } else {
+                    if new_name != old_name {
+                        check_standalone_top_level_collision(doc, namespace, &old_name, new_name)?;
+                    }
+                    let list = edits_by_uri.entry(uri.to_owned()).or_default();
+                    list.extend(find_top_level_decl_spans(
+                        &doc.text,
+                        &doc.prefix.module,
+                        namespace,
+                        &old_name,
+                    ));
+                    collect_matching_top_refs(
+                        uri,
+                        &doc.text,
+                        &doc.prefix.module,
+                        &doc.scope,
+                        &module_id,
+                        namespace,
+                        &old_name,
+                        &mut |_, _, sp| list.push(sp),
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        let mut changes_obj = Vec::new();
+        for (target_uri, mut spans) in edits_by_uri {
+            let target_text = self.lookup_text_for_uri(&target_uri, ws).unwrap_or("");
+            spans.sort_by_key(|s| (s.start, s.end));
+            spans.dedup();
+            let text_edits: Vec<JsonValue> = spans
+                .into_iter()
+                .map(|sp| {
+                    JsonValue::Object(vec![
+                        (
+                            "range".into(),
+                            byte_range_to_lsp_range(target_text, sp.start, sp.end),
+                        ),
+                        ("newText".into(), JsonValue::String(new_name.to_owned())),
+                    ])
+                })
+                .collect();
+            changes_obj.push((target_uri, JsonValue::Array(text_edits)));
+        }
+
+        Ok(JsonValue::Object(vec![(
+            "changes".into(),
+            JsonValue::Object(changes_obj),
+        )]))
+    }
+
+    fn lookup_text_for_uri<'a>(
+        &'a self,
+        uri: &str,
+        ws: Option<&'a WorkspaceSnapshot>,
+    ) -> Option<&'a str> {
+        if let Some(doc) = self.docs.get(uri) {
+            return Some(doc.text.as_str());
+        }
+        let snap = ws?;
+        let target_path = uri_to_path(uri).map(|p| normalize_overlay_path(&p))?;
+        for (mid, path) in &snap.resolution.module_paths {
+            if normalize_overlay_path(path) == target_path
+                && let Some((_, src, _)) = snap.parsed.get(mid)
+            {
+                return Some(src.as_str());
+            }
+        }
+        None
+    }
+}
+
+fn validate_new_ident(new_name: &str, ns: Namespace) -> Result<(), (i32, String)> {
+    if new_name.is_empty() || new_name == "_" {
+        return Err((-32602, format!("invalid identifier `{new_name}`")));
+    }
+    if CORE_KEYWORDS.contains(&new_name) || DISALLOWED_KEYWORDS.contains(&new_name) {
+        return Err((-32602, format!("`{new_name}` is a reserved keyword")));
+    }
+    let bytes = new_name.as_bytes();
+    if !is_ident_byte(bytes[0]) || bytes[0].is_ascii_digit() || bytes[0] == b'\'' {
+        return Err((-32602, format!("invalid identifier `{new_name}`")));
+    }
+    if !bytes.iter().all(|&b| is_ident_byte(b)) {
+        return Err((-32602, format!("invalid identifier `{new_name}`")));
+    }
+    let needs_upper = matches!(
+        ns,
+        Namespace::Type | Namespace::Constructor | Namespace::Class | Namespace::Effect
+    );
+    if needs_upper && !bytes[0].is_ascii_uppercase() {
+        return Err((
+            -32602,
+            format!("type/constructor/class/effect name `{new_name}` must start with uppercase"),
+        ));
+    }
+    if !needs_upper && bytes[0].is_ascii_uppercase() {
+        return Err((
+            -32602,
+            format!("value/field/operation name `{new_name}` must start with lowercase or `_`"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_local_rename_collision(
+    doc: &DocumentState,
+    binder_id: BinderId,
+    old_name: &str,
+    new_name: &str,
+    owner_decl: Option<&TopLevelKey>,
+) -> Result<(), (i32, String)> {
+    let target_binder = doc
+        .scope
+        .binder(binder_id)
+        .ok_or_else(|| (-32602, "binder not found".to_owned()))?;
+    let target_refs = doc.scope.refs_to_binder(binder_id);
+
+    // 1. Collision with another binder in the same function/owner scope (duplicate or shadowing).
+    for other in &doc.scope.binders {
+        if other.id == binder_id || other.name != new_name {
+            continue;
+        }
+        let other_owner = find_enclosing_top_level(&doc.prefix.module, other.span);
+        if owner_decl.is_some() && other_owner.as_ref() != owner_decl {
+            continue;
+        }
+        if other.scope_depth == target_binder.scope_depth {
+            return Err((
+                -32602,
+                format!("identifier `{new_name}` already bound in the same scope (E02108)"),
+            ));
+        }
+        // Inner binder named `new_name` shadowing one of our references
+        if other.scope_depth > target_binder.scope_depth
+            && target_refs
+                .iter()
+                .any(|r| other.span.start <= r.span.start && r.span.end <= other.span.end)
+        {
+            return Err((
+                -32602,
+                format!(
+                    "renaming `{old_name}` to `{new_name}` would be shadowed by inner `{new_name}`"
+                ),
+            ));
+        }
+        // Outer binder named `new_name` referenced inside our scope (would capture)
+        if other.scope_depth < target_binder.scope_depth
+            && doc.scope.refs_to_binder(other.id).iter().any(|r| {
+                let in_where_or_fn = owner_decl.is_some()
+                    && find_enclosing_top_level(&doc.prefix.module, r.span).as_ref() == owner_decl;
+                in_where_or_fn && r.span.start >= target_binder.span.start
+            })
+        {
+            return Err((
+                -32602,
+                format!("renaming `{old_name}` to `{new_name}` would capture outer `{new_name}`"),
+            ));
+        }
+    }
+
+    // 2. Collision with top-level/imported/builtin symbol referenced inside the same owner declaration.
+    for r in &doc.scope.refs {
+        if owner_decl.is_some() && r.owner_decl.as_ref() != owner_decl {
+            continue;
+        }
+        if r.name == new_name && !matches!(r.target, ScopeTarget::Local(_)) {
+            return Err((
+                -32602,
+                format!("renaming `{old_name}` to `{new_name}` would shadow `{new_name}` in scope"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_standalone_top_level_collision(
+    doc: &DocumentState,
+    ns: Namespace,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), (i32, String)> {
+    if doc
+        .scope
+        .top_levels
+        .iter()
+        .any(|t| t.namespace == ns && t.name == new_name)
+    {
+        return Err((
+            -32602,
+            format!("duplicate top-level declaration `{new_name}` (E02104)"),
+        ));
+    }
+    if is_any_builtin_ident(new_name) {
+        return Err((
+            -32602,
+            format!("`{new_name}` collides with built-in symbol"),
+        ));
+    }
+    if doc.scope.binders.iter().any(|b| b.name == new_name)
+        && doc.scope.refs.iter().any(|r| {
+            matches!(&r.target, ScopeTarget::TopLevel(_, rns, rn) if *rns == ns && rn == old_name)
+        })
+    {
+        return Err((
+            -32602,
+            format!("renaming `{old_name}` to `{new_name}` collides with local binder `{new_name}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_workspace_top_level_collision(
+    snap: &WorkspaceSnapshot,
+    owner_mod: &ModuleId,
+    ns: Namespace,
+    old_name: &str,
+    new_name: &str,
+    open_docs: &BTreeMap<String, DocumentState>,
+) -> Result<(), (i32, String)> {
+    if is_any_builtin_ident(new_name) {
+        return Err((
+            -32602,
+            format!("`{new_name}` collides with built-in symbol"),
+        ));
+    }
+    if let Some(owner_scope) = snap.scopes.get(owner_mod)
+        && owner_scope
+            .top_levels
+            .iter()
+            .any(|t| t.namespace == ns && t.name == new_name)
+    {
+        return Err((
+            -32602,
+            format!("duplicate top-level declaration `{new_name}` in `{owner_mod}` (E02104)"),
+        ));
+    }
+    for (mid, mod_scope) in &snap.scopes {
+        let uses_old = mod_scope.refs.iter().any(|r| {
+            matches!(&r.target, ScopeTarget::TopLevel(rm, rns, rn) if rm == owner_mod && *rns == ns && rn == old_name)
+        });
+        if !uses_old {
+            continue;
+        }
+        if mod_scope
+            .top_levels
+            .iter()
+            .any(|t| t.namespace == ns && t.name == new_name)
+        {
+            return Err((
+                -32602,
+                format!("`{new_name}` collides with existing declaration in `{mid}` (E02104)"),
+            ));
+        }
+        if mod_scope.binders.iter().any(|b| b.name == new_name) {
+            return Err((
+                -32602,
+                format!(
+                    "renaming `{old_name}` to `{new_name}` collides with local `{new_name}` in `{mid}`"
+                ),
+            ));
+        }
+    }
+    let _ = open_docs;
+    Ok(())
+}
+
+fn collect_named_import_item_spans(
+    src: &str,
+    scope: &ScopeIndex,
+    target_mod: &ModuleId,
+    sym_name: &str,
+    out: &mut Vec<ByteRange>,
+) {
+    for imp in &scope.imports {
+        if imp.resolved_module.as_ref() != Some(target_mod) {
+            continue;
+        }
+        let snippet = src.get(imp.span.start..imp.span.end).unwrap_or("");
+        if snippet.contains("::{") || snippet.contains('(') {
+            for tok in scan_lossless_tokens(snippet) {
+                if let LosslessTokKind::Word(w) = tok.kind
+                    && w == sym_name
+                {
+                    out.push(ByteRange::new(
+                        imp.span.start + tok.span.start,
+                        imp.span.start + tok.span.end,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Code Actions (`textDocument/codeAction`)
+// ============================================================================
+
+impl LspServer {
+    fn handle_code_action(&self, params: Option<&JsonValue>) -> JsonValue {
+        let Some(p) = params else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(uri) = p
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+        else {
+            return JsonValue::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return JsonValue::Array(Vec::new());
+        };
+
+        // Respect `context.only` when provided.
+        if let Some(only) = p
+            .get("context")
+            .and_then(|c| c.get("only"))
+            .and_then(JsonValue::as_array)
+        {
+            let allows_quickfix = only.iter().any(|k| {
+                k.as_str()
+                    .is_some_and(|s| s == "quickfix" || s.starts_with("quickfix."))
+            });
+            if !allows_quickfix {
+                return JsonValue::Array(Vec::new());
+            }
+        }
+
+        let req_range = extract_lsp_byte_range(&doc.text, p.get("range"));
+        let mut actions = Vec::new();
+        let mut seen_edits: BTreeSet<(usize, usize, String)> = BTreeSet::new();
+
+        // 1. Live re-verified `E07101` (unused import) & `E02109` (unused where binding) removal.
+        for diag in &doc.diagnostics {
+            if !matches!(diag.code().as_str(), "E07101" | "E02109") {
+                continue;
+            }
+            if let Some(rr) = req_range
+                && !ranges_overlap(rr, diag.span().range)
+            {
+                continue;
+            }
+            let del_range = safe_line_deletion_range(&doc.text, diag.span().range);
+            if seen_edits.insert((del_range.start, del_range.end, String::new())) {
+                let edit = make_text_edit(&doc.text, del_range, String::new());
+                let title = if diag.code().as_str() == "E07101" {
+                    format!("Remove unused import ({})", diag.code())
+                } else {
+                    format!("Remove unused binding ({})", diag.code())
+                };
+                actions.push(make_quickfix_action(&title, uri, vec![edit]));
+            }
+        }
+
+        // 2. Live `E07102` (unused parameter / pattern variable) `_<name>` quickfix
+        //    triggered either by diagnostic overlap or direct cursor/range selection.
+        for binder in doc.scope.unused_local_binders() {
+            if let Some(rr) = req_range
+                && !ranges_overlap(rr, binder.span)
+            {
+                continue;
+            }
+            let prefixed = format!("_{}", binder.name);
+            if has_pattern_prefixed_collision(&doc.prefix.module, &doc.scope, binder, &prefixed) {
+                continue;
+            }
+            let new_text = if is_punned_record_field_pat(
+                &doc.text,
+                &doc.prefix.module,
+                binder.span,
+                &binder.name,
+            ) {
+                format!("{} = {prefixed}", binder.name)
+            } else {
+                prefixed.clone()
+            };
+            if seen_edits.insert((binder.span.start, binder.span.end, new_text.clone())) {
+                let edit = make_text_edit(&doc.text, binder.span, new_text);
+                actions.push(make_quickfix_action(
+                    &format!("Prefix unused `{}` with `_` (E07102)", binder.name),
+                    uri,
+                    vec![edit],
+                ));
+            }
+        }
+
         JsonValue::Array(actions)
     }
 }
 
-fn document_symbols_json(doc: &DocumentState) -> JsonValue {
-    let mut items = Vec::new();
-    for decl in &doc.prefix.module.decls {
-        let (name, kind) = match &decl.node {
-            Decl::Data { name, .. } => (name.as_str(), 23), // Struct
-            Decl::TypeAlias { name, .. } => (name.as_str(), 5), // Class/Type
-            Decl::Class { name, .. } => (name.as_str(), 11), // Interface
-            Decl::Effect { name, .. } => (name.as_str(), 11),
-            Decl::FunEq(eq) => (eq.name.as_str(), 12), // Function
-            Decl::TypeSig { .. }
-            | Decl::Import { .. }
-            | Decl::Instance { .. }
-            | Decl::Default { .. } => {
-                continue;
-            }
-        };
-        let range = byte_range_to_lsp_range(&doc.text, decl.span.start, decl.span.end);
-        items.push(JsonValue::Object(vec![
-            ("name".into(), JsonValue::String(name.to_owned())),
-            ("kind".into(), JsonValue::Number(kind.to_string())),
-            ("range".into(), range.clone()),
-            ("selectionRange".into(), range),
-        ]));
-    }
-    JsonValue::Array(items)
+fn extract_lsp_byte_range(text: &str, range_opt: Option<&JsonValue>) -> Option<ByteRange> {
+    let r = range_opt?;
+    let start = r.get("start")?;
+    let end = r.get("end")?;
+    let sl = usize::try_from(start.get("line")?.as_u64()?).ok()?;
+    let sc = usize::try_from(start.get("character")?.as_u64()?).ok()?;
+    let el = usize::try_from(end.get("line")?.as_u64()?).ok()?;
+    let ec = usize::try_from(end.get("character")?.as_u64()?).ok()?;
+    let s_byte = lsp_pos_to_utf8_offset(text, sl, sc);
+    let e_byte = lsp_pos_to_utf8_offset(text, el, ec).max(s_byte);
+    Some(ByteRange::new(s_byte, e_byte))
 }
+
+const fn ranges_overlap(a: ByteRange, b: ByteRange) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
+fn safe_line_deletion_range(text: &str, span: ByteRange) -> ByteRange {
+    let start = span.start.min(text.len());
+    let end = span.end.clamp(start, text.len());
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end_no_nl = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    let after_on_line = text[end..line_end_no_nl].trim_end_matches('\r');
+    let before_on_line = &text[line_start..start];
+
+    if before_on_line.trim().is_empty() && after_on_line.trim().is_empty() {
+        let with_nl = if text.as_bytes().get(line_end_no_nl) == Some(&b'\n') {
+            line_end_no_nl + 1
+        } else {
+            line_end_no_nl
+        };
+        ByteRange::new(line_start, with_nl)
+    } else {
+        span
+    }
+}
+
+fn has_pattern_prefixed_collision(
+    module: &Module,
+    scope: &ScopeIndex,
+    binder: &crate::scope::BinderInfo,
+    prefixed: &str,
+) -> bool {
+    // Check if another binder in the same pattern / parameter group or same-depth scope has `prefixed`.
+    if scope.binders.iter().any(|other| {
+        other.id != binder.id
+            && other.name == prefixed
+            && other.scope_depth == binder.scope_depth
+            && find_enclosing_top_level(module, other.span)
+                == find_enclosing_top_level(module, binder.span)
+    }) {
+        return true;
+    }
+
+    // Also inspect the enclosing pattern / parameter list directly in AST.
+    for decl in &module.decls {
+        if let Decl::FunEq(eq) = &decl.node
+            && decl.span.start <= binder.span.start
+            && binder.span.end <= decl.span.end
+        {
+            if eq
+                .params
+                .iter()
+                .any(|p| pattern_contains_span(&p.node, p.span, binder.span))
+            {
+                let mut names = Vec::new();
+                for p in &eq.params {
+                    collect_pattern_var_names(&p.node, &mut |n| names.push(n.to_owned()));
+                }
+                return names.iter().any(|n| n == prefixed);
+            }
+            if has_case_or_handle_pattern_collision(eq, binder.span, prefixed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_case_or_handle_pattern_collision(eq: &FunEq, target: ByteRange, prefixed: &str) -> bool {
+    let mut found = false;
+    match &eq.body {
+        EqBody::Simple(e) => check_pat_collision_in_expr(&e.node, target, prefixed, &mut found),
+        EqBody::Guarded(brs) => {
+            for b in brs {
+                check_pat_collision_in_expr(&b.node.body.node, target, prefixed, &mut found);
+            }
+        }
+    }
+    for wc in &eq.where_clauses {
+        for item in &wc.node {
+            if let WhereItem::Eq(weq) = &item.node
+                && has_case_or_handle_pattern_collision(weq, target, prefixed)
+            {
+                return true;
+            }
+        }
+    }
+    found
+}
+
+fn check_pat_collision_in_expr(expr: &Expr, target: ByteRange, prefixed: &str, found: &mut bool) {
+    if *found {
+        return;
+    }
+    match expr {
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            check_pat_collision_in_expr(&scrutinee.node, target, prefixed, found);
+            for b in branches {
+                if pattern_contains_span(&b.node.pat.node, b.node.pat.span, target) {
+                    let mut names = Vec::new();
+                    collect_pattern_var_names(&b.node.pat.node, &mut |n| names.push(n.to_owned()));
+                    if names.iter().any(|n| n == prefixed) {
+                        *found = true;
+                        return;
+                    }
+                }
+                match &b.node.body {
+                    EqBody::Simple(e) => {
+                        check_pat_collision_in_expr(&e.node, target, prefixed, found)
+                    }
+                    EqBody::Guarded(gs) => {
+                        for g in gs {
+                            check_pat_collision_in_expr(&g.node.body.node, target, prefixed, found);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            check_pat_collision_in_expr(&body.node, target, prefixed, found);
+            for rc in return_clauses {
+                if pattern_contains_span(&rc.node.pat.node, rc.node.pat.span, target) {
+                    let mut names = Vec::new();
+                    collect_pattern_var_names(&rc.node.pat.node, &mut |n| names.push(n.to_owned()));
+                    if names.iter().any(|n| n == prefixed) {
+                        *found = true;
+                        return;
+                    }
+                }
+                check_pat_collision_in_expr(&rc.node.body.node, target, prefixed, found);
+            }
+            for oc in op_clauses {
+                if oc
+                    .node
+                    .params
+                    .iter()
+                    .any(|p| pattern_contains_span(&p.node, p.span, target))
+                {
+                    let mut names = Vec::new();
+                    for p in &oc.node.params {
+                        collect_pattern_var_names(&p.node, &mut |n| names.push(n.to_owned()));
+                    }
+                    if names.iter().any(|n| n == prefixed) {
+                        *found = true;
+                        return;
+                    }
+                }
+                check_pat_collision_in_expr(&oc.node.body.node, target, prefixed, found);
+            }
+        }
+        Expr::App(f, a) => {
+            check_pat_collision_in_expr(&f.node, target, prefixed, found);
+            check_pat_collision_in_expr(&a.node, target, prefixed, found);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            check_pat_collision_in_expr(&lhs.node, target, prefixed, found);
+            check_pat_collision_in_expr(&rhs.node, target, prefixed, found);
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            check_pat_collision_in_expr(&cond.node, target, prefixed, found);
+            check_pat_collision_in_expr(&then_br.node, target, prefixed, found);
+            check_pat_collision_in_expr(&else_br.node, target, prefixed, found);
+        }
+        Expr::Assume { cond, body } => {
+            check_pat_collision_in_expr(&cond.node, target, prefixed, found);
+            check_pat_collision_in_expr(&body.node, target, prefixed, found);
+        }
+        Expr::Tuple(xs) | Expr::List(xs) => {
+            for x in xs {
+                check_pat_collision_in_expr(&x.node, target, prefixed, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pattern_contains_span(pat: &Pattern, pat_span: ByteRange, target: ByteRange) -> bool {
+    let _ = pat;
+    pat_span.start <= target.start && target.end <= pat_span.end
+}
+
+fn is_punned_record_field_pat(src: &str, module: &Module, span: ByteRange, name: &str) -> bool {
+    for decl in &module.decls {
+        if let Decl::FunEq(eq) = &decl.node
+            && eq
+                .params
+                .iter()
+                .any(|p| pat_has_punned_field(&p.node, span, name, src))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pat_has_punned_field(pat: &Pattern, span: ByteRange, name: &str, src: &str) -> bool {
+    match pat {
+        Pattern::Record { fields, .. } => fields.iter().any(|(fname, fpat)| {
+            (fname == name
+                && matches!(&fpat.node, Pattern::Var(v) if v == name)
+                && fpat.span == span
+                && !src[..span.start].trim_end().ends_with('='))
+                || pat_has_punned_field(&fpat.node, span, name, src)
+        }),
+        Pattern::Lazy(inner) => pat_has_punned_field(&inner.node, span, name, src),
+        Pattern::Tuple(xs) | Pattern::List(xs) => xs
+            .iter()
+            .any(|x| pat_has_punned_field(&x.node, span, name, src)),
+        Pattern::Cons(h, t) => {
+            pat_has_punned_field(&h.node, span, name, src)
+                || pat_has_punned_field(&t.node, span, name, src)
+        }
+        Pattern::Con { args, .. } => args
+            .iter()
+            .any(|a| pat_has_punned_field(&a.node, span, name, src)),
+        _ => false,
+    }
+}
+
+fn make_text_edit(text: &str, range: ByteRange, new_text: String) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            "range".into(),
+            byte_range_to_lsp_range(text, range.start, range.end),
+        ),
+        ("newText".into(), JsonValue::String(new_text)),
+    ])
+}
+
+fn make_quickfix_action(title: &str, uri: &str, edits: Vec<JsonValue>) -> JsonValue {
+    JsonValue::Object(vec![
+        ("title".into(), JsonValue::String(title.to_owned())),
+        ("kind".into(), JsonValue::String("quickfix".into())),
+        (
+            "edit".into(),
+            JsonValue::Object(vec![(
+                "changes".into(),
+                JsonValue::Object(vec![(uri.to_owned(), JsonValue::Array(edits))]),
+            )]),
+        ),
+    ])
+}
+
+// ============================================================================
+// Common JSON-RPC, URI, Span & Token Helpers
+// ============================================================================
 
 fn publish_diagnostics_notif(uri: &str, diags: &[Diagnostic], text: &str) -> JsonValue {
     let items: Vec<JsonValue> = diags
@@ -502,6 +4625,16 @@ fn publish_diagnostics_notif(uri: &str, diags: &[Diagnostic], text: &str) -> Jso
     ])
 }
 
+fn make_location(uri: &str, text: &str, span: ByteRange) -> JsonValue {
+    JsonValue::Object(vec![
+        ("uri".into(), JsonValue::String(uri.to_owned())),
+        (
+            "range".into(),
+            byte_range_to_lsp_range(text, span.start, span.end),
+        ),
+    ])
+}
+
 fn span_to_lsp_range(span: &Span) -> JsonValue {
     let line = span.line.saturating_sub(1);
     let col = span.column.saturating_sub(1);
@@ -524,8 +4657,8 @@ fn span_to_lsp_range(span: &Span) -> JsonValue {
 }
 
 fn byte_range_to_lsp_range(text: &str, start: usize, end: usize) -> JsonValue {
-    let (sl, sc) = offset_to_line_col(text, start);
-    let (el, ec) = offset_to_line_col(text, end.max(start));
+    let (sl, sc) = utf8_offset_to_lsp_pos(text, start);
+    let (el, ec) = utf8_offset_to_lsp_pos(text, end.max(start));
     JsonValue::Object(vec![
         (
             "start".into(),
@@ -544,15 +4677,6 @@ fn byte_range_to_lsp_range(text: &str, start: usize, end: usize) -> JsonValue {
     ])
 }
 
-fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
-    let clamped = offset.min(text.len());
-    let prefix = &text[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count();
-    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-    let col = prefix[line_start..].chars().count();
-    (line, col)
-}
-
 fn extract_text_doc_pos(params: Option<&JsonValue>) -> Option<(&str, usize, usize)> {
     let p = params?;
     let uri = p.get("textDocument")?.get("uri")?.as_str()?;
@@ -562,83 +4686,188 @@ fn extract_text_doc_pos(params: Option<&JsonValue>) -> Option<(&str, usize, usiz
     Some((uri, line, ch))
 }
 
-fn word_at_position(text: &str, line: usize, character: usize) -> Option<(String, (usize, usize))> {
-    let mut offset = 0usize;
-    for (idx, l) in text.split_inclusive('\n').enumerate() {
-        if idx == line {
-            let line_offset: usize = l.chars().take(character).map(char::len_utf8).sum();
-            let pos = (offset + line_offset).min(text.len());
-            return extract_word_around(text, pos);
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
+}
+
+fn token_at_offset(text: &str, offset: usize) -> Option<LosslessToken> {
+    let clamped = floor_char_boundary(text, offset);
+    let line_start = text[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[clamped..]
+        .find('\n')
+        .map_or(text.len(), |i| clamped + i);
+    let line_slice = &text[line_start..line_end];
+    let rel = clamped - line_start;
+    let toks = scan_lossless_tokens(line_slice);
+    for tok in &toks {
+        if tok.span.start <= rel && rel < tok.span.end {
+            return Some(LosslessToken {
+                kind: tok.kind.clone(),
+                span: ByteRange::new(line_start + tok.span.start, line_start + tok.span.end),
+            });
         }
-        offset += l.len();
+    }
+    if rel > 0 {
+        for tok in &toks {
+            if tok.span.start < rel
+                && rel == tok.span.end
+                && matches!(tok.kind, LosslessTokKind::Word(_))
+            {
+                return Some(LosslessToken {
+                    kind: tok.kind.clone(),
+                    span: ByteRange::new(line_start + tok.span.start, line_start + tok.span.end),
+                });
+            }
+        }
     }
     None
 }
 
-fn extract_word_around(text: &str, pos: usize) -> Option<(String, (usize, usize))> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let idx = pos.min(bytes.len().saturating_sub(1));
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
-    if !is_word(bytes[idx]) {
-        return None;
-    }
-    let mut start = idx;
-    while start > 0 && is_word(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < bytes.len() && is_word(bytes[end]) {
-        end += 1;
-    }
-    Some((text[start..end].to_owned(), (start, end)))
-}
-
-fn find_ident_occurrences(text: &str, target: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b'-' && bytes.get(pos + 1) == Some(&b'-') {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
+fn find_ident_span_in(source: &str, container: ByteRange, ident: &str) -> ByteRange {
+    let slice = source.get(container.start..container.end).unwrap_or("");
+    let toks = scan_lossless_tokens(slice);
+    let mut skip_pub_parens = 0usize;
+    let mut after_pub = false;
+    for tok in toks {
+        match &tok.kind {
+            LosslessTokKind::Word(w) if w == "pub" => {
+                after_pub = true;
             }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let q = b;
-            pos += 1;
-            while pos < bytes.len() {
-                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                    pos += 2;
+            LosslessTokKind::LParen if after_pub => {
+                skip_pub_parens += 1;
+            }
+            LosslessTokKind::RParen if skip_pub_parens > 0 => {
+                skip_pub_parens -= 1;
+                if skip_pub_parens == 0 {
+                    after_pub = false;
+                }
+            }
+            LosslessTokKind::Word(w) if skip_pub_parens == 0 => {
+                after_pub = false;
+                if matches!(
+                    w.as_str(),
+                    "data" | "type" | "class" | "effect" | "instance" | "lazy"
+                ) && w != ident
+                {
                     continue;
                 }
-                let c = bytes[pos];
-                pos += 1;
-                if c == q {
-                    break;
+                if w == ident {
+                    return ByteRange::new(
+                        container.start + tok.span.start,
+                        container.start + tok.span.end,
+                    );
                 }
             }
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'\'')
-            {
-                pos += 1;
+            _ if skip_pub_parens == 0 => {
+                after_pub = false;
             }
-            if &text[start..pos] == target {
-                out.push((start, pos));
-            }
-            continue;
+            _ => {}
         }
-        pos += 1;
     }
-    out
+    container
+}
+
+fn is_any_builtin_ident(name: &str) -> bool {
+    prelude_exports().iter().any(|s| s.name == name)
+        || BUILTIN_HOST_OPS
+            .iter()
+            .chain(BUILTIN_TEST_OPS.iter())
+            .any(|s| s.effect == name || s.op == name)
+        || matches!(
+            name,
+            "Nat"
+                | "Int"
+                | "Rat"
+                | "Bool"
+                | "Unit"
+                | "Char"
+                | "String"
+                | "Symbol"
+                | "Ordering"
+                | "Bytes"
+                | "Word"
+                | "List"
+                | "Maybe"
+                | "NonEmpty"
+                | "Set"
+                | "Either"
+                | "Map"
+                | "True"
+                | "False"
+                | "Nothing"
+                | "Just"
+                | "Left"
+                | "Right"
+                | "LT"
+                | "EQ"
+                | "GT"
+                | "Eq"
+                | "Ord"
+                | "Show"
+                | "Read"
+                | "Enum"
+                | "Bounded"
+                | "Num"
+                | "Real"
+                | "Integral"
+                | "Fractional"
+                | "RealFrac"
+                | "Semigroup"
+                | "Monoid"
+                | "Functor"
+                | "Applicative"
+                | "Monad"
+                | "MonadFail"
+                | "Foldable"
+                | "Traversable"
+                | "not"
+                | "eq"
+                | "compare"
+                | "show"
+                | "otherwise"
+        )
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(raw);
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let norm = normalize_overlay_path(path);
+    format!("file://{}", norm.to_string_lossy())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn render_type_expr(ty: &TypeExpr) -> String {
@@ -656,9 +4885,24 @@ fn render_type_expr(ty: &TypeExpr) -> String {
             let parts: Vec<String> = ts.iter().map(|t| render_type_expr(&t.node)).collect();
             format!("({})", parts.join(", "))
         }
-        TypeExpr::Fun { param, ret, .. } => {
+        TypeExpr::Fun { param, effect, ret } => {
+            let eff = effect.as_ref().map_or_else(String::new, |r| {
+                if r.is_empty() {
+                    String::new()
+                } else {
+                    let mut items: Vec<String> = r
+                        .effects
+                        .iter()
+                        .map(|e| render_type_expr(&e.node))
+                        .collect();
+                    if let Some(tail) = &r.tail {
+                        items.push(format!("| {}", tail.node));
+                    }
+                    format!("<{}> ", items.join(", "))
+                }
+            });
             format!(
-                "{} -> {}",
+                "{} -> {eff}{}",
                 render_type_expr(&param.node),
                 render_type_expr(&ret.node)
             )
@@ -668,13 +4912,11 @@ fn render_type_expr(ty: &TypeExpr) -> String {
             param,
             ret,
             ..
-        } => {
-            format!(
-                "({param_name} :: {}) -> {}",
-                render_type_expr(&param.node),
-                render_type_expr(&ret.node)
-            )
-        }
+        } => format!(
+            "({param_name} :: {}) -> {}",
+            render_type_expr(&param.node),
+            render_type_expr(&ret.node)
+        ),
         TypeExpr::Lazy(inner) => format!("lazy {}", render_type_expr(&inner.node)),
         _ => "_".to_owned(),
     }
@@ -702,10 +4944,20 @@ fn json_error(id: JsonValue, code: i32, message: String) -> JsonValue {
     ])
 }
 
+// ============================================================================
+// JSON-RPC Framing (`--stdio`)
+// ============================================================================
+
 /// Entry point for `emet lsp`.
 pub fn run_lsp_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let stdin = io::stdin();
     run_lsp_with_io(args, stdin.lock(), stdout, stderr)
+}
+
+enum FrameReadResult {
+    Eof,
+    Message(String),
+    Error(i32, String),
 }
 
 /// Testable LSP stdio loop with explicit input reader.
@@ -736,41 +4988,82 @@ pub fn run_lsp_with_io<R: BufRead>(
 
     let mut server = LspServer::new();
     while !server.exited {
-        let Some(payload) = read_lsp_frame(&mut input) else {
-            break;
+        let payload = match read_lsp_frame(&mut input) {
+            FrameReadResult::Eof => break,
+            FrameReadResult::Error(code, msg) => {
+                send_lsp_message(stdout, &json_error(JsonValue::Null, code, msg));
+                break;
+            }
+            FrameReadResult::Message(p) => p,
         };
-        let Ok(msg) = parse_json(&payload) else {
-            continue;
+        let msg = match parse_json(&payload) {
+            Ok(v) => v,
+            Err(err) => {
+                send_lsp_message(
+                    stdout,
+                    &json_error(JsonValue::Null, -32700, format!("parse error: {err}")),
+                );
+                continue;
+            }
         };
         for resp in server.handle_message(&msg) {
-            let encoded = render_json(&resp);
-            let _ = write!(stdout, "Content-Length: {}\r\n\r\n{encoded}", encoded.len());
-            let _ = stdout.flush();
+            send_lsp_message(stdout, &resp);
         }
     }
 
     server.exit_code
 }
 
-fn read_lsp_frame<R: BufRead>(input: &mut R) -> Option<String> {
+fn send_lsp_message(stdout: &mut dyn Write, msg: &JsonValue) {
+    let encoded = render_json(msg);
+    let _ = write!(stdout, "Content-Length: {}\r\n\r\n{encoded}", encoded.len());
+    let _ = stdout.flush();
+}
+
+fn read_lsp_frame<R: BufRead>(input: &mut R) -> FrameReadResult {
     let mut content_length: Option<usize> = None;
     let mut line = String::new();
+    let mut saw_header = false;
     loop {
         line.clear();
-        let n = input.read_line(&mut line).ok()?;
+        let Ok(n) = input.read_line(&mut line) else {
+            return FrameReadResult::Eof;
+        };
         if n == 0 {
-            return None;
+            return FrameReadResult::Eof;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
-            break;
+            if saw_header {
+                break;
+            }
+            continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse::<usize>().ok();
+        saw_header = true;
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = val.trim().parse::<usize>().ok();
         }
     }
-    let len = content_length?;
+    let Some(len) = content_length else {
+        return FrameReadResult::Error(
+            -32600,
+            "missing or invalid Content-Length header".to_owned(),
+        );
+    };
+    if len > MAX_LSP_FRAME_BYTES {
+        return FrameReadResult::Error(
+            -32600,
+            format!("LSP frame size {len} exceeds maximum of {MAX_LSP_FRAME_BYTES} bytes"),
+        );
+    }
     let mut buf = vec![0u8; len];
-    input.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    if input.read_exact(&mut buf).is_err() {
+        return FrameReadResult::Eof;
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => FrameReadResult::Message(s),
+        Err(_) => FrameReadResult::Error(-32700, "invalid UTF-8 in LSP frame payload".to_owned()),
+    }
 }

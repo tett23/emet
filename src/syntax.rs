@@ -589,7 +589,7 @@ struct Token {
     span: ByteRange,
 }
 
-const CORE_KEYWORDS: &[&str] = &[
+pub(crate) const CORE_KEYWORDS: &[&str] = &[
     "pub",
     "data",
     "type",
@@ -612,7 +612,8 @@ const CORE_KEYWORDS: &[&str] = &[
     "lazy",
 ];
 
-const DISALLOWED_KEYWORDS: &[&str] = &["as", "if", "then", "else", "for", "while", "let"];
+pub(crate) const DISALLOWED_KEYWORDS: &[&str] =
+    &["as", "if", "then", "else", "for", "while", "let"];
 
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
@@ -1796,9 +1797,15 @@ impl<'a> Parser<'a> {
                 decls.push(decl);
             } else if self.depth_exceeded {
                 self.skip_to_next_sep_or_rbrace();
+                if self.pos == start_pos && self.peek().is_some() {
+                    self.pos += 1;
+                }
                 continue;
             } else if self.pos == start_pos {
                 self.skip_to_next_sep_or_rbrace();
+                if self.pos == start_pos && self.peek().is_some() {
+                    self.pos += 1;
+                }
             }
             if let Some(k) = self.peek_kind().cloned()
                 && k != TokKind::SepNl
@@ -1826,7 +1833,11 @@ impl<'a> Parser<'a> {
                         );
                     }
                 }
+                let before_skip = self.pos;
                 self.skip_to_next_sep_or_rbrace();
+                if self.pos == before_skip && self.peek().is_some() {
+                    self.pos += 1;
+                }
             }
         }
         Module { decls }

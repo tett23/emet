@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0018](../adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)、および [ADR 0019](../adr/0019-lossless-cst-formatter-and-layout-completion.md) に基づき、コンパイラの停止性証明モデル、ロスレス CST フォーマッタの圧縮と字下げと整列の冪等性および停止性モデル、バイナリ `mcore-ir v1` 符号化とハンドラ分類および深度境界モデル、RFC 8949 最短 CBOR ヘッダ符号化および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0018](../adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)、[ADR 0019](../adr/0019-lossless-cst-formatter-and-layout-completion.md)、および [ADR 0021](../adr/0021-lsp-full-features-workspace-and-utf16.md) に基づき、コンパイラの停止性証明モデル、ロスレス CST フォーマッタの圧縮と字下げと整列の冪等性および停止性モデル、LSP UTF-16 位置変換モデル、バイナリ `mcore-ir v1` 符号化とハンドラ分類および深度境界モデル、RFC 8949 最短 CBOR ヘッダ符号化および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -162,10 +162,24 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 | `Emet.Fmt.sortEffectRow_idempotent` | `src/fmt.rs` の `sort_effect_rows` | 効果行整列の厳密冪等性 |
 | `Emet.Fmt.fmt_idempotent` | `src/fmt.rs` の `format_source` と `format_source_with_cst` | 空入力、単一項目、連続空行、および既整列行を含む結合モデル全体の冪等性 |
 
+## LSP UTF-16 位置変換モデル（Lean 4）
+
+`emet lsp` における UTF-8 バイト位置と UTF-16 コード単位位置 `(line, character)` の変換境界、単調性、および任意の Unicode スカラー境界（BMP およびサロゲートペアと改行を含む）での往復対応は、[formal/LspUtf16.lean](../../formal/LspUtf16.lean) で定義する（[ADR 0021](../adr/0021-lsp-full-features-workspace-and-utf16.md)）。
+このモデルは、純粋 Rust 実装である [src/lsp.rs](../../src/lsp.rs) の `utf8_offset_to_lsp_pos`、`lsp_pos_to_utf8_offset`、および `LspServer` の位置計算に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.LspUtf16.utf8ToUtf16Line_bound` | `src/lsp.rs` の `utf8_offset_to_lsp_pos` | 行内 UTF-16 列位置が常に行 UTF-16 上限内に収まる境界性 |
+| `Emet.LspUtf16.lspPosToUtf8Offset_bound` | `src/lsp.rs` の `lsp_pos_to_utf8_offset` | 変換後の UTF-8 バイト位置が常にテキスト総バイト長以下に収まる境界性 |
+| `Emet.LspUtf16.utf8OffsetToLspPos_mono` | `src/lsp.rs` の `utf8_offset_to_lsp_pos` | UTF-8 バイト順に対する辞書式 LSP 位置の単調非減少性 |
+| `Emet.LspUtf16.lspPosToUtf8Offset_mono` | `src/lsp.rs` の `lsp_pos_to_utf8_offset` | 辞書式 LSP 位置順に対する UTF-8 バイト位置の単調非減少性 |
+| `Emet.LspUtf16.utf8_lspPos_roundtrip` | `src/lsp.rs` の `utf8_offset_to_lsp_pos` と `lsp_pos_to_utf8_offset` | 任意のスカラー境界における UTF-8 から LSP 位置を経て UTF-8 へ戻る往復一致 |
+| `Emet.LspUtf16.lspPos_utf8_roundtrip` | `src/lsp.rs` の `lsp_pos_to_utf8_offset` と `utf8_offset_to_lsp_pos` | 任意のスカラー境界における LSP 位置から UTF-8 を経て LSP 位置へ戻る往復一致 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg)、[formal/TlsHandshake.cfg](../../formal/TlsHandshake.cfg)）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/Fmt.lean`、`lean formal/McoreIr.lean`、`lean formal/Cbor.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/Fmt.lean`、`lean formal/LspUtf16.lean`、`lean formal/McoreIr.lean`、`lean formal/Cbor.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。
