@@ -197,8 +197,10 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0014: テストランナー実タイムアウトと状態機械検証強化、CI ツールチェーン固定、および並列形式仕様拡張](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)（`accepted`）
 - [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted`）
 - [ADR 0016: バイナリ形式 `mcore-ir` の生成、`--emit mcore-ir`、および形式検証](adr/0016-emit-binary-mcore-ir.md)（`superseded`）
-- [ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)（`accepted`）
+- [ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)（`superseded`）
 - [ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)（`accepted`）
 - [ADR 0019: ロスレス CST フォーマッタの完全化と構造改行およびレイアウト整合](adr/0019-lossless-cst-formatter-and-layout-completion.md)（`accepted-pending`）
 - [ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化](adr/0020-scope-resolved-linter-and-package-analysis.md)（`accepted-pending`）
 - [ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合](adr/0021-lsp-full-features-workspace-and-utf16.md)（`accepted-pending`）
+- [ADR 0022: REPL の対話支援完成と欠落ホストエフェクト実装](adr/0022-repl-completion-imports-and-missing-host-effects.md)（`accepted-pending`）
+- [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`accepted-pending`）
