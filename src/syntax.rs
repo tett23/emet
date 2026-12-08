@@ -614,7 +614,7 @@ fn is_ident_start(b: u8) -> bool {
 }
 
 fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
 }
 
 fn lex(file: &str, src: &str, bag: &mut DiagnosticBag) -> Vec<Token> {
@@ -1488,6 +1488,22 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             if self.peek_kind() == Some(&TokKind::ColonColon) {
                                 self.pos += 1;
+                                if self.peek_kind() == Some(&TokKind::LBrace) {
+                                    self.pos += 1;
+                                    while let Some(k) = self.peek_kind() {
+                                        if matches!(k, TokKind::RBrace) {
+                                            break;
+                                        }
+                                        self.pos += 1;
+                                    }
+                                    if self.peek_kind() == Some(&TokKind::RBrace) {
+                                        self.pos += 1;
+                                    }
+                                    break;
+                                } else if self.peek_kind() == Some(&TokKind::Star) {
+                                    self.pos += 1;
+                                    break;
+                                }
                             } else {
                                 break;
                             }

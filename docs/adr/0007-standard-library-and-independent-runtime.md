@@ -1,6 +1,6 @@
 # ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

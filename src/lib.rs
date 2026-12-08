@@ -11,6 +11,8 @@ pub mod module;
 pub mod numeric;
 pub mod pattern;
 pub mod peg_json;
+pub mod runtime;
+pub mod stdlib;
 pub mod syntax;
 pub mod typesys;
 
