@@ -14,10 +14,12 @@ use std::rc::Rc;
 
 use crate::check::check_module;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::effects::{BUILTIN_HOST_OPS, is_protected_host_effect};
+pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::syntax::{
-    BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, Module,
-    Pattern, TypeExpr, WhereItem, parse_module,
+    BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
+    HandleReturnClause, Module, Pattern, TypeExpr, WhereItem, parse_module,
 };
 
 /// Default deterministic evaluation step budget.
@@ -132,7 +134,44 @@ enum RuntimeVal {
         arity: usize,
         args: Vec<RuntimeVal>,
     },
+    Continuation(Rc<CapturedCont>),
     Thunk(Rc<RefCell<ThunkState>>),
+}
+
+#[derive(Debug, Clone)]
+struct HandlerOpFrame {
+    effect: Option<String>,
+    op: String,
+    params: Vec<Pattern>,
+    body: Expr,
+}
+
+#[derive(Debug, Clone)]
+struct HandlerFrame {
+    return_clause: Option<HandleReturnClause>,
+    op_clauses: Vec<HandlerOpFrame>,
+    env: Env,
+}
+
+impl HandlerFrame {
+    fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
+        self.op_clauses.iter().any(|oc| {
+            oc.op == op
+                && match (effect, oc.effect.as_deref()) {
+                    (Some(e1), Some(e2)) => e1 == e2,
+                    (None, _) | (_, None) => true,
+                }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapturedCont {
+    handler: HandlerFrame,
+    handle_tail: bool,
+    frames: Vec<Frame>,
+    call_return_count: usize,
+    hints: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +273,7 @@ struct Program {
     ctors: BTreeMap<String, CtorDef>,
     ctor_order: BTreeMap<String, usize>,
     class_methods: BTreeMap<String, ClassMethodDispatch>,
+    op_to_effect: BTreeMap<String, Vec<String>>,
 }
 
 impl Program {
@@ -243,6 +283,14 @@ impl Program {
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
+        let mut op_to_effect: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for host_op in BUILTIN_HOST_OPS {
+            let entry = op_to_effect.entry(host_op.op.to_owned()).or_default();
+            if !entry.iter().any(|e| e == host_op.effect) {
+                entry.push(host_op.effect.to_owned());
+            }
+        }
 
         ctors.insert(
             "True".to_owned(),
@@ -412,6 +460,14 @@ impl Program {
                         .or_default()
                         .push(eq.clone());
                 }
+                Decl::Effect { name, ops, .. } => {
+                    for op_sig in ops {
+                        let entry = op_to_effect.entry(op_sig.node.name.clone()).or_default();
+                        if !entry.contains(name) {
+                            entry.push(name.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -447,6 +503,7 @@ impl Program {
             ctors,
             ctor_order,
             class_methods,
+            op_to_effect,
         }
     }
 
@@ -529,7 +586,9 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
         TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
             type_expr_head_name(&inner.node)
         }
-        TypeExpr::Constrained { ty, .. } => type_expr_head_name(&ty.node),
+        TypeExpr::Constrained { ty, .. } | TypeExpr::EffectAnnotated { ty, .. } => {
+            type_expr_head_name(&ty.node)
+        }
         TypeExpr::Unit => Some("Unit".to_owned()),
         TypeExpr::Con(n) => Some(n.clone()),
         TypeExpr::App(f, _) => type_expr_head_name(&f.node),
@@ -537,31 +596,42 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
     }
 }
 
-fn extract_sig_laziness(mut ty: &TypeExpr) -> Vec<bool> {
-    let mut out = Vec::new();
-    while let TypeExpr::Constrained { ty: inner, .. } = ty {
-        ty = &inner.node;
+fn unwrap_sig_wrappers(mut ty: &TypeExpr) -> &TypeExpr {
+    loop {
+        match ty {
+            TypeExpr::Constrained { ty: inner, .. }
+            | TypeExpr::EffectAnnotated { ty: inner, .. } => ty = &inner.node,
+            _ => return ty,
+        }
     }
-    while let TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } = ty {
-        out.push(matches!(param.node, TypeExpr::Lazy(_)));
-        ty = &ret.node;
-    }
-    out
 }
 
-fn extract_ret_type(mut ty: &TypeExpr, arity: usize) -> TypeExpr {
-    while let TypeExpr::Constrained { ty: inner, .. } = ty {
-        ty = &inner.node;
-    }
-    for _ in 0..arity {
+fn extract_sig_laziness(mut ty: &TypeExpr) -> Vec<bool> {
+    let mut out = Vec::new();
+    loop {
+        ty = unwrap_sig_wrappers(ty);
         match ty {
-            TypeExpr::Fun { ret, .. } | TypeExpr::DepFun { ret, .. } => {
+            TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+                out.push(matches!(param.node, TypeExpr::Lazy(_)));
                 ty = &ret.node;
             }
             _ => break,
         }
     }
-    ty.clone()
+    out
+}
+
+fn extract_ret_type(mut ty: &TypeExpr, arity: usize) -> TypeExpr {
+    ty = unwrap_sig_wrappers(ty);
+    for _ in 0..arity {
+        match ty {
+            TypeExpr::Fun { ret, .. } | TypeExpr::DepFun { ret, .. } => {
+                ty = unwrap_sig_wrappers(&ret.node);
+            }
+            _ => break,
+        }
+    }
+    unwrap_sig_wrappers(ty).clone()
 }
 
 fn widen_value_for_type(
@@ -572,7 +642,7 @@ fn widen_value_for_type(
     let Some(mut t) = ty else {
         return val;
     };
-    while let TypeExpr::Refined { base, .. } = t {
+    while let TypeExpr::Refined { base, .. } | TypeExpr::EffectAnnotated { ty: base, .. } = t {
         t = &base.node;
     }
     match (val, t) {
@@ -654,6 +724,19 @@ fn subst_type_expr(ty: &TypeExpr, map: &BTreeMap<String, TypeExpr>) -> TypeExpr 
     }
 }
 
+/// Runtime sandbox hook for protected host effects (`File`, `Net`, `Console`, `Clock`, `Process`)
+/// (ADR 0004 §5, ADR 0008).
+pub trait HostEffectHandler {
+    /// Executes a host effect operation with evaluated arguments and returns a host [`Value`].
+    #[allow(clippy::result_large_err)]
+    fn handle_host_effect(
+        &self,
+        effect: &str,
+        op: &str,
+        args: &[Value],
+    ) -> Result<Value, Diagnostic>;
+}
+
 /// Parses, statically checks, and evaluates `fn_name(args)` in one step.
 pub fn compile_and_eval(
     file: &str,
@@ -661,6 +744,29 @@ pub fn compile_and_eval(
     fn_name: &str,
     args: Vec<Value>,
     config: &EvalConfig,
+) -> Result<EvalResult, DiagnosticBag> {
+    compile_and_eval_inner(file, source, fn_name, args, config, None)
+}
+
+/// Parses, statically checks, and evaluates `fn_name(args)` using `host` for host effects.
+pub fn compile_and_eval_with_host(
+    file: &str,
+    source: &str,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: &dyn HostEffectHandler,
+) -> Result<EvalResult, DiagnosticBag> {
+    compile_and_eval_inner(file, source, fn_name, args, config, Some(host))
+}
+
+fn compile_and_eval_inner(
+    file: &str,
+    source: &str,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
 ) -> Result<EvalResult, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
     let Some(module) = parse_module(file, source, &mut bag) else {
@@ -670,7 +776,8 @@ pub fn compile_and_eval(
     if bag.has_errors(false) {
         return Err(bag);
     }
-    eval_function(&module, fn_name, args, config).map_err(|diag| DiagnosticBag::new().with(diag))
+    eval_function_inner(&module, fn_name, args, config, host)
+        .map_err(|diag| DiagnosticBag::new().with(diag))
 }
 
 /// Evaluates `fn_name` with the given forced `args` against a parsed [`Module`].
@@ -680,6 +787,29 @@ pub fn eval_function(
     fn_name: &str,
     args: Vec<Value>,
     config: &EvalConfig,
+) -> Result<EvalResult, Diagnostic> {
+    eval_function_inner(module, fn_name, args, config, None)
+}
+
+/// Evaluates `fn_name` against a parsed [`Module`] using `host` for host effects.
+#[allow(clippy::result_large_err)]
+pub fn eval_function_with_host(
+    module: &Module,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: &dyn HostEffectHandler,
+) -> Result<EvalResult, Diagnostic> {
+    eval_function_inner(module, fn_name, args, config, Some(host))
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_function_inner(
+    module: &Module,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
 ) -> Result<EvalResult, Diagnostic> {
     let program = Program::from_module(module);
     let Some(fn_def) = program.functions.get(fn_name).cloned() else {
@@ -691,7 +821,7 @@ pub fn eval_function(
     };
     let runtime_args: Vec<RuntimeVal> = args.into_iter().map(value_to_runtime).collect();
     let ret_ty = fn_def.return_type.clone();
-    let mut machine = Machine::new(&program, config);
+    let mut machine = Machine::new(&program, config, host);
     let mut res = machine.run_function(fn_def, runtime_args).map_err(|b| *b)?;
     res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
     Ok(res)
@@ -771,6 +901,7 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
         RuntimeVal::PartialClassMethod { name, .. } | RuntimeVal::BuiltinFn { name, .. } => {
             Value::Function(name.clone())
         }
+        RuntimeVal::Continuation(_) => Value::Function("<continuation>".to_owned()),
         RuntimeVal::Thunk(cell) => match &*cell.borrow() {
             ThunkState::Done(inner) => runtime_to_value(inner),
             _ => Value::Unit,
@@ -809,6 +940,7 @@ enum Control {
     },
 }
 
+#[derive(Debug, Clone)]
 enum Frame {
     CallReturn {
         saved_hint_len: usize,
@@ -907,6 +1039,51 @@ enum Frame {
         env: Env,
         tail: bool,
     },
+    Handle {
+        handler: HandlerFrame,
+        saved_hint_len: usize,
+        tail: bool,
+    },
+    ResumeHandleReturn {
+        handler: HandlerFrame,
+        saved_hint_len: usize,
+        tail: bool,
+    },
+    PerformArgs {
+        effect: Option<String>,
+        op: String,
+        evaluated: Vec<RuntimeVal>,
+        remaining: VecDeque<Expr>,
+        env: Env,
+        tail: bool,
+    },
+    PerformForceHostArgs {
+        effect: String,
+        op: String,
+        args: Vec<RuntimeVal>,
+        idx: usize,
+        tail: bool,
+    },
+    ResumeOpMatch {
+        handler: HandlerFrame,
+        saved_hint_len: usize,
+        handle_tail: bool,
+        captured_frames: Vec<Frame>,
+        call_return_count: usize,
+        captured_hints: Vec<String>,
+        clauses: Vec<HandlerOpFrame>,
+        clause_idx: usize,
+        args: Vec<RuntimeVal>,
+        arg_idx: usize,
+        acc_bindings: BTreeMap<String, RuntimeVal>,
+    },
+    TailResumptiveResume {
+        handler: HandlerFrame,
+        handle_tail: bool,
+        captured_frames: Vec<Frame>,
+        call_return_count: usize,
+        captured_hints: Vec<String>,
+    },
     ForceTopResult,
 }
 
@@ -919,6 +1096,7 @@ enum MatchStep {
 struct Machine<'a> {
     program: &'a Program,
     config: &'a EvalConfig,
+    host_handler: Option<&'a dyn HostEffectHandler>,
     stats: EvalStats,
     non_tail_depth: usize,
     kont: Vec<Frame>,
@@ -928,10 +1106,15 @@ struct Machine<'a> {
 type EvalRes<T> = Result<T, Box<Diagnostic>>;
 
 impl<'a> Machine<'a> {
-    fn new(program: &'a Program, config: &'a EvalConfig) -> Self {
+    fn new(
+        program: &'a Program,
+        config: &'a EvalConfig,
+        host_handler: Option<&'a dyn HostEffectHandler>,
+    ) -> Self {
         Self {
             program,
             config,
+            host_handler,
             stats: EvalStats::default(),
             non_tail_depth: 0,
             kont: Vec::new(),
@@ -1395,11 +1578,396 @@ impl<'a> Machine<'a> {
                     })
                 }
             },
+            Expr::Perform { effect, op, args } => {
+                let mut expr_args: VecDeque<Expr> = args.into_iter().map(|a| a.node).collect();
+                if let Some(first) = expr_args.pop_front() {
+                    self.kont.push(Frame::PerformArgs {
+                        effect,
+                        op,
+                        evaluated: Vec::new(),
+                        remaining: expr_args,
+                        env: env.clone(),
+                        tail,
+                    });
+                    Ok(Control::Eval {
+                        expr: first,
+                        env,
+                        tail: false,
+                    })
+                } else {
+                    self.dispatch_perform(effect, op, Vec::new(), tail)
+                }
+            }
+            Expr::Handle {
+                body,
+                return_clauses,
+                op_clauses,
+            } => {
+                if return_clauses.len() > 1 {
+                    return Err(Self::err(
+                        "E04005",
+                        "multiple `return` clauses in `handle` block",
+                    ));
+                }
+                let op_frames = self.build_handler_op_frames(op_clauses)?;
+                let handler = HandlerFrame {
+                    return_clause: return_clauses.into_iter().next().map(|r| r.node),
+                    op_clauses: op_frames,
+                    env: env.clone(),
+                };
+                self.kont.push(Frame::Handle {
+                    handler,
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                Ok(Control::Eval {
+                    expr: body.node,
+                    env,
+                    tail: true,
+                })
+            }
+            Expr::Resume => {
+                let Some(val) = env.lookup("__resume") else {
+                    return Err(Self::err(
+                        "E04007",
+                        "`resume` used outside a handler operation clause",
+                    ));
+                };
+                Ok(Control::ApplyVal { val, tail })
+            }
             Expr::Qualified(segs) => Err(Self::err(
                 "E01013",
                 format!("unsupported qualified symbol `{}`", segs.join(".")),
             )),
         }
+    }
+
+    fn resolve_effect_name(&self, explicit: Option<String>, op: &str) -> Option<String> {
+        if explicit.is_some() {
+            return explicit;
+        }
+        let candidates = self.program.op_to_effect.get(op)?;
+        if candidates.len() == 1 {
+            Some(candidates[0].clone())
+        } else {
+            None
+        }
+    }
+
+    fn build_handler_op_frames(
+        &self,
+        op_clauses: Vec<crate::syntax::Spanned<HandleOpClause>>,
+    ) -> EvalRes<Vec<HandlerOpFrame>> {
+        let mut out = Vec::with_capacity(op_clauses.len());
+        for oc in op_clauses {
+            let oc = oc.node;
+            let resolved = self.resolve_effect_name(oc.effect, &oc.op);
+            if let Some(ref eff_name) = resolved
+                && is_protected_host_effect(eff_name)
+            {
+                return Err(Self::err(
+                    "E04006",
+                    format!("cannot handle protected host effect `{eff_name}`"),
+                ));
+            }
+            out.push(HandlerOpFrame {
+                effect: resolved,
+                op: oc.op,
+                params: oc.params.into_iter().map(|p| p.node).collect(),
+                body: oc.body.node,
+            });
+        }
+        Ok(out)
+    }
+
+    fn invoke_host_effect(
+        &self,
+        effect: &str,
+        op: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        let Some(host) = self.host_handler else {
+            return Err(Self::err(
+                "E04001",
+                format!("unhandled host effect `{effect}.{op}`"),
+            ));
+        };
+        let host_args: Vec<Value> = args.iter().map(runtime_to_value).collect();
+        let ret = host
+            .handle_host_effect(effect, op, &host_args)
+            .map_err(Box::new)?;
+        Ok(Control::ApplyVal {
+            val: value_to_runtime(ret),
+            tail,
+        })
+    }
+
+    fn dispatch_perform(
+        &mut self,
+        effect: Option<String>,
+        op: String,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        let resolved_effect = self.resolve_effect_name(effect, &op);
+        if let Some(ref eff_name) = resolved_effect
+            && is_protected_host_effect(eff_name)
+        {
+            if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
+                let thunk = args[thunk_idx].clone();
+                self.kont.push(Frame::PerformForceHostArgs {
+                    effect: eff_name.clone(),
+                    op,
+                    args,
+                    idx: thunk_idx,
+                    tail,
+                });
+                return self.force_or_continue(thunk, false);
+            }
+            return self.invoke_host_effect(eff_name, &op, args, tail);
+        }
+
+        let Some(handler_idx) = self.kont.iter().rposition(|frame| match frame {
+            Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), &op),
+            _ => false,
+        }) else {
+            let label = match resolved_effect {
+                Some(e) => format!("{e}.{op}"),
+                None => op,
+            };
+            return Err(Self::err(
+                "E04001",
+                format!("unhandled effect operation `{label}`"),
+            ));
+        };
+
+        let captured_frames: Vec<Frame> = self.kont.drain(handler_idx + 1..).collect();
+        let Some(Frame::Handle {
+            handler,
+            saved_hint_len,
+            tail: handle_tail,
+        }) = self.kont.pop()
+        else {
+            unreachable!("handler_idx pointed to Frame::Handle");
+        };
+
+        let call_return_count = captured_frames
+            .iter()
+            .filter(|f| matches!(f, Frame::CallReturn { .. }))
+            .count();
+        self.non_tail_depth = self.non_tail_depth.saturating_sub(call_return_count);
+        let captured_hints = if saved_hint_len <= self.target_type_hints.len() {
+            self.target_type_hints.split_off(saved_hint_len)
+        } else {
+            Vec::new()
+        };
+
+        let clauses: Vec<HandlerOpFrame> = handler
+            .op_clauses
+            .iter()
+            .filter(|oc| {
+                oc.op == op
+                    && match (resolved_effect.as_deref(), oc.effect.as_deref()) {
+                        (Some(e1), Some(e2)) => e1 == e2,
+                        (None, _) | (_, None) => true,
+                    }
+            })
+            .cloned()
+            .collect();
+
+        self.step_match_op_clauses(
+            handler,
+            saved_hint_len,
+            handle_tail,
+            captured_frames,
+            call_return_count,
+            captured_hints,
+            clauses,
+            0,
+            args,
+            0,
+            BTreeMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_match_op_clauses(
+        &mut self,
+        handler: HandlerFrame,
+        saved_hint_len: usize,
+        handle_tail: bool,
+        captured_frames: Vec<Frame>,
+        call_return_count: usize,
+        captured_hints: Vec<String>,
+        clauses: Vec<HandlerOpFrame>,
+        mut clause_idx: usize,
+        args: Vec<RuntimeVal>,
+        mut arg_idx: usize,
+        mut acc_bindings: BTreeMap<String, RuntimeVal>,
+    ) -> EvalRes<Control> {
+        while clause_idx < clauses.len() {
+            let clause = &clauses[clause_idx];
+            if clause.params.len() != args.len() {
+                clause_idx += 1;
+                arg_idx = 0;
+                acc_bindings.clear();
+                continue;
+            }
+            let mut matched = true;
+            while arg_idx < args.len() {
+                match try_match_pattern(&clause.params[arg_idx], &args[arg_idx]) {
+                    MatchStep::Matched(b) => {
+                        acc_bindings.extend(b);
+                        arg_idx += 1;
+                    }
+                    MatchStep::Mismatch => {
+                        matched = false;
+                        break;
+                    }
+                    MatchStep::NeedForce(cell) => {
+                        self.kont.push(Frame::ResumeOpMatch {
+                            handler,
+                            saved_hint_len,
+                            handle_tail,
+                            captured_frames,
+                            call_return_count,
+                            captured_hints,
+                            clauses,
+                            clause_idx,
+                            args,
+                            arg_idx,
+                            acc_bindings,
+                        });
+                        return self.force_or_continue(RuntimeVal::Thunk(cell), false);
+                    }
+                }
+            }
+            if matched {
+                let body = clause.body.clone();
+                let kind = classify_handler_clause(&body);
+                if matches!(kind, HandlerKind::TailResumptive)
+                    && let Expr::App(ref callee, ref resume_arg) = body
+                    && matches!(callee.node, Expr::Resume)
+                {
+                    let clause_env = Env::scope(acc_bindings, Some(handler.env.clone()));
+                    let resume_arg_expr = resume_arg.node.clone();
+                    self.kont.push(Frame::TailResumptiveResume {
+                        handler,
+                        handle_tail,
+                        captured_frames,
+                        call_return_count,
+                        captured_hints,
+                    });
+                    return Ok(Control::Eval {
+                        expr: resume_arg_expr,
+                        env: clause_env,
+                        tail: false,
+                    });
+                }
+
+                if !matches!(kind, HandlerKind::Abortive) {
+                    let cont = Rc::new(CapturedCont {
+                        handler: handler.clone(),
+                        handle_tail,
+                        frames: captured_frames,
+                        call_return_count,
+                        hints: captured_hints,
+                    });
+                    acc_bindings.insert("__resume".to_owned(), RuntimeVal::Continuation(cont));
+                }
+                let clause_env = Env::scope(acc_bindings, Some(handler.env.clone()));
+                return Ok(Control::Eval {
+                    expr: body,
+                    env: clause_env,
+                    tail: handle_tail,
+                });
+            }
+            clause_idx += 1;
+            arg_idx = 0;
+            acc_bindings.clear();
+        }
+        Err(Self::err(
+            "E04105",
+            "non-exhaustive pattern match in effect handler clause",
+        ))
+    }
+
+    fn finish_handle_return(
+        &mut self,
+        handler: HandlerFrame,
+        saved_hint_len: usize,
+        handle_tail: bool,
+        val: RuntimeVal,
+    ) -> EvalRes<Control> {
+        self.target_type_hints.truncate(saved_hint_len);
+        let Some(ret_clause) = handler.return_clause.clone() else {
+            return Ok(Control::ApplyVal {
+                val,
+                tail: handle_tail,
+            });
+        };
+        match try_match_pattern(&ret_clause.pat.node, &val) {
+            MatchStep::Matched(bindings) => {
+                let ret_env = Env::scope(bindings, Some(handler.env));
+                Ok(Control::Eval {
+                    expr: ret_clause.body.node,
+                    env: ret_env,
+                    tail: handle_tail,
+                })
+            }
+            MatchStep::Mismatch => Err(Self::err(
+                "E04105",
+                "non-exhaustive pattern match in `handle` return clause",
+            )),
+            MatchStep::NeedForce(cell) => {
+                self.kont.push(Frame::ResumeHandleReturn {
+                    handler,
+                    saved_hint_len,
+                    tail: handle_tail,
+                });
+                self.force_or_continue(RuntimeVal::Thunk(cell), false)
+            }
+        }
+    }
+
+    fn resume_captured_cont(
+        &mut self,
+        cont: &CapturedCont,
+        val: RuntimeVal,
+        tail: bool,
+        extra_args: Vec<RuntimeVal>,
+    ) -> EvalRes<Control> {
+        let handle_tail = if !extra_args.is_empty() {
+            self.kont.push(Frame::ApplyExcess {
+                extra: extra_args,
+                tail,
+            });
+            self.push_non_tail_call()?;
+            true
+        } else if tail {
+            cont.handle_tail
+        } else {
+            self.push_non_tail_call()?;
+            true
+        };
+        self.kont.push(Frame::Handle {
+            handler: cont.handler.clone(),
+            saved_hint_len: self.target_type_hints.len(),
+            tail: handle_tail,
+        });
+        self.target_type_hints.extend(cont.hints.iter().cloned());
+        if cont.call_return_count > 0 {
+            self.non_tail_depth += cont.call_return_count;
+            if self.non_tail_depth > self.stats.max_non_tail_depth {
+                self.stats.max_non_tail_depth = self.non_tail_depth;
+            }
+            if self.non_tail_depth > self.config.max_non_tail_depth {
+                return Err(Self::err("E04101", "non-tail call depth limit exceeded"));
+            }
+        }
+        self.kont.extend(cont.frames.iter().cloned());
+        Ok(Control::ApplyVal { val, tail: true })
     }
 
     fn step_invoke_fn(
@@ -2074,6 +2642,143 @@ impl<'a> Machine<'a> {
                 env,
                 tail: case_tail,
             })),
+            Frame::Handle {
+                handler,
+                saved_hint_len,
+                tail: handle_tail,
+            } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::Handle {
+                        handler,
+                        saved_hint_len,
+                        tail: handle_tail,
+                    });
+                    return Ok(StepResult::Next(self.force_or_continue(val, true)?));
+                }
+                Ok(StepResult::Next(self.finish_handle_return(
+                    handler,
+                    saved_hint_len,
+                    handle_tail,
+                    val,
+                )?))
+            }
+            Frame::ResumeHandleReturn {
+                handler,
+                saved_hint_len,
+                tail: handle_tail,
+            } => Ok(StepResult::Next(self.finish_handle_return(
+                handler,
+                saved_hint_len,
+                handle_tail,
+                val,
+            )?)),
+            Frame::PerformArgs {
+                effect,
+                op,
+                mut evaluated,
+                mut remaining,
+                env,
+                tail: perf_tail,
+            } => {
+                evaluated.push(val);
+                if let Some(next_expr) = remaining.pop_front() {
+                    self.kont.push(Frame::PerformArgs {
+                        effect,
+                        op,
+                        evaluated,
+                        remaining,
+                        env: env.clone(),
+                        tail: perf_tail,
+                    });
+                    Ok(StepResult::Next(Control::Eval {
+                        expr: next_expr,
+                        env,
+                        tail: false,
+                    }))
+                } else {
+                    Ok(StepResult::Next(
+                        self.dispatch_perform(effect, op, evaluated, perf_tail)?,
+                    ))
+                }
+            }
+            Frame::PerformForceHostArgs {
+                effect,
+                op,
+                mut args,
+                idx,
+                tail: perf_tail,
+            } => {
+                args[idx] = val;
+                if let Some(next_idx) = args
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 1)
+                    .find_map(|(i, a)| matches!(a, RuntimeVal::Thunk(_)).then_some(i))
+                {
+                    let thunk = args[next_idx].clone();
+                    self.kont.push(Frame::PerformForceHostArgs {
+                        effect,
+                        op,
+                        args,
+                        idx: next_idx,
+                        tail: perf_tail,
+                    });
+                    Ok(StepResult::Next(self.force_or_continue(thunk, false)?))
+                } else {
+                    Ok(StepResult::Next(
+                        self.invoke_host_effect(&effect, &op, args, perf_tail)?,
+                    ))
+                }
+            }
+            Frame::ResumeOpMatch {
+                handler,
+                saved_hint_len,
+                handle_tail,
+                captured_frames,
+                call_return_count,
+                captured_hints,
+                clauses,
+                clause_idx,
+                mut args,
+                arg_idx,
+                acc_bindings,
+            } => {
+                args[arg_idx] = val;
+                Ok(StepResult::Next(self.step_match_op_clauses(
+                    handler,
+                    saved_hint_len,
+                    handle_tail,
+                    captured_frames,
+                    call_return_count,
+                    captured_hints,
+                    clauses,
+                    clause_idx,
+                    args,
+                    arg_idx,
+                    acc_bindings,
+                )?))
+            }
+            Frame::TailResumptiveResume {
+                handler,
+                handle_tail,
+                captured_frames,
+                call_return_count,
+                captured_hints,
+            } => {
+                let cont = CapturedCont {
+                    handler,
+                    handle_tail,
+                    frames: captured_frames,
+                    call_return_count,
+                    hints: captured_hints,
+                };
+                Ok(StepResult::Next(self.resume_captured_cont(
+                    &cont,
+                    val,
+                    true,
+                    Vec::new(),
+                )?))
+            }
         }
     }
 
@@ -2239,6 +2944,19 @@ impl<'a> Machine<'a> {
                     let res = self.eval_builtin_fn(&name, &args)?;
                     Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
                 }
+            }
+            RuntimeVal::Continuation(cont) => {
+                let mut iter = new_args.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Continuation(cont),
+                        tail,
+                    }));
+                };
+                let extra: Vec<RuntimeVal> = iter.collect();
+                Ok(StepResult::Next(
+                    self.resume_captured_cont(&cont, first, tail, extra)?,
+                ))
             }
             _ => Err(Self::err("E02101", "attempted to call non-function value")),
         }

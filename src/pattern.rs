@@ -584,10 +584,13 @@ fn span_for(file: &str, source: &str, range: ByteRange) -> Span {
 fn extract_param_type_exprs(sig: Option<&TypeExpr>, arity: usize) -> Vec<Option<TypeExpr>> {
     let mut out = Vec::with_capacity(arity);
     let mut cur = sig;
-    while let Some(TypeExpr::Constrained { ty, .. }) = cur {
+    while let Some(TypeExpr::Constrained { ty, .. } | TypeExpr::EffectAnnotated { ty, .. }) = cur {
         cur = Some(&ty.node);
     }
     for _ in 0..arity {
+        while let Some(TypeExpr::EffectAnnotated { ty, .. }) = cur {
+            cur = Some(&ty.node);
+        }
         match cur {
             Some(TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. }) => {
                 out.push(Some(param.node.clone()));
@@ -604,7 +607,9 @@ fn head_type_name(ty: &TypeExpr) -> Option<String> {
         TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
             head_type_name(&inner.node)
         }
-        TypeExpr::Constrained { ty, .. } => head_type_name(&ty.node),
+        TypeExpr::Constrained { ty, .. } | TypeExpr::EffectAnnotated { ty, .. } => {
+            head_type_name(&ty.node)
+        }
         TypeExpr::Unit => Some("Unit".to_owned()),
         TypeExpr::Con(name) => Some(name.clone()),
         TypeExpr::App(f, _) => head_type_name(&f.node),
@@ -917,6 +922,51 @@ fn check_cases_in_expr(
                 assumptions,
                 bag,
             );
+        }
+        Expr::Perform { args, .. } => {
+            for a in args {
+                check_cases_in_expr(file, source, &a.node, a.span, env, ctx, assumptions, bag);
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            check_cases_in_expr(
+                file,
+                source,
+                &body.node,
+                body.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            for rc in return_clauses {
+                check_cases_in_expr(
+                    file,
+                    source,
+                    &rc.node.body.node,
+                    rc.node.body.span,
+                    env,
+                    ctx,
+                    assumptions,
+                    bag,
+                );
+            }
+            for oc in op_clauses {
+                check_cases_in_expr(
+                    file,
+                    source,
+                    &oc.node.body.node,
+                    oc.node.body.span,
+                    env,
+                    ctx,
+                    assumptions,
+                    bag,
+                );
+            }
         }
         Expr::Tuple(elems) | Expr::List(elems) => {
             for e in elems {

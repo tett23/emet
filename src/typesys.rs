@@ -7,13 +7,14 @@ use std::fmt;
 use std::path::Path;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::effects::{BUILTIN_HOST_OPS, is_protected_host_effect};
 use crate::module::{ModuleId, resolve_project_from_dir};
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr, Module, Pattern,
-    Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec, WhereItem,
-    parse_module,
+    BinOp, CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr,
+    Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
+    WhereItem, parse_module,
 };
 
 // ============================================================================
@@ -558,6 +559,70 @@ impl fmt::Display for Kind {
     }
 }
 
+/// Tail of a Koka-style algebraic effect row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RowTail {
+    Closed,
+    Var(String),
+    Skolem(usize, String),
+    Meta(usize),
+}
+
+/// Koka-style algebraic effect row (`<>`, `<E1, E2>`, `<|e>`, `<E1 | e>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EffRow {
+    pub effects: Vec<Ty>,
+    pub tail: RowTail,
+}
+
+impl EffRow {
+    #[must_use]
+    pub fn pure() -> Self {
+        Self {
+            effects: Vec::new(),
+            tail: RowTail::Closed,
+        }
+    }
+
+    #[must_use]
+    pub fn is_pure(&self) -> bool {
+        self.effects.is_empty() && self.tail == RowTail::Closed
+    }
+}
+
+impl fmt::Display for EffRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_pure() {
+            return f.write_str("<>");
+        }
+        f.write_str("<")?;
+        for (i, eff) in self.effects.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{eff}")?;
+        }
+        match &self.tail {
+            RowTail::Closed => {}
+            RowTail::Var(v) | RowTail::Skolem(_, v) => {
+                if self.effects.is_empty() {
+                    write!(f, "|{v}")?;
+                } else {
+                    write!(f, " | {v}")?;
+                }
+            }
+            RowTail::Meta(id) => {
+                if self.effects.is_empty() {
+                    write!(f, "|?e{id}")?;
+                } else {
+                    write!(f, " | ?e{id}")?;
+                }
+            }
+        }
+        f.write_str(">")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Nat,
@@ -574,9 +639,10 @@ pub enum Ty {
     Fun {
         param_name: Option<String>,
         param: Box<Ty>,
-        effect: Option<Vec<String>>,
+        effect: EffRow,
         ret: Box<Ty>,
     },
+    Eff(EffRow, Box<Ty>),
     Lazy(Box<Ty>),
     Con(String),
     App(Box<Ty>, Box<Ty>),
@@ -697,13 +763,26 @@ impl fmt::Display for Ty {
             Self::Fun {
                 param_name,
                 param,
+                effect,
                 ret,
-                ..
             } => {
                 if let Some(name) = param_name {
-                    write!(f, "(({name} :: {param}) -> {ret})")
-                } else {
+                    if effect.is_pure() {
+                        write!(f, "(({name} :: {param}) -> {ret})")
+                    } else {
+                        write!(f, "(({name} :: {param}) -> {effect} {ret})")
+                    }
+                } else if effect.is_pure() {
                     write!(f, "({param} -> {ret})")
+                } else {
+                    write!(f, "({param} -> {effect} {ret})")
+                }
+            }
+            Self::Eff(eff, inner) => {
+                if eff.is_pure() {
+                    write!(f, "{inner}")
+                } else {
+                    write!(f, "({eff} {inner})")
                 }
             }
             Self::Lazy(inner) => write!(f, "lazy {inner}"),
@@ -782,12 +861,33 @@ pub struct TypeCheckArtifacts {
 }
 
 #[derive(Debug, Clone)]
+struct EffectOpInfo {
+    #[allow(dead_code)]
+    effect_name: String,
+    effect_params: Vec<String>,
+    arg_tys: Vec<Ty>,
+    ret_ty: Ty,
+    extra_vars: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct EffectInfo {
+    #[allow(dead_code)]
+    name: String,
+    params: Vec<(String, Kind)>,
+    #[allow(dead_code)]
+    is_host: bool,
+    ops: BTreeMap<String, EffectOpInfo>,
+}
+
+#[derive(Debug, Clone)]
 struct TypeEnv {
     types: BTreeMap<String, DataInfo>,
     type_aliases: BTreeMap<String, (Vec<String>, Ty)>,
     ctors: BTreeMap<String, CtorDef>,
     classes: BTreeMap<String, ClassInfo>,
     instances: BTreeMap<String, Vec<InstanceInfo>>,
+    effects: BTreeMap<String, EffectInfo>,
     builtin_sigs: BTreeMap<String, Scheme>,
     top_sigs: BTreeMap<String, Scheme>,
     default_types: Vec<Ty>,
@@ -801,6 +901,7 @@ impl TypeEnv {
             ctors: BTreeMap::new(),
             classes: BTreeMap::new(),
             instances: BTreeMap::new(),
+            effects: BTreeMap::new(),
             builtin_sigs: BTreeMap::new(),
             top_sigs: BTreeMap::new(),
             default_types: vec![Ty::Rat],
@@ -871,7 +972,41 @@ impl TypeEnv {
         );
 
         env.register_builtin_classes();
+        env.register_builtin_host_effects();
         env
+    }
+
+    fn register_builtin_host_effects(&mut self) {
+        let host_ty = |s: &str| match s {
+            "String" => Ty::String,
+            "Unit" => Ty::Unit,
+            "Int" => Ty::Int,
+            "ListString" => Ty::List(Box::new(Ty::String)),
+            other => Ty::Con(other.to_owned()),
+        };
+        for spec in BUILTIN_HOST_OPS {
+            let entry = self
+                .effects
+                .entry(spec.effect.to_owned())
+                .or_insert_with(|| EffectInfo {
+                    name: spec.effect.to_owned(),
+                    params: Vec::new(),
+                    is_host: true,
+                    ops: BTreeMap::new(),
+                });
+            let arg_tys: Vec<Ty> = spec.args.iter().map(|a| host_ty(a)).collect();
+            let ret_ty = host_ty(spec.ret);
+            entry.ops.insert(
+                spec.op.to_owned(),
+                EffectOpInfo {
+                    effect_name: spec.effect.to_owned(),
+                    effect_params: Vec::new(),
+                    arg_tys,
+                    ret_ty,
+                    extra_vars: BTreeSet::new(),
+                },
+            );
+        }
     }
 
     fn register_builtin_classes(&mut self) {
@@ -879,11 +1014,11 @@ impl TypeEnv {
         let eq_ty = Ty::Fun {
             param_name: None,
             param: Box::new(Ty::Var("a".to_owned())),
-            effect: None,
+            effect: EffRow::pure(),
             ret: Box::new(Ty::Fun {
                 param_name: None,
                 param: Box::new(Ty::Var("a".to_owned())),
-                effect: None,
+                effect: EffRow::pure(),
                 ret: Box::new(Ty::Bool),
             }),
         };
@@ -913,11 +1048,11 @@ impl TypeEnv {
         let cmp_ty = Ty::Fun {
             param_name: None,
             param: Box::new(Ty::Var("a".to_owned())),
-            effect: None,
+            effect: EffRow::pure(),
             ret: Box::new(Ty::Fun {
                 param_name: None,
                 param: Box::new(Ty::Var("a".to_owned())),
-                effect: None,
+                effect: EffRow::pure(),
                 ret: Box::new(Ty::Int),
             }),
         };
@@ -950,7 +1085,7 @@ impl TypeEnv {
         let show_ty = Ty::Fun {
             param_name: None,
             param: Box::new(Ty::Var("a".to_owned())),
-            effect: None,
+            effect: EffRow::pure(),
             ret: Box::new(Ty::String),
         };
         let mut show_methods = BTreeMap::new();
@@ -982,7 +1117,7 @@ impl TypeEnv {
                 ty: Ty::Fun {
                     param_name: None,
                     param: Box::new(Ty::Bool),
-                    effect: None,
+                    effect: EffRow::pure(),
                     ret: Box::new(Ty::Bool),
                 },
             },
@@ -1032,6 +1167,7 @@ impl TypeEnv {
     fn export_public_into(&self, target: &mut TypeEnv, module: &Module) {
         let mut pub_types = BTreeSet::new();
         let mut pub_classes = BTreeSet::new();
+        let mut pub_effects = BTreeSet::new();
         let mut pub_sigs = BTreeSet::new();
 
         for decl in &module.decls {
@@ -1044,6 +1180,9 @@ impl TypeEnv {
                 }
                 Decl::Class { vis, name, .. } if *vis != VisibilitySpec::Private => {
                     pub_classes.insert(name.clone());
+                }
+                Decl::Effect { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                    pub_effects.insert(name.clone());
                 }
                 Decl::TypeSig { vis, name, .. } if *vis != VisibilitySpec::Private => {
                     pub_sigs.insert(name.clone());
@@ -1073,6 +1212,11 @@ impl TypeEnv {
                         target.top_sigs.insert(mname.clone(), sig.clone());
                     }
                 }
+            }
+        }
+        for eff_name in &pub_effects {
+            if let Some(einfo) = self.effects.get(eff_name) {
+                target.effects.insert(eff_name.clone(), einfo.clone());
             }
         }
         for sname in &pub_sigs {
@@ -1271,7 +1415,16 @@ impl KindChecker {
                 }
                 Some(Kind::Star)
             }
-            TypeExpr::Fun { param, ret, .. } => {
+            TypeExpr::EffectAnnotated { effect, ty } => {
+                self.check_effect_row_expr(file, source, effect, env, var_kinds, bag);
+                self.infer_type_expr_kind(file, source, &ty.node, ty.span, env, var_kinds, bag)
+            }
+            TypeExpr::Fun {
+                param, effect, ret, ..
+            } => {
+                if let Some(row) = effect {
+                    self.check_effect_row_expr(file, source, row, env, var_kinds, bag);
+                }
                 if let Some(pk) = self.infer_type_expr_kind(
                     file,
                     source,
@@ -1303,9 +1456,12 @@ impl KindChecker {
             TypeExpr::DepFun {
                 param_name,
                 param,
+                effect,
                 ret,
-                ..
             } => {
+                if let Some(row) = effect {
+                    self.check_effect_row_expr(file, source, row, env, var_kinds, bag);
+                }
                 if let Some(pk) = self.infer_type_expr_kind(
                     file,
                     source,
@@ -1427,6 +1583,99 @@ impl KindChecker {
             }
         }
     }
+
+    fn check_effect_row_expr(
+        &mut self,
+        file: &str,
+        source: &str,
+        row: &EffectRowExpr,
+        env: &TypeEnv,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+    ) {
+        for bare in &row.bare_vars {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E04009"),
+                span_for(file, source, bare.span),
+                format!(
+                    "bare effect row variable `<{}>` is not allowed; use `<|{}>`",
+                    bare.node, bare.node
+                ),
+            ));
+        }
+
+        let mut seen = Vec::new();
+        for eff_expr in &row.effects {
+            let (head_name, args) = split_type_expr_head_args(&eff_expr.node);
+            if let Some(eff_name) = head_name {
+                if let Some(einfo) = env.effects.get(eff_name) {
+                    if args.len() != einfo.params.len() {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02110"),
+                            span_for(file, source, eff_expr.span),
+                            format!(
+                                "effect `{eff_name}` expects {} type arguments, found {}",
+                                einfo.params.len(),
+                                args.len()
+                            ),
+                        ));
+                    } else {
+                        for (arg, (_, expected_k)) in args.iter().zip(einfo.params.iter()) {
+                            if let Some(actual_k) = self.infer_type_expr_kind(
+                                file, source, &arg.node, arg.span, env, var_kinds, bag,
+                            ) && let Err((a, b)) = self.unify(&actual_k, expected_k)
+                            {
+                                bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02110"),
+                                    span_for(file, source, arg.span),
+                                    format!(
+                                        "kind mismatch for effect `{eff_name}` argument: expected `{b}`, found `{a}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04002"),
+                        span_for(file, source, eff_expr.span),
+                        format!("unknown effect `{eff_name}`"),
+                    ));
+                }
+            } else {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04002"),
+                    span_for(file, source, eff_expr.span),
+                    "expected named effect constructor in effect row",
+                ));
+            }
+
+            let lowered = lower_type_expr(&eff_expr.node, env);
+            if seen.contains(&lowered) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04003"),
+                    span_for(file, source, eff_expr.span),
+                    format!("duplicate effect `{lowered}` in effect row"),
+                ));
+            } else {
+                seen.push(lowered);
+            }
+        }
+    }
+}
+
+fn split_type_expr_head_args(mut ty: &TypeExpr) -> (Option<&str>, Vec<&Spanned<TypeExpr>>) {
+    let mut args = Vec::new();
+    while let TypeExpr::App(f, a) = ty {
+        args.push(a.as_ref());
+        ty = &f.node;
+    }
+    args.reverse();
+    match ty {
+        TypeExpr::Con(name) => (Some(name.as_str()), args),
+        TypeExpr::Unit => (Some("Unit"), args),
+        _ => (None, args),
+    }
 }
 
 fn value_kind_of_type(ty: &TypeExpr) -> Option<Kind> {
@@ -1530,6 +1779,19 @@ fn expr_to_pred(expr: &Expr) -> Pred {
     }
 }
 
+fn lower_effect_row(row: &EffectRowExpr, env: &TypeEnv) -> EffRow {
+    let effects = row
+        .effects
+        .iter()
+        .map(|e| lower_type_expr(&e.node, env))
+        .collect();
+    let tail = match &row.tail {
+        Some(v) => RowTail::Var(v.node.clone()),
+        None => RowTail::Closed,
+    };
+    EffRow { effects, tail }
+}
+
 fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
     match ty {
         TypeExpr::Unit => Ty::Unit,
@@ -1537,6 +1799,15 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
         TypeExpr::Lazy(inner) => Ty::Lazy(Box::new(lower_type_expr(&inner.node, env))),
         TypeExpr::Tuple(xs) => {
             Ty::Tuple(xs.iter().map(|x| lower_type_expr(&x.node, env)).collect())
+        }
+        TypeExpr::EffectAnnotated { effect, ty } => {
+            let eff = lower_effect_row(effect, env);
+            let inner = lower_type_expr(&ty.node, env);
+            if eff.is_pure() {
+                inner
+            } else {
+                Ty::Eff(eff, Box::new(inner))
+            }
         }
         TypeExpr::Fun { param, effect, ret } => {
             let p_ty = lower_type_expr(&param.node, env);
@@ -1547,7 +1818,9 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
             Ty::Fun {
                 param_name: p_name,
                 param: Box::new(p_ty),
-                effect: effect.clone(),
+                effect: effect
+                    .as_ref()
+                    .map_or_else(EffRow::pure, |r| lower_effect_row(r, env)),
                 ret: Box::new(lower_type_expr(&ret.node, env)),
             }
         }
@@ -1559,7 +1832,9 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
         } => Ty::Fun {
             param_name: Some(param_name.clone()),
             param: Box::new(lower_type_expr(&param.node, env)),
-            effect: effect.clone(),
+            effect: effect
+                .as_ref()
+                .map_or_else(EffRow::pure, |r| lower_effect_row(r, env)),
             ret: Box::new(lower_type_expr(&ret.node, env)),
         },
         TypeExpr::Constrained { ty, .. } => lower_type_expr(&ty.node, env),
@@ -1660,12 +1935,44 @@ fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
     }
 }
 
-fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
+fn subst_row_ty(
+    row: &EffRow,
+    map: &BTreeMap<String, Ty>,
+    row_map: &BTreeMap<String, EffRow>,
+) -> EffRow {
+    let mut effects: Vec<Ty> = row.effects.iter().map(|e| subst_ty(e, map)).collect();
+    let tail = match &row.tail {
+        RowTail::Var(v) => {
+            if let Some(rep) = row_map.get(v) {
+                for e in &rep.effects {
+                    if !effects.contains(e) {
+                        effects.push(e.clone());
+                    }
+                }
+                rep.tail.clone()
+            } else {
+                RowTail::Var(v.clone())
+            }
+        }
+        other => other.clone(),
+    };
+    EffRow { effects, tail }
+}
+
+fn subst_ty_with_rows(
+    ty: &Ty,
+    map: &BTreeMap<String, Ty>,
+    row_map: &BTreeMap<String, EffRow>,
+) -> Ty {
     match ty {
         Ty::Var(v) => map.get(v).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::List(a) => Ty::List(Box::new(subst_ty(a, map))),
-        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_ty(a, map))),
-        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_ty(x, map)).collect()),
+        Ty::List(a) => Ty::List(Box::new(subst_ty_with_rows(a, map, row_map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_ty_with_rows(a, map, row_map))),
+        Ty::Tuple(xs) => Ty::Tuple(
+            xs.iter()
+                .map(|x| subst_ty_with_rows(x, map, row_map))
+                .collect(),
+        ),
         Ty::Fun {
             param_name,
             param,
@@ -1673,12 +1980,19 @@ fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
             ret,
         } => Ty::Fun {
             param_name: param_name.clone(),
-            param: Box::new(subst_ty(param, map)),
-            effect: effect.clone(),
-            ret: Box::new(subst_ty(ret, map)),
+            param: Box::new(subst_ty_with_rows(param, map, row_map)),
+            effect: subst_row_ty(effect, map, row_map),
+            ret: Box::new(subst_ty_with_rows(ret, map, row_map)),
         },
-        Ty::Lazy(inner) => Ty::Lazy(Box::new(subst_ty(inner, map))),
-        Ty::App(f, a) => Ty::App(Box::new(subst_ty(f, map)), Box::new(subst_ty(a, map))),
+        Ty::Eff(eff, inner) => Ty::Eff(
+            subst_row_ty(eff, map, row_map),
+            Box::new(subst_ty_with_rows(inner, map, row_map)),
+        ),
+        Ty::Lazy(inner) => Ty::Lazy(Box::new(subst_ty_with_rows(inner, map, row_map))),
+        Ty::App(f, a) => Ty::App(
+            Box::new(subst_ty_with_rows(f, map, row_map)),
+            Box::new(subst_ty_with_rows(a, map, row_map)),
+        ),
         Ty::Refined { var, base, pred } => {
             let mut next_pred = (**pred).clone();
             for (k, v) in map {
@@ -1690,14 +2004,27 @@ fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
             }
             Ty::Refined {
                 var: var.clone(),
-                base: Box::new(subst_ty(base, map)),
+                base: Box::new(subst_ty_with_rows(base, map, row_map)),
                 pred: Box::new(next_pred),
             }
         }
-        Ty::Arith(op, l, r) => {
-            Ty::Arith(*op, Box::new(subst_ty(l, map)), Box::new(subst_ty(r, map)))
-        }
+        Ty::Arith(op, l, r) => Ty::Arith(
+            *op,
+            Box::new(subst_ty_with_rows(l, map, row_map)),
+            Box::new(subst_ty_with_rows(r, map, row_map)),
+        ),
         other => other.clone(),
+    }
+}
+
+fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
+    subst_ty_with_rows(ty, map, &BTreeMap::new())
+}
+
+fn subst_skolem_row(row: &EffRow, map: &BTreeMap<usize, Ty>) -> EffRow {
+    EffRow {
+        effects: row.effects.iter().map(|e| subst_skolem(e, map)).collect(),
+        tail: row.tail.clone(),
     }
 }
 
@@ -1715,9 +2042,13 @@ fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
         } => Ty::Fun {
             param_name: param_name.clone(),
             param: Box::new(subst_skolem(param, map)),
-            effect: effect.clone(),
+            effect: subst_skolem_row(effect, map),
             ret: Box::new(subst_skolem(ret, map)),
         },
+        Ty::Eff(eff, inner) => Ty::Eff(
+            subst_skolem_row(eff, map),
+            Box::new(subst_skolem(inner, map)),
+        ),
         Ty::Lazy(inner) => Ty::Lazy(Box::new(subst_skolem(inner, map))),
         Ty::App(f, a) => Ty::App(
             Box::new(subst_skolem(f, map)),
@@ -1751,10 +2082,13 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
         Ty::Fun {
             param_name,
             param,
+            effect,
             ret,
-            ..
         } => {
             collect_free_vars(param, out);
+            for e in &effect.effects {
+                collect_free_vars(e, out);
+            }
             let mut inner = BTreeSet::new();
             collect_free_vars(ret, &mut inner);
             if let Some(p) = param_name {
@@ -1762,11 +2096,49 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             }
             out.extend(inner);
         }
+        Ty::Eff(eff, inner) => {
+            for e in &eff.effects {
+                collect_free_vars(e, out);
+            }
+            collect_free_vars(inner, out);
+        }
         Ty::App(f, a) | Ty::Arith(_, f, a) => {
             collect_free_vars(f, out);
             collect_free_vars(a, out);
         }
         Ty::Refined { base, .. } => collect_free_vars(base, out),
+        _ => {}
+    }
+}
+
+fn collect_free_row_vars(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => collect_free_row_vars(a, out),
+        Ty::Tuple(xs) => {
+            for x in xs {
+                collect_free_row_vars(x, out);
+            }
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            collect_free_row_vars(param, out);
+            if let RowTail::Var(v) = &effect.tail {
+                out.insert(v.clone());
+            }
+            collect_free_row_vars(ret, out);
+        }
+        Ty::Eff(eff, inner) => {
+            if let RowTail::Var(v) = &eff.tail {
+                out.insert(v.clone());
+            }
+            collect_free_row_vars(inner, out);
+        }
+        Ty::App(f, a) | Ty::Arith(_, f, a) => {
+            collect_free_row_vars(f, out);
+            collect_free_row_vars(a, out);
+        }
+        Ty::Refined { base, .. } => collect_free_row_vars(base, out),
         _ => {}
     }
 }
@@ -1795,11 +2167,13 @@ struct TypeEngine<'a> {
     env: &'a TypeEnv,
     bag: &'a mut DiagnosticBag,
     metas: Vec<Option<Ty>>,
+    row_metas: Vec<Option<EffRow>>,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
     pending_indices: Vec<PendingIndexObligation>,
     numeric_metas: BTreeSet<usize>,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
+    resume_ty: Option<Ty>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -1810,11 +2184,13 @@ impl<'a> TypeEngine<'a> {
             env,
             bag,
             metas: Vec::new(),
+            row_metas: Vec::new(),
             next_skolem: 1,
             pending_classes: Vec::new(),
             pending_indices: Vec::new(),
             numeric_metas: BTreeSet::new(),
             case_scrutinees: BTreeMap::new(),
+            resume_ty: None,
         }
     }
 
@@ -1824,10 +2200,69 @@ impl<'a> TypeEngine<'a> {
         Ty::Meta(id)
     }
 
+    fn fresh_row_tail_meta(&mut self) -> RowTail {
+        let id = self.row_metas.len();
+        self.row_metas.push(None);
+        RowTail::Meta(id)
+    }
+
+    fn fresh_row_meta(&mut self) -> EffRow {
+        EffRow {
+            effects: Vec::new(),
+            tail: self.fresh_row_tail_meta(),
+        }
+    }
+
     fn fresh_skolem(&mut self, name: &str) -> Ty {
         let id = self.next_skolem;
         self.next_skolem += 1;
         Ty::Skolem(id, name.to_owned())
+    }
+
+    fn fresh_row_skolem(&mut self, name: &str) -> EffRow {
+        let id = self.next_skolem;
+        self.next_skolem += 1;
+        EffRow {
+            effects: Vec::new(),
+            tail: RowTail::Skolem(id, name.to_owned()),
+        }
+    }
+
+    fn resolve_row(&self, row: &EffRow) -> EffRow {
+        let mut effects = Vec::new();
+        let mut cur_tail = row.tail.clone();
+        for eff in &row.effects {
+            let re = self.resolve(eff);
+            if !effects.contains(&re) {
+                effects.push(re);
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let RowTail::Meta(id) = cur_tail {
+            if !visited.insert(id) {
+                break;
+            }
+            if let Some(bound) = self.row_metas.get(id).and_then(Option::as_ref) {
+                for eff in &bound.effects {
+                    let re = self.resolve(eff);
+                    if !effects.contains(&re) {
+                        effects.push(re);
+                    }
+                }
+                cur_tail = bound.tail.clone();
+            } else {
+                break;
+            }
+        }
+        EffRow {
+            effects,
+            tail: cur_tail,
+        }
+    }
+
+    fn row_occurs(&self, id: usize, row: &EffRow) -> bool {
+        let r = self.resolve_row(row);
+        matches!(r.tail, RowTail::Meta(other) if other == id)
     }
 
     fn resolve(&self, ty: &Ty) -> Ty {
@@ -1847,9 +2282,10 @@ impl<'a> TypeEngine<'a> {
             } => Ty::Fun {
                 param_name: param_name.clone(),
                 param: Box::new(self.resolve(param)),
-                effect: effect.clone(),
+                effect: self.resolve_row(effect),
                 ret: Box::new(self.resolve(ret)),
             },
+            Ty::Eff(eff, inner) => Ty::Eff(self.resolve_row(eff), Box::new(self.resolve(inner))),
             Ty::Lazy(inner) => Ty::Lazy(Box::new(self.resolve(inner))),
             Ty::App(f, a) => {
                 let rf = self.resolve(f);
@@ -1881,7 +2317,16 @@ impl<'a> TypeEngine<'a> {
             Ty::Meta(other) => id == other,
             Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.occurs(id, &a),
             Ty::Tuple(xs) => xs.iter().any(|x| self.occurs(id, x)),
-            Ty::Fun { param, ret, .. } => self.occurs(id, &param) || self.occurs(id, &ret),
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
+                self.occurs(id, &param)
+                    || effect.effects.iter().any(|e| self.occurs(id, e))
+                    || self.occurs(id, &ret)
+            }
+            Ty::Eff(eff, inner) => {
+                eff.effects.iter().any(|e| self.occurs(id, e)) || self.occurs(id, &inner)
+            }
             Ty::App(f, a) | Ty::Arith(_, f, a) => self.occurs(id, &f) || self.occurs(id, &a),
             Ty::Refined { base, .. } => self.occurs(id, &base),
             _ => false,
@@ -1896,9 +2341,15 @@ impl<'a> TypeEngine<'a> {
                 collect_free_vars(a, &mut vars);
             }
         }
+        let mut row_vars = BTreeSet::new();
+        collect_free_row_vars(&scheme.ty, &mut row_vars);
         let mut map = BTreeMap::new();
         for v in vars {
             map.insert(v, self.fresh_meta());
+        }
+        let mut row_map = BTreeMap::new();
+        for rv in row_vars {
+            row_map.insert(rv, self.fresh_row_meta());
         }
         for c in &scheme.constraints {
             self.pending_classes.push(PendingClassObligation {
@@ -1909,7 +2360,7 @@ impl<'a> TypeEngine<'a> {
                 span,
             });
         }
-        subst_ty(&scheme.ty, &map)
+        subst_ty_with_rows(&scheme.ty, &map, &row_map)
     }
 
     fn rigidify_scheme(
@@ -1923,10 +2374,17 @@ impl<'a> TypeEngine<'a> {
                 collect_free_vars(a, &mut vars);
             }
         }
+        let mut row_vars = BTreeSet::new();
+        collect_free_row_vars(&scheme.ty, &mut row_vars);
         let mut map = BTreeMap::new();
         for v in vars {
             let sk = self.fresh_skolem(&v);
             map.insert(v, sk);
+        }
+        let mut row_map = BTreeMap::new();
+        for rv in row_vars {
+            let sk = self.fresh_row_skolem(&rv);
+            row_map.insert(rv, sk);
         }
         let assumed = scheme
             .constraints
@@ -1936,7 +2394,7 @@ impl<'a> TypeEngine<'a> {
                 args: c.args.iter().map(|a| subst_ty(a, &map)).collect(),
             })
             .collect();
-        (assumed, subst_ty(&scheme.ty, &map), map)
+        (assumed, subst_ty_with_rows(&scheme.ty, &map, &row_map), map)
     }
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
@@ -1950,9 +2408,20 @@ impl<'a> TypeEngine<'a> {
                     self.collect_metas(&x, out);
                 }
             }
-            Ty::Fun { param, ret, .. } => {
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
                 self.collect_metas(&param, out);
+                for e in &effect.effects {
+                    self.collect_metas(e, out);
+                }
                 self.collect_metas(&ret, out);
+            }
+            Ty::Eff(eff, inner) => {
+                for e in &eff.effects {
+                    self.collect_metas(e, out);
+                }
+                self.collect_metas(&inner, out);
             }
             Ty::App(f, a) | Ty::Arith(_, f, a) => {
                 self.collect_metas(&f, out);
@@ -1963,17 +2432,61 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
-    fn generalize(&self, ty: &Ty, env_metas: &BTreeSet<usize>) -> Scheme {
+    fn collect_all_row_meta_ids(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
+        match self.resolve(ty) {
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_all_row_meta_ids(&a, out),
+            Ty::Tuple(xs) => {
+                for x in xs {
+                    self.collect_all_row_meta_ids(&x, out);
+                }
+            }
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
+                self.collect_all_row_meta_ids(&param, out);
+                if let RowTail::Meta(id) = effect.tail {
+                    out.insert(id);
+                }
+                self.collect_all_row_meta_ids(&ret, out);
+            }
+            Ty::Eff(eff, inner) => {
+                if let RowTail::Meta(id) = eff.tail {
+                    out.insert(id);
+                }
+                self.collect_all_row_meta_ids(&inner, out);
+            }
+            Ty::App(f, a) | Ty::Arith(_, f, a) => {
+                self.collect_all_row_meta_ids(&f, out);
+                self.collect_all_row_meta_ids(&a, out);
+            }
+            Ty::Refined { base, .. } => self.collect_all_row_meta_ids(&base, out),
+            _ => {}
+        }
+    }
+
+    fn generalize(
+        &self,
+        ty: &Ty,
+        env_metas: &BTreeSet<usize>,
+        env_row_metas: &BTreeSet<usize>,
+    ) -> Scheme {
         let mut ty_metas = BTreeSet::new();
         self.collect_metas(ty, &mut ty_metas);
         let mut map = BTreeMap::new();
         for (idx, m) in ty_metas.difference(env_metas).enumerate() {
             map.insert(*m, Ty::Var(format!("__g{idx}")));
         }
+        let mut row_ids = BTreeSet::new();
+        self.collect_all_row_meta_ids(ty, &mut row_ids);
+        let row_map: BTreeMap<usize, RowTail> = row_ids
+            .difference(env_row_metas)
+            .enumerate()
+            .map(|(idx, id)| (*id, RowTail::Var(format!("__re{idx}"))))
+            .collect();
         let resolved = self.resolve(ty);
         Scheme {
             constraints: Vec::new(),
-            ty: replace_metas_with_vars(&resolved, &map),
+            ty: replace_metas_with_vars_and_rows(&resolved, &map, &row_map),
         }
     }
 
@@ -2055,13 +2568,20 @@ impl<'a> TypeEngine<'a> {
             }
             (
                 Ty::Fun {
-                    param: p1, ret: r1, ..
+                    param: p1,
+                    effect: ef1,
+                    ret: r1,
+                    ..
                 },
                 Ty::Fun {
-                    param: p2, ret: r2, ..
+                    param: p2,
+                    effect: ef2,
+                    ret: r2,
+                    ..
                 },
             ) => {
                 self.unify_sub(p2, p1, assumptions, local_eqs)?;
+                self.unify_row_sub(ef1, ef2, assumptions, local_eqs)?;
                 self.unify_sub(r1, r2, assumptions, local_eqs)
             }
             (Ty::Con(n1), Ty::Con(n2)) if n1 == n2 => Ok(()),
@@ -2148,13 +2668,20 @@ impl<'a> TypeEngine<'a> {
             }
             (
                 Ty::Fun {
-                    param: p1, ret: r1, ..
+                    param: p1,
+                    effect: ef1,
+                    ret: r1,
+                    ..
                 },
                 Ty::Fun {
-                    param: p2, ret: r2, ..
+                    param: p2,
+                    effect: ef2,
+                    ret: r2,
+                    ..
                 },
             ) => {
                 self.unify_exact(p1, p2, assumptions, local_eqs)?;
+                self.unify_row_exact(ef1, ef2, assumptions, local_eqs)?;
                 self.unify_exact(r1, r2, assumptions, local_eqs)
             }
             _ => {
@@ -2278,6 +2805,177 @@ impl<'a> TypeEngine<'a> {
                     format!("dependent index mismatch: expected `{expected}`, found `{found}`"),
                 ));
             }
+            TypeErrKind::EffectMismatch(pair) => {
+                let (found, expected) = *pair;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04001"),
+                    span_for(self.file, self.source, span),
+                    format!("unhandled algebraic effect: expected `{expected}`, found `{found}`"),
+                ));
+            }
+        }
+    }
+
+    fn unify_row_sub(
+        &mut self,
+        actual: &EffRow,
+        expected: &EffRow,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        let a = self.resolve_row(actual);
+        let e = self.resolve_row(expected);
+
+        if a.is_pure() {
+            return Ok(());
+        }
+        if a == e {
+            return Ok(());
+        }
+
+        let mut missing_from_e = Vec::new();
+        for ae in &a.effects {
+            let ae_head = head_con_name(ae);
+            let mut matched = false;
+            for ee in &e.effects {
+                if ae_head.is_some()
+                    && ae_head == head_con_name(ee)
+                    && self.unify_exact(ae, ee, assumptions, local_eqs).is_ok()
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                missing_from_e.push(ae.clone());
+            }
+        }
+
+        if !missing_from_e.is_empty() {
+            if let RowTail::Meta(e_id) = e.tail {
+                let tail = self.fresh_row_tail_meta();
+                self.row_metas[e_id] = Some(EffRow {
+                    effects: missing_from_e,
+                    tail,
+                });
+            } else {
+                return Err(TypeErrKind::effect_mismatch(a, e));
+            }
+        }
+
+        let e2 = self.resolve_row(&e);
+        match (&a.tail, &e2.tail) {
+            (RowTail::Closed, _) => Ok(()),
+            (RowTail::Meta(id1), RowTail::Meta(id2)) if id1 == id2 => Ok(()),
+            (RowTail::Meta(id), RowTail::Closed) => {
+                self.row_metas[*id] = Some(EffRow::pure());
+                Ok(())
+            }
+            (RowTail::Meta(_), RowTail::Skolem(_, _) | RowTail::Var(_)) => Ok(()),
+            (RowTail::Meta(id1), RowTail::Meta(_)) => {
+                if !self.row_occurs(*id1, &e2) {
+                    self.row_metas[*id1] = Some(EffRow {
+                        effects: Vec::new(),
+                        tail: e2.tail.clone(),
+                    });
+                }
+                Ok(())
+            }
+            (RowTail::Skolem(s1, _), RowTail::Skolem(s2, _)) if s1 == s2 => Ok(()),
+            (RowTail::Var(v1), RowTail::Var(v2)) if v1 == v2 => Ok(()),
+            (_, RowTail::Meta(e_id)) => {
+                let tail_row = EffRow {
+                    effects: Vec::new(),
+                    tail: a.tail.clone(),
+                };
+                if !self.row_occurs(*e_id, &tail_row) {
+                    self.row_metas[*e_id] = Some(tail_row);
+                    Ok(())
+                } else {
+                    Err(TypeErrKind::effect_mismatch(a, e2))
+                }
+            }
+            _ => Err(TypeErrKind::effect_mismatch(a, e2)),
+        }
+    }
+
+    fn unify_row_exact(
+        &mut self,
+        r1: &EffRow,
+        r2: &EffRow,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        let a = self.resolve_row(r1);
+        let b = self.resolve_row(r2);
+        if a == b {
+            return Ok(());
+        }
+        let mut only_a = Vec::new();
+        let mut matched_b = vec![false; b.effects.len()];
+        for ae in &a.effects {
+            let ae_head = head_con_name(ae);
+            let mut found = false;
+            for (bi, be) in b.effects.iter().enumerate() {
+                if !matched_b[bi]
+                    && ae_head.is_some()
+                    && ae_head == head_con_name(be)
+                    && self.unify_exact(ae, be, assumptions, local_eqs).is_ok()
+                {
+                    matched_b[bi] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                only_a.push(ae.clone());
+            }
+        }
+        let only_b: Vec<Ty> = b
+            .effects
+            .iter()
+            .zip(matched_b.iter())
+            .filter_map(|(be, m)| (!*m).then_some(be.clone()))
+            .collect();
+
+        if !only_a.is_empty() {
+            let RowTail::Meta(b_id) = b.tail else {
+                return Err(TypeErrKind::effect_mismatch(a, b));
+            };
+            let tail = self.fresh_row_tail_meta();
+            self.row_metas[b_id] = Some(EffRow {
+                effects: only_a,
+                tail,
+            });
+        }
+        if !only_b.is_empty() {
+            let RowTail::Meta(a_id) = a.tail else {
+                return Err(TypeErrKind::effect_mismatch(a, b));
+            };
+            let tail = self.fresh_row_tail_meta();
+            self.row_metas[a_id] = Some(EffRow {
+                effects: only_b,
+                tail,
+            });
+        }
+
+        let a2 = self.resolve_row(&a);
+        let b2 = self.resolve_row(&b);
+        match (&a2.tail, &b2.tail) {
+            (t1, t2) if t1 == t2 => Ok(()),
+            (RowTail::Meta(id), other) | (other, RowTail::Meta(id)) => {
+                let row = EffRow {
+                    effects: Vec::new(),
+                    tail: other.clone(),
+                };
+                if !self.row_occurs(*id, &row) {
+                    self.row_metas[*id] = Some(row);
+                    Ok(())
+                } else {
+                    Err(TypeErrKind::effect_mismatch(a2, b2))
+                }
+            }
+            _ => Err(TypeErrKind::effect_mismatch(a2, b2)),
         }
     }
 
@@ -2291,12 +2989,20 @@ impl<'a> TypeEngine<'a> {
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
     ) -> Ty {
         let exp = subst_skolem(&self.resolve(expected), local_eqs);
         match expr {
             Expr::Assume { cond, body } => {
-                let cond_ty =
-                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                let cond_ty = self.infer_expr(
+                    &cond.node,
+                    cond.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 if let Err(err) = self.unify_sub(&cond_ty, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
@@ -2310,6 +3016,7 @@ impl<'a> TypeEngine<'a> {
                     &next_assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 )
             }
             Expr::Ternary {
@@ -2317,8 +3024,15 @@ impl<'a> TypeEngine<'a> {
                 then_br,
                 else_br,
             } => {
-                let cond_ty =
-                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                let cond_ty = self.infer_expr(
+                    &cond.node,
+                    cond.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 if let Err(err) = self.unify_sub(&cond_ty, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
@@ -2333,6 +3047,7 @@ impl<'a> TypeEngine<'a> {
                     &then_assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 let mut else_assumptions = assumptions.to_vec();
                 else_assumptions.push(p.not());
@@ -2344,6 +3059,7 @@ impl<'a> TypeEngine<'a> {
                     &else_assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 )
             }
             Expr::Case {
@@ -2357,6 +3073,7 @@ impl<'a> TypeEngine<'a> {
                     assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 let resolved_scr = subst_skolem(&self.resolve(&scr_ty), local_eqs);
                 if let Some(te) = ty_to_type_expr(&resolved_scr) {
@@ -2384,13 +3101,30 @@ impl<'a> TypeEngine<'a> {
                             &branch_assumptions,
                             &branch_eqs,
                             refs,
+                            ambient,
                         );
                     }
                 }
                 exp
             }
+            Expr::Handle {
+                body,
+                return_clauses,
+                op_clauses,
+            } => self.check_handle_expr(
+                body,
+                return_clauses,
+                op_clauses,
+                Some(&exp),
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+                ambient,
+            ),
             _ => {
-                let inferred = self.infer_expr(expr, span, scope, assumptions, local_eqs, refs);
+                let inferred =
+                    self.infer_expr(expr, span, scope, assumptions, local_eqs, refs, ambient);
                 if let Err(err) = self.unify_sub(&inferred, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
                 } else {
@@ -2410,6 +3144,7 @@ impl<'a> TypeEngine<'a> {
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
     ) -> Ty {
         match expr {
             Expr::Unit => Ty::Unit,
@@ -2421,7 +3156,16 @@ impl<'a> TypeEngine<'a> {
             Expr::Var(name) => {
                 refs.insert(name.clone());
                 if let Some(scheme) = scope.get(name) {
-                    self.instantiate_scheme(scheme, span)
+                    let inst = self.instantiate_scheme(scheme, span);
+                    if let Ty::Eff(eff, inner) = inst {
+                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(span, err);
+                        }
+                        *inner
+                    } else {
+                        inst
+                    }
                 } else {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
@@ -2467,14 +3211,32 @@ impl<'a> TypeEngine<'a> {
             Expr::Tuple(elems) => {
                 let ts = elems
                     .iter()
-                    .map(|e| self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs))
+                    .map(|e| {
+                        self.infer_expr(
+                            &e.node,
+                            e.span,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                            ambient,
+                        )
+                    })
                     .collect();
                 Ty::Tuple(ts)
             }
             Expr::List(elems) => {
                 let mut elem_ty: Option<Ty> = None;
                 for e in elems {
-                    let et = self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs);
+                    let et = self.infer_expr(
+                        &e.node,
+                        e.span,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
                     elem_ty = Some(match elem_ty {
                         None => et,
                         Some(prev) => match self.join_tys(&prev, &et, assumptions, local_eqs) {
@@ -2532,6 +3294,7 @@ impl<'a> TypeEngine<'a> {
                             assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         );
                     } else {
                         let _ = self.infer_expr(
@@ -2541,6 +3304,7 @@ impl<'a> TypeEngine<'a> {
                             assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         );
                         self.bag.push(Diagnostic::error(
                             DiagnosticCode::from_static("E02108"),
@@ -2568,6 +3332,7 @@ impl<'a> TypeEngine<'a> {
                     assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 let resolved = self.resolve(&target_ty);
                 if let Some(tname) = head_con_name(&resolved) {
@@ -2589,8 +3354,15 @@ impl<'a> TypeEngine<'a> {
                 self.fresh_meta()
             }
             Expr::Neg(inner) => {
-                let inner_ty =
-                    self.infer_expr(&inner.node, inner.span, scope, assumptions, local_eqs, refs);
+                let inner_ty = self.infer_expr(
+                    &inner.node,
+                    inner.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 let resolved = subst_skolem(&self.resolve(&inner_ty), local_eqs);
                 match resolved.numeric_tier() {
                     Some(NumericTier::Nat | NumericTier::Int) => Ty::Int,
@@ -2616,20 +3388,34 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             Expr::Lazy(inner) => {
-                let t =
-                    self.infer_expr(&inner.node, inner.span, scope, assumptions, local_eqs, refs);
+                let t = self.infer_expr(
+                    &inner.node,
+                    inner.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 Ty::Lazy(Box::new(t))
             }
             Expr::App(fun_e, arg_e) => {
-                let fty =
-                    self.infer_expr(&fun_e.node, fun_e.span, scope, assumptions, local_eqs, refs);
+                let fty = self.infer_expr(
+                    &fun_e.node,
+                    fun_e.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 let f_resolved = subst_skolem(&self.resolve(&fty), local_eqs);
                 match f_resolved.unlazy() {
                     Ty::Fun {
                         param_name,
                         param,
+                        effect,
                         ret,
-                        ..
                     } => {
                         let _ = self.check_expr(
                             &arg_e.node,
@@ -2639,7 +3425,13 @@ impl<'a> TypeEngine<'a> {
                             assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         );
+                        if let Err(err) =
+                            self.unify_row_sub(effect, ambient, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(span, err);
+                        }
                         let mut final_ret = (**ret).clone();
                         if let Some(pname) = param_name
                             && let Some(idx_ty) = expr_to_index_ty(&arg_e.node)
@@ -2658,18 +3450,25 @@ impl<'a> TypeEngine<'a> {
                             assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         );
+                        let eff_meta = self.fresh_row_meta();
                         let rty = self.fresh_meta();
                         let fun_ty = Ty::Fun {
                             param_name: None,
                             param: Box::new(aty),
-                            effect: None,
+                            effect: eff_meta.clone(),
                             ret: Box::new(rty.clone()),
                         };
                         if let Err(err) =
                             self.unify_sub(&f_resolved, &fun_ty, assumptions, local_eqs)
                         {
                             self.emit_type_err(fun_e.span, err);
+                        }
+                        if let Err(err) =
+                            self.unify_row_sub(&eff_meta, ambient, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(span, err);
                         }
                         self.resolve(&rty)
                     }
@@ -2684,8 +3483,24 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             Expr::BinOp { op, lhs, rhs } => {
-                let lt = self.infer_expr(&lhs.node, lhs.span, scope, assumptions, local_eqs, refs);
-                let rt = self.infer_expr(&rhs.node, rhs.span, scope, assumptions, local_eqs, refs);
+                let lt = self.infer_expr(
+                    &lhs.node,
+                    lhs.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+                let rt = self.infer_expr(
+                    &rhs.node,
+                    rhs.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 self.check_binop(*op, &lt, &rt, span, assumptions, local_eqs)
             }
             Expr::Ternary {
@@ -2693,8 +3508,15 @@ impl<'a> TypeEngine<'a> {
                 then_br,
                 else_br,
             } => {
-                let ct =
-                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                let ct = self.infer_expr(
+                    &cond.node,
+                    cond.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 if let Err(err) = self.unify_sub(&ct, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
@@ -2708,6 +3530,7 @@ impl<'a> TypeEngine<'a> {
                     &t_assump,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 let mut e_assump = assumptions.to_vec();
                 e_assump.push(p.not());
@@ -2718,6 +3541,7 @@ impl<'a> TypeEngine<'a> {
                     &e_assump,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 match self.join_tys(&tt, &et, assumptions, local_eqs) {
                     Some(j) => j,
@@ -2742,6 +3566,7 @@ impl<'a> TypeEngine<'a> {
                     assumptions,
                     local_eqs,
                     refs,
+                    ambient,
                 );
                 let resolved_scr = subst_skolem(&self.resolve(&scr_ty), local_eqs);
                 if let Some(te) = ty_to_type_expr(&resolved_scr) {
@@ -2771,6 +3596,7 @@ impl<'a> TypeEngine<'a> {
                         &branch_assumptions,
                         &branch_eqs,
                         refs,
+                        ambient,
                     ) {
                         acc = Some(match acc {
                             None => bt,
@@ -2783,16 +3609,389 @@ impl<'a> TypeEngine<'a> {
                 acc.unwrap_or_else(|| self.fresh_meta())
             }
             Expr::Assume { cond, body } => {
-                let ct =
-                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                let ct = self.infer_expr(
+                    &cond.node,
+                    cond.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
                 if let Err(err) = self.unify_sub(&ct, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
                 let mut next = assumptions.to_vec();
                 next.push(expr_to_pred(&cond.node));
-                self.infer_expr(&body.node, body.span, scope, &next, local_eqs, refs)
+                self.infer_expr(
+                    &body.node, body.span, scope, &next, local_eqs, refs, ambient,
+                )
+            }
+            Expr::Perform { effect, op, args } => self.infer_perform_expr(
+                effect.as_deref(),
+                op,
+                args,
+                span,
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+                ambient,
+            ),
+            Expr::Handle {
+                body,
+                return_clauses,
+                op_clauses,
+            } => self.check_handle_expr(
+                body,
+                return_clauses,
+                op_clauses,
+                None,
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+                ambient,
+            ),
+            Expr::Resume => {
+                if let Some(rty) = self.resume_ty.clone() {
+                    rty
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04007"),
+                        span_for(self.file, self.source, span),
+                        "`resume` can only be used inside an effect handler operation clause",
+                    ));
+                    self.fresh_meta()
+                }
             }
         }
+    }
+
+    fn resolve_effect_op(
+        &mut self,
+        effect: Option<&str>,
+        op: &str,
+        span: ByteRange,
+    ) -> Option<(String, EffectOpInfo)> {
+        if let Some(eff_name) = effect {
+            let Some(einfo) = self.env.effects.get(eff_name) else {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04002"),
+                    span_for(self.file, self.source, span),
+                    format!("unknown effect `{eff_name}`"),
+                ));
+                return None;
+            };
+            let Some(op_info) = einfo.ops.get(op) else {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04002"),
+                    span_for(self.file, self.source, span),
+                    format!("effect `{eff_name}` has no operation `{op}`"),
+                ));
+                return None;
+            };
+            Some((eff_name.to_owned(), op_info.clone()))
+        } else {
+            let mut matches = Vec::new();
+            for (eff_name, einfo) in &self.env.effects {
+                if let Some(op_info) = einfo.ops.get(op) {
+                    matches.push((eff_name.clone(), op_info.clone()));
+                }
+            }
+            match matches.len() {
+                0 => {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04002"),
+                        span_for(self.file, self.source, span),
+                        format!("unknown effect operation `{op}`"),
+                    ));
+                    None
+                }
+                1 => matches.into_iter().next(),
+                _ => {
+                    let names: Vec<String> = matches.into_iter().map(|(n, _)| n).collect();
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04008"),
+                        span_for(self.file, self.source, span),
+                        format!(
+                            "ambiguous effect operation `{op}` (candidates: {}); qualify with `Effect.{op}`",
+                            names.join(", ")
+                        ),
+                    ));
+                    None
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_perform_expr(
+        &mut self,
+        effect: Option<&str>,
+        op: &str,
+        args: &[Spanned<Expr>],
+        span: ByteRange,
+        scope: &BTreeMap<String, Scheme>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
+    ) -> Ty {
+        let Some((eff_name, op_info)) = self.resolve_effect_op(effect, op, span) else {
+            for arg in args {
+                let _ = self.infer_expr(
+                    &arg.node,
+                    arg.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+            }
+            return self.fresh_meta();
+        };
+
+        let mut map = BTreeMap::new();
+        let mut eff_param_tys = Vec::with_capacity(op_info.effect_params.len());
+        for p in &op_info.effect_params {
+            let m = self.fresh_meta();
+            map.insert(p.clone(), m.clone());
+            eff_param_tys.push(m);
+        }
+        for ev in &op_info.extra_vars {
+            map.entry(ev.clone()).or_insert_with(|| self.fresh_meta());
+        }
+
+        if args.len() != op_info.arg_tys.len() {
+            self.bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02105"),
+                span_for(self.file, self.source, span),
+                format!(
+                    "operation `{eff_name}.{op}` expects {} argument(s), found {}",
+                    op_info.arg_tys.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(exp_ty) = op_info.arg_tys.get(idx) {
+                let inst_arg = subst_ty(exp_ty, &map);
+                let _ = self.check_expr(
+                    &arg.node,
+                    arg.span,
+                    &inst_arg,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+            } else {
+                let _ = self.infer_expr(
+                    &arg.node,
+                    arg.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+            }
+        }
+
+        let eff_ty = build_app_ty(&eff_name, &eff_param_tys);
+        let needed = EffRow {
+            effects: vec![eff_ty],
+            tail: RowTail::Closed,
+        };
+        if let Err(err) = self.unify_row_sub(&needed, ambient, assumptions, local_eqs) {
+            self.emit_type_err(span, err);
+        }
+
+        self.resolve(&subst_ty(&op_info.ret_ty, &map))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_handle_expr(
+        &mut self,
+        body: &Spanned<Expr>,
+        return_clauses: &[Spanned<crate::syntax::HandleReturnClause>],
+        op_clauses: &[Spanned<crate::syntax::HandleOpClause>],
+        expected: Option<&Ty>,
+        scope: &BTreeMap<String, Scheme>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
+    ) -> Ty {
+        if return_clauses.len() > 1 {
+            for dup in &return_clauses[1..] {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04005"),
+                    span_for(self.file, self.source, dup.span),
+                    "duplicate `return` clause in `handle` block (at most one is allowed)",
+                ));
+            }
+        }
+
+        let mut handled_params: BTreeMap<String, Vec<Ty>> = BTreeMap::new();
+        let mut resolved_clauses: Vec<Option<(String, EffectOpInfo)>> =
+            Vec::with_capacity(op_clauses.len());
+
+        for oc in op_clauses {
+            let resolved = self.resolve_effect_op(oc.node.effect.as_deref(), &oc.node.op, oc.span);
+            if let Some((ref eff_name, ref op_info)) = resolved {
+                if is_protected_host_effect(eff_name) {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04006"),
+                        span_for(self.file, self.source, oc.span),
+                        format!(
+                            "cannot handle protected built-in host effect `{eff_name}` in user code"
+                        ),
+                    ));
+                }
+                handled_params.entry(eff_name.clone()).or_insert_with(|| {
+                    op_info
+                        .effect_params
+                        .iter()
+                        .map(|_| self.fresh_meta())
+                        .collect()
+                });
+            }
+            resolved_clauses.push(resolved);
+        }
+
+        let mut inner_effects: Vec<Ty> = handled_params
+            .iter()
+            .map(|(name, params)| build_app_ty(name, params))
+            .collect();
+        let resolved_ambient = self.resolve_row(ambient);
+        inner_effects.extend(resolved_ambient.effects.iter().cloned());
+        let inner_ambient = EffRow {
+            effects: inner_effects,
+            tail: resolved_ambient.tail.clone(),
+        };
+
+        let body_ty = self.infer_expr(
+            &body.node,
+            body.span,
+            scope,
+            assumptions,
+            local_eqs,
+            refs,
+            &inner_ambient,
+        );
+
+        let result_ty = expected.cloned().unwrap_or_else(|| self.fresh_meta());
+        let saved_resume = self.resume_ty.take();
+
+        if let Some(rc) = return_clauses.first() {
+            let mut ret_scope = scope.clone();
+            let mut ret_assumptions = assumptions.to_vec();
+            let mut ret_eqs = local_eqs.clone();
+            let resolved_body = subst_skolem(&self.resolve(&body_ty), local_eqs);
+            let _ = self.bind_pattern(
+                &rc.node.pat.node,
+                rc.node.pat.span,
+                &resolved_body,
+                &mut ret_scope,
+                &mut ret_assumptions,
+                &mut ret_eqs,
+            );
+            let ret_exp = subst_skolem(&self.resolve(&result_ty), &ret_eqs);
+            let _ = self.check_expr(
+                &rc.node.body.node,
+                rc.node.body.span,
+                &ret_exp,
+                &ret_scope,
+                &ret_assumptions,
+                &ret_eqs,
+                refs,
+                ambient,
+            );
+        } else if let Err(err) = self.unify_sub(&body_ty, &result_ty, assumptions, local_eqs) {
+            self.emit_type_err(body.span, err);
+        }
+
+        for (oc, res_opt) in op_clauses.iter().zip(resolved_clauses) {
+            let Some((eff_name, op_info)) = res_opt else {
+                let _ = self.infer_expr(
+                    &oc.node.body.node,
+                    oc.node.body.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+                continue;
+            };
+            let mut map = BTreeMap::new();
+            if let Some(p_tys) = handled_params.get(&eff_name) {
+                for (pname, pty) in op_info.effect_params.iter().zip(p_tys.iter()) {
+                    map.insert(pname.clone(), pty.clone());
+                }
+            }
+            for ev in &op_info.extra_vars {
+                map.entry(ev.clone()).or_insert_with(|| self.fresh_meta());
+            }
+
+            if oc.node.params.len() != op_info.arg_tys.len() {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02105"),
+                    span_for(self.file, self.source, oc.span),
+                    format!(
+                        "handler clause for `{eff_name}.{}` expects {} argument(s), found {}",
+                        oc.node.op,
+                        op_info.arg_tys.len(),
+                        oc.node.params.len()
+                    ),
+                ));
+            }
+
+            let mut op_scope = scope.clone();
+            let mut op_assumptions = assumptions.to_vec();
+            let mut op_eqs = local_eqs.clone();
+            for (idx, pat) in oc.node.params.iter().enumerate() {
+                let pty = op_info
+                    .arg_tys
+                    .get(idx)
+                    .map_or_else(|| self.fresh_meta(), |t| subst_ty(t, &map));
+                let _ = self.bind_pattern(
+                    &pat.node,
+                    pat.span,
+                    &pty,
+                    &mut op_scope,
+                    &mut op_assumptions,
+                    &mut op_eqs,
+                );
+            }
+
+            let op_ret_ty = subst_ty(&op_info.ret_ty, &map);
+            self.resume_ty = Some(Ty::Fun {
+                param_name: None,
+                param: Box::new(op_ret_ty),
+                effect: ambient.clone(),
+                ret: Box::new(self.resolve(&result_ty)),
+            });
+            let op_exp = subst_skolem(&self.resolve(&result_ty), &op_eqs);
+            let _ = self.check_expr(
+                &oc.node.body.node,
+                oc.node.body.span,
+                &op_exp,
+                &op_scope,
+                &op_assumptions,
+                &op_eqs,
+                refs,
+                ambient,
+            );
+        }
+
+        self.resume_ty = saved_resume;
+        self.resolve(&result_ty)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2805,13 +4004,29 @@ impl<'a> TypeEngine<'a> {
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
     ) -> Option<Ty> {
         match body {
             EqBody::Simple(e) => Some(match expected {
-                Some(exp) => {
-                    self.check_expr(&e.node, e.span, exp, scope, assumptions, local_eqs, refs)
-                }
-                None => self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs),
+                Some(exp) => self.check_expr(
+                    &e.node,
+                    e.span,
+                    exp,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                ),
+                None => self.infer_expr(
+                    &e.node,
+                    e.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                ),
             }),
             EqBody::Guarded(branches) => {
                 let mut running_assumptions = assumptions.to_vec();
@@ -2827,6 +4042,7 @@ impl<'a> TypeEngine<'a> {
                                 &running_assumptions,
                                 local_eqs,
                                 refs,
+                                ambient,
                             );
                             if let Err(err) =
                                 self.unify_sub(&ct, &Ty::Bool, &running_assumptions, local_eqs)
@@ -2849,6 +4065,7 @@ impl<'a> TypeEngine<'a> {
                             &branch_assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         ),
                         None => self.infer_expr(
                             &b.node.body.node,
@@ -2857,6 +4074,7 @@ impl<'a> TypeEngine<'a> {
                             &branch_assumptions,
                             local_eqs,
                             refs,
+                            ambient,
                         ),
                     };
                     joined = Some(match joined {
@@ -3027,7 +4245,7 @@ impl<'a> TypeEngine<'a> {
             ty = Ty::Fun {
                 param_name: None,
                 param: Box::new(f),
-                effect: None,
+                effect: EffRow::pure(),
                 ret: Box::new(ty),
             };
         }
@@ -3556,6 +4774,7 @@ impl<'a> TypeEngine<'a> {
 enum TypeErrKind {
     Mismatch(Box<(Ty, Ty)>),
     IndexMismatch(Box<(Ty, Ty)>),
+    EffectMismatch(Box<(EffRow, EffRow)>),
 }
 
 impl TypeErrKind {
@@ -3566,6 +4785,18 @@ impl TypeErrKind {
     fn index_mismatch(found: Ty, expected: Ty) -> Self {
         Self::IndexMismatch(Box::new((found, expected)))
     }
+
+    fn effect_mismatch(found: EffRow, expected: EffRow) -> Self {
+        Self::EffectMismatch(Box::new((found, expected)))
+    }
+}
+
+fn build_app_ty(name: &str, args: &[Ty]) -> Ty {
+    let mut acc = Ty::Con(name.to_owned());
+    for arg in args {
+        acc = Ty::App(Box::new(acc), Box::new(arg.clone()));
+    }
+    acc
 }
 
 fn is_index_ty(ty: &Ty) -> bool {
@@ -3672,12 +4903,20 @@ fn collect_ty_args(ty: &Ty) -> Vec<Ty> {
     }
 }
 
-fn replace_metas_with_vars(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
+fn replace_metas_with_vars_and_rows(
+    ty: &Ty,
+    map: &BTreeMap<usize, Ty>,
+    row_map: &BTreeMap<usize, RowTail>,
+) -> Ty {
     match ty {
         Ty::Meta(id) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::List(a) => Ty::List(Box::new(replace_metas_with_vars(a, map))),
-        Ty::Maybe(a) => Ty::Maybe(Box::new(replace_metas_with_vars(a, map))),
-        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| replace_metas_with_vars(x, map)).collect()),
+        Ty::List(a) => Ty::List(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
+        Ty::Tuple(xs) => Ty::Tuple(
+            xs.iter()
+                .map(|x| replace_metas_with_vars_and_rows(x, map, row_map))
+                .collect(),
+        ),
         Ty::Fun {
             param_name,
             param,
@@ -3685,24 +4924,55 @@ fn replace_metas_with_vars(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
             ret,
         } => Ty::Fun {
             param_name: param_name.clone(),
-            param: Box::new(replace_metas_with_vars(param, map)),
-            effect: effect.clone(),
-            ret: Box::new(replace_metas_with_vars(ret, map)),
+            param: Box::new(replace_metas_with_vars_and_rows(param, map, row_map)),
+            effect: EffRow {
+                effects: effect
+                    .effects
+                    .iter()
+                    .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
+                    .collect(),
+                tail: match &effect.tail {
+                    RowTail::Meta(id) => row_map
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| effect.tail.clone()),
+                    other => other.clone(),
+                },
+            },
+            ret: Box::new(replace_metas_with_vars_and_rows(ret, map, row_map)),
         },
-        Ty::Lazy(inner) => Ty::Lazy(Box::new(replace_metas_with_vars(inner, map))),
+        Ty::Eff(eff, inner) => Ty::Eff(
+            EffRow {
+                effects: eff
+                    .effects
+                    .iter()
+                    .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
+                    .collect(),
+                tail: match &eff.tail {
+                    RowTail::Meta(id) => {
+                        row_map.get(id).cloned().unwrap_or_else(|| eff.tail.clone())
+                    }
+                    other => other.clone(),
+                },
+            },
+            Box::new(replace_metas_with_vars_and_rows(inner, map, row_map)),
+        ),
+        Ty::Lazy(inner) => Ty::Lazy(Box::new(replace_metas_with_vars_and_rows(
+            inner, map, row_map,
+        ))),
         Ty::App(f, a) => Ty::App(
-            Box::new(replace_metas_with_vars(f, map)),
-            Box::new(replace_metas_with_vars(a, map)),
+            Box::new(replace_metas_with_vars_and_rows(f, map, row_map)),
+            Box::new(replace_metas_with_vars_and_rows(a, map, row_map)),
         ),
         Ty::Refined { var, base, pred } => Ty::Refined {
             var: var.clone(),
-            base: Box::new(replace_metas_with_vars(base, map)),
+            base: Box::new(replace_metas_with_vars_and_rows(base, map, row_map)),
             pred: pred.clone(),
         },
         Ty::Arith(op, l, r) => Ty::Arith(
             *op,
-            Box::new(replace_metas_with_vars(l, map)),
-            Box::new(replace_metas_with_vars(r, map)),
+            Box::new(replace_metas_with_vars_and_rows(l, map, row_map)),
+            Box::new(replace_metas_with_vars_and_rows(r, map, row_map)),
         ),
         other => other.clone(),
     }
@@ -3904,6 +5174,9 @@ fn check_type_expr_golem(
         TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
             check_type_expr_golem(file, source, &param.node, param.span, bag);
             check_type_expr_golem(file, source, &ret.node, ret.span, bag);
+        }
+        TypeExpr::EffectAnnotated { ty, .. } => {
+            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
         }
         TypeExpr::Constrained { constraints, ty } => {
             for c in constraints {
@@ -4242,7 +5515,99 @@ fn check_module_with_env(
         }
     }
 
-    // 2. Collect `class` declarations
+    // 2. Collect `effect` declarations (before `class` and `TypeSig` so signatures can reference them)
+    let mut seen_local_effects = BTreeSet::new();
+    for decl in &module.decls {
+        if let Decl::Effect {
+            name, params, ops, ..
+        } = &decl.node
+        {
+            if is_protected_host_effect(name) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04006"),
+                    span_for(file, source, decl.span),
+                    format!("cannot declare or redefine protected built-in host effect `{name}`"),
+                ));
+                continue;
+            }
+            if !seen_local_effects.insert(name.clone()) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02104"),
+                    span_for(file, source, decl.span),
+                    format!("duplicate effect declaration `{name}`"),
+                ));
+                continue;
+            }
+            let param_kinds: Vec<(String, Kind)> = params
+                .iter()
+                .map(|p| {
+                    let k = match &p.kind {
+                        Some(ke) => kc.lower_kind_expr(&ke.node),
+                        None => Kind::Star,
+                    };
+                    (p.name.clone(), k)
+                })
+                .collect();
+            let eff_param_names: Vec<String> = param_kinds.iter().map(|(n, _)| n.clone()).collect();
+            let eff_param_set: BTreeSet<String> = eff_param_names.iter().cloned().collect();
+            let base_vk: BTreeMap<String, Kind> = param_kinds.iter().cloned().collect();
+            let mut op_map = BTreeMap::new();
+            for op in ops {
+                check_type_expr_golem(file, source, &op.node.ty.node, op.node.ty.span, bag);
+                let mut op_vk = base_vk.clone();
+                if let Some(ok) = kc.infer_type_expr_kind(
+                    file,
+                    source,
+                    &op.node.ty.node,
+                    op.node.ty.span,
+                    env,
+                    &mut op_vk,
+                    bag,
+                ) && let Err((a, b)) = kc.unify(&ok, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, op.node.ty.span),
+                        format!(
+                            "effect operation `{}` must have kind `{b}`, found `{a}`",
+                            op.node.name
+                        ),
+                    ));
+                }
+                let lowered_op = lower_type_expr(&op.node.ty.node, env);
+                let (arg_tys, ret_ty) = split_fun_ty(&lowered_op);
+                let mut extra_vars = BTreeSet::new();
+                for at in &arg_tys {
+                    collect_free_vars(at, &mut extra_vars);
+                }
+                collect_free_vars(&ret_ty, &mut extra_vars);
+                for ep in &eff_param_set {
+                    extra_vars.remove(ep);
+                }
+                op_map.insert(
+                    op.node.name.clone(),
+                    EffectOpInfo {
+                        effect_name: name.clone(),
+                        effect_params: eff_param_names.clone(),
+                        arg_tys,
+                        ret_ty,
+                        extra_vars,
+                    },
+                );
+            }
+            env.effects.insert(
+                name.clone(),
+                EffectInfo {
+                    name: name.clone(),
+                    params: param_kinds,
+                    is_host: false,
+                    ops: op_map,
+                },
+            );
+        }
+    }
+
+    // 2b. Collect `class` declarations
     let mut seen_local_classes = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::Class {
@@ -4572,7 +5937,7 @@ fn check_module_with_env(
     }
 
     // 5. Collect top-level `TypeSig`s and check their kinds
-    let mut top_sig_exprs: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    let mut top_sig_exprs: BTreeMap<String, (TypeExpr, ByteRange)> = BTreeMap::new();
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
             check_type_expr_golem(file, source, &ty.node, ty.span, bag);
@@ -4607,7 +5972,7 @@ fn check_module_with_env(
             } else {
                 env.top_sigs
                     .insert(name.clone(), lower_scheme(&ty.node, env));
-                top_sig_exprs.insert(name.clone(), ty.node.clone());
+                top_sig_exprs.insert(name.clone(), (ty.node.clone(), decl.span));
             }
         }
     }
@@ -4638,6 +6003,7 @@ fn check_module_with_env(
     }
 
     // 7. Check top-level equation contiguity, missing sigs, arity, `where`, and types
+    let mut fn_eq_arities: BTreeMap<String, usize> = BTreeMap::new();
     let mut finished_fns: BTreeSet<String> = BTreeSet::new();
     let mut active_fn: Option<String> = None;
     let mut idx = 0usize;
@@ -4684,6 +6050,10 @@ fn check_module_with_env(
                 }
 
                 let first_arity = group[0].0.params.len();
+                fn_eq_arities.insert(fn_name.clone(), first_arity);
+                if let Some((sig_expr, _)) = top_sig_exprs.get(&fn_name) {
+                    check_partial_app_effects(file, source, sig_expr, first_arity, bag);
+                }
                 if let Some(ref sig_scheme) = sig {
                     let max_arity = ty_fun_arity(&sig_scheme.ty);
                     if first_arity > max_arity {
@@ -4734,6 +6104,36 @@ fn check_module_with_env(
         }
     }
 
+    // 8. Verify entry point `main` does not retain unhandled non-host effects (ADR 0004 I2)
+    if let (Some(main_scheme), Some((_, main_sig_span))) =
+        (env.top_sigs.get("main"), top_sig_exprs.get("main"))
+    {
+        let main_arity = fn_eq_arities
+            .get("main")
+            .copied()
+            .unwrap_or_else(|| ty_fun_arity(&main_scheme.ty));
+        let (_, main_eff, _) = split_ty_fun_params_with_eff(&main_scheme.ty, main_arity);
+        if main_eff.tail != RowTail::Closed {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                span_for(file, source, *main_sig_span),
+                format!("unhandled polymorphic effect row `{main_eff}` in entry point `main`"),
+            ));
+        }
+        for eff in &main_eff.effects {
+            let is_host = head_con_name(eff).is_some_and(|n| is_protected_host_effect(&n));
+            if !is_host {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E04001"),
+                    span_for(file, source, *main_sig_span),
+                    format!(
+                        "unhandled effect `{eff}` in entry point `main`; handle it with `handle ... with`"
+                    ),
+                ));
+            }
+        }
+    }
+
     TypeCheckArtifacts {
         case_scrutinee_types: all_case_scrutinees,
         fn_param_refinements,
@@ -4764,6 +6164,7 @@ fn check_fun_group(
 
     // 1. Collect `where` items
     let mut where_sigs: BTreeMap<String, Scheme> = BTreeMap::new();
+    let mut where_sig_exprs: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut where_zero_arg_spans: BTreeMap<String, ByteRange> = BTreeMap::new();
     let mut where_eqs: Vec<(&FunEq, ByteRange)> = Vec::new();
     let mut kc = KindChecker::new();
@@ -4780,6 +6181,7 @@ fn check_fun_group(
                         );
                         let sc = lower_scheme(&ty.node, env);
                         where_sigs.insert(name.clone(), sc.clone());
+                        where_sig_exprs.insert(name.clone(), ty.node.clone());
                         base_scope.insert(name.clone(), sc);
                     }
                     WhereItem::Eq(weq) => {
@@ -4819,8 +6221,10 @@ fn check_fun_group(
     }
 
     let mut env_metas = BTreeSet::new();
+    let mut env_row_metas = BTreeSet::new();
     for sc in base_scope.values() {
         engine.collect_metas(&sc.ty, &mut env_metas);
+        engine.collect_all_row_meta_ids(&sc.ty, &mut env_row_metas);
     }
 
     let mut where_refs_in_where: BTreeSet<String> = BTreeSet::new();
@@ -4830,19 +6234,24 @@ fn check_fun_group(
         let expected_rigid = expected_scheme
             .as_ref()
             .map(|s| engine.rigidify_scheme(s).1);
+        if let (Some(w_sig_expr), Some((first_weq, _))) =
+            (where_sig_exprs.get(wname), weq_list.first())
+        {
+            check_partial_app_effects(file, source, w_sig_expr, first_weq.params.len(), engine.bag);
+        }
 
         for (weq, span) in weq_list {
             let mut local_scope = base_scope.clone();
             let mut local_assumptions = Vec::new();
             let mut local_eqs = BTreeMap::new();
-            let (param_tys, ret_ty) = match &expected_rigid {
+            let (param_tys, w_ambient, ret_ty) = match &expected_rigid {
                 Some(t) => {
-                    let (ps, r) = split_ty_fun_params(t, weq.params.len());
-                    (ps, Some(r))
+                    let (ps, eff, r) = split_ty_fun_params_with_eff(t, weq.params.len());
+                    (ps, eff, Some(r))
                 }
                 None => {
                     let ps: Vec<Ty> = (0..weq.params.len()).map(|_| engine.fresh_meta()).collect();
-                    (ps, None)
+                    (ps, engine.fresh_row_meta(), None)
                 }
             };
             for (idx, pat) in weq.params.iter().enumerate() {
@@ -4864,27 +6273,41 @@ fn check_fun_group(
                 &local_assumptions,
                 &local_eqs,
                 &mut refs,
+                &w_ambient,
             );
             where_refs_in_where.extend(refs);
             if let Some(bt) = body_ty
                 && expected_rigid.is_none()
             {
-                let mut fn_ty = bt;
-                for p in param_tys.iter().rev() {
-                    fn_ty = Ty::Fun {
-                        param_name: None,
-                        param: Box::new(engine.resolve(p)),
-                        effect: None,
-                        ret: Box::new(fn_ty),
-                    };
-                }
-                inferred_fn_ty = Some(match inferred_fn_ty {
-                    None => fn_ty,
-                    Some(prev) => {
-                        let _ = engine.unify_sub(&fn_ty, &prev, &local_assumptions, &local_eqs);
-                        engine.resolve(&prev)
+                let mut fn_ty = if param_tys.is_empty() {
+                    let resolved_eff = engine.resolve_row(&w_ambient);
+                    if resolved_eff.is_pure() {
+                        bt
+                    } else {
+                        Ty::Eff(resolved_eff, Box::new(bt))
                     }
-                });
+                } else {
+                    let mut acc = bt;
+                    for (idx, p) in param_tys.iter().enumerate().rev() {
+                        let arrow_eff = if idx + 1 == param_tys.len() {
+                            engine.resolve_row(&w_ambient)
+                        } else {
+                            EffRow::pure()
+                        };
+                        acc = Ty::Fun {
+                            param_name: None,
+                            param: Box::new(engine.resolve(p)),
+                            effect: arrow_eff,
+                            ret: Box::new(acc),
+                        };
+                    }
+                    acc
+                };
+                if let Some(prev) = inferred_fn_ty {
+                    let _ = engine.unify_sub(&fn_ty, &prev, &local_assumptions, &local_eqs);
+                    fn_ty = engine.resolve(&prev);
+                }
+                inferred_fn_ty = Some(fn_ty);
             }
         }
 
@@ -4892,7 +6315,14 @@ fn check_fun_group(
             if let Some(placeholder) = base_scope.get(wname).map(|s| s.ty.clone()) {
                 let _ = engine.unify_sub(&inf_ty, &placeholder, &[], &BTreeMap::new());
             }
-            let gen_scheme = engine.generalize(&inf_ty, &env_metas);
+            let gen_scheme = if weq_list.first().is_some_and(|(e, _)| e.params.is_empty()) {
+                Scheme {
+                    constraints: Vec::new(),
+                    ty: engine.resolve(&inf_ty),
+                }
+            } else {
+                engine.generalize(&inf_ty, &env_metas, &env_row_metas)
+            };
             base_scope.insert(wname.clone(), gen_scheme);
         }
     }
@@ -4904,11 +6334,11 @@ fn check_fun_group(
         let mut eq_assumptions = Vec::new();
         let mut eq_eqs = BTreeMap::new();
 
-        let (param_tys, ret_ty) = if sig.is_some() {
-            let (ps, r) = split_ty_fun_params(&rigid_sig_ty, eq.params.len());
-            (ps, Some(r))
+        let (param_tys, body_ambient, ret_ty) = if sig.is_some() {
+            let (ps, eff, r) = split_ty_fun_params_with_eff(&rigid_sig_ty, eq.params.len());
+            (ps, eff, Some(r))
         } else {
-            (Vec::new(), None)
+            (Vec::new(), EffRow::pure(), None)
         };
 
         for (idx, pat) in eq.params.iter().enumerate() {
@@ -4958,6 +6388,7 @@ fn check_fun_group(
             &eq_assumptions,
             &eq_eqs,
             &mut referenced_vars,
+            &body_ambient,
         );
     }
 
@@ -5007,23 +6438,114 @@ fn split_fun_ty(ty: &Ty) -> (Vec<Ty>, Ty) {
 
 fn ty_fun_arity(ty: &Ty) -> usize {
     match ty.unlazy() {
+        Ty::Eff(_, inner) => ty_fun_arity(inner),
         Ty::Fun { ret, .. } => 1 + ty_fun_arity(ret),
         _ => 0,
     }
 }
 
-fn split_ty_fun_params(ty: &Ty, count: usize) -> (Vec<Ty>, Ty) {
+fn split_ty_fun_params_with_eff(ty: &Ty, count: usize) -> (Vec<Ty>, EffRow, Ty) {
     let mut params = Vec::with_capacity(count);
     let mut cur = ty.unlazy().clone();
-    for _ in 0..count {
-        if let Ty::Fun { param, ret, .. } = cur {
+    let mut eff = EffRow::pure();
+    if let Ty::Eff(lead_eff, inner) = cur {
+        if count == 0 {
+            eff = lead_eff;
+        }
+        cur = *inner;
+    }
+    for idx in 0..count {
+        if let Ty::Fun {
+            param, effect, ret, ..
+        } = cur
+        {
             params.push(*param);
+            if idx + 1 == count {
+                eff = effect;
+            }
             cur = *ret;
+            if idx + 1 == count
+                && let Ty::Eff(ret_eff, inner) = cur
+            {
+                for e in ret_eff.effects {
+                    if !eff.effects.contains(&e) {
+                        eff.effects.push(e);
+                    }
+                }
+                if eff.tail == RowTail::Closed {
+                    eff.tail = ret_eff.tail;
+                }
+                cur = *inner;
+            }
         } else {
             break;
         }
     }
-    (params, cur)
+    (params, eff, cur)
+}
+
+fn check_partial_app_effects(
+    file: &str,
+    source: &str,
+    mut ty: &TypeExpr,
+    arity: usize,
+    bag: &mut DiagnosticBag,
+) {
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    if arity == 0 {
+        return;
+    }
+    if let TypeExpr::EffectAnnotated { effect, ty: inner } = ty {
+        if !effect.is_empty() {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E04004"),
+                span_for(file, source, inner.span),
+                "effect annotation is not allowed before the function's equation arguments",
+            ));
+        }
+        ty = &inner.node;
+    }
+    for idx in 0..arity {
+        match ty {
+            TypeExpr::Fun { effect, ret, .. } | TypeExpr::DepFun { effect, ret, .. } => {
+                if idx + 1 < arity
+                    && let Some(row) = effect
+                    && !row.is_empty()
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04004"),
+                        span_for(file, source, ret.span),
+                        format!(
+                            "effect annotation on partial-application arrow {} of {arity}-argument function is not allowed",
+                            idx + 1
+                        ),
+                    ));
+                }
+                ty = &ret.node;
+                if idx + 1 < arity
+                    && let TypeExpr::EffectAnnotated {
+                        effect: r,
+                        ty: inner,
+                    } = ty
+                {
+                    if !r.is_empty() {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E04004"),
+                            span_for(file, source, inner.span),
+                            format!(
+                                "effect annotation on partial-application arrow {} of {arity}-argument function is not allowed",
+                                idx + 1
+                            ),
+                        ));
+                    }
+                    ty = &inner.node;
+                }
+            }
+            _ => break,
+        }
+    }
 }
 
 fn collect_dep_param_names(ty: &Ty, count: usize) -> Vec<Option<String>> {
