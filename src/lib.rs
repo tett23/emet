@@ -11,6 +11,7 @@ pub mod numeric;
 pub mod pattern;
 pub mod peg_json;
 pub mod syntax;
+pub mod typesys;
 
 use std::io::Write;
 

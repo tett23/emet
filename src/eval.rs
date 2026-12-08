@@ -25,12 +25,23 @@ pub const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
 /// Default maximum non-tail call depth before halting with `E04101`.
 pub const DEFAULT_MAX_NON_TAIL_DEPTH: usize = 10_000;
 
+/// Runtime checking mode for `assume p in e` expressions (ADR 0003 A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssumeMode {
+    /// Evaluate `p` at runtime and halt with `E04106` if `p` evaluates to `False`.
+    #[default]
+    Check,
+    /// Trust static verification and erase the runtime `p` check.
+    Trust,
+}
+
 /// Configuration for [`eval_function`] and [`compile_and_eval`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalConfig {
     pub step_limit: u64,
     pub max_non_tail_depth: usize,
     pub record_trace: bool,
+    pub assume_mode: AssumeMode,
 }
 
 impl Default for EvalConfig {
@@ -39,6 +50,7 @@ impl Default for EvalConfig {
             step_limit: DEFAULT_STEP_LIMIT,
             max_non_tail_depth: DEFAULT_MAX_NON_TAIL_DEPTH,
             record_trace: false,
+            assume_mode: AssumeMode::Check,
         }
     }
 }
@@ -108,6 +120,16 @@ enum RuntimeVal {
         ctor_name: String,
         arity: usize,
         field_names: Option<Vec<String>>,
+        args: Vec<RuntimeVal>,
+    },
+    PartialClassMethod {
+        name: String,
+        arity: usize,
+        args: Vec<RuntimeVal>,
+    },
+    BuiltinFn {
+        name: String,
+        arity: usize,
         args: Vec<RuntimeVal>,
     },
     Thunk(Rc<RefCell<ThunkState>>),
@@ -195,11 +217,23 @@ struct CtorDef {
     ctor_name: String,
     arity: usize,
     field_names: Option<Vec<String>>,
+    type_params: Vec<String>,
+    field_types: Vec<TypeExpr>,
+}
+
+#[derive(Debug, Clone)]
+struct ClassMethodDispatch {
+    arity: usize,
+    dispatch_arg_pos: Option<usize>,
+    instances: BTreeMap<String, Rc<FnDef>>,
+    default_fn: Option<Rc<FnDef>>,
 }
 
 struct Program {
     functions: BTreeMap<String, Rc<FnDef>>,
     ctors: BTreeMap<String, CtorDef>,
+    ctor_order: BTreeMap<String, usize>,
+    class_methods: BTreeMap<String, ClassMethodDispatch>,
 }
 
 impl Program {
@@ -207,6 +241,8 @@ impl Program {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
+        let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
+        let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
 
         ctors.insert(
             "True".to_owned(),
@@ -215,6 +251,8 @@ impl Program {
                 ctor_name: "True".to_owned(),
                 arity: 0,
                 field_names: None,
+                type_params: Vec::new(),
+                field_types: Vec::new(),
             },
         );
         ctors.insert(
@@ -224,8 +262,13 @@ impl Program {
                 ctor_name: "False".to_owned(),
                 arity: 0,
                 field_names: None,
+                type_params: Vec::new(),
+                field_types: Vec::new(),
             },
         );
+        ctor_order.insert("False".to_owned(), 0);
+        ctor_order.insert("True".to_owned(), 1);
+
         ctors.insert(
             "Nothing".to_owned(),
             CtorDef {
@@ -233,6 +276,8 @@ impl Program {
                 ctor_name: "Nothing".to_owned(),
                 arity: 0,
                 field_names: None,
+                type_params: vec!["a".to_owned()],
+                field_types: Vec::new(),
             },
         );
         ctors.insert(
@@ -242,8 +287,12 @@ impl Program {
                 ctor_name: "Just".to_owned(),
                 arity: 1,
                 field_names: None,
+                type_params: vec!["a".to_owned()],
+                field_types: vec![TypeExpr::Var("a".to_owned())],
             },
         );
+        ctor_order.insert("Nothing".to_owned(), 0);
+        ctor_order.insert("Just".to_owned(), 1);
 
         let mut eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
         for decl in &module.decls {
@@ -253,15 +302,29 @@ impl Program {
                     sig_ret.insert(name.clone(), ty.node.clone());
                 }
                 Decl::Data {
-                    name, ctors: cs, ..
+                    name,
+                    params,
+                    ctors: cs,
+                    ..
                 } => {
-                    for c in cs {
-                        let (arity, field_names) = match &c.node.kind {
-                            CtorKind::Positional(args) => (args.len(), None),
+                    let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                    for (ord_idx, c) in cs.iter().enumerate() {
+                        ctor_order.insert(c.node.name.clone(), ord_idx);
+                        let (arity, field_names, field_types) = match &c.node.kind {
+                            CtorKind::Positional(args) => (
+                                args.len(),
+                                None,
+                                args.iter().map(|a| a.node.clone()).collect(),
+                            ),
                             CtorKind::Record(fields) => (
                                 fields.len(),
                                 Some(fields.iter().map(|f| f.node.name.clone()).collect()),
+                                fields.iter().map(|f| f.node.ty.node.clone()).collect(),
                             ),
+                            CtorKind::Gadt(ty) => {
+                                let ftys = extract_gadt_field_types(&ty.node);
+                                (ftys.len(), None, ftys)
+                            }
                         };
                         ctors.insert(
                             c.node.name.clone(),
@@ -270,8 +333,77 @@ impl Program {
                                 ctor_name: c.node.name.clone(),
                                 arity,
                                 field_names,
+                                type_params: pnames.clone(),
+                                field_types,
                             },
                         );
+                    }
+                }
+                Decl::Class {
+                    params,
+                    methods,
+                    defaults,
+                    ..
+                } => {
+                    let class_param_names: Vec<&str> =
+                        params.iter().map(|p| p.name.as_str()).collect();
+                    let mut def_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+                    for d in defaults {
+                        def_groups
+                            .entry(d.node.name.clone())
+                            .or_default()
+                            .push(d.node.clone());
+                    }
+                    for m in methods {
+                        let arity = count_type_arrows(&m.node.ty.node);
+                        let dispatch_arg_pos =
+                            find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
+                        let default_fn = def_groups.remove(&m.node.name).map(|eqs| {
+                            Rc::new(FnDef {
+                                name: m.node.name.clone(),
+                                arity,
+                                lazy_params: vec![false; arity],
+                                return_type: None,
+                                equations: eqs,
+                                captured_env: None,
+                            })
+                        });
+                        class_methods.insert(
+                            m.node.name.clone(),
+                            ClassMethodDispatch {
+                                arity,
+                                dispatch_arg_pos,
+                                instances: BTreeMap::new(),
+                                default_fn,
+                            },
+                        );
+                    }
+                }
+                Decl::Instance { args, methods, .. } => {
+                    let head_name = args
+                        .first()
+                        .and_then(|a| type_expr_head_name(&a.node))
+                        .unwrap_or_default();
+                    let mut inst_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+                    for m in methods {
+                        inst_groups
+                            .entry(m.node.name.clone())
+                            .or_default()
+                            .push(m.node.clone());
+                    }
+                    for (mname, eqs) in inst_groups {
+                        let arity = eqs.first().map_or(0, |e| e.params.len());
+                        let fn_def = Rc::new(FnDef {
+                            name: format!("{mname}@{head_name}"),
+                            arity,
+                            lazy_params: vec![false; arity],
+                            return_type: None,
+                            equations: eqs,
+                            captured_env: None,
+                        });
+                        if let Some(disp) = class_methods.get_mut(&mname) {
+                            disp.instances.insert(head_name.clone(), fn_def);
+                        }
                     }
                 }
                 Decl::FunEq(eq) => {
@@ -310,7 +442,12 @@ impl Program {
             );
         }
 
-        Self { functions, ctors }
+        Self {
+            functions,
+            ctors,
+            ctor_order,
+            class_methods,
+        }
     }
 
     fn top_env(&self) -> Env {
@@ -330,37 +467,190 @@ impl Program {
     }
 }
 
-fn extract_sig_laziness(ty: &TypeExpr) -> Vec<bool> {
+fn extract_gadt_field_types(mut ty: &TypeExpr) -> Vec<TypeExpr> {
+    let mut fields = Vec::new();
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    while let TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } = ty {
+        fields.push(param.node.clone());
+        ty = &ret.node;
+    }
+    fields
+}
+
+fn count_type_arrows(mut ty: &TypeExpr) -> usize {
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    match ty {
+        TypeExpr::Fun { ret, .. } | TypeExpr::DepFun { ret, .. } => {
+            1 + count_type_arrows(&ret.node)
+        }
+        _ => 0,
+    }
+}
+
+fn find_class_param_arg_pos(mut ty: &TypeExpr, class_params: &[&str]) -> Option<usize> {
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    let mut idx = 0usize;
+    loop {
+        match ty {
+            TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+                if type_expr_mentions_any(&param.node, class_params) {
+                    return Some(idx);
+                }
+                idx += 1;
+                ty = &ret.node;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn type_expr_mentions_any(ty: &TypeExpr, names: &[&str]) -> bool {
+    match ty {
+        TypeExpr::Var(v) => names.contains(&v.as_str()),
+        TypeExpr::App(f, a) => {
+            type_expr_mentions_any(&f.node, names) || type_expr_mentions_any(&a.node, names)
+        }
+        TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
+            type_expr_mentions_any(&inner.node, names)
+        }
+        TypeExpr::Tuple(xs) => xs.iter().any(|x| type_expr_mentions_any(&x.node, names)),
+        _ => false,
+    }
+}
+
+fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
+    match ty {
+        TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
+            type_expr_head_name(&inner.node)
+        }
+        TypeExpr::Constrained { ty, .. } => type_expr_head_name(&ty.node),
+        TypeExpr::Unit => Some("Unit".to_owned()),
+        TypeExpr::Con(n) => Some(n.clone()),
+        TypeExpr::App(f, _) => type_expr_head_name(&f.node),
+        _ => None,
+    }
+}
+
+fn extract_sig_laziness(mut ty: &TypeExpr) -> Vec<bool> {
     let mut out = Vec::new();
-    let mut cur = ty;
-    while let TypeExpr::Fun { param, ret, .. } = cur {
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    while let TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } = ty {
         out.push(matches!(param.node, TypeExpr::Lazy(_)));
-        cur = &ret.node;
+        ty = &ret.node;
     }
     out
 }
 
-fn extract_ret_type(ty: &TypeExpr, arity: usize) -> TypeExpr {
-    let mut cur = ty;
+fn extract_ret_type(mut ty: &TypeExpr, arity: usize) -> TypeExpr {
+    while let TypeExpr::Constrained { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
     for _ in 0..arity {
-        if let TypeExpr::Fun { ret, .. } = cur {
-            cur = &ret.node;
-        } else {
-            break;
+        match ty {
+            TypeExpr::Fun { ret, .. } | TypeExpr::DepFun { ret, .. } => {
+                ty = &ret.node;
+            }
+            _ => break,
         }
     }
-    cur.clone()
+    ty.clone()
 }
 
-fn widen_value_for_type(val: Value, ty: Option<&TypeExpr>) -> Value {
-    let Some(t) = ty else {
+fn widen_value_for_type(
+    val: Value,
+    ty: Option<&TypeExpr>,
+    ctors: &BTreeMap<String, CtorDef>,
+) -> Value {
+    let Some(mut t) = ty else {
         return val;
     };
+    while let TypeExpr::Refined { base, .. } = t {
+        t = &base.node;
+    }
     match (val, t) {
         (Value::Nat(n), TypeExpr::Con(c)) if c == "Int" => Value::Int(BigInt::from_nat(n)),
         (Value::Nat(n), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_nat(n)),
         (Value::Int(i), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_int(i)),
+        (Value::List(xs), TypeExpr::App(f, a)) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
+            Value::List(
+                xs.into_iter()
+                    .map(|x| widen_value_for_type(x, Some(&a.node), ctors))
+                    .collect(),
+            )
+        }
+        (Value::Tuple(xs), TypeExpr::Tuple(ts)) if xs.len() == ts.len() => Value::Tuple(
+            xs.into_iter()
+                .zip(ts.iter())
+                .map(|(x, ty_el)| widen_value_for_type(x, Some(&ty_el.node), ctors))
+                .collect(),
+        ),
+        (
+            Value::Data {
+                type_name,
+                ctor_name,
+                mut fields,
+                field_names,
+            },
+            app_ty,
+        ) => {
+            if let Some(cdef) = ctors.get(&ctor_name) {
+                let ty_args = collect_type_expr_args(app_ty);
+                let map: BTreeMap<String, TypeExpr> =
+                    cdef.type_params.iter().cloned().zip(ty_args).collect();
+                for (fval, fty) in fields.iter_mut().zip(cdef.field_types.iter()) {
+                    let inst_fty = subst_type_expr(fty, &map);
+                    *fval = widen_value_for_type(fval.clone(), Some(&inst_fty), ctors);
+                }
+            }
+            Value::Data {
+                type_name,
+                ctor_name,
+                fields,
+                field_names,
+            }
+        }
         (other, _) => other,
+    }
+}
+
+fn collect_type_expr_args(ty: &TypeExpr) -> Vec<TypeExpr> {
+    match ty {
+        TypeExpr::App(f, a) => {
+            let mut args = collect_type_expr_args(&f.node);
+            args.push(a.node.clone());
+            args
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn subst_type_expr(ty: &TypeExpr, map: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+    match ty {
+        TypeExpr::Var(v) => map.get(v).cloned().unwrap_or_else(|| ty.clone()),
+        TypeExpr::App(f, a) => TypeExpr::App(
+            Box::new(crate::syntax::Spanned::new(
+                subst_type_expr(&f.node, map),
+                f.span,
+            )),
+            Box::new(crate::syntax::Spanned::new(
+                subst_type_expr(&a.node, map),
+                a.span,
+            )),
+        ),
+        TypeExpr::Tuple(xs) => TypeExpr::Tuple(
+            xs.iter()
+                .map(|x| crate::syntax::Spanned::new(subst_type_expr(&x.node, map), x.span))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -403,7 +693,7 @@ pub fn eval_function(
     let ret_ty = fn_def.return_type.clone();
     let mut machine = Machine::new(&program, config);
     let mut res = machine.run_function(fn_def, runtime_args).map_err(|b| *b)?;
-    res.value = widen_value_for_type(res.value, ret_ty.as_ref());
+    res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
     Ok(res)
 }
 
@@ -478,6 +768,9 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
         },
         RuntimeVal::PartialFn { fn_def, .. } => Value::Function(fn_def.name.clone()),
         RuntimeVal::PartialCtor { ctor_name, .. } => Value::Function(ctor_name.clone()),
+        RuntimeVal::PartialClassMethod { name, .. } | RuntimeVal::BuiltinFn { name, .. } => {
+            Value::Function(name.clone())
+        }
         RuntimeVal::Thunk(cell) => match &*cell.borrow() {
             ThunkState::Done(inner) => runtime_to_value(inner),
             _ => Value::Unit,
@@ -517,7 +810,9 @@ enum Control {
 }
 
 enum Frame {
-    CallReturn,
+    CallReturn {
+        saved_hint_len: usize,
+    },
     ForceThunk {
         cell: Rc<RefCell<ThunkState>>,
         tail: bool,
@@ -627,6 +922,7 @@ struct Machine<'a> {
     stats: EvalStats,
     non_tail_depth: usize,
     kont: Vec<Frame>,
+    target_type_hints: Vec<String>,
 }
 
 type EvalRes<T> = Result<T, Box<Diagnostic>>;
@@ -639,6 +935,7 @@ impl<'a> Machine<'a> {
             stats: EvalStats::default(),
             non_tail_depth: 0,
             kont: Vec::new(),
+            target_type_hints: Vec::new(),
         }
     }
 
@@ -667,7 +964,9 @@ impl<'a> Machine<'a> {
         if self.non_tail_depth > self.config.max_non_tail_depth {
             Err(Self::err("E04101", "non-tail call depth limit exceeded"))
         } else {
-            self.kont.push(Frame::CallReturn);
+            self.kont.push(Frame::CallReturn {
+                saved_hint_len: self.target_type_hints.len(),
+            });
             Ok(())
         }
     }
@@ -849,6 +1148,29 @@ impl<'a> Machine<'a> {
                             tail,
                         })
                     }
+                } else if let Some(disp) = self.program.class_methods.get(&name) {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::PartialClassMethod {
+                            name,
+                            arity: disp.arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
+                } else if name == "show" || name == "eq" || name == "compare" || name == "not" {
+                    let arity = if name == "show" || name == "not" {
+                        1
+                    } else {
+                        2
+                    };
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::BuiltinFn {
+                            name,
+                            arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
                 } else {
                     Err(Self::err("E02102", format!("unbound identifier `{name}`")))
                 }
@@ -1054,18 +1376,25 @@ impl<'a> Machine<'a> {
                     tail: false,
                 })
             }
-            Expr::Assume { cond, body } => {
-                self.kont.push(Frame::AssumeCond {
-                    body: body.node,
-                    env: env.clone(),
-                    tail,
-                });
-                Ok(Control::Eval {
-                    expr: cond.node,
+            Expr::Assume { cond, body } => match self.config.assume_mode {
+                AssumeMode::Trust => Ok(Control::Eval {
+                    expr: body.node,
                     env,
-                    tail: false,
-                })
-            }
+                    tail,
+                }),
+                AssumeMode::Check => {
+                    self.kont.push(Frame::AssumeCond {
+                        body: body.node,
+                        env: env.clone(),
+                        tail,
+                    });
+                    Ok(Control::Eval {
+                        expr: cond.node,
+                        env,
+                        tail: false,
+                    })
+                }
+            },
             Expr::Qualified(segs) => Err(Self::err(
                 "E01013",
                 format!("unsupported qualified symbol `{}`", segs.join(".")),
@@ -1081,6 +1410,11 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<Control> {
         if self.config.record_trace {
             self.stats.trace.push(format!("call:{}", fn_def.name));
+        }
+        if let Some(ref rt) = fn_def.return_type
+            && let Some(head_name) = type_expr_head_name(rt)
+        {
+            self.target_type_hints.push(head_name);
         }
         let base_env = fn_def
             .captured_env
@@ -1339,8 +1673,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(StepResult::Done(val))
             }
-            Frame::CallReturn => {
+            Frame::CallReturn { saved_hint_len } => {
                 self.non_tail_depth = self.non_tail_depth.saturating_sub(1);
+                self.target_type_hints.truncate(saved_hint_len);
                 Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::ForceThunk {
@@ -1390,7 +1725,7 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::BinOpRhs { op, lhs });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                let res = eval_binop(op, lhs, val)?;
+                let res = eval_binop(op, lhs, val, &self.program.ctor_order)?;
                 Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
             }
             Frame::ShortCircuit {
@@ -1694,11 +2029,21 @@ impl<'a> Machine<'a> {
                     });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                Ok(StepResult::Next(Control::Eval {
-                    expr: body,
-                    env,
-                    tail: assume_tail,
-                }))
+                match val {
+                    RuntimeVal::Bool(true) => Ok(StepResult::Next(Control::Eval {
+                        expr: body,
+                        env,
+                        tail: assume_tail,
+                    })),
+                    RuntimeVal::Bool(false) => Err(Self::err(
+                        "E04106",
+                        "runtime `assume` predicate evaluated to `False`",
+                    )),
+                    _ => Err(Self::err(
+                        "E02101",
+                        "`assume` predicate must evaluate to `Bool`",
+                    )),
+                }
             }
             Frame::ResumeEqMatch {
                 fn_def,
@@ -1839,8 +2184,187 @@ impl<'a> Machine<'a> {
                     ))
                 }
             }
+            RuntimeVal::PartialClassMethod {
+                name,
+                arity,
+                mut args,
+            } => {
+                args.extend(new_args);
+                if args.len() < arity {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::PartialClassMethod { name, arity, args },
+                        tail,
+                    }))
+                } else {
+                    let rest = if args.len() > arity {
+                        args.split_off(arity)
+                    } else {
+                        Vec::new()
+                    };
+                    let fn_def = self.resolve_class_method_fn(&name, &args)?;
+                    if !rest.is_empty() {
+                        self.kont.push(Frame::ApplyExcess { extra: rest, tail });
+                        self.push_non_tail_call()?;
+                        Ok(StepResult::Next(Control::InvokeFn {
+                            fn_def,
+                            args,
+                            tail: true,
+                        }))
+                    } else {
+                        if tail {
+                            self.stats.tail_calls += 1;
+                        } else {
+                            self.push_non_tail_call()?;
+                        }
+                        Ok(StepResult::Next(Control::InvokeFn {
+                            fn_def,
+                            args,
+                            tail: true,
+                        }))
+                    }
+                }
+            }
+            RuntimeVal::BuiltinFn {
+                name,
+                arity,
+                mut args,
+            } => {
+                args.extend(new_args);
+                if args.len() < arity {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::BuiltinFn { name, arity, args },
+                        tail,
+                    }))
+                } else {
+                    let res = self.eval_builtin_fn(&name, &args)?;
+                    Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
+                }
+            }
             _ => Err(Self::err("E02101", "attempted to call non-function value")),
         }
+    }
+
+    fn resolve_class_method_fn(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<Rc<FnDef>> {
+        let Some(disp) = self.program.class_methods.get(name) else {
+            return Err(Self::err(
+                "E02102",
+                format!("unknown class method `{name}`"),
+            ));
+        };
+        if let Some(pos) = disp.dispatch_arg_pos
+            && let Some(arg) = args.get(pos)
+            && let Some(tname) = runtime_val_type_name(arg)
+            && let Some(fn_def) = disp.instances.get(tname)
+        {
+            return Ok(Rc::clone(fn_def));
+        }
+        if let Some(hint) = self.target_type_hints.last()
+            && let Some(fn_def) = disp.instances.get(hint)
+        {
+            return Ok(Rc::clone(fn_def));
+        }
+        if disp.instances.len() == 1
+            && let Some(fn_def) = disp.instances.values().next()
+        {
+            return Ok(Rc::clone(fn_def));
+        }
+        if let Some(def) = &disp.default_fn {
+            return Ok(Rc::clone(def));
+        }
+        Err(Self::err(
+            "E02114",
+            format!("could not resolve instance for class method `{name}`"),
+        ))
+    }
+
+    fn eval_builtin_fn(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
+        match (name, args) {
+            ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
+            ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
+            ("eq", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                Ok(RuntimeVal::Bool(ord == Ordering::Equal))
+            }
+            ("compare", [a, b]) => {
+                let ord = compare_vals(a, b, &self.program.ctor_order)?;
+                let v = match ord {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+                Ok(RuntimeVal::Int(BigInt::from_i64(v)))
+            }
+            _ => Err(Self::err(
+                "E02101",
+                format!("invalid builtin call `{name}`"),
+            )),
+        }
+    }
+}
+
+fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
+    match val {
+        RuntimeVal::Unit => Some("Unit"),
+        RuntimeVal::Bool(_) => Some("Bool"),
+        RuntimeVal::Nat(_) => Some("Nat"),
+        RuntimeVal::Int(_) => Some("Int"),
+        RuntimeVal::Rat(_) => Some("Rat"),
+        RuntimeVal::Char(_) => Some("Char"),
+        RuntimeVal::String(_) => Some("String"),
+        RuntimeVal::Symbol(_) => Some("Symbol"),
+        RuntimeVal::List(_) => Some("List"),
+        RuntimeVal::Data { type_name, .. } => Some(type_name.as_str()),
+        _ => None,
+    }
+}
+
+fn show_runtime_val(val: &RuntimeVal) -> String {
+    match val {
+        RuntimeVal::Unit => "()".to_owned(),
+        RuntimeVal::Bool(true) => "True".to_owned(),
+        RuntimeVal::Bool(false) => "False".to_owned(),
+        RuntimeVal::Nat(n) => n.to_string(),
+        RuntimeVal::Int(i) => i.to_string(),
+        RuntimeVal::Rat(r) => r.to_string(),
+        RuntimeVal::Char(c) => format!("{c:?}"),
+        RuntimeVal::String(s) => format!("{s:?}"),
+        RuntimeVal::Symbol(s) => format!(":{s}"),
+        RuntimeVal::Tuple(xs) => {
+            let parts: Vec<String> = xs.iter().map(show_runtime_val).collect();
+            format!("({})", parts.join(", "))
+        }
+        RuntimeVal::List(cell) => {
+            let mut parts = Vec::new();
+            let mut cur = Rc::clone(cell);
+            while let ListCell::Cons(h, t) = &*cur {
+                parts.push(show_runtime_val(h));
+                cur = Rc::clone(t);
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        RuntimeVal::Data {
+            ctor_name, fields, ..
+        } => {
+            if fields.is_empty() {
+                ctor_name.clone()
+            } else {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| match f {
+                        RuntimeVal::Data { fields: fs, .. } if !fs.is_empty() => {
+                            format!("({})", show_runtime_val(f))
+                        }
+                        _ => show_runtime_val(f),
+                    })
+                    .collect();
+                format!("{ctor_name} {}", parts.join(" "))
+            }
+        }
+        RuntimeVal::Thunk(cell) => match &*cell.borrow() {
+            ThunkState::Done(inner) => show_runtime_val(inner),
+            _ => "<thunk>".to_owned(),
+        },
+        _ => "<function>".to_owned(),
     }
 }
 
@@ -2002,7 +2526,12 @@ fn map_num_err(err: NumericError) -> Box<Diagnostic> {
     Machine::err(code, err.to_string())
 }
 
-fn eval_binop(op: BinOp, lhs: RuntimeVal, rhs: RuntimeVal) -> EvalRes<RuntimeVal> {
+fn eval_binop(
+    op: BinOp,
+    lhs: RuntimeVal,
+    rhs: RuntimeVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
     match op {
         BinOp::Concat => match (lhs, rhs) {
             (RuntimeVal::String(a), RuntimeVal::String(b)) => {
@@ -2028,7 +2557,7 @@ fn eval_binop(op: BinOp, lhs: RuntimeVal, rhs: RuntimeVal) -> EvalRes<RuntimeVal
             _ => Err(Machine::err("E02101", "right operand of `:` must be List")),
         },
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let ord = compare_vals(&lhs, &rhs)?;
+            let ord = compare_vals(&lhs, &rhs, ctor_order)?;
             let b = match op {
                 BinOp::Eq => ord == Ordering::Equal,
                 BinOp::Ne => ord != Ordering::Equal,
@@ -2050,7 +2579,11 @@ fn eval_binop(op: BinOp, lhs: RuntimeVal, rhs: RuntimeVal) -> EvalRes<RuntimeVal
     }
 }
 
-fn compare_vals(a: &RuntimeVal, b: &RuntimeVal) -> EvalRes<Ordering> {
+fn compare_vals(
+    a: &RuntimeVal,
+    b: &RuntimeVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<Ordering> {
     if let (Some(na), Some(nb)) = (to_numeric(a), to_numeric(b)) {
         return Ok(na.cmp(&nb));
     }
@@ -2060,6 +2593,61 @@ fn compare_vals(a: &RuntimeVal, b: &RuntimeVal) -> EvalRes<Ordering> {
         (RuntimeVal::Char(x), RuntimeVal::Char(y)) => Ok(x.cmp(y)),
         (RuntimeVal::String(x), RuntimeVal::String(y)) => Ok(x.cmp(y)),
         (RuntimeVal::Symbol(x), RuntimeVal::Symbol(y)) => Ok(x.cmp(y)),
+        (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = compare_vals(x, y, ctor_order)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        (RuntimeVal::List(c1), RuntimeVal::List(c2)) => {
+            let mut cur1 = Rc::clone(c1);
+            let mut cur2 = Rc::clone(c2);
+            loop {
+                match (&*cur1, &*cur2) {
+                    (ListCell::Nil, ListCell::Nil) => return Ok(Ordering::Equal),
+                    (ListCell::Nil, ListCell::Cons(_, _)) => return Ok(Ordering::Less),
+                    (ListCell::Cons(_, _), ListCell::Nil) => return Ok(Ordering::Greater),
+                    (ListCell::Cons(h1, t1), ListCell::Cons(h2, t2)) => {
+                        let ord = compare_vals(h1, h2, ctor_order)?;
+                        if ord != Ordering::Equal {
+                            return Ok(ord);
+                        }
+                        cur1 = Rc::clone(t1);
+                        cur2 = Rc::clone(t2);
+                    }
+                }
+            }
+        }
+        (
+            RuntimeVal::Data {
+                type_name: t1,
+                ctor_name: c1,
+                fields: f1,
+                ..
+            },
+            RuntimeVal::Data {
+                type_name: t2,
+                ctor_name: c2,
+                fields: f2,
+                ..
+            },
+        ) if t1 == t2 => {
+            let o1 = ctor_order.get(c1).copied().unwrap_or(0);
+            let o2 = ctor_order.get(c2).copied().unwrap_or(0);
+            if o1 != o2 {
+                return Ok(o1.cmp(&o2));
+            }
+            for (x, y) in f1.iter().zip(f2.iter()) {
+                let ord = compare_vals(x, y, ctor_order)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
         _ => Err(Machine::err("E02101", "values are not comparable")),
     }
 }

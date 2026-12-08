@@ -6,8 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::numeric::BigRat;
 use crate::syntax::{
-    CaseBranch, Decl, EqBody, Expr, FunEq, GuardCond, Module, Pattern, Spanned, TypeExpr, WhereItem,
+    CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, Module, Pattern, Spanned, TypeExpr,
+    WhereItem,
 };
+use crate::typesys::{Pred, infer_data_nonneg_indices, is_gadt_ctor_reachable};
+
+/// Additional type-checker context passed into pattern exhaustiveness checking (ADR 0003).
+#[derive(Debug, Clone, Default)]
+pub struct PatternCheckContext {
+    pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
+    pub fn_param_refinements: BTreeMap<String, Vec<Pred>>,
+}
 
 /// Constructor signature for a type in Maranget's algorithm.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +31,8 @@ pub struct PatternEnv {
     pub type_domains: BTreeMap<String, TypeDomain>,
     pub ctor_to_type: BTreeMap<String, String>,
     pub ctor_fields: BTreeMap<String, Vec<String>>,
+    pub gadt_ctors: BTreeMap<String, Vec<(String, Vec<TypeExpr>, TypeExpr)>>,
+    pub nonneg_indices: BTreeMap<String, BTreeSet<usize>>,
 }
 
 impl PatternEnv {
@@ -45,19 +56,37 @@ impl PatternEnv {
         }
 
         for decl in &module.decls {
-            if let Decl::Data { name, ctors, .. } = &decl.node {
+            if let Decl::Data {
+                name,
+                params,
+                ctors,
+                ..
+            } = &decl.node
+            {
                 let mut ctor_specs = Vec::with_capacity(ctors.len());
+                let mut gadt_list = Vec::new();
                 for c in ctors {
                     let arity = match &c.node.kind {
-                        crate::syntax::CtorKind::Positional(args) => args.len(),
-                        crate::syntax::CtorKind::Record(fields) => {
+                        CtorKind::Positional(args) => args.len(),
+                        CtorKind::Record(fields) => {
                             let fnames: Vec<String> =
                                 fields.iter().map(|f| f.node.name.clone()).collect();
                             env.ctor_fields.insert(c.node.name.clone(), fnames);
                             fields.len()
                         }
+                        CtorKind::Gadt(ty) => {
+                            let (field_tys, ret_ty) = split_gadt_type_expr(&ty.node);
+                            let arity = field_tys.len();
+                            gadt_list.push((c.node.name.clone(), field_tys, ret_ty));
+                            arity
+                        }
                     };
                     ctor_specs.push((c.node.name.clone(), arity));
+                }
+                if !gadt_list.is_empty() {
+                    let nonneg = infer_data_nonneg_indices(name, params.len(), ctors);
+                    env.nonneg_indices.insert(name.clone(), nonneg);
+                    env.gadt_ctors.insert(name.clone(), gadt_list);
                 }
                 env.register_type(name, ctor_specs);
             }
@@ -89,6 +118,37 @@ impl PatternEnv {
             .unwrap_or(TypeDomain::Infinite)
     }
 
+    fn domain_for_type_expr(&self, ty_expr: Option<&TypeExpr>, assumptions: &[Pred]) -> TypeDomain {
+        let Some(te) = ty_expr else {
+            return TypeDomain::Infinite;
+        };
+        let head_name = head_type_name(te);
+        let base_dom = self.domain_for_type(head_name.as_deref());
+        let Some(tname) = head_name else {
+            return base_dom;
+        };
+        let (TypeDomain::Finite(all_ctors), Some(gadt_specs)) =
+            (&base_dom, self.gadt_ctors.get(&tname))
+        else {
+            return base_dom;
+        };
+        let empty_nonneg = BTreeSet::new();
+        let nonneg = self.nonneg_indices.get(&tname).unwrap_or(&empty_nonneg);
+        let filtered: Vec<(String, usize)> = all_ctors
+            .iter()
+            .filter(|(cname, _)| {
+                if let Some((_, field_tys, ret_ty)) = gadt_specs.iter().find(|(n, _, _)| n == cname)
+                {
+                    is_gadt_ctor_reachable(&tname, field_tys, ret_ty, te, assumptions, nonneg)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        TypeDomain::Finite(filtered)
+    }
+
     fn domain_for_ctor(&self, ctor: &PatHead) -> TypeDomain {
         match ctor {
             PatHead::Lit(_) => TypeDomain::Infinite,
@@ -100,6 +160,21 @@ impl PatternEnv {
                     TypeDomain::Infinite
                 }
             }
+        }
+    }
+}
+
+fn split_gadt_type_expr(ty: &TypeExpr) -> (Vec<TypeExpr>, TypeExpr) {
+    let mut fields = Vec::new();
+    let mut cur = ty;
+    loop {
+        match cur {
+            TypeExpr::Constrained { ty: inner, .. } => cur = &inner.node,
+            TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+                fields.push(param.node.clone());
+                cur = &ret.node;
+            }
+            other => return (fields, other.clone()),
         }
     }
 }
@@ -285,11 +360,12 @@ fn default_matrix(matrix: &[Vec<NormPat>]) -> Vec<Vec<NormPat>> {
 
 fn infer_column_domain(
     matrix: &[Vec<NormPat>],
-    known_type: Option<&str>,
+    known_type: Option<&TypeExpr>,
+    assumptions: &[Pred],
     env: &PatternEnv,
 ) -> TypeDomain {
     if let Some(ty) = known_type {
-        let dom = env.domain_for_type(Some(ty));
+        let dom = env.domain_for_type_expr(Some(ty), assumptions);
         if matches!(dom, TypeDomain::Finite(_)) {
             return dom;
         }
@@ -318,6 +394,20 @@ pub fn is_useful(
     col_types: &[Option<String>],
     env: &PatternEnv,
 ) -> bool {
+    let expr_cols: Vec<Option<TypeExpr>> = col_types
+        .iter()
+        .map(|opt| opt.as_ref().map(|n| TypeExpr::Con(n.clone())))
+        .collect();
+    is_useful_with_gadt(matrix, vector, &expr_cols, &[], env)
+}
+
+fn is_useful_with_gadt(
+    matrix: &[Vec<NormPat>],
+    vector: &[NormPat],
+    col_types: &[Option<TypeExpr>],
+    assumptions: &[Pred],
+    env: &PatternEnv,
+) -> bool {
     if vector.is_empty() {
         return matrix.is_empty();
     }
@@ -331,16 +421,25 @@ pub fn is_useful(
 
     match q0 {
         NormPat::Ctor { head, args } => {
+            if let Some(known_ty) = col_types.first().and_then(Option::as_ref)
+                && let TypeDomain::Finite(allowed) =
+                    env.domain_for_type_expr(Some(known_ty), assumptions)
+                && !allowed
+                    .iter()
+                    .any(|(cname, _)| &head_from_ctor_name(cname) == head)
+            {
+                return false;
+            }
             let spec_m = specialize_matrix(matrix, head, args.len());
             let mut spec_v = args.clone();
             spec_v.extend_from_slice(rest_q);
             let mut spec_tys = vec![None; args.len()];
             spec_tys.extend_from_slice(rest_tys);
-            is_useful(&spec_m, &spec_v, &spec_tys, env)
+            is_useful_with_gadt(&spec_m, &spec_v, &spec_tys, assumptions, env)
         }
         NormPat::Wildcard => {
-            let known_ty = col_types.first().and_then(Option::as_deref);
-            let domain = infer_column_domain(matrix, known_ty, env);
+            let known_ty = col_types.first().and_then(Option::as_ref);
+            let domain = infer_column_domain(matrix, known_ty, assumptions, env);
             let present_heads: BTreeSet<PatHead> = matrix
                 .iter()
                 .filter_map(|row| match row.first() {
@@ -363,13 +462,13 @@ pub fn is_useful(
                         spec_v.extend_from_slice(rest_q);
                         let mut spec_tys = vec![None; *arity];
                         spec_tys.extend_from_slice(rest_tys);
-                        is_useful(&spec_m, &spec_v, &spec_tys, env)
+                        is_useful_with_gadt(&spec_m, &spec_v, &spec_tys, assumptions, env)
                     });
                 }
             }
 
             let def_m = default_matrix(matrix);
-            is_useful(&def_m, rest_q, rest_tys, env)
+            is_useful_with_gadt(&def_m, rest_q, rest_tys, assumptions, env)
         }
     }
 }
@@ -382,6 +481,20 @@ pub fn find_missing_witness(
     col_types: &[Option<String>],
     env: &PatternEnv,
 ) -> Option<Vec<NormPat>> {
+    let expr_cols: Vec<Option<TypeExpr>> = col_types
+        .iter()
+        .map(|opt| opt.as_ref().map(|n| TypeExpr::Con(n.clone())))
+        .collect();
+    find_missing_witness_with_gadt(matrix, arity, &expr_cols, &[], env)
+}
+
+fn find_missing_witness_with_gadt(
+    matrix: &[Vec<NormPat>],
+    arity: usize,
+    col_types: &[Option<TypeExpr>],
+    assumptions: &[Pred],
+    env: &PatternEnv,
+) -> Option<Vec<NormPat>> {
     if arity == 0 {
         return if matrix.is_empty() {
             Some(Vec::new())
@@ -389,8 +502,8 @@ pub fn find_missing_witness(
             None
         };
     }
-    let known_ty = col_types.first().and_then(Option::as_deref);
-    let domain = infer_column_domain(matrix, known_ty, env);
+    let known_ty = col_types.first().and_then(Option::as_ref);
+    let domain = infer_column_domain(matrix, known_ty, assumptions, env);
     let rest_tys = if col_types.len() > 1 {
         &col_types[1..]
     } else {
@@ -406,10 +519,12 @@ pub fn find_missing_witness(
         .collect();
 
     if let TypeDomain::Finite(all_ctors) = &domain {
-        let all_covered = !all_ctors.is_empty()
-            && all_ctors
-                .iter()
-                .all(|(cname, _)| present_heads.contains(&head_from_ctor_name(cname)));
+        if all_ctors.is_empty() {
+            return None;
+        }
+        let all_covered = all_ctors
+            .iter()
+            .all(|(cname, _)| present_heads.contains(&head_from_ctor_name(cname)));
 
         if all_covered {
             for (cname, c_arity) in all_ctors {
@@ -417,9 +532,13 @@ pub fn find_missing_witness(
                 let spec_m = specialize_matrix(matrix, &head, *c_arity);
                 let mut spec_tys = vec![None; *c_arity];
                 spec_tys.extend_from_slice(rest_tys);
-                if let Some(sub) =
-                    find_missing_witness(&spec_m, c_arity + (arity - 1), &spec_tys, env)
-                {
+                if let Some(sub) = find_missing_witness_with_gadt(
+                    &spec_m,
+                    c_arity + (arity - 1),
+                    &spec_tys,
+                    assumptions,
+                    env,
+                ) {
                     let (args, tail) = sub.split_at(*c_arity);
                     let mut out = vec![NormPat::Ctor {
                         head,
@@ -434,7 +553,7 @@ pub fn find_missing_witness(
     }
 
     let def_m = default_matrix(matrix);
-    let tail = find_missing_witness(&def_m, arity - 1, rest_tys, env)?;
+    let tail = find_missing_witness_with_gadt(&def_m, arity - 1, rest_tys, assumptions, env)?;
     let missing_head = if let TypeDomain::Finite(all_ctors) = &domain {
         all_ctors
             .iter()
@@ -462,13 +581,16 @@ fn span_for(file: &str, source: &str, range: ByteRange) -> Span {
     }
 }
 
-fn extract_param_types(sig: Option<&TypeExpr>, arity: usize) -> Vec<Option<String>> {
+fn extract_param_type_exprs(sig: Option<&TypeExpr>, arity: usize) -> Vec<Option<TypeExpr>> {
     let mut out = Vec::with_capacity(arity);
     let mut cur = sig;
+    while let Some(TypeExpr::Constrained { ty, .. }) = cur {
+        cur = Some(&ty.node);
+    }
     for _ in 0..arity {
         match cur {
-            Some(TypeExpr::Fun { param, ret, .. }) => {
-                out.push(head_type_name(&param.node));
+            Some(TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. }) => {
+                out.push(Some(param.node.clone()));
                 cur = Some(&ret.node);
             }
             _ => out.push(None),
@@ -479,7 +601,10 @@ fn extract_param_types(sig: Option<&TypeExpr>, arity: usize) -> Vec<Option<Strin
 
 fn head_type_name(ty: &TypeExpr) -> Option<String> {
     match ty {
-        TypeExpr::Lazy(inner) => head_type_name(&inner.node),
+        TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
+            head_type_name(&inner.node)
+        }
+        TypeExpr::Constrained { ty, .. } => head_type_name(&ty.node),
         TypeExpr::Unit => Some("Unit".to_owned()),
         TypeExpr::Con(name) => Some(name.clone()),
         TypeExpr::App(f, _) => head_type_name(&f.node),
@@ -502,22 +627,49 @@ pub fn check_fun_equations(
     env: &PatternEnv,
     bag: &mut DiagnosticBag,
 ) {
+    let ctx = PatternCheckContext::default();
+    check_fun_equations_with_context(file, source, equations, sig, env, &ctx, bag);
+}
+
+fn check_fun_equations_with_context(
+    file: &str,
+    source: &str,
+    equations: &[(&FunEq, ByteRange)],
+    sig: Option<&TypeExpr>,
+    env: &PatternEnv,
+    ctx: &PatternCheckContext,
+    bag: &mut DiagnosticBag,
+) {
     if equations.is_empty() {
         return;
     }
+    let fn_name = equations[0].0.name.as_str();
     let arity = equations[0].0.params.len();
-    let col_types = extract_param_types(sig, arity);
+    let col_types = extract_param_type_exprs(sig, arity);
+    let empty_preds = Vec::new();
+    let assumptions = ctx
+        .fn_param_refinements
+        .get(fn_name)
+        .unwrap_or(&empty_preds);
 
     // Precompute whether each equation covers its pattern unconditionally.
     let mut is_unconditional = Vec::with_capacity(equations.len());
     for (eq, _) in equations {
         let uncond = check_body_guards(file, source, &eq.body, env, bag);
         is_unconditional.push(uncond);
-        check_expr_cases(file, source, &eq.body, env, bag);
+        check_expr_cases(file, source, &eq.body, env, ctx, assumptions, bag);
         for wc in &eq.where_clauses {
             for item in &wc.node {
                 if let WhereItem::Eq(weq) = &item.node {
-                    check_fun_equations(file, source, &[(weq, item.span)], None, env, bag);
+                    check_fun_equations_with_context(
+                        file,
+                        source,
+                        &[(weq, item.span)],
+                        None,
+                        env,
+                        ctx,
+                        bag,
+                    );
                 }
             }
         }
@@ -552,7 +704,7 @@ pub fn check_fun_equations(
             .iter()
             .map(|p| NormPat::from_ast(&p.node, env))
             .collect();
-        if !is_useful(&covered, &row, &col_types, env) {
+        if !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, *span),
@@ -568,7 +720,8 @@ pub fn check_fun_equations(
 
     if arity > 0
         && !skipped_all_wildcard_guard
-        && let Some(witness) = find_missing_witness(&covered, arity, &col_types, env)
+        && let Some(witness) =
+            find_missing_witness_with_gadt(&covered, arity, &col_types, assumptions, env)
     {
         let witness_str: Vec<String> = witness.iter().map(NormPat::format_witness).collect();
         let last_span = equations.last().map_or(ByteRange::new(0, 0), |(_, s)| *s);
@@ -617,92 +770,212 @@ fn check_expr_cases(
     source: &str,
     body: &EqBody,
     env: &PatternEnv,
+    ctx: &PatternCheckContext,
+    assumptions: &[Pred],
     bag: &mut DiagnosticBag,
 ) {
     match body {
-        EqBody::Simple(e) => check_cases_in_expr(file, source, &e.node, e.span, env, bag),
+        EqBody::Simple(e) => {
+            check_cases_in_expr(file, source, &e.node, e.span, env, ctx, assumptions, bag);
+        }
         EqBody::Guarded(branches) => {
             for b in branches {
                 if let GuardCond::Expr(cond_e) = &b.node.cond.node {
-                    check_cases_in_expr(file, source, &cond_e.node, cond_e.span, env, bag);
+                    check_cases_in_expr(
+                        file,
+                        source,
+                        &cond_e.node,
+                        cond_e.span,
+                        env,
+                        ctx,
+                        assumptions,
+                        bag,
+                    );
                 }
-                check_cases_in_expr(file, source, &b.node.body.node, b.node.body.span, env, bag);
+                check_cases_in_expr(
+                    file,
+                    source,
+                    &b.node.body.node,
+                    b.node.body.span,
+                    env,
+                    ctx,
+                    assumptions,
+                    bag,
+                );
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_cases_in_expr(
     file: &str,
     source: &str,
     expr: &Expr,
     expr_span: ByteRange,
     env: &PatternEnv,
+    ctx: &PatternCheckContext,
+    assumptions: &[Pred],
     bag: &mut DiagnosticBag,
 ) {
     match expr {
         Expr::Neg(e) | Expr::Lazy(e) => {
-            check_cases_in_expr(file, source, &e.node, e.span, env, bag);
+            check_cases_in_expr(file, source, &e.node, e.span, env, ctx, assumptions, bag);
         }
         Expr::FieldAccess { target, .. } => {
-            check_cases_in_expr(file, source, &target.node, target.span, env, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &target.node,
+                target.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         Expr::App(f, a) => {
-            check_cases_in_expr(file, source, &f.node, f.span, env, bag);
-            check_cases_in_expr(file, source, &a.node, a.span, env, bag);
+            check_cases_in_expr(file, source, &f.node, f.span, env, ctx, assumptions, bag);
+            check_cases_in_expr(file, source, &a.node, a.span, env, ctx, assumptions, bag);
         }
         Expr::BinOp { lhs, rhs, .. } => {
-            check_cases_in_expr(file, source, &lhs.node, lhs.span, env, bag);
-            check_cases_in_expr(file, source, &rhs.node, rhs.span, env, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &lhs.node,
+                lhs.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_cases_in_expr(
+                file,
+                source,
+                &rhs.node,
+                rhs.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         Expr::Ternary {
             cond,
             then_br,
             else_br,
         } => {
-            check_cases_in_expr(file, source, &cond.node, cond.span, env, bag);
-            check_cases_in_expr(file, source, &then_br.node, then_br.span, env, bag);
-            check_cases_in_expr(file, source, &else_br.node, else_br.span, env, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &cond.node,
+                cond.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_cases_in_expr(
+                file,
+                source,
+                &then_br.node,
+                then_br.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_cases_in_expr(
+                file,
+                source,
+                &else_br.node,
+                else_br.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         Expr::Assume { cond, body } => {
-            check_cases_in_expr(file, source, &cond.node, cond.span, env, bag);
-            check_cases_in_expr(file, source, &body.node, body.span, env, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &cond.node,
+                cond.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_cases_in_expr(
+                file,
+                source,
+                &body.node,
+                body.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         Expr::Tuple(elems) | Expr::List(elems) => {
             for e in elems {
-                check_cases_in_expr(file, source, &e.node, e.span, env, bag);
+                check_cases_in_expr(file, source, &e.node, e.span, env, ctx, assumptions, bag);
             }
         }
         Expr::Record { fields, .. } => {
             for (_, v) in fields {
-                check_cases_in_expr(file, source, &v.node, v.span, env, bag);
+                check_cases_in_expr(file, source, &v.node, v.span, env, ctx, assumptions, bag);
             }
         }
         Expr::Case {
             scrutinee,
             branches,
         } => {
-            check_cases_in_expr(file, source, &scrutinee.node, scrutinee.span, env, bag);
-            check_case_branches(file, source, expr_span, branches, env, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &scrutinee.node,
+                scrutinee.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_case_branches(
+                file,
+                source,
+                expr_span,
+                branches,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_case_branches(
     file: &str,
     source: &str,
     case_span: ByteRange,
     branches: &[Spanned<CaseBranch>],
     env: &PatternEnv,
+    ctx: &PatternCheckContext,
+    assumptions: &[Pred],
     bag: &mut DiagnosticBag,
 ) {
+    let scrutinee_ty = ctx.case_scrutinee_types.get(&case_span).cloned();
+    let col_types = vec![scrutinee_ty];
     let mut covered: Vec<Vec<NormPat>> = Vec::new();
     let mut is_uncond = Vec::with_capacity(branches.len());
     for b in branches {
         let uncond = check_body_guards(file, source, &b.node.body, env, bag);
         is_uncond.push(uncond);
-        check_expr_cases(file, source, &b.node.body, env, bag);
+        check_expr_cases(file, source, &b.node.body, env, ctx, assumptions, bag);
     }
 
     for (i, b) in branches.iter().enumerate() {
@@ -714,7 +987,7 @@ fn check_case_branches(
             ));
         }
         let row = vec![NormPat::from_ast(&b.node.pat.node, env)];
-        if !is_useful(&covered, &row, &[None], env) {
+        if !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, b.span),
@@ -726,7 +999,8 @@ fn check_case_branches(
         }
     }
 
-    if let Some(witness) = find_missing_witness(&covered, 1, &[None], env) {
+    if let Some(witness) = find_missing_witness_with_gadt(&covered, 1, &col_types, assumptions, env)
+    {
         bag.push(Diagnostic::error(
             DiagnosticCode::from_static("E02103"),
             span_for(file, source, case_span),
@@ -740,6 +1014,18 @@ fn check_case_branches(
 
 /// Runs pattern and guard checks over all equations and `case` expressions in `module`.
 pub fn check_all_patterns(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
+    let ctx = PatternCheckContext::default();
+    check_all_patterns_with_context(file, source, module, &ctx, bag);
+}
+
+/// Runs pattern and guard checks with type-checker GADT scrutinee and refinement context.
+pub fn check_all_patterns_with_context(
+    file: &str,
+    source: &str,
+    module: &Module,
+    ctx: &PatternCheckContext,
+    bag: &mut DiagnosticBag,
+) {
     let env = PatternEnv::from_module(module);
     let mut sigs: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
     for decl in &module.decls {
@@ -765,7 +1051,7 @@ pub fn check_all_patterns(file: &str, source: &str, module: &Module, bag: &mut D
                 }
             }
             let sig = sigs.get(fn_name).copied();
-            check_fun_equations(file, source, &group, sig, &env, bag);
+            check_fun_equations_with_context(file, source, &group, sig, &env, ctx, bag);
             idx = scan;
         } else {
             idx += 1;

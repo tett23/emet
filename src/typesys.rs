@@ -1,0 +1,5344 @@
+//! Bidirectional type checker, kind inference, type class coherence solver,
+//! GADT local equality refinement, and decidable linear integer arithmetic (LIA)
+//! solver for refinements, dependent types, and `assume` (ADR 0003).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::module::{ModuleId, resolve_project_from_dir};
+use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
+use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
+use crate::syntax::{
+    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr, Module, Pattern,
+    Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec, WhereItem,
+    parse_module,
+};
+
+// ============================================================================
+// Decidable Linear Integer Arithmetic (LIA) Solver
+// ============================================================================
+
+/// Affine integer expression `constant + sum(coeff_i * var_i)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LinExpr {
+    pub constant: i128,
+    pub coeffs: BTreeMap<String, i128>,
+}
+
+impl LinExpr {
+    #[must_use]
+    pub fn constant(c: i128) -> Self {
+        Self {
+            constant: c,
+            coeffs: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn var(name: impl Into<String>) -> Self {
+        let mut coeffs = BTreeMap::new();
+        coeffs.insert(name.into(), 1);
+        Self {
+            constant: 0,
+            coeffs,
+        }
+    }
+
+    #[must_use]
+    pub fn add(&self, other: &Self) -> Option<Self> {
+        let constant = self.constant.checked_add(other.constant)?;
+        let mut coeffs = self.coeffs.clone();
+        for (k, &v) in &other.coeffs {
+            let next = coeffs.get(k).copied().unwrap_or(0).checked_add(v)?;
+            if next == 0 {
+                coeffs.remove(k);
+            } else {
+                coeffs.insert(k.clone(), next);
+            }
+        }
+        Some(Self { constant, coeffs })
+    }
+
+    #[must_use]
+    pub fn negate(&self) -> Option<Self> {
+        let constant = self.constant.checked_neg()?;
+        let mut coeffs = BTreeMap::new();
+        for (k, &v) in &self.coeffs {
+            coeffs.insert(k.clone(), v.checked_neg()?);
+        }
+        Some(Self { constant, coeffs })
+    }
+
+    #[must_use]
+    pub fn sub(&self, other: &Self) -> Option<Self> {
+        let neg = other.negate()?;
+        self.add(&neg)
+    }
+
+    #[must_use]
+    pub fn scale(&self, factor: i128) -> Option<Self> {
+        if factor == 0 {
+            return Some(Self::constant(0));
+        }
+        let constant = self.constant.checked_mul(factor)?;
+        let mut coeffs = BTreeMap::new();
+        for (k, &v) in &self.coeffs {
+            let nv = v.checked_mul(factor)?;
+            if nv != 0 {
+                coeffs.insert(k.clone(), nv);
+            }
+        }
+        Some(Self { constant, coeffs })
+    }
+
+    fn as_constant(&self) -> Option<i128> {
+        self.coeffs.is_empty().then_some(self.constant)
+    }
+
+    /// Normalizes `expr <= 0` over integers by dividing out `gcd(|coeffs|)`
+    /// and taking `ceil(constant / gcd)`.
+    fn normalize_le_zero(&self) -> Self {
+        let mut g: u128 = 0;
+        for &c in self.coeffs.values() {
+            g = gcd_u128(g, c.unsigned_abs());
+        }
+        if g <= 1 {
+            return self.clone();
+        }
+        let gi = g as i128;
+        let constant = div_ceil_i128(self.constant, gi);
+        let coeffs = self
+            .coeffs
+            .iter()
+            .map(|(k, &v)| (k.clone(), v / gi))
+            .collect();
+        Self { constant, coeffs }
+    }
+
+    fn substitute_var(&self, target: &str, replacement: &Self, denom: i128) -> Option<Self> {
+        let Some(&c) = self.coeffs.get(target) else {
+            return self.scale(denom.abs());
+        };
+        // denom * self where target -> replacement / denom:
+        // scale rest by |denom|, add sign(denom) * c * replacement.
+        let sign = if denom < 0 { -1 } else { 1 };
+        let abs_d = denom.abs();
+        let mut rest = self.clone();
+        rest.coeffs.remove(target);
+        let scaled_rest = rest.scale(abs_d)?;
+        let scaled_rep = replacement.scale(c.checked_mul(sign)?)?;
+        scaled_rest.add(&scaled_rep)
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn div_ceil_i128(a: i128, b: i128) -> i128 {
+    debug_assert!(b > 0);
+    if a >= 0 { (a + b - 1) / b } else { -((-a) / b) }
+}
+
+/// Presburger / quantifier-free LIA predicate in negation-normal form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Pred {
+    True,
+    False,
+    /// Represents `expr <= 0`.
+    LeZero(LinExpr),
+    And(Box<Pred>, Box<Pred>),
+    Or(Box<Pred>, Box<Pred>),
+}
+
+impl Pred {
+    #[must_use]
+    pub fn not(&self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::LeZero(e) => match e.negate().and_then(|neg| neg.add(&LinExpr::constant(1))) {
+                Some(flipped) => Self::LeZero(flipped),
+                None => Self::True,
+            },
+            Self::And(a, b) => Self::Or(Box::new(a.not()), Box::new(b.not())),
+            Self::Or(a, b) => Self::And(Box::new(a.not()), Box::new(b.not())),
+        }
+    }
+
+    #[must_use]
+    pub fn and(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, x) | (x, Self::True) => x,
+            (x, y) => Self::And(Box::new(x), Box::new(y)),
+        }
+    }
+
+    #[must_use]
+    pub fn or(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, x) | (x, Self::False) => x,
+            (x, y) => Self::Or(Box::new(x), Box::new(y)),
+        }
+    }
+
+    #[must_use]
+    pub fn eq(a: &LinExpr, b: &LinExpr) -> Self {
+        let Some(d1) = a.sub(b) else {
+            return Self::True;
+        };
+        let Some(d2) = b.sub(a) else {
+            return Self::True;
+        };
+        Self::and(Self::LeZero(d1), Self::LeZero(d2))
+    }
+
+    #[must_use]
+    pub fn ne(a: &LinExpr, b: &LinExpr) -> Self {
+        Self::eq(a, b).not()
+    }
+
+    #[must_use]
+    pub fn le(a: &LinExpr, b: &LinExpr) -> Self {
+        a.sub(b).map_or(Self::True, Self::LeZero)
+    }
+
+    #[must_use]
+    pub fn lt(a: &LinExpr, b: &LinExpr) -> Self {
+        a.sub(b)
+            .and_then(|d| d.add(&LinExpr::constant(1)))
+            .map_or(Self::True, Self::LeZero)
+    }
+
+    #[must_use]
+    pub fn ge(a: &LinExpr, b: &LinExpr) -> Self {
+        Self::le(b, a)
+    }
+
+    #[must_use]
+    pub fn gt(a: &LinExpr, b: &LinExpr) -> Self {
+        Self::lt(b, a)
+    }
+
+    fn substitute_var(&self, var: &str, rep: &LinExpr) -> Self {
+        match self {
+            Self::True => Self::True,
+            Self::False => Self::False,
+            Self::LeZero(e) => e
+                .substitute_var(var, rep, 1)
+                .map_or(Self::True, Self::LeZero),
+            Self::And(a, b) => Self::and(a.substitute_var(var, rep), b.substitute_var(var, rep)),
+            Self::Or(a, b) => Self::or(a.substitute_var(var, rep), b.substitute_var(var, rep)),
+        }
+    }
+}
+
+/// Checks whether `assumptions |= goal` over $\mathbb{Z}$ (i.e. `assumptions && !goal` is UNSAT).
+#[must_use]
+pub fn entails(assumptions: &[Pred], goal: &Pred) -> bool {
+    let mut all = assumptions.to_vec();
+    all.push(goal.not());
+    !is_conjunction_of_preds_sat(&all)
+}
+
+/// Checks whether a conjunction of predicates is satisfiable over $\mathbb{Z}$.
+#[must_use]
+pub fn is_conjunction_of_preds_sat(preds: &[Pred]) -> bool {
+    let mut ineqs = Vec::new();
+    let mut disj = Vec::new();
+    let mut stack: Vec<Pred> = preds.to_vec();
+    while let Some(p) = stack.pop() {
+        match p {
+            Pred::True => {}
+            Pred::False => return false,
+            Pred::LeZero(e) => ineqs.push(e),
+            Pred::And(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Pred::Or(a, b) => disj.push((*a, *b)),
+        }
+    }
+    solve_branch(ineqs, disj)
+}
+
+fn solve_branch(mut ineqs: Vec<LinExpr>, mut disj: Vec<(Pred, Pred)>) -> bool {
+    if !quick_normalize_and_check(&mut ineqs) {
+        return false;
+    }
+    if let Some((a, b)) = disj.pop() {
+        let mut left_preds = Vec::new();
+        collect_and_preds(a, &mut left_preds);
+        if left_preds.iter().all(|p| !matches!(p, Pred::False)) {
+            let mut l_ineqs = ineqs.clone();
+            let mut l_disj = disj.clone();
+            if push_preds(left_preds, &mut l_ineqs, &mut l_disj) && solve_branch(l_ineqs, l_disj) {
+                return true;
+            }
+        }
+        let mut right_preds = Vec::new();
+        collect_and_preds(b, &mut right_preds);
+        if right_preds.iter().all(|p| !matches!(p, Pred::False))
+            && push_preds(right_preds, &mut ineqs, &mut disj)
+            && solve_branch(ineqs, disj)
+        {
+            return true;
+        }
+        return false;
+    }
+    omega_sat(ineqs, 0)
+}
+
+fn collect_and_preds(p: Pred, out: &mut Vec<Pred>) {
+    match p {
+        Pred::And(a, b) => {
+            collect_and_preds(*a, out);
+            collect_and_preds(*b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn push_preds(preds: Vec<Pred>, ineqs: &mut Vec<LinExpr>, disj: &mut Vec<(Pred, Pred)>) -> bool {
+    let mut stack = preds;
+    while let Some(p) = stack.pop() {
+        match p {
+            Pred::True => {}
+            Pred::False => return false,
+            Pred::LeZero(e) => ineqs.push(e),
+            Pred::And(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Pred::Or(a, b) => disj.push((*a, *b)),
+        }
+    }
+    true
+}
+
+fn quick_normalize_and_check(ineqs: &mut Vec<LinExpr>) -> bool {
+    let mut set = BTreeSet::new();
+    for raw in ineqs.drain(..) {
+        let norm = raw.normalize_le_zero();
+        if let Some(c) = norm.as_constant() {
+            if c > 0 {
+                return false;
+            }
+            continue;
+        }
+        set.insert(norm);
+    }
+    for e in &set {
+        if let Some(neg) = e.negate() {
+            // If e <= 0 and -e + k <= 0 for k > 0 (i.e. e >= k), wait: check exact negation
+            if let Some(strict_neg) = neg.add(&LinExpr::constant(1))
+                && set.contains(&strict_neg)
+            {
+                return false;
+            }
+        }
+    }
+    ineqs.extend(set);
+    true
+}
+
+fn omega_sat(mut ineqs: Vec<LinExpr>, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    if !quick_normalize_and_check(&mut ineqs) {
+        return false;
+    }
+    if ineqs.is_empty() {
+        return true;
+    }
+
+    // Check for equalities e == 0 (both e <= 0 and -e <= 0 present) with a unit coeff.
+    let ineq_set: BTreeSet<LinExpr> = ineqs.iter().cloned().collect();
+    for e in &ineqs {
+        if let Some(neg) = e.negate()
+            && ineq_set.contains(&neg)
+            && let Some((unit_var, &unit_c)) = e.coeffs.iter().find(|(_, c)| c.abs() == 1)
+        {
+            // e == 0 => unit_c * unit_var + rest = 0 => unit_var = -(unit_c) * rest
+            let mut rest = e.clone();
+            rest.coeffs.remove(unit_var);
+            if let Some(rep) = rest.scale(-unit_c) {
+                let next: Option<Vec<LinExpr>> = ineqs
+                    .iter()
+                    .map(|q| q.substitute_var(unit_var, &rep, 1))
+                    .collect();
+                if let Some(n) = next {
+                    return omega_sat(n, depth + 1);
+                }
+            }
+        }
+    }
+
+    // Collect all variables and choose one to eliminate.
+    let mut vars: BTreeSet<String> = BTreeSet::new();
+    for e in &ineqs {
+        vars.extend(e.coeffs.keys().cloned());
+    }
+    let Some(chosen) = pick_elim_var(&vars, &ineqs) else {
+        return true;
+    };
+
+    let mut lower = Vec::new(); // a * x >= A  (i.e. A - a * x <= 0, a > 0)
+    let mut upper = Vec::new(); // b * x <= B  (i.e. b * x - B <= 0, b > 0)
+    let mut rest = Vec::new();
+
+    for e in ineqs {
+        match e.coeffs.get(&chosen).copied() {
+            None | Some(0) => rest.push(e),
+            Some(c) if c < 0 => {
+                // c * x + R <= 0 with c < 0 => (-c) * x >= R
+                let a = -c;
+                let mut rhs = e;
+                rhs.coeffs.remove(&chosen);
+                lower.push((a, rhs));
+            }
+            Some(c) => {
+                // c * x + R <= 0 with c > 0 => c * x <= -R
+                let mut rhs = e;
+                rhs.coeffs.remove(&chosen);
+                if let Some(neg_rhs) = rhs.negate() {
+                    upper.push((c, neg_rhs));
+                }
+            }
+        }
+    }
+
+    if lower.is_empty() || upper.is_empty() {
+        return omega_sat(rest, depth + 1);
+    }
+
+    let all_lower_unit = lower.iter().all(|(a, _)| *a == 1);
+    let all_upper_unit = upper.iter().all(|(b, _)| *b == 1);
+
+    if all_lower_unit || all_upper_unit {
+        let mut next = rest;
+        for (a, cap_a) in &lower {
+            for (b, cap_b) in &upper {
+                // b * A <= a * B => b * A - a * B <= 0
+                if let (Some(lhs), Some(rhs)) = (cap_a.scale(*b), cap_b.scale(*a))
+                    && let Some(diff) = lhs.sub(&rhs)
+                {
+                    next.push(diff);
+                }
+            }
+        }
+        return omega_sat(next, depth + 1);
+    }
+
+    // Dark shadow: b * A - a * B + (a - 1) * (b - 1) <= 0
+    let mut dark = rest.clone();
+    for (a, cap_a) in &lower {
+        for (b, cap_b) in &upper {
+            if let (Some(lhs), Some(rhs)) = (cap_a.scale(*b), cap_b.scale(*a))
+                && let Some(diff) = lhs.sub(&rhs)
+                && let Some(gap) = (*a - 1).checked_mul(*b - 1)
+                && let Some(shifted) = diff.add(&LinExpr::constant(gap))
+            {
+                dark.push(shifted);
+            }
+        }
+    }
+    if omega_sat(dark, depth + 1) {
+        return true;
+    }
+
+    // Gray shadow splinters for smallest (a * b) pair.
+    if let Some(((a, cap_a), (b, cap_b))) = lower
+        .iter()
+        .flat_map(|l| upper.iter().map(move |u| (l, u)))
+        .min_by_key(|((a, _), (b, _))| a.saturating_mul(*b))
+    {
+        let max_i = ((a * b - a - b) / b).clamp(0, 64);
+        for i in 0..=max_i {
+            if let Some(target) = cap_a.add(&LinExpr::constant(i)) {
+                // a * x = target => test real shadow + equality `a * x == target`
+                let mut branch = rest.clone();
+                for (la, l_a) in &lower {
+                    if let (Some(lhs), Some(rhs)) = (l_a.scale(*a), target.scale(*la))
+                        && let Some(diff) = lhs.sub(&rhs)
+                    {
+                        branch.push(diff);
+                    }
+                }
+                for (ub, u_b) in &upper {
+                    if let (Some(lhs), Some(rhs)) = (target.scale(*ub), u_b.scale(*a))
+                        && let Some(diff) = lhs.sub(&rhs)
+                    {
+                        branch.push(diff);
+                    }
+                }
+                if let (Some(lhs), Some(rhs)) = (target.scale(*b), cap_b.scale(*a))
+                    && let Some(diff) = lhs.sub(&rhs)
+                {
+                    branch.push(diff);
+                }
+                if omega_sat(branch, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn pick_elim_var(vars: &BTreeSet<String>, ineqs: &[LinExpr]) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for v in vars {
+        let mut lower_cnt = 0usize;
+        let mut upper_cnt = 0usize;
+        let mut non_unit = 0usize;
+        for e in ineqs {
+            if let Some(&c) = e.coeffs.get(v) {
+                if c < 0 {
+                    lower_cnt += 1;
+                } else if c > 0 {
+                    upper_cnt += 1;
+                }
+                if c.abs() > 1 {
+                    non_unit += 1;
+                }
+            }
+        }
+        let score = if lower_cnt == 0 || upper_cnt == 0 {
+            0
+        } else {
+            non_unit * 1000 + lower_cnt * upper_cnt
+        };
+        if best.as_ref().is_none_or(|(bscore, _)| score < *bscore) {
+            best = Some((score, v.clone()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+fn bigint_to_i128(n: &BigInt) -> Option<i128> {
+    let mag = n.magnitude().to_u64()?;
+    let val = i128::from(mag);
+    Some(if n.is_neg() { -val } else { val })
+}
+
+// ============================================================================
+// Kinds & Core Type Representation
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Star,
+    Value(String),
+    Arrow(Box<Kind>, Box<Kind>),
+    Var(usize),
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Star => f.write_str("*"),
+            Self::Value(v) => f.write_str(v),
+            Self::Arrow(a, b) => match &**a {
+                Self::Arrow(_, _) => write!(f, "({a}) -> {b}"),
+                _ => write!(f, "{a} -> {b}"),
+            },
+            Self::Var(id) => write!(f, "k{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Ty {
+    Nat,
+    Int,
+    Rat,
+    Bool,
+    Unit,
+    Char,
+    String,
+    Symbol,
+    List(Box<Ty>),
+    Maybe(Box<Ty>),
+    Tuple(Vec<Ty>),
+    Fun {
+        param_name: Option<String>,
+        param: Box<Ty>,
+        effect: Option<Vec<String>>,
+        ret: Box<Ty>,
+    },
+    Lazy(Box<Ty>),
+    Con(String),
+    App(Box<Ty>, Box<Ty>),
+    Var(String),
+    Skolem(usize, String),
+    Meta(usize),
+    Refined {
+        var: String,
+        base: Box<Ty>,
+        pred: Box<Pred>,
+    },
+    IntLit(i128),
+    Arith(TypeArithOp, Box<Ty>, Box<Ty>),
+}
+
+impl Ty {
+    #[must_use]
+    pub fn unlazy(&self) -> &Self {
+        match self {
+            Self::Lazy(inner) => inner.unlazy(),
+            other => other,
+        }
+    }
+
+    #[must_use]
+    pub fn strip_refined(&self) -> &Self {
+        match self.unlazy() {
+            Self::Refined { base, .. } => base.strip_refined(),
+            other => other,
+        }
+    }
+
+    #[must_use]
+    pub fn numeric_tier(&self) -> Option<NumericTier> {
+        match self.strip_refined() {
+            Self::Nat => Some(NumericTier::Nat),
+            Self::Int => Some(NumericTier::Int),
+            Self::Rat => Some(NumericTier::Rat),
+            _ => None,
+        }
+    }
+}
+
+fn head_con_name(ty: &Ty) -> Option<String> {
+    match ty.strip_refined() {
+        Ty::Nat => Some("Nat".to_owned()),
+        Ty::Int => Some("Int".to_owned()),
+        Ty::Rat => Some("Rat".to_owned()),
+        Ty::Bool => Some("Bool".to_owned()),
+        Ty::Unit => Some("Unit".to_owned()),
+        Ty::Char => Some("Char".to_owned()),
+        Ty::String => Some("String".to_owned()),
+        Ty::Symbol => Some("Symbol".to_owned()),
+        Ty::List(_) => Some("List".to_owned()),
+        Ty::Maybe(_) => Some("Maybe".to_owned()),
+        Ty::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
+        Ty::Con(n) => Some(n.clone()),
+        Ty::App(f, _) => head_con_name(f),
+        _ => None,
+    }
+}
+
+fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty.unlazy() {
+        Ty::App(f, a) => Some(((**f).clone(), (**a).clone())),
+        Ty::List(a) => Some((Ty::Con("List".to_owned()), (**a).clone())),
+        Ty::Maybe(a) => Some((Ty::Con("Maybe".to_owned()), (**a).clone())),
+        _ => None,
+    }
+}
+
+fn ty_to_lin_expr(ty: &Ty) -> Option<LinExpr> {
+    match ty.strip_refined() {
+        Ty::IntLit(n) => Some(LinExpr::constant(*n)),
+        Ty::Var(v) => Some(LinExpr::var(v)),
+        Ty::Skolem(id, name) => Some(LinExpr::var(format!("__sk_{id}_{name}"))),
+        Ty::Meta(id) => Some(LinExpr::var(format!("__meta_{id}"))),
+        Ty::Arith(TypeArithOp::Add, l, r) => ty_to_lin_expr(l)?.add(&ty_to_lin_expr(r)?),
+        Ty::Arith(TypeArithOp::Sub, l, r) => ty_to_lin_expr(l)?.sub(&ty_to_lin_expr(r)?),
+        Ty::Arith(TypeArithOp::Mul, l, r) => {
+            let ll = ty_to_lin_expr(l)?;
+            let lr = ty_to_lin_expr(r)?;
+            if let Some(c) = ll.as_constant() {
+                lr.scale(c)
+            } else if let Some(c) = lr.as_constant() {
+                ll.scale(c)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nat => f.write_str("Nat"),
+            Self::Int => f.write_str("Int"),
+            Self::Rat => f.write_str("Rat"),
+            Self::Bool => f.write_str("Bool"),
+            Self::Unit => f.write_str("Unit"),
+            Self::Char => f.write_str("Char"),
+            Self::String => f.write_str("String"),
+            Self::Symbol => f.write_str("Symbol"),
+            Self::List(a) => write!(f, "List {a}"),
+            Self::Maybe(a) => write!(f, "Maybe {a}"),
+            Self::Tuple(xs) => {
+                f.write_str("(")?;
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{x}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Fun {
+                param_name,
+                param,
+                ret,
+                ..
+            } => {
+                if let Some(name) = param_name {
+                    write!(f, "(({name} :: {param}) -> {ret})")
+                } else {
+                    write!(f, "({param} -> {ret})")
+                }
+            }
+            Self::Lazy(inner) => write!(f, "lazy {inner}"),
+            Self::Con(n) => f.write_str(n),
+            Self::App(a, b) => write!(f, "({a} {b})"),
+            Self::Var(v) => f.write_str(v),
+            Self::Skolem(_, v) => f.write_str(v),
+            Self::Meta(id) => write!(f, "?t{id}"),
+            Self::Refined { var, base, .. } => write!(f, "{{{var} :: {base} | ...}}"),
+            Self::IntLit(n) => write!(f, "{n}"),
+            Self::Arith(op, l, r) => {
+                let sym = match op {
+                    TypeArithOp::Add => "+",
+                    TypeArithOp::Sub => "-",
+                    TypeArithOp::Mul => "*",
+                };
+                write!(f, "({l} {sym} {r})")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Environment Structures (Classes, Instances, Constructors, Signatures)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassConstraint {
+    pub class_name: String,
+    pub args: Vec<Ty>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scheme {
+    pub constraints: Vec<ClassConstraint>,
+    pub ty: Ty,
+}
+
+#[derive(Debug, Clone)]
+struct DataInfo {
+    kind: Kind,
+    params: Vec<(String, Kind)>,
+    /// Indices `idx` of `params` where every constructed value satisfies `param_idx >= 0`.
+    nonneg_indices: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct CtorDef {
+    type_name: String,
+    quantified_vars: BTreeSet<String>,
+    field_names: Option<Vec<String>>,
+    field_types: Vec<Ty>,
+    ret_type: Ty,
+}
+
+#[derive(Debug, Clone)]
+struct ClassInfo {
+    supers: Vec<ClassConstraint>,
+    params: Vec<(String, Kind)>,
+    methods: BTreeMap<String, Ty>,
+    defaults: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct InstanceInfo {
+    constraints: Vec<ClassConstraint>,
+    class_name: String,
+    args: Vec<Ty>,
+    span: ByteRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeCheckArtifacts {
+    pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
+    pub fn_param_refinements: BTreeMap<String, Vec<Pred>>,
+}
+
+#[derive(Debug, Clone)]
+struct TypeEnv {
+    types: BTreeMap<String, DataInfo>,
+    type_aliases: BTreeMap<String, (Vec<String>, Ty)>,
+    ctors: BTreeMap<String, CtorDef>,
+    classes: BTreeMap<String, ClassInfo>,
+    instances: BTreeMap<String, Vec<InstanceInfo>>,
+    builtin_sigs: BTreeMap<String, Scheme>,
+    top_sigs: BTreeMap<String, Scheme>,
+    default_types: Vec<Ty>,
+}
+
+impl TypeEnv {
+    fn new(_current_module: Option<ModuleId>) -> Self {
+        let mut env = Self {
+            types: BTreeMap::new(),
+            type_aliases: BTreeMap::new(),
+            ctors: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            builtin_sigs: BTreeMap::new(),
+            top_sigs: BTreeMap::new(),
+            default_types: vec![Ty::Rat],
+        };
+        for prim in [
+            "Nat", "Int", "Rat", "Bool", "Unit", "Char", "String", "Symbol",
+        ] {
+            env.types.insert(
+                prim.to_owned(),
+                DataInfo {
+                    kind: Kind::Star,
+                    params: Vec::new(),
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+        }
+        for hkt in ["List", "Maybe"] {
+            env.types.insert(
+                hkt.to_owned(),
+                DataInfo {
+                    kind: Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                    params: vec![("a".to_owned(), Kind::Star)],
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+        }
+        env.ctors.insert(
+            "True".to_owned(),
+            CtorDef {
+                type_name: "Bool".to_owned(),
+                quantified_vars: BTreeSet::new(),
+                field_names: None,
+                field_types: Vec::new(),
+                ret_type: Ty::Bool,
+            },
+        );
+        env.ctors.insert(
+            "False".to_owned(),
+            CtorDef {
+                type_name: "Bool".to_owned(),
+                quantified_vars: BTreeSet::new(),
+                field_names: None,
+                field_types: Vec::new(),
+                ret_type: Ty::Bool,
+            },
+        );
+        let mut maybe_q = BTreeSet::new();
+        maybe_q.insert("a".to_owned());
+        env.ctors.insert(
+            "Nothing".to_owned(),
+            CtorDef {
+                type_name: "Maybe".to_owned(),
+                quantified_vars: maybe_q.clone(),
+                field_names: None,
+                field_types: Vec::new(),
+                ret_type: Ty::Maybe(Box::new(Ty::Var("a".to_owned()))),
+            },
+        );
+        env.ctors.insert(
+            "Just".to_owned(),
+            CtorDef {
+                type_name: "Maybe".to_owned(),
+                quantified_vars: maybe_q,
+                field_names: None,
+                field_types: vec![Ty::Var("a".to_owned())],
+                ret_type: Ty::Maybe(Box::new(Ty::Var("a".to_owned()))),
+            },
+        );
+
+        env.register_builtin_classes();
+        env
+    }
+
+    fn register_builtin_classes(&mut self) {
+        // Eq a
+        let eq_ty = Ty::Fun {
+            param_name: None,
+            param: Box::new(Ty::Var("a".to_owned())),
+            effect: None,
+            ret: Box::new(Ty::Fun {
+                param_name: None,
+                param: Box::new(Ty::Var("a".to_owned())),
+                effect: None,
+                ret: Box::new(Ty::Bool),
+            }),
+        };
+        let mut eq_methods = BTreeMap::new();
+        eq_methods.insert("eq".to_owned(), eq_ty.clone());
+        self.classes.insert(
+            "Eq".to_owned(),
+            ClassInfo {
+                supers: Vec::new(),
+                params: vec![("a".to_owned(), Kind::Star)],
+                methods: eq_methods,
+                defaults: BTreeSet::new(),
+            },
+        );
+        self.builtin_sigs.insert(
+            "eq".to_owned(),
+            Scheme {
+                constraints: vec![ClassConstraint {
+                    class_name: "Eq".to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                ty: eq_ty,
+            },
+        );
+
+        // Eq a => Ord a
+        let cmp_ty = Ty::Fun {
+            param_name: None,
+            param: Box::new(Ty::Var("a".to_owned())),
+            effect: None,
+            ret: Box::new(Ty::Fun {
+                param_name: None,
+                param: Box::new(Ty::Var("a".to_owned())),
+                effect: None,
+                ret: Box::new(Ty::Int),
+            }),
+        };
+        let mut ord_methods = BTreeMap::new();
+        ord_methods.insert("compare".to_owned(), cmp_ty.clone());
+        self.classes.insert(
+            "Ord".to_owned(),
+            ClassInfo {
+                supers: vec![ClassConstraint {
+                    class_name: "Eq".to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                params: vec![("a".to_owned(), Kind::Star)],
+                methods: ord_methods,
+                defaults: BTreeSet::new(),
+            },
+        );
+        self.builtin_sigs.insert(
+            "compare".to_owned(),
+            Scheme {
+                constraints: vec![ClassConstraint {
+                    class_name: "Ord".to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                ty: cmp_ty,
+            },
+        );
+
+        // Show a
+        let show_ty = Ty::Fun {
+            param_name: None,
+            param: Box::new(Ty::Var("a".to_owned())),
+            effect: None,
+            ret: Box::new(Ty::String),
+        };
+        let mut show_methods = BTreeMap::new();
+        show_methods.insert("show".to_owned(), show_ty.clone());
+        self.classes.insert(
+            "Show".to_owned(),
+            ClassInfo {
+                supers: Vec::new(),
+                params: vec![("a".to_owned(), Kind::Star)],
+                methods: show_methods,
+                defaults: BTreeSet::new(),
+            },
+        );
+        self.builtin_sigs.insert(
+            "show".to_owned(),
+            Scheme {
+                constraints: vec![ClassConstraint {
+                    class_name: "Show".to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                ty: show_ty,
+            },
+        );
+
+        self.builtin_sigs.insert(
+            "not".to_owned(),
+            Scheme {
+                constraints: Vec::new(),
+                ty: Ty::Fun {
+                    param_name: None,
+                    param: Box::new(Ty::Bool),
+                    effect: None,
+                    ret: Box::new(Ty::Bool),
+                },
+            },
+        );
+
+        // Builtin instances for Eq, Ord, Show on primitive types
+        for cls in ["Eq", "Ord", "Show"] {
+            let list = self.instances.entry(cls.to_owned()).or_default();
+            for prim in [
+                Ty::Nat,
+                Ty::Int,
+                Ty::Rat,
+                Ty::Bool,
+                Ty::Unit,
+                Ty::Char,
+                Ty::String,
+                Ty::Symbol,
+            ] {
+                list.push(InstanceInfo {
+                    constraints: Vec::new(),
+                    class_name: cls.to_owned(),
+                    args: vec![prim],
+                    span: ByteRange::new(0, 0),
+                });
+            }
+            list.push(InstanceInfo {
+                constraints: vec![ClassConstraint {
+                    class_name: cls.to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                class_name: cls.to_owned(),
+                args: vec![Ty::List(Box::new(Ty::Var("a".to_owned())))],
+                span: ByteRange::new(0, 0),
+            });
+            list.push(InstanceInfo {
+                constraints: vec![ClassConstraint {
+                    class_name: cls.to_owned(),
+                    args: vec![Ty::Var("a".to_owned())],
+                }],
+                class_name: cls.to_owned(),
+                args: vec![Ty::Maybe(Box::new(Ty::Var("a".to_owned())))],
+                span: ByteRange::new(0, 0),
+            });
+        }
+    }
+
+    fn export_public_into(&self, target: &mut TypeEnv, module: &Module) {
+        let mut pub_types = BTreeSet::new();
+        let mut pub_classes = BTreeSet::new();
+        let mut pub_sigs = BTreeSet::new();
+
+        for decl in &module.decls {
+            match &decl.node {
+                Decl::Data { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                    pub_types.insert(name.clone());
+                }
+                Decl::TypeAlias { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                    pub_types.insert(name.clone());
+                }
+                Decl::Class { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                    pub_classes.insert(name.clone());
+                }
+                Decl::TypeSig { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                    pub_sigs.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        for tname in &pub_types {
+            if let Some(info) = self.types.get(tname) {
+                target.types.insert(tname.clone(), info.clone());
+            }
+            if let Some(alias) = self.type_aliases.get(tname) {
+                target.type_aliases.insert(tname.clone(), alias.clone());
+            }
+        }
+        for (cname, cdef) in &self.ctors {
+            if pub_types.contains(&cdef.type_name) {
+                target.ctors.insert(cname.clone(), cdef.clone());
+            }
+        }
+        for cls_name in &pub_classes {
+            if let Some(cinfo) = self.classes.get(cls_name) {
+                target.classes.insert(cls_name.clone(), cinfo.clone());
+                for mname in cinfo.methods.keys() {
+                    if let Some(sig) = self.top_sigs.get(mname) {
+                        target.top_sigs.insert(mname.clone(), sig.clone());
+                    }
+                }
+            }
+        }
+        for sname in &pub_sigs {
+            if let Some(sig) = self.top_sigs.get(sname) {
+                target.top_sigs.insert(sname.clone(), sig.clone());
+            }
+        }
+        for (cls_name, insts) in &self.instances {
+            let entry = target.instances.entry(cls_name.clone()).or_default();
+            for inst in insts {
+                if inst.span != ByteRange::new(0, 0)
+                    && !entry
+                        .iter()
+                        .any(|e| e.class_name == inst.class_name && e.args == inst.args)
+                {
+                    entry.push(inst.clone());
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Kind Inference & Unification
+// ============================================================================
+
+struct KindChecker {
+    bindings: Vec<Option<Kind>>,
+}
+
+impl KindChecker {
+    fn new() -> Self {
+        Self {
+            bindings: Vec::new(),
+        }
+    }
+
+    fn fresh(&mut self) -> Kind {
+        let id = self.bindings.len();
+        self.bindings.push(None);
+        Kind::Var(id)
+    }
+
+    fn resolve(&self, k: &Kind) -> Kind {
+        match k {
+            Kind::Var(id) => match self.bindings.get(*id).and_then(Option::as_ref) {
+                Some(bound) => self.resolve(bound),
+                None => Kind::Var(*id),
+            },
+            Kind::Arrow(a, b) => Kind::Arrow(Box::new(self.resolve(a)), Box::new(self.resolve(b))),
+            other => other.clone(),
+        }
+    }
+
+    fn default_star(&self, k: &Kind) -> Kind {
+        match self.resolve(k) {
+            Kind::Var(_) => Kind::Star,
+            Kind::Arrow(a, b) => Kind::Arrow(
+                Box::new(self.default_star(&a)),
+                Box::new(self.default_star(&b)),
+            ),
+            other => other,
+        }
+    }
+
+    fn occurs(&self, id: usize, k: &Kind) -> bool {
+        match self.resolve(k) {
+            Kind::Var(other) => id == other,
+            Kind::Arrow(a, b) => self.occurs(id, &a) || self.occurs(id, &b),
+            _ => false,
+        }
+    }
+
+    fn unify(&mut self, k1: &Kind, k2: &Kind) -> Result<(), (Kind, Kind)> {
+        let r1 = self.resolve(k1);
+        let r2 = self.resolve(k2);
+        match (r1, r2) {
+            (Kind::Star, Kind::Star) => Ok(()),
+            (Kind::Value(a), Kind::Value(b)) if a == b => Ok(()),
+            // Allow Nat kind to match Int value kind
+            (Kind::Value(a), Kind::Value(b))
+                if (a == "Nat" && b == "Int") || (a == "Int" && b == "Nat") =>
+            {
+                Ok(())
+            }
+            (Kind::Var(a), Kind::Var(b)) if a == b => Ok(()),
+            (Kind::Var(id), other) | (other, Kind::Var(id)) => {
+                if self.occurs(id, &other) {
+                    Err((Kind::Var(id), other))
+                } else {
+                    self.bindings[id] = Some(other);
+                    Ok(())
+                }
+            }
+            (Kind::Arrow(a1, b1), Kind::Arrow(a2, b2)) => {
+                self.unify(&a1, &a2)?;
+                self.unify(&b1, &b2)
+            }
+            (a, b) => Err((a, b)),
+        }
+    }
+
+    fn lower_kind_expr(&self, ke: &KindExpr) -> Kind {
+        match ke {
+            KindExpr::Star => Kind::Star,
+            KindExpr::Value(name) => Kind::Value(name.clone()),
+            KindExpr::Arrow(l, r) => Kind::Arrow(
+                Box::new(self.lower_kind_expr(&l.node)),
+                Box::new(self.lower_kind_expr(&r.node)),
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_type_expr_kind(
+        &mut self,
+        file: &str,
+        source: &str,
+        ty: &TypeExpr,
+        span: ByteRange,
+        env: &TypeEnv,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+    ) -> Option<Kind> {
+        match ty {
+            TypeExpr::Unit => Some(Kind::Star),
+            TypeExpr::IntLit(_) => Some(Kind::Value("Int".to_owned())),
+            TypeExpr::Arith { lhs, rhs, .. } => {
+                let lk = self
+                    .infer_type_expr_kind(file, source, &lhs.node, lhs.span, env, var_kinds, bag)?;
+                let rk = self
+                    .infer_type_expr_kind(file, source, &rhs.node, rhs.span, env, var_kinds, bag)?;
+                let int_k = Kind::Value("Int".to_owned());
+                if let Err((a, b)) = self.unify(&lk, &int_k) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, lhs.span),
+                        format!("kind mismatch in type arithmetic: expected `{b}`, found `{a}`"),
+                    ));
+                }
+                if let Err((a, b)) = self.unify(&rk, &int_k) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, rhs.span),
+                        format!("kind mismatch in type arithmetic: expected `{b}`, found `{a}`"),
+                    ));
+                }
+                Some(int_k)
+            }
+            TypeExpr::Var(name) => Some(
+                var_kinds
+                    .entry(name.clone())
+                    .or_insert_with(|| self.fresh())
+                    .clone(),
+            ),
+            TypeExpr::Con(name) => {
+                if let Some(info) = env.types.get(name) {
+                    Some(info.kind.clone())
+                } else if let Some((params, _)) = env.type_aliases.get(name) {
+                    let mut k = Kind::Star;
+                    for _ in params.iter().rev() {
+                        k = Kind::Arrow(Box::new(Kind::Star), Box::new(k));
+                    }
+                    Some(k)
+                } else {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(file, source, span),
+                        format!("unbound type constructor `{name}`"),
+                    ));
+                    None
+                }
+            }
+            TypeExpr::QualifiedCon(_) => Some(Kind::Star),
+            TypeExpr::Lazy(inner) => self.infer_type_expr_kind(
+                file,
+                source,
+                &inner.node,
+                inner.span,
+                env,
+                var_kinds,
+                bag,
+            ),
+            TypeExpr::Tuple(elems) => {
+                for e in elems {
+                    if let Some(ek) = self
+                        .infer_type_expr_kind(file, source, &e.node, e.span, env, var_kinds, bag)
+                        && let Err((a, b)) = self.unify(&ek, &Kind::Star)
+                    {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02110"),
+                            span_for(file, source, e.span),
+                            format!("tuple element must have kind `{b}`, found `{a}`"),
+                        ));
+                    }
+                }
+                Some(Kind::Star)
+            }
+            TypeExpr::Fun { param, ret, .. } => {
+                if let Some(pk) = self.infer_type_expr_kind(
+                    file,
+                    source,
+                    &param.node,
+                    param.span,
+                    env,
+                    var_kinds,
+                    bag,
+                ) && let Err((a, b)) = self.unify(&pk, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, param.span),
+                        format!("function parameter type must have kind `{b}`, found `{a}`"),
+                    ));
+                }
+                if let Some(rk) = self
+                    .infer_type_expr_kind(file, source, &ret.node, ret.span, env, var_kinds, bag)
+                    && let Err((a, b)) = self.unify(&rk, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, ret.span),
+                        format!("function return type must have kind `{b}`, found `{a}`"),
+                    ));
+                }
+                Some(Kind::Star)
+            }
+            TypeExpr::DepFun {
+                param_name,
+                param,
+                ret,
+                ..
+            } => {
+                if let Some(pk) = self.infer_type_expr_kind(
+                    file,
+                    source,
+                    &param.node,
+                    param.span,
+                    env,
+                    var_kinds,
+                    bag,
+                ) && let Err((a, b)) = self.unify(&pk, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, param.span),
+                        format!("dependent parameter type must have kind `{b}`, found `{a}`"),
+                    ));
+                }
+                let val_kind = value_kind_of_type(&param.node).unwrap_or(Kind::Star);
+                let prev = var_kinds.insert(param_name.clone(), val_kind);
+                if let Some(rk) = self
+                    .infer_type_expr_kind(file, source, &ret.node, ret.span, env, var_kinds, bag)
+                    && let Err((a, b)) = self.unify(&rk, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, ret.span),
+                        format!("dependent return type must have kind `{b}`, found `{a}`"),
+                    ));
+                }
+                if let Some(p) = prev {
+                    var_kinds.insert(param_name.clone(), p);
+                } else {
+                    var_kinds.remove(param_name);
+                }
+                Some(Kind::Star)
+            }
+            TypeExpr::Refined { base, .. } => {
+                self.infer_type_expr_kind(file, source, &base.node, base.span, env, var_kinds, bag)
+            }
+            TypeExpr::Constrained { constraints, ty } => {
+                for c in constraints {
+                    self.check_constraint_kind(file, source, c, env, var_kinds, bag);
+                }
+                self.infer_type_expr_kind(file, source, &ty.node, ty.span, env, var_kinds, bag)
+            }
+            TypeExpr::App(f, a) => {
+                let fk =
+                    self.infer_type_expr_kind(file, source, &f.node, f.span, env, var_kinds, bag)?;
+                let ak =
+                    self.infer_type_expr_kind(file, source, &a.node, a.span, env, var_kinds, bag)?;
+                let param_k = self.fresh();
+                let res_k = self.fresh();
+                let arrow_k = Kind::Arrow(Box::new(param_k.clone()), Box::new(res_k.clone()));
+                if let Err((k1, k2)) = self.unify(&fk, &arrow_k) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, span),
+                        format!(
+                            "kind mismatch in type application: cannot apply `{k1}` (expected `{k2}`)"
+                        ),
+                    ));
+                    return None;
+                }
+                if let Err((k1, k2)) = self.unify(&ak, &param_k) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, a.span),
+                        format!("kind mismatch in type argument: expected `{k2}`, found `{k1}`"),
+                    ));
+                    return None;
+                }
+                Some(self.resolve(&res_k))
+            }
+        }
+    }
+
+    fn check_constraint_kind(
+        &mut self,
+        file: &str,
+        source: &str,
+        c: &Spanned<TypeConstraint>,
+        env: &TypeEnv,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+    ) {
+        let Some(cls) = env.classes.get(&c.node.class_name) else {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02102"),
+                span_for(file, source, c.span),
+                format!("unbound type class `{}`", c.node.class_name),
+            ));
+            return;
+        };
+        if c.node.args.len() != cls.params.len() {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02110"),
+                span_for(file, source, c.span),
+                format!(
+                    "type class `{}` expects {} arguments, found {}",
+                    c.node.class_name,
+                    cls.params.len(),
+                    c.node.args.len()
+                ),
+            ));
+            return;
+        }
+        for (arg, (_, expected_k)) in c.node.args.iter().zip(cls.params.iter()) {
+            if let Some(actual_k) =
+                self.infer_type_expr_kind(file, source, &arg.node, arg.span, env, var_kinds, bag)
+                && let Err((a, b)) = self.unify(&actual_k, expected_k)
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02110"),
+                    span_for(file, source, arg.span),
+                    format!(
+                        "kind mismatch for class `{}` argument: expected `{b}`, found `{a}`",
+                        c.node.class_name
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn value_kind_of_type(ty: &TypeExpr) -> Option<Kind> {
+    match ty {
+        TypeExpr::Con(c) if matches!(c.as_str(), "Int" | "Nat") => Some(Kind::Value("Int".into())),
+        TypeExpr::Con(c) => Some(Kind::Value(c.clone())),
+        TypeExpr::Refined { base, .. } => value_kind_of_type(&base.node),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// AST -> Ty / Pred Lowering
+// ============================================================================
+
+fn span_for(file: &str, source: &str, range: ByteRange) -> Span {
+    if source.is_empty() {
+        Span::new(file, 1, 1, range)
+    } else {
+        Span::from_source(file, source, range.start, range.end)
+    }
+}
+
+fn expr_to_lin_opt(expr: &Expr) -> Option<LinExpr> {
+    match expr {
+        Expr::Nat(n) => {
+            let v = i128::from(n.to_u64()?);
+            Some(LinExpr::constant(v))
+        }
+        Expr::Neg(inner) => expr_to_lin_opt(&inner.node)?.negate(),
+        Expr::Var(name) => Some(LinExpr::var(name)),
+        Expr::BinOp {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => expr_to_lin_opt(&lhs.node)?.add(&expr_to_lin_opt(&rhs.node)?),
+        Expr::BinOp {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => expr_to_lin_opt(&lhs.node)?.sub(&expr_to_lin_opt(&rhs.node)?),
+        Expr::BinOp {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            let l = expr_to_lin_opt(&lhs.node)?;
+            let r = expr_to_lin_opt(&rhs.node)?;
+            if let Some(c) = l.as_constant() {
+                r.scale(c)
+            } else if let Some(c) = r.as_constant() {
+                l.scale(c)
+            } else {
+                Some(LinExpr::var(format!("__opaque_{expr:?}")))
+            }
+        }
+        _ => Some(LinExpr::var(format!("__opaque_{expr:?}"))),
+    }
+}
+
+fn expr_to_pred(expr: &Expr) -> Pred {
+    match expr {
+        Expr::Con(c) if c == "True" => Pred::True,
+        Expr::Con(c) if c == "False" => Pred::False,
+        Expr::Var(name) => Pred::eq(
+            &LinExpr::var(format!("__bool_{name}")),
+            &LinExpr::constant(1),
+        ),
+        Expr::App(f, a) if matches!(&f.node, Expr::Var(v) if v == "not") => {
+            expr_to_pred(&a.node).not()
+        }
+        Expr::BinOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => Pred::and(expr_to_pred(&lhs.node), expr_to_pred(&rhs.node)),
+        Expr::BinOp {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => Pred::or(expr_to_pred(&lhs.node), expr_to_pred(&rhs.node)),
+        Expr::BinOp { op, lhs, rhs } if op.is_comparison() => {
+            let (Some(l), Some(r)) = (expr_to_lin_opt(&lhs.node), expr_to_lin_opt(&rhs.node))
+            else {
+                return Pred::True;
+            };
+            match op {
+                BinOp::Eq => Pred::eq(&l, &r),
+                BinOp::Ne => Pred::ne(&l, &r),
+                BinOp::Lt => Pred::lt(&l, &r),
+                BinOp::Le => Pred::le(&l, &r),
+                BinOp::Gt => Pred::gt(&l, &r),
+                BinOp::Ge => Pred::ge(&l, &r),
+                _ => Pred::True,
+            }
+        }
+        _ => Pred::eq(
+            &LinExpr::var(format!("__bterm_{expr:?}")),
+            &LinExpr::constant(1),
+        ),
+    }
+}
+
+fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
+    match ty {
+        TypeExpr::Unit => Ty::Unit,
+        TypeExpr::Var(v) => Ty::Var(v.clone()),
+        TypeExpr::Lazy(inner) => Ty::Lazy(Box::new(lower_type_expr(&inner.node, env))),
+        TypeExpr::Tuple(xs) => {
+            Ty::Tuple(xs.iter().map(|x| lower_type_expr(&x.node, env)).collect())
+        }
+        TypeExpr::Fun { param, effect, ret } => {
+            let p_ty = lower_type_expr(&param.node, env);
+            let p_name = match &p_ty {
+                Ty::Refined { var, .. } => Some(var.clone()),
+                _ => None,
+            };
+            Ty::Fun {
+                param_name: p_name,
+                param: Box::new(p_ty),
+                effect: effect.clone(),
+                ret: Box::new(lower_type_expr(&ret.node, env)),
+            }
+        }
+        TypeExpr::DepFun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: Some(param_name.clone()),
+            param: Box::new(lower_type_expr(&param.node, env)),
+            effect: effect.clone(),
+            ret: Box::new(lower_type_expr(&ret.node, env)),
+        },
+        TypeExpr::Constrained { ty, .. } => lower_type_expr(&ty.node, env),
+        TypeExpr::Refined { var, base, pred } => Ty::Refined {
+            var: var.clone(),
+            base: Box::new(lower_type_expr(&base.node, env)),
+            pred: Box::new(expr_to_pred(&pred.node)),
+        },
+        TypeExpr::IntLit(n) => Ty::IntLit(bigint_to_i128(n).unwrap_or(0)),
+        TypeExpr::Arith { op, lhs, rhs } => Ty::Arith(
+            *op,
+            Box::new(lower_type_expr(&lhs.node, env)),
+            Box::new(lower_type_expr(&rhs.node, env)),
+        ),
+        TypeExpr::QualifiedCon(segs) => Ty::Con(segs.join(".")),
+        TypeExpr::Con(name) => match name.as_str() {
+            "Nat" => Ty::Nat,
+            "Int" => Ty::Int,
+            "Rat" => Ty::Rat,
+            "Bool" => Ty::Bool,
+            "Unit" => Ty::Unit,
+            "Char" => Ty::Char,
+            "String" => Ty::String,
+            "Symbol" => Ty::Symbol,
+            _ => {
+                if let Some((params, target)) = env.type_aliases.get(name)
+                    && params.is_empty()
+                {
+                    return target.clone();
+                }
+                Ty::Con(name.clone())
+            }
+        },
+        TypeExpr::App(f, a) => {
+            let mut args = vec![lower_type_expr(&a.node, env)];
+            let mut head = &f.node;
+            while let TypeExpr::App(inf, ina) = head {
+                args.push(lower_type_expr(&ina.node, env));
+                head = &inf.node;
+            }
+            args.reverse();
+            match head {
+                TypeExpr::Con(name) if name == "List" && args.len() == 1 => {
+                    Ty::List(Box::new(args.remove(0)))
+                }
+                TypeExpr::Con(name) if name == "Maybe" && args.len() == 1 => {
+                    Ty::Maybe(Box::new(args.remove(0)))
+                }
+                TypeExpr::Con(name) => {
+                    if let Some((params, target)) = env.type_aliases.get(name)
+                        && params.len() == args.len()
+                    {
+                        let map: BTreeMap<String, Ty> = params.iter().cloned().zip(args).collect();
+                        return subst_ty(target, &map);
+                    }
+                    let mut acc = Ty::Con(name.clone());
+                    for arg in args {
+                        acc = Ty::App(Box::new(acc), Box::new(arg));
+                    }
+                    acc
+                }
+                _ => {
+                    let mut acc = lower_type_expr(head, env);
+                    for arg in args {
+                        acc = Ty::App(Box::new(acc), Box::new(arg));
+                    }
+                    acc
+                }
+            }
+        }
+    }
+}
+
+fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
+    let mut constraints = Vec::new();
+    let mut cur = ty;
+    while let TypeExpr::Constrained {
+        constraints: cs,
+        ty: inner,
+    } = cur
+    {
+        for c in cs {
+            constraints.push(ClassConstraint {
+                class_name: c.node.class_name.clone(),
+                args: c
+                    .node
+                    .args
+                    .iter()
+                    .map(|a| lower_type_expr(&a.node, env))
+                    .collect(),
+            });
+        }
+        cur = &inner.node;
+    }
+    Scheme {
+        constraints,
+        ty: lower_type_expr(cur, env),
+    }
+}
+
+fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Var(v) => map.get(v).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::List(a) => Ty::List(Box::new(subst_ty(a, map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_ty(a, map))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_ty(x, map)).collect()),
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: param_name.clone(),
+            param: Box::new(subst_ty(param, map)),
+            effect: effect.clone(),
+            ret: Box::new(subst_ty(ret, map)),
+        },
+        Ty::Lazy(inner) => Ty::Lazy(Box::new(subst_ty(inner, map))),
+        Ty::App(f, a) => Ty::App(Box::new(subst_ty(f, map)), Box::new(subst_ty(a, map))),
+        Ty::Refined { var, base, pred } => {
+            let mut next_pred = (**pred).clone();
+            for (k, v) in map {
+                if k != var
+                    && let Some(lin) = ty_to_lin_expr(v)
+                {
+                    next_pred = next_pred.substitute_var(k, &lin);
+                }
+            }
+            Ty::Refined {
+                var: var.clone(),
+                base: Box::new(subst_ty(base, map)),
+                pred: Box::new(next_pred),
+            }
+        }
+        Ty::Arith(op, l, r) => {
+            Ty::Arith(*op, Box::new(subst_ty(l, map)), Box::new(subst_ty(r, map)))
+        }
+        other => other.clone(),
+    }
+}
+
+fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
+    match ty {
+        Ty::Skolem(id, _) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::List(a) => Ty::List(Box::new(subst_skolem(a, map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_skolem(a, map))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_skolem(x, map)).collect()),
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: param_name.clone(),
+            param: Box::new(subst_skolem(param, map)),
+            effect: effect.clone(),
+            ret: Box::new(subst_skolem(ret, map)),
+        },
+        Ty::Lazy(inner) => Ty::Lazy(Box::new(subst_skolem(inner, map))),
+        Ty::App(f, a) => Ty::App(
+            Box::new(subst_skolem(f, map)),
+            Box::new(subst_skolem(a, map)),
+        ),
+        Ty::Refined { var, base, pred } => Ty::Refined {
+            var: var.clone(),
+            base: Box::new(subst_skolem(base, map)),
+            pred: pred.clone(),
+        },
+        Ty::Arith(op, l, r) => Ty::Arith(
+            *op,
+            Box::new(subst_skolem(l, map)),
+            Box::new(subst_skolem(r, map)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::Var(v) => {
+            out.insert(v.clone());
+        }
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => collect_free_vars(a, out),
+        Ty::Tuple(xs) => {
+            for x in xs {
+                collect_free_vars(x, out);
+            }
+        }
+        Ty::Fun {
+            param_name,
+            param,
+            ret,
+            ..
+        } => {
+            collect_free_vars(param, out);
+            let mut inner = BTreeSet::new();
+            collect_free_vars(ret, &mut inner);
+            if let Some(p) = param_name {
+                inner.remove(p);
+            }
+            out.extend(inner);
+        }
+        Ty::App(f, a) | Ty::Arith(_, f, a) => {
+            collect_free_vars(f, out);
+            collect_free_vars(a, out);
+        }
+        Ty::Refined { base, .. } => collect_free_vars(base, out),
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Type Unification, Constraints, and Bidirectional Inference
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct PendingClassObligation {
+    constraint: ClassConstraint,
+    span: ByteRange,
+}
+
+#[derive(Debug, Clone)]
+struct PendingIndexObligation {
+    lhs: Ty,
+    rhs: Ty,
+    assumptions: Vec<Pred>,
+    span: ByteRange,
+}
+
+struct TypeEngine<'a> {
+    file: &'a str,
+    source: &'a str,
+    env: &'a TypeEnv,
+    bag: &'a mut DiagnosticBag,
+    metas: Vec<Option<Ty>>,
+    next_skolem: usize,
+    pending_classes: Vec<PendingClassObligation>,
+    pending_indices: Vec<PendingIndexObligation>,
+    numeric_metas: BTreeSet<usize>,
+    case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
+}
+
+impl<'a> TypeEngine<'a> {
+    fn new(file: &'a str, source: &'a str, env: &'a TypeEnv, bag: &'a mut DiagnosticBag) -> Self {
+        Self {
+            file,
+            source,
+            env,
+            bag,
+            metas: Vec::new(),
+            next_skolem: 1,
+            pending_classes: Vec::new(),
+            pending_indices: Vec::new(),
+            numeric_metas: BTreeSet::new(),
+            case_scrutinees: BTreeMap::new(),
+        }
+    }
+
+    fn fresh_meta(&mut self) -> Ty {
+        let id = self.metas.len();
+        self.metas.push(None);
+        Ty::Meta(id)
+    }
+
+    fn fresh_skolem(&mut self, name: &str) -> Ty {
+        let id = self.next_skolem;
+        self.next_skolem += 1;
+        Ty::Skolem(id, name.to_owned())
+    }
+
+    fn resolve(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+                Some(bound) => self.resolve(bound),
+                None => Ty::Meta(*id),
+            },
+            Ty::List(a) => Ty::List(Box::new(self.resolve(a))),
+            Ty::Maybe(a) => Ty::Maybe(Box::new(self.resolve(a))),
+            Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| self.resolve(x)).collect()),
+            Ty::Fun {
+                param_name,
+                param,
+                effect,
+                ret,
+            } => Ty::Fun {
+                param_name: param_name.clone(),
+                param: Box::new(self.resolve(param)),
+                effect: effect.clone(),
+                ret: Box::new(self.resolve(ret)),
+            },
+            Ty::Lazy(inner) => Ty::Lazy(Box::new(self.resolve(inner))),
+            Ty::App(f, a) => {
+                let rf = self.resolve(f);
+                let ra = self.resolve(a);
+                if let Ty::Con(ref cname) = rf {
+                    if cname == "List" {
+                        return Ty::List(Box::new(ra));
+                    }
+                    if cname == "Maybe" {
+                        return Ty::Maybe(Box::new(ra));
+                    }
+                }
+                Ty::App(Box::new(rf), Box::new(ra))
+            }
+            Ty::Refined { var, base, pred } => Ty::Refined {
+                var: var.clone(),
+                base: Box::new(self.resolve(base)),
+                pred: pred.clone(),
+            },
+            Ty::Arith(op, l, r) => {
+                Ty::Arith(*op, Box::new(self.resolve(l)), Box::new(self.resolve(r)))
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(&self, id: usize, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Meta(other) => id == other,
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.occurs(id, &a),
+            Ty::Tuple(xs) => xs.iter().any(|x| self.occurs(id, x)),
+            Ty::Fun { param, ret, .. } => self.occurs(id, &param) || self.occurs(id, &ret),
+            Ty::App(f, a) | Ty::Arith(_, f, a) => self.occurs(id, &f) || self.occurs(id, &a),
+            Ty::Refined { base, .. } => self.occurs(id, &base),
+            _ => false,
+        }
+    }
+
+    fn instantiate_scheme(&mut self, scheme: &Scheme, span: ByteRange) -> Ty {
+        let mut vars = BTreeSet::new();
+        collect_free_vars(&scheme.ty, &mut vars);
+        for c in &scheme.constraints {
+            for a in &c.args {
+                collect_free_vars(a, &mut vars);
+            }
+        }
+        let mut map = BTreeMap::new();
+        for v in vars {
+            map.insert(v, self.fresh_meta());
+        }
+        for c in &scheme.constraints {
+            self.pending_classes.push(PendingClassObligation {
+                constraint: ClassConstraint {
+                    class_name: c.class_name.clone(),
+                    args: c.args.iter().map(|a| subst_ty(a, &map)).collect(),
+                },
+                span,
+            });
+        }
+        subst_ty(&scheme.ty, &map)
+    }
+
+    fn rigidify_scheme(
+        &mut self,
+        scheme: &Scheme,
+    ) -> (Vec<ClassConstraint>, Ty, BTreeMap<String, Ty>) {
+        let mut vars = BTreeSet::new();
+        collect_free_vars(&scheme.ty, &mut vars);
+        for c in &scheme.constraints {
+            for a in &c.args {
+                collect_free_vars(a, &mut vars);
+            }
+        }
+        let mut map = BTreeMap::new();
+        for v in vars {
+            let sk = self.fresh_skolem(&v);
+            map.insert(v, sk);
+        }
+        let assumed = scheme
+            .constraints
+            .iter()
+            .map(|c| ClassConstraint {
+                class_name: c.class_name.clone(),
+                args: c.args.iter().map(|a| subst_ty(a, &map)).collect(),
+            })
+            .collect();
+        (assumed, subst_ty(&scheme.ty, &map), map)
+    }
+
+    fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
+        match self.resolve(ty) {
+            Ty::Meta(id) => {
+                out.insert(id);
+            }
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_metas(&a, out),
+            Ty::Tuple(xs) => {
+                for x in xs {
+                    self.collect_metas(&x, out);
+                }
+            }
+            Ty::Fun { param, ret, .. } => {
+                self.collect_metas(&param, out);
+                self.collect_metas(&ret, out);
+            }
+            Ty::App(f, a) | Ty::Arith(_, f, a) => {
+                self.collect_metas(&f, out);
+                self.collect_metas(&a, out);
+            }
+            Ty::Refined { base, .. } => self.collect_metas(&base, out),
+            _ => {}
+        }
+    }
+
+    fn generalize(&self, ty: &Ty, env_metas: &BTreeSet<usize>) -> Scheme {
+        let mut ty_metas = BTreeSet::new();
+        self.collect_metas(ty, &mut ty_metas);
+        let mut map = BTreeMap::new();
+        for (idx, m) in ty_metas.difference(env_metas).enumerate() {
+            map.insert(*m, Ty::Var(format!("__g{idx}")));
+        }
+        let resolved = self.resolve(ty);
+        Scheme {
+            constraints: Vec::new(),
+            ty: replace_metas_with_vars(&resolved, &map),
+        }
+    }
+
+    /// Checks `actual <= expected` (with `Nat <: Int <: Rat`, covariance, and meta unification),
+    /// recording index equalities in `index_eqs` if `expected` and `actual` contain index expressions.
+    fn unify_sub(
+        &mut self,
+        actual: &Ty,
+        expected: &Ty,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        let a = subst_skolem(&self.resolve(actual), local_eqs);
+        let e = subst_skolem(&self.resolve(expected), local_eqs);
+        let a = a.strip_refined().clone();
+        let e = e.strip_refined().clone();
+
+        if a == e {
+            return Ok(());
+        }
+
+        // Handle integer index expressions (IntLit / Arith / Meta / value-kinded Vars)
+        if is_index_ty(&a) || is_index_ty(&e) {
+            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &e) {
+                if !self.occurs(*id, other) {
+                    self.metas[*id] = Some(other.clone());
+                }
+                return Ok(());
+            }
+            if let Some((id, solved)) = solve_linear_meta(&a, &e)
+                && !self.occurs(id, &solved)
+            {
+                self.metas[id] = Some(solved);
+                return Ok(());
+            }
+            if let Some((id, solved)) = solve_linear_meta(&e, &a)
+                && !self.occurs(id, &solved)
+            {
+                self.metas[id] = Some(solved);
+                return Ok(());
+            }
+            if has_meta(&a) || has_meta(&e) {
+                self.pending_indices.push(PendingIndexObligation {
+                    lhs: a,
+                    rhs: e,
+                    assumptions: assumptions.to_vec(),
+                    span: ByteRange::new(0, 0),
+                });
+                return Ok(());
+            }
+            if let (Some(la), Some(le)) = (ty_to_lin_expr(&a), ty_to_lin_expr(&e)) {
+                let goal = Pred::eq(&la, &le);
+                if entails(assumptions, &goal) {
+                    return Ok(());
+                }
+                return Err(TypeErrKind::index_mismatch(a, e));
+            }
+        }
+
+        match (&a, &e) {
+            (Ty::Meta(id1), Ty::Meta(id2)) if id1 == id2 => Ok(()),
+            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+                if self.occurs(*id, other) {
+                    Err(TypeErrKind::mismatch(a, e))
+                } else {
+                    self.metas[*id] = Some(other.clone());
+                    Ok(())
+                }
+            }
+            // Numeric widening Nat <: Int <: Rat
+            (Ty::Nat, Ty::Int | Ty::Rat) | (Ty::Int, Ty::Rat) => Ok(()),
+            (Ty::List(x), Ty::List(y)) => self.unify_sub(x, y, assumptions, local_eqs),
+            (Ty::Maybe(x), Ty::Maybe(y)) => self.unify_sub(x, y, assumptions, local_eqs),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.unify_sub(x, y, assumptions, local_eqs)?;
+                }
+                Ok(())
+            }
+            (
+                Ty::Fun {
+                    param: p1, ret: r1, ..
+                },
+                Ty::Fun {
+                    param: p2, ret: r2, ..
+                },
+            ) => {
+                self.unify_sub(p2, p1, assumptions, local_eqs)?;
+                self.unify_sub(r1, r2, assumptions, local_eqs)
+            }
+            (Ty::Con(n1), Ty::Con(n2)) if n1 == n2 => Ok(()),
+            (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
+            (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
+            _ => {
+                if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&a), decompose_app(&e)) {
+                    self.unify_exact(&f1, &f2, assumptions, local_eqs)?;
+                    self.unify_sub(&a1, &a2, assumptions, local_eqs)
+                } else {
+                    Err(TypeErrKind::mismatch(a, e))
+                }
+            }
+        }
+    }
+
+    fn unify_exact(
+        &mut self,
+        t1: &Ty,
+        t2: &Ty,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        let a = subst_skolem(&self.resolve(t1), local_eqs)
+            .strip_refined()
+            .clone();
+        let b = subst_skolem(&self.resolve(t2), local_eqs)
+            .strip_refined()
+            .clone();
+        if a == b {
+            return Ok(());
+        }
+        if is_index_ty(&a) || is_index_ty(&b) {
+            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &b) {
+                if !self.occurs(*id, other) {
+                    self.metas[*id] = Some(other.clone());
+                }
+                return Ok(());
+            }
+            if let Some((id, solved)) = solve_linear_meta(&a, &b)
+                && !self.occurs(id, &solved)
+            {
+                self.metas[id] = Some(solved);
+                return Ok(());
+            }
+            if let Some((id, solved)) = solve_linear_meta(&b, &a)
+                && !self.occurs(id, &solved)
+            {
+                self.metas[id] = Some(solved);
+                return Ok(());
+            }
+            if has_meta(&a) || has_meta(&b) {
+                self.pending_indices.push(PendingIndexObligation {
+                    lhs: a,
+                    rhs: b,
+                    assumptions: assumptions.to_vec(),
+                    span: ByteRange::new(0, 0),
+                });
+                return Ok(());
+            }
+            if let (Some(la), Some(lb)) = (ty_to_lin_expr(&a), ty_to_lin_expr(&b)) {
+                if entails(assumptions, &Pred::eq(&la, &lb)) {
+                    return Ok(());
+                }
+                return Err(TypeErrKind::index_mismatch(a, b));
+            }
+        }
+        match (&a, &b) {
+            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+                if self.occurs(*id, other) {
+                    Err(TypeErrKind::mismatch(a, b))
+                } else {
+                    self.metas[*id] = Some(other.clone());
+                    Ok(())
+                }
+            }
+            (Ty::List(x), Ty::List(y)) => self.unify_exact(x, y, assumptions, local_eqs),
+            (Ty::Maybe(x), Ty::Maybe(y)) => self.unify_exact(x, y, assumptions, local_eqs),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.unify_exact(x, y, assumptions, local_eqs)?;
+                }
+                Ok(())
+            }
+            (
+                Ty::Fun {
+                    param: p1, ret: r1, ..
+                },
+                Ty::Fun {
+                    param: p2, ret: r2, ..
+                },
+            ) => {
+                self.unify_exact(p1, p2, assumptions, local_eqs)?;
+                self.unify_exact(r1, r2, assumptions, local_eqs)
+            }
+            _ => {
+                if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&a), decompose_app(&b)) {
+                    self.unify_exact(&f1, &f2, assumptions, local_eqs)?;
+                    self.unify_exact(&a1, &a2, assumptions, local_eqs)
+                } else {
+                    Err(TypeErrKind::mismatch(a, b))
+                }
+            }
+        }
+    }
+
+    fn join_tys(
+        &mut self,
+        t1: &Ty,
+        t2: &Ty,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Option<Ty> {
+        let a = subst_skolem(&self.resolve(t1), local_eqs)
+            .strip_refined()
+            .clone();
+        let b = subst_skolem(&self.resolve(t2), local_eqs)
+            .strip_refined()
+            .clone();
+        if self.unify_sub(&a, &b, assumptions, local_eqs).is_ok() {
+            return Some(self.resolve(&b));
+        }
+        if self.unify_sub(&b, &a, assumptions, local_eqs).is_ok() {
+            return Some(self.resolve(&a));
+        }
+        if let (Some(ta), Some(tb)) = (a.numeric_tier(), b.numeric_tier()) {
+            return Some(match join_numeric_tier(ta, tb) {
+                NumericTier::Nat => Ty::Nat,
+                NumericTier::Int => Ty::Int,
+                NumericTier::Rat => Ty::Rat,
+            });
+        }
+        match (&a, &b) {
+            (Ty::List(x), Ty::List(y)) => self
+                .join_tys(x, y, assumptions, local_eqs)
+                .map(|t| Ty::List(Box::new(t))),
+            (Ty::Maybe(x), Ty::Maybe(y)) => self
+                .join_tys(x, y, assumptions, local_eqs)
+                .map(|t| Ty::Maybe(Box::new(t))),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    out.push(self.join_tys(x, y, assumptions, local_eqs)?);
+                }
+                Some(Ty::Tuple(out))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_refinement_obligation(
+        &mut self,
+        expr: &Expr,
+        span: ByteRange,
+        expected: &Ty,
+        assumptions: &[Pred],
+        scope: &BTreeMap<String, Scheme>,
+    ) {
+        let Ty::Refined { var, base, pred } = self.resolve(expected).unlazy().clone() else {
+            return;
+        };
+        let goal = match expr_to_lin_opt(expr) {
+            Some(lin) => pred.substitute_var(&var, &lin),
+            None => (*pred).clone(),
+        };
+        // Also incorporate any refinement predicate from `expr` itself if `expr` is a variable with a refined type
+        let mut extra_assumptions = assumptions.to_vec();
+        if let Expr::Var(vname) = expr
+            && let Some(sc) = scope.get(vname)
+        {
+            if let Ty::Refined {
+                var: rv,
+                base: rbase,
+                pred: rpred,
+            } = self.resolve(&sc.ty).unlazy()
+            {
+                extra_assumptions.push(rpred.substitute_var(rv, &LinExpr::var(vname)));
+                if matches!(rbase.strip_refined(), Ty::Nat) {
+                    extra_assumptions.push(Pred::ge(&LinExpr::var(vname), &LinExpr::constant(0)));
+                }
+            } else if matches!(self.resolve(&sc.ty).strip_refined(), Ty::Nat) {
+                extra_assumptions.push(Pred::ge(&LinExpr::var(vname), &LinExpr::constant(0)));
+            }
+        }
+        if matches!(base.strip_refined(), Ty::Nat)
+            && let Some(lin) = expr_to_lin_opt(expr)
+        {
+            extra_assumptions.push(Pred::ge(&lin, &LinExpr::constant(0)));
+        }
+        if !entails(&extra_assumptions, &goal) {
+            self.bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02111"),
+                span_for(self.file, self.source, span),
+                format!("refinement constraint `{var} :: {base}` is not satisfied by expression"),
+            ));
+        }
+    }
+
+    fn emit_type_err(&mut self, span: ByteRange, err: TypeErrKind) {
+        match err {
+            TypeErrKind::Mismatch(pair) => {
+                let (found, expected) = *pair;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02101"),
+                    span_for(self.file, self.source, span),
+                    format!("type mismatch: expected `{expected}`, found `{found}`"),
+                ));
+            }
+            TypeErrKind::IndexMismatch(pair) => {
+                let (found, expected) = *pair;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02111"),
+                    span_for(self.file, self.source, span),
+                    format!("dependent index mismatch: expected `{expected}`, found `{found}`"),
+                ));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        span: ByteRange,
+        expected: &Ty,
+        scope: &BTreeMap<String, Scheme>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+    ) -> Ty {
+        let exp = subst_skolem(&self.resolve(expected), local_eqs);
+        match expr {
+            Expr::Assume { cond, body } => {
+                let cond_ty =
+                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                if let Err(err) = self.unify_sub(&cond_ty, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(cond.span, err);
+                }
+                let mut next_assumptions = assumptions.to_vec();
+                next_assumptions.push(expr_to_pred(&cond.node));
+                self.check_expr(
+                    &body.node,
+                    body.span,
+                    &exp,
+                    scope,
+                    &next_assumptions,
+                    local_eqs,
+                    refs,
+                )
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let cond_ty =
+                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                if let Err(err) = self.unify_sub(&cond_ty, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(cond.span, err);
+                }
+                let p = expr_to_pred(&cond.node);
+                let mut then_assumptions = assumptions.to_vec();
+                then_assumptions.push(p.clone());
+                let _ = self.check_expr(
+                    &then_br.node,
+                    then_br.span,
+                    &exp,
+                    scope,
+                    &then_assumptions,
+                    local_eqs,
+                    refs,
+                );
+                let mut else_assumptions = assumptions.to_vec();
+                else_assumptions.push(p.not());
+                self.check_expr(
+                    &else_br.node,
+                    else_br.span,
+                    &exp,
+                    scope,
+                    &else_assumptions,
+                    local_eqs,
+                    refs,
+                )
+            }
+            Expr::Case {
+                scrutinee,
+                branches,
+            } => {
+                let scr_ty = self.infer_expr(
+                    &scrutinee.node,
+                    scrutinee.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                );
+                let resolved_scr = subst_skolem(&self.resolve(&scr_ty), local_eqs);
+                if let Some(te) = ty_to_type_expr(&resolved_scr) {
+                    self.case_scrutinees.insert(span, te);
+                }
+                for b in branches {
+                    let mut branch_scope = scope.clone();
+                    let mut branch_assumptions = assumptions.to_vec();
+                    let mut branch_eqs = local_eqs.clone();
+                    let reachable = self.bind_pattern(
+                        &b.node.pat.node,
+                        b.node.pat.span,
+                        &resolved_scr,
+                        &mut branch_scope,
+                        &mut branch_assumptions,
+                        &mut branch_eqs,
+                    );
+                    if reachable {
+                        let branch_exp = subst_skolem(&exp, &branch_eqs);
+                        let _ = self.check_eq_body(
+                            &b.node.body,
+                            b.span,
+                            Some(&branch_exp),
+                            &branch_scope,
+                            &branch_assumptions,
+                            &branch_eqs,
+                            refs,
+                        );
+                    }
+                }
+                exp
+            }
+            _ => {
+                let inferred = self.infer_expr(expr, span, scope, assumptions, local_eqs, refs);
+                if let Err(err) = self.unify_sub(&inferred, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                } else {
+                    self.check_refinement_obligation(expr, span, &exp, assumptions, scope);
+                }
+                self.resolve(&exp)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_expr(
+        &mut self,
+        expr: &Expr,
+        span: ByteRange,
+        scope: &BTreeMap<String, Scheme>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+    ) -> Ty {
+        match expr {
+            Expr::Unit => Ty::Unit,
+            Expr::Nat(_) => Ty::Nat,
+            Expr::Rat(_) => Ty::Rat,
+            Expr::Char(_) => Ty::Char,
+            Expr::String(_) => Ty::String,
+            Expr::Symbol(_) => Ty::Symbol,
+            Expr::Var(name) => {
+                refs.insert(name.clone());
+                if let Some(scheme) = scope.get(name) {
+                    self.instantiate_scheme(scheme, span)
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(self.file, self.source, span),
+                        format!("unbound identifier `{name}`"),
+                    ));
+                    self.fresh_meta()
+                }
+            }
+            Expr::Qualified(segs) => {
+                if is_golem_ir_path(segs) || segs.first().is_some_and(|s| is_golem_ir_name(s)) {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E01013"),
+                        span_for(self.file, self.source, span),
+                        format!(
+                            "Golem-specific IR symbol `{}` is excluded from Emet core",
+                            segs.join(".")
+                        ),
+                    ));
+                }
+                self.fresh_meta()
+            }
+            Expr::Con(name) => {
+                if is_golem_ir_name(name) {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E01013"),
+                        span_for(self.file, self.source, span),
+                        format!("Golem-specific IR `{name}` is excluded from Emet core"),
+                    ));
+                    return self.fresh_meta();
+                }
+                if let Some(cdef) = self.env.ctors.get(name) {
+                    self.instantiate_ctor_type(cdef)
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(self.file, self.source, span),
+                        format!("unbound constructor `{name}`"),
+                    ));
+                    self.fresh_meta()
+                }
+            }
+            Expr::Tuple(elems) => {
+                let ts = elems
+                    .iter()
+                    .map(|e| self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs))
+                    .collect();
+                Ty::Tuple(ts)
+            }
+            Expr::List(elems) => {
+                let mut elem_ty: Option<Ty> = None;
+                for e in elems {
+                    let et = self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs);
+                    elem_ty = Some(match elem_ty {
+                        None => et,
+                        Some(prev) => match self.join_tys(&prev, &et, assumptions, local_eqs) {
+                            Some(j) => j,
+                            None => {
+                                self.bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02101"),
+                                    span_for(self.file, self.source, e.span),
+                                    format!("list element type `{et}` mismatches `{prev}`"),
+                                ));
+                                prev
+                            }
+                        },
+                    });
+                }
+                Ty::List(Box::new(elem_ty.unwrap_or_else(|| self.fresh_meta())))
+            }
+            Expr::Record { name, fields } => {
+                let Some(cdef) = self.env.ctors.get(name) else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(self.file, self.source, span),
+                        format!("unbound record constructor `{name}`"),
+                    ));
+                    return self.fresh_meta();
+                };
+                let Some(declared) = &cdef.field_names else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02108"),
+                        span_for(self.file, self.source, span),
+                        format!("constructor `{name}` is not a record"),
+                    ));
+                    return self.fresh_meta();
+                };
+                let mut map = BTreeMap::new();
+                for q in &cdef.quantified_vars {
+                    map.insert(q.clone(), self.fresh_meta());
+                }
+                let mut seen = BTreeSet::new();
+                for (fname, fexpr) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fexpr.span),
+                            format!("duplicate field `{fname}` in record `{name}`"),
+                        ));
+                    }
+                    if let Some(pos) = declared.iter().position(|d| d == fname) {
+                        let expected_fty = subst_ty(&cdef.field_types[pos], &map);
+                        self.check_expr(
+                            &fexpr.node,
+                            fexpr.span,
+                            &expected_fty,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                        );
+                    } else {
+                        let _ = self.infer_expr(
+                            &fexpr.node,
+                            fexpr.span,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                        );
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fexpr.span),
+                            format!("unknown field `{fname}` on record `{name}`"),
+                        ));
+                    }
+                }
+                for req in declared {
+                    if !seen.contains(req) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, span),
+                            format!("missing field `{req}` in record `{name}`"),
+                        ));
+                    }
+                }
+                subst_ty(&cdef.ret_type, &map)
+            }
+            Expr::FieldAccess { target, field } => {
+                let target_ty = self.infer_expr(
+                    &target.node,
+                    target.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                );
+                let resolved = self.resolve(&target_ty);
+                if let Some(tname) = head_con_name(&resolved) {
+                    for cdef in self.env.ctors.values() {
+                        if cdef.type_name == tname
+                            && let Some(fnames) = &cdef.field_names
+                            && let Some(idx) = fnames.iter().position(|f| f == field)
+                        {
+                            let mut map = BTreeMap::new();
+                            for q in &cdef.quantified_vars {
+                                map.insert(q.clone(), self.fresh_meta());
+                            }
+                            let ret = subst_ty(&cdef.ret_type, &map);
+                            let _ = self.unify_sub(&resolved, &ret, assumptions, local_eqs);
+                            return self.resolve(&subst_ty(&cdef.field_types[idx], &map));
+                        }
+                    }
+                }
+                self.fresh_meta()
+            }
+            Expr::Neg(inner) => {
+                let inner_ty =
+                    self.infer_expr(&inner.node, inner.span, scope, assumptions, local_eqs, refs);
+                let resolved = subst_skolem(&self.resolve(&inner_ty), local_eqs);
+                match resolved.numeric_tier() {
+                    Some(NumericTier::Nat | NumericTier::Int) => Ty::Int,
+                    Some(NumericTier::Rat) => Ty::Rat,
+                    None if matches!(
+                        resolved.strip_refined(),
+                        Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_)
+                    ) =>
+                    {
+                        if let Ty::Meta(id) = resolved.strip_refined() {
+                            self.numeric_metas.insert(*id);
+                        }
+                        resolved
+                    }
+                    None => {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02101"),
+                            span_for(self.file, self.source, inner.span),
+                            format!("unary `-` requires numeric operand, found `{resolved}`"),
+                        ));
+                        self.fresh_meta()
+                    }
+                }
+            }
+            Expr::Lazy(inner) => {
+                let t =
+                    self.infer_expr(&inner.node, inner.span, scope, assumptions, local_eqs, refs);
+                Ty::Lazy(Box::new(t))
+            }
+            Expr::App(fun_e, arg_e) => {
+                let fty =
+                    self.infer_expr(&fun_e.node, fun_e.span, scope, assumptions, local_eqs, refs);
+                let f_resolved = subst_skolem(&self.resolve(&fty), local_eqs);
+                match f_resolved.unlazy() {
+                    Ty::Fun {
+                        param_name,
+                        param,
+                        ret,
+                        ..
+                    } => {
+                        let _ = self.check_expr(
+                            &arg_e.node,
+                            arg_e.span,
+                            param,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                        );
+                        let mut final_ret = (**ret).clone();
+                        if let Some(pname) = param_name
+                            && let Some(idx_ty) = expr_to_index_ty(&arg_e.node)
+                        {
+                            let mut map = BTreeMap::new();
+                            map.insert(pname.clone(), idx_ty);
+                            final_ret = subst_ty(&final_ret, &map);
+                        }
+                        self.resolve(&final_ret)
+                    }
+                    Ty::Meta(_) => {
+                        let aty = self.infer_expr(
+                            &arg_e.node,
+                            arg_e.span,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                        );
+                        let rty = self.fresh_meta();
+                        let fun_ty = Ty::Fun {
+                            param_name: None,
+                            param: Box::new(aty),
+                            effect: None,
+                            ret: Box::new(rty.clone()),
+                        };
+                        if let Err(err) =
+                            self.unify_sub(&f_resolved, &fun_ty, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(fun_e.span, err);
+                        }
+                        self.resolve(&rty)
+                    }
+                    other => {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02101"),
+                            span_for(self.file, self.source, fun_e.span),
+                            format!("cannot apply non-function of type `{other}`"),
+                        ));
+                        self.fresh_meta()
+                    }
+                }
+            }
+            Expr::BinOp { op, lhs, rhs } => {
+                let lt = self.infer_expr(&lhs.node, lhs.span, scope, assumptions, local_eqs, refs);
+                let rt = self.infer_expr(&rhs.node, rhs.span, scope, assumptions, local_eqs, refs);
+                self.check_binop(*op, &lt, &rt, span, assumptions, local_eqs)
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let ct =
+                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                if let Err(err) = self.unify_sub(&ct, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(cond.span, err);
+                }
+                let p = expr_to_pred(&cond.node);
+                let mut t_assump = assumptions.to_vec();
+                t_assump.push(p.clone());
+                let tt = self.infer_expr(
+                    &then_br.node,
+                    then_br.span,
+                    scope,
+                    &t_assump,
+                    local_eqs,
+                    refs,
+                );
+                let mut e_assump = assumptions.to_vec();
+                e_assump.push(p.not());
+                let et = self.infer_expr(
+                    &else_br.node,
+                    else_br.span,
+                    scope,
+                    &e_assump,
+                    local_eqs,
+                    refs,
+                );
+                match self.join_tys(&tt, &et, assumptions, local_eqs) {
+                    Some(j) => j,
+                    None => {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02101"),
+                            span_for(self.file, self.source, span),
+                            format!("ternary branches have incompatible types `{tt}` and `{et}`"),
+                        ));
+                        tt
+                    }
+                }
+            }
+            Expr::Case {
+                scrutinee,
+                branches,
+            } => {
+                let scr_ty = self.infer_expr(
+                    &scrutinee.node,
+                    scrutinee.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                );
+                let resolved_scr = subst_skolem(&self.resolve(&scr_ty), local_eqs);
+                if let Some(te) = ty_to_type_expr(&resolved_scr) {
+                    self.case_scrutinees.insert(span, te);
+                }
+                let mut acc: Option<Ty> = None;
+                for b in branches {
+                    let mut branch_scope = scope.clone();
+                    let mut branch_assumptions = assumptions.to_vec();
+                    let mut branch_eqs = local_eqs.clone();
+                    let reachable = self.bind_pattern(
+                        &b.node.pat.node,
+                        b.node.pat.span,
+                        &resolved_scr,
+                        &mut branch_scope,
+                        &mut branch_assumptions,
+                        &mut branch_eqs,
+                    );
+                    if !reachable {
+                        continue;
+                    }
+                    if let Some(bt) = self.check_eq_body(
+                        &b.node.body,
+                        b.span,
+                        None,
+                        &branch_scope,
+                        &branch_assumptions,
+                        &branch_eqs,
+                        refs,
+                    ) {
+                        acc = Some(match acc {
+                            None => bt,
+                            Some(prev) => self
+                                .join_tys(&prev, &bt, assumptions, local_eqs)
+                                .unwrap_or(prev),
+                        });
+                    }
+                }
+                acc.unwrap_or_else(|| self.fresh_meta())
+            }
+            Expr::Assume { cond, body } => {
+                let ct =
+                    self.infer_expr(&cond.node, cond.span, scope, assumptions, local_eqs, refs);
+                if let Err(err) = self.unify_sub(&ct, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(cond.span, err);
+                }
+                let mut next = assumptions.to_vec();
+                next.push(expr_to_pred(&cond.node));
+                self.infer_expr(&body.node, body.span, scope, &next, local_eqs, refs)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_eq_body(
+        &mut self,
+        body: &EqBody,
+        _span: ByteRange,
+        expected: Option<&Ty>,
+        scope: &BTreeMap<String, Scheme>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+    ) -> Option<Ty> {
+        match body {
+            EqBody::Simple(e) => Some(match expected {
+                Some(exp) => {
+                    self.check_expr(&e.node, e.span, exp, scope, assumptions, local_eqs, refs)
+                }
+                None => self.infer_expr(&e.node, e.span, scope, assumptions, local_eqs, refs),
+            }),
+            EqBody::Guarded(branches) => {
+                let mut running_assumptions = assumptions.to_vec();
+                let mut joined: Option<Ty> = None;
+                for b in branches {
+                    let branch_assumptions = match &b.node.cond.node {
+                        GuardCond::Otherwise => running_assumptions.clone(),
+                        GuardCond::Expr(ce) => {
+                            let ct = self.infer_expr(
+                                &ce.node,
+                                ce.span,
+                                scope,
+                                &running_assumptions,
+                                local_eqs,
+                                refs,
+                            );
+                            if let Err(err) =
+                                self.unify_sub(&ct, &Ty::Bool, &running_assumptions, local_eqs)
+                            {
+                                self.emit_type_err(ce.span, err);
+                            }
+                            let p = expr_to_pred(&ce.node);
+                            let mut next = running_assumptions.clone();
+                            next.push(p.clone());
+                            running_assumptions.push(p.not());
+                            next
+                        }
+                    };
+                    let bt = match expected {
+                        Some(exp) => self.check_expr(
+                            &b.node.body.node,
+                            b.node.body.span,
+                            exp,
+                            scope,
+                            &branch_assumptions,
+                            local_eqs,
+                            refs,
+                        ),
+                        None => self.infer_expr(
+                            &b.node.body.node,
+                            b.node.body.span,
+                            scope,
+                            &branch_assumptions,
+                            local_eqs,
+                            refs,
+                        ),
+                    };
+                    joined = Some(match joined {
+                        None => bt,
+                        Some(prev) => self
+                            .join_tys(&prev, &bt, assumptions, local_eqs)
+                            .unwrap_or(prev),
+                    });
+                }
+                joined
+            }
+        }
+    }
+
+    fn check_binop(
+        &mut self,
+        op: BinOp,
+        lhs: &Ty,
+        rhs: &Ty,
+        span: ByteRange,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Ty {
+        let l = subst_skolem(&self.resolve(lhs), local_eqs)
+            .strip_refined()
+            .clone();
+        let r = subst_skolem(&self.resolve(rhs), local_eqs)
+            .strip_refined()
+            .clone();
+
+        match op {
+            BinOp::And | BinOp::Or => {
+                if let Err(err) = self.unify_sub(&l, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                }
+                if let Err(err) = self.unify_sub(&r, &Ty::Bool, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                }
+                Ty::Bool
+            }
+            BinOp::Concat => match (&l, &r) {
+                (Ty::String, Ty::String) => Ty::String,
+                (Ty::List(a), Ty::List(b)) => {
+                    let elem = self
+                        .join_tys(a, b, assumptions, local_eqs)
+                        .unwrap_or_else(|| (**a).clone());
+                    Ty::List(Box::new(elem))
+                }
+                (Ty::Meta(_), _) => {
+                    let _ = self.unify_sub(&l, &r, assumptions, local_eqs);
+                    r
+                }
+                (_, Ty::Meta(_)) => {
+                    let _ = self.unify_sub(&r, &l, assumptions, local_eqs);
+                    l
+                }
+                _ => {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02101"),
+                        span_for(self.file, self.source, span),
+                        format!("operator `++` requires matching `String` or `List` operands, found `{l}` and `{r}`"),
+                    ));
+                    self.fresh_meta()
+                }
+            },
+            BinOp::Cons => {
+                let elem_meta = self.fresh_meta();
+                let list_ty = Ty::List(Box::new(elem_meta.clone()));
+                if let Err(err) = self.unify_sub(&r, &list_ty, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return self.fresh_meta();
+                }
+                let elem_resolved = self.resolve(&elem_meta);
+                if let Some(joined) = self.join_tys(&l, &elem_resolved, assumptions, local_eqs) {
+                    Ty::List(Box::new(joined))
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02101"),
+                        span_for(self.file, self.source, span),
+                        format!("cannot cons `{l}` onto `List {elem_resolved}`"),
+                    ));
+                    self.fresh_meta()
+                }
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let joined = self.join_tys(&l, &r, assumptions, local_eqs);
+                let Some(cmp_ty) = joined else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02101"),
+                        span_for(self.file, self.source, span),
+                        format!("cannot compare `{l}` with `{r}`"),
+                    ));
+                    return Ty::Bool;
+                };
+                if matches!(cmp_ty, Ty::Con(_)) || matches!(cmp_ty, Ty::App(_, _)) {
+                    let cls = match op {
+                        BinOp::Eq | BinOp::Ne => "Eq",
+                        _ => "Ord",
+                    };
+                    self.pending_classes.push(PendingClassObligation {
+                        constraint: ClassConstraint {
+                            class_name: cls.to_owned(),
+                            args: vec![cmp_ty],
+                        },
+                        span,
+                    });
+                }
+                Ty::Bool
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+                match (l.numeric_tier(), r.numeric_tier()) {
+                    (Some(lt), Some(rt)) => {
+                        let tier = join_numeric_tier(lt, rt);
+                        let res_tier = match op {
+                            BinOp::Div => NumericTier::Rat,
+                            BinOp::Sub if tier == NumericTier::Nat => NumericTier::Int,
+                            _ => tier,
+                        };
+                        match res_tier {
+                            NumericTier::Nat => Ty::Nat,
+                            NumericTier::Int => Ty::Int,
+                            NumericTier::Rat => Ty::Rat,
+                        }
+                    }
+                    _ => {
+                        if let Ty::Meta(id) = l {
+                            self.numeric_metas.insert(id);
+                        }
+                        if let Ty::Meta(id) = r {
+                            self.numeric_metas.insert(id);
+                        }
+                        if matches!(l, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
+                            || matches!(r, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
+                        {
+                            if let Err(err) = self.unify_sub(&l, &r, assumptions, local_eqs)
+                                && self.unify_sub(&r, &l, assumptions, local_eqs).is_err()
+                            {
+                                self.emit_type_err(span, err);
+                            }
+                            let res = self.resolve(&l);
+                            if matches!(op, BinOp::Div) && res.numeric_tier().is_some() {
+                                Ty::Rat
+                            } else {
+                                res
+                            }
+                        } else {
+                            self.bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E02101"),
+                                span_for(self.file, self.source, span),
+                                format!("arithmetic `{op}` requires numeric operands, found `{l}` and `{r}`"),
+                            ));
+                            self.fresh_meta()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn instantiate_ctor_type(&mut self, cdef: &CtorDef) -> Ty {
+        let mut map = BTreeMap::new();
+        for q in &cdef.quantified_vars {
+            map.insert(q.clone(), self.fresh_meta());
+        }
+        let mut ty = subst_ty(&cdef.ret_type, &map);
+        for ft in cdef.field_types.iter().rev() {
+            let f = subst_ty(ft, &map);
+            ty = Ty::Fun {
+                param_name: None,
+                param: Box::new(f),
+                effect: None,
+                ret: Box::new(ty),
+            };
+        }
+        ty
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pat: &Pattern,
+        span: ByteRange,
+        expected: &Ty,
+        scope: &mut BTreeMap<String, Scheme>,
+        assumptions: &mut Vec<Pred>,
+        local_eqs: &mut BTreeMap<usize, Ty>,
+    ) -> bool {
+        let exp = subst_skolem(&self.resolve(expected), local_eqs);
+        match pat {
+            Pattern::Wildcard => {
+                self.add_value_type_assumptions(None, &exp, assumptions);
+                true
+            }
+            Pattern::Var(name) => {
+                self.add_value_type_assumptions(Some(name), &exp, assumptions);
+                scope.insert(
+                    name.clone(),
+                    Scheme {
+                        constraints: Vec::new(),
+                        ty: exp.unlazy().clone(),
+                    },
+                );
+                true
+            }
+            Pattern::Lazy(inner) => {
+                self.bind_pattern(&inner.node, inner.span, &exp, scope, assumptions, local_eqs)
+            }
+            Pattern::Unit => {
+                if let Err(err) = self.unify_sub(&Ty::Unit, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Bool(_) => {
+                if let Err(err) = self.unify_sub(&Ty::Bool, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Nat(_) | Pattern::NegNat(_) => {
+                let pty = if matches!(pat, Pattern::Nat(_)) {
+                    Ty::Nat
+                } else {
+                    Ty::Int
+                };
+                if let Err(err) = self.unify_sub(&pty, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Rat(_) | Pattern::NegRat(_) => {
+                if let Err(err) = self.unify_sub(&Ty::Rat, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Char(_) => {
+                if let Err(err) = self.unify_sub(&Ty::Char, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::String(_) => {
+                if let Err(err) = self.unify_sub(&Ty::String, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Symbol(_) => {
+                if let Err(err) = self.unify_sub(&Ty::Symbol, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                true
+            }
+            Pattern::Tuple(elems) => {
+                let elem_tys: Vec<Ty> = match exp.strip_refined() {
+                    Ty::Tuple(ts) if ts.len() == elems.len() => ts.clone(),
+                    Ty::Tuple(ts) => {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02101"),
+                            span_for(self.file, self.source, span),
+                            format!(
+                                "tuple pattern has {} elements, expected {}",
+                                elems.len(),
+                                ts.len()
+                            ),
+                        ));
+                        return false;
+                    }
+                    _ => {
+                        let ts: Vec<Ty> = (0..elems.len()).map(|_| self.fresh_meta()).collect();
+                        let tuple_ty = Ty::Tuple(ts.clone());
+                        if let Err(err) = self.unify_sub(&tuple_ty, &exp, assumptions, local_eqs) {
+                            self.emit_type_err(span, err);
+                            return false;
+                        }
+                        ts
+                    }
+                };
+                for (el, ty) in elems.iter().zip(elem_tys.iter()) {
+                    self.bind_pattern(&el.node, el.span, ty, scope, assumptions, local_eqs);
+                }
+                true
+            }
+            Pattern::List(elems) => {
+                let elem_ty = self.fresh_meta();
+                let list_ty = Ty::List(Box::new(elem_ty.clone()));
+                if let Err(err) = self.unify_sub(&list_ty, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                let et = self.resolve(&elem_ty);
+                for el in elems {
+                    self.bind_pattern(&el.node, el.span, &et, scope, assumptions, local_eqs);
+                }
+                true
+            }
+            Pattern::Cons(h, t) => {
+                let elem_ty = self.fresh_meta();
+                let list_ty = Ty::List(Box::new(elem_ty.clone()));
+                if let Err(err) = self.unify_sub(&list_ty, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                let et = self.resolve(&elem_ty);
+                self.bind_pattern(&h.node, h.span, &et, scope, assumptions, local_eqs);
+                let lt = self.resolve(&list_ty);
+                self.bind_pattern(&t.node, t.span, &lt, scope, assumptions, local_eqs);
+                true
+            }
+            Pattern::Con { name, args } => {
+                let Some(cdef) = self.env.ctors.get(name).cloned() else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(self.file, self.source, span),
+                        format!("unbound constructor `{name}` in pattern"),
+                    ));
+                    return false;
+                };
+                if args.len() != cdef.field_types.len() {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02101"),
+                        span_for(self.file, self.source, span),
+                        format!(
+                            "constructor `{name}` expects {} arguments, found {}",
+                            cdef.field_types.len(),
+                            args.len()
+                        ),
+                    ));
+                    return false;
+                }
+                let Some(inst_fields) =
+                    self.unify_gadt_pattern(&cdef, &exp, span, assumptions, local_eqs)
+                else {
+                    return false;
+                };
+                for (arg_pat, fty) in args.iter().zip(inst_fields.iter()) {
+                    let resolved_fty = subst_skolem(&self.resolve(fty), local_eqs);
+                    self.bind_pattern(
+                        &arg_pat.node,
+                        arg_pat.span,
+                        &resolved_fty,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                    );
+                }
+                true
+            }
+            Pattern::Record { name, fields } => {
+                let Some(cdef) = self.env.ctors.get(name).cloned() else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(self.file, self.source, span),
+                        format!("unbound record constructor `{name}` in pattern"),
+                    ));
+                    return false;
+                };
+                let Some(declared_fields) = &cdef.field_names else {
+                    self.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02108"),
+                        span_for(self.file, self.source, span),
+                        format!("constructor `{name}` is not a record"),
+                    ));
+                    return false;
+                };
+                let Some(inst_fields) =
+                    self.unify_gadt_pattern(&cdef, &exp, span, assumptions, local_eqs)
+                else {
+                    return false;
+                };
+                let mut seen = BTreeSet::new();
+                for (fname, fpat) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fpat.span),
+                            format!("duplicate field `{fname}` in record pattern `{name}`"),
+                        ));
+                    }
+                    if let Some(pos) = declared_fields.iter().position(|d| d == fname) {
+                        let fty = subst_skolem(&self.resolve(&inst_fields[pos]), local_eqs);
+                        self.bind_pattern(
+                            &fpat.node,
+                            fpat.span,
+                            &fty,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                        );
+                    } else {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fpat.span),
+                            format!("unknown field `{fname}` on record `{name}`"),
+                        ));
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn add_value_type_assumptions(
+        &self,
+        var_name: Option<&str>,
+        ty: &Ty,
+        assumptions: &mut Vec<Pred>,
+    ) {
+        let resolved = self.resolve(ty);
+        if let Ty::Refined { var, base, pred } = resolved.unlazy() {
+            if let Some(v) = var_name {
+                assumptions.push(pred.substitute_var(var, &LinExpr::var(v)));
+            } else {
+                assumptions.push((**pred).clone());
+            }
+            if matches!(base.strip_refined(), Ty::Nat) {
+                let target = var_name.unwrap_or(var);
+                assumptions.push(Pred::ge(&LinExpr::var(target), &LinExpr::constant(0)));
+            }
+        } else if matches!(resolved.strip_refined(), Ty::Nat)
+            && let Some(v) = var_name
+        {
+            assumptions.push(Pred::ge(&LinExpr::var(v), &LinExpr::constant(0)));
+        }
+
+        // Inductive non-negative index invariant (e.g. Vec n a => n >= 0)
+        if let Some(dname) = head_con_name(&resolved)
+            && let Some(dinfo) = self.env.types.get(&dname)
+            && !dinfo.nonneg_indices.is_empty()
+        {
+            let args = collect_ty_args(&resolved);
+            for &idx in &dinfo.nonneg_indices {
+                if let Some(arg) = args.get(idx)
+                    && let Some(lin) = ty_to_lin_expr(arg)
+                {
+                    assumptions.push(Pred::ge(&lin, &LinExpr::constant(0)));
+                }
+            }
+        }
+    }
+
+    fn unify_gadt_pattern(
+        &mut self,
+        cdef: &CtorDef,
+        scrutinee_ty: &Ty,
+        span: ByteRange,
+        assumptions: &mut Vec<Pred>,
+        local_eqs: &mut BTreeMap<usize, Ty>,
+    ) -> Option<Vec<Ty>> {
+        // Instantiate constructor quantified variables with fresh skolem-like pattern vars
+        let mut map = BTreeMap::new();
+        for q in &cdef.quantified_vars {
+            let sk = self.fresh_skolem(q);
+            map.insert(q.clone(), sk);
+        }
+        let ctor_ret = subst_ty(&cdef.ret_type, &map);
+        let ctor_fields: Vec<Ty> = cdef.field_types.iter().map(|f| subst_ty(f, &map)).collect();
+
+        // Add inductive nonneg invariants for constructor recursive fields (e.g. Vec (n - 1) a => n - 1 >= 0)
+        for f in &ctor_fields {
+            self.add_value_type_assumptions(None, f, assumptions);
+        }
+        self.add_value_type_assumptions(None, scrutinee_ty, assumptions);
+
+        // Unify ctor_ret with scrutinee_ty to extract local type equalities & index equalities
+        if !self.match_gadt_return(&ctor_ret, scrutinee_ty, assumptions, local_eqs) {
+            self.bag.push(Diagnostic::warning(
+                DiagnosticCode::from_static("E07100"),
+                span_for(self.file, self.source, span),
+                format!("pattern branch is unreachable for type `{scrutinee_ty}`"),
+            ));
+            return None;
+        }
+        Some(ctor_fields)
+    }
+
+    fn match_gadt_return(
+        &mut self,
+        ctor_ret: &Ty,
+        scr_ty: &Ty,
+        assumptions: &mut Vec<Pred>,
+        local_eqs: &mut BTreeMap<usize, Ty>,
+    ) -> bool {
+        let cr = subst_skolem(&self.resolve(ctor_ret), local_eqs)
+            .strip_refined()
+            .clone();
+        let st = subst_skolem(&self.resolve(scr_ty), local_eqs)
+            .strip_refined()
+            .clone();
+
+        if cr == st {
+            return true;
+        }
+        if is_index_ty(&cr) && is_index_ty(&st) {
+            if let (Some(lc), Some(ls)) = (ty_to_lin_expr(&cr), ty_to_lin_expr(&st)) {
+                let eq_pred = Pred::eq(&lc, &ls);
+                let mut test = assumptions.clone();
+                test.push(eq_pred.clone());
+                if !is_conjunction_of_preds_sat(&test) {
+                    return false;
+                }
+                assumptions.push(eq_pred);
+                return true;
+            }
+            return true;
+        }
+
+        match (&cr, &st) {
+            (Ty::Skolem(id, _), other) => {
+                local_eqs.insert(*id, other.clone());
+                true
+            }
+            (other, Ty::Skolem(id, _)) => {
+                local_eqs.insert(*id, other.clone());
+                true
+            }
+            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+                if self.occurs(*id, other) {
+                    false
+                } else {
+                    self.metas[*id] = Some(other.clone());
+                    true
+                }
+            }
+            (Ty::List(a), Ty::List(b)) | (Ty::Maybe(a), Ty::Maybe(b)) => {
+                self.match_gadt_return(a, b, assumptions, local_eqs)
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                .iter()
+                .zip(ys.iter())
+                .all(|(x, y)| self.match_gadt_return(x, y, assumptions, local_eqs)),
+            (
+                Ty::Fun {
+                    param: p1, ret: r1, ..
+                },
+                Ty::Fun {
+                    param: p2, ret: r2, ..
+                },
+            ) => {
+                self.match_gadt_return(p1, p2, assumptions, local_eqs)
+                    && self.match_gadt_return(r1, r2, assumptions, local_eqs)
+            }
+            (Ty::Con(a), Ty::Con(b)) => a == b,
+            _ => {
+                if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&cr), decompose_app(&st)) {
+                    self.match_gadt_return(&f1, &f2, assumptions, local_eqs)
+                        && self.match_gadt_return(&a1, &a2, assumptions, local_eqs)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn resolve_pending_indices(&mut self) {
+        let obligations = std::mem::take(&mut self.pending_indices);
+        for ob in obligations {
+            let lhs = self.resolve(&ob.lhs);
+            let rhs = self.resolve(&ob.rhs);
+            if let (Some(la), Some(lb)) = (ty_to_lin_expr(&lhs), ty_to_lin_expr(&rhs))
+                && !entails(&ob.assumptions, &Pred::eq(&la, &lb))
+            {
+                self.emit_type_err(ob.span, TypeErrKind::index_mismatch(lhs, rhs));
+            }
+        }
+    }
+
+    fn resolve_class_constraints(&mut self, assumed: &[ClassConstraint]) {
+        // Default ambiguous numeric metas via module `default (...)` (default `Rat`).
+        let num_ids: Vec<usize> = self.numeric_metas.iter().copied().collect();
+        for id in num_ids {
+            if matches!(self.resolve(&Ty::Meta(id)), Ty::Meta(_))
+                && let Some(def) = self
+                    .env
+                    .default_types
+                    .iter()
+                    .find(|t| t.numeric_tier().is_some())
+            {
+                self.metas[id] = Some(def.clone());
+            }
+        }
+
+        let obligations = std::mem::take(&mut self.pending_classes);
+        for ob in obligations {
+            let resolved_args: Vec<Ty> =
+                ob.constraint.args.iter().map(|a| self.resolve(a)).collect();
+            let c = ClassConstraint {
+                class_name: ob.constraint.class_name,
+                args: resolved_args,
+            };
+            // Skip if any arg is still an unresolved meta (could be unconstrained phantom)
+            if c.args.iter().any(|a| matches!(a, Ty::Meta(_))) {
+                continue;
+            }
+            if !self.entails_class(&c, assumed, 0) {
+                let args_str: Vec<String> = c.args.iter().map(ToString::to_string).collect();
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02114"),
+                    span_for(self.file, self.source, ob.span),
+                    format!("no instance for `{} {}`", c.class_name, args_str.join(" ")),
+                ));
+            }
+        }
+    }
+
+    fn entails_class(
+        &self,
+        goal: &ClassConstraint,
+        assumed: &[ClassConstraint],
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        // 1. Direct or superclass match in `assumed`
+        for a in assumed {
+            if a == goal {
+                return true;
+            }
+            if self.is_superclass_of(goal, a, depth + 1) {
+                return true;
+            }
+        }
+        // 2. Match against instances in scope
+        let Some(insts) = self.env.instances.get(&goal.class_name) else {
+            return false;
+        };
+        for inst in insts {
+            if inst.args.len() != goal.args.len() {
+                continue;
+            }
+            let mut subst = BTreeMap::new();
+            let mut matched = true;
+            for (pat, arg) in inst.args.iter().zip(goal.args.iter()) {
+                if !match_instance_arg(pat, arg, &mut subst) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched
+                && inst.constraints.iter().all(|sub_c| {
+                    let sub_goal = ClassConstraint {
+                        class_name: sub_c.class_name.clone(),
+                        args: sub_c.args.iter().map(|a| subst_ty(a, &subst)).collect(),
+                    };
+                    self.entails_class(&sub_goal, assumed, depth + 1)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_superclass_of(
+        &self,
+        target: &ClassConstraint,
+        sub: &ClassConstraint,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Some(cls) = self.env.classes.get(&sub.class_name) else {
+            return false;
+        };
+        if cls.params.len() != sub.args.len() {
+            return false;
+        }
+        let map: BTreeMap<String, Ty> = cls
+            .params
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(sub.args.iter().cloned())
+            .collect();
+        for sup in &cls.supers {
+            let instantiated = ClassConstraint {
+                class_name: sup.class_name.clone(),
+                args: sup.args.iter().map(|a| subst_ty(a, &map)).collect(),
+            };
+            if &instantiated == target || self.is_superclass_of(target, &instantiated, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TypeErrKind {
+    Mismatch(Box<(Ty, Ty)>),
+    IndexMismatch(Box<(Ty, Ty)>),
+}
+
+impl TypeErrKind {
+    fn mismatch(found: Ty, expected: Ty) -> Self {
+        Self::Mismatch(Box::new((found, expected)))
+    }
+
+    fn index_mismatch(found: Ty, expected: Ty) -> Self {
+        Self::IndexMismatch(Box::new((found, expected)))
+    }
+}
+
+fn is_index_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::IntLit(_) | Ty::Arith(_, _, _))
+}
+
+fn has_meta(ty: &Ty) -> bool {
+    match ty {
+        Ty::Meta(_) => true,
+        Ty::Arith(_, l, r) | Ty::App(l, r) => has_meta(l) || has_meta(r),
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => has_meta(a),
+        _ => false,
+    }
+}
+
+fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
+    match lhs {
+        Ty::Arith(TypeArithOp::Sub, l, r) => match (&**l, &**r) {
+            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+                *id,
+                Ty::Arith(
+                    TypeArithOp::Add,
+                    Box::new(rhs.clone()),
+                    Box::new(offset.clone()),
+                ),
+            )),
+            _ => None,
+        },
+        Ty::Arith(TypeArithOp::Add, l, r) => match (&**l, &**r) {
+            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+                *id,
+                Ty::Arith(
+                    TypeArithOp::Sub,
+                    Box::new(rhs.clone()),
+                    Box::new(offset.clone()),
+                ),
+            )),
+            (offset, Ty::Meta(id)) if !has_meta(offset) => Some((
+                *id,
+                Ty::Arith(
+                    TypeArithOp::Sub,
+                    Box::new(rhs.clone()),
+                    Box::new(offset.clone()),
+                ),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expr_to_index_ty(expr: &Expr) -> Option<Ty> {
+    match expr {
+        Expr::Nat(n) => Some(Ty::IntLit(i128::from(n.to_u64()?))),
+        Expr::Neg(inner) => match expr_to_index_ty(&inner.node)? {
+            Ty::IntLit(n) => Some(Ty::IntLit(-n)),
+            other => Some(Ty::Arith(
+                TypeArithOp::Sub,
+                Box::new(Ty::IntLit(0)),
+                Box::new(other),
+            )),
+        },
+        Expr::Var(name) => Some(Ty::Var(name.clone())),
+        Expr::BinOp {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => Some(Ty::Arith(
+            TypeArithOp::Add,
+            Box::new(expr_to_index_ty(&lhs.node)?),
+            Box::new(expr_to_index_ty(&rhs.node)?),
+        )),
+        Expr::BinOp {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => Some(Ty::Arith(
+            TypeArithOp::Sub,
+            Box::new(expr_to_index_ty(&lhs.node)?),
+            Box::new(expr_to_index_ty(&rhs.node)?),
+        )),
+        Expr::BinOp {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => Some(Ty::Arith(
+            TypeArithOp::Mul,
+            Box::new(expr_to_index_ty(&lhs.node)?),
+            Box::new(expr_to_index_ty(&rhs.node)?),
+        )),
+        _ => None,
+    }
+}
+
+fn collect_ty_args(ty: &Ty) -> Vec<Ty> {
+    match ty.unlazy() {
+        Ty::List(a) | Ty::Maybe(a) => vec![(**a).clone()],
+        Ty::App(f, a) => {
+            let mut args = collect_ty_args(f);
+            args.push((**a).clone());
+            args
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn replace_metas_with_vars(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
+    match ty {
+        Ty::Meta(id) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::List(a) => Ty::List(Box::new(replace_metas_with_vars(a, map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(replace_metas_with_vars(a, map))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| replace_metas_with_vars(x, map)).collect()),
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: param_name.clone(),
+            param: Box::new(replace_metas_with_vars(param, map)),
+            effect: effect.clone(),
+            ret: Box::new(replace_metas_with_vars(ret, map)),
+        },
+        Ty::Lazy(inner) => Ty::Lazy(Box::new(replace_metas_with_vars(inner, map))),
+        Ty::App(f, a) => Ty::App(
+            Box::new(replace_metas_with_vars(f, map)),
+            Box::new(replace_metas_with_vars(a, map)),
+        ),
+        Ty::Refined { var, base, pred } => Ty::Refined {
+            var: var.clone(),
+            base: Box::new(replace_metas_with_vars(base, map)),
+            pred: pred.clone(),
+        },
+        Ty::Arith(op, l, r) => Ty::Arith(
+            *op,
+            Box::new(replace_metas_with_vars(l, map)),
+            Box::new(replace_metas_with_vars(r, map)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn match_instance_arg(pat: &Ty, arg: &Ty, subst: &mut BTreeMap<String, Ty>) -> bool {
+    let p = pat.strip_refined();
+    let a = arg.strip_refined();
+    match (p, a) {
+        (Ty::Var(v), other) => {
+            if let Some(prev) = subst.get(v) {
+                prev == other
+            } else {
+                subst.insert(v.clone(), other.clone());
+                true
+            }
+        }
+        (Ty::Nat, Ty::Nat)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Rat, Ty::Rat)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::Unit, Ty::Unit)
+        | (Ty::Char, Ty::Char)
+        | (Ty::String, Ty::String)
+        | (Ty::Symbol, Ty::Symbol) => true,
+        (Ty::Con(x), Ty::Con(y)) => x == y,
+        (Ty::List(x), Ty::List(y)) | (Ty::Maybe(x), Ty::Maybe(y)) => {
+            match_instance_arg(x, y, subst)
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+            .iter()
+            .zip(ys.iter())
+            .all(|(x, y)| match_instance_arg(x, y, subst)),
+        _ => {
+            if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(p), decompose_app(a)) {
+                match_instance_arg(&f1, &f2, subst) && match_instance_arg(&a1, &a2, subst)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn instance_heads_overlap(a: &[Ty], b: &[Ty]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut subst_a = BTreeMap::new();
+    let mut subst_b = BTreeMap::new();
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| unify_instance_heads(x, y, &mut subst_a, &mut subst_b))
+}
+
+fn unify_instance_heads(
+    a: &Ty,
+    b: &Ty,
+    sa: &mut BTreeMap<String, Ty>,
+    sb: &mut BTreeMap<String, Ty>,
+) -> bool {
+    let a = a.strip_refined();
+    let b = b.strip_refined();
+    match (a, b) {
+        (Ty::Var(va), other) => {
+            if let Some(prev) = sa.get(va) {
+                unify_instance_heads(&prev.clone(), other, sa, sb)
+            } else {
+                sa.insert(va.clone(), other.clone());
+                true
+            }
+        }
+        (other, Ty::Var(vb)) => {
+            if let Some(prev) = sb.get(vb) {
+                unify_instance_heads(other, &prev.clone(), sa, sb)
+            } else {
+                sb.insert(vb.clone(), other.clone());
+                true
+            }
+        }
+        (Ty::Nat, Ty::Nat)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Rat, Ty::Rat)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::Unit, Ty::Unit)
+        | (Ty::Char, Ty::Char)
+        | (Ty::String, Ty::String)
+        | (Ty::Symbol, Ty::Symbol) => true,
+        (Ty::Con(x), Ty::Con(y)) => x == y,
+        (Ty::List(x), Ty::List(y)) | (Ty::Maybe(x), Ty::Maybe(y)) => {
+            unify_instance_heads(x, y, sa, sb)
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+            .iter()
+            .zip(ys.iter())
+            .all(|(x, y)| unify_instance_heads(x, y, sa, sb)),
+        _ => {
+            if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(a), decompose_app(b)) {
+                unify_instance_heads(&f1, &f2, sa, sb) && unify_instance_heads(&a1, &a2, sa, sb)
+            } else {
+                a == b
+            }
+        }
+    }
+}
+
+fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
+    let sp = ByteRange::new(0, 0);
+    match ty.unlazy() {
+        Ty::Nat => Some(TypeExpr::Con("Nat".to_owned())),
+        Ty::Int => Some(TypeExpr::Con("Int".to_owned())),
+        Ty::Rat => Some(TypeExpr::Con("Rat".to_owned())),
+        Ty::Bool => Some(TypeExpr::Con("Bool".to_owned())),
+        Ty::Unit => Some(TypeExpr::Unit),
+        Ty::Char => Some(TypeExpr::Con("Char".to_owned())),
+        Ty::String => Some(TypeExpr::Con("String".to_owned())),
+        Ty::Symbol => Some(TypeExpr::Con("Symbol".to_owned())),
+        Ty::List(a) => Some(TypeExpr::App(
+            Box::new(Spanned::new(TypeExpr::Con("List".to_owned()), sp)),
+            Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
+        )),
+        Ty::Maybe(a) => Some(TypeExpr::App(
+            Box::new(Spanned::new(TypeExpr::Con("Maybe".to_owned()), sp)),
+            Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
+        )),
+        Ty::Tuple(xs) => {
+            let items = xs
+                .iter()
+                .map(|x| ty_to_type_expr(x).map(|te| Spanned::new(te, sp)))
+                .collect::<Option<Vec<_>>>()?;
+            Some(TypeExpr::Tuple(items))
+        }
+        Ty::Con(n) => Some(TypeExpr::Con(n.clone())),
+        Ty::Var(v) | Ty::Skolem(_, v) => Some(TypeExpr::Var(v.clone())),
+        Ty::App(f, a) => Some(TypeExpr::App(
+            Box::new(Spanned::new(ty_to_type_expr(f)?, sp)),
+            Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
+        )),
+        Ty::IntLit(n) => Some(TypeExpr::IntLit(BigInt::from_i64(*n as i64))),
+        Ty::Arith(op, l, r) => Some(TypeExpr::Arith {
+            op: *op,
+            lhs: Box::new(Spanned::new(ty_to_type_expr(l)?, sp)),
+            rhs: Box::new(Spanned::new(ty_to_type_expr(r)?, sp)),
+        }),
+        Ty::Refined { base, .. } => ty_to_type_expr(base),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Golem Exclusion Check
+// ============================================================================
+
+fn is_golem_ir_path(segs: &[String]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    matches!(first.as_str(), "Inline" | "Block")
+        || (first == "Layout" && segs.get(1).is_some_and(|s| s == "Drawing"))
+}
+
+fn is_golem_ir_name(name: &str) -> bool {
+    name == "Host"
+}
+
+fn check_type_expr_golem(
+    file: &str,
+    source: &str,
+    ty: &TypeExpr,
+    span: ByteRange,
+    bag: &mut DiagnosticBag,
+) {
+    match ty {
+        TypeExpr::QualifiedCon(segs) if is_golem_ir_path(segs) => {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E01013"),
+                span_for(file, source, span),
+                format!(
+                    "Golem-specific IR type `{}` is excluded from Emet core",
+                    segs.join(".")
+                ),
+            ));
+        }
+        TypeExpr::Con(name) if is_golem_ir_name(name) => {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E01013"),
+                span_for(file, source, span),
+                format!("Golem-specific IR type `{name}` is excluded from Emet core"),
+            ));
+        }
+        TypeExpr::App(a, b) | TypeExpr::Arith { lhs: a, rhs: b, .. } => {
+            check_type_expr_golem(file, source, &a.node, a.span, bag);
+            check_type_expr_golem(file, source, &b.node, b.span, bag);
+        }
+        TypeExpr::Tuple(elems) => {
+            for e in elems {
+                check_type_expr_golem(file, source, &e.node, e.span, bag);
+            }
+        }
+        TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+            check_type_expr_golem(file, source, &param.node, param.span, bag);
+            check_type_expr_golem(file, source, &ret.node, ret.span, bag);
+        }
+        TypeExpr::Constrained { constraints, ty } => {
+            for c in constraints {
+                for a in &c.node.args {
+                    check_type_expr_golem(file, source, &a.node, a.span, bag);
+                }
+            }
+            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
+        }
+        TypeExpr::Refined { base, .. } | TypeExpr::Lazy(base) => {
+            check_type_expr_golem(file, source, &base.node, base.span, bag);
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Module & Multi-Module Checking Entry Points
+// ============================================================================
+
+/// Runs full ADR 0001 + ADR 0003 static checking on a single module.
+pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
+    let mut env = TypeEnv::new(None);
+    let artifacts = check_module_with_env(file, source, module, &mut env, bag);
+    let ctx = PatternCheckContext {
+        case_scrutinee_types: artifacts.case_scrutinee_types,
+        fn_param_refinements: artifacts.fn_param_refinements,
+    };
+    check_all_patterns_with_context(file, source, module, &ctx, bag);
+}
+
+/// Resolves and checks all modules in an `emet.toml` project directory,
+/// including cross-module HKT type classes, instances, and orphan detection (`E02113`).
+#[must_use]
+pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
+    let res = resolve_project_from_dir(dir);
+    let mut bag = res.diagnostics.clone();
+    let Some(order) = res.topological_order else {
+        return bag;
+    };
+
+    let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
+    let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
+
+    for mod_id in &order {
+        let file_label = module_id_file_label(mod_id);
+        let Some(src) = res.sources.get(&file_label) else {
+            continue;
+        };
+        if let Some(m) = parse_module(&file_label, src, &mut bag) {
+            parsed.insert(mod_id.clone(), (file_label, src.to_owned(), m));
+        }
+    }
+
+    for mod_id in &order {
+        let Some((file_label, src, module)) = parsed.get(mod_id) else {
+            continue;
+        };
+        let mut env = TypeEnv::new(Some(mod_id.clone()));
+        for decl in &module.decls {
+            if let Decl::Import {
+                target: ImportTarget::ModulePath(segs),
+                ..
+            } = &decl.node
+                && let Some(dep_id) = resolve_import_segs(mod_id, segs)
+                && let (Some(dep_env), Some((_, _, dep_mod))) =
+                    (mod_envs.get(&dep_id), parsed.get(&dep_id))
+            {
+                dep_env.export_public_into(&mut env, dep_mod);
+            }
+        }
+        let artifacts = check_module_with_env(file_label, src, module, &mut env, &mut bag);
+        let ctx = PatternCheckContext {
+            case_scrutinee_types: artifacts.case_scrutinee_types,
+            fn_param_refinements: artifacts.fn_param_refinements,
+        };
+        check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag);
+        mod_envs.insert(mod_id.clone(), env);
+    }
+
+    bag
+}
+
+fn module_id_file_label(id: &ModuleId) -> String {
+    if id.segments.is_empty() {
+        "src/main.emet".to_owned()
+    } else {
+        format!("src/{}.emet", id.segments.join("/"))
+    }
+}
+
+fn resolve_import_segs(current: &ModuleId, segs: &[String]) -> Option<ModuleId> {
+    if segs.first().is_some_and(|s| s == "package") {
+        Some(ModuleId::new(current.package.clone(), segs[1..].to_vec()))
+    } else {
+        Some(ModuleId::new(current.package.clone(), segs.to_vec()))
+    }
+}
+
+fn check_module_with_env(
+    file: &str,
+    source: &str,
+    module: &Module,
+    env: &mut TypeEnv,
+    bag: &mut DiagnosticBag,
+) -> TypeCheckArtifacts {
+    let mut kc = KindChecker::new();
+    let mut defined_types_here = BTreeSet::new();
+    let mut defined_classes_here = BTreeSet::new();
+
+    // Pre-register `data` and `type` names + kinds so recursive/mutually recursive types resolve cleanly
+    let mut seen_local_types = BTreeSet::new();
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeAlias {
+                name, params, ty, ..
+            } => {
+                check_type_expr_golem(file, source, &ty.node, ty.span, bag);
+                if !seen_local_types.insert(name.clone()) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02104"),
+                        span_for(file, source, decl.span),
+                        format!("duplicate type definition `{name}`"),
+                    ));
+                }
+                let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                let resolved = lower_type_expr(&ty.node, env);
+                env.type_aliases.insert(name.clone(), (pnames, resolved));
+                defined_types_here.insert(name.clone());
+            }
+            Decl::Data { name, params, .. } => {
+                if !seen_local_types.insert(name.clone()) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02104"),
+                        span_for(file, source, decl.span),
+                        format!("duplicate type definition `{name}`"),
+                    ));
+                }
+                let param_kinds: Vec<(String, Kind)> = params
+                    .iter()
+                    .map(|p| {
+                        let k = match &p.kind {
+                            Some(ke) => kc.lower_kind_expr(&ke.node),
+                            None => kc.fresh(),
+                        };
+                        (p.name.clone(), k)
+                    })
+                    .collect();
+                let full_kind = build_arrow_kind(&param_kinds);
+                env.types.insert(
+                    name.clone(),
+                    DataInfo {
+                        kind: full_kind,
+                        params: param_kinds,
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                defined_types_here.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Kind-check `data` constructors & infer parameter kinds, and register constructors
+    for decl in &module.decls {
+        if let Decl::Data {
+            name,
+            params,
+            ctors,
+            deriving,
+            ..
+        } = &decl.node
+        {
+            let mut param_map = BTreeMap::new();
+            if let Some(dinfo) = env.types.get(name) {
+                for (pn, pk) in &dinfo.params {
+                    param_map.insert(pn.clone(), pk.clone());
+                }
+            }
+            let mut ctor_defs_for_type = Vec::new();
+            for c in ctors {
+                let mut ctor_vk = param_map.clone();
+                let (field_names, field_types, ret_type, quantified_vars) = match &c.node.kind {
+                    CtorKind::Positional(tys) => {
+                        for t in tys {
+                            check_type_expr_golem(file, source, &t.node, t.span, bag);
+                            if let Some(tk) = kc.infer_type_expr_kind(
+                                file,
+                                source,
+                                &t.node,
+                                t.span,
+                                env,
+                                &mut ctor_vk,
+                                bag,
+                            ) && let Err((a, b)) = kc.unify(&tk, &Kind::Star)
+                            {
+                                bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02110"),
+                                    span_for(file, source, t.span),
+                                    format!("constructor field must have kind `{b}`, found `{a}`"),
+                                ));
+                            }
+                        }
+                        let ftys: Vec<Ty> =
+                            tys.iter().map(|t| lower_type_expr(&t.node, env)).collect();
+                        let ret = build_data_ret_ty(name, params);
+                        let mut qv = BTreeSet::new();
+                        for f in &ftys {
+                            collect_free_vars(f, &mut qv);
+                        }
+                        collect_free_vars(&ret, &mut qv);
+                        (None, ftys, ret, qv)
+                    }
+                    CtorKind::Record(fields) => {
+                        let mut seen_fields = BTreeSet::new();
+                        let mut fnames = Vec::with_capacity(fields.len());
+                        let mut ftys = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            check_type_expr_golem(
+                                file,
+                                source,
+                                &f.node.ty.node,
+                                f.node.ty.span,
+                                bag,
+                            );
+                            if !seen_fields.insert(f.node.name.clone()) {
+                                bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02104"),
+                                    span_for(file, source, f.span),
+                                    format!(
+                                        "duplicate field `{}` in record `{}`",
+                                        f.node.name, c.node.name
+                                    ),
+                                ));
+                            }
+                            if let Some(tk) = kc.infer_type_expr_kind(
+                                file,
+                                source,
+                                &f.node.ty.node,
+                                f.node.ty.span,
+                                env,
+                                &mut ctor_vk,
+                                bag,
+                            ) && let Err((a, b)) = kc.unify(&tk, &Kind::Star)
+                            {
+                                bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02110"),
+                                    span_for(file, source, f.node.ty.span),
+                                    format!("record field must have kind `{b}`, found `{a}`"),
+                                ));
+                            }
+                            fnames.push(f.node.name.clone());
+                            ftys.push(lower_type_expr(&f.node.ty.node, env));
+                        }
+                        let ret = build_data_ret_ty(name, params);
+                        let mut qv = BTreeSet::new();
+                        for f in &ftys {
+                            collect_free_vars(f, &mut qv);
+                        }
+                        collect_free_vars(&ret, &mut qv);
+                        (Some(fnames), ftys, ret, qv)
+                    }
+                    CtorKind::Gadt(ty) => {
+                        check_type_expr_golem(file, source, &ty.node, ty.span, bag);
+                        let mut gadt_vk = BTreeMap::new();
+                        if let Some(tk) = kc.infer_type_expr_kind(
+                            file,
+                            source,
+                            &ty.node,
+                            ty.span,
+                            env,
+                            &mut gadt_vk,
+                            bag,
+                        ) && let Err((a, b)) = kc.unify(&tk, &Kind::Star)
+                        {
+                            bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E02110"),
+                                span_for(file, source, ty.span),
+                                format!("GADT constructor type must have kind `{b}`, found `{a}`"),
+                            ));
+                        }
+                        let lowered = lower_type_expr(&ty.node, env);
+                        let (ftys, ret) = split_fun_ty(&lowered);
+                        if head_con_name(&ret).as_deref() != Some(name.as_str()) {
+                            bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E02101"),
+                                span_for(file, source, ty.span),
+                                format!(
+                                    "GADT constructor `{}` must return `{name}`, found `{ret}`",
+                                    c.node.name
+                                ),
+                            ));
+                        }
+                        let mut qv = BTreeSet::new();
+                        for f in &ftys {
+                            collect_free_vars(f, &mut qv);
+                        }
+                        collect_free_vars(&ret, &mut qv);
+                        (None, ftys, ret, qv)
+                    }
+                };
+                if env.ctors.contains_key(&c.node.name) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02104"),
+                        span_for(file, source, c.span),
+                        format!("duplicate constructor `{}`", c.node.name),
+                    ));
+                } else {
+                    let cdef = CtorDef {
+                        type_name: name.clone(),
+                        quantified_vars,
+                        field_names,
+                        field_types,
+                        ret_type,
+                    };
+                    ctor_defs_for_type.push(cdef.clone());
+                    env.ctors.insert(c.node.name.clone(), cdef);
+                }
+            }
+
+            // Finalize DataInfo kind & inductive non-negative index invariants
+            let nonneg = infer_nonneg_indices(name, params.len(), &ctor_defs_for_type);
+            if let Some(dinfo) = env.types.get_mut(name) {
+                let resolved_params: Vec<(String, Kind)> = dinfo
+                    .params
+                    .iter()
+                    .map(|(n, k)| (n.clone(), kc.default_star(k)))
+                    .collect();
+                dinfo.kind = build_arrow_kind(&resolved_params);
+                dinfo.params = resolved_params;
+                dinfo.nonneg_indices = nonneg;
+            }
+
+            // Handle `deriving` clauses
+            register_deriving(file, source, decl.span, name, params, deriving, env, bag);
+        }
+    }
+
+    // 2. Collect `class` declarations
+    let mut seen_local_classes = BTreeSet::new();
+    for decl in &module.decls {
+        if let Decl::Class {
+            supers,
+            name,
+            params,
+            methods,
+            defaults,
+            ..
+        } = &decl.node
+        {
+            if !seen_local_classes.insert(name.clone()) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02104"),
+                    span_for(file, source, decl.span),
+                    format!("duplicate type class `{name}`"),
+                ));
+            }
+            let mut param_kinds: Vec<(String, Kind)> = params
+                .iter()
+                .map(|p| {
+                    let k = match &p.kind {
+                        Some(ke) => kc.lower_kind_expr(&ke.node),
+                        None => kc.fresh(),
+                    };
+                    (p.name.clone(), k)
+                })
+                .collect();
+            let mut class_vk: BTreeMap<String, Kind> = param_kinds.iter().cloned().collect();
+
+            // Pre-insert class so recursive/method references can look up param kinds
+            let temp_kind = build_arrow_kind(&param_kinds);
+            let mut method_map = BTreeMap::new();
+            for m in methods {
+                check_type_expr_golem(file, source, &m.node.ty.node, m.node.ty.span, bag);
+                let mut m_vk = class_vk.clone();
+                if let Some(mk) = kc.infer_type_expr_kind(
+                    file,
+                    source,
+                    &m.node.ty.node,
+                    m.node.ty.span,
+                    env,
+                    &mut m_vk,
+                    bag,
+                ) && let Err((a, b)) = kc.unify(&mk, &Kind::Star)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02110"),
+                        span_for(file, source, m.node.ty.span),
+                        format!(
+                            "class method `{}` must have kind `{b}`, found `{a}`",
+                            m.node.name
+                        ),
+                    ));
+                }
+                for (pn, pk) in &mut param_kinds {
+                    if let Some(updated) = m_vk.get(pn) {
+                        *pk = kc.resolve(updated);
+                    }
+                }
+                class_vk = param_kinds.iter().cloned().collect();
+                method_map.insert(m.node.name.clone(), lower_type_expr(&m.node.ty.node, env));
+            }
+
+            let resolved_params: Vec<(String, Kind)> = param_kinds
+                .iter()
+                .map(|(n, k)| (n.clone(), kc.default_star(k)))
+                .collect();
+            let mut sup_constraints = Vec::new();
+            let mut sup_vk = resolved_params.iter().cloned().collect();
+            for s in supers {
+                kc.check_constraint_kind(file, source, s, env, &mut sup_vk, bag);
+                sup_constraints.push(ClassConstraint {
+                    class_name: s.node.class_name.clone(),
+                    args: s
+                        .node
+                        .args
+                        .iter()
+                        .map(|a| lower_type_expr(&a.node, env))
+                        .collect(),
+                });
+            }
+
+            let default_names: BTreeSet<String> =
+                defaults.iter().map(|d| d.node.name.clone()).collect();
+
+            // Register each method into `top_sigs` with the class constraint prefixed
+            let class_constraint = ClassConstraint {
+                class_name: name.clone(),
+                args: resolved_params
+                    .iter()
+                    .map(|(n, _)| Ty::Var(n.clone()))
+                    .collect(),
+            };
+            for (mname, mty) in &method_map {
+                env.top_sigs.insert(
+                    mname.clone(),
+                    Scheme {
+                        constraints: vec![class_constraint.clone()],
+                        ty: mty.clone(),
+                    },
+                );
+            }
+
+            let _ = temp_kind;
+            env.classes.insert(
+                name.clone(),
+                ClassInfo {
+                    supers: sup_constraints,
+                    params: resolved_params,
+                    methods: method_map,
+                    defaults: default_names,
+                },
+            );
+            defined_classes_here.insert(name.clone());
+        }
+    }
+
+    // 3. Collect `default` declarations
+    for decl in &module.decls {
+        if let Decl::Default { types } = &decl.node {
+            let mut valid = Vec::new();
+            for t in types {
+                check_type_expr_golem(file, source, &t.node, t.span, bag);
+                let lowered = lower_type_expr(&t.node, env);
+                if lowered.numeric_tier().is_some() {
+                    valid.push(lowered);
+                } else {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02115"),
+                        span_for(file, source, t.span),
+                        format!(
+                            "`default` type `{lowered}` must be numeric (`Nat`, `Int`, or `Rat`)"
+                        ),
+                    ));
+                }
+            }
+            if !valid.is_empty() {
+                env.default_types = valid;
+            }
+        }
+    }
+
+    // 4. Collect and validate `instance` declarations (kinds, orphan, duplicate, superclasses, methods)
+    let mut instance_items = Vec::new();
+    for decl in &module.decls {
+        if let Decl::Instance {
+            constraints,
+            class_name,
+            args,
+            methods,
+        } = &decl.node
+        {
+            let Some(cinfo) = env.classes.get(class_name).cloned() else {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02102"),
+                    span_for(file, source, decl.span),
+                    format!("unbound type class `{class_name}` in `instance`"),
+                ));
+                continue;
+            };
+
+            let mut inst_vk = BTreeMap::new();
+            for c in constraints {
+                kc.check_constraint_kind(file, source, c, env, &mut inst_vk, bag);
+            }
+            let mut kind_ok = true;
+            if args.len() != cinfo.params.len() {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02110"),
+                    span_for(file, source, decl.span),
+                    format!(
+                        "instance `{class_name}` expects {} type arguments, found {}",
+                        cinfo.params.len(),
+                        args.len()
+                    ),
+                ));
+                kind_ok = false;
+            } else {
+                for (arg, (_, exp_k)) in args.iter().zip(cinfo.params.iter()) {
+                    check_type_expr_golem(file, source, &arg.node, arg.span, bag);
+                    if let Some(ak) = kc.infer_type_expr_kind(
+                        file,
+                        source,
+                        &arg.node,
+                        arg.span,
+                        env,
+                        &mut inst_vk,
+                        bag,
+                    ) && let Err((k1, k2)) = kc.unify(&ak, exp_k)
+                    {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02110"),
+                            span_for(file, source, arg.span),
+                            format!(
+                                "kind mismatch in `instance {class_name}`: expected `{k2}`, found `{k1}`"
+                            ),
+                        ));
+                        kind_ok = false;
+                    }
+                }
+            }
+            if !kind_ok {
+                continue;
+            }
+
+            let lowered_args: Vec<Ty> =
+                args.iter().map(|a| lower_type_expr(&a.node, env)).collect();
+            let lowered_constraints: Vec<ClassConstraint> = constraints
+                .iter()
+                .map(|c| ClassConstraint {
+                    class_name: c.node.class_name.clone(),
+                    args: c
+                        .node
+                        .args
+                        .iter()
+                        .map(|a| lower_type_expr(&a.node, env))
+                        .collect(),
+                })
+                .collect();
+
+            // Orphan check: class or at least one head type constructor must be defined in this module
+            let class_local = defined_classes_here.contains(class_name);
+            let type_local = lowered_args
+                .iter()
+                .filter_map(head_con_name)
+                .any(|t| defined_types_here.contains(&t));
+            if !class_local && !type_local {
+                let head_str = lowered_args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02113"),
+                    span_for(file, source, decl.span),
+                    format!(
+                        "orphan instance `{class_name} {head_str}`: neither `{class_name}` nor head type is defined in this module"
+                    ),
+                ));
+            }
+
+            // Duplicate / overlapping instance check
+            let existing = env.instances.entry(class_name.clone()).or_default();
+            if existing
+                .iter()
+                .any(|e| instance_heads_overlap(&e.args, &lowered_args))
+            {
+                let head_str = lowered_args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02112"),
+                    span_for(file, source, decl.span),
+                    format!("duplicate or overlapping instance `{class_name} {head_str}`"),
+                ));
+            } else {
+                existing.push(InstanceInfo {
+                    constraints: lowered_constraints.clone(),
+                    class_name: class_name.clone(),
+                    args: lowered_args.clone(),
+                    span: decl.span,
+                });
+            }
+
+            // Check superclasses are satisfied
+            let param_map: BTreeMap<String, Ty> = cinfo
+                .params
+                .iter()
+                .map(|(n, _)| n.clone())
+                .zip(lowered_args.iter().cloned())
+                .collect();
+            let engine_ro = TypeEngine::new(file, source, env, bag);
+            let mut missing_supers = Vec::new();
+            for sup in &cinfo.supers {
+                let sub_goal = ClassConstraint {
+                    class_name: sup.class_name.clone(),
+                    args: sup.args.iter().map(|a| subst_ty(a, &param_map)).collect(),
+                };
+                if !engine_ro.entails_class(&sub_goal, &lowered_constraints, 0) {
+                    missing_supers.push(sub_goal);
+                }
+            }
+            drop(engine_ro);
+            for ms in missing_supers {
+                let s_args = ms
+                    .args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02114"),
+                    span_for(file, source, decl.span),
+                    format!(
+                        "missing superclass instance `{} {}` required by `instance {class_name}`",
+                        ms.class_name, s_args
+                    ),
+                ));
+            }
+
+            // Check method completeness
+            let provided: BTreeSet<&str> = methods.iter().map(|m| m.node.name.as_str()).collect();
+            for mname in cinfo.methods.keys() {
+                if !cinfo.defaults.contains(mname) && !provided.contains(mname.as_str()) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02114"),
+                        span_for(file, source, decl.span),
+                        format!("instance `{class_name}` is missing method `{mname}`"),
+                    ));
+                }
+            }
+            for m in methods {
+                if !cinfo.methods.contains_key(&m.node.name) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02102"),
+                        span_for(file, source, m.span),
+                        format!("`{}` is not a method of class `{class_name}`", m.node.name),
+                    ));
+                }
+            }
+
+            instance_items.push((cinfo, param_map, lowered_constraints, methods.as_slice()));
+        }
+    }
+
+    // 5. Collect top-level `TypeSig`s and check their kinds
+    let mut top_sig_exprs: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    for decl in &module.decls {
+        if let Decl::TypeSig { name, ty, .. } = &decl.node {
+            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
+            let mut sig_vk = BTreeMap::new();
+            let mut inner_ty = &ty.node;
+            while let TypeExpr::Constrained {
+                constraints,
+                ty: next,
+            } = inner_ty
+            {
+                for c in constraints {
+                    kc.check_constraint_kind(file, source, c, env, &mut sig_vk, bag);
+                }
+                inner_ty = &next.node;
+            }
+            if let Some(sk) =
+                kc.infer_type_expr_kind(file, source, inner_ty, ty.span, env, &mut sig_vk, bag)
+                && let Err((a, b)) = kc.unify(&sk, &Kind::Star)
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02110"),
+                    span_for(file, source, ty.span),
+                    format!("signature for `{name}` must have kind `{b}`, found `{a}`"),
+                ));
+            }
+            if env.top_sigs.contains_key(name) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02104"),
+                    span_for(file, source, decl.span),
+                    format!("duplicate type signature for `{name}`"),
+                ));
+            } else {
+                env.top_sigs
+                    .insert(name.clone(), lower_scheme(&ty.node, env));
+                top_sig_exprs.insert(name.clone(), ty.node.clone());
+            }
+        }
+    }
+
+    let mut all_case_scrutinees = BTreeMap::new();
+    let mut fn_param_refinements: BTreeMap<String, Vec<Pred>> = BTreeMap::new();
+
+    // 6. Type-check instance method implementations
+    for (cinfo, param_map, inst_constraints, methods) in instance_items {
+        let mut grouped: BTreeMap<String, Vec<(&FunEq, ByteRange)>> = BTreeMap::new();
+        for m in methods {
+            grouped
+                .entry(m.node.name.clone())
+                .or_default()
+                .push((&m.node, m.span));
+        }
+        for (mname, group) in grouped {
+            if let Some(mty) = cinfo.methods.get(&mname) {
+                let inst_scheme = Scheme {
+                    constraints: inst_constraints.clone(),
+                    ty: subst_ty(mty, &param_map),
+                };
+                let (cases, _) =
+                    check_fun_group(file, source, &group, Some(&inst_scheme), env, bag);
+                all_case_scrutinees.extend(cases);
+            }
+        }
+    }
+
+    // 7. Check top-level equation contiguity, missing sigs, arity, `where`, and types
+    let mut finished_fns: BTreeSet<String> = BTreeSet::new();
+    let mut active_fn: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < module.decls.len() {
+        let decl = &module.decls[idx];
+        match &decl.node {
+            Decl::FunEq(first_eq) => {
+                let fn_name = first_eq.name.clone();
+                if finished_fns.contains(&fn_name) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02106"),
+                        span_for(file, source, decl.span),
+                        format!("equations for `{fn_name}` must be contiguous"),
+                    ));
+                }
+                if let Some(prev) = active_fn.replace(fn_name.clone())
+                    && prev != fn_name
+                {
+                    finished_fns.insert(prev);
+                }
+
+                let mut group = Vec::new();
+                let mut scan = idx;
+                while scan < module.decls.len() {
+                    if let Decl::FunEq(eq) = &module.decls[scan].node
+                        && eq.name == fn_name
+                    {
+                        group.push((eq, module.decls[scan].span));
+                        scan += 1;
+                    } else {
+                        break;
+                    }
+                }
+                finished_fns.insert(fn_name.clone());
+                active_fn = None;
+
+                let sig = env.top_sigs.get(&fn_name).cloned();
+                if sig.is_none() {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E01005"),
+                        span_for(file, source, group[0].1),
+                        format!("missing top-level type signature for `{fn_name}`"),
+                    ));
+                }
+
+                let first_arity = group[0].0.params.len();
+                if let Some(ref sig_scheme) = sig {
+                    let max_arity = ty_fun_arity(&sig_scheme.ty);
+                    if first_arity > max_arity {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02105"),
+                            span_for(file, source, group[0].1),
+                            format!(
+                                "equation for `{fn_name}` binds {first_arity} arguments, exceeding signature arity {max_arity}"
+                            ),
+                        ));
+                    }
+                }
+
+                for (i, (eq, span)) in group.iter().enumerate() {
+                    if eq.params.len() != first_arity {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02105"),
+                            span_for(file, source, *span),
+                            format!(
+                                "equation for `{fn_name}` has {} arguments, expected {first_arity}",
+                                eq.params.len()
+                            ),
+                        ));
+                    }
+                    if i + 1 < group.len() && !eq.where_clauses.is_empty() {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E01008"),
+                            span_for(file, source, eq.where_clauses[0].span),
+                            "`where` clause is only allowed at the end of the final equation",
+                        ));
+                    }
+                }
+
+                let (cases, param_preds) =
+                    check_fun_group(file, source, &group, sig.as_ref(), env, bag);
+                all_case_scrutinees.extend(cases);
+                if !param_preds.is_empty() {
+                    fn_param_refinements.insert(fn_name, param_preds);
+                }
+                idx = scan;
+            }
+            _ => {
+                if let Some(prev) = active_fn.take() {
+                    finished_fns.insert(prev);
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    TypeCheckArtifacts {
+        case_scrutinee_types: all_case_scrutinees,
+        fn_param_refinements,
+    }
+}
+
+fn check_fun_group(
+    file: &str,
+    source: &str,
+    group: &[(&FunEq, ByteRange)],
+    sig: Option<&Scheme>,
+    env: &TypeEnv,
+    bag: &mut DiagnosticBag,
+) -> (BTreeMap<ByteRange, TypeExpr>, Vec<Pred>) {
+    let mut engine = TypeEngine::new(file, source, env, bag);
+    let mut base_scope = env.builtin_sigs.clone();
+    for (k, v) in &env.top_sigs {
+        base_scope.insert(k.clone(), v.clone());
+    }
+
+    let (assumed_classes, rigid_sig_ty, _sk_map) = match sig {
+        Some(s) => engine.rigidify_scheme(s),
+        None => (Vec::new(), engine.fresh_meta(), BTreeMap::new()),
+    };
+
+    // Extract parameter refinement predicates from the signature (in source variable names)
+    let sig_param_preds = sig.map_or_else(Vec::new, |s| collect_sig_param_preds(&s.ty));
+
+    // 1. Collect `where` items
+    let mut where_sigs: BTreeMap<String, Scheme> = BTreeMap::new();
+    let mut where_zero_arg_spans: BTreeMap<String, ByteRange> = BTreeMap::new();
+    let mut where_eqs: Vec<(&FunEq, ByteRange)> = Vec::new();
+    let mut kc = KindChecker::new();
+
+    for (eq, _) in group {
+        for wc in &eq.where_clauses {
+            for item in &wc.node {
+                match &item.node {
+                    WhereItem::Sig { name, ty, .. } => {
+                        check_type_expr_golem(file, source, &ty.node, ty.span, engine.bag);
+                        let mut vk = BTreeMap::new();
+                        let _ = kc.infer_type_expr_kind(
+                            file, source, &ty.node, ty.span, env, &mut vk, engine.bag,
+                        );
+                        let sc = lower_scheme(&ty.node, env);
+                        where_sigs.insert(name.clone(), sc.clone());
+                        base_scope.insert(name.clone(), sc);
+                    }
+                    WhereItem::Eq(weq) => {
+                        if weq.params.is_empty() {
+                            where_zero_arg_spans
+                                .entry(weq.name.clone())
+                                .or_insert(item.span);
+                        }
+                        where_eqs.push((weq, item.span));
+                    }
+                }
+            }
+        }
+    }
+
+    for (weq, _) in &where_eqs {
+        if !base_scope.contains_key(&weq.name) {
+            let placeholder = engine.fresh_meta();
+            base_scope.insert(
+                weq.name.clone(),
+                Scheme {
+                    constraints: Vec::new(),
+                    ty: placeholder,
+                },
+            );
+        }
+    }
+
+    // Group `where` equations by name so multi-equation local helpers work
+    let mut where_grouped: Vec<(String, Vec<(&FunEq, ByteRange)>)> = Vec::new();
+    for (weq, span) in &where_eqs {
+        if let Some((_, list)) = where_grouped.iter_mut().find(|(n, _)| n == &weq.name) {
+            list.push((*weq, *span));
+        } else {
+            where_grouped.push((weq.name.clone(), vec![(*weq, *span)]));
+        }
+    }
+
+    let mut env_metas = BTreeSet::new();
+    for sc in base_scope.values() {
+        engine.collect_metas(&sc.ty, &mut env_metas);
+    }
+
+    let mut where_refs_in_where: BTreeSet<String> = BTreeSet::new();
+    for (wname, weq_list) in &where_grouped {
+        let mut inferred_fn_ty: Option<Ty> = None;
+        let expected_scheme = where_sigs.get(wname).cloned();
+        let expected_rigid = expected_scheme
+            .as_ref()
+            .map(|s| engine.rigidify_scheme(s).1);
+
+        for (weq, span) in weq_list {
+            let mut local_scope = base_scope.clone();
+            let mut local_assumptions = Vec::new();
+            let mut local_eqs = BTreeMap::new();
+            let (param_tys, ret_ty) = match &expected_rigid {
+                Some(t) => {
+                    let (ps, r) = split_ty_fun_params(t, weq.params.len());
+                    (ps, Some(r))
+                }
+                None => {
+                    let ps: Vec<Ty> = (0..weq.params.len()).map(|_| engine.fresh_meta()).collect();
+                    (ps, None)
+                }
+            };
+            for (idx, pat) in weq.params.iter().enumerate() {
+                engine.bind_pattern(
+                    &pat.node,
+                    pat.span,
+                    &param_tys[idx],
+                    &mut local_scope,
+                    &mut local_assumptions,
+                    &mut local_eqs,
+                );
+            }
+            let mut refs = BTreeSet::new();
+            let body_ty = engine.check_eq_body(
+                &weq.body,
+                *span,
+                ret_ty.as_ref(),
+                &local_scope,
+                &local_assumptions,
+                &local_eqs,
+                &mut refs,
+            );
+            where_refs_in_where.extend(refs);
+            if let Some(bt) = body_ty
+                && expected_rigid.is_none()
+            {
+                let mut fn_ty = bt;
+                for p in param_tys.iter().rev() {
+                    fn_ty = Ty::Fun {
+                        param_name: None,
+                        param: Box::new(engine.resolve(p)),
+                        effect: None,
+                        ret: Box::new(fn_ty),
+                    };
+                }
+                inferred_fn_ty = Some(match inferred_fn_ty {
+                    None => fn_ty,
+                    Some(prev) => {
+                        let _ = engine.unify_sub(&fn_ty, &prev, &local_assumptions, &local_eqs);
+                        engine.resolve(&prev)
+                    }
+                });
+            }
+        }
+
+        if let Some(inf_ty) = inferred_fn_ty {
+            if let Some(placeholder) = base_scope.get(wname).map(|s| s.ty.clone()) {
+                let _ = engine.unify_sub(&inf_ty, &placeholder, &[], &BTreeMap::new());
+            }
+            let gen_scheme = engine.generalize(&inf_ty, &env_metas);
+            base_scope.insert(wname.clone(), gen_scheme);
+        }
+    }
+
+    // 2. Check each top-level equation in the group
+    let mut referenced_vars: BTreeSet<String> = where_refs_in_where;
+    for (eq, span) in group {
+        let mut eq_scope = base_scope.clone();
+        let mut eq_assumptions = Vec::new();
+        let mut eq_eqs = BTreeMap::new();
+
+        let (param_tys, ret_ty) = if sig.is_some() {
+            let (ps, r) = split_ty_fun_params(&rigid_sig_ty, eq.params.len());
+            (ps, Some(r))
+        } else {
+            (Vec::new(), None)
+        };
+
+        for (idx, pat) in eq.params.iter().enumerate() {
+            let pty = param_tys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| engine.fresh_meta());
+            engine.bind_pattern(
+                &pat.node,
+                pat.span,
+                &pty,
+                &mut eq_scope,
+                &mut eq_assumptions,
+                &mut eq_eqs,
+            );
+            // If dependent parameter `(n :: T)` had a name and pattern is `Var(v)` with different name,
+            // alias the index variable `n == v` (or replace `n` with `v` in `ret_ty`!)
+        }
+
+        // Map dependent parameter names from signature into actual pattern var names when needed
+        let adjusted_ret = ret_ty.map(|r| {
+            let mut dep_map = BTreeMap::new();
+            let sig_pnames = sig
+                .map(|s| collect_dep_param_names(&s.ty, eq.params.len()))
+                .unwrap_or_default();
+            for (pname_opt, pat) in sig_pnames.into_iter().zip(eq.params.iter()) {
+                if let Some(pname) = pname_opt
+                    && let Pattern::Var(v) = &pat.node
+                    && pname != *v
+                {
+                    dep_map.insert(pname, Ty::Var(v.clone()));
+                }
+            }
+            let r_sub = if dep_map.is_empty() {
+                r
+            } else {
+                subst_ty(&r, &dep_map)
+            };
+            subst_skolem(&r_sub, &eq_eqs)
+        });
+
+        let _ = engine.check_eq_body(
+            &eq.body,
+            *span,
+            adjusted_ret.as_ref(),
+            &eq_scope,
+            &eq_assumptions,
+            &eq_eqs,
+            &mut referenced_vars,
+        );
+    }
+
+    // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
+    engine.resolve_pending_indices();
+    engine.resolve_class_constraints(&assumed_classes);
+
+    // 4. Notice for unused 0-arg `where` bindings (E02109)
+    for (wname, wspan) in where_zero_arg_spans {
+        if !referenced_vars.contains(&wname) {
+            engine.bag.push(Diagnostic::notice(
+                DiagnosticCode::from_static("E02109"),
+                span_for(file, source, wspan),
+                format!("unused `where` binding `{wname}`"),
+            ));
+        }
+    }
+
+    (engine.case_scrutinees, sig_param_preds)
+}
+
+fn build_arrow_kind(params: &[(String, Kind)]) -> Kind {
+    let mut k = Kind::Star;
+    for (_, pk) in params.iter().rev() {
+        k = Kind::Arrow(Box::new(pk.clone()), Box::new(k));
+    }
+    k
+}
+
+fn build_data_ret_ty(name: &str, params: &[TypeParam]) -> Ty {
+    let mut ty = Ty::Con(name.to_owned());
+    for p in params {
+        ty = Ty::App(Box::new(ty), Box::new(Ty::Var(p.name.clone())));
+    }
+    ty
+}
+
+fn split_fun_ty(ty: &Ty) -> (Vec<Ty>, Ty) {
+    let mut fields = Vec::new();
+    let mut cur = ty.clone();
+    while let Ty::Fun { param, ret, .. } = cur {
+        fields.push(*param);
+        cur = *ret;
+    }
+    (fields, cur)
+}
+
+fn ty_fun_arity(ty: &Ty) -> usize {
+    match ty.unlazy() {
+        Ty::Fun { ret, .. } => 1 + ty_fun_arity(ret),
+        _ => 0,
+    }
+}
+
+fn split_ty_fun_params(ty: &Ty, count: usize) -> (Vec<Ty>, Ty) {
+    let mut params = Vec::with_capacity(count);
+    let mut cur = ty.unlazy().clone();
+    for _ in 0..count {
+        if let Ty::Fun { param, ret, .. } = cur {
+            params.push(*param);
+            cur = *ret;
+        } else {
+            break;
+        }
+    }
+    (params, cur)
+}
+
+fn collect_dep_param_names(ty: &Ty, count: usize) -> Vec<Option<String>> {
+    let mut out = Vec::with_capacity(count);
+    let mut cur = ty;
+    for _ in 0..count {
+        if let Ty::Fun {
+            param_name, ret, ..
+        } = cur
+        {
+            out.push(param_name.clone());
+            cur = ret;
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
+fn collect_sig_param_preds(ty: &Ty) -> Vec<Pred> {
+    let mut out = Vec::new();
+    let mut cur = ty;
+    while let Ty::Fun {
+        param_name,
+        param,
+        ret,
+        ..
+    } = cur
+    {
+        if let Ty::Refined { var, pred, .. } = param.unlazy() {
+            let target = param_name.as_deref().unwrap_or(var.as_str());
+            out.push(pred.substitute_var(var, &LinExpr::var(target)));
+        }
+        cur = ret;
+    }
+    out
+}
+
+/// Infers which value-kinded parameter indices of a GADT are provably non-negative (`>= 0`)
+/// by structural induction over all constructors (e.g. `Vec 0 a` and `Vec (n - 1) a -> Vec n a`).
+fn infer_nonneg_indices(type_name: &str, arity: usize, ctors: &[CtorDef]) -> BTreeSet<usize> {
+    let mut result = BTreeSet::new();
+    if ctors.is_empty() {
+        return result;
+    }
+    for idx in 0..arity {
+        let mut all_ok = true;
+        let mut has_int_index = false;
+        for c in ctors {
+            let ret_args = collect_ty_args(&c.ret_type);
+            let Some(ret_idx) = ret_args.get(idx) else {
+                all_ok = false;
+                break;
+            };
+            let Some(ret_lin) = ty_to_lin_expr(ret_idx) else {
+                all_ok = false;
+                break;
+            };
+            // Check recursive occurrences of `type_name` in fields
+            let mut rec_lins = Vec::new();
+            for ft in &c.field_types {
+                if head_con_name(ft).as_deref() == Some(type_name) {
+                    let f_args = collect_ty_args(ft);
+                    if let Some(f_idx) = f_args.get(idx)
+                        && let Some(f_lin) = ty_to_lin_expr(f_idx)
+                    {
+                        rec_lins.push(f_lin);
+                    }
+                }
+            }
+            if rec_lins.is_empty() {
+                // Base case: must have constant >= 0
+                if let Some(cval) = ret_lin.as_constant()
+                    && cval >= 0
+                {
+                    has_int_index = true;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            } else {
+                // Inductive step: `ret_lin - f_lin >= 0` for at least one recursive field
+                let monotone = rec_lins.iter().any(|f_lin| {
+                    ret_lin
+                        .sub(f_lin)
+                        .and_then(|d| d.as_constant())
+                        .is_some_and(|c| c >= 0)
+                });
+                if monotone {
+                    has_int_index = true;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && has_int_index {
+            result.insert(idx);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_deriving(
+    file: &str,
+    source: &str,
+    span: ByteRange,
+    type_name: &str,
+    params: &[TypeParam],
+    deriving: &[String],
+    env: &mut TypeEnv,
+    bag: &mut DiagnosticBag,
+) {
+    let mut derived_set = BTreeSet::new();
+    for cls in deriving {
+        if !matches!(cls.as_str(), "Eq" | "Ord" | "Show") {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02115"),
+                span_for(file, source, span),
+                format!("cannot derive unsupported class `{cls}` on `{type_name}`"),
+            ));
+            continue;
+        }
+        derived_set.insert(cls.clone());
+    }
+    if derived_set.contains("Ord") && !derived_set.contains("Eq") {
+        // Check if Eq already exists for `type_name`, else report E02114
+        let has_eq = env.instances.get("Eq").is_some_and(|list| {
+            list.iter()
+                .any(|i| i.args.first().and_then(head_con_name).as_deref() == Some(type_name))
+        });
+        if !has_eq {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02114"),
+                span_for(file, source, span),
+                format!("deriving `Ord` on `{type_name}` requires an `Eq` instance"),
+            ));
+        }
+    }
+
+    let head = build_data_ret_ty(type_name, params);
+    for cls in deriving {
+        if !matches!(cls.as_str(), "Eq" | "Ord" | "Show") {
+            continue;
+        }
+        let constraints: Vec<ClassConstraint> = params
+            .iter()
+            .filter(|p| p.kind.is_none())
+            .map(|p| ClassConstraint {
+                class_name: cls.clone(),
+                args: vec![Ty::Var(p.name.clone())],
+            })
+            .collect();
+        let entry = env.instances.entry(cls.clone()).or_default();
+        if entry
+            .iter()
+            .any(|e| instance_heads_overlap(&e.args, std::slice::from_ref(&head)))
+        {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02112"),
+                span_for(file, source, span),
+                format!("duplicate derived instance `{cls} {type_name}`"),
+            ));
+        } else {
+            entry.push(InstanceInfo {
+                constraints,
+                class_name: cls.clone(),
+                args: vec![head.clone()],
+                span,
+            });
+        }
+    }
+}
+
+/// Checks whether a GADT constructor return type and field invariants are compatible with a
+/// scrutinized `TypeExpr` (used by `src/pattern.rs` to exclude unreachable constructors).
+#[must_use]
+pub fn is_gadt_ctor_reachable(
+    type_name: &str,
+    ctor_fields: &[TypeExpr],
+    ctor_ret: &TypeExpr,
+    scrutinee_ty: &TypeExpr,
+    assumptions: &[Pred],
+    nonneg_indices: &BTreeSet<usize>,
+) -> bool {
+    let dummy_env = TypeEnv::new(None);
+    let mut c_ty = lower_type_expr(ctor_ret, &dummy_env);
+    let mut f_tys: Vec<Ty> = ctor_fields
+        .iter()
+        .map(|f| lower_type_expr(f, &dummy_env))
+        .collect();
+    let s_ty = lower_type_expr(scrutinee_ty, &dummy_env);
+
+    // Rename constructor free variables to avoid collision with scrutinee variables
+    let mut c_vars = BTreeSet::new();
+    collect_free_vars(&c_ty, &mut c_vars);
+    for f in &f_tys {
+        collect_free_vars(f, &mut c_vars);
+    }
+    let cmap: BTreeMap<String, Ty> = c_vars
+        .into_iter()
+        .map(|v| (v.clone(), Ty::Var(format!("__ctor_{v}"))))
+        .collect();
+    c_ty = subst_ty(&c_ty, &cmap);
+    for f in &mut f_tys {
+        *f = subst_ty(f, &cmap);
+    }
+
+    let mut combined_preds = assumptions.to_vec();
+    let s_args = collect_ty_args(&s_ty);
+    for &idx in nonneg_indices {
+        if let Some(arg) = s_args.get(idx)
+            && let Some(lin) = ty_to_lin_expr(arg)
+        {
+            combined_preds.push(Pred::ge(&lin, &LinExpr::constant(0)));
+        }
+    }
+    let c_args = collect_ty_args(&c_ty);
+    for &idx in nonneg_indices {
+        if let Some(arg) = c_args.get(idx)
+            && let Some(lin) = ty_to_lin_expr(arg)
+        {
+            combined_preds.push(Pred::ge(&lin, &LinExpr::constant(0)));
+        }
+    }
+    for ft in &f_tys {
+        if head_con_name(ft).as_deref() == Some(type_name) {
+            let f_args = collect_ty_args(ft);
+            for &idx in nonneg_indices {
+                if let Some(arg) = f_args.get(idx)
+                    && let Some(lin) = ty_to_lin_expr(arg)
+                {
+                    combined_preds.push(Pred::ge(&lin, &LinExpr::constant(0)));
+                }
+            }
+        }
+    }
+
+    let mut eq_subst = BTreeMap::new();
+    if !unify_gadt_reachability(&c_ty, &s_ty, &mut combined_preds, &mut eq_subst) {
+        return false;
+    }
+    is_conjunction_of_preds_sat(&combined_preds)
+}
+
+/// Computes inductive non-negative index positions for a `data` declaration directly from AST.
+#[must_use]
+pub fn infer_data_nonneg_indices(
+    type_name: &str,
+    arity: usize,
+    ctors: &[crate::syntax::Spanned<crate::syntax::DataCtor>],
+) -> BTreeSet<usize> {
+    let dummy_env = TypeEnv::new(None);
+    let mut defs = Vec::with_capacity(ctors.len());
+    for c in ctors {
+        if let CtorKind::Gadt(ty) = &c.node.kind {
+            let lowered = lower_type_expr(&ty.node, &dummy_env);
+            let (ftys, ret) = split_fun_ty(&lowered);
+            defs.push(CtorDef {
+                type_name: type_name.to_owned(),
+                quantified_vars: BTreeSet::new(),
+                field_names: None,
+                field_types: ftys,
+                ret_type: ret,
+            });
+        }
+    }
+    infer_nonneg_indices(type_name, arity, &defs)
+}
+
+fn unify_gadt_reachability(
+    c_ty: &Ty,
+    s_ty: &Ty,
+    preds: &mut Vec<Pred>,
+    subst: &mut BTreeMap<String, Ty>,
+) -> bool {
+    let c = subst_ty(c_ty.strip_refined(), subst);
+    let s = subst_ty(s_ty.strip_refined(), subst);
+    if c == s {
+        return true;
+    }
+    if is_index_ty(&c) && is_index_ty(&s) {
+        if let (Some(lc), Some(ls)) = (ty_to_lin_expr(&c), ty_to_lin_expr(&s)) {
+            preds.push(Pred::eq(&lc, &ls));
+        }
+        return true;
+    }
+    match (&c, &s) {
+        (Ty::Var(v), other) | (other, Ty::Var(v)) => {
+            if let (Some(lc), Some(ls)) =
+                (ty_to_lin_expr(&Ty::Var(v.clone())), ty_to_lin_expr(other))
+                && (is_index_ty(other) || matches!(other, Ty::Var(_)))
+            {
+                preds.push(Pred::eq(&lc, &ls));
+                return true;
+            }
+            subst.insert(v.clone(), other.clone());
+            true
+        }
+        (Ty::List(a), Ty::List(b)) | (Ty::Maybe(a), Ty::Maybe(b)) => {
+            unify_gadt_reachability(a, b, preds, subst)
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+            .iter()
+            .zip(ys.iter())
+            .all(|(x, y)| unify_gadt_reachability(x, y, preds, subst)),
+        (Ty::Con(a), Ty::Con(b)) => a == b,
+        _ => {
+            if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&c), decompose_app(&s)) {
+                unify_gadt_reachability(&f1, &f2, preds, subst)
+                    && unify_gadt_reachability(&a1, &a2, preds, subst)
+            } else {
+                false
+            }
+        }
+    }
+}
