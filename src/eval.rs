@@ -6666,7 +6666,7 @@ impl<'a> Machine<'a> {
         tiers: &[Vec<RuntimeVal>],
         pred: &RuntimeVal,
     ) -> EvalRes<Option<RuntimeVal>> {
-        for tier in tiers.iter().take(depth + 1) {
+        for tier in tiers.iter().take(depth.saturating_add(1)) {
             for item in tier {
                 let res = self.eval_pure_subcall(pred.clone(), vec![item.clone()])?;
                 if matches!(res, RuntimeVal::Bool(false)) {

@@ -506,6 +506,9 @@ pub fn validate_source_bytes(file: &str, bytes: &[u8], bag: &mut DiagnosticBag) 
     if ok { Some(text.to_owned()) } else { None }
 }
 
+/// Maximum recursion depth for nested syntax constructs (parentheses, lists, expressions, types, patterns).
+pub const MAX_SYNTAX_DEPTH: usize = 256;
+
 /// Parses an Emet module from source text, emitting all independent lex/parse diagnostics.
 pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
     if source.starts_with('\u{FEFF}') || source.contains('\r') {
@@ -521,6 +524,8 @@ pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option
         tokens: &tokens,
         pos: 0,
         bag,
+        depth: 0,
+        depth_exceeded: false,
     };
     let module = parser.parse_module();
     if bag.has_errors(false) {
@@ -1263,6 +1268,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     bag: &'a mut DiagnosticBag,
+    depth: usize,
+    depth_exceeded: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1301,6 +1308,32 @@ impl<'a> Parser<'a> {
             Span::from_source(self.file, self.source, span.start, span.end),
             msg,
         ));
+    }
+
+    fn enter_depth(&mut self) -> bool {
+        let next = self.depth.saturating_add(1);
+        if next > MAX_SYNTAX_DEPTH {
+            if !self.depth_exceeded {
+                self.depth_exceeded = true;
+                self.err_span(
+                    "E01009",
+                    self.cur_span(),
+                    format!("syntax nesting depth exceeds maximum of {MAX_SYNTAX_DEPTH}"),
+                );
+            }
+            return false;
+        }
+        self.depth = next;
+        true
+    }
+
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if !self.enter_depth() {
+            return None;
+        }
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn bump(&mut self) -> Option<Token> {
@@ -1363,6 +1396,9 @@ impl<'a> Parser<'a> {
             let start_pos = self.pos;
             if let Some(decl) = self.parse_top_decl() {
                 decls.push(decl);
+            } else if self.depth_exceeded {
+                self.skip_to_next_sep_or_rbrace();
+                continue;
             } else if self.pos == start_pos {
                 self.skip_to_next_sep_or_rbrace();
             }
@@ -1572,7 +1608,7 @@ impl<'a> Parser<'a> {
         let lhs = self.parse_kind_atom()?;
         if self.peek_kind() == Some(&TokKind::Arrow) {
             self.pos += 1;
-            let rhs = self.parse_kind_expr()?;
+            let rhs = self.with_depth(|p| p.parse_kind_expr())?;
             let span = ByteRange::new(lhs.span.start, rhs.span.end);
             return Some(Spanned::new(
                 KindExpr::Arrow(Box::new(lhs), Box::new(rhs)),
@@ -1594,7 +1630,7 @@ impl<'a> Parser<'a> {
             }
             TokKind::LParen => {
                 self.pos += 1;
-                let inner = self.parse_kind_expr()?;
+                let inner = self.with_depth(|p| p.parse_kind_expr())?;
                 let _ = self.expect_kind(&TokKind::RParen, "`)` in kind");
                 Some(inner)
             }
@@ -2210,7 +2246,7 @@ impl<'a> Parser<'a> {
         let mut where_clauses = Vec::new();
         while self.peek_kind() == Some(&TokKind::Keyword("where")) {
             let wstart = self.cur_span().start;
-            let items = self.parse_where_block()?;
+            let items = self.with_depth(|p| p.parse_where_block())?;
             where_clauses.push(Spanned::new(
                 items,
                 ByteRange::new(wstart, self.prev_span().end),
@@ -2383,82 +2419,116 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> Option<Spanned<TypeExpr>> {
-        if self.peek_kind() == Some(&TokKind::Lt) {
-            let start = self.cur_span().start;
-            let effect = self.parse_effect_row();
-            let inner = self.parse_type_expr()?;
-            let span = ByteRange::new(start, inner.span.end);
-            return Some(Spanned::new(
-                TypeExpr::EffectAnnotated {
-                    effect,
-                    ty: Box::new(inner),
-                },
-                span,
-            ));
-        }
-        if self.is_dep_fun_param() {
-            let start = self.bump()?.span.start; // `(`
-            let Some(TokKind::Lower(param_name)) = self.bump().map(|t| t.kind) else {
-                return None;
-            };
-            self.pos += 1; // `::`
-            let param = self.parse_type_expr()?;
-            let _ = self.expect_kind(&TokKind::RParen, "`)`");
-            let _ = self.expect_kind(&TokKind::Arrow, "`->`");
-            let effect = if self.peek_kind() == Some(&TokKind::Lt) {
-                Some(self.parse_effect_row())
-            } else {
-                None
-            };
-            let ret = self.parse_type_expr()?;
-            let span = ByteRange::new(start, ret.span.end);
-            return Some(Spanned::new(
-                TypeExpr::DepFun {
-                    param_name,
-                    param: Box::new(param),
-                    effect,
-                    ret: Box::new(ret),
-                },
-                span,
-            ));
+        match self.peek_kind() {
+            Some(TokKind::Lt) => return self.parse_effect_annotated_type(),
+            Some(TokKind::LParen) if self.is_dep_fun_param() => {
+                return self.parse_dep_fun_type();
+            }
+            _ => {}
         }
 
-        let mut lhs = self.parse_type_arith()?;
-        if self.peek_kind() == Some(&TokKind::FatArrow) {
-            self.pos += 1;
-            let constraints = self.type_expr_to_constraints(lhs)?;
-            let rhs = self.parse_type_expr()?;
-            let span = ByteRange::new(
-                constraints.first().map_or(rhs.span.start, |c| c.span.start),
-                rhs.span.end,
-            );
-            return Some(Spanned::new(
-                TypeExpr::Constrained {
-                    constraints,
-                    ty: Box::new(rhs),
-                },
-                span,
-            ));
+        let lhs = self.parse_type_binop(1)?;
+        match self.peek_kind() {
+            Some(TokKind::FatArrow) => self.finish_constrained_type(lhs),
+            Some(TokKind::Arrow) => self.finish_fun_type(lhs),
+            _ => Some(lhs),
         }
-        if self.peek_kind() == Some(&TokKind::Arrow) {
-            self.pos += 1;
-            let effect = if self.peek_kind() == Some(&TokKind::Lt) {
-                Some(self.parse_effect_row())
-            } else {
-                None
-            };
-            let rhs = self.parse_type_expr()?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            lhs = Spanned::new(
-                TypeExpr::Fun {
-                    param: Box::new(lhs),
-                    effect,
-                    ret: Box::new(rhs),
-                },
-                span,
-            );
+    }
+
+    #[inline(never)]
+    fn finish_constrained_type(&mut self, lhs: Spanned<TypeExpr>) -> Option<Spanned<TypeExpr>> {
+        self.pos += 1;
+        let constraints = self.type_expr_to_constraints(lhs)?;
+        if !self.enter_depth() {
+            return None;
         }
-        Some(lhs)
+        let rhs = self.parse_type_expr();
+        self.depth -= 1;
+        let rhs = rhs?;
+        let span = ByteRange::new(
+            constraints.first().map_or(rhs.span.start, |c| c.span.start),
+            rhs.span.end,
+        );
+        Some(Spanned::new(
+            TypeExpr::Constrained {
+                constraints,
+                ty: Box::new(rhs),
+            },
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn finish_fun_type(&mut self, lhs: Spanned<TypeExpr>) -> Option<Spanned<TypeExpr>> {
+        self.pos += 1;
+        let effect = if self.peek_kind() == Some(&TokKind::Lt) {
+            Some(self.parse_effect_row())
+        } else {
+            None
+        };
+        if !self.enter_depth() {
+            return None;
+        }
+        let rhs = self.parse_type_expr();
+        self.depth -= 1;
+        let rhs = rhs?;
+        let span = ByteRange::new(lhs.span.start, rhs.span.end);
+        Some(Spanned::new(
+            TypeExpr::Fun {
+                param: Box::new(lhs),
+                effect,
+                ret: Box::new(rhs),
+            },
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_effect_annotated_type(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.cur_span().start;
+        let effect = self.parse_effect_row();
+        if !self.enter_depth() {
+            return None;
+        }
+        let inner = self.parse_type_expr();
+        self.depth -= 1;
+        let inner = inner?;
+        let span = ByteRange::new(start, inner.span.end);
+        Some(Spanned::new(
+            TypeExpr::EffectAnnotated {
+                effect,
+                ty: Box::new(inner),
+            },
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_dep_fun_type(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.bump()?.span.start; // `(`
+        let Some(TokKind::Lower(param_name)) = self.bump().map(|t| t.kind) else {
+            return None;
+        };
+        self.pos += 1; // `::`
+        let param = self.with_depth(|p| p.parse_type_expr())?;
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        let _ = self.expect_kind(&TokKind::Arrow, "`->`");
+        let effect = if self.peek_kind() == Some(&TokKind::Lt) {
+            Some(self.parse_effect_row())
+        } else {
+            None
+        };
+        let ret = self.with_depth(|p| p.parse_type_expr())?;
+        let span = ByteRange::new(start, ret.span.end);
+        Some(Spanned::new(
+            TypeExpr::DepFun {
+                param_name,
+                param: Box::new(param),
+                effect,
+                ret: Box::new(ret),
+            },
+            span,
+        ))
     }
 
     fn parse_effect_row(&mut self) -> EffectRowExpr {
@@ -2553,15 +2623,35 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_type_arith(&mut self) -> Option<Spanned<TypeExpr>> {
-        let mut lhs = self.parse_type_mul()?;
-        while let Some(op) = match self.peek_kind() {
-            Some(TokKind::Plus) => Some(TypeArithOp::Add),
-            Some(TokKind::Minus) => Some(TypeArithOp::Sub),
-            _ => None,
-        } {
+    fn parse_type_binop(&mut self, min_prec: u8) -> Option<Spanned<TypeExpr>> {
+        let lhs = self.parse_type_app()?;
+        if !matches!(
+            self.peek_kind(),
+            Some(TokKind::Plus | TokKind::Minus | TokKind::Star)
+        ) {
+            return Some(lhs);
+        }
+        self.finish_type_binop(lhs, min_prec)
+    }
+
+    #[inline(never)]
+    fn finish_type_binop(
+        &mut self,
+        mut lhs: Spanned<TypeExpr>,
+        min_prec: u8,
+    ) -> Option<Spanned<TypeExpr>> {
+        loop {
+            let (prec, op) = match self.peek_kind() {
+                Some(TokKind::Plus) => (1u8, TypeArithOp::Add),
+                Some(TokKind::Minus) => (1u8, TypeArithOp::Sub),
+                Some(TokKind::Star) => (2u8, TypeArithOp::Mul),
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
             self.pos += 1;
-            let rhs = self.parse_type_mul()?;
+            let rhs = self.parse_type_binop(prec + 1)?;
             let span = ByteRange::new(lhs.span.start, rhs.span.end);
             lhs = Spanned::new(
                 TypeExpr::Arith {
@@ -2575,53 +2665,19 @@ impl<'a> Parser<'a> {
         Some(lhs)
     }
 
-    fn parse_type_mul(&mut self) -> Option<Spanned<TypeExpr>> {
-        let mut lhs = self.parse_type_unary()?;
-        while self.peek_kind() == Some(&TokKind::Star) {
-            self.pos += 1;
-            let rhs = self.parse_type_unary()?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            lhs = Spanned::new(
-                TypeExpr::Arith {
-                    op: TypeArithOp::Mul,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            );
-        }
-        Some(lhs)
-    }
-
-    fn parse_type_unary(&mut self) -> Option<Spanned<TypeExpr>> {
-        if self.peek_kind() == Some(&TokKind::Minus) {
-            let start = self.bump()?.span.start;
-            let inner = self.parse_type_unary()?;
-            let span = ByteRange::new(start, inner.span.end);
-            if let TypeExpr::IntLit(n) = inner.node {
-                return Some(Spanned::new(TypeExpr::IntLit(n.negate()), span));
-            }
-            return Some(Spanned::new(
-                TypeExpr::Arith {
-                    op: TypeArithOp::Sub,
-                    lhs: Box::new(Spanned::new(TypeExpr::IntLit(BigInt::zero()), span)),
-                    rhs: Box::new(inner),
-                },
-                span,
-            ));
-        }
-        self.parse_type_app()
-    }
-
     fn parse_type_app(&mut self) -> Option<Spanned<TypeExpr>> {
-        if self.peek_kind() == Some(&TokKind::Keyword("lazy")) {
-            let start = self.cur_span().start;
-            self.pos += 1;
-            let inner = self.parse_type_app()?;
-            let span = ByteRange::new(start, inner.span.end);
-            return Some(Spanned::new(TypeExpr::Lazy(Box::new(inner)), span));
+        if self.peek_kind() == Some(&TokKind::Minus) {
+            return self.parse_type_neg();
         }
-        let mut base = self.try_parse_type_atom()?;
+        if self.peek_kind() == Some(&TokKind::Keyword("lazy")) {
+            return self.parse_type_lazy();
+        }
+        let base = self.try_parse_type_atom()?;
+        self.finish_type_app(base)
+    }
+
+    #[inline(never)]
+    fn finish_type_app(&mut self, mut base: Spanned<TypeExpr>) -> Option<Spanned<TypeExpr>> {
         while let Some(arg) = self.try_parse_type_atom() {
             let span = ByteRange::new(base.span.start, arg.span.end);
             base = Spanned::new(TypeExpr::App(Box::new(base), Box::new(arg)), span);
@@ -2629,96 +2685,157 @@ impl<'a> Parser<'a> {
         Some(base)
     }
 
+    #[inline(never)]
+    fn parse_type_neg(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.bump()?.span.start;
+        let inner = self.with_depth(|p| p.parse_type_app())?;
+        let span = ByteRange::new(start, inner.span.end);
+        if let TypeExpr::IntLit(n) = inner.node {
+            return Some(Spanned::new(TypeExpr::IntLit(n.negate()), span));
+        }
+        Some(Spanned::new(
+            TypeExpr::Arith {
+                op: TypeArithOp::Sub,
+                lhs: Box::new(Spanned::new(TypeExpr::IntLit(BigInt::zero()), span)),
+                rhs: Box::new(inner),
+            },
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_type_lazy(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.cur_span().start;
+        self.pos += 1;
+        let inner = self.with_depth(|p| p.parse_type_app())?;
+        let span = ByteRange::new(start, inner.span.end);
+        Some(Spanned::new(TypeExpr::Lazy(Box::new(inner)), span))
+    }
+
     fn try_parse_type_atom(&mut self) -> Option<Spanned<TypeExpr>> {
-        match self.peek_kind().cloned()? {
+        match self.peek_kind()? {
+            TokKind::LParen => self.parse_paren_or_tuple_type(),
+            TokKind::LBrace if self.is_refinement_brace() => self.parse_refinement_type(),
             TokKind::UnitLit => {
                 let sp = self.bump()?.span;
                 Some(Spanned::new(TypeExpr::Unit, sp))
             }
-            TokKind::NatLit(raw) => {
-                let sp = self.bump()?.span;
-                let n = BigInt::from_decimal(&raw).ok()?;
-                Some(Spanned::new(TypeExpr::IntLit(n), sp))
-            }
-            TokKind::Upper(name) => {
-                let start = self.bump()?.span.start;
-                if self.peek_kind() == Some(&TokKind::Dot) {
-                    let mut segs = vec![name];
-                    while self.peek_kind() == Some(&TokKind::Dot) {
-                        self.pos += 1;
-                        if let Some(TokKind::Upper(s) | TokKind::Lower(s)) =
-                            self.peek_kind().cloned()
-                        {
-                            segs.push(s);
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let span = ByteRange::new(start, self.prev_span().end);
-                    return Some(Spanned::new(TypeExpr::QualifiedCon(segs), span));
-                }
-                let span = self.prev_span();
-                if name == "Unit" {
-                    Some(Spanned::new(TypeExpr::Unit, span))
-                } else {
-                    Some(Spanned::new(TypeExpr::Con(name), span))
-                }
-            }
-            TokKind::Lower(name) => {
-                let sp = self.bump()?.span;
-                Some(Spanned::new(TypeExpr::Var(name), sp))
-            }
-            TokKind::LBrace if self.is_refinement_brace() => {
-                let start = self.bump()?.span.start; // `{`
-                let Some(TokKind::Lower(var)) = self.bump().map(|t| t.kind) else {
+            TokKind::NatLit(_) => {
+                let tok = self.bump()?;
+                let TokKind::NatLit(raw) = tok.kind else {
                     return None;
                 };
-                self.pos += 1; // `::`
-                let base = self.parse_type_expr()?;
-                if !self.expect_kind(&TokKind::Pipe, "`|` in refinement type") {
-                    return None;
-                }
-                let pred = self.parse_expr()?;
-                let _ = self.expect_kind(&TokKind::RBrace, "`}` in refinement type");
-                let span = ByteRange::new(start, self.prev_span().end);
-                Some(Spanned::new(
-                    TypeExpr::Refined {
-                        var,
-                        base: Box::new(base),
-                        pred: Box::new(pred),
-                    },
-                    span,
-                ))
+                let n = BigInt::from_decimal(&raw).ok()?;
+                Some(Spanned::new(TypeExpr::IntLit(n), tok.span))
             }
-            TokKind::LParen => {
-                let start = self.bump()?.span.start;
-                let first = self.parse_type_expr()?;
-                if self.peek_kind() == Some(&TokKind::Comma) {
-                    let mut elems = vec![first];
-                    while self.peek_kind() == Some(&TokKind::Comma) {
-                        self.pos += 1;
-                        elems.push(self.parse_type_expr()?);
-                    }
-                    let _ = self.expect_kind(&TokKind::RParen, "`)`");
-                    Some(Spanned::new(
-                        TypeExpr::Tuple(elems),
-                        ByteRange::new(start, self.prev_span().end),
-                    ))
-                } else {
-                    let _ = self.expect_kind(&TokKind::RParen, "`)`");
-                    Some(first)
-                }
+            TokKind::Upper(_) => self.parse_upper_type_atom(),
+            TokKind::Lower(_) => {
+                let tok = self.bump()?;
+                let TokKind::Lower(name) = tok.kind else {
+                    return None;
+                };
+                Some(Spanned::new(TypeExpr::Var(name), tok.span))
             }
             _ => None,
         }
+    }
+
+    #[inline(never)]
+    fn parse_upper_type_atom(&mut self) -> Option<Spanned<TypeExpr>> {
+        let tok = self.bump()?;
+        let TokKind::Upper(name) = tok.kind else {
+            return None;
+        };
+        let start = tok.span.start;
+        if self.peek_kind() == Some(&TokKind::Dot) {
+            let mut segs = vec![name];
+            while self.peek_kind() == Some(&TokKind::Dot) {
+                self.pos += 1;
+                if let Some(TokKind::Upper(s) | TokKind::Lower(s)) = self.peek_kind().cloned() {
+                    segs.push(s);
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let span = ByteRange::new(start, self.prev_span().end);
+            return Some(Spanned::new(TypeExpr::QualifiedCon(segs), span));
+        }
+        let span = self.prev_span();
+        if name == "Unit" {
+            Some(Spanned::new(TypeExpr::Unit, span))
+        } else {
+            Some(Spanned::new(TypeExpr::Con(name), span))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_refinement_type(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.bump()?.span.start; // `{`
+        let Some(TokKind::Lower(var)) = self.bump().map(|t| t.kind) else {
+            return None;
+        };
+        self.pos += 1; // `::`
+        let base = self.with_depth(|p| p.parse_type_expr())?;
+        if !self.expect_kind(&TokKind::Pipe, "`|` in refinement type") {
+            return None;
+        }
+        let pred = self.with_depth(|p| p.parse_expr())?;
+        let _ = self.expect_kind(&TokKind::RBrace, "`}` in refinement type");
+        let span = ByteRange::new(start, self.prev_span().end);
+        Some(Spanned::new(
+            TypeExpr::Refined {
+                var,
+                base: Box::new(base),
+                pred: Box::new(pred),
+            },
+            span,
+        ))
+    }
+
+    fn parse_paren_or_tuple_type(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.bump()?.span.start;
+        if !self.enter_depth() {
+            return None;
+        }
+        let first = self.parse_type_expr();
+        self.depth -= 1;
+        let first = first?;
+        if self.peek_kind() == Some(&TokKind::Comma) {
+            return self.finish_tuple_type(start, first);
+        }
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        Some(first)
+    }
+
+    #[inline(never)]
+    fn finish_tuple_type(
+        &mut self,
+        start: usize,
+        first: Spanned<TypeExpr>,
+    ) -> Option<Spanned<TypeExpr>> {
+        let mut elems = vec![first];
+        while self.peek_kind() == Some(&TokKind::Comma) {
+            self.pos += 1;
+            if !self.enter_depth() {
+                return None;
+            }
+            let next = self.parse_type_expr();
+            self.depth -= 1;
+            elems.push(next?);
+        }
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        Some(Spanned::new(
+            TypeExpr::Tuple(elems),
+            ByteRange::new(start, self.prev_span().end),
+        ))
     }
 
     fn parse_pat(&mut self) -> Option<Spanned<Pattern>> {
         let head = self.parse_pat_app()?;
         if self.peek_kind() == Some(&TokKind::Colon) {
             self.pos += 1;
-            let tail = self.parse_pat()?;
+            let tail = self.with_depth(|p| p.parse_pat())?;
             let span = ByteRange::new(head.span.start, tail.span.end);
             return Some(Spanned::new(
                 Pattern::Cons(Box::new(head), Box::new(tail)),
@@ -2732,7 +2849,7 @@ impl<'a> Parser<'a> {
         if self.peek_kind() == Some(&TokKind::Keyword("lazy")) {
             let start = self.cur_span().start;
             self.pos += 1;
-            let inner = self.parse_pat_atom()?;
+            let inner = self.with_depth(|p| p.parse_pat_atom())?;
             let span = ByteRange::new(start, inner.span.end);
             return Some(Spanned::new(Pattern::Lazy(Box::new(inner)), span));
         }
@@ -2803,7 +2920,7 @@ impl<'a> Parser<'a> {
             let fspan = self.bump()?.span;
             let pat = if self.peek_kind() == Some(&TokKind::Eq) {
                 self.pos += 1;
-                self.parse_pat()?
+                self.with_depth(|p| p.parse_pat())?
             } else {
                 Spanned::new(Pattern::Var(fname.clone()), fspan)
             };
@@ -2834,7 +2951,7 @@ impl<'a> Parser<'a> {
             }
             TokKind::Keyword("lazy") => {
                 self.pos += 1;
-                let inner = self.parse_pat_atom()?;
+                let inner = self.with_depth(|p| p.parse_pat_atom())?;
                 let span = ByteRange::new(tok.span.start, inner.span.end);
                 Some(Spanned::new(Pattern::Lazy(Box::new(inner)), span))
             }
@@ -2915,7 +3032,7 @@ impl<'a> Parser<'a> {
                 let mut items = Vec::new();
                 if self.peek_kind() != Some(&TokKind::RBracket) {
                     loop {
-                        items.push(self.parse_pat()?);
+                        items.push(self.with_depth(|p| p.parse_pat())?);
                         if self.peek_kind() == Some(&TokKind::Comma) {
                             self.pos += 1;
                         } else {
@@ -2931,12 +3048,12 @@ impl<'a> Parser<'a> {
             }
             TokKind::LParen => {
                 self.pos += 1;
-                let first = self.parse_pat()?;
+                let first = self.with_depth(|p| p.parse_pat())?;
                 if self.peek_kind() == Some(&TokKind::Comma) {
                     let mut elems = vec![first];
                     while self.peek_kind() == Some(&TokKind::Comma) {
                         self.pos += 1;
-                        elems.push(self.parse_pat()?);
+                        elems.push(self.with_depth(|p| p.parse_pat())?);
                     }
                     let _ = self.expect_kind(&TokKind::RParen, "`)`");
                     Some(Spanned::new(
@@ -2956,73 +3073,59 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<Spanned<Expr>> {
-        self.parse_ternary()
-    }
-
-    fn parse_ternary(&mut self) -> Option<Spanned<Expr>> {
-        let cond = self.parse_or(true)?;
+        let cond = self.parse_binop(1, true)?;
         if self.peek_kind() == Some(&TokKind::Question) {
-            self.pos += 1;
-            let then_br = self.parse_or(false)?;
-            if self.peek_kind() == Some(&TokKind::Question) {
-                self.err_span(
-                    "E01010",
-                    self.cur_span(),
-                    "unparenthesized `?` is not allowed in the true branch of `? :`",
-                );
-                return None;
-            }
-            if !self.expect_kind(&TokKind::Colon, "`:` in ternary expression") {
-                return None;
-            }
-            let else_br = self.parse_ternary()?;
-            let span = ByteRange::new(cond.span.start, else_br.span.end);
-            return Some(Spanned::new(
-                Expr::Ternary {
-                    cond: Box::new(cond),
-                    then_br: Box::new(then_br),
-                    else_br: Box::new(else_br),
-                },
-                span,
-            ));
+            return self.finish_ternary(cond);
         }
         Some(cond)
     }
 
-    fn parse_or(&mut self, allow_cons: bool) -> Option<Spanned<Expr>> {
-        let lhs = self.parse_and(allow_cons)?;
-        if self.peek_kind() == Some(&TokKind::OrOr) {
-            self.pos += 1;
-            let rhs = self.parse_or(allow_cons)?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            return Some(Spanned::new(
-                Expr::BinOp {
-                    op: BinOp::Or,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            ));
+    #[inline(never)]
+    fn finish_ternary(&mut self, cond: Spanned<Expr>) -> Option<Spanned<Expr>> {
+        self.pos += 1;
+        let then_br = self.with_depth(|p| p.parse_binop(1, false))?;
+        if self.peek_kind() == Some(&TokKind::Question) {
+            self.err_span(
+                "E01010",
+                self.cur_span(),
+                "unparenthesized `?` is not allowed in the true branch of `? :`",
+            );
+            return None;
         }
-        Some(lhs)
+        if !self.expect_kind(&TokKind::Colon, "`:` in ternary expression") {
+            return None;
+        }
+        let else_br = self.with_depth(|p| p.parse_expr())?;
+        let span = ByteRange::new(cond.span.start, else_br.span.end);
+        Some(Spanned::new(
+            Expr::Ternary {
+                cond: Box::new(cond),
+                then_br: Box::new(then_br),
+                else_br: Box::new(else_br),
+            },
+            span,
+        ))
     }
 
-    fn parse_and(&mut self, allow_cons: bool) -> Option<Spanned<Expr>> {
-        let lhs = self.parse_cmp(allow_cons)?;
-        if self.peek_kind() == Some(&TokKind::AndAnd) {
-            self.pos += 1;
-            let rhs = self.parse_and(allow_cons)?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            return Some(Spanned::new(
-                Expr::BinOp {
-                    op: BinOp::And,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            ));
+    fn peek_binop(&self, allow_cons: bool) -> Option<(u8, BinOp, bool)> {
+        match self.peek_kind()? {
+            TokKind::OrOr => Some((1, BinOp::Or, true)),
+            TokKind::AndAnd => Some((2, BinOp::And, true)),
+            TokKind::EqEq => Some((3, BinOp::Eq, false)),
+            TokKind::Neq => Some((3, BinOp::Ne, false)),
+            TokKind::Lt => Some((3, BinOp::Lt, false)),
+            TokKind::Le => Some((3, BinOp::Le, false)),
+            TokKind::Gt => Some((3, BinOp::Gt, false)),
+            TokKind::Ge => Some((3, BinOp::Ge, false)),
+            TokKind::Concat => Some((4, BinOp::Concat, true)),
+            TokKind::Colon if allow_cons => Some((4, BinOp::Cons, true)),
+            TokKind::Plus => Some((5, BinOp::Add, false)),
+            TokKind::Minus => Some((5, BinOp::Sub, false)),
+            TokKind::Star => Some((6, BinOp::Mul, false)),
+            TokKind::Slash => Some((6, BinOp::Div, false)),
+            TokKind::Percent => Some((6, BinOp::Mod, false)),
+            _ => None,
         }
-        Some(lhs)
     }
 
     fn peek_cmp_op(&self) -> Option<BinOp> {
@@ -3037,91 +3140,59 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_cmp(&mut self, allow_cons: bool) -> Option<Spanned<Expr>> {
-        let lhs = self.parse_cons(allow_cons)?;
-        if let Some(op) = self.peek_cmp_op() {
-            self.pos += 1;
-            let rhs = self.parse_cons(allow_cons)?;
-            if self.peek_cmp_op().is_some() {
-                self.err_span(
-                    "E01007",
-                    self.cur_span(),
-                    "comparison operators are non-associative and cannot be chained without parentheses",
-                );
-                // Consume remaining chained comparisons so one clear E01007 is emitted.
-                while self.peek_cmp_op().is_some() {
-                    self.pos += 1;
-                    let _ = self.parse_cons(allow_cons);
-                }
+    fn parse_binop(&mut self, min_prec: u8, allow_cons: bool) -> Option<Spanned<Expr>> {
+        let lhs = self.parse_unary()?;
+        if self
+            .peek_binop(allow_cons)
+            .is_none_or(|(prec, _, _)| prec < min_prec)
+        {
+            return Some(lhs);
+        }
+        self.finish_binop(lhs, min_prec, allow_cons)
+    }
+
+    #[inline(never)]
+    fn finish_binop(
+        &mut self,
+        mut lhs: Spanned<Expr>,
+        min_prec: u8,
+        allow_cons: bool,
+    ) -> Option<Spanned<Expr>> {
+        while let Some((prec, op, right_assoc)) = self.peek_binop(allow_cons) {
+            if prec < min_prec {
+                break;
             }
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            return Some(Spanned::new(
-                Expr::BinOp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            ));
-        }
-        Some(lhs)
-    }
-
-    fn parse_cons(&mut self, allow_cons: bool) -> Option<Spanned<Expr>> {
-        let lhs = self.parse_add()?;
-        let op = match self.peek_kind() {
-            Some(TokKind::Concat) => Some(BinOp::Concat),
-            Some(TokKind::Colon) if allow_cons => Some(BinOp::Cons),
-            _ => None,
-        };
-        if let Some(op) = op {
             self.pos += 1;
-            let rhs = self.parse_cons(allow_cons)?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            return Some(Spanned::new(
-                Expr::BinOp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            ));
-        }
-        Some(lhs)
-    }
-
-    fn parse_add(&mut self) -> Option<Spanned<Expr>> {
-        let mut lhs = self.parse_mul()?;
-        while let Some(op) = match self.peek_kind() {
-            Some(TokKind::Plus) => Some(BinOp::Add),
-            Some(TokKind::Minus) => Some(BinOp::Sub),
-            _ => None,
-        } {
-            self.pos += 1;
-            let rhs = self.parse_mul()?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            lhs = Spanned::new(
-                Expr::BinOp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            );
-        }
-        Some(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Option<Spanned<Expr>> {
-        let mut lhs = self.parse_unary()?;
-        while let Some(op) = match self.peek_kind() {
-            Some(TokKind::Star) => Some(BinOp::Mul),
-            Some(TokKind::Slash) => Some(BinOp::Div),
-            Some(TokKind::Percent) => Some(BinOp::Mod),
-            _ => None,
-        } {
-            self.pos += 1;
-            let rhs = self.parse_unary()?;
+            if prec == 3 {
+                let rhs = self.parse_binop(4, allow_cons)?;
+                if self.peek_cmp_op().is_some() {
+                    self.err_span(
+                        "E01007",
+                        self.cur_span(),
+                        "comparison operators are non-associative and cannot be chained without parentheses",
+                    );
+                    // Consume remaining chained comparisons so one clear E01007 is emitted.
+                    while self.peek_cmp_op().is_some() {
+                        self.pos += 1;
+                        let _ = self.parse_binop(4, allow_cons);
+                    }
+                }
+                let span = ByteRange::new(lhs.span.start, rhs.span.end);
+                lhs = Spanned::new(
+                    Expr::BinOp {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span,
+                );
+                continue;
+            }
+            let rhs = if right_assoc {
+                self.with_depth(|p| p.parse_binop(prec, allow_cons))?
+            } else {
+                self.parse_binop(prec + 1, allow_cons)?
+            };
             let span = ByteRange::new(lhs.span.start, rhs.span.end);
             lhs = Spanned::new(
                 Expr::BinOp {
@@ -3137,47 +3208,61 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Option<Spanned<Expr>> {
         if self.peek_kind() == Some(&TokKind::Minus) {
-            let start = self.bump()?.span.start;
-            let inner = self.parse_unary()?;
-            let span = ByteRange::new(start, inner.span.end);
-            return Some(Spanned::new(Expr::Neg(Box::new(inner)), span));
+            return self.parse_neg_expr();
         }
-        self.parse_pow()
-    }
-
-    fn parse_pow(&mut self) -> Option<Spanned<Expr>> {
         let lhs = self.parse_app()?;
         if self.peek_kind() == Some(&TokKind::Pow) {
-            self.pos += 1;
-            let rhs = self.parse_unary()?;
-            let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            return Some(Spanned::new(
-                Expr::BinOp {
-                    op: BinOp::Pow,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            ));
+            return self.finish_pow_expr(lhs);
         }
         Some(lhs)
     }
 
+    #[inline(never)]
+    fn parse_neg_expr(&mut self) -> Option<Spanned<Expr>> {
+        let start = self.bump()?.span.start;
+        let inner = self.with_depth(|p| p.parse_unary())?;
+        let span = ByteRange::new(start, inner.span.end);
+        Some(Spanned::new(Expr::Neg(Box::new(inner)), span))
+    }
+
+    #[inline(never)]
+    fn finish_pow_expr(&mut self, lhs: Spanned<Expr>) -> Option<Spanned<Expr>> {
+        self.pos += 1;
+        let rhs = self.with_depth(|p| p.parse_unary())?;
+        let span = ByteRange::new(lhs.span.start, rhs.span.end);
+        Some(Spanned::new(
+            Expr::BinOp {
+                op: BinOp::Pow,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            span,
+        ))
+    }
+
     fn parse_app(&mut self) -> Option<Spanned<Expr>> {
         if self.peek_kind() == Some(&TokKind::Keyword("lazy")) {
-            let start = self.bump()?.span.start;
-            let inner = self.parse_atom()?;
-            let span = ByteRange::new(start, inner.span.end);
-            let mut expr = Spanned::new(Expr::Lazy(Box::new(inner)), span);
-            while self.can_start_atom() {
-                let arg = self.parse_atom()?;
-                let sp = ByteRange::new(expr.span.start, arg.span.end);
-                expr = Spanned::new(Expr::App(Box::new(expr), Box::new(arg)), sp);
-            }
-            return Some(expr);
+            return self.parse_lazy_app();
         }
 
-        let mut expr = self.parse_atom()?;
+        let expr = self.parse_atom()?;
+        if !self.can_start_atom() {
+            return Some(expr);
+        }
+        self.finish_app_loop(expr)
+    }
+
+    #[inline(never)]
+    fn parse_lazy_app(&mut self) -> Option<Spanned<Expr>> {
+        let start = self.bump()?.span.start;
+        let inner = self.with_depth(|p| p.parse_atom())?;
+        let span = ByteRange::new(start, inner.span.end);
+        let expr = Spanned::new(Expr::Lazy(Box::new(inner)), span);
+        self.finish_app_loop(expr)
+    }
+
+    #[inline(never)]
+    fn finish_app_loop(&mut self, mut expr: Spanned<Expr>) -> Option<Spanned<Expr>> {
         while self.can_start_atom() {
             let arg = self.parse_atom()?;
             let span = ByteRange::new(expr.span.start, arg.span.end);
@@ -3209,7 +3294,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Option<Spanned<Expr>> {
-        let Some(tok) = self.peek().cloned() else {
+        let Some(kind) = self.peek_kind() else {
             self.err_span(
                 "E01009",
                 self.eof_span(),
@@ -3217,153 +3302,45 @@ impl<'a> Parser<'a> {
             );
             return None;
         };
-        let mut base = match tok.kind {
-            TokKind::DisallowedKeyword(kw) => {
-                self.pos += 1;
-                self.err_span(
-                    "E01004",
-                    tok.span,
-                    format!("disallowed reserved keyword `{kw}`"),
-                );
-                return None;
+
+        let base = match kind {
+            TokKind::LParen => self.parse_paren_or_tuple_expr()?,
+            TokKind::LBracket => self.parse_list_expr()?,
+            TokKind::Keyword("case") => {
+                let start = self.cur_span().start;
+                return self.with_depth(|p| p.parse_case(start));
             }
-            TokKind::Keyword("in") => {
-                self.pos += 1;
-                self.err_span(
-                    "E01004",
-                    tok.span,
-                    "standalone `in` is disallowed outside `assume ... in`",
-                );
-                return None;
+            TokKind::Keyword("perform") => {
+                let start = self.cur_span().start;
+                return self.with_depth(|p| p.parse_perform(start));
             }
-            TokKind::Keyword("assume") => {
-                self.pos += 1;
-                let cond = self.parse_expr()?;
-                if !self.expect_kind(&TokKind::Keyword("in"), "`in` after `assume` condition") {
+            TokKind::Keyword("handle") => {
+                let start = self.cur_span().start;
+                return self.with_depth(|p| p.parse_handle(start));
+            }
+            TokKind::Keyword("assume") => return self.parse_assume_expr(),
+            TokKind::Keyword("lazy") => {
+                let start = self.bump()?.span.start;
+                if !self.enter_depth() {
                     return None;
                 }
-                let body = self.parse_expr()?;
-                let span = ByteRange::new(tok.span.start, body.span.end);
-                return Some(Spanned::new(
-                    Expr::Assume {
-                        cond: Box::new(cond),
-                        body: Box::new(body),
-                    },
-                    span,
-                ));
-            }
-            TokKind::Keyword("case") => return self.parse_case(tok.span.start),
-            TokKind::Keyword("perform") => return self.parse_perform(tok.span.start),
-            TokKind::Keyword("handle") => return self.parse_handle(tok.span.start),
-            TokKind::Keyword("resume") => {
-                self.pos += 1;
-                Spanned::new(Expr::Resume, tok.span)
-            }
-            TokKind::Keyword("lazy") => {
-                self.pos += 1;
-                let inner = self.parse_atom()?;
-                let span = ByteRange::new(tok.span.start, inner.span.end);
+                let inner = self.parse_atom();
+                self.depth -= 1;
+                let inner = inner?;
+                let span = ByteRange::new(start, inner.span.end);
                 return Some(Spanned::new(Expr::Lazy(Box::new(inner)), span));
             }
-            TokKind::Lower(name) => {
-                self.pos += 1;
-                Spanned::new(Expr::Var(name), tok.span)
-            }
-            TokKind::Upper(name) => {
-                self.pos += 1;
-                if self.peek_kind() == Some(&TokKind::LBrace) {
-                    self.parse_record_expr(tok.span.start, name)?
-                } else if self.peek_kind() == Some(&TokKind::Dot) {
-                    let mut segs = vec![name];
-                    while self.peek_kind() == Some(&TokKind::Dot) {
-                        self.pos += 1;
-                        if let Some(TokKind::Upper(s) | TokKind::Lower(s)) =
-                            self.peek_kind().cloned()
-                        {
-                            segs.push(s);
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Spanned::new(
-                        Expr::Qualified(segs),
-                        ByteRange::new(tok.span.start, self.prev_span().end),
-                    )
-                } else {
-                    Spanned::new(Expr::Con(name), tok.span)
-                }
-            }
-            TokKind::UnitLit => {
-                self.pos += 1;
-                Spanned::new(Expr::Unit, tok.span)
-            }
-            TokKind::NatLit(raw) => {
-                self.pos += 1;
-                let n = BigNat::from_decimal(&raw).ok()?;
-                Spanned::new(Expr::Nat(n), tok.span)
-            }
-            TokKind::RatLit(raw) => {
-                self.pos += 1;
-                let r = BigRat::from_literal(&raw).ok()?;
-                Spanned::new(Expr::Rat(r), tok.span)
-            }
-            TokKind::CharLit(c) => {
-                self.pos += 1;
-                Spanned::new(Expr::Char(c), tok.span)
-            }
-            TokKind::StringLit(s) => {
-                self.pos += 1;
-                Spanned::new(Expr::String(s), tok.span)
-            }
-            TokKind::SymbolLit(s) => {
-                self.pos += 1;
-                Spanned::new(Expr::Symbol(s), tok.span)
-            }
-            TokKind::LBracket => {
-                self.pos += 1;
-                let mut items = Vec::new();
-                if self.peek_kind() != Some(&TokKind::RBracket) {
-                    loop {
-                        items.push(self.parse_expr()?);
-                        if self.peek_kind() == Some(&TokKind::Comma) {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                let _ = self.expect_kind(&TokKind::RBracket, "`]`");
-                Spanned::new(
-                    Expr::List(items),
-                    ByteRange::new(tok.span.start, self.prev_span().end),
-                )
-            }
-            TokKind::LParen => {
-                self.pos += 1;
-                let first = self.parse_expr()?;
-                if self.peek_kind() == Some(&TokKind::Comma) {
-                    let mut elems = vec![first];
-                    while self.peek_kind() == Some(&TokKind::Comma) {
-                        self.pos += 1;
-                        elems.push(self.parse_expr()?);
-                    }
-                    let _ = self.expect_kind(&TokKind::RParen, "`)`");
-                    Spanned::new(
-                        Expr::Tuple(elems),
-                        ByteRange::new(tok.span.start, self.prev_span().end),
-                    )
-                } else {
-                    let _ = self.expect_kind(&TokKind::RParen, "`)`");
-                    first
-                }
-            }
-            _ => {
-                self.err_span("E01009", tok.span, "expected expression");
-                return None;
-            }
+            _ => self.parse_simple_atom()?,
         };
 
+        if self.peek_kind() == Some(&TokKind::Dot) {
+            return self.finish_field_access(base);
+        }
+        Some(base)
+    }
+
+    #[inline(never)]
+    fn finish_field_access(&mut self, mut base: Spanned<Expr>) -> Option<Spanned<Expr>> {
         while self.peek_kind() == Some(&TokKind::Dot) {
             self.pos += 1;
             let Some(TokKind::Lower(field)) = self.peek_kind().cloned() else {
@@ -3382,6 +3359,172 @@ impl<'a> Parser<'a> {
         }
 
         Some(base)
+    }
+
+    fn parse_paren_or_tuple_expr(&mut self) -> Option<Spanned<Expr>> {
+        let start = self.bump()?.span.start;
+        if !self.enter_depth() {
+            return None;
+        }
+        let first = self.parse_expr();
+        self.depth -= 1;
+        let first = first?;
+        if self.peek_kind() == Some(&TokKind::Comma) {
+            return self.finish_tuple_expr(start, first);
+        }
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        Some(first)
+    }
+
+    #[inline(never)]
+    fn finish_tuple_expr(&mut self, start: usize, first: Spanned<Expr>) -> Option<Spanned<Expr>> {
+        let mut elems = vec![first];
+        while self.peek_kind() == Some(&TokKind::Comma) {
+            self.pos += 1;
+            if !self.enter_depth() {
+                return None;
+            }
+            let next = self.parse_expr();
+            self.depth -= 1;
+            elems.push(next?);
+        }
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        Some(Spanned::new(
+            Expr::Tuple(elems),
+            ByteRange::new(start, self.prev_span().end),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_list_expr(&mut self) -> Option<Spanned<Expr>> {
+        let start = self.bump()?.span.start;
+        let mut items = Vec::new();
+        if self.peek_kind() != Some(&TokKind::RBracket) {
+            loop {
+                if !self.enter_depth() {
+                    return None;
+                }
+                let elem = self.parse_expr();
+                self.depth -= 1;
+                items.push(elem?);
+                if self.peek_kind() == Some(&TokKind::Comma) {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let _ = self.expect_kind(&TokKind::RBracket, "`]`");
+        Some(Spanned::new(
+            Expr::List(items),
+            ByteRange::new(start, self.prev_span().end),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_assume_expr(&mut self) -> Option<Spanned<Expr>> {
+        let start = self.bump()?.span.start;
+        let cond = self.with_depth(|p| p.parse_expr())?;
+        if !self.expect_kind(&TokKind::Keyword("in"), "`in` after `assume` condition") {
+            return None;
+        }
+        let body = self.with_depth(|p| p.parse_expr())?;
+        let span = ByteRange::new(start, body.span.end);
+        Some(Spanned::new(
+            Expr::Assume {
+                cond: Box::new(cond),
+                body: Box::new(body),
+            },
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_simple_atom(&mut self) -> Option<Spanned<Expr>> {
+        let tok = self.peek()?.clone();
+        match tok.kind {
+            TokKind::DisallowedKeyword(kw) => {
+                self.pos += 1;
+                self.err_span(
+                    "E01004",
+                    tok.span,
+                    format!("disallowed reserved keyword `{kw}`"),
+                );
+                None
+            }
+            TokKind::Keyword("in") => {
+                self.pos += 1;
+                self.err_span(
+                    "E01004",
+                    tok.span,
+                    "standalone `in` is disallowed outside `assume ... in`",
+                );
+                None
+            }
+            TokKind::Keyword("resume") => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::Resume, tok.span))
+            }
+            TokKind::Lower(name) => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::Var(name), tok.span))
+            }
+            TokKind::Upper(name) => {
+                self.pos += 1;
+                if self.peek_kind() == Some(&TokKind::LBrace) {
+                    self.parse_record_expr(tok.span.start, name)
+                } else if self.peek_kind() == Some(&TokKind::Dot) {
+                    let mut segs = vec![name];
+                    while self.peek_kind() == Some(&TokKind::Dot) {
+                        self.pos += 1;
+                        if let Some(TokKind::Upper(s) | TokKind::Lower(s)) =
+                            self.peek_kind().cloned()
+                        {
+                            segs.push(s);
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(Spanned::new(
+                        Expr::Qualified(segs),
+                        ByteRange::new(tok.span.start, self.prev_span().end),
+                    ))
+                } else {
+                    Some(Spanned::new(Expr::Con(name), tok.span))
+                }
+            }
+            TokKind::UnitLit => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::Unit, tok.span))
+            }
+            TokKind::NatLit(raw) => {
+                self.pos += 1;
+                let n = BigNat::from_decimal(&raw).ok()?;
+                Some(Spanned::new(Expr::Nat(n), tok.span))
+            }
+            TokKind::RatLit(raw) => {
+                self.pos += 1;
+                let r = BigRat::from_literal(&raw).ok()?;
+                Some(Spanned::new(Expr::Rat(r), tok.span))
+            }
+            TokKind::CharLit(c) => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::Char(c), tok.span))
+            }
+            TokKind::StringLit(s) => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::String(s), tok.span))
+            }
+            TokKind::SymbolLit(s) => {
+                self.pos += 1;
+                Some(Spanned::new(Expr::Symbol(s), tok.span))
+            }
+            _ => {
+                self.err_span("E01009", tok.span, "expected expression");
+                None
+            }
+        }
     }
 
     fn parse_record_expr(&mut self, start: usize, name: String) -> Option<Spanned<Expr>> {

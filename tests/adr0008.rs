@@ -720,6 +720,7 @@ fn adr0008_a1_unified_test_tree_runs_all_paradigms_in_parallel() {
     //    Test.Prop, Test.Prop.Exhaustive, Test.Golden, and Test.Doc (`-- >>>` + `:{`/`:}`)
     //    executed via `emet test` as a single TestTree!
     let e2e_golden = dir.join("greet.golden");
+    let e2e_actual = dir.join("greet.actual");
     fs::write(&e2e_golden, "hello emet\n").expect("write greet.golden");
 
     let hooks_log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -821,8 +822,8 @@ checkPropAdd n = shouldBe (addTwo n 0) n
 checkExhBool :: Bool -> <Fail, Rand, Trace> Unit
 checkExhBool b = assertBool \"double neg\" (not (not b) == b)
 
-checkGoldenStr :: Unit -> <Fail, Rand, Trace> String
-checkGoldenStr () = \"hello emet\\n\"
+checkGoldenFile :: Unit -> <Fail, Rand, Trace, File, Dir, Path> Unit
+checkGoldenFile () = perform File.write {:?} \"hello emet\\n\"
 
 tests :: TestTree
 tests = describe \"all\" [
@@ -831,10 +832,12 @@ tests = describe \"all\" [
   around wrapAround aroundBody,
   prop \"prop_id\" (int (linear (-10) 10)) checkPropAdd,
   exhaustive \"exh_bool\" tiersBool checkExhBool,
-  goldenVsString \"golden_greet\" {:?} checkGoldenStr
+  goldenVsFile \"golden_greet\" {:?} {:?} checkGoldenFile
 ]
 ",
-        e2e_golden.to_str().unwrap()
+        e2e_actual.to_str().unwrap(),
+        e2e_golden.to_str().unwrap(),
+        e2e_actual.to_str().unwrap()
     );
     fs::write(&emet_file, valid_emet_src).expect("write all_paradigms.emet");
 
