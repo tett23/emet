@@ -50,7 +50,7 @@ expect() {
   pattern=$3
   shift 3
   cases=$((cases + 1))
-  out=$((cd "$repo" && "$@") 2>&1)
+  out=$( (cd "$repo" && "$@") 2>&1)
   got=$?
   if [ "$got" -ne "$want" ]; then
     fail "$name: exit status $got, want $want; output: $out"
