@@ -1,6 +1,6 @@
 # ADR 0019: ロスレス CST フォーマッタの完全化と構造改行およびレイアウト整合
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
