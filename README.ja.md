@@ -11,8 +11,8 @@ README.ja.md はその日本語訳である。
 
 ## 状態
 
-現在は調査および設計の段階であり、言語処理系の実装はまだない。
-設計判断は `docs/adr/` に ADR（Architecture Decision Record）として記録し、今後の計画は [docs/roadmap.md](docs/roadmap.md) に、既存リポジトリから抽出した仕様と仕様案は `docs/research/` に置いている。
+現在は初期の[言語仕様書](docs/specifications.md)と基礎 ADR（`docs/adr/` 配下、現在は採択済み未実装の `accepted-pending`）を採択し、言語処理系の実装を控えた段階である。
+実装計画と未決事項は [docs/roadmap.md](docs/roadmap.md) で管理し、既存リポジトリから抽出した調査資料と設計提案は `docs/research/` に置いている。
 
 - [tett23/golem における Emet 言語仕様の抽出](docs/research/golem-emet-specification.md)
 - [tett23/mimoid における Emet 拡張仕様とバックエンド要件の抽出](docs/research/mimoid-emet-extensions-and-backend.md)

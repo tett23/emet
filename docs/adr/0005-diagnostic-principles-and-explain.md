@@ -1,6 +1,6 @@
 # ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

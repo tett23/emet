@@ -11,8 +11,8 @@ README.ja.md is a Japanese translation of it.
 
 ## Status
 
-This repository is in the research and design stage, with no language implementation yet.
-Design decisions will be recorded as ADRs (Architecture Decision Records) under `docs/adr/`, the project plan is tracked in [docs/roadmap.md](docs/roadmap.md), and extracted specifications and proposals are saved in `docs/research/`:
+This repository has adopted its initial [language specification](docs/specifications.md) and foundational ADRs (Architecture Decision Records under `docs/adr/`, currently `accepted-pending`), with language implementation pending.
+The implementation plan and open items are tracked in [docs/roadmap.md](docs/roadmap.md), and background surveys and proposals are saved in `docs/research/`:
 
 - [Emet language specification extracted from tett23/golem](docs/research/golem-emet-specification.md) (in Japanese)
 - [Emet extensions and compiler backend requirements extracted from tett23/mimoid](docs/research/mimoid-emet-extensions-and-backend.md) (in Japanese)
