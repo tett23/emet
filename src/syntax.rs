@@ -3209,7 +3209,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Option<Spanned<Expr>> {
-        let tok = self.peek()?.clone();
+        let Some(tok) = self.peek().cloned() else {
+            self.err_span(
+                "E01009",
+                self.eof_span(),
+                "unexpected end of input; expected expression",
+            );
+            return None;
+        };
         let mut base = match tok.kind {
             TokKind::DisallowedKeyword(kw) => {
                 self.pos += 1;

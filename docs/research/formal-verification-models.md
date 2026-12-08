@@ -1,0 +1,35 @@
+# 形式検証対象モデルの境界と実装対応
+
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md) および [ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md) に基づき、コンパイラの停止性証明モデルと並列テストランナーの安全性モデルを実装モジュールへ対応づける。
+
+## コンパイラ停止性モデル（Lean 4）
+
+コンパイラの最適化パスが有限入力に対して必ず停止する性質は、[formal/Termination.lean](../../formal/Termination.lean) で定義する。
+このモデルは、純粋 Rust 実装である [src/compiler/mcore.rs](../../src/compiler/mcore.rs) の `Purity` 階層、`CoreExpr` 構造、および `optimize_mcore` の有界パス実行に直接対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 対応する不変条件 |
+| --- | --- | --- |
+| `Emet.Compiler.Purity` | `src/compiler/mcore.rs` の `Purity` | 4 段階純粋性階層による DCE 安全境界 |
+| `Emet.Compiler.CoreExpr.size` | `src/compiler/mcore.rs` の `CoreExpr::size` | 構文木サイズの単調非増加測度 |
+| `Emet.Compiler.optimizeStep_size_le` | `src/compiler/mcore.rs` の `optimize_expr` | 1 ステップの変換で式サイズが増大しない性質 |
+| `Emet.Compiler.optimizeBounded_termination` | `src/compiler/mcore.rs` の `MAX_OPT_PASSES` | 有限パス上限による停止性保証 |
+
+中レベル表現である [src/compiler/mssa.rs](../../src/compiler/mssa.rs) の CFG 降下では、`CoreExpr` の構文木を再帰的に 1 回ずつ走査して基本ブロック列を生成する。
+そのため、すべての変換は入力 `CoreExpr::size` に関して構造的再帰で終了する。
+
+## 並列実行安全性モデル（TLA+）
+
+並列テスト実行器と過去タイミング履歴更新の安全性は、[formal/TestScheduler.tla](../../formal/TestScheduler.tla) で定義する。
+この仕様は、[src/testing/runner.rs](../../src/testing/runner.rs) の LPT スケジューリングと決定論的出力整列、および [src/timings.rs](../../src/timings.rs) の EMA 更新式に対応する。
+
+| TLA+ モデル要素 | Rust 実装シンボル | 検証する安全性 |
+| --- | --- | --- |
+| `TypeInvariant` | `src/testing/runner.rs` の `TestCaseResult` | ワーカーとテスト結果状態の型不変条件 |
+| `NoLostTests` | `src/testing/runner.rs` の `run_test_tree` | 全テストの欠落および二重実行の防止 |
+| `DeterministicResults` | `src/testing/runner.rs` の結果整列 | スレッド数に依存しない `TestTree` 順出力 |
+| `Finish` の `timings'` | `src/timings.rs` の `TimingsStore` | 実行時間履歴の原子的な EMA 更新 |
+
+## CI と手元の検証境界
+
+CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean` によって証明の型検査を単独で実行できる。

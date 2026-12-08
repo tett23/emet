@@ -1,16 +1,21 @@
 //! `emet`: a Haskell-like functional programming language implemented in Rust.
 
 pub mod check;
+pub mod compiler;
 pub mod diagnostic;
 pub mod effects;
 pub mod eval;
 pub mod explain;
+pub mod fmt;
 pub mod json;
+pub mod lint;
+pub mod lsp;
 pub mod manifest;
 pub mod module;
 pub mod numeric;
 pub mod pattern;
 pub mod peg_json;
+pub mod repl;
 pub mod runtime;
 pub mod stdlib;
 pub mod syntax;
@@ -41,7 +46,12 @@ Options:
   -v, --verbose    Show additional diagnostic details
 
 Subcommands:
+  build            Compile Emet sources via mCore/mSSA/Wasm or emetc
   test             Run tests, doctests, golden tests, or inspect test timings
+  repl             Start an interactive evaluation session
+  lint             Run static lint checks
+  fmt              Format Emet source files losslessly
+  lsp              Start the Language Server Protocol server
   explain          List diagnostic codes or explain specific codes
   help             Print help for emet or a subcommand
 ";
@@ -111,7 +121,12 @@ fn dispatch_subcommand(
     stderr: &mut dyn Write,
 ) -> i32 {
     match subcommand {
+        "build" => crate::compiler::run_build_cli(rest, stdout, stderr),
         "test" => crate::testing::run_test_cli(rest, stdout, stderr),
+        "repl" => crate::repl::run_repl_cli(rest, stdout, stderr),
+        "lint" => crate::lint::run_lint_cli(rest, stdout, stderr),
+        "fmt" => crate::fmt::run_fmt_cli(rest, stdout, stderr),
+        "lsp" => crate::lsp::run_lsp_cli(rest, stdout, stderr),
         "explain" => run_explain_cli(rest, stdout, stderr),
         "help" => run_help_cli(rest, stdout, stderr),
         other => {
@@ -174,8 +189,33 @@ fn run_help_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
             0
         }
         [target] => match target.as_str() {
+            "build" => {
+                let _ = stdout.write_all(crate::compiler::BUILD_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
             "test" => {
                 let _ = stdout.write_all(crate::testing::TEST_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "repl" => {
+                let _ = stdout.write_all(crate::repl::REPL_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "lint" => {
+                let _ = stdout.write_all(crate::lint::LINT_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "fmt" => {
+                let _ = stdout.write_all(crate::fmt::FMT_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "lsp" => {
+                let _ = stdout.write_all(crate::lsp::LSP_HELP.as_bytes());
                 let _ = stdout.flush();
                 0
             }

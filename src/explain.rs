@@ -572,6 +572,20 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "Order specific constructor patterns before wildcard `_` patterns.",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E07101"),
+        title: "Unused import declaration",
+        cause: "An imported module or symbol is never referenced in the module",
+        explanation: "Remove the unused `import` declaration or reference one of its exported symbols.",
+        example: "import std::List\nxs :: List Int\nxs = [1, 2, 3]",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E07102"),
+        title: "Unused pattern or parameter variable",
+        cause: "A bound function parameter or case pattern variable is never referenced in its scope",
+        explanation: "Use the bound variable or replace or prefix it with `_` to mark it intentionally unused.",
+        example: "constOne :: Int -> Int\nconstOne _ = 1",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E08001"),
         title: "Test assertion or property falsified",
         cause: "A unit test, specification check, or property test failed or performed `Fail.fail`",

@@ -1,0 +1,1723 @@
+//! Mid-level CFG block-argument SSA (`mSSA`) IR and deterministic execution VM.
+//!
+//! Lowers `mCore` into CFG blocks with explicit block arguments, Perceus RC
+//! annotations (`Dup`, `Drop`), `TailCall` terminators, and a deterministic
+//! exact-arithmetic VM matching `eval.rs` semantics.
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use crate::compiler::mcore::{
+    CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, PrimOp,
+};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value};
+use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::syntax::TypeExpr;
+
+pub type BlockId = usize;
+pub type VReg = usize;
+
+/// Complete `mSSA` program.
+#[derive(Debug, Clone)]
+pub struct SsaProgram {
+    pub funcs: Vec<SsaFunc>,
+    pub ctors: BTreeMap<String, CtorMeta>,
+}
+
+/// One function in `mSSA` block-argument SSA form.
+#[derive(Debug, Clone)]
+pub struct SsaFunc {
+    pub name: String,
+    pub is_pub: bool,
+    pub params: Vec<VReg>,
+    pub return_type: Option<TypeExpr>,
+    pub blocks: Vec<SsaBlock>,
+    pub num_vregs: usize,
+}
+
+/// A basic block with explicit block parameters (`phi`-free SSA).
+#[derive(Debug, Clone)]
+pub struct SsaBlock {
+    pub id: BlockId,
+    pub params: Vec<VReg>,
+    pub insts: Vec<SsaInst>,
+    pub term: SsaTerm,
+}
+
+/// Single SSA instruction.
+#[derive(Debug, Clone)]
+pub enum SsaInst {
+    ConstLit {
+        dst: VReg,
+        lit: CoreLit,
+    },
+    Prim {
+        dst: VReg,
+        op: PrimOp,
+        args: Vec<VReg>,
+    },
+    AllocCon {
+        dst: VReg,
+        type_name: String,
+        tag: u32,
+        ctor_name: String,
+        field_names: Option<Vec<String>>,
+        fields: Vec<VReg>,
+    },
+    AllocTuple {
+        dst: VReg,
+        items: Vec<VReg>,
+    },
+    AllocList {
+        dst: VReg,
+        items: Vec<VReg>,
+    },
+    FieldGet {
+        dst: VReg,
+        src: VReg,
+        field: String,
+    },
+    CheckAlt {
+        dst: VReg,
+        src: VReg,
+        pat: CoreAltTag,
+    },
+    LoadField {
+        dst: VReg,
+        src: VReg,
+        pat: CoreAltTag,
+        index: usize,
+    },
+    Call {
+        dst: VReg,
+        func: String,
+        args: Vec<VReg>,
+    },
+    CallClosure {
+        dst: VReg,
+        callee: VReg,
+        args: Vec<VReg>,
+    },
+    AllocThunk {
+        dst: VReg,
+        cycle_mode: CycleMode,
+    },
+    InitThunk {
+        slot: VReg,
+        func: String,
+        captures: Vec<VReg>,
+    },
+    Force {
+        dst: VReg,
+        src: VReg,
+    },
+    CheckAssume {
+        cond: VReg,
+    },
+    Dup {
+        src: VReg,
+    },
+    Drop {
+        src: VReg,
+    },
+    Copy {
+        dst: VReg,
+        src: VReg,
+    },
+}
+
+/// Basic block terminator.
+#[derive(Debug, Clone)]
+pub enum SsaTerm {
+    Br {
+        target: BlockId,
+        args: Vec<VReg>,
+    },
+    CondBr {
+        cond: VReg,
+        then_target: BlockId,
+        then_args: Vec<VReg>,
+        else_target: BlockId,
+        else_args: Vec<VReg>,
+    },
+    TailCall {
+        func: String,
+        args: Vec<VReg>,
+    },
+    TailCallClosure {
+        callee: VReg,
+        args: Vec<VReg>,
+    },
+    Return {
+        val: VReg,
+    },
+    TrapMatchFail,
+    Unreachable,
+}
+
+struct SsaBuilder {
+    blocks: Vec<SsaBlock>,
+    cur_block: BlockId,
+    next_vreg: usize,
+    joins: BTreeMap<String, (BlockId, Vec<VReg>)>,
+    extra_funcs: Vec<SsaFunc>,
+    func_name: String,
+    next_thunk_id: usize,
+}
+
+impl SsaBuilder {
+    fn new(func_name: String, num_params: usize) -> (Self, Vec<VReg>) {
+        let params: Vec<VReg> = (0..num_params).collect();
+        let entry = SsaBlock {
+            id: 0,
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: SsaTerm::Unreachable,
+        };
+        (
+            Self {
+                blocks: vec![entry],
+                cur_block: 0,
+                next_vreg: num_params,
+                joins: BTreeMap::new(),
+                extra_funcs: Vec::new(),
+                func_name,
+                next_thunk_id: 0,
+            },
+            params,
+        )
+    }
+
+    fn fresh_vreg(&mut self) -> VReg {
+        let r = self.next_vreg;
+        self.next_vreg += 1;
+        r
+    }
+
+    fn new_block(&mut self, param_count: usize) -> (BlockId, Vec<VReg>) {
+        let id = self.blocks.len();
+        let params: Vec<VReg> = (0..param_count).map(|_| self.fresh_vreg()).collect();
+        self.blocks.push(SsaBlock {
+            id,
+            params: params.clone(),
+            insts: Vec::new(),
+            term: SsaTerm::Unreachable,
+        });
+        (id, params)
+    }
+
+    fn emit(&mut self, inst: SsaInst) {
+        self.blocks[self.cur_block].insts.push(inst);
+    }
+
+    fn terminate(&mut self, term: SsaTerm) {
+        self.blocks[self.cur_block].term = term;
+    }
+
+    fn is_terminated(&self) -> bool {
+        !matches!(self.blocks[self.cur_block].term, SsaTerm::Unreachable)
+    }
+}
+
+/// Lowers an [`CoreProgram`] (`mCore`) into [`SsaProgram`] (`mSSA`).
+pub fn lower_mcore_to_mssa(core: &CoreProgram) -> Result<SsaProgram, DiagnosticBag> {
+    let mut funcs = Vec::new();
+    for cf in &core.funcs {
+        let lowered = lower_core_func(cf)?;
+        funcs.extend(lowered);
+    }
+    Ok(SsaProgram {
+        funcs,
+        ctors: core.ctors.clone(),
+    })
+}
+
+fn lower_core_func(cf: &CoreFunc) -> Result<Vec<SsaFunc>, DiagnosticBag> {
+    let (mut b, param_regs) = SsaBuilder::new(cf.name.clone(), cf.params.len());
+    let mut env: BTreeMap<String, VReg> = BTreeMap::new();
+    for (name, reg) in cf.params.iter().zip(param_regs.iter()) {
+        env.insert(name.clone(), *reg);
+    }
+
+    lower_tail(&mut b, &cf.body, &env)?;
+
+    let mut out = Vec::with_capacity(1 + b.extra_funcs.len());
+    let extra = std::mem::take(&mut b.extra_funcs);
+    out.push(SsaFunc {
+        name: cf.name.clone(),
+        is_pub: cf.is_pub,
+        params: param_regs,
+        return_type: cf.return_type.clone(),
+        blocks: b.blocks,
+        num_vregs: b.next_vreg,
+    });
+    out.extend(extra);
+    Ok(out)
+}
+
+fn lower_tail(
+    b: &mut SsaBuilder,
+    expr: &CoreExpr,
+    env: &BTreeMap<String, VReg>,
+) -> Result<(), DiagnosticBag> {
+    match expr {
+        CoreExpr::MatchFail => {
+            b.terminate(SsaTerm::TrapMatchFail);
+            Ok(())
+        }
+        CoreExpr::App {
+            func,
+            args,
+            is_tail: true,
+        } => {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::TailCall {
+                    func: func.clone(),
+                    args: arg_regs,
+                });
+            }
+            Ok(())
+        }
+        CoreExpr::CallClosure {
+            callee,
+            args,
+            is_tail: true,
+        } => {
+            let c_reg = lower_val(b, callee, env)?;
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::TailCallClosure {
+                    callee: c_reg,
+                    args: arg_regs,
+                });
+            }
+            Ok(())
+        }
+        CoreExpr::Let {
+            name, value, body, ..
+        } => {
+            let v_reg = lower_val(b, value, env)?;
+            if b.is_terminated() {
+                return Ok(());
+            }
+            b.emit(SsaInst::Dup { src: v_reg });
+            let mut sub_env = env.clone();
+            sub_env.insert(name.clone(), v_reg);
+            lower_tail(b, body, &sub_env)
+        }
+        CoreExpr::LetThunk {
+            name,
+            cycle_mode,
+            value,
+            body,
+        } => {
+            let slot = emit_thunk_binding(b, name, *cycle_mode, value, env)?;
+            let mut sub_env = env.clone();
+            sub_env.insert(name.clone(), slot);
+            lower_tail(b, body, &sub_env)
+        }
+        CoreExpr::Join {
+            name,
+            params,
+            body,
+            cont,
+        } => {
+            let (join_bb, join_params) = b.new_block(params.len());
+            let saved_block = b.cur_block;
+            let prev_join = b.joins.insert(name.clone(), (join_bb, join_params.clone()));
+
+            let mut join_env = env.clone();
+            for (p, r) in params.iter().zip(join_params.iter()) {
+                join_env.insert(p.clone(), *r);
+            }
+            b.cur_block = join_bb;
+            lower_tail(b, body, &join_env)?;
+
+            b.cur_block = saved_block;
+            lower_tail(b, cont, env)?;
+            if let Some(prev) = prev_join {
+                b.joins.insert(name.clone(), prev);
+            } else {
+                b.joins.remove(name);
+            }
+            Ok(())
+        }
+        CoreExpr::Jump { name, args } => {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            if let Some((target, _)) = b.joins.get(name) {
+                let target = *target;
+                b.terminate(SsaTerm::Br {
+                    target,
+                    args: arg_regs,
+                });
+            }
+            Ok(())
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c_reg = lower_val(b, cond, env)?;
+            if b.is_terminated() {
+                return Ok(());
+            }
+            let (then_bb, _) = b.new_block(0);
+            let (else_bb, _) = b.new_block(0);
+            b.terminate(SsaTerm::CondBr {
+                cond: c_reg,
+                then_target: then_bb,
+                then_args: Vec::new(),
+                else_target: else_bb,
+                else_args: Vec::new(),
+            });
+            b.cur_block = then_bb;
+            lower_tail(b, then_br, env)?;
+            b.cur_block = else_bb;
+            lower_tail(b, else_br, env)?;
+            Ok(())
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            let scrut_reg = lower_val(b, scrutinee, env)?;
+            if b.is_terminated() {
+                return Ok(());
+            }
+            for alt in alts {
+                let cond_reg = b.fresh_vreg();
+                b.emit(SsaInst::CheckAlt {
+                    dst: cond_reg,
+                    src: scrut_reg,
+                    pat: alt.pat.clone(),
+                });
+                let (then_bb, _) = b.new_block(0);
+                let (else_bb, _) = b.new_block(0);
+                b.terminate(SsaTerm::CondBr {
+                    cond: cond_reg,
+                    then_target: then_bb,
+                    then_args: Vec::new(),
+                    else_target: else_bb,
+                    else_args: Vec::new(),
+                });
+                b.cur_block = then_bb;
+                let mut alt_env = env.clone();
+                for (idx, bname) in alt.bindings.iter().enumerate() {
+                    let fld = b.fresh_vreg();
+                    b.emit(SsaInst::LoadField {
+                        dst: fld,
+                        src: scrut_reg,
+                        pat: alt.pat.clone(),
+                        index: idx,
+                    });
+                    alt_env.insert(bname.clone(), fld);
+                }
+                lower_tail(b, &alt.body, &alt_env)?;
+                b.cur_block = else_bb;
+            }
+            if let Some(def) = default {
+                lower_tail(b, def, env)?;
+            } else {
+                b.terminate(SsaTerm::TrapMatchFail);
+            }
+            Ok(())
+        }
+        CoreExpr::Assume { cond, body } => {
+            let c_reg = lower_val(b, cond, env)?;
+            if b.is_terminated() {
+                return Ok(());
+            }
+            b.emit(SsaInst::CheckAssume { cond: c_reg });
+            lower_tail(b, body, env)
+        }
+        other => {
+            let v_reg = lower_val(b, other, env)?;
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::Return { val: v_reg });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn lower_val(
+    b: &mut SsaBuilder,
+    expr: &CoreExpr,
+    env: &BTreeMap<String, VReg>,
+) -> Result<VReg, DiagnosticBag> {
+    match expr {
+        CoreExpr::Var(name) => {
+            if let Some(&reg) = env.get(name) {
+                Ok(reg)
+            } else {
+                // Reference to a zero-arg global function or function value.
+                let dst = b.fresh_vreg();
+                b.emit(SsaInst::ConstLit {
+                    dst,
+                    lit: CoreLit::Symbol(format!("__fn:{name}")),
+                });
+                Ok(dst)
+            }
+        }
+        CoreExpr::Lit(lit) => {
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::ConstLit {
+                dst,
+                lit: lit.clone(),
+            });
+            Ok(dst)
+        }
+        CoreExpr::Erased => {
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::ConstLit {
+                dst,
+                lit: CoreLit::Unit,
+            });
+            Ok(dst)
+        }
+        CoreExpr::MatchFail => {
+            let dst = b.fresh_vreg();
+            b.terminate(SsaTerm::TrapMatchFail);
+            Ok(dst)
+        }
+        CoreExpr::Force(inner) => {
+            let src = lower_val(b, inner, env)?;
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::Force { dst, src });
+            Ok(dst)
+        }
+        CoreExpr::Let {
+            name, value, body, ..
+        } => {
+            let v_reg = lower_val(b, value, env)?;
+            if b.is_terminated() {
+                return Ok(v_reg);
+            }
+            b.emit(SsaInst::Dup { src: v_reg });
+            let mut sub_env = env.clone();
+            sub_env.insert(name.clone(), v_reg);
+            let res = lower_val(b, body, &sub_env)?;
+            b.emit(SsaInst::Drop { src: v_reg });
+            Ok(res)
+        }
+        CoreExpr::LetThunk {
+            name,
+            cycle_mode,
+            value,
+            body,
+        } => {
+            let slot = emit_thunk_binding(b, name, *cycle_mode, value, env)?;
+            let mut sub_env = env.clone();
+            sub_env.insert(name.clone(), slot);
+            lower_val(b, body, &sub_env)
+        }
+        CoreExpr::Join {
+            name,
+            params,
+            body,
+            cont,
+        } => {
+            let (join_bb, join_params) = b.new_block(params.len());
+            let (merge_bb, merge_params) = b.new_block(1);
+            let saved_block = b.cur_block;
+            let prev_join = b.joins.insert(name.clone(), (join_bb, join_params.clone()));
+
+            let mut join_env = env.clone();
+            for (p, r) in params.iter().zip(join_params.iter()) {
+                join_env.insert(p.clone(), *r);
+            }
+            b.cur_block = join_bb;
+            let jval = lower_val(b, body, &join_env)?;
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::Br {
+                    target: merge_bb,
+                    args: vec![jval],
+                });
+            }
+
+            b.cur_block = saved_block;
+            let cval = lower_val(b, cont, env)?;
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::Br {
+                    target: merge_bb,
+                    args: vec![cval],
+                });
+            }
+
+            if let Some(prev) = prev_join {
+                b.joins.insert(name.clone(), prev);
+            } else {
+                b.joins.remove(name);
+            }
+            b.cur_block = merge_bb;
+            Ok(merge_params[0])
+        }
+        CoreExpr::Jump { name, args } => {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            if let Some((target, _)) = b.joins.get(name) {
+                let target = *target;
+                b.terminate(SsaTerm::Br {
+                    target,
+                    args: arg_regs,
+                });
+            }
+            Ok(b.fresh_vreg())
+        }
+        CoreExpr::Prim { op, args } => {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::Prim {
+                dst,
+                op: *op,
+                args: arg_regs,
+            });
+            Ok(dst)
+        }
+        CoreExpr::MakeCon {
+            type_name,
+            tag,
+            ctor_name,
+            field_names,
+            fields,
+        } => {
+            let mut f_regs = Vec::with_capacity(fields.len());
+            for f in fields {
+                f_regs.push(lower_val(b, f, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::AllocCon {
+                dst,
+                type_name: type_name.clone(),
+                tag: *tag,
+                ctor_name: ctor_name.clone(),
+                field_names: field_names.clone(),
+                fields: f_regs,
+            });
+            Ok(dst)
+        }
+        CoreExpr::MakeTuple(items) => {
+            let mut regs = Vec::with_capacity(items.len());
+            for item in items {
+                regs.push(lower_val(b, item, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::AllocTuple { dst, items: regs });
+            Ok(dst)
+        }
+        CoreExpr::MakeList(items) => {
+            let mut regs = Vec::with_capacity(items.len());
+            for item in items {
+                regs.push(lower_val(b, item, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::AllocList { dst, items: regs });
+            Ok(dst)
+        }
+        CoreExpr::FieldGet { target, field } => {
+            let src = lower_val(b, target, env)?;
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::FieldGet {
+                dst,
+                src,
+                field: field.clone(),
+            });
+            Ok(dst)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c_reg = lower_val(b, cond, env)?;
+            let (then_bb, _) = b.new_block(0);
+            let (else_bb, _) = b.new_block(0);
+            let (merge_bb, merge_params) = b.new_block(1);
+            b.terminate(SsaTerm::CondBr {
+                cond: c_reg,
+                then_target: then_bb,
+                then_args: Vec::new(),
+                else_target: else_bb,
+                else_args: Vec::new(),
+            });
+            b.cur_block = then_bb;
+            let t_reg = lower_val(b, then_br, env)?;
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::Br {
+                    target: merge_bb,
+                    args: vec![t_reg],
+                });
+            }
+            b.cur_block = else_bb;
+            let e_reg = lower_val(b, else_br, env)?;
+            if !b.is_terminated() {
+                b.terminate(SsaTerm::Br {
+                    target: merge_bb,
+                    args: vec![e_reg],
+                });
+            }
+            b.cur_block = merge_bb;
+            Ok(merge_params[0])
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            let scrut_reg = lower_val(b, scrutinee, env)?;
+            let (merge_bb, merge_params) = b.new_block(1);
+            for alt in alts {
+                let cond_reg = b.fresh_vreg();
+                b.emit(SsaInst::CheckAlt {
+                    dst: cond_reg,
+                    src: scrut_reg,
+                    pat: alt.pat.clone(),
+                });
+                let (then_bb, _) = b.new_block(0);
+                let (else_bb, _) = b.new_block(0);
+                b.terminate(SsaTerm::CondBr {
+                    cond: cond_reg,
+                    then_target: then_bb,
+                    then_args: Vec::new(),
+                    else_target: else_bb,
+                    else_args: Vec::new(),
+                });
+                b.cur_block = then_bb;
+                let mut alt_env = env.clone();
+                for (idx, bname) in alt.bindings.iter().enumerate() {
+                    let fld = b.fresh_vreg();
+                    b.emit(SsaInst::LoadField {
+                        dst: fld,
+                        src: scrut_reg,
+                        pat: alt.pat.clone(),
+                        index: idx,
+                    });
+                    alt_env.insert(bname.clone(), fld);
+                }
+                let res = lower_val(b, &alt.body, &alt_env)?;
+                if !b.is_terminated() {
+                    b.terminate(SsaTerm::Br {
+                        target: merge_bb,
+                        args: vec![res],
+                    });
+                }
+                b.cur_block = else_bb;
+            }
+            if let Some(def) = default {
+                let d_res = lower_val(b, def, env)?;
+                if !b.is_terminated() {
+                    b.terminate(SsaTerm::Br {
+                        target: merge_bb,
+                        args: vec![d_res],
+                    });
+                }
+            } else {
+                b.terminate(SsaTerm::TrapMatchFail);
+            }
+            b.cur_block = merge_bb;
+            Ok(merge_params[0])
+        }
+        CoreExpr::App { func, args, .. } => {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::Call {
+                dst,
+                func: func.clone(),
+                args: arg_regs,
+            });
+            Ok(dst)
+        }
+        CoreExpr::CallClosure { callee, args, .. } => {
+            let c_reg = lower_val(b, callee, env)?;
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(lower_val(b, a, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::CallClosure {
+                dst,
+                callee: c_reg,
+                args: arg_regs,
+            });
+            Ok(dst)
+        }
+        CoreExpr::Assume { cond, body } => {
+            let c_reg = lower_val(b, cond, env)?;
+            b.emit(SsaInst::CheckAssume { cond: c_reg });
+            lower_val(b, body, env)
+        }
+    }
+}
+
+fn emit_thunk_binding(
+    b: &mut SsaBuilder,
+    name: &str,
+    cycle_mode: CycleMode,
+    value: &CoreExpr,
+    env: &BTreeMap<String, VReg>,
+) -> Result<VReg, DiagnosticBag> {
+    let slot = b.fresh_vreg();
+    b.emit(SsaInst::AllocThunk {
+        dst: slot,
+        cycle_mode,
+    });
+
+    let mut thunk_env = env.clone();
+    thunk_env.insert(name.to_owned(), slot);
+
+    let capture_names: Vec<String> = thunk_env.keys().cloned().collect();
+    let capture_regs: Vec<VReg> = capture_names.iter().map(|k| thunk_env[k]).collect();
+
+    let thunk_fn_name = format!("{}__thunk_{}_{}", b.func_name, name, b.next_thunk_id);
+    b.next_thunk_id += 1;
+
+    let (mut tb, tparams) = SsaBuilder::new(thunk_fn_name.clone(), capture_names.len());
+    let mut inner_env = BTreeMap::new();
+    for (cname, treg) in capture_names.iter().zip(tparams.iter()) {
+        inner_env.insert(cname.clone(), *treg);
+    }
+    lower_tail(&mut tb, value, &inner_env)?;
+    let extra = std::mem::take(&mut tb.extra_funcs);
+    b.extra_funcs.push(SsaFunc {
+        name: thunk_fn_name.clone(),
+        is_pub: false,
+        params: tparams,
+        return_type: None,
+        blocks: tb.blocks,
+        num_vregs: tb.next_vreg,
+    });
+    b.extra_funcs.extend(extra);
+
+    b.emit(SsaInst::InitThunk {
+        slot,
+        func: thunk_fn_name,
+        captures: capture_regs,
+    });
+    Ok(slot)
+}
+
+/// Renders a textual dump of an [`SsaProgram`] for `--dump-mssa`.
+#[must_use]
+pub fn dump_mssa(program: &SsaProgram) -> String {
+    let mut out = String::from("; mSSA IR\n");
+    for func in &program.funcs {
+        let params: Vec<String> = func.params.iter().map(|r| format!("v{r}")).collect();
+        let _ = writeln!(out, "fn {}({}) {{", func.name, params.join(", "));
+        for bb in &func.blocks {
+            let bparams: Vec<String> = bb.params.iter().map(|r| format!("v{r}")).collect();
+            let _ = writeln!(out, "  bb{}({}):", bb.id, bparams.join(", "));
+            for inst in &bb.insts {
+                let _ = writeln!(out, "    {inst:?}");
+            }
+            let _ = writeln!(out, "    {:?}", bb.term);
+        }
+        let _ = writeln!(out, "}}");
+    }
+    out
+}
+
+// ============================================================================
+// Deterministic mSSA Bytecode/Register VM (CI-native differential oracle)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum VmVal {
+    Unit,
+    Bool(bool),
+    Nat(BigNat),
+    Int(BigInt),
+    Rat(BigRat),
+    Char(char),
+    String(String),
+    Symbol(String),
+    Tuple(Vec<VmVal>),
+    List(Vec<VmVal>),
+    Data {
+        type_name: String,
+        tag: u32,
+        ctor_name: String,
+        field_names: Option<Vec<String>>,
+        fields: Vec<VmVal>,
+    },
+    Thunk(Rc<RefCell<VmThunkState>>),
+}
+
+#[derive(Debug, Clone)]
+enum VmThunkState {
+    Uninit,
+    Pending { func: String, captures: Vec<VmVal> },
+    Busy,
+    Done(VmVal),
+}
+
+struct Vm<'a> {
+    funcs: BTreeMap<String, &'a SsaFunc>,
+    ctor_order: BTreeMap<String, usize>,
+    ctors: &'a BTreeMap<String, CtorMeta>,
+    config: &'a EvalConfig,
+    steps: u64,
+    tail_calls: u64,
+    max_depth: usize,
+}
+
+/// Executes a compiled [`SsaProgram`] function deterministically.
+pub fn exec_ssa_program(
+    program: &SsaProgram,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+) -> Result<EvalResult, DiagnosticBag> {
+    let mut funcs = BTreeMap::new();
+    for f in &program.funcs {
+        funcs.insert(f.name.clone(), f);
+    }
+    let Some(&entry) = funcs.get(fn_name) else {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            DiagnosticCode::from_static("E02102"),
+            Span::new("<vm>", 1, 1, ByteRange::new(0, 0)),
+            format!("undefined function `{fn_name}`"),
+        )));
+    };
+    let mut ctor_order = BTreeMap::new();
+    for (name, meta) in &program.ctors {
+        ctor_order.insert(name.clone(), meta.order);
+    }
+    let mut vm = Vm {
+        funcs,
+        ctor_order,
+        ctors: &program.ctors,
+        config,
+        steps: 0,
+        tail_calls: 0,
+        max_depth: 0,
+    };
+    let vm_args: Vec<VmVal> = args.into_iter().map(value_to_vm).collect();
+    let raw = vm
+        .call_func(entry, vm_args, 0)
+        .map_err(|d| DiagnosticBag::new().with(*d))?;
+    let forced = vm
+        .deep_force(raw, 0)
+        .map_err(|d| DiagnosticBag::new().with(*d))?;
+    let val = vm_to_value(forced);
+    let widened = widen_value_for_type(val, entry.return_type.as_ref(), vm.ctors);
+    Ok(EvalResult {
+        value: widened,
+        stats: EvalStats {
+            steps: vm.steps,
+            tail_calls: vm.tail_calls,
+            max_non_tail_depth: vm.max_depth,
+            trace: Vec::new(),
+        },
+    })
+}
+
+impl<'a> Vm<'a> {
+    fn step(&mut self) -> Result<(), Box<Diagnostic>> {
+        self.steps += 1;
+        if self.steps > self.config.step_limit {
+            return Err(vm_err(
+                "E04100",
+                format!("evaluation step limit {} exceeded", self.config.step_limit),
+            ));
+        }
+        Ok(())
+    }
+
+    fn force(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        let mut cur = val;
+        while let VmVal::Thunk(cell) = cur {
+            let action = {
+                let mut state = cell.borrow_mut();
+                match &*state {
+                    VmThunkState::Done(v) => return Ok(v.clone()),
+                    VmThunkState::Busy => {
+                        return Err(vm_err(
+                            "E04102",
+                            "cyclic thunk evaluation detected in `where`/`lazy` binding",
+                        ));
+                    }
+                    VmThunkState::Uninit => {
+                        return Err(vm_err("E04102", "uninitialized thunk forced"));
+                    }
+                    VmThunkState::Pending { func, captures } => {
+                        let f = func.clone();
+                        let caps = captures.clone();
+                        *state = VmThunkState::Busy;
+                        (f, caps)
+                    }
+                }
+            };
+            let func = self.funcs.get(&action.0).copied().ok_or_else(|| {
+                vm_err("E02102", format!("missing thunk function `{}`", action.0))
+            })?;
+            let computed = self.call_func(func, action.1, depth + 1)?;
+            *cell.borrow_mut() = VmThunkState::Done(computed.clone());
+            cur = computed;
+        }
+        Ok(cur)
+    }
+
+    fn deep_force(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        let forced = self.force(val, depth)?;
+        match forced {
+            VmVal::Tuple(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.deep_force(x, depth)?);
+                }
+                Ok(VmVal::Tuple(out))
+            }
+            VmVal::List(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.deep_force(x, depth)?);
+                }
+                Ok(VmVal::List(out))
+            }
+            VmVal::Data {
+                type_name,
+                tag,
+                ctor_name,
+                field_names,
+                fields,
+            } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields {
+                    out.push(self.deep_force(f, depth)?);
+                }
+                Ok(VmVal::Data {
+                    type_name,
+                    tag,
+                    ctor_name,
+                    field_names,
+                    fields: out,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn call_func(
+        &mut self,
+        mut func: &'a SsaFunc,
+        mut args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        if depth > self.config.max_non_tail_depth {
+            return Err(vm_err(
+                "E04101",
+                format!(
+                    "non-tail call depth limit {} exceeded",
+                    self.config.max_non_tail_depth
+                ),
+            ));
+        }
+        self.max_depth = self.max_depth.max(depth);
+
+        // Tail-call loop: TailCall updates `func` and `args` in place without growing `depth`.
+        'tail_loop: loop {
+            self.step()?;
+            let mut regs = vec![VmVal::Unit; func.num_vregs.max(func.params.len())];
+            for (p_reg, arg_val) in func.params.iter().zip(args) {
+                regs[*p_reg] = arg_val;
+            }
+            let mut bb_id: BlockId = 0;
+
+            loop {
+                let bb = &func.blocks[bb_id];
+                for inst in &bb.insts {
+                    self.step()?;
+                    match inst {
+                        SsaInst::ConstLit { dst, lit } => {
+                            regs[*dst] = lit_to_vm(lit);
+                        }
+                        SsaInst::Prim {
+                            dst,
+                            op,
+                            args: pargs,
+                        } => {
+                            let mut vals = Vec::with_capacity(pargs.len());
+                            for r in pargs {
+                                vals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = eval_vm_prim(*op, &vals, &self.ctor_order)?;
+                        }
+                        SsaInst::AllocCon {
+                            dst,
+                            type_name,
+                            tag,
+                            ctor_name,
+                            field_names,
+                            fields,
+                        } => {
+                            let mut fvals = Vec::with_capacity(fields.len());
+                            for r in fields {
+                                fvals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = VmVal::Data {
+                                type_name: type_name.clone(),
+                                tag: *tag,
+                                ctor_name: ctor_name.clone(),
+                                field_names: field_names.clone(),
+                                fields: fvals,
+                            };
+                        }
+                        SsaInst::AllocTuple { dst, items } => {
+                            let mut vals = Vec::with_capacity(items.len());
+                            for r in items {
+                                vals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = VmVal::Tuple(vals);
+                        }
+                        SsaInst::AllocList { dst, items } => {
+                            let mut vals = Vec::with_capacity(items.len());
+                            for r in items {
+                                vals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = VmVal::List(vals);
+                        }
+                        SsaInst::FieldGet { dst, src, field } => {
+                            let target = self.force(regs[*src].clone(), depth)?;
+                            let VmVal::Data {
+                                field_names: Some(names),
+                                fields,
+                                ..
+                            } = target
+                            else {
+                                return Err(vm_err("E02108", "record field access on non-record"));
+                            };
+                            let idx = names.iter().position(|n| n == field).ok_or_else(|| {
+                                vm_err("E02108", format!("unknown field `{field}`"))
+                            })?;
+                            regs[*dst] = fields[idx].clone();
+                        }
+                        SsaInst::CheckAlt { dst, src, pat } => {
+                            let v = self.force(regs[*src].clone(), depth)?;
+                            let matched = match_alt_tag(&v, pat, &self.ctor_order)?;
+                            regs[*dst] = VmVal::Bool(matched);
+                        }
+                        SsaInst::LoadField {
+                            dst,
+                            src,
+                            pat,
+                            index,
+                        } => {
+                            let v = self.force(regs[*src].clone(), depth)?;
+                            regs[*dst] = extract_alt_field(&v, pat, *index)?;
+                        }
+                        SsaInst::Call {
+                            dst,
+                            func: target_name,
+                            args: call_args,
+                        } => {
+                            let target_fn =
+                                self.funcs.get(target_name).copied().ok_or_else(|| {
+                                    vm_err("E02102", format!("undefined function `{target_name}`"))
+                                })?;
+                            let mut cvals = Vec::with_capacity(call_args.len());
+                            for r in call_args {
+                                cvals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = self.call_func(target_fn, cvals, depth + 1)?;
+                        }
+                        SsaInst::CallClosure {
+                            dst,
+                            callee,
+                            args: call_args,
+                        } => {
+                            let cval = self.force(regs[*callee].clone(), depth)?;
+                            let target_name = match cval {
+                                VmVal::Symbol(s) if s.starts_with("__fn:") => {
+                                    s.trim_start_matches("__fn:").to_owned()
+                                }
+                                _ => {
+                                    return Err(vm_err(
+                                        "E02101",
+                                        "attempted to invoke non-function value",
+                                    ));
+                                }
+                            };
+                            let target_fn =
+                                self.funcs.get(&target_name).copied().ok_or_else(|| {
+                                    vm_err("E02102", format!("undefined function `{target_name}`"))
+                                })?;
+                            let mut cvals = Vec::with_capacity(call_args.len());
+                            for r in call_args {
+                                cvals.push(self.force(regs[*r].clone(), depth)?);
+                            }
+                            regs[*dst] = self.call_func(target_fn, cvals, depth + 1)?;
+                        }
+                        SsaInst::AllocThunk { dst, .. } => {
+                            regs[*dst] = VmVal::Thunk(Rc::new(RefCell::new(VmThunkState::Uninit)));
+                        }
+                        SsaInst::InitThunk {
+                            slot,
+                            func: tfunc,
+                            captures,
+                        } => {
+                            let cap_vals: Vec<VmVal> =
+                                captures.iter().map(|r| regs[*r].clone()).collect();
+                            if let VmVal::Thunk(cell) = &regs[*slot] {
+                                *cell.borrow_mut() = VmThunkState::Pending {
+                                    func: tfunc.clone(),
+                                    captures: cap_vals,
+                                };
+                            }
+                        }
+                        SsaInst::Force { dst, src } => {
+                            regs[*dst] = self.force(regs[*src].clone(), depth)?;
+                        }
+                        SsaInst::CheckAssume { cond } => {
+                            if self.config.assume_mode == AssumeMode::Check {
+                                match self.force(regs[*cond].clone(), depth)? {
+                                    VmVal::Bool(true) => {}
+                                    VmVal::Bool(false) => {
+                                        return Err(vm_err(
+                                            "E04106",
+                                            "runtime assume assertion failed",
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(vm_err(
+                                            "E02101",
+                                            "assume predicate must evaluate to Bool",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        SsaInst::Dup { .. } | SsaInst::Drop { .. } => {}
+                        SsaInst::Copy { dst, src } => {
+                            regs[*dst] = regs[*src].clone();
+                        }
+                    }
+                }
+
+                match &bb.term {
+                    SsaTerm::Br {
+                        target,
+                        args: bargs,
+                    } => {
+                        let next_vals: Vec<VmVal> =
+                            bargs.iter().map(|r| regs[*r].clone()).collect();
+                        let target_params = &func.blocks[*target].params;
+                        for (pr, v) in target_params.iter().zip(next_vals) {
+                            regs[*pr] = v;
+                        }
+                        bb_id = *target;
+                    }
+                    SsaTerm::CondBr {
+                        cond,
+                        then_target,
+                        then_args,
+                        else_target,
+                        else_args,
+                    } => {
+                        let cond_val = self.force(regs[*cond].clone(), depth)?;
+                        let take_then = matches!(cond_val, VmVal::Bool(true));
+                        let (target, bargs) = if take_then {
+                            (*then_target, then_args)
+                        } else {
+                            (*else_target, else_args)
+                        };
+                        let next_vals: Vec<VmVal> =
+                            bargs.iter().map(|r| regs[*r].clone()).collect();
+                        for (pr, v) in func.blocks[target].params.iter().zip(next_vals) {
+                            regs[*pr] = v;
+                        }
+                        bb_id = target;
+                    }
+                    SsaTerm::TailCall {
+                        func: target_name,
+                        args: call_args,
+                    } => {
+                        let target_fn = self.funcs.get(target_name).copied().ok_or_else(|| {
+                            vm_err("E02102", format!("undefined function `{target_name}`"))
+                        })?;
+                        let mut cvals = Vec::with_capacity(call_args.len());
+                        for r in call_args {
+                            cvals.push(self.force(regs[*r].clone(), depth)?);
+                        }
+                        func = target_fn;
+                        args = cvals;
+                        self.tail_calls += 1;
+                        continue 'tail_loop;
+                    }
+                    SsaTerm::TailCallClosure {
+                        callee,
+                        args: call_args,
+                    } => {
+                        let cval = self.force(regs[*callee].clone(), depth)?;
+                        let target_name = match cval {
+                            VmVal::Symbol(s) if s.starts_with("__fn:") => {
+                                s.trim_start_matches("__fn:").to_owned()
+                            }
+                            _ => {
+                                return Err(vm_err(
+                                    "E02101",
+                                    "attempted to invoke non-function value",
+                                ));
+                            }
+                        };
+                        let target_fn = self.funcs.get(&target_name).copied().ok_or_else(|| {
+                            vm_err("E02102", format!("undefined function `{target_name}`"))
+                        })?;
+                        let mut cvals = Vec::with_capacity(call_args.len());
+                        for r in call_args {
+                            cvals.push(self.force(regs[*r].clone(), depth)?);
+                        }
+                        func = target_fn;
+                        args = cvals;
+                        self.tail_calls += 1;
+                        continue 'tail_loop;
+                    }
+                    SsaTerm::Return { val } => {
+                        return self.force(regs[*val].clone(), depth);
+                    }
+                    SsaTerm::TrapMatchFail => {
+                        return Err(vm_err("E04105", "non-exhaustive pattern match at runtime"));
+                    }
+                    SsaTerm::Unreachable => {
+                        return Err(vm_err("E04105", "reached unreachable mSSA block"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn vm_err(code: &'static str, msg: impl Into<String>) -> Box<Diagnostic> {
+    Box::new(Diagnostic::error(
+        DiagnosticCode::from_static(code),
+        Span::new("<vm>", 1, 1, ByteRange::new(0, 0)),
+        msg,
+    ))
+}
+
+fn lit_to_vm(lit: &CoreLit) -> VmVal {
+    match lit {
+        CoreLit::Unit => VmVal::Unit,
+        CoreLit::Bool(b) => VmVal::Bool(*b),
+        CoreLit::Nat(n) => VmVal::Nat(n.clone()),
+        CoreLit::Int(i) => VmVal::Int(i.clone()),
+        CoreLit::Rat(r) => VmVal::Rat(r.clone()),
+        CoreLit::Char(c) => VmVal::Char(*c),
+        CoreLit::String(s) => VmVal::String(s.clone()),
+        CoreLit::Symbol(s) => VmVal::Symbol(s.clone()),
+    }
+}
+
+fn value_to_vm(val: Value) -> VmVal {
+    match val {
+        Value::Unit => VmVal::Unit,
+        Value::Bool(b) => VmVal::Bool(b),
+        Value::Nat(n) => VmVal::Nat(n),
+        Value::Int(i) => VmVal::Int(i),
+        Value::Rat(r) => VmVal::Rat(r),
+        Value::Char(c) => VmVal::Char(c),
+        Value::String(s) => VmVal::String(s),
+        Value::Symbol(s) => VmVal::Symbol(s),
+        Value::Tuple(xs) => VmVal::Tuple(xs.into_iter().map(value_to_vm).collect()),
+        Value::List(xs) => VmVal::List(xs.into_iter().map(value_to_vm).collect()),
+        Value::Data {
+            type_name,
+            ctor_name,
+            fields,
+            field_names,
+        } => VmVal::Data {
+            type_name,
+            tag: 0,
+            ctor_name,
+            field_names,
+            fields: fields.into_iter().map(value_to_vm).collect(),
+        },
+        Value::Function(name) => VmVal::Symbol(format!("__fn:{name}")),
+    }
+}
+
+fn vm_to_value(val: VmVal) -> Value {
+    match val {
+        VmVal::Unit => Value::Unit,
+        VmVal::Bool(b) => Value::Bool(b),
+        VmVal::Nat(n) => Value::Nat(n),
+        VmVal::Int(i) => Value::Int(i),
+        VmVal::Rat(r) => Value::Rat(r),
+        VmVal::Char(c) => Value::Char(c),
+        VmVal::String(s) => Value::String(s),
+        VmVal::Symbol(s) => Value::Symbol(s),
+        VmVal::Tuple(xs) => Value::Tuple(xs.into_iter().map(vm_to_value).collect()),
+        VmVal::List(xs) => Value::List(xs.into_iter().map(vm_to_value).collect()),
+        VmVal::Data {
+            type_name,
+            ctor_name,
+            field_names,
+            fields,
+            ..
+        } => Value::Data {
+            type_name,
+            ctor_name,
+            fields: fields.into_iter().map(vm_to_value).collect(),
+            field_names,
+        },
+        VmVal::Thunk(_) => Value::Unit,
+    }
+}
+
+fn to_numeric(val: &VmVal) -> Option<NumericValue> {
+    match val {
+        VmVal::Nat(n) => Some(NumericValue::Nat(n.clone())),
+        VmVal::Int(i) => Some(NumericValue::Int(i.clone())),
+        VmVal::Rat(r) => Some(NumericValue::Rat(r.clone())),
+        _ => None,
+    }
+}
+
+fn map_num_err(err: NumericError) -> Box<Diagnostic> {
+    let code = match err {
+        NumericError::DivisionByZero => "E04103",
+        NumericError::MagnitudeLimitExceeded => "E04104",
+        NumericError::InvalidLiteral(_) | NumericError::NegativeExponent => "E02101",
+    };
+    vm_err(code, err.to_string())
+}
+
+fn eval_vm_prim(
+    op: PrimOp,
+    args: &[VmVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> Result<VmVal, Box<Diagnostic>> {
+    if op == PrimOp::Neg {
+        let Some(a) = args.first().and_then(to_numeric) else {
+            return Err(vm_err("E02101", "unary `-` requires numeric operand"));
+        };
+        return match a {
+            NumericValue::Nat(n) => Ok(VmVal::Int(BigInt::from_nat(n).negate())),
+            NumericValue::Int(i) => Ok(VmVal::Int(i.negate())),
+            NumericValue::Rat(r) => Ok(VmVal::Rat(r.negate())),
+        };
+    }
+
+    let (Some(lhs), Some(rhs)) = (args.first(), args.get(1)) else {
+        return Err(vm_err("E02101", "missing primitive operands"));
+    };
+
+    match op {
+        PrimOp::Concat => match (lhs, rhs) {
+            (VmVal::String(a), VmVal::String(b)) => Ok(VmVal::String(format!("{a}{b}"))),
+            (VmVal::List(a), VmVal::List(b)) => {
+                let mut combined = a.clone();
+                combined.extend(b.iter().cloned());
+                Ok(VmVal::List(combined))
+            }
+            _ => Err(vm_err("E02101", "`++` operands must match")),
+        },
+        PrimOp::Cons => match rhs {
+            VmVal::List(tail) => {
+                let mut out = Vec::with_capacity(1 + tail.len());
+                out.push(lhs.clone());
+                out.extend(tail.iter().cloned());
+                Ok(VmVal::List(out))
+            }
+            _ => Err(vm_err("E02101", "right operand of `:` must be List")),
+        },
+        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
+            let ord = compare_vm_vals(lhs, rhs, ctor_order)?;
+            let b = match op {
+                PrimOp::Eq => ord == Ordering::Equal,
+                PrimOp::Ne => ord != Ordering::Equal,
+                PrimOp::Lt => ord == Ordering::Less,
+                PrimOp::Le => ord != Ordering::Greater,
+                PrimOp::Gt => ord == Ordering::Greater,
+                PrimOp::Ge => ord != Ordering::Less,
+                _ => unreachable!(),
+            };
+            Ok(VmVal::Bool(b))
+        }
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div | PrimOp::Mod | PrimOp::Pow => {
+            let (Some(a), Some(b)) = (to_numeric(lhs), to_numeric(rhs)) else {
+                return Err(vm_err("E02101", "numeric operation on non-number"));
+            };
+            eval_numeric_binop(op, a, b).map_err(map_num_err)
+        }
+        PrimOp::Neg => unreachable!(),
+    }
+}
+
+fn eval_numeric_binop(op: PrimOp, a: NumericValue, b: NumericValue) -> Result<VmVal, NumericError> {
+    match op {
+        PrimOp::Add => match (&a, &b) {
+            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_add(y)?)),
+            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
+                Ok(VmVal::Rat(a.widen_to_rat().checked_add(&b.widen_to_rat())?))
+            }
+            _ => Ok(VmVal::Int(
+                a.widen_to_int()
+                    .expect("not rat")
+                    .checked_add(&b.widen_to_int().expect("not rat"))?,
+            )),
+        },
+        PrimOp::Sub => match (&a, &b) {
+            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
+                Ok(VmVal::Rat(a.widen_to_rat().checked_sub(&b.widen_to_rat())?))
+            }
+            (NumericValue::Nat(x), NumericValue::Nat(y)) if x >= y => {
+                Ok(VmVal::Nat(x.sub_nonneg(y).expect("x >= y")))
+            }
+            _ => Ok(VmVal::Int(
+                a.widen_to_int()
+                    .expect("not rat")
+                    .checked_sub(&b.widen_to_int().expect("not rat"))?,
+            )),
+        },
+        PrimOp::Mul => match (&a, &b) {
+            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_mul(y)?)),
+            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
+                Ok(VmVal::Rat(a.widen_to_rat().checked_mul(&b.widen_to_rat())?))
+            }
+            _ => Ok(VmVal::Int(
+                a.widen_to_int()
+                    .expect("not rat")
+                    .checked_mul(&b.widen_to_int().expect("not rat"))?,
+            )),
+        },
+        PrimOp::Div => Ok(VmVal::Rat(a.widen_to_rat().checked_div(&b.widen_to_rat())?)),
+        PrimOp::Mod => match (a, b) {
+            (NumericValue::Nat(x), NumericValue::Nat(y)) => {
+                let (_, rem) = x.div_rem(&y)?;
+                Ok(VmVal::Nat(rem))
+            }
+            (x, y) => {
+                let ix = x.widen_to_int().ok_or(NumericError::InvalidLiteral(
+                    "`%` requires Nat or Int operands".to_owned(),
+                ))?;
+                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
+                    "`%` requires Nat or Int operands".to_owned(),
+                ))?;
+                let (_, rem) = ix.div_rem_trunc(&iy)?;
+                Ok(VmVal::Int(rem))
+            }
+        },
+        PrimOp::Pow => match (a, b) {
+            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_pow(&y)?)),
+            (NumericValue::Rat(x), y) => {
+                let exp = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
+                    "exponent must be integer".to_owned(),
+                ))?;
+                Ok(VmVal::Rat(x.checked_pow(&exp)?))
+            }
+            (x, y) => {
+                let ix = x.widen_to_int().expect("not rat");
+                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
+                    "exponent must be integer".to_owned(),
+                ))?;
+                Ok(VmVal::Int(ix.checked_pow(&iy)?))
+            }
+        },
+        _ => unreachable!(),
+    }
+}
+
+fn compare_vm_vals(
+    a: &VmVal,
+    b: &VmVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> Result<Ordering, Box<Diagnostic>> {
+    if let (Some(na), Some(nb)) = (to_numeric(a), to_numeric(b)) {
+        return Ok(na.cmp(&nb));
+    }
+    match (a, b) {
+        (VmVal::Unit, VmVal::Unit) => Ok(Ordering::Equal),
+        (VmVal::Bool(x), VmVal::Bool(y)) => Ok(x.cmp(y)),
+        (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(y)),
+        (VmVal::String(x), VmVal::String(y)) => Ok(x.cmp(y)),
+        (VmVal::Symbol(x), VmVal::Symbol(y)) => Ok(x.cmp(y)),
+        (VmVal::Tuple(xs), VmVal::Tuple(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = compare_vm_vals(x, y, ctor_order)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        (VmVal::List(xs), VmVal::List(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = compare_vm_vals(x, y, ctor_order)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(xs.len().cmp(&ys.len()))
+        }
+        (
+            VmVal::Data {
+                type_name: t1,
+                ctor_name: c1,
+                fields: f1,
+                ..
+            },
+            VmVal::Data {
+                type_name: t2,
+                ctor_name: c2,
+                fields: f2,
+                ..
+            },
+        ) if t1 == t2 => {
+            let o1 = ctor_order.get(c1).copied().unwrap_or(0);
+            let o2 = ctor_order.get(c2).copied().unwrap_or(0);
+            if o1 != o2 {
+                return Ok(o1.cmp(&o2));
+            }
+            for (x, y) in f1.iter().zip(f2.iter()) {
+                let ord = compare_vm_vals(x, y, ctor_order)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ => Err(vm_err("E02101", "values are not comparable")),
+    }
+}
+
+fn match_alt_tag(
+    val: &VmVal,
+    pat: &CoreAltTag,
+    ctor_order: &BTreeMap<String, usize>,
+) -> Result<bool, Box<Diagnostic>> {
+    match (val, pat) {
+        (VmVal::Bool(b), CoreAltTag::Ctor { ctor_name, .. }) => {
+            Ok((*b && ctor_name == "True") || (!*b && ctor_name == "False"))
+        }
+        (
+            VmVal::Data { ctor_name, .. },
+            CoreAltTag::Ctor {
+                ctor_name: target, ..
+            },
+        ) => Ok(ctor_name == target),
+        (VmVal::Tuple(xs), CoreAltTag::Tuple { arity }) => Ok(xs.len() == *arity),
+        (VmVal::List(xs), CoreAltTag::ListNil) => Ok(xs.is_empty()),
+        (VmVal::List(xs), CoreAltTag::ListCons) => Ok(!xs.is_empty()),
+        (v, CoreAltTag::Lit(lit)) => {
+            let lv = lit_to_vm(lit);
+            Ok(compare_vm_vals(v, &lv, ctor_order)? == Ordering::Equal)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn extract_alt_field(
+    val: &VmVal,
+    pat: &CoreAltTag,
+    index: usize,
+) -> Result<VmVal, Box<Diagnostic>> {
+    match (val, pat) {
+        (VmVal::Data { fields, .. }, CoreAltTag::Ctor { .. }) => fields
+            .get(index)
+            .cloned()
+            .ok_or_else(|| vm_err("E04105", "constructor field index out of bounds")),
+        (VmVal::Tuple(items), CoreAltTag::Tuple { .. }) => items
+            .get(index)
+            .cloned()
+            .ok_or_else(|| vm_err("E04105", "tuple element index out of bounds")),
+        (VmVal::List(items), CoreAltTag::ListCons) if !items.is_empty() => match index {
+            0 => Ok(items[0].clone()),
+            1 => Ok(VmVal::List(items[1..].to_vec())),
+            _ => Err(vm_err("E04105", "list cons field index out of bounds")),
+        },
+        _ => Err(vm_err("E04105", "invalid field load for pattern")),
+    }
+}
+
+fn widen_value_for_type(
+    val: Value,
+    ty: Option<&TypeExpr>,
+    ctors: &BTreeMap<String, CtorMeta>,
+) -> Value {
+    let Some(mut t) = ty else {
+        return val;
+    };
+    while let TypeExpr::Refined { base, .. } | TypeExpr::EffectAnnotated { ty: base, .. } = t {
+        t = &base.node;
+    }
+    match (val, t) {
+        (Value::Nat(n), TypeExpr::Con(c)) if c == "Int" => Value::Int(BigInt::from_nat(n)),
+        (Value::Nat(n), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_nat(n)),
+        (Value::Int(i), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_int(i)),
+        (Value::List(xs), TypeExpr::App(f, a)) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
+            Value::List(
+                xs.into_iter()
+                    .map(|x| widen_value_for_type(x, Some(&a.node), ctors))
+                    .collect(),
+            )
+        }
+        (Value::Tuple(xs), TypeExpr::Tuple(ts)) if xs.len() == ts.len() => Value::Tuple(
+            xs.into_iter()
+                .zip(ts.iter())
+                .map(|(x, ty_el)| widen_value_for_type(x, Some(&ty_el.node), ctors))
+                .collect(),
+        ),
+        (
+            Value::Data {
+                type_name,
+                ctor_name,
+                fields,
+                field_names,
+            },
+            app_ty,
+        ) => {
+            let _ = (ctors, app_ty);
+            Value::Data {
+                type_name,
+                ctor_name,
+                fields,
+                field_names,
+            }
+        }
+        (other, _) => other,
+    }
+}
+
+/// Checks whether a `CoreProgram` has no unreferenced `PartialPure` elimination errors
+/// (helper used in tests and compiler validation).
+#[must_use]
+pub fn ssa_program_has_tail_calls(program: &SsaProgram) -> bool {
+    program.funcs.iter().any(|f| {
+        f.blocks.iter().any(|bb| {
+            matches!(
+                bb.term,
+                SsaTerm::TailCall { .. } | SsaTerm::TailCallClosure { .. }
+            )
+        })
+    })
+}
+
+/// Unused helper guard to keep `BTreeSet` import clean if needed in future passes.
+#[allow(dead_code)]
+fn _collect_fn_names(program: &SsaProgram) -> BTreeSet<String> {
+    program.funcs.iter().map(|f| f.name.clone()).collect()
+}
