@@ -1,6 +1,6 @@
 # ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

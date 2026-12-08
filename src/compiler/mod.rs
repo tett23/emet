@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::check::{check_module, check_project_dir};
-use crate::diagnostic::{DiagnosticBag, OutputFormat, SourceMap, format_diagnostics};
+use crate::diagnostic::{
+    ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
+    format_diagnostics,
+};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, Value};
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::module::{
@@ -23,8 +26,8 @@ use crate::module::{
 use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
 
 use mcore::{
-    CoreProgram, OptimizationStats, PackageModuleInput, dump_mcore, lower_module_to_mcore,
-    lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
+    CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput, dump_mcore,
+    lower_module_to_mcore, lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
 };
 use mcore_ir::{McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered};
 use mssa::{SsaProgram, dump_mssa, exec_ssa_program, lower_mcore_to_mssa};
@@ -135,6 +138,38 @@ impl TargetTriple {
             _ => "o",
         }
     }
+
+    /// Returns `true` if the built-in compiler backend can emit binaries directly.
+    #[must_use]
+    pub const fn supports_builtin_wasm(self) -> bool {
+        matches!(self, Self::Wasm32UnknownUnknown | Self::Wasm32WasiP1)
+    }
+}
+
+const CODE_UNSUPPORTED_BUILTIN_TARGET: DiagnosticCode = DiagnosticCode::from_static("E09009");
+
+fn validate_builtin_target(target: TargetTriple) -> Result<(), DiagnosticBag> {
+    if target.supports_builtin_wasm() {
+        return Ok(());
+    }
+    let msg = match target {
+        TargetTriple::Wasm32WasiP2 => {
+            "target `wasm32-wasip2` component-model emission is not supported by the built-in WebAssembly backend; use `--mimoid`, `--emetc`, or `--emit mcore-ir`".to_owned()
+        }
+        TargetTriple::Aarch64AppleDarwin
+        | TargetTriple::Aarch64UnknownLinuxGnu
+        | TargetTriple::X86_64UnknownLinuxGnu
+        | TargetTriple::X86_64UnknownLinuxMusl => format!(
+            "native target `{}` is not supported by the built-in WebAssembly backend; use `--mimoid`, `--emetc`, or `--emit mcore-ir`",
+            target.as_str()
+        ),
+        TargetTriple::Wasm32UnknownUnknown | TargetTriple::Wasm32WasiP1 => unreachable!(),
+    };
+    Err(DiagnosticBag::new().with(Diagnostic::error(
+        CODE_UNSUPPORTED_BUILTIN_TARGET,
+        Span::new("<cli>", 1, 1, ByteRange::new(0, 0)),
+        msg,
+    )))
 }
 
 /// Configuration for compiler lowering and `emet build`.
@@ -191,13 +226,32 @@ pub fn compile_module_to_artifacts(
     module: &Module,
     config: &BuildConfig,
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
+    validate_builtin_target(config.target)?;
     let mut bag = DiagnosticBag::new();
     check_module(file, source, module, &mut bag);
     if bag.has_errors(false) {
         return Err(bag);
     }
 
-    let mut core = lower_module_to_mcore(module)?;
+    let core = lower_module_to_mcore(module)?;
+    compile_core_to_artifacts(core, config)
+}
+
+/// Resolves, checks, and compiles an `emet.toml` package to `mCore` -> `mSSA` -> WebAssembly.
+pub fn compile_package_to_artifacts(
+    project_root: &Path,
+    config: &BuildConfig,
+) -> Result<CompiledArtifacts, DiagnosticBag> {
+    validate_builtin_target(config.target)?;
+    let (lowered, _) = lower_package_to_mcore_with_sources(project_root).map_err(|(bag, _)| bag)?;
+    compile_core_to_artifacts(lowered.program, config)
+}
+
+fn compile_core_to_artifacts(
+    mut core: CoreProgram,
+    config: &BuildConfig,
+) -> Result<CompiledArtifacts, DiagnosticBag> {
+    validate_builtin_target(config.target)?;
     let stats = if config.optimize {
         optimize_mcore(&mut core)
     } else {
@@ -497,40 +551,22 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         );
     }
 
-    let bytes = match fs::read(&resolved_input) {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = writeln!(
-                stderr,
-                "error: failed to read `{}`: {err}",
-                resolved_input.display()
-            );
-            return 2;
-        }
-    };
-
-    let file_label = resolved_input.to_string_lossy().into_owned();
-    let mut bag = DiagnosticBag::new();
-    let Some(source) = validate_source_bytes(&file_label, &bytes, &mut bag) else {
+    if let Err(err_bag) = validate_builtin_target(cfg.target) {
         let sm = SourceMap::new();
-        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
-        return 1;
-    };
+        return 2;
+    }
 
-    let sm = SourceMap::new().with(&file_label, &source);
-    let Some(module) = parse_module(&file_label, &source, &mut bag) else {
-        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return 1;
-    };
-
-    let artifacts = match compile_module_to_artifacts(&file_label, &source, &module, &cfg) {
-        Ok(a) => a,
-        Err(err_bag) => {
-            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-            let _ = stderr.write_all(rendered.as_bytes());
-            return 1;
+    let artifacts = if let Some(root) = &project_root {
+        match build_package_wasm(root, &cfg, stderr) {
+            Ok(a) => a,
+            Err(code) => return code,
+        }
+    } else {
+        match build_single_file_wasm(&resolved_input, &cfg, stderr) {
+            Ok(a) => a,
+            Err(code) => return code,
         }
     };
 
@@ -598,11 +634,11 @@ fn write_build_output(
     0
 }
 
-fn build_single_file_mcore_ir(
+fn parse_single_build_file(
     resolved_input: &Path,
     cfg: &BuildConfig,
     stderr: &mut dyn Write,
-) -> Result<McoreIrArtifacts, i32> {
+) -> Result<(String, String, SourceMap, Module), i32> {
     let bytes = fs::read(resolved_input).map_err(|err| {
         let _ = writeln!(
             stderr,
@@ -625,6 +661,28 @@ fn build_single_file_mcore_ir(
         let _ = stderr.write_all(rendered.as_bytes());
         return Err(1);
     };
+    Ok((file_label, source, sm, module))
+}
+
+fn build_single_file_wasm(
+    resolved_input: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<CompiledArtifacts, i32> {
+    let (file_label, source, sm, module) = parse_single_build_file(resolved_input, cfg, stderr)?;
+    compile_module_to_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })
+}
+
+fn build_single_file_mcore_ir(
+    resolved_input: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<McoreIrArtifacts, i32> {
+    let (file_label, source, sm, module) = parse_single_build_file(resolved_input, cfg, stderr)?;
     emit_mcore_ir_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
@@ -632,23 +690,17 @@ fn build_single_file_mcore_ir(
     })
 }
 
-fn build_package_mcore_ir(
+fn lower_package_to_mcore_with_sources(
     project_root: &Path,
-    cfg: &BuildConfig,
-    stderr: &mut dyn Write,
-) -> Result<McoreIrArtifacts, i32> {
+) -> Result<(LoweredPackage, SourceMap), (DiagnosticBag, SourceMap)> {
     let res = resolve_project_from_dir(project_root);
     if res.diagnostics.has_errors(false) || res.topological_order.is_none() {
-        let rendered = format_diagnostics(&res.diagnostics, &res.sources, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return Err(1);
+        return Err((res.diagnostics, res.sources));
     }
 
     let check_bag = check_project_dir(project_root);
     if check_bag.has_errors(false) {
-        let rendered = format_diagnostics(&check_bag, &res.sources, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return Err(1);
+        return Err((check_bag, res.sources));
     }
 
     let order = res.topological_order.as_deref().unwrap_or(&[]);
@@ -680,9 +732,7 @@ fn build_package_mcore_ir(
         }
     }
     if parse_bag.has_errors(false) {
-        let rendered = format_diagnostics(&parse_bag, &res.sources, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return Err(1);
+        return Err((parse_bag, res.sources));
     }
 
     let mut inputs: Vec<PackageModuleInput<'_>> = Vec::new();
@@ -702,13 +752,42 @@ fn build_package_mcore_ir(
         });
     }
 
-    let lowered = lower_modules_to_mcore(&inputs).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &res.sources, cfg.format, false);
+    let lowered =
+        lower_modules_to_mcore(&inputs).map_err(|err_bag| (err_bag, res.sources.clone()))?;
+    Ok((lowered, res.sources))
+}
+
+fn build_package_wasm(
+    project_root: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<CompiledArtifacts, i32> {
+    let (lowered, sources) =
+        lower_package_to_mcore_with_sources(project_root).map_err(|(err_bag, sources)| {
+            let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            1
+        })?;
+    compile_core_to_artifacts(lowered.program, cfg).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
         1
-    })?;
+    })
+}
+
+fn build_package_mcore_ir(
+    project_root: &Path,
+    cfg: &BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<McoreIrArtifacts, i32> {
+    let (lowered, sources) =
+        lower_package_to_mcore_with_sources(project_root).map_err(|(err_bag, sources)| {
+            let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            1
+        })?;
     emit_mcore_ir_from_lowered(lowered, cfg).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &res.sources, cfg.format, false);
+        let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
         1
     })

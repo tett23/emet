@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 
 use crate::compiler::mcore::{CoreAltTag, CoreLit, PrimOp};
 use crate::compiler::mssa::{SsaFunc, SsaInst, SsaProgram, SsaTerm};
-use crate::diagnostic::DiagnosticBag;
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 
 const VALTYPE_I64: u8 = 0x7E;
 const VALTYPE_I32: u8 = 0x7F;
+const CODE_UNSUPPORTED_BUILTIN_TARGET: DiagnosticCode = DiagnosticCode::from_static("E09009");
 
 /// Tail-call lowering mode for WebAssembly output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,8 +35,16 @@ pub enum WasmFlavor {
 pub fn emit_wasm(
     program: &SsaProgram,
     tail_mode: TailCallMode,
-    _flavor: WasmFlavor,
+    flavor: WasmFlavor,
 ) -> Result<Vec<u8>, DiagnosticBag> {
+    if flavor == WasmFlavor::ComponentCore {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_UNSUPPORTED_BUILTIN_TARGET,
+            Span::new("<wasm>", 1, 1, ByteRange::new(0, 0)),
+            "WebAssembly component-model (`wasm32-wasip2`) emission is not supported by the built-in compiler backend; use `--mimoid`, `--emetc`, or `--emit mcore-ir`",
+        )));
+    }
+
     let mut out = Vec::new();
     out.extend_from_slice(b"\0asm\x01\x00\x00\x00");
 
@@ -45,10 +54,23 @@ pub fn emit_wasm(
         fn_indices.insert(func.name.clone(), wasm_idx);
     }
 
+    let wasi_start =
+        if flavor == WasmFlavor::WasiP1 && !program.funcs.iter().any(|f| f.name == "_start") {
+            program
+                .funcs
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == "main")
+                .map(|(idx, f)| (u32::try_from(idx + 1).unwrap_or(u32::MAX), f.params.len()))
+        } else {
+            None
+        };
+
     // Build interned type table:
     // Type 0: alloc(size: i32) -> i32
     let mut types: Vec<(Vec<u8>, Vec<u8>)> = vec![(vec![VALTYPE_I32], vec![VALTYPE_I32])];
-    let mut fn_type_indices: Vec<u32> = Vec::with_capacity(program.funcs.len() + 1);
+    let extra_start = usize::from(wasi_start.is_some());
+    let mut fn_type_indices: Vec<u32> = Vec::with_capacity(program.funcs.len() + 1 + extra_start);
     fn_type_indices.push(0); // helper alloc at index 0
 
     for func in &program.funcs {
@@ -57,6 +79,14 @@ pub fn emit_wasm(
         let tid = intern_type(&mut types, params, results);
         fn_type_indices.push(tid);
     }
+    let start_wasm_idx = if wasi_start.is_some() {
+        let start_tid = intern_type(&mut types, Vec::new(), Vec::new());
+        let idx = u32::try_from(fn_type_indices.len()).unwrap_or(u32::MAX);
+        fn_type_indices.push(start_tid);
+        Some(idx)
+    } else {
+        None
+    };
 
     // Section 1: Type
     let mut type_sec = Vec::new();
@@ -106,6 +136,9 @@ pub fn emit_wasm(
             ));
         }
     }
+    if let Some(start_idx) = start_wasm_idx {
+        exports.push(("_start", 0x00, start_idx));
+    }
     let mut export_sec = Vec::new();
     write_uleb128(&mut export_sec, exports.len() as u64);
     for (name, kind, idx) in exports {
@@ -116,10 +149,13 @@ pub fn emit_wasm(
     emit_section(&mut out, 7, &export_sec);
 
     // Section 10: Code
-    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(program.funcs.len() + 1);
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(program.funcs.len() + 1 + extra_start);
     bodies.push(emit_alloc_helper());
     for func in &program.funcs {
         bodies.push(emit_ssa_func_body(func, &fn_indices, tail_mode));
+    }
+    if let Some((main_idx, main_param_count)) = wasi_start {
+        bodies.push(emit_wasi_start_body(main_idx, main_param_count));
     }
     let mut code_sec = Vec::new();
     write_uleb128(&mut code_sec, bodies.len() as u64);
@@ -129,7 +165,29 @@ pub fn emit_wasm(
     }
     emit_section(&mut out, 10, &code_sec);
 
+    // Custom section distinguishing WASI preview1 builds even without `main`.
+    if flavor == WasmFlavor::WasiP1 {
+        let mut custom_sec = Vec::new();
+        write_string(&mut custom_sec, "emet.target");
+        custom_sec.extend_from_slice(b"wasm32-wasip1");
+        emit_section(&mut out, 0, &custom_sec);
+    }
+
     Ok(out)
+}
+
+fn emit_wasi_start_body(main_wasm_idx: u32, main_param_count: usize) -> Vec<u8> {
+    let mut code = Vec::new();
+    write_uleb128(&mut code, 0); // 0 local declaration groups
+    for _ in 0..main_param_count {
+        code.push(0x42); // i64.const
+        write_sleb128(&mut code, 0);
+    }
+    code.push(0x10); // call
+    write_uleb128(&mut code, u64::from(main_wasm_idx));
+    code.push(0x1A); // drop
+    code.push(0x0B); // end
+    code
 }
 
 fn emit_alloc_helper() -> Vec<u8> {
