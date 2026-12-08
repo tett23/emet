@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+#[cfg(not(target_os = "linux"))]
 use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -382,13 +383,23 @@ fn match_dns_hostname(pattern: &str, host: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct CertPool {
     certs: Vec<Certificate>,
+    system_trust: bool,
 }
 
 impl CertPool {
     /// Creates an empty certificate pool.
     #[must_use]
     pub const fn new() -> Self {
-        Self { certs: Vec::new() }
+        Self {
+            certs: Vec::new(),
+            system_trust: false,
+        }
+    }
+
+    /// Returns `true` if this pool delegates trust evaluation to the OS trust store (macOS `Security.framework`).
+    #[must_use]
+    pub const fn is_system_trust(&self) -> bool {
+        self.system_trust
     }
 
     /// Adds a parsed certificate to the pool.
@@ -423,8 +434,17 @@ impl CertPool {
     /// deduplicating symlink targets.
     #[must_use]
     pub fn load_linux_roots() -> Self {
-        let file_env = std::env::var("SSL_CERT_FILE").ok();
-        let dir_env = std::env::var("SSL_CERT_DIR").ok();
+        #[cfg(target_os = "linux")]
+        let (file_env, dir_env) = (
+            crate::runtime::os::linux::lookup_env("SSL_CERT_FILE"),
+            crate::runtime::os::linux::lookup_env("SSL_CERT_DIR"),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (file_env, dir_env) = (
+            std::env::var("SSL_CERT_FILE").ok(),
+            std::env::var("SSL_CERT_DIR").ok(),
+        );
+
         let mut files: Vec<PathBuf> = Vec::new();
         if let Some(f) = file_env {
             files.push(PathBuf::from(f));
@@ -450,26 +470,58 @@ impl CertPool {
         let mut pool = Self::new();
         let mut seen_canon = BTreeSet::new();
 
-        for path in files {
-            if let Ok(canon) = fs::canonicalize(path)
-                && seen_canon.insert(canon.clone())
-                && let Ok(pem) = fs::read_to_string(&canon)
-                && pool.add_pem(&pem) > 0
-            {
-                break;
+        #[cfg(target_os = "linux")]
+        {
+            use crate::runtime::os::linux;
+            for path in files {
+                if let Ok(canon) = linux::canonicalize(path)
+                    && seen_canon.insert(canon.clone())
+                    && let Ok(pem) = linux::read_to_string(&canon)
+                    && pool.add_pem(&pem) > 0
+                {
+                    break;
+                }
+            }
+
+            for dir in dirs {
+                if let Ok(names) = linux::read_dir_names(dir) {
+                    for name in names {
+                        let p = dir.join(name);
+                        if let Ok(canon) = linux::canonicalize(&p)
+                            && linux::is_file(&canon)
+                            && seen_canon.insert(canon.clone())
+                            && let Ok(pem) = linux::read_to_string(&canon)
+                        {
+                            pool.add_pem(&pem);
+                        }
+                    }
+                }
             }
         }
 
-        for dir in dirs {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if let Ok(canon) = fs::canonicalize(&p)
-                        && canon.is_file()
-                        && seen_canon.insert(canon.clone())
-                        && let Ok(pem) = fs::read_to_string(&canon)
-                    {
-                        pool.add_pem(&pem);
+        #[cfg(not(target_os = "linux"))]
+        {
+            for path in files {
+                if let Ok(canon) = fs::canonicalize(path)
+                    && seen_canon.insert(canon.clone())
+                    && let Ok(pem) = fs::read_to_string(&canon)
+                    && pool.add_pem(&pem) > 0
+                {
+                    break;
+                }
+            }
+
+            for dir in dirs {
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Ok(canon) = fs::canonicalize(&p)
+                            && canon.is_file()
+                            && seen_canon.insert(canon.clone())
+                            && let Ok(pem) = fs::read_to_string(&canon)
+                        {
+                            pool.add_pem(&pem);
+                        }
                     }
                 }
             }
@@ -487,12 +539,219 @@ impl CertPool {
         }
         #[cfg(target_os = "macos")]
         {
-            let mac_files = [
-                PathBuf::from("/etc/ssl/cert.pem"),
-                PathBuf::from("/private/etc/ssl/cert.pem"),
-            ];
-            Self::load_linux_roots_from_paths(&mac_files, &[])
+            Self {
+                certs: Vec::new(),
+                system_trust: true,
+            }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_trust {
+    use core::ffi::c_void;
+    use core::ptr;
+
+    use super::{Certificate, VerifyError, VerifyOptions, VerifyReport};
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = CFTypeRef;
+    type CFArrayRef = CFTypeRef;
+    type CFMutableArrayRef = *mut c_void;
+    type CFDataRef = CFTypeRef;
+    type CFStringRef = CFTypeRef;
+    type CFDateRef = CFTypeRef;
+    type CFErrorRef = CFTypeRef;
+    type SecCertificateRef = CFTypeRef;
+    type SecPolicyRef = CFTypeRef;
+    type SecTrustRef = CFTypeRef;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const APPLE_EPOCH_UNIX_SECS: i64 = 978_307_200;
+    const ERR_SEC_CERTIFICATE_EXPIRED: isize = -67818;
+    const ERR_SEC_HOST_NAME_MISMATCH: isize = -67602;
+    const ERR_SEC_NOT_TRUSTED: isize = -67843;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayCreateMutable(
+            allocator: CFAllocatorRef,
+            capacity: isize,
+            callbacks: *const c_void,
+        ) -> CFMutableArrayRef;
+        fn CFArrayAppendValue(the_array: CFMutableArrayRef, value: *const c_void);
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> isize;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFDateCreate(allocator: CFAllocatorRef, at: f64) -> CFDateRef;
+        fn CFErrorGetCode(err: CFErrorRef) -> isize;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecCertificateCreateWithData(
+            allocator: CFAllocatorRef,
+            data: CFDataRef,
+        ) -> SecCertificateRef;
+        fn SecCertificateCopyData(certificate: SecCertificateRef) -> CFDataRef;
+        fn SecPolicyCreateSSL(server: u8, hostname: CFStringRef) -> SecPolicyRef;
+        fn SecTrustCreateWithCertificates(
+            certificates: CFTypeRef,
+            policies: CFTypeRef,
+            trust: *mut SecTrustRef,
+        ) -> i32;
+        fn SecTrustSetVerifyDate(trust: SecTrustRef, verify_date: CFDateRef) -> i32;
+        fn SecTrustEvaluateWithError(trust: SecTrustRef, error: *mut CFErrorRef) -> u8;
+        fn SecTrustCopyCertificateChain(trust: SecTrustRef) -> CFArrayRef;
+    }
+
+    struct CfOwned(CFTypeRef);
+
+    impl CfOwned {
+        fn from_nonnull(ptr: CFTypeRef) -> Option<Self> {
+            (!ptr.is_null()).then_some(Self(ptr))
+        }
+
+        const fn as_raw(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cert_to_sec_ref(der: &[u8]) -> Result<CfOwned, VerifyError> {
+        let len = isize::try_from(der.len()).map_err(|_| VerifyError::MalformedCertificate)?;
+        let data = CfOwned::from_nonnull(unsafe { CFDataCreate(ptr::null(), der.as_ptr(), len) })
+            .ok_or(VerifyError::MalformedCertificate)?;
+        CfOwned::from_nonnull(unsafe { SecCertificateCreateWithData(ptr::null(), data.as_raw()) })
+            .ok_or(VerifyError::MalformedCertificate)
+    }
+
+    pub fn verify_system_trust(
+        leaf: &Certificate,
+        opts: &VerifyOptions<'_>,
+    ) -> Result<VerifyReport, VerifyError> {
+        let certs_arr = unsafe { CFArrayCreateMutable(ptr::null(), 0, ptr::null()) };
+        let certs_guard =
+            CfOwned::from_nonnull(certs_arr.cast_const()).ok_or(VerifyError::UnknownAuthority)?;
+
+        let mut retained_items: Vec<CfOwned> = Vec::with_capacity(1 + opts.intermediates.len());
+        let leaf_ref = cert_to_sec_ref(&leaf.raw_der)?;
+        unsafe { CFArrayAppendValue(certs_arr, leaf_ref.as_raw()) };
+        retained_items.push(leaf_ref);
+
+        for inter in opts.intermediates {
+            let inter_ref = cert_to_sec_ref(&inter.raw_der)?;
+            unsafe { CFArrayAppendValue(certs_arr, inter_ref.as_raw()) };
+            retained_items.push(inter_ref);
+        }
+
+        let host_cf = if let Some(dns) = opts.dns_name {
+            let len = isize::try_from(dns.len()).map_err(|_| VerifyError::HostnameMismatch)?;
+            Some(
+                CfOwned::from_nonnull(unsafe {
+                    CFStringCreateWithBytes(
+                        ptr::null(),
+                        dns.as_ptr(),
+                        len,
+                        K_CF_STRING_ENCODING_UTF8,
+                        0,
+                    )
+                })
+                .ok_or(VerifyError::HostnameMismatch)?,
+            )
+        } else {
+            None
+        };
+
+        let policy_ref = CfOwned::from_nonnull(unsafe {
+            SecPolicyCreateSSL(1, host_cf.as_ref().map_or(ptr::null(), CfOwned::as_raw))
+        })
+        .ok_or(VerifyError::UnknownAuthority)?;
+
+        let policies_arr = unsafe { CFArrayCreateMutable(ptr::null(), 1, ptr::null()) };
+        let policies_guard = CfOwned::from_nonnull(policies_arr.cast_const())
+            .ok_or(VerifyError::UnknownAuthority)?;
+        unsafe { CFArrayAppendValue(policies_arr, policy_ref.as_raw()) };
+
+        let mut trust_raw: SecTrustRef = ptr::null();
+        let status = unsafe {
+            SecTrustCreateWithCertificates(
+                certs_guard.as_raw(),
+                policies_guard.as_raw(),
+                &raw mut trust_raw,
+            )
+        };
+        if status != 0 || trust_raw.is_null() {
+            return Err(VerifyError::UnknownAuthority);
+        }
+        let trust_guard = CfOwned(trust_raw);
+
+        let cf_secs = (opts.current_time_secs - APPLE_EPOCH_UNIX_SECS) as f64;
+        let date_ref = CfOwned::from_nonnull(unsafe { CFDateCreate(ptr::null(), cf_secs) })
+            .ok_or(VerifyError::UnknownAuthority)?;
+        if unsafe { SecTrustSetVerifyDate(trust_guard.as_raw(), date_ref.as_raw()) } != 0 {
+            return Err(VerifyError::UnknownAuthority);
+        }
+
+        let mut err_raw: CFErrorRef = ptr::null();
+        let trusted = unsafe { SecTrustEvaluateWithError(trust_guard.as_raw(), &raw mut err_raw) };
+        let err_guard = CfOwned::from_nonnull(err_raw);
+        if trusted == 0 {
+            let code = err_guard.as_ref().map_or(ERR_SEC_NOT_TRUSTED, |e| unsafe {
+                CFErrorGetCode(e.as_raw())
+            });
+            return Err(match code {
+                ERR_SEC_CERTIFICATE_EXPIRED => VerifyError::Expired,
+                ERR_SEC_HOST_NAME_MISMATCH => VerifyError::HostnameMismatch,
+                ERR_SEC_NOT_TRUSTED => VerifyError::UnknownAuthority,
+                _ => VerifyError::UnknownAuthority,
+            });
+        }
+
+        let chain_ref =
+            CfOwned::from_nonnull(unsafe { SecTrustCopyCertificateChain(trust_guard.as_raw()) })
+                .ok_or(VerifyError::UnknownAuthority)?;
+
+        let count = unsafe { CFArrayGetCount(chain_ref.as_raw()) };
+        if count <= 0 {
+            return Err(VerifyError::UnknownAuthority);
+        }
+        let mut parsed_chain = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let sec_cert = unsafe { CFArrayGetValueAtIndex(chain_ref.as_raw(), i) };
+            let data_ref = CfOwned::from_nonnull(unsafe { SecCertificateCopyData(sec_cert) })
+                .ok_or(VerifyError::MalformedCertificate)?;
+            let dlen = unsafe { CFDataGetLength(data_ref.as_raw()) };
+            if dlen <= 0 {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            let dptr = unsafe { CFDataGetBytePtr(data_ref.as_raw()) };
+            let der = unsafe { core::slice::from_raw_parts(dptr, dlen as usize) };
+            parsed_chain.push(Certificate::from_der(der)?);
+        }
+
+        drop(retained_items);
+        Ok(VerifyReport {
+            chains: vec![parsed_chain],
+            signature_checks: count as usize,
+        })
     }
 }
 
@@ -532,6 +791,16 @@ pub fn verify_certificate(
 
     if let Some(host) = opts.dns_name {
         leaf.verify_hostname(host)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    if opts.roots.is_system_trust() {
+        let report = macos_trust::verify_system_trust(leaf, opts)?;
+        for verified in &report.chains {
+            check_chain_no_cycles(verified)?;
+            validate_chain_constraints(verified, opts)?;
+        }
+        return Ok(report);
     }
 
     let mut sig_checks = 0usize;
@@ -592,6 +861,25 @@ fn check_eku(
     } else {
         Err(VerifyError::NestedEkuMismatch)
     }
+}
+
+fn already_in_chain(chain: &[Certificate], candidate: &Certificate) -> bool {
+    chain.iter().any(|c| {
+        c.raw_der == candidate.raw_der
+            || (c.subject_raw == candidate.subject_raw
+                && c.spki_raw == candidate.spki_raw
+                && c.sans == candidate.sans)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn check_chain_no_cycles(chain: &[Certificate]) -> Result<(), VerifyError> {
+    for i in 0..chain.len() {
+        if already_in_chain(&chain[..i], &chain[i]) {
+            return Err(VerifyError::CycleDetected);
+        }
+    }
+    Ok(())
 }
 
 fn validate_chain_constraints(
@@ -659,7 +947,7 @@ fn build_chains(
         if inter.subject_raw != current.issuer_raw {
             continue;
         }
-        if chain.iter().any(|c| c.raw_der == inter.raw_der) {
+        if already_in_chain(chain, inter) {
             *last_err = Some(VerifyError::CycleDetected);
             continue;
         }

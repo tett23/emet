@@ -241,14 +241,41 @@ fn adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
     assert!(os_src.contains("syscall"));
     assert!(os_src.contains("svc #0"));
 
-    // On Linux, also inspect the current test binary with `ldd` (if available) to verify zero libssl/libcrypto/libresolv.
+    // On Linux, inspect static musl artifact (if built) and current_exe() via `ldd`.
     #[cfg(target_os = "linux")]
     {
+        let static_bin = root.join("target/x86_64-unknown-linux-musl/debug/emet");
+        if static_bin.exists()
+            && let Ok(out) = std::process::Command::new("ldd").arg(&static_bin).output()
+        {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for lib in ["libc", "libssl", "libcrypto", "libresolv"] {
+                assert!(
+                    !text.contains(lib),
+                    "Linux static binary must not dynamically link `{lib}`, ldd output:\n{text}"
+                );
+            }
+        }
         if let Ok(exe) = std::env::current_exe()
             && let Ok(out) = std::process::Command::new("ldd").arg(&exe).output()
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for lib in ["libssl", "libcrypto", "libresolv"] {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut forbidden = vec!["libssl", "libcrypto", "libresolv"];
+            if cfg!(target_env = "musl")
+                || text.contains("not a dynamic executable")
+                || text.contains("statically linked")
+            {
+                forbidden.push("libc");
+            }
+            for lib in forbidden {
                 assert!(
                     !text.contains(lib),
                     "Linux binary must not dynamically link `{lib}`, ldd output:\n{text}"
@@ -939,41 +966,68 @@ roundtrip () = File.read \"note.txt\"
 }
 
 fn build_synthetic_vdso_elf64() -> Vec<u8> {
-    // Minimal ELF64 LE shared object with 3 section headers: [0] NULL, [1] SHT_STRTAB, [2] SHT_DYNSYM
+    // Minimal ELF64 LE shared object with PT_LOAD + PT_DYNAMIC (`DT_STRTAB`, `DT_SYMTAB`, `DT_HASH`)
+    // and __vdso_gettimeofday at st_value = 0x1234.
+    let total_len = 0x1400usize;
+    let mut elf = vec![0u8; total_len];
     let strtab = b"\0__vdso_gettimeofday\0";
-    let str_off = 64usize;
-    let sym_off = str_off + strtab.len();
-    let mut sym = [0u8; 24];
-    sym[0..4].copy_from_slice(&1u32.to_le_bytes()); // st_name = 1
-    sym[8..16].copy_from_slice(&0x1234u64.to_le_bytes()); // st_value = 0x1234
-    let sh_off = sym_off + sym.len();
+    let dyn_off = 0x100usize;
+    let str_off = 0x200usize;
+    let sym_off = 0x240usize;
+    let hash_off = 0x280usize;
 
-    let mut elf = vec![0u8; sh_off + 3 * 64];
     elf[0..4].copy_from_slice(b"\x7fELF");
     elf[4] = 2; // ELFCLASS64
     elf[5] = 1; // ELFDATA2LSB
     elf[6] = 1; // EV_CURRENT
-    elf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
-    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
-    elf[60..62].copy_from_slice(&3u16.to_le_bytes());
-    elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+    // Phdr[0]: PT_LOAD
+    let p0 = 64usize;
+    elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+    // Phdr[1]: PT_DYNAMIC
+    let p1 = p0 + 56;
+    elf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+    elf[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+    elf[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+    elf[p1 + 32..p1 + 40].copy_from_slice(&(4 * 16u64).to_le_bytes());
+    elf[p1 + 40..p1 + 48].copy_from_slice(&(4 * 16u64).to_le_bytes());
 
     elf[str_off..str_off + strtab.len()].copy_from_slice(strtab);
-    elf[sym_off..sym_off + sym.len()].copy_from_slice(&sym);
 
-    // shdr[1]: STRTAB (type=3)
-    let sh1 = sh_off + 64;
-    elf[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes());
-    elf[sh1 + 24..sh1 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
-    elf[sh1 + 32..sh1 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+    // sym[1]: __vdso_gettimeofday (STB_GLOBAL|STT_FUNC = 0x12, st_shndx=1, st_value=0x1234)
+    let sym1 = sym_off + 24;
+    elf[sym1..sym1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[sym1 + 4] = 0x12;
+    elf[sym1 + 6..sym1 + 8].copy_from_slice(&1u16.to_le_bytes());
+    elf[sym1 + 8..sym1 + 16].copy_from_slice(&0x1234u64.to_le_bytes());
 
-    // shdr[2]: DYNSYM (type=11, link=1, entsize=24)
-    let sh2 = sh_off + 128;
-    elf[sh2 + 4..sh2 + 8].copy_from_slice(&11u32.to_le_bytes());
-    elf[sh2 + 24..sh2 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
-    elf[sh2 + 32..sh2 + 40].copy_from_slice(&(sym.len() as u64).to_le_bytes());
-    elf[sh2 + 40..sh2 + 44].copy_from_slice(&1u32.to_le_bytes());
-    elf[sh2 + 56..sh2 + 64].copy_from_slice(&24u64.to_le_bytes());
+    // DT_HASH: nbucket=1, nchain=2, bucket[0]=1
+    elf[hash_off..hash_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf[hash_off + 4..hash_off + 8].copy_from_slice(&2u32.to_le_bytes());
+    elf[hash_off + 8..hash_off + 12].copy_from_slice(&1u32.to_le_bytes());
+
+    // PT_DYNAMIC entries: DT_STRTAB (5), DT_SYMTAB (6), DT_HASH (4), DT_NULL (0)
+    for (idx, (tag, val)) in [
+        (5u64, str_off as u64),
+        (6u64, sym_off as u64),
+        (4u64, hash_off as u64),
+        (0u64, 0u64),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = dyn_off + idx * 16;
+        elf[off..off + 8].copy_from_slice(&tag.to_le_bytes());
+        elf[off + 8..off + 16].copy_from_slice(&val.to_le_bytes());
+    }
     elf
 }
 
