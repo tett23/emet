@@ -35,9 +35,9 @@ GHC 9.14.1 で確認した `base-4.22.0.0` の公開モジュールと、ブー�
 | `Data.Char`, `Data.String` | `Char`, `String` として採用 | Emet の `String` は `List Char` ではなく単一の Unicode スカラー値列（`text` 相当）とする |
 | （Emet 固有） | `Symbol` として維持 | Golem 版由来の一級記号型と `Symbol.name` をコア標準として引き継ぐ |
 | `Data.Int`, `Data.Word`, `Data.Bits`, `Data.Ratio` | `Int`, `Word`, `Bits`, `Ratio` として採用 | Emet の `Nat <: Int <: Rat` 任意精度階層との関係を整理する |
-| `Data.Semigroup`, `Data.Monoid`, `Data.Functor`, `Data.Foldable`, `Data.Traversable` | 同名または統合モジュールとして採用 | `Functor`, `Applicative`, `Monad` 等の高階カインド導入可否と接続する |
+| `Data.Semigroup`, `Data.Monoid`, `Data.Functor`, `Data.Foldable`, `Data.Traversable` | 同名または統合モジュールとして採用 | 高階カインド（HKT）を採用するため、エフェクト行の明示記法と合わせて導入する |
 | `containers` (`Data.Map`, `Data.Set`), `bytestring` | `Map`, `Set`, `Bytes` として標準同梱を検討 | バイナリ I/O や TLS 実装のために不変バイト列 `Bytes` が必要になる |
-| `Control.Concurrent`, `stm` | 将来的な並行モジュールとして設計 | マルチスレッド安全性の Lean 4 証明計画と連携する |
+| `Control.Concurrent`, `stm` | 将来的な並行モジュールとして設計 | マルチスレッド安全性の Lean 4 または TLA+ による証明計画と連携する |
 | `System.IO`, `System.Environment`, `System.Exit`, `System.Timeout`, `directory`, `filepath`, `process`, `time` | `File`, `Env`, `Exit`, `Timeout`, `Dir`, `Path`, `Process`, `Time` 等として採用 | `IO` 型と `unsafePerformIO` は廃止し、Koka 風エフェクト行と未処理ハンドラのコンパイル時検査で扱う |
 
 ### Haskell 仕様から Emet 仕様への調整点
@@ -46,7 +46,7 @@ Haskell の API をそのまま取り込む場合でも、Emet 固有の言語�
 
 1. **正格評価への適合**: Haskell は非正格評価を前提として無限リスト（`cycle`, `repeat`, 遅延 `foldr`）を多用するが、Emet は正格評価を基本とするため、有限リストや末尾再帰ベースの `foldl'` 主体で安全な関数群を設計する必要がある。
 2. **数値型クラスの再構成**: Emet は決定性のために浮動小数点数（`Float`, `Double`）を持たず、`Nat <: Int <: Rat` を持つ。したがって Haskell の `Floating` と `RealFloat` は省き、`Nat`, `Int`, `Rat` および固定幅整数（システム境界や暗号計算向けの `Word8` や `Word64` 等）に合う数値型クラス階層を定義する。
-3. **高階カインドとエフェクト行表記**: `Functor`, `Applicative`, `Monad`, `Foldable`, `Traversable` を導入するには型構築子変数 `f a` のような高階カインドが必要になる。これは現行 Emet の一階カインド前提（エフェクト変数 `e String` の省略記法）と構文が衝突するため、エフェクト行変数の明示記法（`<e>` 等）の採用と合わせて ADR で決める。また、`handle ... with { return x -> ... }` 構文の `return` と `Monad` のメソッド名 `return` が衝突するため、`handle` 節内の `return` を文脈キーワードにするか `Monad` では `pure` を用いて `return` を持たないかを ADR で定める。
+3. **高階カインド（HKT）の採用とエフェクト行表記**: 本言語では高階カインド（HKT）を採用するため、`Functor`、`Applicative`、`Monad`、`Foldable`、`Traversable` を導入する。型構築子変数 `f a` との衝突を避けるべく、エフェクト行変数は山括弧付き（`<e>` 等）の明示記法へ統一する方針とし、具体記法を ADR で決める。また、`handle ... with { return x -> ... }` 構文の `return` と `Monad` のメソッド名 `return` が衝突するため、`handle` 節内の `return` を文脈キーワードにするか `Monad` では `pure` を用いて `return` を持たないかを ADR で定める。
 4. **`IO` と `unsafePerformIO` の廃止および Algebraic Effect への統一**: Emet では Haskell の `IO` モナド（`System.IO` の `IO a`）および `unsafePerformIO`（`System.IO.Unsafe`）を廃止し、すべての外部作用を Algebraic Effect に寄せる。Golem 版の仕様と同様にエフェクトの型は関数シグネチャの矢印に明示的に現れ、かつ対応するハンドラが定義されていないエフェクトはコンパイル時エラーとして検出する。
 
 ## Go 標準ライブラリに基づく libc 非依存および OpenSSL 非依存の実装方針
@@ -88,7 +88,7 @@ Go の暗号スタックは外部の OpenSSL や BoringSSL の動的リンクに
 
 ## 今後 ADR で確定すべき論点
 
-1. **Haskell 標準ライブラリの初期収録範囲**: `Prelude`、`List`、`String`、`Symbol`、`Maybe`、`Either` に加え、`Map`、`Set`、`Bytes`、数値型クラス、および `Functor` / `Monad` 等のどこまでを第 1 段階で提供するか。
+1. **Haskell 標準ライブラリの初期導入と段階調整**: 基本的に Haskell 標準ライブラリ（`base` 等）をそのまま踏襲して取り込み、実際の利用を通じて収録範囲を調整する（`IO` および `unsafePerformIO` の廃止と浮動小数点数の除外は維持する）。
 2. **純粋標準モジュールと Algebraic Effect の統合設計**: `IO` モナドと `unsafePerformIO` を廃止した前提で、ホストエフェクト（`File`, `Net`, `Console` 等）の型体系、標準ハンドラ、およびハンドラ未定義時のコンパイル時エラー規則をどう定めるか。
 3. **システム境界のターゲット優先順位**: Linux（`x86_64` / `aarch64` 直接システムコール）、macOS（`libSystem` / `Security.framework`）、および WebAssembly（WASI）ごとの実装順序と `std` クレート分離構成。
 4. **暗号と TLS の外部テストハーネス導入**: Go 由来の単体テストベクタに加え、BoGo および `x509-limbo` の適合テストを CI のどの段階に組み込むか。

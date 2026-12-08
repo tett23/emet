@@ -19,23 +19,16 @@
 
 ### フロントエンドとパーサ
 
-- **`peg-hs` による CST と AST の JSON 取得**：CST（具象構文木）と AST（抽象構文木）の取得には `peg-hs` を用いる。`peg-hs` は現在 rc7 のリリース準備中であり（`tett23/peg-hs ADR 0105`、`accepted-pending`）、リリース後に `peg-hs` から CST と AST を JSON として取得して Rust 側のフロントエンドへ接続する。
+- **`peg-hs` による AST と CST の JSON 取得**：CST（具象構文木）と AST（抽象構文木）の取得には `peg-hs` を用いる。`peg-hs` は現在 rc7 のリリース準備中であり（`tett23/peg-hs ADR 0105`、`accepted-pending`）、リリース後はまず `peg-hs` が出力する AST JSON をフロントエンド入力として接続し、CST JSON は整形やエディタ支援へ順次活用する。
 
-### コア言語と CLI
+### コア言語、評価器、標準ライブラリ、および CLI
 
-- **言語仕様の確定と実装**：[Emet 言語仕様の提案](research/language-specification-proposal.md) および [標準ライブラリの仕様調査](research/standard-library-specification.md) をもとに、字句および改行区切り構文、型システム（`Nat <: Int <: Rat`、型クラス、段階的な依存型と精製型）、Koka 風エフェクト行と Algebraic Effect、評価器、および Haskell 準拠の標準ライブラリを ADR ごとに定めて実装する。
+- **木構造評価器と言語核の実装**：[Emet 言語仕様の提案](research/language-specification-proposal.md) をもとに、初期実行系として Rust 製の木構造評価器を先に実装し、字句および改行区切り構文、高階カインド（HKT）を採用した型システム（`Nat <: Int <: Rat`、型クラス、段階的な依存型と精製型）、および `IO` と `unsafePerformIO` を廃した Koka 風 Algebraic Effect（未処理エフェクトのコンパイル時エラー検査を含む）を ADR ごとに定めて実装する。
+- **Haskell 準拠の標準ライブラリの実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、基本的には Haskell 標準ライブラリを踏襲して取り込み、使いながら収録範囲を調整する。
 - **libc 非依存および OpenSSL 非依存のランタイム基盤の実装**：[標準ライブラリの仕様調査](research/standard-library-specification.md) に基づき、Go 標準ライブラリのコードとテストを手本として、システムコール直叩きの OS 境界、pure Rust の DNS リゾルバ、暗号プリミティブ、TLS、および X.509 検証を ADR ごとに実装する。
-- **`emet` CLI ツールチェーンの実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、および `emet help` を含む CLI を実装する。
+- **`emet` CLI と `emet.toml` の実装**：[emet CLI 仕様の提案](research/cli-specification-proposal.md) をもとに、プロジェクト設定ファイル `emet.toml` を導入し、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet repl`、`emet lint`、`emet fmt`、`emet lsp`、および `emet help` を実装する。
 
-### 形式検証（Lean 4）
+### 形式検証（Lean 4 および TLA+）
 
 - **Lean によるコンパイラ停止性の証明**：コンパイラおよびその変換と最適化パスが、有限の入力に対して無限ループせず必ず停止することを Lean 4 で証明する。
-- **Lean によるマルチスレッドでの動作保証の証明**：コンパイラ、生成コード、およびランタイムにおけるマルチスレッド動作が、データ競合や非決定性を起こさず安全に振る舞うことを Lean 4 で証明する。
-
-## 未決事項
-
-- **エフェクト行変数の記法と高階カインドの扱い**：一階カインドにとどめて `e String` の省略記法を維持するか、`<e>` などの明示記法に統一して高階カインド型クラスを許すかが決まっていない（[Emet 言語仕様の提案](research/language-specification-proposal.md#今後-adr-で確定すべき論点)）。
-- **コンパイル基盤と実行方式の選択**：初期段階から `tett23/mimoid` の `mCore` と `mSSA` および `emetc` を主経路とするか、参照用の木構造評価器を先に置くかが決まっていない（[Emet 言語仕様の提案](research/language-specification-proposal.md#今後-adr-で確定すべき論点)）。
-- **`peg-hs` の CST と AST の JSON 利用形態**：`peg-hs` rc7 が自動生成する AST JSON をそのままフロントエンド入力にするか、アクション JSON 出力または CST からの独自変換を併用するかが決まっていない（[Emet 言語仕様の提案](research/language-specification-proposal.md#今後-adr-で確定すべき論点)）。
-- **標準ライブラリの収録範囲とエフェクト統合方針**：`IO` と `unsafePerformIO` を廃止して Algebraic Effect（未処理エフェクトのコンパイル時エラー検査を含む）へ統一したうえで、Haskell `base` のどのモジュールと型クラスを初期収録するかが決まっていない（[標準ライブラリの仕様調査](research/standard-library-specification.md#今後-adr-で確定すべき論点)）。
-- **プロジェクト設定ファイルと CLI 引数解析方針**：単一ファイルと相対 `import` のみから始めるか、`emet.toml` 相当の設定を導入するか、また CLI 引数パーサの外部クレート利用方針が決まっていない（[emet CLI 仕様の提案](research/cli-specification-proposal.md#今後-adr-で確定すべき論点)）。
+- **TLA+ または Lean 4 によるマルチスレッドでの動作保証の証明**：コンパイラ、生成コード、およびランタイムにおけるマルチスレッド動作が、データ競合や非決定性を起こさず安全に振る舞うことを、TLA+ または Lean 4 のうち都合のよい手法で証明する。

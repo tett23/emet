@@ -55,7 +55,7 @@ emet [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS] [ARGS]
 emet build <INPUT.emet> [-o <OUTPUT>] [--target <TRIPLE>] [--release | --no-opt] [--no-tail-call] [--wasm-compiler] [--emetc <PATH>] [--dump-mcore] [--dump-mssa] [--stats] [--format human|json]
 ```
 
-- **入力と出力**: `<INPUT.emet>` を必須とする（将来 `emet.toml` のようなマニフェストを導入した際は引数省略時にマニフェストから解決する）。`-o <OUTPUT>` を省略した場合の既定出力先は、入力ファイルと同じ場所の `<入力ベース名>.<拡張子>`（Wasm ターゲットでは `.wasm`、ネイティブオブジェクトでは `.o`）とするか、`Cargo` にならい `target/<triple>/` 配下に集約するかを ADR で確定する。
+- **入力と出力**: プロジェクト設定ファイル `emet.toml` を導入する方針とし、引数省略時は `emet.toml` からエントリポイントを解決し、単一ファイル指定時は `<INPUT.emet>` を直接入力とする。`-o <OUTPUT>` を省略した場合の既定出力先は、入力ファイルと同じ場所の `<入力ベース名>.<拡張子>`（Wasm ターゲットでは `.wasm`、ネイティブオブジェクトでは `.o`）とするか、`Cargo` にならい `target/<triple>/` 配下に集約するかを ADR で確定する。
 - **`emetc` の解決順**: `--emetc <PATH>` オプション、環境変数 `EMETC`、`PATH` 上の `emetc` の順に探索し、見つからない場合は必要な導入手順を示して終了コード `2` で停止する。
 - **`emetc` への引き渡し**: `tett23/mimoid` の `emetc` 仕様（`emetc <input.emet> -o <output> [--wasm-compiler] [mimoid flags...]`、PoC スクリプト上は `.wasm` を想定し、`mimoid compile` 自体は `--target` に応じた `.wasm` または `.o` を生成する）に従い、引数を転送する。
   - `--target <TRIPLE>`: `mimoid` が扱う 7 つの第 1 級ターゲット（`wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`, `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`）を指定する。
@@ -146,6 +146,6 @@ Rust ツールチェーン（`rustc` と `cargo`）の親しみやすさと、`t
 CLI を実装へ移す前に、次の点を ADR で決定する必要がある。
 
 1. **CLI 引数パーサと外部依存方針**: 手書きの軽量引数パーサを採るか（外部クレート依存ゼロの `mimoid` 方針に合わせる）、`lexopt` / `clap` 等を採用するか。
-2. **プロジェクト設定ファイル（`emet.toml`）の要否と導入時期**: 当面は単一ファイルおよび相対 `import` 指定のみを受け付けるか、最初から `Cargo.toml` 相当の `emet.toml` を定義するか。
-3. **`build` と `emetc` 連携の実行モデル**: 外部コマンド `emetc`（およびスタンドアロンパーサ `emet-parse` や `peg-hs`）の呼び出しを正式仕様とする範囲と、将来 Rust 製の内蔵フロントエンドおよびバックエンドへ統合する際の移行契約。
+2. **`emet.toml` のスキーマ設計**: 導入が決まったプロジェクト設定ファイル `emet.toml` の必須キー（パッケージ名、バージョン、エントリポイント、ターゲット既定値など）をどう定義するか。
+3. **木構造評価器から `emetc` 連携への段階接続**: 初期の木構造評価器先行段階における CLI 実行経路（`repl`, `lint`, `fmt`, `lsp` と `peg-hs` rc7 の AST JSON 入力）から、`emetc` 連携および将来の Rust 内蔵バックエンドへ統合する際の契約をどう定めるか。
 4. **診断の JSON スキーマ**: `golem` の診断 JSON スキーマと揃えるか、`rustc --message-format=json` に近い形式にするか。
