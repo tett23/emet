@@ -1,6 +1,6 @@
 # ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md"],"kind":"supplement","note":"entry パス封じ込めと TomlParser 再帰深度上限を追加"}]
 
 ## 文脈
 

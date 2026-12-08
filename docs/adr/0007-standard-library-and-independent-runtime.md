@@ -1,6 +1,6 @@
 # ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0010-linux-syscall-vdso-and-macos-trust.md","docs/adr/0011-dns-resolver-dos-and-spoofing-hardening.md","docs/adr/0012-constant-time-crypto-and-kat-vectors.md","docs/adr/0013-tls-x509-security-fixes-and-corpus-verification.md"],"kind":"supplement","note":"監査で検出された OS、DNS、暗号、TLS、および X.509 の修正と形式検証を追加"}]
 
 ## 文脈
 

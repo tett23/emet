@@ -1,6 +1,6 @@
 # ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md","docs/adr/0015-ci-formal-verification-and-nightly-issues.md"],"kind":"supplement","note":"CIツールチェーン固定とPRおよび夜間形式検証自動化を追加"}]
 
 ## 文脈
 
