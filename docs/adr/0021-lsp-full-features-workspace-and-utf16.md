@@ -1,6 +1,6 @@
 # ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

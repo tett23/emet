@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
-use crate::module::{ModuleId, ProjectResolution, resolve_project_from_dir};
+use crate::module::{
+    ModuleId, ProjectResolution, resolve_project_from_dir, resolve_project_from_dir_with_overlay,
+};
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
 use crate::syntax::{
@@ -854,11 +856,65 @@ struct InstanceInfo {
     span: ByteRange,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TypeCheckArtifacts {
     pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
     pub fn_param_refinements: BTreeMap<String, Vec<Pred>>,
     pub repl_expr_type: Option<String>,
+    pub top_level_schemes: BTreeMap<String, Scheme>,
+    pub local_types: BTreeMap<ByteRange, (String, Ty)>,
+}
+
+/// Formats a [`Ty`] concisely for LSP hover and signature display.
+#[must_use]
+pub fn format_ty_for_hover(ty: &Ty) -> String {
+    match ty {
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => {
+            let ret_s = format_ty_for_hover(ret);
+            let lhs = if let Some(name) = param_name {
+                format!("({name} :: {param})")
+            } else {
+                format!("{param}")
+            };
+            if effect.is_pure() {
+                format!("{lhs} -> {ret_s}")
+            } else {
+                format!("{lhs} -> {effect} {ret_s}")
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Formats a [`Scheme`] concisely for LSP hover display.
+#[must_use]
+pub fn format_scheme_for_hover(scheme: &Scheme) -> String {
+    let body = format_ty_for_hover(&scheme.ty);
+    if scheme.constraints.is_empty() {
+        return body;
+    }
+    let cs: Vec<String> = scheme
+        .constraints
+        .iter()
+        .map(|c| {
+            let args: Vec<String> = c.args.iter().map(ToString::to_string).collect();
+            if args.is_empty() {
+                c.class_name.clone()
+            } else {
+                format!("{} {}", c.class_name, args.join(" "))
+            }
+        })
+        .collect();
+    if cs.len() == 1 {
+        format!("{} => {body}", cs[0])
+    } else {
+        format!("({}) => {body}", cs.join(", "))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2447,6 +2503,7 @@ struct TypeEngine<'a> {
     pending_indices: Vec<PendingIndexObligation>,
     numeric_metas: BTreeSet<usize>,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
+    recorded_local_tys: Vec<(ByteRange, String, Ty)>,
     resume_ty: Option<Ty>,
 }
 
@@ -2464,6 +2521,7 @@ impl<'a> TypeEngine<'a> {
             pending_indices: Vec::new(),
             numeric_metas: BTreeSet::new(),
             case_scrutinees: BTreeMap::new(),
+            recorded_local_tys: Vec::new(),
             resume_ty: None,
         }
     }
@@ -4637,11 +4695,14 @@ impl<'a> TypeEngine<'a> {
             }
             Pattern::Var(name) => {
                 self.add_value_type_assumptions(Some(name), &exp, assumptions);
+                let bound_ty = exp.unlazy().clone();
+                self.recorded_local_tys
+                    .push((span, name.clone(), bound_ty.clone()));
                 scope.insert(
                     name.clone(),
                     Scheme {
                         constraints: Vec::new(),
-                        ty: exp.unlazy().clone(),
+                        ty: bound_ty,
                     },
                 );
                 true
@@ -5771,19 +5832,32 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
 
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
+    let _ = check_module_with_artifacts(file, source, module, bag);
+}
+
+/// Runs full ADR 0001 + ADR 0003 static checking on a single module and returns collected
+/// type-checking artifacts (inferred top-level signatures and span-indexed local types).
+pub fn check_module_with_artifacts(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+) -> TypeCheckArtifacts {
     let mut env = TypeEnv::new(None);
     let artifacts = check_module_with_env(file, source, module, &mut env, bag);
     let ctx = PatternCheckContext {
-        case_scrutinee_types: artifacts.case_scrutinee_types,
-        fn_param_refinements: artifacts.fn_param_refinements,
+        case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
+        fn_param_refinements: artifacts.fn_param_refinements.clone(),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
+    artifacts
 }
 
 /// Output of resolving and checking all modules in an `emet.toml` project.
 pub(crate) struct ProjectCheckOutput {
     pub resolution: ProjectResolution,
     pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
+    pub artifacts: BTreeMap<ModuleId, TypeCheckArtifacts>,
     pub bag: DiagnosticBag,
 }
 
@@ -5797,13 +5871,28 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
 /// Resolves and typechecks all modules in an `emet.toml` project directory, returning
 /// both the diagnostic bag and the parsed module map for downstream lint/analysis passes.
 pub(crate) fn check_project_modules(dir: &Path) -> ProjectCheckOutput {
-    let res = resolve_project_from_dir(dir);
+    check_project_modules_with_overlay(dir, &BTreeMap::new())
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project directory using dirty
+/// in-memory `overlay` buffers in preference to disk files.
+pub(crate) fn check_project_modules_with_overlay(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> ProjectCheckOutput {
+    let res = if overlay.is_empty() {
+        resolve_project_from_dir(dir)
+    } else {
+        resolve_project_from_dir_with_overlay(dir, overlay)
+    };
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
+    let mut artifacts_map: BTreeMap<ModuleId, TypeCheckArtifacts> = BTreeMap::new();
     let Some(order) = res.topological_order.clone() else {
         return ProjectCheckOutput {
             resolution: res,
             parsed,
+            artifacts: artifacts_map,
             bag,
         };
     };
@@ -5867,16 +5956,18 @@ pub(crate) fn check_project_modules(dir: &Path) -> ProjectCheckOutput {
         }
         let artifacts = check_module_with_env(file_label, src, module, &mut env, &mut bag);
         let ctx = PatternCheckContext {
-            case_scrutinee_types: artifacts.case_scrutinee_types,
-            fn_param_refinements: artifacts.fn_param_refinements,
+            case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
+            fn_param_refinements: artifacts.fn_param_refinements.clone(),
         };
         check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag);
+        artifacts_map.insert(mod_id.clone(), artifacts);
         mod_envs.insert(mod_id.clone(), env);
     }
 
     ProjectCheckOutput {
         resolution: res,
         parsed,
+        artifacts: artifacts_map,
         bag,
     }
 }
@@ -6624,6 +6715,14 @@ fn check_module_with_env_repl(
     let mut all_case_scrutinees = BTreeMap::new();
     let mut fn_param_refinements: BTreeMap<String, Vec<Pred>> = BTreeMap::new();
     let mut repl_expr_type: Option<String> = None;
+    let mut top_level_schemes: BTreeMap<String, Scheme> = BTreeMap::new();
+    let mut local_types: BTreeMap<ByteRange, (String, Ty)> = BTreeMap::new();
+
+    for name in top_sig_exprs.keys() {
+        if let Some(sc) = env.top_sigs.get(name) {
+            top_level_schemes.insert(name.clone(), sc.clone());
+        }
+    }
 
     // 6. Type-check instance method implementations
     for (cinfo, param_map, inst_constraints, methods) in instance_items {
@@ -6640,9 +6739,9 @@ fn check_module_with_env_repl(
                     constraints: inst_constraints.clone(),
                     ty: subst_ty(mty, &param_map),
                 };
-                let (cases, _) =
-                    check_fun_group(file, source, &group, Some(&inst_scheme), env, bag);
-                all_case_scrutinees.extend(cases);
+                let fun_out = check_fun_group(file, source, &group, Some(&inst_scheme), env, bag);
+                all_case_scrutinees.extend(fun_out.case_scrutinees);
+                local_types.extend(fun_out.local_types);
             }
         }
     }
@@ -6742,7 +6841,7 @@ fn check_module_with_env_repl(
                     None
                 };
 
-                let (cases, param_preds, inferred_ret) = check_fun_group_with_ambient(
+                let fun_out = check_fun_group_with_ambient(
                     file,
                     source,
                     &group,
@@ -6752,11 +6851,17 @@ fn check_module_with_env_repl(
                     ambient_override,
                 );
                 if is_repl_wrapper {
-                    repl_expr_type = inferred_ret;
+                    repl_expr_type = fun_out.inferred_ret;
                 }
-                all_case_scrutinees.extend(cases);
-                if !param_preds.is_empty() {
-                    fn_param_refinements.insert(fn_name, param_preds);
+                all_case_scrutinees.extend(fun_out.case_scrutinees);
+                local_types.extend(fun_out.local_types);
+                if let Some(inferred_sc) = fun_out.inferred_scheme {
+                    top_level_schemes
+                        .entry(fn_name.clone())
+                        .or_insert(inferred_sc);
+                }
+                if !fun_out.param_preds.is_empty() {
+                    fn_param_refinements.insert(fn_name, fun_out.param_preds);
                 }
                 idx = scan;
             }
@@ -6803,7 +6908,40 @@ fn check_module_with_env_repl(
         case_scrutinee_types: all_case_scrutinees,
         fn_param_refinements,
         repl_expr_type,
+        top_level_schemes,
+        local_types,
     }
+}
+
+struct FunGroupCheckOutput {
+    case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
+    param_preds: Vec<Pred>,
+    local_types: BTreeMap<ByteRange, (String, Ty)>,
+    inferred_scheme: Option<Scheme>,
+    inferred_ret: Option<String>,
+}
+
+fn normalize_display_ty(engine: &TypeEngine<'_>, ty: &Ty) -> Ty {
+    let resolved = engine.resolve(ty);
+    let mut metas = BTreeSet::new();
+    let mut row_metas = BTreeSet::new();
+    engine.collect_metas(&resolved, &mut metas);
+    engine.collect_all_row_meta_ids(&resolved, &mut row_metas);
+    let mut map = BTreeMap::new();
+    for (idx, id) in metas.into_iter().enumerate() {
+        let letter = char::from(b'a' + u8::try_from(idx % 26).unwrap_or(0));
+        let vname = if idx < 26 {
+            letter.to_string()
+        } else {
+            format!("{letter}{}", idx / 26)
+        };
+        map.insert(id, Ty::Var(vname));
+    }
+    let mut row_map = BTreeMap::new();
+    for id in row_metas {
+        row_map.insert(id, RowTail::Closed);
+    }
+    replace_metas_with_vars_and_rows(&resolved, &map, &row_map)
 }
 
 fn check_fun_group(
@@ -6813,9 +6951,8 @@ fn check_fun_group(
     sig: Option<&Scheme>,
     env: &TypeEnv,
     bag: &mut DiagnosticBag,
-) -> (BTreeMap<ByteRange, TypeExpr>, Vec<Pred>) {
-    let (cases, preds, _) = check_fun_group_with_ambient(file, source, group, sig, env, bag, None);
-    (cases, preds)
+) -> FunGroupCheckOutput {
+    check_fun_group_with_ambient(file, source, group, sig, env, bag, None)
 }
 
 fn check_fun_group_with_ambient(
@@ -6826,7 +6963,7 @@ fn check_fun_group_with_ambient(
     env: &TypeEnv,
     bag: &mut DiagnosticBag,
     ambient_override: Option<EffRow>,
-) -> (BTreeMap<ByteRange, TypeExpr>, Vec<Pred>, Option<String>) {
+) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
     let mut base_scope = env.builtin_sigs.clone();
     for (k, v) in &env.top_sigs {
@@ -6845,6 +6982,7 @@ fn check_fun_group_with_ambient(
     let mut where_sigs: BTreeMap<String, Scheme> = BTreeMap::new();
     let mut where_sig_exprs: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut where_zero_arg_spans: BTreeMap<String, ByteRange> = BTreeMap::new();
+    let mut where_item_spans: Vec<(String, ByteRange)> = Vec::new();
     let mut where_eqs: Vec<(&FunEq, ByteRange)> = Vec::new();
     let mut kc = KindChecker::new();
 
@@ -6862,6 +7000,7 @@ fn check_fun_group_with_ambient(
                         where_sigs.insert(name.clone(), sc.clone());
                         where_sig_exprs.insert(name.clone(), ty.node.clone());
                         base_scope.insert(name.clone(), sc);
+                        where_item_spans.push((name.clone(), item.span));
                     }
                     WhereItem::Eq(weq) => {
                         if weq.params.is_empty() {
@@ -6869,6 +7008,7 @@ fn check_fun_group_with_ambient(
                                 .entry(weq.name.clone())
                                 .or_insert(item.span);
                         }
+                        where_item_spans.push((weq.name.clone(), item.span));
                         where_eqs.push((weq, item.span));
                     }
                 }
@@ -7006,9 +7146,18 @@ fn check_fun_group_with_ambient(
         }
     }
 
+    for (wname, wspan) in where_item_spans {
+        if let Some(sc) = base_scope.get(&wname) {
+            engine
+                .recorded_local_tys
+                .push((wspan, wname, sc.ty.clone()));
+        }
+    }
+
     // 2. Check each top-level equation in the group
     let mut referenced_vars: BTreeSet<String> = where_refs_in_where;
     let mut last_body_ty: Option<Ty> = None;
+    let mut inferred_top_fn_ty: Option<Ty> = None;
     for (eq, span) in group {
         let mut eq_scope = base_scope.clone();
         let mut eq_assumptions = Vec::new();
@@ -7018,8 +7167,9 @@ fn check_fun_group_with_ambient(
             let (ps, eff, r) = split_ty_fun_params_with_eff(&rigid_sig_ty, eq.params.len());
             (ps, eff, Some(r))
         } else {
+            let ps: Vec<Ty> = (0..eq.params.len()).map(|_| engine.fresh_meta()).collect();
             (
-                Vec::new(),
+                ps,
                 ambient_override.clone().unwrap_or_else(EffRow::pure),
                 None,
             )
@@ -7064,7 +7214,7 @@ fn check_fun_group_with_ambient(
             subst_skolem(&r_sub, &eq_eqs)
         });
 
-        let inferred_body_ty = engine.check_eq_body(
+        let body_ty = engine.check_eq_body(
             &eq.body,
             *span,
             adjusted_ret.as_ref(),
@@ -7074,12 +7224,51 @@ fn check_fun_group_with_ambient(
             &mut referenced_vars,
             &body_ambient,
         );
-        last_body_ty = inferred_body_ty;
+        last_body_ty = body_ty.clone();
+        if sig.is_none()
+            && let Some(bt) = body_ty
+        {
+            let mut fn_ty = if param_tys.is_empty() {
+                bt
+            } else {
+                let mut acc = bt;
+                for p in param_tys.iter().rev() {
+                    acc = Ty::Fun {
+                        param_name: None,
+                        param: Box::new(engine.resolve(p)),
+                        effect: EffRow::pure(),
+                        ret: Box::new(acc),
+                    };
+                }
+                acc
+            };
+            if let Some(prev) = inferred_top_fn_ty {
+                let _ = engine.unify_sub(&fn_ty, &prev, &eq_assumptions, &eq_eqs);
+                fn_ty = engine.resolve(&prev);
+            }
+            inferred_top_fn_ty = Some(fn_ty);
+        }
     }
 
     // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
     engine.resolve_pending_indices();
     engine.resolve_class_constraints(&assumed_classes);
+
+    let recorded = std::mem::take(&mut engine.recorded_local_tys);
+    let mut local_types = BTreeMap::new();
+    for (span, name, raw_ty) in recorded {
+        let normalized = normalize_display_ty(&engine, &raw_ty);
+        local_types.insert(span, (name, normalized));
+    }
+
+    let inferred_scheme = if sig.is_none() {
+        inferred_top_fn_ty.map(|raw_fn| Scheme {
+            constraints: Vec::new(),
+            ty: normalize_display_ty(&engine, &raw_fn),
+        })
+    } else {
+        None
+    };
 
     // 4. Notice for unused 0-arg `where` bindings (E02109)
     for (wname, wspan) in where_zero_arg_spans {
@@ -7093,7 +7282,13 @@ fn check_fun_group_with_ambient(
     }
 
     let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
-    (engine.case_scrutinees, sig_param_preds, resolved_ret_str)
+    FunGroupCheckOutput {
+        case_scrutinees: engine.case_scrutinees,
+        param_preds: sig_param_preds,
+        local_types,
+        inferred_scheme,
+        inferred_ret: resolved_ret_str,
+    }
 }
 
 fn extract_field_chain_ty<'a>(

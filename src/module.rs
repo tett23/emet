@@ -596,6 +596,7 @@ pub struct ProjectResolution {
     pub diagnostics: DiagnosticBag,
     pub sources: SourceMap,
     pub module_files: BTreeMap<ModuleId, String>,
+    pub module_paths: BTreeMap<ModuleId, PathBuf>,
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
@@ -620,6 +621,7 @@ impl Default for ProjectResolution {
             diagnostics: DiagnosticBag::new(),
             sources: SourceMap::new(),
             module_files: BTreeMap::new(),
+            module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
         }
     }
@@ -632,6 +634,15 @@ impl Default for ProjectResolution {
 /// cycles (`E03001`), and verifies `pub` visibility rules (`E03002`).
 #[must_use]
 pub fn resolve_project_from_dir(start_dir: &Path) -> ProjectResolution {
+    resolve_project_from_dir_with_overlay(start_dir, &BTreeMap::new())
+}
+
+/// Resolves an Emet package merging unsaved/dirty `overlay` file contents over disk files.
+#[must_use]
+pub fn resolve_project_from_dir_with_overlay(
+    start_dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> ProjectResolution {
     let mut res = ProjectResolution::default();
 
     let manifest_root = match find_manifest_root(start_dir) {
@@ -652,7 +663,7 @@ pub fn resolve_project_from_dir(start_dir: &Path) -> ProjectResolution {
     };
     res.manifest = manifest.clone();
 
-    let mut loader = ProjectLoader::new(manifest_root, manifest);
+    let mut loader = ProjectLoader::new(manifest_root, manifest, overlay);
     loader.resolve(&mut res);
     res
 }
@@ -685,16 +696,22 @@ struct ResolvedCtor {
 
 struct ProjectLoader {
     packages: BTreeMap<PackageOrigin, PackageData>,
+    overlay: BTreeMap<PathBuf, String>,
     bag: DiagnosticBag,
     sources: SourceMap,
     graph: ModuleGraph,
     checked_ambiguous: BTreeSet<(PackageOrigin, Vec<String>)>,
     module_files: BTreeMap<ModuleId, String>,
+    module_paths: BTreeMap<ModuleId, PathBuf>,
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
 impl ProjectLoader {
-    fn new(root_dir: PathBuf, root_manifest: EmetManifest) -> Self {
+    fn new(
+        root_dir: PathBuf,
+        root_manifest: EmetManifest,
+        raw_overlay: &BTreeMap<PathBuf, String>,
+    ) -> Self {
         let mut packages = BTreeMap::new();
         let mut bag = DiagnosticBag::new();
         let entry_file = match root_manifest.resolve_entry_file(&root_dir) {
@@ -724,13 +741,20 @@ impl ProjectLoader {
             },
         );
 
+        let mut overlay = BTreeMap::new();
+        for (p, text) in raw_overlay {
+            overlay.insert(normalize_overlay_path(p), text.clone());
+        }
+
         Self {
             packages,
+            overlay,
             bag,
             sources: SourceMap::new(),
             graph: ModuleGraph::new(),
             checked_ambiguous: BTreeSet::new(),
             module_files: BTreeMap::new(),
+            module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
         }
     }
@@ -753,6 +777,7 @@ impl ProjectLoader {
         out.diagnostics.extend_bag(std::mem::take(&mut self.bag));
         out.sources = std::mem::take(&mut self.sources);
         out.module_files = std::mem::take(&mut self.module_files);
+        out.module_paths = std::mem::take(&mut self.module_paths);
         out.module_imports = std::mem::take(&mut self.module_imports);
     }
 
@@ -824,7 +849,7 @@ impl ProjectLoader {
         let src_dir = pkg.src_dir.clone();
         let diag_prefix = pkg.diag_prefix.clone();
 
-        if !entry_file.is_file() {
+        if !self.path_available(&entry_file) {
             let rel = display_relative_path(&root_dir, &entry_file, &diag_prefix);
             self.bag.push(Diagnostic::error(
                 CODE_UNRESOLVED_MODULE,
@@ -842,12 +867,30 @@ impl ProjectLoader {
         if src_dir != root_dir {
             let mut found_files = Vec::new();
             collect_emet_files(&src_dir, &mut found_files);
+            let canon_src = normalize_overlay_path(&src_dir);
+            let canon_entry = normalize_overlay_path(&entry_file);
+            for overlay_path in self.overlay.keys() {
+                if overlay_path.starts_with(&canon_src)
+                    && overlay_path.extension().and_then(|s| s.to_str()) == Some("emet")
+                    && overlay_path != &canon_entry
+                    && !found_files
+                        .iter()
+                        .any(|f| normalize_overlay_path(f) == *overlay_path)
+                {
+                    found_files.push(overlay_path.clone());
+                }
+            }
             found_files.sort();
             for file in found_files {
-                if file == entry_file {
+                if normalize_overlay_path(&file) == canon_entry {
                     continue;
                 }
-                if let Some(mod_id) = module_id_from_file(origin, &src_dir, &file) {
+                let base_src = if file.starts_with(&canon_src) {
+                    &canon_src
+                } else {
+                    &src_dir
+                };
+                if let Some(mod_id) = module_id_from_file(origin, base_src, &file) {
                     if let Some(pkg_ref) = self.packages.get(origin)
                         && pkg_ref.modules.contains_key(&mod_id)
                     {
@@ -867,26 +910,41 @@ impl ProjectLoader {
         }
     }
 
+    fn path_available(&self, path: &Path) -> bool {
+        path.is_file() || self.overlay.contains_key(&normalize_overlay_path(path))
+    }
+
     fn load_module_file(&mut self, origin: &PackageOrigin, id: ModuleId, path: &Path) {
         let Some(pkg) = self.packages.get(origin) else {
             return;
         };
-        let rel_path = display_relative_path(&pkg.root_dir, path, &pkg.diag_prefix);
-        let source = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.bag.push(Diagnostic::error(
-                    CODE_UNRESOLVED_MODULE,
-                    Span::new(rel_path, 1, 1, ByteRange::new(0, 0)),
-                    format!("failed to read module `{id}`: {err}"),
-                ));
-                return;
+        let norm_path = normalize_overlay_path(path);
+        let rel_base = if path.starts_with(&pkg.root_dir) {
+            pkg.root_dir.clone()
+        } else {
+            normalize_overlay_path(&pkg.root_dir)
+        };
+        let rel_path = display_relative_path(&rel_base, path, &pkg.diag_prefix);
+        let source = if let Some(dirty) = self.overlay.get(&norm_path) {
+            dirty.clone()
+        } else {
+            match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) => {
+                    self.bag.push(Diagnostic::error(
+                        CODE_UNRESOLVED_MODULE,
+                        Span::new(rel_path, 1, 1, ByteRange::new(0, 0)),
+                        format!("failed to read module `{id}`: {err}"),
+                    ));
+                    return;
+                }
             }
         };
 
         self.sources.insert(rel_path.clone(), source.clone());
         let unit = parse_module_unit(id.clone(), &rel_path, &source, &mut self.bag);
         self.module_files.insert(id.clone(), rel_path);
+        self.module_paths.insert(id.clone(), norm_path);
         self.module_imports.insert(id.clone(), unit.imports.clone());
         self.graph.add_module(id.clone());
         if let Some(pkg_mut) = self.packages.get_mut(origin) {
@@ -1070,7 +1128,7 @@ impl ProjectLoader {
         };
         if id.segments.is_empty() {
             return match &pkg.entry_file {
-                Some(entry) if entry.is_file() => Ok(Some(entry.clone())),
+                Some(entry) if self.path_available(entry) => Ok(Some(entry.clone())),
                 _ => Ok(None),
             };
         }
@@ -1083,8 +1141,8 @@ impl ProjectLoader {
         let direct_file = dir.join(format!("{leaf}.emet"));
         let mod_file = dir.join(leaf).join("mod.emet");
 
-        let direct_exists = direct_file.is_file();
-        let mod_exists = mod_file.is_file();
+        let direct_exists = self.path_available(&direct_file);
+        let mod_exists = self.path_available(&mod_file);
         if direct_exists && mod_exists {
             self.checked_ambiguous
                 .insert((origin.clone(), id.segments.clone()));
@@ -1585,6 +1643,18 @@ impl ProjectLoader {
             );
         }
     }
+}
+
+pub(crate) fn normalize_overlay_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
 }
 
 fn display_relative_path(root: &Path, full: &Path, prefix: &str) -> String {

@@ -19,13 +19,16 @@ use crate::diagnostic::{
 };
 use crate::fmt::discover_emet_files;
 use crate::manifest::find_manifest_root;
-use crate::module::{ModuleId, PackageOrigin};
+use crate::module::{ModuleId, PackageOrigin, ProjectResolution};
 use crate::scope::{
     ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, resolve_module_scope,
     resolve_module_scope_with_deps,
 };
 use crate::syntax::{Module, parse_module};
-use crate::typesys::{check_project_modules, test_tree_binding_names};
+use crate::typesys::{
+    TypeCheckArtifacts, check_module_with_artifacts, check_project_modules_with_overlay,
+    test_tree_binding_names,
+};
 
 pub const LINT_HELP: &str = "\
 Run static lint checks on Emet source files
@@ -84,11 +87,29 @@ pub fn lint_project_dir(dir: &Path) -> DiagnosticBag {
     lint_project_with_sources(dir).0
 }
 
+pub(crate) struct WorkspaceLintAnalysis {
+    pub resolution: ProjectResolution,
+    pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
+    pub artifacts: BTreeMap<ModuleId, TypeCheckArtifacts>,
+    pub scopes: BTreeMap<ModuleId, ScopeIndex>,
+    pub exports: BTreeMap<ModuleId, ExportedModuleSymbols>,
+    pub bag: DiagnosticBag,
+}
+
 fn lint_project_with_sources(dir: &Path) -> (DiagnosticBag, SourceMap) {
-    let checked = check_project_modules(dir);
+    let analysis = lint_project_with_overlay(dir, &BTreeMap::new());
+    (analysis.bag, analysis.resolution.sources)
+}
+
+pub(crate) fn lint_project_with_overlay(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> WorkspaceLintAnalysis {
+    let checked = check_project_modules_with_overlay(dir, overlay);
     let mut bag = checked.bag;
     let res = checked.resolution;
     let mut parsed = checked.parsed;
+    let mut artifacts = checked.artifacts;
     let declared_deps: BTreeSet<String> = res.manifest.dependencies.keys().cloned().collect();
 
     // Even when a cycle or unresolved module prevented full topological checking,
@@ -105,13 +126,23 @@ fn lint_project_with_sources(dir: &Path) -> (DiagnosticBag, SourceMap) {
             let parsed_mod = parse_module(file_label, src, &mut parse_bag);
             bag.extend_bag(parse_bag);
             if let Some(m) = parsed_mod {
-                check_module(file_label, src, &m, &mut bag);
+                let art = check_module_with_artifacts(file_label, src, &m, &mut bag);
+                artifacts.insert(mod_id.clone(), art);
                 parsed.insert(mod_id.clone(), (file_label.clone(), src.to_owned(), m));
             }
         }
     }
 
     let mut resolved_scopes: Vec<(ModuleId, String, String, Module, ScopeIndex)> = Vec::new();
+    let mut scopes_map = BTreeMap::new();
+    let mut exports_map = BTreeMap::new();
+    for (mod_id, (_, _, dep_mod)) in &parsed {
+        exports_map.insert(
+            mod_id.clone(),
+            ExportedModuleSymbols::from_module(Some(mod_id), dep_mod),
+        );
+    }
+
     for (mod_id, (file_label, src, module)) in &parsed {
         if mod_id.package != PackageOrigin::Current {
             continue;
@@ -137,6 +168,7 @@ fn lint_project_with_sources(dir: &Path) -> (DiagnosticBag, SourceMap) {
             &external_exports,
             &declared_deps,
         );
+        scopes_map.insert(mod_id.clone(), scope.clone());
         resolved_scopes.push((
             mod_id.clone(),
             file_label.clone(),
@@ -172,10 +204,17 @@ fn lint_project_with_sources(dir: &Path) -> (DiagnosticBag, SourceMap) {
         );
     }
 
-    (bag, res.sources)
+    WorkspaceLintAnalysis {
+        resolution: res,
+        parsed,
+        artifacts,
+        scopes: scopes_map,
+        exports: exports_map,
+        bag,
+    }
 }
 
-fn emit_scope_lints(
+pub(crate) fn emit_scope_lints(
     file: &str,
     source: &str,
     module: &Module,
