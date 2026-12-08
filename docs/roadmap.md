@@ -19,7 +19,6 @@
 
 ### フロントエンドとパーサ
 
-- **バイナリ形式 `mcore-ir` の生成および CLI 出力（未実装）**：[ADR 0016](adr/0016-emit-binary-mcore-ir.md) に基づき、`MCOR` v1 エンコーダおよびデコーダ、`CoreProgram` からの降下、`emet build --emit mcore-ir`、ならびに `formal/McoreIr.lean` を実装する。
 - **`peg-hs` rc7 CLI との外部プロセス接続**：CST（具象構文木）と AST（抽象構文木）のデコーダ基盤（`src/peg_json.rs`）は実装済みである。`tett23/peg-hs` rc7（`tett23/peg-hs ADR 0105`）の正式リリース後に外部 `peg-hs` CLI の自動起動を接続する。
 
 ### 形式検証（Lean 4 および TLA+）

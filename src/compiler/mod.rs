@@ -2,6 +2,7 @@
 //! and `emet build` CLI driver (ADR 0006).
 
 pub mod mcore;
+pub mod mcore_ir;
 pub mod mssa;
 pub mod wasm;
 
@@ -18,17 +19,19 @@ use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::syntax::{Module, parse_module, validate_source_bytes};
 
 use mcore::{CoreProgram, OptimizationStats, dump_mcore, lower_module_to_mcore, optimize_mcore};
+use mcore_ir::emit_mcore_ir_artifacts;
 use mssa::{SsaProgram, dump_mssa, exec_ssa_program, lower_mcore_to_mssa};
 use wasm::{TailCallMode, WasmFlavor, emit_wasm};
 
 pub const BUILD_HELP: &str = "\
-Build Emet sources to WebAssembly or target artifacts via mCore/mSSA or emetc
+Build Emet sources to WebAssembly, mcore-ir v1 (MCOR), or target artifacts
 
 Usage:
   emet build [<INPUT.emet>] [OPTIONS]
 
 Options:
-  -o <OUTPUT>            Write compiled output to <OUTPUT>
+  -o <OUTPUT>            Write compiled output to <OUTPUT> (use `-` for stdout)
+      --emit <KIND>      Output artifact kind: auto, wasm, or mcore-ir (default: auto)
       --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)
       --release          Enable optimizations (default)
       --no-opt           Disable mCore optimizations
@@ -41,6 +44,29 @@ Options:
       --format <FMT>     Diagnostic output format: human or json
   -h, --help             Print help information
 ";
+
+/// Output artifact kind for `emet build`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmitKind {
+    #[default]
+    Auto,
+    Wasm,
+    McoreIr,
+}
+
+impl EmitKind {
+    /// Parses an `--emit` flag value (`auto`, `wasm`, or `mcore-ir`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "wasm" => Ok(Self::Wasm),
+            "mcore-ir" => Ok(Self::McoreIr),
+            other => Err(format!(
+                "unsupported emit kind `{other}` (expected auto, wasm, or mcore-ir)"
+            )),
+        }
+    }
+}
 
 /// Supported compilation target triples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,6 +132,7 @@ impl TargetTriple {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildConfig {
     pub target: TargetTriple,
+    pub emit: EmitKind,
     pub optimize: bool,
     pub tail_call: bool,
     pub wasm_compiler: bool,
@@ -121,6 +148,7 @@ impl Default for BuildConfig {
     fn default() -> Self {
         Self {
             target: TargetTriple::Wasm32UnknownUnknown,
+            emit: EmitKind::Auto,
             optimize: true,
             tail_call: true,
             wasm_compiler: false,
@@ -228,6 +256,24 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
+                "--emit" => {
+                    let Some(val) = args.get(idx + 1) else {
+                        let _ = writeln!(
+                            stderr,
+                            "error: `--emit` requires `auto`, `wasm`, or `mcore-ir`"
+                        );
+                        return 2;
+                    };
+                    match EmitKind::parse(val) {
+                        Ok(kind) => cfg.emit = kind,
+                        Err(msg) => {
+                            let _ = writeln!(stderr, "error: {msg}");
+                            return 2;
+                        }
+                    }
+                    idx += 2;
+                    continue;
+                }
                 "--target" => {
                     let Some(val) = args.get(idx + 1) else {
                         let _ = writeln!(stderr, "error: `--target` requires a target triple");
@@ -326,23 +372,30 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         }
     };
 
-    let resolved_output = output_path
-        .unwrap_or_else(|| resolved_input.with_extension(cfg.target.default_extension()));
+    let default_ext = if cfg.emit == EmitKind::McoreIr {
+        "mcore"
+    } else {
+        cfg.target.default_extension()
+    };
+    let write_stdout = output_path.as_deref() == Some(Path::new("-"));
+    let resolved_output = output_path.unwrap_or_else(|| resolved_input.with_extension(default_ext));
 
-    // Optional external `emetc` override (`--emetc` or `EMETC` env var).
-    let emetc_override = cfg
-        .emetc_path
-        .clone()
-        .or_else(|| std::env::var_os("EMETC").map(PathBuf::from));
-    if let Some(emetc) = emetc_override {
-        return invoke_external_emetc(
-            &emetc,
-            &resolved_input,
-            &resolved_output,
-            &cfg,
-            stdout,
-            stderr,
-        );
+    // Optional external `emetc` override (`--emetc` or `EMETC` env var), bypassed when emitting mcore-ir.
+    if cfg.emit != EmitKind::McoreIr {
+        let emetc_override = cfg
+            .emetc_path
+            .clone()
+            .or_else(|| std::env::var_os("EMETC").map(PathBuf::from));
+        if let Some(emetc) = emetc_override {
+            return invoke_external_emetc(
+                &emetc,
+                &resolved_input,
+                &resolved_output,
+                &cfg,
+                stdout,
+                stderr,
+            );
+        }
     }
 
     let bytes = match fs::read(&resolved_input) {
@@ -373,47 +426,89 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 1;
     };
 
-    let artifacts = match compile_module_to_artifacts(&file_label, &source, &module, &cfg) {
-        Ok(a) => a,
-        Err(err_bag) => {
-            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-            let _ = stderr.write_all(rendered.as_bytes());
-            return 1;
-        }
+    let (core, ssa_opt, stats, output_bytes) = if cfg.emit == EmitKind::McoreIr {
+        let ir_art = match emit_mcore_ir_artifacts(&file_label, &source, &module, &cfg) {
+            Ok(a) => a,
+            Err(err_bag) => {
+                let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                let _ = stderr.write_all(rendered.as_bytes());
+                return 1;
+            }
+        };
+        let ssa_opt = if cfg.dump_mssa {
+            match lower_mcore_to_mssa(&ir_art.core) {
+                Ok(s) => Some(s),
+                Err(err_bag) => {
+                    let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                    let _ = stderr.write_all(rendered.as_bytes());
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
+        (ir_art.core, ssa_opt, ir_art.stats, ir_art.binary)
+    } else {
+        let artifacts = match compile_module_to_artifacts(&file_label, &source, &module, &cfg) {
+            Ok(a) => a,
+            Err(err_bag) => {
+                let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                let _ = stderr.write_all(rendered.as_bytes());
+                return 1;
+            }
+        };
+        (
+            artifacts.core,
+            Some(artifacts.ssa),
+            artifacts.stats,
+            artifacts.wasm,
+        )
     };
 
     if cfg.dump_mcore {
-        let _ = stderr.write_all(dump_mcore(&artifacts.core).as_bytes());
+        let _ = stderr.write_all(dump_mcore(&core).as_bytes());
     }
-    if cfg.dump_mssa {
-        let _ = stderr.write_all(dump_mssa(&artifacts.ssa).as_bytes());
+    if cfg.dump_mssa
+        && let Some(ssa) = &ssa_opt
+    {
+        let _ = stderr.write_all(dump_mssa(ssa).as_bytes());
     }
     if cfg.stats {
         let mut s = String::new();
         let _ = writeln!(
             s,
             "; stats: passes={} dead_lets={} promoted_thunks={} folded={} tail_calls={}",
-            artifacts.stats.passes_run,
-            artifacts.stats.eliminated_dead_lets,
-            artifacts.stats.promoted_thunks,
-            artifacts.stats.folded_constants,
-            artifacts.stats.tail_calls_marked
+            stats.passes_run,
+            stats.eliminated_dead_lets,
+            stats.promoted_thunks,
+            stats.folded_constants,
+            stats.tail_calls_marked
         );
         let _ = stderr.write_all(s.as_bytes());
     }
 
-    if let Some(parent) = resolved_output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(err) = fs::write(&resolved_output, &artifacts.wasm) {
-        let _ = writeln!(
-            stderr,
-            "error: failed to write `{}`: {err}",
-            resolved_output.display()
-        );
-        return 2;
+    if write_stdout {
+        if let Err(err) = stdout
+            .write_all(&output_bytes)
+            .and_then(|()| stdout.flush())
+        {
+            let _ = writeln!(stderr, "error: failed to write output to stdout: {err}");
+            return 2;
+        }
+    } else {
+        if let Some(parent) = resolved_output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(err) = fs::write(&resolved_output, &output_bytes) {
+            let _ = writeln!(
+                stderr,
+                "error: failed to write `{}`: {err}",
+                resolved_output.display()
+            );
+            return 2;
+        }
     }
     let _ = stderr.flush();
     0
