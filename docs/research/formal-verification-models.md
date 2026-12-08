@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、および [ADR 0016](../adr/0016-emit-binary-mcore-ir.md) に基づき、コンパイラの停止性証明モデル、バイナリ `mcore-ir v1` 符号化および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、および [ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md) に基づき、コンパイラの停止性証明モデル、バイナリ `mcore-ir v1` 符号化とハンドラ分類および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -115,8 +115,8 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 
 ## バイナリ `mcore-ir` 符号化および深度境界モデル（Lean 4）
 
-`MCOR` v1 バイナリ形式における ZigZag 整数符号化の往復単射性、10 バイト上限付き unsigned LEB128 の往復性、および式ネスト深度上限 `4096` 下での復号有限停止性は、[formal/McoreIr.lean](../../formal/McoreIr.lean) で定義する（[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)）。
-このモデルは、純粋 Rust 実装である [src/compiler/mcore_ir.rs](../../src/compiler/mcore_ir.rs) の `zigzag_encode`、`zigzag_decode`、`encode_uleb128`、`BinaryCursor::read_uleb128`、`MCORE_MAX_EXPR_DEPTH`、`check_expr_depth`、および `decode_expr` に対応する。
+`MCOR` v1 バイナリ形式における ZigZag 整数符号化の往復単射性、10 バイト上限付き unsigned LEB128 の往復性、`Perform` と `Handle` と `Resume` と `Closure` を含む式ネスト深度上限 `4096` 下での復号有限停止性、ならびに代数的エフェクトハンドラの分類（`TailResumptive`、`Abortive`、`GeneralCont`）の網羅性と一意性は、[formal/McoreIr.lean](../../formal/McoreIr.lean) で定義する（[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
+このモデルは、純粋 Rust 実装である [src/compiler/mcore_ir.rs](../../src/compiler/mcore_ir.rs) の `zigzag_encode`、`zigzag_decode`、`encode_uleb128`、`BinaryCursor::read_uleb128`、`MCORE_MAX_EXPR_DEPTH`、`check_expr_depth`、および `decode_expr`、ならびに [src/effects.rs](../../src/effects.rs) の `HandlerKind` と `classify_handler_clause` に対応する。
 
 | Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
 | --- | --- | --- |
@@ -124,7 +124,11 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 | `Emet.McoreIr.zigzag_encode_decode` | `src/compiler/mcore_ir.rs` の `zigzag_decode` と `zigzag_encode` | 非負整数領域での逆方向往復一致 |
 | `Emet.McoreIr.uleb128_roundtrip` | `src/compiler/mcore_ir.rs` の `encode_uleb128` と `read_uleb128` | `u64` 上限値までの 10 バイト以内 unsigned LEB128 往復一致 |
 | `Emet.McoreIr.decodeExprFuel_zero_rejects` | `src/compiler/mcore_ir.rs` の `MCORE_MAX_EXPR_DEPTH` と `decode_expr` | 深度 `4097` 到達時（残余予算 `0`）の即時拒否 |
-| `Emet.McoreIr.mcoreIr_depth_4096_bounded` | `src/compiler/mcore_ir.rs` の `check_expr_depth` と `decode_expr` | 初期予算 `4096` 下での復号有限停止性と深さ上限保証 |
+| `Emet.McoreIr.mcoreIr_depth_4096_bounded` | `src/compiler/mcore_ir.rs` の `check_expr_depth` と `decode_expr` | 初期予算 `4096` 下での `Closure`/`Perform`/`Handle`/`Resume` 含む復号有限停止性と深さ上限保証 |
+| `Emet.McoreIr.handlerKind_tag_roundtrip` | `src/compiler/mcore_ir.rs` の `handler_kind_tag` と `decode_handler_kind` | `HandlerKind` ワイヤー形式タグ `0`/`1`/`2` の往復一致 |
+| `Emet.McoreIr.classifyHandlerClause` | `src/effects.rs` の `classify_handler_clause` | `TailResumptive`、`Abortive`、および `GeneralCont` の静的分類モデル |
+| `Emet.McoreIr.handlerKind_exhaustive` | `src/effects.rs` の `classify_handler_clause` | 任意のハンドラ節本体がいずれかの `HandlerKind` へ分類される網羅性 |
+| `Emet.McoreIr.handlerKind_unique` | `src/effects.rs` の `classify_handler_clause` | `TailResumptive`、`Abortive`、および `GeneralCont` の相互排他的一意性 |
 
 ## CI と手元の検証境界
 

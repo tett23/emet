@@ -890,6 +890,7 @@ struct TypeEnv {
     effects: BTreeMap<String, EffectInfo>,
     builtin_sigs: BTreeMap<String, Scheme>,
     top_sigs: BTreeMap<String, Scheme>,
+    qualified_sigs: BTreeMap<String, BTreeMap<String, Scheme>>,
     default_types: Vec<Ty>,
 }
 
@@ -904,6 +905,7 @@ impl TypeEnv {
             effects: BTreeMap::new(),
             builtin_sigs: BTreeMap::new(),
             top_sigs: BTreeMap::new(),
+            qualified_sigs: BTreeMap::new(),
             default_types: vec![Ty::Rat],
         };
         for prim in [
@@ -3468,6 +3470,25 @@ impl<'a> TypeEngine<'a> {
                     }
                     return inst;
                 }
+                if segs.len() >= 2
+                    && let Some(sym) = segs.last()
+                    && let Some(mod_map) = self
+                        .env
+                        .qualified_sigs
+                        .get(&segs[..segs.len() - 1].join("::"))
+                        .or_else(|| self.env.qualified_sigs.get(&segs[0]))
+                    && let Some(scheme) = mod_map.get(sym)
+                {
+                    let inst = self.instantiate_scheme(scheme, span);
+                    if let Ty::Eff(eff, inner) = inst {
+                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        {
+                            self.emit_type_err(span, err);
+                        }
+                        return *inner;
+                    }
+                    return inst;
+                }
                 self.bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02102"),
                     span_for(self.file, self.source, span),
@@ -5523,7 +5544,11 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
     let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
 
     for mod_id in &order {
-        let file_label = module_id_file_label(mod_id);
+        let file_label = res
+            .module_files
+            .get(mod_id)
+            .cloned()
+            .unwrap_or_else(|| module_id_file_label(mod_id));
         let Some(src) = res.sources.get(&file_label) else {
             continue;
         };
@@ -5547,6 +5572,26 @@ pub fn check_project_dir(dir: &Path) -> DiagnosticBag {
                     (mod_envs.get(&dep_id), parsed.get(&dep_id))
             {
                 dep_env.export_public_into(&mut env, dep_mod);
+                if let Some(last_seg) = dep_id.segments.last() {
+                    let mut pub_sigs = BTreeMap::new();
+                    for d in &dep_mod.decls {
+                        if let Decl::TypeSig { vis, name, .. } = &d.node
+                            && *vis != VisibilitySpec::Private
+                            && let Some(sc) = dep_env.top_sigs.get(name)
+                        {
+                            pub_sigs.insert(name.clone(), sc.clone());
+                        }
+                    }
+                    env.qualified_sigs
+                        .entry(last_seg.clone())
+                        .or_default()
+                        .extend(pub_sigs.clone());
+                    let mut chars = last_seg.chars();
+                    if let Some(first) = chars.next() {
+                        let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                        env.qualified_sigs.entry(cap).or_default().extend(pub_sigs);
+                    }
+                }
             }
         }
         let artifacts = check_module_with_env(file_label, src, module, &mut env, &mut bag);

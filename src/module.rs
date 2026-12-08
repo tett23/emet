@@ -557,6 +557,8 @@ pub struct ProjectResolution {
     pub topological_order: Option<Vec<ModuleId>>,
     pub diagnostics: DiagnosticBag,
     pub sources: SourceMap,
+    pub module_files: BTreeMap<ModuleId, String>,
+    pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
 impl Default for ProjectResolution {
@@ -579,6 +581,8 @@ impl Default for ProjectResolution {
             topological_order: None,
             diagnostics: DiagnosticBag::new(),
             sources: SourceMap::new(),
+            module_files: BTreeMap::new(),
+            module_imports: BTreeMap::new(),
         }
     }
 }
@@ -647,6 +651,8 @@ struct ProjectLoader {
     sources: SourceMap,
     graph: ModuleGraph,
     checked_ambiguous: BTreeSet<(PackageOrigin, Vec<String>)>,
+    module_files: BTreeMap<ModuleId, String>,
+    module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
 impl ProjectLoader {
@@ -686,6 +692,8 @@ impl ProjectLoader {
             sources: SourceMap::new(),
             graph: ModuleGraph::new(),
             checked_ambiguous: BTreeSet::new(),
+            module_files: BTreeMap::new(),
+            module_imports: BTreeMap::new(),
         }
     }
 
@@ -706,6 +714,8 @@ impl ProjectLoader {
         out.graph = std::mem::take(&mut self.graph);
         out.diagnostics.extend_bag(std::mem::take(&mut self.bag));
         out.sources = std::mem::take(&mut self.sources);
+        out.module_files = std::mem::take(&mut self.module_files);
+        out.module_imports = std::mem::take(&mut self.module_imports);
     }
 
     fn load_path_dependencies(&mut self) {
@@ -838,6 +848,8 @@ impl ProjectLoader {
 
         self.sources.insert(rel_path.clone(), source.clone());
         let unit = parse_module_unit(id.clone(), &rel_path, &source, &mut self.bag);
+        self.module_files.insert(id.clone(), rel_path);
+        self.module_imports.insert(id.clone(), unit.imports.clone());
         self.graph.add_module(id.clone());
         if let Some(pkg_mut) = self.packages.get_mut(origin) {
             pkg_mut.modules.insert(id, unit);

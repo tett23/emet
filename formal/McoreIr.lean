@@ -1,9 +1,13 @@
 /-
-  Formal model for Emet's binary `mcore-ir v1` (`MCOR`) wire encoding and depth bounds (ADR 0016).
-  Traces directly to `src/compiler/mcore_ir.rs`:
+  Formal model for Emet's binary `mcore-ir v1` (`MCOR`) wire encoding,
+  algebraic effect handler classification, and depth bounds (ADR 0016, ADR 0017).
+  Traces directly to `src/compiler/mcore_ir.rs` and `src/effects.rs`:
   - `zigzag_encode` / `zigzag_decode` (`zigzagEncode`, `zigzagDecode`, `zigzag_roundtrip`)
   - `encode_uleb128` / `read_uleb128` (`uleb128Encode`, `uleb128Decode`, `uleb128_roundtrip`)
-  - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding (`maxExprDepth`, `decodeExprFuel`)
+  - `HandlerKind` / `classify_handler_clause` (`HandlerKind`, `classifyHandlerClause`,
+    `handlerKind_exhaustive`, `handlerKind_unique`)
+  - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding including
+    `Closure`, `CallClosure`, `Perform`, `Handle`, and `Resume` (`maxExprDepth`, `decodeExprFuel`)
 -/
 
 namespace Emet.McoreIr
@@ -150,11 +154,15 @@ theorem uleb128_roundtrip (n : Nat) (tail : List Nat) (hBound : n < 2 ^ 64) :
 /-- Maximum expression nesting depth matching `MCORE_MAX_EXPR_DEPTH` in `src/compiler/mcore_ir.rs`. -/
 def maxExprDepth : Nat := 4096
 
-/-- Core expression shape modeling leaf, unary, and binary expression constructors. -/
+/-- Core expression shape modeling leaf, unary, binary, ternary, and effect/closure nodes. -/
 inductive ExprNode where
   | leaf (tag : Nat)
   | unary (tag : Nat) (inner : ExprNode)
   | binary (tag : Nat) (lhs rhs : ExprNode)
+  | ternary (tag : Nat) (a b c : ExprNode)
+  | performNode (arg : ExprNode)
+  | handleNode (body handler ret : ExprNode)
+  | closureNode (capture : ExprNode)
   deriving DecidableEq, Repr
 
 /-- Nesting depth of a decoded `ExprNode`. -/
@@ -162,11 +170,17 @@ def ExprNode.depth : ExprNode → Nat
   | .leaf _ => 1
   | .unary _ inner => 1 + inner.depth
   | .binary _ lhs rhs => 1 + max lhs.depth rhs.depth
+  | .ternary _ a b c => 1 + max a.depth (max b.depth c.depth)
+  | .performNode arg => 1 + arg.depth
+  | .handleNode body handler ret => 1 + max body.depth (max handler.depth ret.depth)
+  | .closureNode capture => 1 + capture.depth
 
 /--
   Fuel-bounded expression decoder matching the iterative stack decoder's depth bound:
   each recursion decrements remaining depth `fuel` by 1 (`fuel + 1 → fuel`), and `fuel = 0`
   immediately rejects with `none`, guaranteeing termination on arbitrary byte streams.
+  Covers tags `0..=22` including `Closure` (17), `CallClosure` (18), `Perform` (19),
+  `Handle` (20), `Resume` (21), and `Assume` (22).
 -/
 def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | 0, _ => none
@@ -174,17 +188,45 @@ def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | fuel + 1, tag :: rest =>
       if tag ≤ 5 then
         some (.leaf tag, rest)
-      else if tag = 8 ∨ tag = 21 then
+      else if tag = 8 ∨ tag = 21 ∨ tag = 22 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (inner, rem) => some (.unary tag inner, rem)
-      else if tag = 6 ∨ tag = 7 ∨ tag = 9 then
+      else if tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (lhs, rem1) =>
             match decodeExprFuel fuel rem1 with
             | none => none
             | some (rhs, rem2) => some (.binary tag lhs rhs, rem2)
+      else if tag = 14 then
+        match decodeExprFuel fuel rest with
+        | none => none
+        | some (a, rem1) =>
+            match decodeExprFuel fuel rem1 with
+            | none => none
+            | some (b, rem2) =>
+                match decodeExprFuel fuel rem2 with
+                | none => none
+                | some (c, rem3) => some (.ternary tag a b c, rem3)
+      else if tag = 17 then
+        match decodeExprFuel fuel rest with
+        | none => none
+        | some (cap, rem) => some (.closureNode cap, rem)
+      else if tag = 19 then
+        match decodeExprFuel fuel rest with
+        | none => none
+        | some (arg, rem) => some (.performNode arg, rem)
+      else if tag = 20 then
+        match decodeExprFuel fuel rest with
+        | none => none
+        | some (body, rem1) =>
+            match decodeExprFuel fuel rem1 with
+            | none => none
+            | some (h, rem2) =>
+                match decodeExprFuel fuel rem2 with
+                | none => none
+                | some (r, rem3) => some (.handleNode body h r, rem3)
       else
         none
 
@@ -211,7 +253,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
             simp [ExprNode.depth]
             omega
           · simp only [hleaf, ↓reduceIte] at h
-            by_cases hunary : tag = 8 ∨ tag = 21
+            by_cases hunary : tag = 8 ∨ tag = 21 ∨ tag = 22
             · simp only [hunary, ↓reduceIte] at h
               cases h1 : decodeExprFuel k rest with
               | none => simp [h1] at h
@@ -223,7 +265,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                   simp only [ExprNode.depth]
                   omega
             · simp only [hunary, ↓reduceIte] at h
-              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9
+              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18
               · simp only [hbin, ↓reduceIte] at h
                 cases h1 : decodeExprFuel k rest with
                 | none => simp [h1] at h
@@ -240,12 +282,165 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                         have hd2 := ih r1 rhs r2 h2
                         simp only [ExprNode.depth]
                         omega
-              · simp [hbin] at h
+              · simp only [hbin, ↓reduceIte] at h
+                by_cases hif : tag = 14
+                · simp only [hif, ↓reduceIte] at h
+                  cases h1 : decodeExprFuel k rest with
+                  | none => simp [h1] at h
+                  | some res1 =>
+                      rcases res1 with ⟨a, r1⟩
+                      simp only [h1] at h
+                      cases h2 : decodeExprFuel k r1 with
+                      | none => simp [h2] at h
+                      | some res2 =>
+                          rcases res2 with ⟨b, r2⟩
+                          simp only [h2] at h
+                          cases h3 : decodeExprFuel k r2 with
+                          | none => simp [h3] at h
+                          | some res3 =>
+                              rcases res3 with ⟨c, r3⟩
+                              simp only [h3, Option.some.injEq, Prod.mk.injEq] at h
+                              rcases h with ⟨rfl, _⟩
+                              have hd1 := ih rest a r1 h1
+                              have hd2 := ih r1 b r2 h2
+                              have hd3 := ih r2 c r3 h3
+                              simp only [ExprNode.depth]
+                              omega
+                · simp only [hif, ↓reduceIte] at h
+                  by_cases hclo : tag = 17
+                  · simp only [hclo, ↓reduceIte] at h
+                    cases h1 : decodeExprFuel k rest with
+                    | none => simp [h1] at h
+                    | some res =>
+                        rcases res with ⟨cap, r1⟩
+                        simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
+                        rcases h with ⟨rfl, _⟩
+                        have hd := ih rest cap r1 h1
+                        simp only [ExprNode.depth]
+                        omega
+                  · simp only [hclo, ↓reduceIte] at h
+                    by_cases hperf : tag = 19
+                    · simp only [hperf, ↓reduceIte] at h
+                      cases h1 : decodeExprFuel k rest with
+                      | none => simp [h1] at h
+                      | some res =>
+                          rcases res with ⟨arg, r1⟩
+                          simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
+                          rcases h with ⟨rfl, _⟩
+                          have hd := ih rest arg r1 h1
+                          simp only [ExprNode.depth]
+                          omega
+                    · simp only [hperf, ↓reduceIte] at h
+                      by_cases hhan : tag = 20
+                      · simp only [hhan, ↓reduceIte] at h
+                        cases h1 : decodeExprFuel k rest with
+                        | none => simp [h1] at h
+                        | some res1 =>
+                            rcases res1 with ⟨body, r1⟩
+                            simp only [h1] at h
+                            cases h2 : decodeExprFuel k r1 with
+                            | none => simp [h2] at h
+                            | some res2 =>
+                                rcases res2 with ⟨hn, r2⟩
+                                simp only [h2] at h
+                                cases h3 : decodeExprFuel k r2 with
+                                | none => simp [h3] at h
+                                | some res3 =>
+                                    rcases res3 with ⟨rt, r3⟩
+                                    simp only [h3, Option.some.injEq, Prod.mk.injEq] at h
+                                    rcases h with ⟨rfl, _⟩
+                                    have hd1 := ih rest body r1 h1
+                                    have hd2 := ih r1 hn r2 h2
+                                    have hd3 := ih r2 rt r3 h3
+                                    simp only [ExprNode.depth]
+                                    omega
+                      · simp [hhan] at h
 
 /-- Under initial budget `maxExprDepth = 4096`, decoding terminates and bounds depth by `4096`. -/
 theorem mcoreIr_depth_4096_bounded (tokens : List Nat) (node : ExprNode) (rem : List Nat)
     (h : decodeExprFuel maxExprDepth tokens = some (node, rem)) :
     node.depth ≤ 4096 :=
   decodeExprFuel_depth_le maxExprDepth tokens node rem h
+
+-- ============================================================================
+-- 4. Algebraic Effect Handler Classification Completeness and Uniqueness (ADR 0017)
+-- ============================================================================
+
+/-- Handler continuation classification matching `src/effects.rs::HandlerKind`. -/
+inductive HandlerKind where
+  | tailResumptive
+  | abortive
+  | generalCont
+  deriving DecidableEq, Repr
+
+/-- Maps `HandlerKind` to its `MCOR` v1 wire tag (`0`, `1`, `2`). -/
+def handlerKindToTag : HandlerKind → Nat
+  | .tailResumptive => 0
+  | .abortive => 1
+  | .generalCont => 2
+
+/-- Decodes a `MCOR` v1 `HandlerKind` wire tag. -/
+def tagToHandlerKind : Nat → Option HandlerKind
+  | 0 => some .tailResumptive
+  | 1 => some .abortive
+  | 2 => some .generalCont
+  | _ => none
+
+/-- Wire tag roundtrip for `HandlerKind`. -/
+theorem handlerKind_tag_roundtrip (k : HandlerKind) :
+    tagToHandlerKind (handlerKindToTag k) = some k := by
+  cases k <;> rfl
+
+/-- Abstract handler clause body AST modeling `resume` occurrence and tail position. -/
+inductive ClauseExpr where
+  | pureLeaf
+  | resumeBare
+  | resumeApp (arg : ClauseExpr)
+  | nonTailWrap (inner : ClauseExpr)
+  | branch (cond thenBr elseBr : ClauseExpr)
+  deriving DecidableEq, Repr
+
+/-- Models `src/effects.rs::expr_mentions_resume`. -/
+def mentionsResume : ClauseExpr → Bool
+  | .pureLeaf => false
+  | .resumeBare => true
+  | .resumeApp _ => true
+  | .nonTailWrap inner => mentionsResume inner
+  | .branch cond t e => mentionsResume cond || mentionsResume t || mentionsResume e
+
+/-- Models `src/effects.rs::is_tail_resumptive_expr`. -/
+def isTailResumptive : ClauseExpr → Bool
+  | .resumeApp arg => !mentionsResume arg
+  | .branch cond t e =>
+      !mentionsResume cond &&
+      (!mentionsResume t || isTailResumptive t) &&
+      (!mentionsResume e || isTailResumptive e) &&
+      (mentionsResume t || mentionsResume e)
+  | _ => false
+
+/-- Models `src/effects.rs::classify_handler_clause`. -/
+def classifyHandlerClause (e : ClauseExpr) : HandlerKind :=
+  if !mentionsResume e then
+    .abortive
+  else if isTailResumptive e then
+    .tailResumptive
+  else
+    .generalCont
+
+/-- Every handler clause body is classified into one of the three `HandlerKind` variants. -/
+theorem handlerKind_exhaustive (e : ClauseExpr) :
+    classifyHandlerClause e = .tailResumptive ∨
+      classifyHandlerClause e = .abortive ∨
+      classifyHandlerClause e = .generalCont := by
+  unfold classifyHandlerClause
+  cases mentionsResume e <;> cases isTailResumptive e <;> simp
+
+/-- Classification of any handler clause body is unique and mutually exclusive. -/
+theorem handlerKind_unique (e : ClauseExpr) :
+    (classifyHandlerClause e = .abortive ↔ mentionsResume e = false) ∧
+    (classifyHandlerClause e = .tailResumptive ↔ mentionsResume e = true ∧ isTailResumptive e = true) ∧
+    (classifyHandlerClause e = .generalCont ↔ mentionsResume e = true ∧ isTailResumptive e = false) := by
+  unfold classifyHandlerClause
+  cases mentionsResume e <;> cases isTailResumptive e <;> simp
 
 end Emet.McoreIr

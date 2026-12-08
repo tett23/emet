@@ -19,7 +19,6 @@
 
 ### フロントエンドとパーサ
 
-- **フル言語機能対応の `mcore-ir` 降下、パッケージ統合、およびバックエンド連携（未実装）**：[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md) に基づき、代数的エフェクト、型クラス、部分適用クロージャ、パッケージ解決、`--mimoid` 連携、および `formal/McoreIr.lean` 拡張を実装する。
 - **`peg-hs` rc7 CLI との外部プロセス接続**：CST（具象構文木）と AST（抽象構文木）のデコーダ基盤（`src/peg_json.rs`）は実装済みである。`tett23/peg-hs` rc7（`tett23/peg-hs ADR 0105`）の正式リリース後に外部 `peg-hs` CLI の自動起動を接続する。
 
 ### 形式検証（Lean 4 および TLA+）

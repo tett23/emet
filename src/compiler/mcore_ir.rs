@@ -6,14 +6,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::check::check_module;
 use crate::compiler::BuildConfig;
 use crate::compiler::mcore::{
-    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, OptimizationStats, PrimOp as CorePrimOp,
-    lower_module_to_mcore, optimize_mcore,
+    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LoweredPackage, OptimizationStats,
+    PrimOp as CorePrimOp, lower_module_to_mcore_with_meta, optimize_mcore,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::numeric::{BigInt, BigNat};
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
 
 pub use crate::compiler::mcore::{CycleMode, Purity};
+pub use crate::effects::HandlerKind;
 
 pub const MCORE_IR_SCHEMA_VERSION: u32 = 1;
 pub const MCORE_BIN_MAGIC: &[u8; 4] = b"MCOR";
@@ -51,14 +52,6 @@ pub enum FrontendValType {
 pub enum BuiltinKind {
     Div,
     Stub,
-}
-
-/// Algebraic effect handler continuation classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HandlerKind {
-    TailResumptive,
-    Abortive,
-    GeneralCont,
 }
 
 /// Primitive operators supported by `mcore-ir v1` (wire tags `0..=13`).
@@ -952,6 +945,14 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
 
 /// Lowers an Emet [`CoreProgram`] into a validated [`FrontendCoreModule`].
 pub fn lower_core_to_mcore_ir(program: &CoreProgram) -> Result<FrontendCoreModule, DiagnosticBag> {
+    lower_core_to_mcore_ir_with_constraints(program, &BTreeMap::new())
+}
+
+/// Lowers an Emet [`CoreProgram`] with per-function type-class constraints into [`FrontendCoreModule`].
+pub fn lower_core_to_mcore_ir_with_constraints(
+    program: &CoreProgram,
+    func_constraints: &BTreeMap<String, Vec<String>>,
+) -> Result<FrontendCoreModule, DiagnosticBag> {
     let mut ctors = BTreeMap::new();
     for (name, meta) in &program.ctors {
         let field_names = meta
@@ -986,13 +987,14 @@ pub fn lower_core_to_mcore_ir(program: &CoreProgram) -> Result<FrontendCoreModul
             .return_type
             .as_ref()
             .map_or(FrontendValType::Unknown, val_type_from_type_expr);
+        let constraints = func_constraints.get(&cf.name).cloned().unwrap_or_default();
         funcs.push(FrontendFunc {
             name: cf.name.clone(),
             is_pub: cf.is_pub,
             params: cf.params.clone(),
             param_types,
             ret_type,
-            constraints: Vec::new(),
+            constraints,
             erased_params: BTreeSet::new(),
             assumes: Vec::new(),
             body,
@@ -1023,6 +1025,28 @@ pub struct McoreIrArtifacts {
     pub binary: Vec<u8>,
 }
 
+/// Optimizes a lowered `mCore` package, converts it to `FrontendCoreModule`,
+/// and encodes it into `MCOR` v1 binary bytes.
+pub fn emit_mcore_ir_from_lowered(
+    mut lowered: LoweredPackage,
+    config: &BuildConfig,
+) -> Result<McoreIrArtifacts, DiagnosticBag> {
+    let stats = if config.optimize {
+        optimize_mcore(&mut lowered.program)
+    } else {
+        OptimizationStats::default()
+    };
+    let frontend =
+        lower_core_to_mcore_ir_with_constraints(&lowered.program, &lowered.func_constraints)?;
+    let binary = frontend.to_binary_bytes()?;
+    Ok(McoreIrArtifacts {
+        core: lowered.program,
+        stats,
+        frontend,
+        binary,
+    })
+}
+
 /// Type-checks, lowers to `mCore`, optionally optimizes, converts to `FrontendCoreModule`,
 /// and encodes into `MCOR` v1 binary bytes.
 pub fn emit_mcore_ir_artifacts(
@@ -1037,20 +1061,8 @@ pub fn emit_mcore_ir_artifacts(
         return Err(bag);
     }
 
-    let mut core = lower_module_to_mcore(module)?;
-    let stats = if config.optimize {
-        optimize_mcore(&mut core)
-    } else {
-        OptimizationStats::default()
-    };
-    let frontend = lower_core_to_mcore_ir(&core)?;
-    let binary = frontend.to_binary_bytes()?;
-    Ok(McoreIrArtifacts {
-        core,
-        stats,
-        frontend,
-        binary,
-    })
+    let lowered = lower_module_to_mcore_with_meta(module)?;
+    emit_mcore_ir_from_lowered(lowered, config)
 }
 
 /// Emits `MCOR` v1 binary bytes from a parsed Emet [`Module`].
@@ -1292,6 +1304,10 @@ impl<'a> LowerIrCtx<'a> {
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                 is_tail: *is_tail,
             },
+            CoreExpr::Closure { func, captures } => FrontendExpr::Closure {
+                func: func.clone(),
+                captures: captures.iter().map(|c| self.lower_expr(c)).collect(),
+            },
             CoreExpr::CallClosure {
                 callee,
                 args,
@@ -1301,6 +1317,31 @@ impl<'a> LowerIrCtx<'a> {
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                 is_tail: *is_tail,
             },
+            CoreExpr::Perform { effect, op, args } => FrontendExpr::Perform {
+                eff: effect.clone(),
+                op: op.clone(),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+            },
+            CoreExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => FrontendExpr::Handle {
+                body: Box::new(self.lower_expr(body)),
+                handlers: handlers
+                    .iter()
+                    .map(|h| FrontendHandler {
+                        op: h.op.clone(),
+                        params: h.params.clone(),
+                        kind: h.kind,
+                        body: self.lower_expr(&h.body),
+                    })
+                    .collect(),
+                ret: ret
+                    .as_ref()
+                    .map(|(v, rb)| (v.clone(), Box::new(self.lower_expr(rb)))),
+            },
+            CoreExpr::Resume(inner) => FrontendExpr::Resume(Box::new(self.lower_expr(inner))),
             CoreExpr::Assume { cond, body } => {
                 let lowered_body = self.lower_expr(body);
                 if let Some(pred) = extract_constraint_pred(cond) {
