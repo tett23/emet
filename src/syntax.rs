@@ -9,7 +9,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::numeric::{BigNat, BigRat, NumericError, NumericValue, parse_numeric_literal};
+use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue, parse_numeric_literal};
 
 /// Wrapper attaching a source [`ByteRange`] to an AST node while keeping
 /// structural equality invariant under indentation changes (ADR 0001 I1).
@@ -62,6 +62,53 @@ pub struct Module {
     pub decls: Vec<Spanned<Decl>>,
 }
 
+/// Kind expression AST (`*`, value kinds like `Int`, and arrow kinds `* -> *`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KindExpr {
+    Star,
+    Value(String),
+    Arrow(Box<Spanned<KindExpr>>, Box<Spanned<KindExpr>>),
+}
+
+/// Type or class parameter, optionally annotated with a kind (`a` or `(n :: Int)`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TypeParam {
+    pub name: String,
+    pub kind: Option<Spanned<KindExpr>>,
+}
+
+impl TypeParam {
+    #[must_use]
+    pub fn unannotated(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: None,
+        }
+    }
+}
+
+/// Type class constraint (`C a` or `Functor f`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TypeConstraint {
+    pub class_name: String,
+    pub args: Vec<Spanned<TypeExpr>>,
+}
+
+/// Method signature inside a `class` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClassMethodSig {
+    pub name: String,
+    pub ty: Spanned<TypeExpr>,
+}
+
+/// Type-level integer arithmetic operator (`+`, `-`, `*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeArithOp {
+    Add,
+    Sub,
+    Mul,
+}
+
 /// Top-level declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decl {
@@ -72,15 +119,32 @@ pub enum Decl {
     Data {
         vis: VisibilitySpec,
         name: String,
-        params: Vec<String>,
+        params: Vec<TypeParam>,
         ctors: Vec<Spanned<DataCtor>>,
         deriving: Vec<String>,
     },
     TypeAlias {
         vis: VisibilitySpec,
         name: String,
-        params: Vec<String>,
+        params: Vec<TypeParam>,
         ty: Spanned<TypeExpr>,
+    },
+    Class {
+        vis: VisibilitySpec,
+        supers: Vec<Spanned<TypeConstraint>>,
+        name: String,
+        params: Vec<TypeParam>,
+        methods: Vec<Spanned<ClassMethodSig>>,
+        defaults: Vec<Spanned<FunEq>>,
+    },
+    Instance {
+        constraints: Vec<Spanned<TypeConstraint>>,
+        class_name: String,
+        args: Vec<Spanned<TypeExpr>>,
+        methods: Vec<Spanned<FunEq>>,
+    },
+    Default {
+        types: Vec<Spanned<TypeExpr>>,
     },
     TypeSig {
         vis: VisibilitySpec,
@@ -98,11 +162,12 @@ pub struct DataCtor {
     pub kind: CtorKind,
 }
 
-/// Positional or record fields of a data constructor.
+/// Positional, record, or GADT constructor fields.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CtorKind {
     Positional(Vec<Spanned<TypeExpr>>),
     Record(Vec<Spanned<RecordField>>),
+    Gadt(Spanned<TypeExpr>),
 }
 
 /// Named field in a record constructor declaration.
@@ -168,6 +233,27 @@ pub enum TypeExpr {
         param: Box<Spanned<TypeExpr>>,
         effect: Option<Vec<String>>,
         ret: Box<Spanned<TypeExpr>>,
+    },
+    DepFun {
+        param_name: String,
+        param: Box<Spanned<TypeExpr>>,
+        effect: Option<Vec<String>>,
+        ret: Box<Spanned<TypeExpr>>,
+    },
+    Constrained {
+        constraints: Vec<Spanned<TypeConstraint>>,
+        ty: Box<Spanned<TypeExpr>>,
+    },
+    Refined {
+        var: String,
+        base: Box<Spanned<TypeExpr>>,
+        pred: Box<Spanned<Expr>>,
+    },
+    IntLit(BigInt),
+    Arith {
+        op: TypeArithOp,
+        lhs: Box<Spanned<TypeExpr>>,
+        rhs: Box<Spanned<TypeExpr>>,
     },
     Lazy(Box<Spanned<TypeExpr>>),
 }
@@ -1002,6 +1088,7 @@ fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
     let mut stack: Vec<Delim> = Vec::new();
     let mut classified = Vec::with_capacity(raw.len());
     let mut last_non_nl: Option<TokKind> = None;
+    let mut pending_block_header = false;
 
     for (idx, tok) in raw.iter().enumerate() {
         match &tok.kind {
@@ -1020,6 +1107,7 @@ fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
                     || next_non_nl.is_some_and(is_pre_continuation);
 
                 if !is_nl {
+                    pending_block_header = false;
                     classified.push(Token {
                         kind: TokKind::SepNl,
                         span: tok.span,
@@ -1028,6 +1116,9 @@ fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
             }
             kind => {
                 match kind {
+                    TokKind::Keyword("class" | "instance") if stack.is_empty() => {
+                        pending_block_header = true;
+                    }
                     TokKind::LParen => stack.push(Delim::Paren),
                     TokKind::RParen => {
                         if stack.last() == Some(&Delim::Paren) {
@@ -1041,10 +1132,12 @@ fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
                         }
                     }
                     TokKind::LBrace => {
-                        let is_block = matches!(
-                            last_non_nl,
-                            Some(TokKind::Keyword("where") | TokKind::Keyword("of"))
-                        );
+                        let is_block = pending_block_header
+                            || matches!(
+                                last_non_nl,
+                                Some(TokKind::Keyword("where") | TokKind::Keyword("of"))
+                            );
+                        pending_block_header = false;
                         stack.push(if is_block {
                             Delim::BraceBlock
                         } else {
@@ -1338,6 +1431,27 @@ impl<'a> Parser<'a> {
             }
             Some(TokKind::Keyword("data")) => self.parse_data_decl(start, vis),
             Some(TokKind::Keyword("type")) => self.parse_type_alias(start, vis),
+            Some(TokKind::Keyword("class")) => self.parse_class_decl(start, vis),
+            Some(TokKind::Keyword("instance")) => {
+                if vis != VisibilitySpec::Private {
+                    self.err_span(
+                        "E01009",
+                        ByteRange::new(start, self.cur_span().end),
+                        "visibility modifier is not allowed on `instance` declaration",
+                    );
+                }
+                self.parse_instance_decl(start)
+            }
+            Some(TokKind::Keyword("default")) => {
+                if vis != VisibilitySpec::Private {
+                    self.err_span(
+                        "E01009",
+                        ByteRange::new(start, self.cur_span().end),
+                        "visibility modifier is not allowed on `default` declaration",
+                    );
+                }
+                self.parse_default_decl(start)
+            }
             Some(TokKind::Keyword("lazy")) => {
                 self.pos += 1;
                 self.parse_sig_or_eq(start, vis, true)
@@ -1361,6 +1475,75 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_kind_expr(&mut self) -> Option<Spanned<KindExpr>> {
+        let lhs = self.parse_kind_atom()?;
+        if self.peek_kind() == Some(&TokKind::Arrow) {
+            self.pos += 1;
+            let rhs = self.parse_kind_expr()?;
+            let span = ByteRange::new(lhs.span.start, rhs.span.end);
+            return Some(Spanned::new(
+                KindExpr::Arrow(Box::new(lhs), Box::new(rhs)),
+                span,
+            ));
+        }
+        Some(lhs)
+    }
+
+    fn parse_kind_atom(&mut self) -> Option<Spanned<KindExpr>> {
+        match self.peek_kind().cloned()? {
+            TokKind::Star => {
+                let sp = self.bump()?.span;
+                Some(Spanned::new(KindExpr::Star, sp))
+            }
+            TokKind::Upper(name) => {
+                let sp = self.bump()?.span;
+                Some(Spanned::new(KindExpr::Value(name), sp))
+            }
+            TokKind::LParen => {
+                self.pos += 1;
+                let inner = self.parse_kind_expr()?;
+                let _ = self.expect_kind(&TokKind::RParen, "`)` in kind");
+                Some(inner)
+            }
+            _ => {
+                self.err_span("E01009", self.cur_span(), "expected kind expression");
+                None
+            }
+        }
+    }
+
+    fn parse_type_params(&mut self) -> Vec<TypeParam> {
+        let mut params = Vec::new();
+        loop {
+            match self.peek_kind().cloned() {
+                Some(TokKind::Lower(p)) => {
+                    params.push(TypeParam::unannotated(p));
+                    self.pos += 1;
+                }
+                Some(TokKind::LParen)
+                    if matches!(self.peek_n(1), Some(TokKind::Lower(_)))
+                        && self.peek_n(2) == Some(&TokKind::ColonColon) =>
+                {
+                    self.pos += 1; // `(`
+                    let Some(TokKind::Lower(name)) = self.bump().map(|t| t.kind) else {
+                        break;
+                    };
+                    self.pos += 1; // `::`
+                    let Some(kind) = self.parse_kind_expr() else {
+                        break;
+                    };
+                    let _ = self.expect_kind(&TokKind::RParen, "`)` after kinded parameter");
+                    params.push(TypeParam {
+                        name,
+                        kind: Some(kind),
+                    });
+                }
+                _ => break,
+            }
+        }
+        params
+    }
+
     fn parse_data_decl(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
         self.pos += 1;
         let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
@@ -1370,14 +1553,58 @@ impl<'a> Parser<'a> {
         };
         self.pos += 1;
 
-        let mut params = Vec::new();
-        while let Some(TokKind::Lower(p)) = self.peek_kind().cloned() {
-            params.push(p);
-            self.pos += 1;
-        }
+        let params = self.parse_type_params();
 
         let mut ctors = Vec::new();
-        if self.peek_kind() == Some(&TokKind::Eq) {
+        if self.peek_kind() == Some(&TokKind::Keyword("where")) {
+            self.pos += 1;
+            if !self.expect_kind(&TokKind::LBrace, "`{` after `data ... where`") {
+                self.skip_to_next_sep_or_rbrace();
+                return None;
+            }
+            loop {
+                self.skip_sep();
+                if self.peek_kind() == Some(&TokKind::RBrace) {
+                    self.pos += 1;
+                    break;
+                }
+                if self.peek().is_none() {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        "unterminated `data ... where { ... }` block",
+                    );
+                    break;
+                }
+                let cstart = self.cur_span().start;
+                let Some(TokKind::Upper(cname)) = self.peek_kind().cloned() else {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        "expected GADT constructor name in `where` block",
+                    );
+                    self.skip_to_next_sep_or_rbrace();
+                    continue;
+                };
+                self.pos += 1;
+                if !self.expect_kind(&TokKind::ColonColon, "`::` in GADT constructor") {
+                    self.skip_to_next_sep_or_rbrace();
+                    continue;
+                }
+                let Some(cty) = self.parse_type_expr() else {
+                    self.skip_to_next_sep_or_rbrace();
+                    continue;
+                };
+                let cend = self.prev_span().end;
+                ctors.push(Spanned::new(
+                    DataCtor {
+                        name: cname,
+                        kind: CtorKind::Gadt(cty),
+                    },
+                    ByteRange::new(cstart, cend),
+                ));
+            }
+        } else if self.peek_kind() == Some(&TokKind::Eq) {
             self.pos += 1;
             loop {
                 let ctor = self.parse_data_ctor()?;
@@ -1430,6 +1657,18 @@ impl<'a> Parser<'a> {
             return None;
         };
         self.pos += 1;
+
+        if self.peek_kind() == Some(&TokKind::ColonColon) {
+            self.pos += 1;
+            let ty = self.parse_type_expr()?;
+            return Some(Spanned::new(
+                DataCtor {
+                    name,
+                    kind: CtorKind::Gadt(ty),
+                },
+                ByteRange::new(start, self.prev_span().end),
+            ));
+        }
 
         if self.peek_kind() == Some(&TokKind::LBrace) {
             self.pos += 1;
@@ -1508,11 +1747,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         self.pos += 1;
-        let mut params = Vec::new();
-        while let Some(TokKind::Lower(p)) = self.peek_kind().cloned() {
-            params.push(p);
-            self.pos += 1;
-        }
+        let params = self.parse_type_params();
         if !self.expect_kind(&TokKind::Eq, "`=`") {
             self.skip_to_next_sep_or_rbrace();
             return None;
@@ -1525,6 +1760,234 @@ impl<'a> Parser<'a> {
                 params,
                 ty,
             },
+            ByteRange::new(start, self.prev_span().end),
+        ))
+    }
+
+    fn has_fat_arrow_before_block(&self) -> bool {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while let Some(tok) = self.tokens.get(i) {
+            match &tok.kind {
+                TokKind::LParen | TokKind::LBracket => depth += 1,
+                TokKind::RParen | TokKind::RBracket => depth = depth.saturating_sub(1),
+                TokKind::FatArrow if depth == 0 => return true,
+                TokKind::LBrace | TokKind::Keyword("where") | TokKind::SepNl if depth == 0 => {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn parse_constraints_prefix(&mut self) -> Option<Vec<Spanned<TypeConstraint>>> {
+        if !self.has_fat_arrow_before_block() {
+            return Some(Vec::new());
+        }
+        let lhs = self.parse_type_app()?;
+        if !self.expect_kind(&TokKind::FatArrow, "`=>`") {
+            return None;
+        }
+        self.type_expr_to_constraints(lhs)
+    }
+
+    fn type_expr_to_constraints(
+        &mut self,
+        expr: Spanned<TypeExpr>,
+    ) -> Option<Vec<Spanned<TypeConstraint>>> {
+        match expr.node {
+            TypeExpr::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.single_type_constraint(item)?);
+                }
+                Some(out)
+            }
+            _ => Some(vec![self.single_type_constraint(expr)?]),
+        }
+    }
+
+    fn single_type_constraint(
+        &mut self,
+        expr: Spanned<TypeExpr>,
+    ) -> Option<Spanned<TypeConstraint>> {
+        let span = expr.span;
+        let mut args = Vec::new();
+        let mut cur = expr.node;
+        while let TypeExpr::App(f, a) = cur {
+            args.push(*a);
+            cur = f.node;
+        }
+        args.reverse();
+        if let TypeExpr::Con(class_name) = cur {
+            Some(Spanned::new(TypeConstraint { class_name, args }, span))
+        } else {
+            self.err_span(
+                "E01009",
+                span,
+                "expected type class constraint `Class arg...`",
+            );
+            None
+        }
+    }
+
+    fn parse_class_decl(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
+        self.pos += 1; // consume `class`
+        let supers = self.parse_constraints_prefix()?;
+        let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
+            self.err_span(
+                "E01009",
+                self.cur_span(),
+                "expected class name after `class`",
+            );
+            self.skip_to_next_sep_or_rbrace();
+            return None;
+        };
+        self.pos += 1;
+        let params = self.parse_type_params();
+        let mut methods = Vec::new();
+        let mut defaults = Vec::new();
+        if self.peek_kind() == Some(&TokKind::Keyword("where")) {
+            self.pos += 1;
+        }
+        if self.peek_kind() == Some(&TokKind::LBrace) {
+            self.pos += 1;
+            loop {
+                self.skip_sep();
+                if self.peek_kind() == Some(&TokKind::RBrace) {
+                    self.pos += 1;
+                    break;
+                }
+                if self.peek().is_none() {
+                    self.err_span("E01009", self.cur_span(), "unterminated `class` block");
+                    break;
+                }
+                let istart = self.cur_span().start;
+                let Some(TokKind::Lower(mname)) = self.peek_kind().cloned() else {
+                    self.err_span("E01009", self.cur_span(), "expected method name in `class`");
+                    self.skip_to_next_sep_or_rbrace();
+                    continue;
+                };
+                if self.peek_n(1) == Some(&TokKind::ColonColon) {
+                    self.pos += 2;
+                    if let Some(ty) = self.parse_type_expr() {
+                        methods.push(Spanned::new(
+                            ClassMethodSig { name: mname, ty },
+                            ByteRange::new(istart, self.prev_span().end),
+                        ));
+                    }
+                } else if let Some(eq) = self.parse_fun_eq_after_name(mname, false) {
+                    defaults.push(Spanned::new(
+                        eq,
+                        ByteRange::new(istart, self.prev_span().end),
+                    ));
+                }
+            }
+        }
+        Some(Spanned::new(
+            Decl::Class {
+                vis,
+                supers,
+                name,
+                params,
+                methods,
+                defaults,
+            },
+            ByteRange::new(start, self.prev_span().end),
+        ))
+    }
+
+    fn parse_instance_decl(&mut self, start: usize) -> Option<Spanned<Decl>> {
+        self.pos += 1; // consume `instance`
+        let constraints = self.parse_constraints_prefix()?;
+        let Some(TokKind::Upper(class_name)) = self.peek_kind().cloned() else {
+            self.err_span(
+                "E01009",
+                self.cur_span(),
+                "expected class name after `instance`",
+            );
+            self.skip_to_next_sep_or_rbrace();
+            return None;
+        };
+        self.pos += 1;
+        let mut args = Vec::new();
+        while !matches!(
+            self.peek_kind(),
+            Some(TokKind::Keyword("where") | TokKind::LBrace | TokKind::SepNl) | None
+        ) {
+            let Some(arg) = self.try_parse_type_atom() else {
+                break;
+            };
+            args.push(arg);
+        }
+        let mut methods = Vec::new();
+        if self.peek_kind() == Some(&TokKind::Keyword("where")) {
+            self.pos += 1;
+        }
+        if self.peek_kind() == Some(&TokKind::LBrace) {
+            self.pos += 1;
+            loop {
+                self.skip_sep();
+                if self.peek_kind() == Some(&TokKind::RBrace) {
+                    self.pos += 1;
+                    break;
+                }
+                if self.peek().is_none() {
+                    self.err_span("E01009", self.cur_span(), "unterminated `instance` block");
+                    break;
+                }
+                let istart = self.cur_span().start;
+                let Some(TokKind::Lower(mname)) = self.peek_kind().cloned() else {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        "expected method implementation in `instance`",
+                    );
+                    self.skip_to_next_sep_or_rbrace();
+                    continue;
+                };
+                if let Some(eq) = self.parse_fun_eq_after_name(mname, false) {
+                    methods.push(Spanned::new(
+                        eq,
+                        ByteRange::new(istart, self.prev_span().end),
+                    ));
+                }
+            }
+        }
+        Some(Spanned::new(
+            Decl::Instance {
+                constraints,
+                class_name,
+                args,
+                methods,
+            },
+            ByteRange::new(start, self.prev_span().end),
+        ))
+    }
+
+    fn parse_default_decl(&mut self, start: usize) -> Option<Spanned<Decl>> {
+        self.pos += 1; // consume `default`
+        let mut types = Vec::new();
+        if self.peek_kind() == Some(&TokKind::LParen) {
+            self.pos += 1;
+            if self.peek_kind() != Some(&TokKind::RParen) {
+                loop {
+                    types.push(self.parse_type_expr()?);
+                    if self.peek_kind() == Some(&TokKind::Comma) {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let _ = self.expect_kind(&TokKind::RParen, "`)` in `default`");
+        } else {
+            types.push(self.parse_type_expr()?);
+        }
+        Some(Spanned::new(
+            Decl::Default { types },
             ByteRange::new(start, self.prev_span().end),
         ))
     }
@@ -1702,8 +2165,104 @@ impl<'a> Parser<'a> {
         Some(items)
     }
 
+    fn is_dep_fun_param(&self) -> bool {
+        if self.peek_kind() != Some(&TokKind::LParen)
+            || !matches!(self.peek_n(1), Some(TokKind::Lower(_)))
+            || self.peek_n(2) != Some(&TokKind::ColonColon)
+        {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while let Some(tok) = self.tokens.get(i) {
+            match tok.kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return self.tokens.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Arrow);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_refinement_brace(&self) -> bool {
+        if self.peek_kind() != Some(&TokKind::LBrace)
+            || !matches!(self.peek_n(1), Some(TokKind::Lower(_)))
+            || self.peek_n(2) != Some(&TokKind::ColonColon)
+        {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos + 3;
+        while let Some(tok) = self.tokens.get(i) {
+            match &tok.kind {
+                TokKind::LParen | TokKind::LBracket | TokKind::LBrace => depth += 1,
+                TokKind::RParen | TokKind::RBracket => depth = depth.saturating_sub(1),
+                TokKind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokKind::SepNl | TokKind::Eq if depth == 0 => return false,
+                TokKind::Pipe if depth == 0 => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn parse_type_expr(&mut self) -> Option<Spanned<TypeExpr>> {
-        let mut lhs = self.parse_type_app()?;
+        if self.is_dep_fun_param() {
+            let start = self.bump()?.span.start; // `(`
+            let Some(TokKind::Lower(param_name)) = self.bump().map(|t| t.kind) else {
+                return None;
+            };
+            self.pos += 1; // `::`
+            let param = self.parse_type_expr()?;
+            let _ = self.expect_kind(&TokKind::RParen, "`)`");
+            let _ = self.expect_kind(&TokKind::Arrow, "`->`");
+            let effect = if self.peek_kind() == Some(&TokKind::Lt) {
+                Some(self.parse_effect_row())
+            } else {
+                None
+            };
+            let ret = self.parse_type_expr()?;
+            let span = ByteRange::new(start, ret.span.end);
+            return Some(Spanned::new(
+                TypeExpr::DepFun {
+                    param_name,
+                    param: Box::new(param),
+                    effect,
+                    ret: Box::new(ret),
+                },
+                span,
+            ));
+        }
+
+        let mut lhs = self.parse_type_arith()?;
+        if self.peek_kind() == Some(&TokKind::FatArrow) {
+            self.pos += 1;
+            let constraints = self.type_expr_to_constraints(lhs)?;
+            let rhs = self.parse_type_expr()?;
+            let span = ByteRange::new(
+                constraints.first().map_or(rhs.span.start, |c| c.span.start),
+                rhs.span.end,
+            );
+            return Some(Spanned::new(
+                TypeExpr::Constrained {
+                    constraints,
+                    ty: Box::new(rhs),
+                },
+                span,
+            ));
+        }
         if self.peek_kind() == Some(&TokKind::Arrow) {
             self.pos += 1;
             let effect = if self.peek_kind() == Some(&TokKind::Lt) {
@@ -1743,6 +2302,66 @@ impl<'a> Parser<'a> {
         items
     }
 
+    fn parse_type_arith(&mut self) -> Option<Spanned<TypeExpr>> {
+        let mut lhs = self.parse_type_mul()?;
+        while let Some(op) = match self.peek_kind() {
+            Some(TokKind::Plus) => Some(TypeArithOp::Add),
+            Some(TokKind::Minus) => Some(TypeArithOp::Sub),
+            _ => None,
+        } {
+            self.pos += 1;
+            let rhs = self.parse_type_mul()?;
+            let span = ByteRange::new(lhs.span.start, rhs.span.end);
+            lhs = Spanned::new(
+                TypeExpr::Arith {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
+        Some(lhs)
+    }
+
+    fn parse_type_mul(&mut self) -> Option<Spanned<TypeExpr>> {
+        let mut lhs = self.parse_type_unary()?;
+        while self.peek_kind() == Some(&TokKind::Star) {
+            self.pos += 1;
+            let rhs = self.parse_type_unary()?;
+            let span = ByteRange::new(lhs.span.start, rhs.span.end);
+            lhs = Spanned::new(
+                TypeExpr::Arith {
+                    op: TypeArithOp::Mul,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
+        Some(lhs)
+    }
+
+    fn parse_type_unary(&mut self) -> Option<Spanned<TypeExpr>> {
+        if self.peek_kind() == Some(&TokKind::Minus) {
+            let start = self.bump()?.span.start;
+            let inner = self.parse_type_unary()?;
+            let span = ByteRange::new(start, inner.span.end);
+            if let TypeExpr::IntLit(n) = inner.node {
+                return Some(Spanned::new(TypeExpr::IntLit(n.negate()), span));
+            }
+            return Some(Spanned::new(
+                TypeExpr::Arith {
+                    op: TypeArithOp::Sub,
+                    lhs: Box::new(Spanned::new(TypeExpr::IntLit(BigInt::zero()), span)),
+                    rhs: Box::new(inner),
+                },
+                span,
+            ));
+        }
+        self.parse_type_app()
+    }
+
     fn parse_type_app(&mut self) -> Option<Spanned<TypeExpr>> {
         if self.peek_kind() == Some(&TokKind::Keyword("lazy")) {
             let start = self.cur_span().start;
@@ -1764,6 +2383,11 @@ impl<'a> Parser<'a> {
             TokKind::UnitLit => {
                 let sp = self.bump()?.span;
                 Some(Spanned::new(TypeExpr::Unit, sp))
+            }
+            TokKind::NatLit(raw) => {
+                let sp = self.bump()?.span;
+                let n = BigInt::from_decimal(&raw).ok()?;
+                Some(Spanned::new(TypeExpr::IntLit(n), sp))
             }
             TokKind::Upper(name) => {
                 let start = self.bump()?.span.start;
@@ -1793,6 +2417,28 @@ impl<'a> Parser<'a> {
             TokKind::Lower(name) => {
                 let sp = self.bump()?.span;
                 Some(Spanned::new(TypeExpr::Var(name), sp))
+            }
+            TokKind::LBrace if self.is_refinement_brace() => {
+                let start = self.bump()?.span.start; // `{`
+                let Some(TokKind::Lower(var)) = self.bump().map(|t| t.kind) else {
+                    return None;
+                };
+                self.pos += 1; // `::`
+                let base = self.parse_type_expr()?;
+                if !self.expect_kind(&TokKind::Pipe, "`|` in refinement type") {
+                    return None;
+                }
+                let pred = self.parse_expr()?;
+                let _ = self.expect_kind(&TokKind::RBrace, "`}` in refinement type");
+                let span = ByteRange::new(start, self.prev_span().end);
+                Some(Spanned::new(
+                    TypeExpr::Refined {
+                        var,
+                        base: Box::new(base),
+                        pred: Box::new(pred),
+                    },
+                    span,
+                ))
             }
             TokKind::LParen => {
                 let start = self.bump()?.span.start;

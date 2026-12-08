@@ -3,10 +3,11 @@
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json};
-use crate::numeric::{BigNat, BigRat};
+use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
-    BinOp, CaseBranch, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond,
-    ImportTarget, Module, Pattern, RecordField, Spanned, TypeExpr, VisibilitySpec, WhereItem,
+    BinOp, CaseBranch, ClassMethodSig, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardBranch,
+    GuardCond, ImportTarget, KindExpr, Module, Pattern, RecordField, Spanned, TypeArithOp,
+    TypeConstraint, TypeExpr, TypeParam, VisibilitySpec, WhereItem,
 };
 
 /// Source coordinate in `peg-hs` JSON (`offset` 0-based UTF-8 bytes, 1-based line/column).
@@ -427,7 +428,7 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
             let params_arr = ast_list(fields.get(1).ok_or("TypeAliasDecl missing params")?)?;
             let params = params_arr
                 .iter()
-                .map(|p| ast_text(p).map(str::to_owned))
+                .map(convert_type_param)
                 .collect::<Result<Vec<_>, _>>()?;
             let ty = convert_type(fields.get(2).ok_or("TypeAliasDecl missing ty")?)?;
             Ok(Decl::TypeAlias {
@@ -442,20 +443,101 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
             let params_arr = ast_list(fields.get(1).ok_or("DataDecl missing params")?)?;
             let params = params_arr
                 .iter()
-                .map(|p| ast_text(p).map(str::to_owned))
+                .map(convert_type_param)
                 .collect::<Result<Vec<_>, _>>()?;
             let ctors_arr = ast_list(fields.get(2).ok_or("DataDecl missing ctors")?)?;
             let mut ctors = Vec::with_capacity(ctors_arr.len());
             for c in ctors_arr {
                 ctors.push(Spanned::new(convert_data_ctor(c, bag, file)?, zero_span()));
             }
+            let deriving = match fields.get(4) {
+                Some(v) => ast_list(v)?
+                    .iter()
+                    .map(|d| ast_text(d).map(str::to_owned))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            };
             Ok(Decl::Data {
                 vis: convert_vis(fields.get(3)),
                 name,
                 params,
                 ctors,
-                deriving: Vec::new(),
+                deriving,
             })
+        }
+        "ClassDecl" => {
+            let supers = ast_list(fields.first().ok_or("ClassDecl missing supers")?)?
+                .iter()
+                .map(|c| convert_constraint(c).map(|tc| Spanned::new(tc, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let name = ast_text(fields.get(1).ok_or("ClassDecl missing name")?)?.to_owned();
+            let params = ast_list(fields.get(2).ok_or("ClassDecl missing params")?)?
+                .iter()
+                .map(convert_type_param)
+                .collect::<Result<Vec<_>, _>>()?;
+            let methods = ast_list(fields.get(3).ok_or("ClassDecl missing methods")?)?
+                .iter()
+                .map(|m| {
+                    let pair = ast_list(m)?;
+                    let mname = ast_text(pair.first().ok_or("Method missing name")?)?.to_owned();
+                    let mty = convert_type(pair.get(1).ok_or("Method missing type")?)?;
+                    Ok(Spanned::new(
+                        ClassMethodSig {
+                            name: mname,
+                            ty: Spanned::new(mty, zero_span()),
+                        },
+                        zero_span(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let vis = convert_vis(fields.get(4));
+            Ok(Decl::Class {
+                vis,
+                supers,
+                name,
+                params,
+                methods,
+                defaults: Vec::new(),
+            })
+        }
+        "InstanceDecl" => {
+            let constraints = ast_list(fields.first().ok_or("InstanceDecl missing constraints")?)?
+                .iter()
+                .map(|c| convert_constraint(c).map(|tc| Spanned::new(tc, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let class_name =
+                ast_text(fields.get(1).ok_or("InstanceDecl missing class")?)?.to_owned();
+            let args = ast_list(fields.get(2).ok_or("InstanceDecl missing args")?)?
+                .iter()
+                .map(|a| convert_type(a).map(|t| Spanned::new(t, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let methods_arr = ast_list(fields.get(3).ok_or("InstanceDecl missing methods")?)?;
+            let mut methods = Vec::with_capacity(methods_arr.len());
+            for m in methods_arr {
+                let AstValue::Node {
+                    fields: mfields, ..
+                } = m
+                else {
+                    return Err(format!("expected FunEqDecl in InstanceDecl, found {m:?}"));
+                };
+                methods.push(Spanned::new(
+                    convert_fun_eq(mfields, bag, file)?,
+                    zero_span(),
+                ));
+            }
+            Ok(Decl::Instance {
+                constraints,
+                class_name,
+                args,
+                methods,
+            })
+        }
+        "DefaultDecl" => {
+            let types = ast_list(fields.first().ok_or("DefaultDecl missing types")?)?
+                .iter()
+                .map(|t| convert_type(t).map(|ty| Spanned::new(ty, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Decl::Default { types })
         }
         "TypeSigDecl" => {
             let name = ast_text(fields.first().ok_or("TypeSigDecl missing name")?)?.to_owned();
@@ -527,6 +609,14 @@ fn convert_data_ctor(
             Ok(DataCtor {
                 name,
                 kind: CtorKind::Record(rec_fields),
+            })
+        }
+        "GadtCtor" => {
+            let name = ast_text(fields.first().ok_or("GadtCtor missing name")?)?.to_owned();
+            let ty = convert_type(fields.get(1).ok_or("GadtCtor missing type")?)?;
+            Ok(DataCtor {
+                name,
+                kind: CtorKind::Gadt(Spanned::new(ty, zero_span())),
             })
         }
         other => Err(format!("unknown DataCtor constructor `{other}`")),
@@ -646,6 +736,71 @@ fn convert_where_item(
     }
 }
 
+fn convert_type_param(v: &AstValue) -> Result<TypeParam, String> {
+    match v {
+        AstValue::Text(s) => Ok(TypeParam::unannotated(s)),
+        AstValue::Node {
+            constructor,
+            fields,
+            ..
+        } if constructor == "TypeParam" => {
+            let name = ast_text(fields.first().ok_or("TypeParam missing name")?)?.to_owned();
+            let kind = match fields.get(1) {
+                Some(AstValue::Null) | None => None,
+                Some(kv) => Some(Spanned::new(convert_kind(kv)?, zero_span())),
+            };
+            Ok(TypeParam { name, kind })
+        }
+        other => Err(format!("expected TypeParam, found {other:?}")),
+    }
+}
+
+fn convert_kind(v: &AstValue) -> Result<KindExpr, String> {
+    let AstValue::Node {
+        constructor,
+        fields,
+        ..
+    } = v
+    else {
+        return Err(format!("expected Kind node, found {v:?}"));
+    };
+    match constructor.as_str() {
+        "KindStar" => Ok(KindExpr::Star),
+        "KindValue" => Ok(KindExpr::Value(
+            ast_text(fields.first().ok_or("KindValue missing name")?)?.to_owned(),
+        )),
+        "KindArrow" => {
+            let l = convert_kind(fields.first().ok_or("KindArrow missing lhs")?)?;
+            let r = convert_kind(fields.get(1).ok_or("KindArrow missing rhs")?)?;
+            Ok(KindExpr::Arrow(
+                Box::new(Spanned::new(l, zero_span())),
+                Box::new(Spanned::new(r, zero_span())),
+            ))
+        }
+        other => Err(format!("unknown Kind constructor `{other}`")),
+    }
+}
+
+fn convert_constraint(v: &AstValue) -> Result<TypeConstraint, String> {
+    let AstValue::Node {
+        constructor,
+        fields,
+        ..
+    } = v
+    else {
+        return Err(format!("expected Constraint node, found {v:?}"));
+    };
+    if constructor != "Constraint" {
+        return Err(format!("unknown Constraint constructor `{constructor}`"));
+    }
+    let class_name = ast_text(fields.first().ok_or("Constraint missing class")?)?.to_owned();
+    let args = ast_list(fields.get(1).ok_or("Constraint missing args")?)?
+        .iter()
+        .map(|a| convert_type(a).map(|t| Spanned::new(t, zero_span())))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TypeConstraint { class_name, args })
+}
+
 fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
     let AstValue::Node {
         constructor,
@@ -690,6 +845,59 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
                 param: Box::new(Spanned::new(p, zero_span())),
                 effect: None,
                 ret: Box::new(Spanned::new(r, zero_span())),
+            })
+        }
+        "TyDepFun" => {
+            let param_name =
+                ast_text(fields.first().ok_or("TyDepFun missing param_name")?)?.to_owned();
+            let p = convert_type(fields.get(1).ok_or("TyDepFun missing param")?)?;
+            let r = convert_type(fields.get(2).ok_or("TyDepFun missing ret")?)?;
+            Ok(TypeExpr::DepFun {
+                param_name,
+                param: Box::new(Spanned::new(p, zero_span())),
+                effect: None,
+                ret: Box::new(Spanned::new(r, zero_span())),
+            })
+        }
+        "TyConstrained" => {
+            let constraints = ast_list(fields.first().ok_or("TyConstrained missing constraints")?)?
+                .iter()
+                .map(|c| convert_constraint(c).map(|tc| Spanned::new(tc, zero_span())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ty = convert_type(fields.get(1).ok_or("TyConstrained missing ty")?)?;
+            Ok(TypeExpr::Constrained {
+                constraints,
+                ty: Box::new(Spanned::new(ty, zero_span())),
+            })
+        }
+        "TyRefined" | "TyRefinement" => {
+            let var = ast_text(fields.first().ok_or("TyRefined missing var")?)?.to_owned();
+            let base = convert_type(fields.get(1).ok_or("TyRefined missing base")?)?;
+            let pred = convert_expr(fields.get(2).ok_or("TyRefined missing pred")?)?;
+            Ok(TypeExpr::Refined {
+                var,
+                base: Box::new(Spanned::new(base, zero_span())),
+                pred: Box::new(Spanned::new(pred, zero_span())),
+            })
+        }
+        "TyIntLit" => {
+            let raw = ast_text(fields.first().ok_or("TyIntLit missing val")?)?;
+            let n = BigInt::from_decimal(raw).map_err(|e| e.to_string())?;
+            Ok(TypeExpr::IntLit(n))
+        }
+        "TyArith" => {
+            let op = match ast_text(fields.first().ok_or("TyArith missing op")?)? {
+                "+" => TypeArithOp::Add,
+                "-" => TypeArithOp::Sub,
+                "*" => TypeArithOp::Mul,
+                other => return Err(format!("unknown TyArith op `{other}`")),
+            };
+            let lhs = convert_type(fields.get(1).ok_or("TyArith missing lhs")?)?;
+            let rhs = convert_type(fields.get(2).ok_or("TyArith missing rhs")?)?;
+            Ok(TypeExpr::Arith {
+                op,
+                lhs: Box::new(Spanned::new(lhs, zero_span())),
+                rhs: Box::new(Spanned::new(rhs, zero_span())),
             })
         }
         "TyLazy" => {
@@ -915,6 +1123,14 @@ fn convert_expr(v: &AstValue) -> Result<Expr, String> {
             Ok(Expr::Case {
                 scrutinee: Box::new(Spanned::new(scrutinee, zero_span())),
                 branches,
+            })
+        }
+        "ExprAssume" => {
+            let cond = convert_expr(fields.first().ok_or("ExprAssume missing cond")?)?;
+            let body = convert_expr(fields.get(1).ok_or("ExprAssume missing body")?)?;
+            Ok(Expr::Assume {
+                cond: Box::new(Spanned::new(cond, zero_span())),
+                body: Box::new(Spanned::new(body, zero_span())),
             })
         }
         other => Err(format!("unknown Expr constructor `{other}`")),
