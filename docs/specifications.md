@@ -195,3 +195,4 @@
 - [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted`）
 - [ADR 0016: バイナリ形式 `mcore-ir` の生成、`--emit mcore-ir`、および形式検証](adr/0016-emit-binary-mcore-ir.md)（`superseded`）
 - [ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)（`accepted`）
+- [ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)（`accepted-pending`）

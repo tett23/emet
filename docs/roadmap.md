@@ -19,7 +19,7 @@
 
 ### フロントエンドとパーサ
 
-- **`peg-hs` rc7 CLI との外部プロセス接続**：CST（具象構文木）と AST（抽象構文木）のデコーダ基盤（`src/peg_json.rs`）は実装済みである。`tett23/peg-hs` rc7（`tett23/peg-hs ADR 0105`）の正式リリース後に外部 `peg-hs` CLI の自動起動を接続する。
+- **`peg-hs` rc8 CLI との CBOR 接続（未実装）**：[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md) に基づき、`src/cbor.rs` の RFC 8949 デコーダ、`decode_peg_cbor`、`peg-hs parse --format cbor` 外部 CLI 接続、および `formal/Cbor.lean` を実装する。
 
 ### 形式検証（Lean 4 および TLA+）
 
