@@ -12,12 +12,15 @@ README.ja.md はその日本語訳である。
 ## 状態
 
 現在は調査および設計の段階であり、言語処理系の実装はまだない。
-設計判断は `docs/adr/` に ADR（Architecture Decision Record）として記録し、既存リポジトリから抽出した仕様は `docs/research/` に置いている。
+設計判断は `docs/adr/` に ADR（Architecture Decision Record）として記録し、今後の計画は [docs/roadmap.md](docs/roadmap.md) に、既存リポジトリから抽出した仕様と仕様案は `docs/research/` に置いている。
 
 - [tett23/golem における Emet 言語仕様の抽出](docs/research/golem-emet-specification.md)
 - [tett23/mimoid における Emet 拡張仕様とバックエンド要件の抽出](docs/research/mimoid-emet-extensions-and-backend.md)
 - [Emet 言語仕様の提案](docs/research/language-specification-proposal.md)
 - [emet CLI 仕様の提案](docs/research/cli-specification-proposal.md)
+
+CST と AST の取得には [tett23/peg-hs](https://github.com/tett23/peg-hs) を用いる予定であり、現在 rc7 のリリース準備中で、rc7 が CST と AST の JSON 出力に対応した後に接続する。
+また、Lean 4 によるコンパイラ停止性とマルチスレッド動作保証の証明もロードマップに加えている。
 
 ## 概要
 

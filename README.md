@@ -12,12 +12,15 @@ README.ja.md is a Japanese translation of it.
 ## Status
 
 This repository is in the research and design stage, with no language implementation yet.
-Design decisions will be recorded as ADRs (Architecture Decision Records) under `docs/adr/`, and extracted specifications from existing repositories are saved in `docs/research/`:
+Design decisions will be recorded as ADRs (Architecture Decision Records) under `docs/adr/`, the project plan is tracked in [docs/roadmap.md](docs/roadmap.md), and extracted specifications and proposals are saved in `docs/research/`:
 
 - [Emet language specification extracted from tett23/golem](docs/research/golem-emet-specification.md) (in Japanese)
 - [Emet extensions and compiler backend requirements extracted from tett23/mimoid](docs/research/mimoid-emet-extensions-and-backend.md) (in Japanese)
 - [Language specification proposal for emet](docs/research/language-specification-proposal.md) (in Japanese)
 - [CLI specification proposal for emet](docs/research/cli-specification-proposal.md) (in Japanese)
+
+CST and AST extraction is planned to use [tett23/peg-hs](https://github.com/tett23/peg-hs) once its rc7 release supports JSON output for CST and AST.
+Formal verification in Lean 4 for compiler termination and multithreaded execution safety is also planned on the roadmap.
 
 ## Overview
 
