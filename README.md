@@ -32,10 +32,10 @@ This project aims to extract and evolve Emet as a standalone Haskell-like progra
 Key characteristics inherited from the initial Emet specification include:
 
 - **Layout-independent syntax**: separates declarations, `where` bindings, and `case` branches by newlines without indentation rules or semicolons.
-- **Static typing with Hindley-Milner inference, higher-kinded types, and dependent refinements**: requires top-level type signatures while inferring local bindings, supports type classes and higher-kinded polymorphism, and incorporates dependent types, refinement types, and `assume` from the start.
-- **Rust-style project and module resolution**: configures packages with `emet.toml` following Rust module rules and rejects cyclic module dependencies at compile time.
+- **Static typing with Hindley-Milner inference, higher-kinded types, GADTs, and dependent refinements**: requires top-level type signatures while inferring local bindings, supports type classes, higher-kinded polymorphism, and GADTs, and incorporates dependent types, refinement types, and `assume` from the start.
+- **Rust-style project, visibility, and module resolution**: configures packages with `emet.toml`, follows Rust module and `pub` visibility rules, and rejects cyclic module dependencies at compile time.
 - **Deterministic, single-pass diagnostics (`tett23/golem` principles)**: assigns one unique error code per distinct cause, guarantees deterministic diagnostic output regardless of worker count or environment, and collects all independent errors in a single run without cascading false positives ("no whack-a-mole debugging").
-- **Strict evaluation with lazy `where` bindings**: evaluates function arguments eagerly from left to right and memoizes zero-argument `where` bindings on demand with cycle detection.
+- **Strict evaluation by default with explicit `lazy`**: evaluates function arguments eagerly from left to right, memoizes zero-argument `where` bindings on demand, and uses the explicit `lazy` keyword whenever call-by-need laziness is desired (with cycle detection).
 - **Koka-style algebraic effects**: tracks side effects in function arrow signatures using explicit row syntax (`<|e>` and `<E1 | e>`) without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
 - **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically and guarantees mutual tail-call optimization without loop statements.
 

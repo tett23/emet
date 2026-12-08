@@ -44,7 +44,7 @@ GHC 9.14.1 で確認した `base-4.22.0.0` の公開モジュールと、ブー�
 
 Haskell の API をそのまま取り込む場合でも、Emet 固有の言語規則との間で次の 4 点を調整する必要がある。
 
-1. **正格評価への適合**: Haskell は非正格評価を前提として無限リスト（`cycle`, `repeat`, 遅延 `foldr`）を多用するが、Emet は正格評価を基本とするため、有限リストや末尾再帰ベースの `foldl'` 主体で安全な関数群を設計する必要がある。
+1. **正格評価への適合と明示的 `lazy` の扱い**: Haskell は非正格評価を前提として無限リスト（`cycle`, `repeat`, 遅延 `foldr`）を多用するが、Emet は正格評価を基本としつつ遅延評価したい箇所に `lazy` キーワードを明示する言語設計であるため、標準集合は有限リストや末尾再帰ベースの `foldl'` 主体で安全な関数群として設計し、必要な遅延構造は明示的 `lazy` で扱う。
 2. **数値型クラスの再構成**: Emet は決定性のために浮動小数点数（`Float`, `Double`）を持たず、`Nat <: Int <: Rat` を持つ。したがって Haskell の `Floating` と `RealFloat` は省き、`Nat`, `Int`, `Rat` および固定幅整数（システム境界や暗号計算向けの `Word8` や `Word64` 等）に合う数値型クラス階層を定義する。
 3. **高階カインド（HKT）の採用とエフェクト行表記**: 本言語では高階カインド（HKT）を採用するため、`Functor`、`Applicative`、`Monad`、`Foldable`、`Traversable` を導入する。型構築子変数 `f a` との衝突を避けるべく、エフェクト行変数は先頭縦棒による開放明示記法（`<|e>` および `<E1 | e>`、閉鎖行は `<E1>`、詳細は [Emet 言語仕様の提案](language-specification-proposal.md)）へ統一する方針とし、パース細部を ADR で決める。また、`handle ... with { return x -> ... }` 構文の `return` と `Monad` のメソッド名 `return` が衝突するため、`handle` 節内の `return` を文脈キーワードにするか `Monad` では `pure` を用いて `return` を持たないかを ADR で定める。
 4. **`IO` と `unsafePerformIO` の廃止および Algebraic Effect への統一**: Emet では Haskell の `IO` モナド（`System.IO` の `IO a`）および `unsafePerformIO`（`System.IO.Unsafe`）を廃止し、すべての外部作用を Algebraic Effect に寄せる。Golem 版の仕様と同様にエフェクトの型は関数シグネチャの矢印に明示的に現れ、かつ対応するハンドラが定義されていないエフェクトはコンパイル時エラーとして検出する。
