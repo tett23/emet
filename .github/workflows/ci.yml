@@ -38,4 +38,20 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Install x86_64-unknown-linux-musl target
+        run: rustup target add x86_64-unknown-linux-musl
+      - name: Build static musl emet binary and verify zero libc/openssl/libresolv dynamic deps
+        run: |
+          set -eu
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --bin emet --target x86_64-unknown-linux-musl
+          ldd_out=$(ldd target/x86_64-unknown-linux-musl/debug/emet 2>&1 || true)
+          printf '%s\n' "$ldd_out"
+          for lib in libc libssl libcrypto libresolv; do
+            if printf '%s\n' "$ldd_out" | grep -qF "$lib"; then
+              echo "forbidden dynamic dependency detected: $lib" >&2
+              exit 1
+            fi
+          done
       - run: cargo test --locked --all-targets
+      - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
+        run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010

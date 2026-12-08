@@ -1,10 +1,10 @@
-//! Independent pure-Rust runtime foundation for `emet` (ADR 0007).
+//! Independent pure-Rust runtime foundation for `emet` (ADR 0007, ADR 0010).
 //!
 //! Provides:
 //! - [`os`]: libc-free Linux direct syscalls (`x86_64`/`aarch64`), Darwin `libSystem` ABI, and `SigNote`.
 //! - [`dns`]: `/etc/hosts` + `/etc/resolv.conf` + EDNS0 `1232` + UDP->TCP fallback DNS resolver.
 //! - [`crypto`]: pure-Rust SHA-256, HMAC, HKDF, X25519, AEAD, ECDSA P-256, and RSA verification.
-//! - [`x509`]: pure-Rust X.509 path and SAN-only hostname verification.
+//! - [`x509`]: pure-Rust X.509 path and SAN-only hostname verification + macOS `Security.framework`.
 //! - [`tls`]: pure-Rust TLS 1.2 and TLS 1.3 protocol state machine.
 
 pub mod crypto;
@@ -15,9 +15,7 @@ pub mod x509;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
@@ -25,6 +23,179 @@ use crate::eval::{HostEffectHandler, Value};
 use crate::numeric::{BigInt, BigNat};
 
 const MAX_SYMLINK_HOPS: usize = 40;
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::{Path, PathBuf};
+
+    use super::os::linux;
+
+    pub enum SymlinkProbe {
+        Symlink,
+        Other,
+        NotFound,
+    }
+
+    pub fn probe_symlink(path: &Path) -> Result<SymlinkProbe, String> {
+        match linux::lstat_path(path) {
+            Ok(st) if st.is_symlink() => Ok(SymlinkProbe::Symlink),
+            Ok(_) => Ok(SymlinkProbe::Other),
+            Err(e) if e.errno == linux::ENOENT => Ok(SymlinkProbe::NotFound),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn read_link(path: &Path) -> Result<PathBuf, String> {
+        linux::read_link_path(path).map_err(|e| e.to_string())
+    }
+
+    pub fn canonicalize(path: &Path) -> Result<PathBuf, String> {
+        linux::canonicalize(path).map_err(|e| e.to_string())
+    }
+
+    pub fn path_exists(path: &Path) -> bool {
+        linux::path_exists(path)
+    }
+
+    pub fn is_file(path: &Path) -> bool {
+        linux::is_file(path)
+    }
+
+    pub fn read_to_string(path: &Path) -> Result<String, String> {
+        linux::read_to_string(path)
+    }
+
+    pub fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+        linux::read_file(path).map_err(|e| e.to_string())
+    }
+
+    pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+        linux::write_file(path, data).map_err(|e| e.to_string())
+    }
+
+    pub fn create_dir_all(path: &Path) -> Result<(), String> {
+        linux::create_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub fn remove_file(path: &Path) -> Result<(), String> {
+        linux::remove_file(path).map_err(|e| e.to_string())
+    }
+
+    pub fn remove_dir_all(path: &Path) -> Result<(), String> {
+        linux::remove_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub fn read_dir_names(path: &Path) -> Result<Vec<String>, String> {
+        linux::read_dir_names(path).map_err(|e| e.to_string())
+    }
+
+    pub fn current_dir() -> Result<PathBuf, String> {
+        linux::getcwd().map_err(|e| e.to_string())
+    }
+
+    pub fn lookup_env(key: &str) -> Option<String> {
+        linux::lookup_env(key)
+    }
+
+    pub fn get_args() -> Vec<String> {
+        linux::get_args()
+    }
+
+    pub fn run_process(cmd: &str, args: &[String]) -> Result<i32, String> {
+        linux::run_process(cmd, args).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    pub enum SymlinkProbe {
+        Symlink,
+        Other,
+        NotFound,
+    }
+
+    pub fn probe_symlink(path: &Path) -> Result<SymlinkProbe, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Ok(SymlinkProbe::Symlink),
+            Ok(_) => Ok(SymlinkProbe::Other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SymlinkProbe::NotFound),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn read_link(path: &Path) -> Result<PathBuf, String> {
+        fs::read_link(path).map_err(|e| e.to_string())
+    }
+
+    pub fn canonicalize(path: &Path) -> Result<PathBuf, String> {
+        fs::canonicalize(path).map_err(|e| e.to_string())
+    }
+
+    pub fn path_exists(path: &Path) -> bool {
+        path.exists()
+    }
+
+    pub fn is_file(path: &Path) -> bool {
+        path.is_file()
+    }
+
+    pub fn read_to_string(path: &Path) -> Result<String, String> {
+        fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+
+    pub fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+        fs::read(path).map_err(|e| e.to_string())
+    }
+
+    pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+        fs::write(path, data).map_err(|e| e.to_string())
+    }
+
+    pub fn create_dir_all(path: &Path) -> Result<(), String> {
+        fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub fn remove_file(path: &Path) -> Result<(), String> {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+
+    pub fn remove_dir_all(path: &Path) -> Result<(), String> {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub fn read_dir_names(path: &Path) -> Result<Vec<String>, String> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let e = entry.map_err(|e| e.to_string())?;
+            entries.push(e.file_name().to_string_lossy().into_owned());
+        }
+        Ok(entries)
+    }
+
+    pub fn current_dir() -> Result<PathBuf, String> {
+        std::env::current_dir().map_err(|e| e.to_string())
+    }
+
+    pub fn lookup_env(key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+
+    pub fn get_args() -> Vec<String> {
+        std::env::args().collect()
+    }
+
+    pub fn run_process(cmd: &str, args: &[String]) -> Result<i32, String> {
+        let status = Command::new(cmd)
+            .args(args)
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(status.code().unwrap_or(-1))
+    }
+}
 
 /// Resolves `rel` inside `canon_root`, following symlinks component-by-component
 /// (including dangling symlinks) and ensuring the resolved path stays within `canon_root`.
@@ -65,52 +236,49 @@ pub(crate) fn resolve_contained_path(canon_root: &Path, rel: &Path) -> Result<Pa
         if saw_missing {
             continue;
         }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    hops += 1;
-                    if hops > MAX_SYMLINK_HOPS {
-                        return Err(
-                            "too many levels of symbolic links inside host sandbox".to_owned()
-                        );
-                    }
-                    let target = fs::read_link(&cur)
-                        .map_err(|e| format!("failed to read symlink `{}`: {e}", cur.display()))?;
-                    let mut target_segs: VecDeque<OsString> = VecDeque::new();
-                    if target.is_absolute() {
-                        cur = PathBuf::new();
-                        for comp in target.components() {
-                            match comp {
-                                Component::Prefix(p) => cur.push(p.as_os_str()),
-                                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
-                                Component::CurDir => {}
-                                Component::ParentDir => {
-                                    target_segs.push_back(OsString::from(".."));
-                                }
-                                Component::Normal(c) => target_segs.push_back(c.to_os_string()),
+        match platform::probe_symlink(&cur) {
+            Ok(platform::SymlinkProbe::Symlink) => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err("too many levels of symbolic links inside host sandbox".to_owned());
+                }
+                let target = platform::read_link(&cur)
+                    .map_err(|e| format!("failed to read symlink `{}`: {e}", cur.display()))?;
+                let mut target_segs: VecDeque<OsString> = VecDeque::new();
+                if target.is_absolute() {
+                    cur = PathBuf::new();
+                    for comp in target.components() {
+                        match comp {
+                            Component::Prefix(p) => cur.push(p.as_os_str()),
+                            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                target_segs.push_back(OsString::from(".."));
                             }
-                        }
-                    } else {
-                        cur.pop();
-                        for comp in target.components() {
-                            match comp {
-                                Component::CurDir => {}
-                                Component::ParentDir => {
-                                    target_segs.push_back(OsString::from(".."));
-                                }
-                                Component::Normal(c) => target_segs.push_back(c.to_os_string()),
-                                Component::RootDir | Component::Prefix(_) => {
-                                    return Err("invalid relative symlink target".to_owned());
-                                }
-                            }
+                            Component::Normal(c) => target_segs.push_back(c.to_os_string()),
                         }
                     }
-                    while let Some(front) = target_segs.pop_back() {
-                        pending.push_front(front);
+                } else {
+                    cur.pop();
+                    for comp in target.components() {
+                        match comp {
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                target_segs.push_back(OsString::from(".."));
+                            }
+                            Component::Normal(c) => target_segs.push_back(c.to_os_string()),
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err("invalid relative symlink target".to_owned());
+                            }
+                        }
                     }
                 }
+                while let Some(front) = target_segs.pop_back() {
+                    pending.push_front(front);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(platform::SymlinkProbe::Other) => {}
+            Ok(platform::SymlinkProbe::NotFound) => {
                 saw_missing = true;
             }
             Err(e) => {
@@ -129,8 +297,8 @@ pub(crate) fn resolve_contained_path(canon_root: &Path, rel: &Path) -> Result<Pa
 
     // Verify longest existing ancestor also canonicalizes inside `canon_root`.
     for ancestor in cur.ancestors() {
-        if ancestor.exists() {
-            let canon_anc = fs::canonicalize(ancestor)
+        if platform::path_exists(ancestor) {
+            let canon_anc = platform::canonicalize(ancestor)
                 .map_err(|e| format!("failed to canonicalize `{}`: {e}", ancestor.display()))?;
             if !canon_anc.starts_with(canon_root) {
                 return Err(format!(
@@ -175,7 +343,7 @@ impl RuntimeHostHandler {
     /// Creates a runtime host handler confined to `root` for file, directory, and path effects.
     #[must_use]
     pub fn with_sandbox_root(root: PathBuf) -> Self {
-        let canonical_sandbox_root = fs::canonicalize(&root).ok();
+        let canonical_sandbox_root = platform::canonicalize(&root).ok();
         Self {
             sandbox_root: Some(root),
             canonical_sandbox_root,
@@ -191,7 +359,7 @@ impl RuntimeHostHandler {
         if let Some(canon) = &self.canonical_sandbox_root {
             return Ok(Some(canon.clone()));
         }
-        fs::canonicalize(root)
+        platform::canonicalize(root)
             .map(Some)
             .map_err(|e| Box::new(host_err(format!("invalid sandbox root: {e}"))))
     }
@@ -298,69 +466,67 @@ impl HostEffectHandler for RuntimeHostHandler {
         match (effect, op, args) {
             ("File", "read", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                let content = fs::read_to_string(&p).map_err(|e| host_err(e.to_string()))?;
+                let content = platform::read_to_string(&p).map_err(host_err)?;
                 Ok(Value::String(content))
             }
             ("File", "write", [Value::String(path), Value::String(body)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
                 if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    let _ = platform::create_dir_all(parent);
                 }
-                fs::write(&p, body).map_err(|e| host_err(e.to_string()))?;
+                platform::write_bytes(&p, body.as_bytes()).map_err(host_err)?;
                 Ok(Value::Unit)
             }
             ("File", "exists", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                Ok(Value::Bool(p.is_file()))
+                Ok(Value::Bool(platform::is_file(&p)))
             }
             ("File", "remove", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                fs::remove_file(&p).map_err(|e| host_err(e.to_string()))?;
+                platform::remove_file(&p).map_err(host_err)?;
                 Ok(Value::Unit)
             }
             ("File", "readBytes", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                let data = fs::read(&p).map_err(|e| host_err(e.to_string()))?;
+                let data = platform::read_bytes(&p).map_err(host_err)?;
                 Ok(bytes_to_value(&data))
             }
             ("File", "writeBytes", [Value::String(path), bytes_val]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
                 let data = value_to_bytes(bytes_val).map_err(|d| *d)?;
                 if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    let _ = platform::create_dir_all(parent);
                 }
-                fs::write(&p, &data).map_err(|e| host_err(e.to_string()))?;
+                platform::write_bytes(&p, &data).map_err(host_err)?;
                 Ok(Value::Unit)
             }
             ("Dir", "listDir", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                let mut entries = Vec::new();
-                for entry in fs::read_dir(&p).map_err(|e| host_err(e.to_string()))? {
-                    let e = entry.map_err(|e| host_err(e.to_string()))?;
-                    entries.push(Value::String(e.file_name().to_string_lossy().into_owned()));
-                }
-                Ok(Value::List(entries))
+                let entries = platform::read_dir_names(&p).map_err(host_err)?;
+                Ok(Value::List(
+                    entries.into_iter().map(Value::String).collect(),
+                ))
             }
             ("Dir", "createDir", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                fs::create_dir_all(&p).map_err(|e| host_err(e.to_string()))?;
+                platform::create_dir_all(&p).map_err(host_err)?;
                 Ok(Value::Unit)
             }
             ("Dir", "currentDir", [Value::Unit]) => {
                 let p = match self.effective_canonical_root().map_err(|d| *d)? {
                     Some(root) => root,
-                    None => std::env::current_dir().map_err(|e| host_err(e.to_string()))?,
+                    None => platform::current_dir().map_err(host_err)?,
                 };
                 Ok(Value::String(p.to_string_lossy().into_owned()))
             }
             ("Dir", "removeDir", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                fs::remove_dir_all(&p).map_err(|e| host_err(e.to_string()))?;
+                platform::remove_dir_all(&p).map_err(host_err)?;
                 Ok(Value::Unit)
             }
             ("Path", "canonicalize", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                let canon = fs::canonicalize(&p).map_err(|e| host_err(e.to_string()))?;
+                let canon = platform::canonicalize(&p).map_err(host_err)?;
                 if let Some(canon_root) = self.effective_canonical_root().map_err(|d| *d)?
                     && !canon.starts_with(&canon_root)
                 {
@@ -370,7 +536,7 @@ impl HostEffectHandler for RuntimeHostHandler {
             }
             ("Path", "pathExists", [Value::String(path)]) => {
                 let p = self.resolve_path(path).map_err(|d| *d)?;
-                Ok(Value::Bool(p.exists()))
+                Ok(Value::Bool(platform::path_exists(&p)))
             }
             ("Env", "lookupEnv", [Value::String(key)]) => {
                 let guard = self
@@ -380,7 +546,7 @@ impl HostEffectHandler for RuntimeHostHandler {
                 let val = guard
                     .get(key)
                     .cloned()
-                    .or_else(|| std::env::var(key).ok())
+                    .or_else(|| platform::lookup_env(key))
                     .map(Value::String);
                 Ok(make_maybe(val))
             }
@@ -392,16 +558,19 @@ impl HostEffectHandler for RuntimeHostHandler {
                 guard.insert(key.clone(), val.clone());
                 Ok(Value::Unit)
             }
-            ("Env", "getArgs", [Value::Unit]) => {
-                Ok(Value::List(std::env::args().map(Value::String).collect()))
-            }
+            ("Env", "getArgs", [Value::Unit]) => Ok(Value::List(
+                platform::get_args()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            )),
             ("Time", "unixSecs", [Value::Unit]) | ("Clock", "now", [Value::Unit]) => {
                 let secs = os::wall_time_secs().map_err(|e| host_err(e.to_string()))?;
                 Ok(Value::Int(BigInt::from_i64(secs)))
             }
             ("Time", "monotonicNanos", [Value::Unit]) => {
                 let ns = os::monotonic_nanos().map_err(|e| host_err(e.to_string()))?;
-                Ok(Value::Int(BigInt::from_i64(ns as i64)))
+                Ok(Value::Int(BigInt::from_nat(BigNat::from_u64(ns))))
             }
             ("Time", "sleepMs", [ms_val]) | ("Timeout", "afterMs", [ms_val]) => {
                 let ms = value_to_i64(ms_val).map_err(|d| *d)?.max(0) as u64;
@@ -430,13 +599,8 @@ impl HostEffectHandler for RuntimeHostHandler {
                     };
                     str_args.push(s.clone());
                 }
-                let status = Command::new(cmd)
-                    .args(&str_args)
-                    .status()
-                    .map_err(|e| host_err(e.to_string()))?;
-                Ok(Value::Int(BigInt::from_i64(i64::from(
-                    status.code().unwrap_or(-1),
-                ))))
+                let code = platform::run_process(cmd, &str_args).map_err(host_err)?;
+                Ok(Value::Int(BigInt::from_i64(i64::from(code))))
             }
             ("Console", "print", [Value::String(msg)]) => {
                 println!("{msg}");

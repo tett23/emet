@@ -108,7 +108,7 @@
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
-- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、および並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
+- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、インメモリ ELF64 vDSO 境界と検査付き時刻演算モデル（`formal/VdsoAndSyscall.lean`、[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、および並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
 夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
 
@@ -144,8 +144,10 @@
 
 - **言語側標準ライブラリ**：`Prelude`、`Eq`、`Ord`、`Show`、`Read`、`Enum`、`Bounded`、数値および制御型クラス（`Functor`, `Applicative`, `Monad`, `Foldable`, `Traversable`）、`List`、`String`、`Symbol`、`Bytes`、`Map`、`Set`、ならびにエフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net` 等）を Haskell 標準ライブラリにならって提供し、実際の利用に応じて収録範囲を調整する。
 ただし正格評価に合わせた設計とし、`Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
-- **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では C の libc に一切依存せず直接システムコール（`Syscall6` 等）と vDSO を呼び出し、macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と async-signal-safe な `pipe` 通知を用いる。
-サンドボックスが指定された `RuntimeHostHandler` は、正規化済みの `canonical_sandbox_root` を保持し、未存在リーフを含む各要素のシンボリックリンク解決結果がその配下に収まることを強制する（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
+- **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
+  Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
+  macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
+  サンドボックスが指定された `RuntimeHostHandler` は、正規化済みの `canonical_sandbox_root` を保持し、未存在リーフを含む各要素のシンボリックリンク解決結果がその配下に収まることを強制する（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
 - **pure Rust ネットワーク、暗号、TLS、および X.509**：`/etc/hosts` と `/etc/resolv.conf` を直接読む DNS リゾルバ（UDP EDNS0 `1232` バイトと `Truncated` 時 TCP フォールバック）、pure Rust 暗号プリミティブ（`openssl` や FFI 非依存）、TLS 1.2 および TLS 1.3、ならびに SAN 検証（CN 無視）と循環および検証回数上限（`maxChainSignatureChecks = 100`）を備えた X.509 パス検証を Go の実装と適合テスト群を手本に実装する。
   暗号プリミティブでは、ECDSA P-256 署名と演算の固定長定数時間化および RFC 6979 決定的ナンス生成、ビットスライスによる定数時間 AES-128、ビットマスクによる定数時間 GHASH、ならびに冗長先頭 `0x00` バイトを拒否する正規 DER 整数検証を実装し、外部既知ベクタと 4 GiB 超 SHA-256 境界で検証する（[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）。
 
@@ -173,7 +175,7 @@
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`superseded`）
 - [ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化](adr/0008-integrated-testing-library-and-parallel-runner.md)（`superseded`）
 - [ADR 0009: パス封じ込め強制、パーサ再帰深度上限、および境界形式検証](adr/0009-sandbox-path-containment-and-recursion-bounds.md)（`accepted`）
-- [ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合](adr/0010-linux-syscall-vdso-and-macos-trust.md)（`accepted-pending`）
+- [ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合](adr/0010-linux-syscall-vdso-and-macos-trust.md)（`accepted`）
 - [ADR 0011: Go 準拠 DNS リゾルバの DoS およびスプーフィング対策と解決網羅テスト](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)（`accepted-pending`）
 - [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted`）
 - [ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)（`accepted-pending`）

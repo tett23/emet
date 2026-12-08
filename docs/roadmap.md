@@ -28,7 +28,6 @@
 
 ### 監査指摘のセキュリティおよび適合是正
 
-- **Linux 完全 libc 非依存システムコール境界および macOS 信頼統合（未実装）**：[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md) に基づき、インメモリ `PT_DYNAMIC` vDSO 解決、Linux ネットワークおよび FS の直接 syscall 化、`ldd` `"libc"` 検査、`Security.framework` 統合、および `formal/VdsoAndSyscall.lean` を実装する。
 - **DNS リゾルバの DoS およびスプーフィング対策（未実装）**：[ADR 0011](adr/0011-dns-resolver-dos-and-spoofing-hardening.md) に基づき、254 バイト上限、ラベル内 `.` 禁止、UDP 応答検証、`trust-ad`/`CNAME`/`NODATA` 対応、実結合テスト、および `formal/DnsName.lean` を実装する。
 - **TLS 1.2/1.3・X.509 修正およびコーパス適合検証（未実装）**：[ADR 0013](adr/0013-tls-x509-security-fixes-and-corpus-verification.md) に基づき、平文 `CloseNotify` 拒否、`CCS` 上限、暗号・RSA・センチネル修正、未知 `critical` 拡張拒否、RFC 9618、`BoGo`・`x509-limbo`、および `formal/TlsHandshake.tla` と `formal/X509Verify.lean` を実装する。
 - **テストランナー実タイムアウト、状態機械照合、および CI ツールチェーン固定（未実装）**：[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、`timeout_ms` 強制打ち切り、CST `doctest`・JSON 整合、戻り値照合、`rust-toolchain.toml`、および TLA+ タイムアウト拡張を実装する。

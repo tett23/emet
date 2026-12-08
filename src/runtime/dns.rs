@@ -6,9 +6,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(not(target_os = "linux"))]
 use std::fs;
+#[cfg(not(target_os = "linux"))]
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(target_os = "linux"))]
+use std::net::{TcpStream, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::time::Duration;
 
 /// Maximum EDNS0 UDP payload size (aligned with Go `maxDNSPacketSize = 1232`).
@@ -54,9 +60,18 @@ impl HostsTable {
     /// Reads `/etc/hosts` from disk, returning an empty table if unavailable.
     #[must_use]
     pub fn load_system() -> Self {
-        fs::read_to_string("/etc/hosts")
-            .map(|raw| Self::parse(&raw))
-            .unwrap_or_default()
+        #[cfg(target_os = "linux")]
+        {
+            crate::runtime::os::linux::read_to_string(Path::new("/etc/hosts"))
+                .map(|raw| Self::parse(&raw))
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::read_to_string("/etc/hosts")
+                .map(|raw| Self::parse(&raw))
+                .unwrap_or_default()
+        }
     }
 
     /// Parses `/etc/hosts` content (`#` comments, IP + hostnames).
@@ -134,9 +149,18 @@ impl DnsConfig {
     /// Reads `/etc/resolv.conf`, falling back to Go-compatible defaults on error.
     #[must_use]
     pub fn load_system() -> Self {
-        fs::read_to_string("/etc/resolv.conf")
-            .map(|raw| Self::parse_resolv_conf(&raw))
-            .unwrap_or_default()
+        #[cfg(target_os = "linux")]
+        {
+            crate::runtime::os::linux::read_to_string(Path::new("/etc/resolv.conf"))
+                .map(|raw| Self::parse_resolv_conf(&raw))
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::read_to_string("/etc/resolv.conf")
+                .map(|raw| Self::parse_resolv_conf(&raw))
+                .unwrap_or_default()
+        }
     }
 
     /// Parses `/etc/resolv.conf` text into a [`DnsConfig`].
@@ -681,19 +705,24 @@ impl DnsResolver {
         expected_id: u16,
         packet: &[u8],
     ) -> Result<DnsMessage, DnsError> {
-        let bind_addr = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-        let sock = UdpSocket::bind(bind_addr).map_err(|e| DnsError::Io(e.to_string()))?;
-        sock.set_read_timeout(Some(self.config.timeout))
-            .map_err(|e| DnsError::Io(e.to_string()))?;
-        sock.set_write_timeout(Some(self.config.timeout))
-            .map_err(|e| DnsError::Io(e.to_string()))?;
-        sock.connect(ns).map_err(|e| DnsError::Io(e.to_string()))?;
-        sock.send(packet).map_err(|e| DnsError::Io(e.to_string()))?;
-
         let mut buf = [0u8; MAX_DNS_PACKET_SIZE];
-        let n = sock
-            .recv(&mut buf)
+        #[cfg(target_os = "linux")]
+        let n = crate::runtime::os::linux::udp_exchange(ns, self.config.timeout, packet, &mut buf)
             .map_err(|e| DnsError::Io(e.to_string()))?;
+
+        #[cfg(not(target_os = "linux"))]
+        let n = {
+            let bind_addr = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let sock = UdpSocket::bind(bind_addr).map_err(|e| DnsError::Io(e.to_string()))?;
+            sock.set_read_timeout(Some(self.config.timeout))
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            sock.set_write_timeout(Some(self.config.timeout))
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            sock.connect(ns).map_err(|e| DnsError::Io(e.to_string()))?;
+            sock.send(packet).map_err(|e| DnsError::Io(e.to_string()))?;
+            sock.recv(&mut buf)
+                .map_err(|e| DnsError::Io(e.to_string()))?
+        };
         let msg = decode_message(&buf[..n])?;
         if msg.header.id != expected_id {
             return Err(DnsError::MalformedPacket("DNS transaction ID mismatch"));
@@ -707,31 +736,39 @@ impl DnsResolver {
         expected_id: u16,
         packet: &[u8],
     ) -> Result<DnsMessage, DnsError> {
-        let mut stream = TcpStream::connect_timeout(&ns, self.config.timeout)
-            .map_err(|e| DnsError::Io(e.to_string()))?;
-        stream
-            .set_read_timeout(Some(self.config.timeout))
-            .map_err(|e| DnsError::Io(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(self.config.timeout))
+        #[cfg(target_os = "linux")]
+        let resp_buf = crate::runtime::os::linux::tcp_dns_exchange(ns, self.config.timeout, packet)
             .map_err(|e| DnsError::Io(e.to_string()))?;
 
-        let len_prefix = (packet.len() as u16).to_be_bytes();
-        stream
-            .write_all(&len_prefix)
-            .and_then(|()| stream.write_all(packet))
-            .and_then(|()| stream.flush())
-            .map_err(|e| DnsError::Io(e.to_string()))?;
+        #[cfg(not(target_os = "linux"))]
+        let resp_buf = {
+            let mut stream = TcpStream::connect_timeout(&ns, self.config.timeout)
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            stream
+                .set_read_timeout(Some(self.config.timeout))
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            stream
+                .set_write_timeout(Some(self.config.timeout))
+                .map_err(|e| DnsError::Io(e.to_string()))?;
 
-        let mut resp_len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut resp_len_buf)
-            .map_err(|e| DnsError::Io(e.to_string()))?;
-        let resp_len = usize::from(u16::from_be_bytes(resp_len_buf));
-        let mut resp_buf = vec![0u8; resp_len];
-        stream
-            .read_exact(&mut resp_buf)
-            .map_err(|e| DnsError::Io(e.to_string()))?;
+            let len_prefix = (packet.len() as u16).to_be_bytes();
+            stream
+                .write_all(&len_prefix)
+                .and_then(|()| stream.write_all(packet))
+                .and_then(|()| stream.flush())
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+
+            let mut resp_len_buf = [0u8; 2];
+            stream
+                .read_exact(&mut resp_len_buf)
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            let resp_len = usize::from(u16::from_be_bytes(resp_len_buf));
+            let mut resp_buf = vec![0u8; resp_len];
+            stream
+                .read_exact(&mut resp_buf)
+                .map_err(|e| DnsError::Io(e.to_string()))?;
+            resp_buf
+        };
         let msg = decode_message(&resp_buf)?;
         if msg.header.id != expected_id {
             return Err(DnsError::MalformedPacket("DNS transaction ID mismatch"));

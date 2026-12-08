@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、および [ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーの安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、および [ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーの安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -55,10 +55,22 @@
 | `Emet.Crypto.aesSboxBitslice_eq_table` | `src/runtime/crypto.rs` の `aes_sbox_bitslice` | 全 256 入力に対する参照 S-box テーブルとの完全一致 |
 | `Emet.Crypto.canonicalDerUint_injective` | `src/runtime/crypto.rs` の `parse_der_uint` | 非負正規 DER 整数バイト列と数値の単射性 |
 
+## インメモリ vDSO 境界および時刻演算モデル（Lean 4）
+
+インメモリ ELF64 vDSO の `PT_LOAD` と `PT_DYNAMIC` の範囲計算および `sec * 10^9 + nsec` の検査付き時刻演算のオーバーフロー防止は、[formal/VdsoAndSyscall.lean](../../formal/VdsoAndSyscall.lean) で定義する（[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
+このモデルは、[src/runtime/os.rs](../../src/runtime/os.rs) の `parse_elf64_vdso_symbol`、`vaddr_to_offset`、および `checked_timespec_nanos` ならびに [src/runtime/mod.rs](../../src/runtime/mod.rs) の `Time.monotonicNanos` に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.VdsoAndSyscall.vaddrToOffset_lt` | `src/runtime/os.rs` の `vaddr_to_offset` | 仮想アドレスから画像オフセットへの変換が常に `imageLen` 未満に収まる性質 |
+| `Emet.VdsoAndSyscall.phdrSlot_in_bounds` | `src/runtime/os.rs` の `parse_elf64_vdso_symbol` | 検証済みプログラムヘッダ配列の添字アクセス境界安全性 |
+| `Emet.VdsoAndSyscall.resolveDynamicSymbolOffset_in_bounds` | `src/runtime/os.rs` の `parse_elf64_vdso_symbol` | `PT_LOAD` と `PT_DYNAMIC` によるシンボル解決結果の境界内収束と短画像時 `none` 返却 |
+| `Emet.VdsoAndSyscall.checkedTimespecNanos_le_u64Cap` | `src/runtime/os.rs` の `checked_timespec_nanos` | 検査付き `sec * 10^9 + nsec` 演算の `u64` 上限遵守と桁溢れ時 `none` 返却 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
