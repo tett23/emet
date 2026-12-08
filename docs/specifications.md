@@ -158,7 +158,7 @@
 
 ## ADR 一覧
 
-- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`accepted-pending`）
+- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`accepted`）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`accepted`）
 - [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`accepted-pending`）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`accepted-pending`）

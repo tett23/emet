@@ -1,9 +1,16 @@
 //! `emet`: a Haskell-like functional programming language implemented in Rust.
 
+pub mod check;
 pub mod diagnostic;
+pub mod eval;
 pub mod explain;
+pub mod json;
 pub mod manifest;
 pub mod module;
+pub mod numeric;
+pub mod pattern;
+pub mod peg_json;
+pub mod syntax;
 
 use std::io::Write;
 

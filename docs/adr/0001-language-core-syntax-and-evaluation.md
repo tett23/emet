@@ -1,6 +1,6 @@
 # ADR 0001: 言語核と構文および数値と評価モデルの確定
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

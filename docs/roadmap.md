@@ -19,11 +19,11 @@
 
 ### フロントエンドとパーサ
 
-- **`peg-hs` による AST と CST の JSON 取得**（未実装、[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：CST（具象構文木）と AST（抽象構文木）の取得には `peg-hs` を用いる。`peg-hs` は現在 rc7 のリリース準備中であり（`tett23/peg-hs ADR 0105`、`accepted-pending`）、リリース後はまず `peg-hs` が出力する AST JSON をフロントエンド入力として接続し、CST JSON は整形やエディタ支援へ順次活用する。
+- **`peg-hs` による AST と CST の JSON 取得**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：CST（具象構文木）と AST（抽象構文木）の取得には `peg-hs` を用いる。`peg-hs` は現在 rc7 のリリース準備中であり（`tett23/peg-hs ADR 0105`、`accepted-pending`）、リリース後はまず `peg-hs` が出力する AST JSON をフロントエンド入力として接続し、CST JSON は整形やエディタ支援へ順次活用する（`peg-hs` rc7 JSON デコーダ基盤は実装済み）。
 
 ### コア言語、評価器、標準ライブラリ、および CLI
 
-- **木構造評価器と言語核の実装**（未実装、[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0003](adr/0003-type-system-hkt-dependent-refinements.md)、[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[仕様書](specifications.md) および採択済み ADR をもとに、初期実行系として Rust 製の木構造評価器を実装し、最小のコードがコンパイルできるようになった段階からコンパイル基盤への移行を始める。
+- **木構造評価器と言語核の実装**（未実装、[ADR 0003](adr/0003-type-system-hkt-dependent-refinements.md)、[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[仕様書](specifications.md) および採択済み ADR をもとに、初期実行系として Rust 製の木構造評価器を実装し、最小のコードがコンパイルできるようになった段階からコンパイル基盤への移行を始める（基本構文、`Nat <: Int <: Rat`、Maranget 網羅性検査、明示的 `lazy` と `where` メモ化、および相互末尾再帰対応の木構造評価器は実装済み）。
 言語核には、字句および改行区切り構文、正格評価を基本とした `where` および `lazy` キーワードによる明示的遅延評価、高階カインド（HKT）と GADTs を採用した型システム（`Nat <: Int <: Rat` と型クラス）、最初から基礎として導入する依存型と精製型および `assume`、Rust 準拠のモジュール解決と `pub` 可視性制御（循環参照はコンパイル時エラー）、ならびに `IO` と `unsafePerformIO` を廃した Koka 風 Algebraic Effect（`<|e>` と `<E1 | e>` による開放行変数明示記法と未処理エフェクトのコンパイル時エラー検査）を実装する。
 - **Haskell 準拠の標準ライブラリの実装**（未実装、[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）：[標準ライブラリの仕様調査](research/standard-library-specification.md) および [ADR 0007](adr/0007-standard-library-and-independent-runtime.md) に基づき、基本的には Haskell 標準ライブラリを踏襲して取り込み、使いながら収録範囲を調整する。
 - **libc 非依存および OpenSSL 非依存のランタイム基盤の実装**（未実装、[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）：[標準ライブラリの仕様調査](research/standard-library-specification.md) および [ADR 0007](adr/0007-standard-library-and-independent-runtime.md) に基づき、Go 標準ライブラリのコードとテストを手本として、システムコール直叩きの OS 境界、pure Rust の DNS リゾルバ、暗号プリミティブ、TLS、および X.509 検証を実装する。
