@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::effects::{BUILTIN_HOST_OPS, is_protected_host_effect};
+use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::module::{ModuleId, resolve_project_from_dir};
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
@@ -907,9 +907,29 @@ impl TypeEnv {
             default_types: vec![Ty::Rat],
         };
         for prim in [
-            "Nat", "Int", "Rat", "Bool", "Unit", "Char", "String", "Symbol", "Ordering", "Bytes",
-            "Word", "Word8", "Word16", "Word32", "Word64", "Int8", "Int16", "Int32", "Int64",
+            "Nat",
+            "Int",
+            "Rat",
+            "Bool",
+            "Unit",
+            "Char",
+            "String",
+            "Symbol",
+            "Ordering",
+            "Bytes",
+            "Word",
+            "Word8",
+            "Word16",
+            "Word32",
+            "Word64",
+            "Int8",
+            "Int16",
+            "Int32",
+            "Int64",
             "Ratio",
+            "TestTree",
+            "DependencyType",
+            "DeleteOutput",
         ] {
             env.types.insert(
                 prim.to_owned(),
@@ -920,7 +940,15 @@ impl TypeEnv {
                 },
             );
         }
-        for hkt in ["List", "Maybe", "NonEmpty", "Set"] {
+        for hkt in [
+            "List",
+            "Maybe",
+            "NonEmpty",
+            "Set",
+            "Gen",
+            "Range",
+            "StateCommand",
+        ] {
             env.types.insert(
                 hkt.to_owned(),
                 DataInfo {
@@ -994,6 +1022,30 @@ impl TypeEnv {
                     field_names: None,
                     field_types: Vec::new(),
                     ret_type: Ty::Con("Ordering".to_owned()),
+                },
+            );
+        }
+        for dep_ctor in ["AllSucceed", "AllFinish"] {
+            env.ctors.insert(
+                dep_ctor.to_owned(),
+                CtorDef {
+                    type_name: "DependencyType".to_owned(),
+                    quantified_vars: BTreeSet::new(),
+                    field_names: None,
+                    field_types: Vec::new(),
+                    ret_type: Ty::Con("DependencyType".to_owned()),
+                },
+            );
+        }
+        for del_ctor in ["Never", "OnPass", "Always"] {
+            env.ctors.insert(
+                del_ctor.to_owned(),
+                CtorDef {
+                    type_name: "DeleteOutput".to_owned(),
+                    quantified_vars: BTreeSet::new(),
+                    field_names: None,
+                    field_types: Vec::new(),
+                    ret_type: Ty::Con("DeleteOutput".to_owned()),
                 },
             );
         }
@@ -1074,34 +1126,43 @@ impl TypeEnv {
         let host_ty = |s: &str| match s {
             "String" => Ty::String,
             "Unit" => Ty::Unit,
+            "Nat" => Ty::Nat,
             "Int" => Ty::Int,
             "Bool" => Ty::Bool,
             "ListString" => Ty::List(Box::new(Ty::String)),
             "MaybeString" => Ty::Maybe(Box::new(Ty::String)),
+            "a" => Ty::Var("a".to_owned()),
             other => Ty::Con(other.to_owned()),
         };
-        for spec in BUILTIN_HOST_OPS {
-            let entry = self
-                .effects
-                .entry(spec.effect.to_owned())
-                .or_insert_with(|| EffectInfo {
-                    name: spec.effect.to_owned(),
-                    params: Vec::new(),
-                    is_host: true,
-                    ops: BTreeMap::new(),
-                });
-            let arg_tys: Vec<Ty> = spec.args.iter().map(|a| host_ty(a)).collect();
-            let ret_ty = host_ty(spec.ret);
-            entry.ops.insert(
-                spec.op.to_owned(),
-                EffectOpInfo {
-                    effect_name: spec.effect.to_owned(),
-                    effect_params: Vec::new(),
-                    arg_tys,
-                    ret_ty,
-                    extra_vars: BTreeSet::new(),
-                },
-            );
+        for (is_host, ops) in [(true, BUILTIN_HOST_OPS), (false, BUILTIN_TEST_OPS)] {
+            for spec in ops {
+                let entry = self
+                    .effects
+                    .entry(spec.effect.to_owned())
+                    .or_insert_with(|| EffectInfo {
+                        name: spec.effect.to_owned(),
+                        params: Vec::new(),
+                        is_host,
+                        ops: BTreeMap::new(),
+                    });
+                let arg_tys: Vec<Ty> = spec.args.iter().map(|a| host_ty(a)).collect();
+                let ret_ty = host_ty(spec.ret);
+                let mut extra_vars = BTreeSet::new();
+                for at in &arg_tys {
+                    collect_free_vars(at, &mut extra_vars);
+                }
+                collect_free_vars(&ret_ty, &mut extra_vars);
+                entry.ops.insert(
+                    spec.op.to_owned(),
+                    EffectOpInfo {
+                        effect_name: spec.effect.to_owned(),
+                        effect_params: Vec::new(),
+                        arg_tys,
+                        ret_ty,
+                        extra_vars,
+                    },
+                );
+            }
         }
     }
 
@@ -5422,6 +5483,20 @@ fn check_type_expr_golem(
 // ============================================================================
 // Module & Multi-Module Checking Entry Points
 // ============================================================================
+
+/// Returns top-level binding names declared with exact type `TestTree` in source order.
+#[must_use]
+pub fn test_tree_binding_names(module: &Module) -> Vec<String> {
+    let mut out = Vec::new();
+    for decl in &module.decls {
+        if let Decl::TypeSig { name, ty, .. } = &decl.node
+            && matches!(&ty.node, TypeExpr::Con(t) if t == "TestTree")
+        {
+            out.push(name.clone());
+        }
+    }
+    out
+}
 
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {

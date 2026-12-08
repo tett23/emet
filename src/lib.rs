@@ -14,6 +14,8 @@ pub mod peg_json;
 pub mod runtime;
 pub mod stdlib;
 pub mod syntax;
+pub mod testing;
+pub mod timings;
 pub mod typesys;
 
 use std::io::Write;
@@ -39,6 +41,7 @@ Options:
   -v, --verbose    Show additional diagnostic details
 
 Subcommands:
+  test             Run tests, doctests, golden tests, or inspect test timings
   explain          List diagnostic codes or explain specific codes
   help             Print help for emet or a subcommand
 ";
@@ -108,6 +111,7 @@ fn dispatch_subcommand(
     stderr: &mut dyn Write,
 ) -> i32 {
     match subcommand {
+        "test" => crate::testing::run_test_cli(rest, stdout, stderr),
         "explain" => run_explain_cli(rest, stdout, stderr),
         "help" => run_help_cli(rest, stdout, stderr),
         other => {
@@ -170,6 +174,11 @@ fn run_help_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
             0
         }
         [target] => match target.as_str() {
+            "test" => {
+                let _ = stdout.write_all(crate::testing::TEST_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
             "explain" => {
                 let _ = stdout.write_all(EXPLAIN_HELP.as_bytes());
                 let _ = stdout.flush();

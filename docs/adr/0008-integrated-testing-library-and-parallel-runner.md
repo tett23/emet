@@ -1,6 +1,6 @@
 # ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
