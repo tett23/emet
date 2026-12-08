@@ -1,6 +1,10 @@
-//! Decoder for `tett23/peg-hs` rc7 `{ cst, ast, errors }` JSON output
-//! (`tett23/peg-hs ADR 0105`).
+//! Decoder for `tett23/peg-hs` rc7/rc8 `{ cst, ast, errors }` JSON and CBOR outputs
+//! (`tett23/peg-hs ADR 0105`, `ADR 0107`, `ADR 0108`).
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::cbor::parse_cbor;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -125,6 +129,260 @@ pub fn decode_peg_json(json_str: &str) -> Result<PegParseOutput, DiagnosticBag> 
             Err(bag)
         }
     }
+}
+
+/// Supported wire payload formats emitted by `peg-hs parse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PegPayloadFormat {
+    Json,
+    Cbor,
+}
+
+/// Configuration for invoking an external `peg-hs` rc8 CLI binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PegHsConfig {
+    pub peg_hs_path: Option<PathBuf>,
+    pub interpret: bool,
+    pub entry: Option<String>,
+    pub ghc_args: Vec<String>,
+}
+
+fn cbor_diag_bag(offset: usize, message: impl Into<String>) -> DiagnosticBag {
+    let mut bag = DiagnosticBag::new();
+    bag.push(Diagnostic::error(
+        DiagnosticCode::from_static("E01014"),
+        Span::new("<peg-cbor>", 1, 1, ByteRange::new(offset, offset)),
+        message,
+    ));
+    bag
+}
+
+/// Detects whether raw `peg-hs parse` output bytes are JSON (`{ ... }`) or CBOR.
+#[must_use]
+pub fn detect_peg_payload_format(bytes: &[u8]) -> PegPayloadFormat {
+    let first_non_ws = bytes
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    if first_non_ws == Some(b'{') {
+        PegPayloadFormat::Json
+    } else {
+        PegPayloadFormat::Cbor
+    }
+}
+
+/// Decodes a `peg-hs` rc8 CBOR payload into [`PegParseOutput`], reporting errors with `E01014`.
+pub fn decode_peg_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+    let root = match parse_cbor(bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(cbor_diag_bag(
+                err.offset,
+                format!("invalid CBOR: {}", err.message),
+            ));
+        }
+    };
+
+    decode_root(&root).map_err(|msg| cbor_diag_bag(0, msg))
+}
+
+/// Decodes a `peg-hs` payload using an explicit [`PegPayloadFormat`].
+pub fn decode_peg_payload(
+    bytes: &[u8],
+    format: PegPayloadFormat,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    match format {
+        PegPayloadFormat::Json => match std::str::from_utf8(bytes) {
+            Ok(s) => decode_peg_json(s),
+            Err(err) => {
+                let mut bag = DiagnosticBag::new();
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E01012"),
+                    Span::new(
+                        "<peg-json>",
+                        1,
+                        1,
+                        ByteRange::new(err.valid_up_to(), err.valid_up_to()),
+                    ),
+                    format!("invalid UTF-8 in peg-hs JSON payload: {err}"),
+                ));
+                Err(bag)
+            }
+        },
+        PegPayloadFormat::Cbor => decode_peg_cbor(bytes),
+    }
+}
+
+/// Decodes a `peg-hs` payload by auto-detecting JSON vs CBOR from its leading byte.
+pub fn decode_peg_auto(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+    decode_peg_payload(bytes, detect_peg_payload_format(bytes))
+}
+
+/// Extracts `--peg-hs <PATH>` (or `--peg-hs=<PATH>`) from CLI arguments if present.
+pub fn parse_peg_hs_flag(args: &[String]) -> Result<(PegHsConfig, Vec<String>), DiagnosticBag> {
+    let mut cfg = PegHsConfig::default();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--peg-hs" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(cbor_diag_bag(0, "`--peg-hs` requires a binary path"));
+            };
+            if val.trim().is_empty() {
+                return Err(cbor_diag_bag(0, "`--peg-hs` path must not be empty"));
+            }
+            cfg.peg_hs_path = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--peg-hs=") {
+            if val.trim().is_empty() {
+                return Err(cbor_diag_bag(0, "`--peg-hs=` path must not be empty"));
+            }
+            cfg.peg_hs_path = Some(PathBuf::from(val));
+            idx += 1;
+        } else {
+            rest.push(args[idx].clone());
+            idx += 1;
+        }
+    }
+    Ok((cfg, rest))
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn validate_candidate_bin(candidate: &Path, source: &str) -> Result<PathBuf, DiagnosticBag> {
+    let has_separator = candidate.components().count() > 1;
+    if has_separator {
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+        return Err(cbor_diag_bag(
+            0,
+            format!(
+                "`peg-hs` binary from {source} not found at `{}`",
+                candidate.display()
+            ),
+        ));
+    }
+    if candidate.is_file() {
+        return Ok(candidate.to_path_buf());
+    }
+    if let Some(name) = candidate.to_str()
+        && let Some(found) = find_in_path(name)
+    {
+        return Ok(found);
+    }
+    Err(cbor_diag_bag(
+        0,
+        format!(
+            "`peg-hs` binary `{}` from {source} was not found",
+            candidate.display()
+        ),
+    ))
+}
+
+/// Resolves the `peg-hs` executable from `--peg-hs`, `PEG_HS`, or `PATH`.
+pub fn resolve_peg_hs_bin(explicit: Option<&Path>) -> Result<PathBuf, DiagnosticBag> {
+    if let Some(path) = explicit {
+        return validate_candidate_bin(path, "`--peg-hs`");
+    }
+    if let Some(env_val) = std::env::var_os("PEG_HS")
+        && !env_val.is_empty()
+    {
+        return validate_candidate_bin(Path::new(&env_val), "`PEG_HS`");
+    }
+    find_in_path("peg-hs").ok_or_else(|| {
+        cbor_diag_bag(
+            0,
+            "could not locate `peg-hs` binary via `--peg-hs`, `PEG_HS`, or `PATH`",
+        )
+    })
+}
+
+/// Runs `peg-hs parse --format cbor` against `grammar_path` and `input_path`,
+/// decoding the stdout CBOR item or propagating stderr as `E01014`.
+pub fn run_peg_hs_parse_cbor(
+    grammar_path: &Path,
+    input_path: &Path,
+    config: &PegHsConfig,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    let bin = resolve_peg_hs_bin(config.peg_hs_path.as_deref())?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(["parse", "--format", "cbor"]);
+    if config.interpret {
+        cmd.arg("--interpret");
+    }
+    if let Some(entry) = &config.entry {
+        cmd.args(["--entry", entry]);
+    }
+    for ghc_arg in &config.ghc_args {
+        cmd.args(["--ghc-arg", ghc_arg]);
+    }
+    cmd.arg(grammar_path).arg(input_path);
+
+    let output = cmd.output().map_err(|err| {
+        cbor_diag_bag(
+            0,
+            format!("failed to execute `peg-hs` at `{}`: {err}", bin.display()),
+        )
+    })?;
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if output.status.success() {
+        return decode_peg_cbor(&output.stdout).map_err(|mut bag| {
+            if !stderr_text.is_empty() {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E01014"),
+                    Span::new("<peg-cbor>", 1, 1, ByteRange::new(0, 0)),
+                    format!("`peg-hs` stderr: {stderr_text}"),
+                ));
+            }
+            bag
+        });
+    }
+
+    // `peg-hs parse --format cbor` exits with code 1 while still writing a recovering
+    // `{ cst, ast, errors }` CBOR payload to stdout when input has syntax errors.
+    if output.status.code() == Some(1) && !output.stdout.is_empty() {
+        return decode_peg_cbor(&output.stdout).map_err(|_| {
+            let detail = if stderr_text.is_empty() {
+                "invalid CBOR output on exit status 1".to_owned()
+            } else {
+                stderr_text.clone()
+            };
+            cbor_diag_bag(0, format!("`peg-hs parse --format cbor` failed: {detail}"))
+        });
+    }
+
+    let code_desc = output
+        .status
+        .code()
+        .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+    let detail = if stderr_text.is_empty() {
+        format!("exit status {code_desc} with empty stderr")
+    } else {
+        stderr_text
+    };
+    Err(cbor_diag_bag(
+        0,
+        format!("`peg-hs parse --format cbor` exited with {code_desc}: {detail}"),
+    ))
 }
 
 fn decode_root(root: &JsonValue) -> Result<PegParseOutput, String> {

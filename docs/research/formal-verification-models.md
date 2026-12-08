@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、および [ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md) に基づき、コンパイラの停止性証明モデル、バイナリ `mcore-ir v1` 符号化とハンドラ分類および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](../adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、および [ADR 0018](../adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md) に基づき、コンパイラの停止性証明モデル、バイナリ `mcore-ir v1` 符号化とハンドラ分類および深度境界モデル、RFC 8949 最短 CBOR ヘッダ符号化および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -130,10 +130,26 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 | `Emet.McoreIr.handlerKind_exhaustive` | `src/effects.rs` の `classify_handler_clause` | 任意のハンドラ節本体がいずれかの `HandlerKind` へ分類される網羅性 |
 | `Emet.McoreIr.handlerKind_unique` | `src/effects.rs` の `classify_handler_clause` | `TailResumptive`、`Abortive`、および `GeneralCont` の相互排他的一意性 |
 
+## RFC 8949 最短 CBOR 符号化および深度境界モデル（Lean 4）
+
+`peg-hs` rc8 の CBOR 出力を復号する際の RFC 8949 第 4.1 節（Preferred Serialization）最短ヘッダ往復一意性、非最短符号化および不定長と予約追加情報の拒否、ならびにコンテナ深度上限 `256` 下での有限停止性は、[formal/Cbor.lean](../../formal/Cbor.lean) で定義する（[ADR 0018](../adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
+このモデルは、純粋 Rust 実装である [src/cbor.rs](../../src/cbor.rs) の `read_uint_arg`、`DEFAULT_MAX_CBOR_DEPTH`、および `parse_cbor_with_depth` に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.Cbor.encodeHead` | RFC 8949 第 4.1 節最短ヘッダ仕様 | 主の型と 64 ビット引数に対する最短ヘッダ符号化 |
+| `Emet.Cbor.decodeHead` | `src/cbor.rs` の `CborDecoder::read_uint_arg` | 非最短符号化、不定長（`31`）、および予約 `info`（`28..=30`）の拒否 |
+| `Emet.Cbor.decodeHead_encodeHead_roundtrip` | `src/cbor.rs` の `read_uint_arg` | 有効最短ヘッダの往復復元一致 |
+| `Emet.Cbor.decodeHead_canonical_unique` | `src/cbor.rs` の `read_uint_arg` | 受理されるバイト列が最短符号化と一意に対応する性質 |
+| `Emet.Cbor.decodeHead_rejects_non_shortest_24` | `src/cbor.rs` の `info = 24` 検査 | `24` 未満の値に対する `info = 24` 符号化の拒否 |
+| `Emet.Cbor.decodeHead_rejects_indefinite_and_reserved` | `src/cbor.rs` の `info = 28..=31` 検査 | 不定長および予約追加情報の拒否 |
+| `Emet.Cbor.cbor_depth_256_bounded` | `src/cbor.rs` の `DEFAULT_MAX_CBOR_DEPTH` と `parse_cbor_with_depth` | 深度上限 `256` 下での配列および写像復号の有限停止性 |
+| `Emet.Cbor.cbor_depth_boundary_verified` | `src/cbor.rs` の深度境界検査 | 深さ `256` 受理と深さ `257` 拒否の境界停止性 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg)、[formal/TlsHandshake.cfg](../../formal/TlsHandshake.cfg)）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/McoreIr.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/McoreIr.lean`、`lean formal/Cbor.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。

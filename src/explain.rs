@@ -292,6 +292,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "pub render :: String -> String\nrender s = s",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E01014"),
+        title: "Invalid peg-hs CBOR payload or external parser invocation",
+        cause: "Input CBOR fails RFC 8949 subset validation, exceeds nesting depth, violates peg-hs rc8 schema, or peg-hs --format cbor fails",
+        explanation: "Provide a valid RFC 8949 preferred-serialization CBOR item (major types 0, 1, 3, 4, 5, and simple values false/true/null, depth <= 256) with top-level `{ cst, ast, errors }` matching the peg-hs rc8 schema, and ensure `peg-hs` is reachable via `--peg-hs`, `PEG_HS`, or `PATH`.",
+        example: "peg-hs parse --format cbor Main.emet",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E02101"),
         title: "Type mismatch",
         cause: "Inferred expression type does not unify with the expected type",

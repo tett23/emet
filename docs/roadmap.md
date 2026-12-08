@@ -17,10 +17,6 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
-### フロントエンドとパーサ
-
-- **`peg-hs` rc8 CLI との CBOR 接続（未実装）**：[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md) に基づき、`src/cbor.rs` の RFC 8949 デコーダ、`decode_peg_cbor`、`peg-hs parse --format cbor` 外部 CLI 接続、および `formal/Cbor.lean` を実装する。
-
 ### 言語ツール（formatter、linter、および LSP）
 
 - **ロスレス CST フォーマッタの完全化（未実装）**：[ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md) に基づき、非欠落トークン表現と CST 共有、構造改行と `type` 別名効果行整列、`case` 字下げ解除、出力 AST 自己検証、および `formal/Fmt.lean` を実装する。
