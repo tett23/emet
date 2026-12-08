@@ -1090,7 +1090,7 @@ fn parse_escape(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Delim {
+pub(crate) enum Delim {
     Paren,
     Bracket,
     BraceRecord,
@@ -1098,39 +1098,60 @@ enum Delim {
     AngleType,
 }
 
-fn is_post_continuation(kind: &TokKind) -> bool {
-    matches!(
-        kind,
-        TokKind::Pow
-            | TokKind::Star
-            | TokKind::Slash
-            | TokKind::Percent
-            | TokKind::Plus
-            | TokKind::Minus
-            | TokKind::Concat
-            | TokKind::Colon
-            | TokKind::EqEq
-            | TokKind::Neq
-            | TokKind::Lt
-            | TokKind::Le
-            | TokKind::Gt
-            | TokKind::Ge
-            | TokKind::AndAnd
-            | TokKind::OrOr
-            | TokKind::Eq
-            | TokKind::Arrow
-            | TokKind::FatArrow
-            | TokKind::ColonColon
-            | TokKind::Comma
-            | TokKind::Question
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewlineKind {
+    SepNl,
+    Nl,
 }
 
-fn is_pre_continuation(kind: &TokKind) -> bool {
-    matches!(
-        kind,
-        TokKind::Pipe
-            | TokKind::Pow
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutTokRole {
+    ClassOrInstanceOrEffect,
+    Where,
+    Of,
+    With,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    ColonColon,
+    Arrow,
+    FatArrow,
+    Eq,
+    Lt,
+    Gt,
+    Pipe,
+    Comma,
+    Minus,
+    PreAndPostContOp,
+    Other,
+}
+
+impl LayoutTokRole {
+    fn from_tok_kind(kind: &TokKind) -> Self {
+        match kind {
+            TokKind::Keyword("class" | "instance" | "effect") => Self::ClassOrInstanceOrEffect,
+            TokKind::Keyword("where") => Self::Where,
+            TokKind::Keyword("of") => Self::Of,
+            TokKind::Keyword("with") => Self::With,
+            TokKind::LParen => Self::LParen,
+            TokKind::RParen => Self::RParen,
+            TokKind::LBracket => Self::LBracket,
+            TokKind::RBracket => Self::RBracket,
+            TokKind::LBrace => Self::LBrace,
+            TokKind::RBrace => Self::RBrace,
+            TokKind::ColonColon => Self::ColonColon,
+            TokKind::Arrow => Self::Arrow,
+            TokKind::FatArrow => Self::FatArrow,
+            TokKind::Eq => Self::Eq,
+            TokKind::Lt => Self::Lt,
+            TokKind::Gt => Self::Gt,
+            TokKind::Pipe => Self::Pipe,
+            TokKind::Comma => Self::Comma,
+            TokKind::Minus => Self::Minus,
+            TokKind::Pow
             | TokKind::Star
             | TokKind::Slash
             | TokKind::Percent
@@ -1139,43 +1160,452 @@ fn is_pre_continuation(kind: &TokKind) -> bool {
             | TokKind::Colon
             | TokKind::EqEq
             | TokKind::Neq
-            | TokKind::Lt
             | TokKind::Le
-            | TokKind::Gt
             | TokKind::Ge
             | TokKind::AndAnd
             | TokKind::OrOr
-            | TokKind::Question
-            | TokKind::Keyword("where")
-            | TokKind::Arrow
-            | TokKind::FatArrow
-    )
+            | TokKind::Question => Self::PreAndPostContOp,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn from_op_or_word(op: Option<&str>, word: Option<&str>) -> Self {
+        if let Some(w) = word {
+            return match w {
+                "class" | "instance" | "effect" => Self::ClassOrInstanceOrEffect,
+                "where" => Self::Where,
+                "of" => Self::Of,
+                "with" => Self::With,
+                _ => Self::Other,
+            };
+        }
+        if let Some(o) = op {
+            return match o {
+                "::" => Self::ColonColon,
+                "->" => Self::Arrow,
+                "=>" => Self::FatArrow,
+                "=" => Self::Eq,
+                "<" => Self::Lt,
+                ">" => Self::Gt,
+                "|" => Self::Pipe,
+                "-" => Self::Minus,
+                "**" | "*" | "/" | "%" | "+" | "++" | ":" | "==" | "/=" | "<=" | ">=" | "&&"
+                | "||" | "?" => Self::PreAndPostContOp,
+                _ => Self::Other,
+            };
+        }
+        Self::Other
+    }
+
+    pub(crate) const fn is_post_continuation(self) -> bool {
+        matches!(
+            self,
+            Self::PreAndPostContOp
+                | Self::Minus
+                | Self::Lt
+                | Self::Gt
+                | Self::Eq
+                | Self::Arrow
+                | Self::FatArrow
+                | Self::ColonColon
+                | Self::Comma
+        )
+    }
+
+    pub(crate) const fn is_pre_continuation(self) -> bool {
+        matches!(
+            self,
+            Self::Pipe
+                | Self::PreAndPostContOp
+                | Self::Lt
+                | Self::Gt
+                | Self::Where
+                | Self::Arrow
+                | Self::FatArrow
+        )
+    }
+
+    pub(crate) const fn is_effect_row_opener(self) -> bool {
+        matches!(
+            self,
+            Self::Arrow | Self::ColonColon | Self::FatArrow | Self::Eq
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NewlineClassifier {
+    stack: Vec<Delim>,
+    last_code: Option<LayoutTokRole>,
+    pending_block_header: bool,
+}
+
+impl NewlineClassifier {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn stack_top(&self) -> Option<Delim> {
+        self.stack.last().copied()
+    }
+
+    pub(crate) fn is_stack_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    pub(crate) fn step_newline(&mut self, next_code: Option<LayoutTokRole>) -> NewlineKind {
+        let suppressed_by_delim = matches!(
+            self.stack.last(),
+            Some(Delim::Paren | Delim::Bracket | Delim::BraceRecord | Delim::AngleType)
+        );
+        let is_nl = suppressed_by_delim
+            || self
+                .last_code
+                .is_some_and(LayoutTokRole::is_post_continuation)
+            || next_code.is_some_and(LayoutTokRole::is_pre_continuation);
+
+        if is_nl {
+            NewlineKind::Nl
+        } else {
+            self.pending_block_header = false;
+            NewlineKind::SepNl
+        }
+    }
+
+    pub(crate) fn step_token(&mut self, role: LayoutTokRole) -> Option<Delim> {
+        let mut delim_event = None;
+        match role {
+            LayoutTokRole::ClassOrInstanceOrEffect if self.stack.is_empty() => {
+                self.pending_block_header = true;
+            }
+            LayoutTokRole::LParen => self.stack.push(Delim::Paren),
+            LayoutTokRole::RParen => {
+                if self.stack.last() == Some(&Delim::Paren) {
+                    self.stack.pop();
+                }
+            }
+            LayoutTokRole::LBracket => self.stack.push(Delim::Bracket),
+            LayoutTokRole::RBracket => {
+                if self.stack.last() == Some(&Delim::Bracket) {
+                    self.stack.pop();
+                }
+            }
+            LayoutTokRole::LBrace => {
+                let is_block = self.pending_block_header
+                    || matches!(
+                        self.last_code,
+                        Some(LayoutTokRole::Where | LayoutTokRole::Of | LayoutTokRole::With)
+                    );
+                self.pending_block_header = false;
+                let delim = if is_block {
+                    Delim::BraceBlock
+                } else {
+                    Delim::BraceRecord
+                };
+                self.stack.push(delim);
+                delim_event = Some(delim);
+            }
+            LayoutTokRole::RBrace => {
+                if matches!(
+                    self.stack.last(),
+                    Some(Delim::BraceBlock | Delim::BraceRecord)
+                ) {
+                    delim_event = self.stack.pop();
+                }
+            }
+            LayoutTokRole::Lt => {
+                if self
+                    .last_code
+                    .is_some_and(LayoutTokRole::is_effect_row_opener)
+                {
+                    self.stack.push(Delim::AngleType);
+                }
+            }
+            LayoutTokRole::Gt if self.stack.last() == Some(&Delim::AngleType) => {
+                self.stack.pop();
+                self.last_code = Some(LayoutTokRole::Other);
+                return None;
+            }
+            _ => {}
+        }
+        self.last_code = Some(role);
+        delim_event
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LosslessTokKind {
+    Newline,
+    Comment(String),
+    Word(String),
+    Number(String),
+    Quoted(String),
+    Symbol(String),
+    Op(String),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Dot,
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LosslessToken {
+    pub(crate) kind: LosslessTokKind,
+    pub(crate) span: ByteRange,
+}
+
+fn scan_two_char_op(b0: u8, b1: Option<u8>) -> Option<&'static str> {
+    match (b0, b1) {
+        (b':', Some(b':')) => Some("::"),
+        (b'-', Some(b'>')) => Some("->"),
+        (b'=', Some(b'>')) => Some("=>"),
+        (b'*', Some(b'*')) => Some("**"),
+        (b'+', Some(b'+')) => Some("++"),
+        (b'=', Some(b'=')) => Some("=="),
+        (b'/', Some(b'=')) => Some("/="),
+        (b'<', Some(b'=')) => Some("<="),
+        (b'>', Some(b'=')) => Some(">="),
+        (b'&', Some(b'&')) => Some("&&"),
+        (b'|', Some(b'|')) => Some("||"),
+        _ => None,
+    }
+}
+
+fn scan_quoted_slice(src: &str, start: usize, quote: u8) -> usize {
+    let bytes = src.as_bytes();
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\n' {
+            break;
+        }
+        if b == b'\\' {
+            pos += 1;
+            if pos < bytes.len() && bytes[pos] != b'\n' {
+                let esc_len = src[pos..].chars().next().map_or(1, char::len_utf8);
+                pos += esc_len;
+            }
+            continue;
+        }
+        let ch_len = src[pos..].chars().next().map_or(1, char::len_utf8);
+        pos += ch_len;
+        if b == quote {
+            break;
+        }
+    }
+    pos
+}
+
+/// Lossless token scanner shared with `crate::fmt` so no comments, literals,
+/// symbols, or non-ASCII / unknown characters are dropped.
+pub(crate) fn scan_lossless_tokens(src: &str) -> Vec<LosslessToken> {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    let mut tokens = Vec::new();
+    let mut prev_was_ws_or_open = true;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b' ' || b == b'\t' {
+            pos += 1;
+            prev_was_ws_or_open = true;
+            continue;
+        }
+        if b == b'\n' {
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Newline,
+                span: ByteRange::new(pos, pos + 1),
+            });
+            pos += 1;
+            prev_was_ws_or_open = true;
+            continue;
+        }
+        if b == b'-' && bytes.get(pos + 1) == Some(&b'-') {
+            let start = pos;
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            let text = src[start..pos].trim_end().to_owned();
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Comment(text),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = true;
+            continue;
+        }
+
+        if b == b'(' && bytes.get(pos + 1) == Some(&b')') {
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Word("()".to_owned()),
+                span: ByteRange::new(pos, pos + 2),
+            });
+            pos += 2;
+            prev_was_ws_or_open = false;
+            continue;
+        }
+
+        if b == b':' && bytes.get(pos + 1) == Some(&b'"') {
+            let start = pos;
+            pos = scan_quoted_slice(src, pos + 1, b'"');
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Symbol(src[start..pos].to_owned()),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = false;
+            continue;
+        }
+        if b == b':'
+            && prev_was_ws_or_open
+            && bytes.get(pos + 1).is_some_and(|&c| is_ident_start(c))
+        {
+            let start = pos;
+            pos += 1;
+            while pos < bytes.len() && is_ident_cont(bytes[pos]) {
+                pos += 1;
+            }
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Symbol(src[start..pos].to_owned()),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = false;
+            continue;
+        }
+
+        if b == b'"' || b == b'\'' {
+            let start = pos;
+            pos = scan_quoted_slice(src, pos, b);
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Quoted(src[start..pos].to_owned()),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = false;
+            continue;
+        }
+
+        if b.is_ascii_digit() {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+            }
+            if matches!(bytes.get(pos), Some(&b'e' | &b'E')) {
+                pos += 1;
+                if matches!(bytes.get(pos), Some(&b'+' | &b'-')) {
+                    pos += 1;
+                }
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+            }
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Number(src[start..pos].to_owned()),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = false;
+            continue;
+        }
+
+        if is_ident_start(b) {
+            let start = pos;
+            while pos < bytes.len() && is_ident_cont(bytes[pos]) {
+                pos += 1;
+            }
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Word(src[start..pos].to_owned()),
+                span: ByteRange::new(start, pos),
+            });
+            prev_was_ws_or_open = false;
+            continue;
+        }
+
+        if let Some(op) = scan_two_char_op(b, bytes.get(pos + 1).copied()) {
+            tokens.push(LosslessToken {
+                kind: LosslessTokKind::Op(op.to_owned()),
+                span: ByteRange::new(pos, pos + 2),
+            });
+            pos += 2;
+            prev_was_ws_or_open = true;
+            continue;
+        }
+
+        let single = match b {
+            b'(' => Some(LosslessTokKind::LParen),
+            b')' => Some(LosslessTokKind::RParen),
+            b'[' => Some(LosslessTokKind::LBracket),
+            b']' => Some(LosslessTokKind::RBracket),
+            b'{' => Some(LosslessTokKind::LBrace),
+            b'}' => Some(LosslessTokKind::RBrace),
+            b',' => Some(LosslessTokKind::Comma),
+            b';' => Some(LosslessTokKind::Semi),
+            b'.' => Some(LosslessTokKind::Dot),
+            b'+' | b'-' | b'*' | b'/' | b'%' | b':' | b'<' | b'>' | b'=' | b'|' | b'?' => {
+                Some(LosslessTokKind::Op((b as char).to_string()))
+            }
+            _ => None,
+        };
+        if let Some(kind) = single {
+            let opens_or_op = !matches!(
+                kind,
+                LosslessTokKind::RParen | LosslessTokKind::RBracket | LosslessTokKind::RBrace
+            );
+            tokens.push(LosslessToken {
+                kind,
+                span: ByteRange::new(pos, pos + 1),
+            });
+            pos += 1;
+            prev_was_ws_or_open = opens_or_op;
+            continue;
+        }
+
+        let start = pos;
+        let first = src[pos..].chars().next().unwrap_or('?');
+        pos += first.len_utf8();
+        if !first.is_ascii() {
+            while pos < bytes.len() {
+                let Some(next_ch) = src[pos..].chars().next() else {
+                    break;
+                };
+                if next_ch.is_ascii() || next_ch.is_whitespace() {
+                    break;
+                }
+                pos += next_ch.len_utf8();
+            }
+        }
+        tokens.push(LosslessToken {
+            kind: LosslessTokKind::Other(src[start..pos].to_owned()),
+            span: ByteRange::new(start, pos),
+        });
+        prev_was_ws_or_open = false;
+    }
+
+    tokens
 }
 
 fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
-    let mut stack: Vec<Delim> = Vec::new();
+    let mut classifier = NewlineClassifier::new();
     let mut classified = Vec::with_capacity(raw.len());
-    let mut last_non_nl: Option<TokKind> = None;
-    let mut pending_block_header = false;
 
     for (idx, tok) in raw.iter().enumerate() {
         match &tok.kind {
             TokKind::RawNewline => {
-                let suppressed_by_delim = matches!(
-                    stack.last(),
-                    Some(Delim::Paren | Delim::Bracket | Delim::BraceRecord | Delim::AngleType)
-                );
-                let next_non_nl = raw[idx + 1..]
+                let next_role = raw[idx + 1..]
                     .iter()
                     .find(|t| t.kind != TokKind::RawNewline)
-                    .map(|t| &t.kind);
+                    .map(|t| LayoutTokRole::from_tok_kind(&t.kind));
 
-                let is_nl = suppressed_by_delim
-                    || last_non_nl.as_ref().is_some_and(is_post_continuation)
-                    || next_non_nl.is_some_and(is_pre_continuation);
-
-                if !is_nl {
-                    pending_block_header = false;
+                if classifier.step_newline(next_role) == NewlineKind::SepNl {
                     classified.push(Token {
                         kind: TokKind::SepNl,
                         span: tok.span,
@@ -1183,58 +1613,7 @@ fn classify_newlines(raw: Vec<Token>) -> Vec<Token> {
                 }
             }
             kind => {
-                match kind {
-                    TokKind::Keyword("class" | "instance" | "effect") if stack.is_empty() => {
-                        pending_block_header = true;
-                    }
-                    TokKind::LParen => stack.push(Delim::Paren),
-                    TokKind::RParen => {
-                        if stack.last() == Some(&Delim::Paren) {
-                            stack.pop();
-                        }
-                    }
-                    TokKind::LBracket => stack.push(Delim::Bracket),
-                    TokKind::RBracket => {
-                        if stack.last() == Some(&Delim::Bracket) {
-                            stack.pop();
-                        }
-                    }
-                    TokKind::LBrace => {
-                        let is_block = pending_block_header
-                            || matches!(
-                                last_non_nl,
-                                Some(
-                                    TokKind::Keyword("where")
-                                        | TokKind::Keyword("of")
-                                        | TokKind::Keyword("with")
-                                )
-                            );
-                        pending_block_header = false;
-                        stack.push(if is_block {
-                            Delim::BraceBlock
-                        } else {
-                            Delim::BraceRecord
-                        });
-                    }
-                    TokKind::RBrace => {
-                        if matches!(stack.last(), Some(Delim::BraceBlock | Delim::BraceRecord)) {
-                            stack.pop();
-                        }
-                    }
-                    TokKind::Lt => {
-                        if matches!(
-                            last_non_nl,
-                            Some(TokKind::Arrow | TokKind::ColonColon | TokKind::FatArrow)
-                        ) {
-                            stack.push(Delim::AngleType);
-                        }
-                    }
-                    TokKind::Gt if stack.last() == Some(&Delim::AngleType) => {
-                        stack.pop();
-                    }
-                    _ => {}
-                }
-                last_non_nl = Some(kind.clone());
+                classifier.step_token(LayoutTokRole::from_tok_kind(kind));
                 classified.push(tok.clone());
             }
         }
@@ -1384,6 +1763,25 @@ impl<'a> Parser<'a> {
             self.err_span("E01009", self.cur_span(), format!("expected {desc}"));
             false
         }
+    }
+
+    fn has_colon_qualified_next(&self) -> bool {
+        self.peek_kind() == Some(&TokKind::ColonColon)
+            && matches!(self.peek_n(1), Some(TokKind::Upper(_) | TokKind::Lower(_)))
+    }
+
+    fn parse_colon_qualified_segs(&mut self, first: String) -> Vec<String> {
+        let mut segs = vec![first];
+        while self.has_colon_qualified_next() {
+            self.pos += 1;
+            if let Some(TokKind::Upper(s) | TokKind::Lower(s)) = self.peek_kind().cloned() {
+                segs.push(s);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        segs
     }
 
     fn parse_module(&mut self) -> Module {
@@ -1881,7 +2279,35 @@ impl<'a> Parser<'a> {
             self.skip_to_next_sep_or_rbrace();
             return None;
         }
-        let ty = self.parse_type_expr()?;
+        let ty = if self.peek_kind() == Some(&TokKind::Lt) {
+            let row_start = self.cur_span().start;
+            let effect = self.parse_effect_row();
+            let row_end = self.prev_span().end;
+            if matches!(self.peek_kind(), None | Some(TokKind::SepNl)) {
+                Spanned::new(
+                    TypeExpr::EffectAnnotated {
+                        effect,
+                        ty: Box::new(Spanned::new(
+                            TypeExpr::Unit,
+                            ByteRange::new(row_start, row_end),
+                        )),
+                    },
+                    ByteRange::new(row_start, row_end),
+                )
+            } else {
+                let inner = self.with_depth(|p| p.parse_type_expr())?;
+                let span = ByteRange::new(row_start, inner.span.end);
+                Spanned::new(
+                    TypeExpr::EffectAnnotated {
+                        effect,
+                        ty: Box::new(inner),
+                    },
+                    span,
+                )
+            }
+        } else {
+            self.parse_type_expr()?
+        };
         Some(Spanned::new(
             Decl::TypeAlias {
                 vis,
@@ -2366,10 +2792,20 @@ impl<'a> Parser<'a> {
     }
 
     fn is_dep_fun_param(&self) -> bool {
+        let (Some(t1), Some(t2), Some(t3)) = (
+            self.tokens.get(self.pos + 1),
+            self.tokens.get(self.pos + 2),
+            self.tokens.get(self.pos + 3),
+        ) else {
+            return false;
+        };
         if self.peek_kind() != Some(&TokKind::LParen)
-            || !matches!(self.peek_n(1), Some(TokKind::Lower(_)))
-            || self.peek_n(2) != Some(&TokKind::ColonColon)
+            || !matches!(t1.kind, TokKind::Lower(_))
+            || t2.kind != TokKind::ColonColon
         {
+            return false;
+        }
+        if t1.span.end == t2.span.start && t2.span.end == t3.span.start {
             return false;
         }
         let mut depth = 0usize;
@@ -2595,8 +3031,18 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some(TokKind::Lower(name)) => {
-                    let sp = self.bump().expect("lower token").span;
-                    bare_vars.push(Spanned::new(name, sp));
+                    if self.peek_n(1) == Some(&TokKind::ColonColon)
+                        && matches!(self.peek_n(2), Some(TokKind::Upper(_) | TokKind::Lower(_)))
+                    {
+                        if let Some(eff) = self.parse_type_app() {
+                            effects.push(eff);
+                        } else {
+                            self.pos += 1;
+                        }
+                    } else {
+                        let sp = self.bump().expect("lower token").span;
+                        bare_vars.push(Spanned::new(name, sp));
+                    }
                     if self.peek_kind() == Some(&TokKind::Comma) {
                         self.pos += 1;
                     }
@@ -2734,6 +3180,11 @@ impl<'a> Parser<'a> {
                 let TokKind::Lower(name) = tok.kind else {
                     return None;
                 };
+                if self.has_colon_qualified_next() {
+                    let segs = self.parse_colon_qualified_segs(name);
+                    let span = ByteRange::new(tok.span.start, self.prev_span().end);
+                    return Some(Spanned::new(TypeExpr::QualifiedCon(segs), span));
+                }
                 Some(Spanned::new(TypeExpr::Var(name), tok.span))
             }
             _ => None,
@@ -2758,6 +3209,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            let span = ByteRange::new(start, self.prev_span().end);
+            return Some(Spanned::new(TypeExpr::QualifiedCon(segs), span));
+        }
+        if self.has_colon_qualified_next() {
+            let segs = self.parse_colon_qualified_segs(name);
             let span = ByteRange::new(start, self.prev_span().end);
             return Some(Spanned::new(TypeExpr::QualifiedCon(segs), span));
         }
@@ -3467,7 +3923,15 @@ impl<'a> Parser<'a> {
             }
             TokKind::Lower(name) => {
                 self.pos += 1;
-                Some(Spanned::new(Expr::Var(name), tok.span))
+                if self.has_colon_qualified_next() {
+                    let segs = self.parse_colon_qualified_segs(name);
+                    Some(Spanned::new(
+                        Expr::Qualified(segs),
+                        ByteRange::new(tok.span.start, self.prev_span().end),
+                    ))
+                } else {
+                    Some(Spanned::new(Expr::Var(name), tok.span))
+                }
             }
             TokKind::Upper(name) => {
                 self.pos += 1;
@@ -3486,6 +3950,12 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
+                    Some(Spanned::new(
+                        Expr::Qualified(segs),
+                        ByteRange::new(tok.span.start, self.prev_span().end),
+                    ))
+                } else if self.has_colon_qualified_next() {
+                    let segs = self.parse_colon_qualified_segs(name);
                     Some(Spanned::new(
                         Expr::Qualified(segs),
                         ByteRange::new(tok.span.start, self.prev_span().end),

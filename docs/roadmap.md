@@ -19,7 +19,6 @@
 
 ### 言語ツール（formatter、linter、および LSP）
 
-- **ロスレス CST フォーマッタの完全化（未実装）**：[ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md) に基づき、非欠落トークン表現と CST 共有、構造改行と `type` 別名効果行整列、`case` 字下げ解除、出力 AST 自己検証、および `formal/Fmt.lean` を実装する。
 - **LSP の全機能実装とワークスペース統合（未実装）**：[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md) に基づき、UTF-16 位置変換と `formal/LspUtf16.lean`、増分同期、セマンティックトークン、階層アウトライン、補完、コード整形連携、局所型ホバー、定義と型定義、参照検索、スコープ対応リネーム、および `E07102` コードアクションを実装する。
 
 ### 対話環境、ランタイム効果、および内蔵ビルド

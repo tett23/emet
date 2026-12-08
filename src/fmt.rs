@@ -1,16 +1,27 @@
-//! Lossless, `SepNl`/`Nl`-aware code formatter (`emet fmt`, ADR 0006 I2).
+//! Lossless, `SepNl`/`Nl`-aware code formatter (`emet fmt`, ADR 0006 I2, ADR 0019).
 //!
 //! Normalizes BOM and CRLF/CR line endings, removes trailing whitespace,
-//! sorts effect-row elements deterministically, preserves `--` comments and
-//! intentional blank lines (collapsing consecutive blank lines to 1), and
-//! formats with 2-space indentation.
+//! sorts effect-row elements deterministically, inserts structural newlines
+//! around block braces and guards while keeping `{}` and records inline,
+//! preserves `--` comments and intentional blank lines (collapsing
+//! consecutive blank lines to 1), formats with 2-space indentation, and
+//! self-verifies normalized non-trivia tokens and canonical AST invariance.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::diagnostic::{DiagnosticBag, OutputFormat, SourceMap, format_diagnostics};
-use crate::syntax::parse_module;
+use crate::diagnostic::{
+    ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
+    format_diagnostics,
+};
+use crate::peg_json::{CstElementType, CstNode};
+use crate::syntax::{
+    CaseBranch, CtorKind, DataCtor, Decl, Delim, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch,
+    GuardCond, HandleOpClause, HandleReturnClause, KindExpr, LayoutTokRole, LosslessTokKind,
+    LosslessToken, Module, NewlineClassifier, NewlineKind, Pattern, RecordField, Spanned,
+    TypeConstraint, TypeExpr, TypeParam, WhereItem, parse_module, scan_lossless_tokens,
+};
 
 pub const FMT_HELP: &str = "\
 Format Emet source files losslessly
@@ -34,18 +45,153 @@ pub struct FmtConfig {
 /// Formats an Emet source string losslessly.
 ///
 /// Strips UTF-8 BOM, normalizes CRLF/CR to LF, verifies the normalized input
-/// parses cleanly with [`parse_module`], and applies deterministic 2-space
-/// `SepNl`/`Nl` formatting while preserving comments and single blank lines.
+/// parses cleanly with [`parse_module`], applies deterministic 2-space
+/// `SepNl`/`Nl` formatting while preserving comments and single blank lines,
+/// and verifies normalized token and canonical AST invariance before returning.
 pub fn format_source(file: &str, source: &str) -> Result<String, DiagnosticBag> {
     let normalized = normalize_source(source);
     let mut bag = DiagnosticBag::new();
-    let Some(_module) = parse_module(file, &normalized, &mut bag) else {
+    let Some(orig_module) = parse_module(file, &normalized, &mut bag) else {
         return Err(bag);
     };
     if normalized.trim().is_empty() {
         return Ok(String::new());
     }
-    Ok(format_normalized(&normalized))
+    let raw_tokens = from_lossless_tokens(scan_lossless_tokens(&normalized));
+    format_and_verify(file, &normalized, &orig_module, raw_tokens)
+}
+
+/// Formats an Emet source string using a decoded `peg-hs` [`CstNode`] when provided.
+///
+/// Rejects CSTs containing [`CstElementType::Error`] nodes, preserves comments
+/// and non-ASCII/unknown leaf tokens from the CST, and enforces the same
+/// post-format self-verification guard as [`format_source`].
+pub fn format_source_with_cst(
+    file: &str,
+    source: &str,
+    cst: &CstNode,
+) -> Result<String, DiagnosticBag> {
+    if cst_has_error(cst) {
+        let mut bag = DiagnosticBag::new();
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01009"),
+            Span::new(file, 1, 1, ByteRange::new(0, 0)),
+            "cannot format CST containing syntax error nodes",
+        ));
+        return Err(bag);
+    }
+
+    let normalized = normalize_source(source);
+    let mut bag = DiagnosticBag::new();
+    let Some(orig_module) = parse_module(file, &normalized, &mut bag) else {
+        return Err(bag);
+    };
+    if normalized.trim().is_empty() {
+        return Ok(String::new());
+    }
+
+    let raw_tokens = tokens_from_cst(&normalized, cst);
+    format_and_verify(file, &normalized, &orig_module, raw_tokens)
+}
+
+fn format_and_verify(
+    file: &str,
+    normalized: &str,
+    orig_module: &Module,
+    raw_tokens: Vec<FmtTok>,
+) -> Result<String, DiagnosticBag> {
+    let formatted = format_token_stream(raw_tokens);
+    verify_formatted_output(file, normalized, orig_module, &formatted)?;
+    Ok(formatted)
+}
+
+fn cst_has_error(node: &CstNode) -> bool {
+    node.node_type == CstElementType::Error || node.children.iter().any(cst_has_error)
+}
+
+fn collect_cst_leaves<'a>(node: &'a CstNode, out: &mut Vec<&'a CstNode>) {
+    if node.node_type == CstElementType::Token {
+        out.push(node);
+    } else {
+        for child in &node.children {
+            collect_cst_leaves(child, out);
+        }
+    }
+}
+
+fn tokens_from_cst(normalized: &str, cst: &CstNode) -> Vec<FmtTok> {
+    let mut leaves = Vec::new();
+    collect_cst_leaves(cst, &mut leaves);
+    leaves.sort_by_key(|n| (n.range.start.offset, n.range.end.offset));
+
+    let has_code_tokens = leaves.iter().any(|n| {
+        let text = n.text.as_deref().unwrap_or("");
+        n.kind != "Comment"
+            && !text.starts_with("--")
+            && !text
+                .chars()
+                .all(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r')
+    });
+
+    if !has_code_tokens {
+        return from_lossless_tokens(scan_lossless_tokens(normalized));
+    }
+
+    let mut out = Vec::new();
+    let mut cur_line = 1usize;
+
+    for leaf in leaves {
+        let text = leaf.text.as_deref().unwrap_or("");
+        let start_line = leaf.range.start.line.max(1);
+        while cur_line < start_line {
+            out.push(FmtTok {
+                kind: FmtTokKind::Newline,
+                span: ByteRange::new(leaf.range.start.offset, leaf.range.start.offset),
+            });
+            cur_line += 1;
+        }
+
+        if leaf.kind == "Newline" || text == "\n" || text == "\r\n" {
+            out.push(FmtTok {
+                kind: FmtTokKind::Newline,
+                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
+            });
+            cur_line += 1;
+            continue;
+        }
+
+        if leaf.kind == "Whitespace" || text.chars().all(|c| c == ' ' || c == '\t') {
+            continue;
+        }
+
+        if leaf.kind == "Comment" || text.starts_with("--") {
+            out.push(FmtTok {
+                kind: FmtTokKind::Comment(text.trim_end().to_owned()),
+                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
+            });
+            continue;
+        }
+
+        let base = leaf.range.start.offset;
+        let sub = scan_lossless_tokens(text);
+        if sub.is_empty() {
+            out.push(FmtTok {
+                kind: FmtTokKind::Other(text.to_owned()),
+                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
+            });
+        } else {
+            for tok in sub {
+                if tok.kind == LosslessTokKind::Newline {
+                    cur_line += 1;
+                }
+                let shifted_span = ByteRange::new(base + tok.span.start, base + tok.span.end);
+                out.push(from_lossless_tok(tok.kind, shifted_span));
+            }
+        }
+        cur_line = cur_line.max(leaf.range.end.line.max(1));
+    }
+
+    out
 }
 
 fn normalize_source(source: &str) -> String {
@@ -72,6 +218,8 @@ enum FmtTokKind {
     Quoted(String),
     Symbol(String),
     Op(String),
+    QualColonColon,
+    TypeColonColon,
     LParen,
     RParen,
     LBracket,
@@ -81,6 +229,7 @@ enum FmtTokKind {
     Comma,
     Semi,
     Dot,
+    Other(String),
     Comment(String),
     Newline,
 }
@@ -88,262 +237,678 @@ enum FmtTokKind {
 #[derive(Debug, Clone)]
 struct FmtTok {
     kind: FmtTokKind,
+    span: ByteRange,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Delim {
-    Paren,
-    Bracket,
-    BraceRecord,
-    BraceBlock,
-    AngleType,
-}
-
-fn scan_fmt_tokens(src: &str) -> Vec<FmtTok> {
-    let bytes = src.as_bytes();
-    let mut pos = 0usize;
-    let mut tokens = Vec::new();
-
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b' ' || b == b'\t' {
-            pos += 1;
-            continue;
+impl FmtTok {
+    fn layout_role(&self) -> LayoutTokRole {
+        match &self.kind {
+            FmtTokKind::Word(w) => LayoutTokRole::from_op_or_word(None, Some(w.as_str())),
+            FmtTokKind::Op(op) => LayoutTokRole::from_op_or_word(Some(op.as_str()), None),
+            FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => LayoutTokRole::ColonColon,
+            FmtTokKind::LParen => LayoutTokRole::LParen,
+            FmtTokKind::RParen => LayoutTokRole::RParen,
+            FmtTokKind::LBracket => LayoutTokRole::LBracket,
+            FmtTokKind::RBracket => LayoutTokRole::RBracket,
+            FmtTokKind::LBrace => LayoutTokRole::LBrace,
+            FmtTokKind::RBrace => LayoutTokRole::RBrace,
+            FmtTokKind::Comma => LayoutTokRole::Comma,
+            _ => LayoutTokRole::Other,
         }
-        if b == b'\n' {
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Newline,
-            });
-            pos += 1;
-            continue;
-        }
-        if b == b'-' && bytes.get(pos + 1) == Some(&b'-') {
-            let start = pos;
-            pos += 2;
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            let text = src[start..pos].trim_end().to_owned();
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Comment(text),
-            });
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let quote = b;
-            let start = pos;
-            pos += 1;
-            while pos < bytes.len() {
-                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                    pos += 2;
-                    continue;
-                }
-                let c = bytes[pos];
-                pos += 1;
-                if c == quote {
-                    break;
-                }
-            }
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Quoted(src[start..pos].to_owned()),
-            });
-            continue;
-        }
-        if b == b':' {
-            // Symbol literal `:ident` or `:"..."`, or `::`, or `:`
-            let prev_allows_sym = tokens.last().is_none_or(|t| {
-                matches!(
-                    &t.kind,
-                    FmtTokKind::Newline
-                        | FmtTokKind::LParen
-                        | FmtTokKind::LBracket
-                        | FmtTokKind::LBrace
-                        | FmtTokKind::Comma
-                        | FmtTokKind::Op(_)
-                )
-            });
-            if prev_allows_sym {
-                if bytes.get(pos + 1) == Some(&b'"') {
-                    let start = pos;
-                    pos += 2;
-                    while pos < bytes.len() {
-                        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                            pos += 2;
-                            continue;
-                        }
-                        let c = bytes[pos];
-                        pos += 1;
-                        if c == b'"' {
-                            break;
-                        }
-                    }
-                    tokens.push(FmtTok {
-                        kind: FmtTokKind::Symbol(src[start..pos].to_owned()),
-                    });
-                    continue;
-                }
-                if bytes
-                    .get(pos + 1)
-                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                {
-                    let start = pos;
-                    pos += 1;
-                    while pos < bytes.len()
-                        && (bytes[pos].is_ascii_alphanumeric()
-                            || bytes[pos] == b'_'
-                            || bytes[pos] == b'\'')
-                    {
-                        pos += 1;
-                    }
-                    tokens.push(FmtTok {
-                        kind: FmtTokKind::Symbol(src[start..pos].to_owned()),
-                    });
-                    continue;
-                }
-            }
-        }
-        if b.is_ascii_digit() {
-            let start = pos;
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                pos += 1;
-            }
-            if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-            }
-            if bytes.get(pos) == Some(&b'e') {
-                pos += 1;
-                if matches!(bytes.get(pos), Some(b'+' | b'-')) {
-                    pos += 1;
-                }
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-            }
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Number(src[start..pos].to_owned()),
-            });
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = pos;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'\'')
-            {
-                pos += 1;
-            }
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Word(src[start..pos].to_owned()),
-            });
-            continue;
-        }
-
-        if b == b'(' && bytes.get(pos + 1) == Some(&b')') {
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Word("()".to_owned()),
-            });
-            pos += 2;
-            continue;
-        }
-
-        if let Some(op) = match (b, bytes.get(pos + 1).copied()) {
-            (b':', Some(b':')) => Some("::"),
-            (b'-', Some(b'>')) => Some("->"),
-            (b'=', Some(b'>')) => Some("=>"),
-            (b'*', Some(b'*')) => Some("**"),
-            (b'+', Some(b'+')) => Some("++"),
-            (b'=', Some(b'=')) => Some("=="),
-            (b'/', Some(b'=')) => Some("/="),
-            (b'<', Some(b'=')) => Some("<="),
-            (b'>', Some(b'=')) => Some(">="),
-            (b'&', Some(b'&')) => Some("&&"),
-            (b'|', Some(b'|')) => Some("||"),
-            _ => None,
-        } {
-            tokens.push(FmtTok {
-                kind: FmtTokKind::Op(op.to_owned()),
-            });
-            pos += 2;
-            continue;
-        }
-
-        let single = match b {
-            b'(' => Some(FmtTokKind::LParen),
-            b')' => Some(FmtTokKind::RParen),
-            b'[' => Some(FmtTokKind::LBracket),
-            b']' => Some(FmtTokKind::RBracket),
-            b'{' => Some(FmtTokKind::LBrace),
-            b'}' => Some(FmtTokKind::RBrace),
-            b',' => Some(FmtTokKind::Comma),
-            b';' => Some(FmtTokKind::Semi),
-            b'.' => Some(FmtTokKind::Dot),
-            b'+' | b'-' | b'*' | b'/' | b'%' | b':' | b'<' | b'>' | b'=' | b'|' | b'?' => {
-                Some(FmtTokKind::Op((b as char).to_string()))
-            }
-            _ => None,
-        };
-        if let Some(kind) = single {
-            tokens.push(FmtTok { kind });
-            pos += 1;
-            continue;
-        }
-
-        let ch = src[pos..].chars().next().unwrap_or(' ');
-        pos += ch.len_utf8();
     }
 
+    fn is_trivia(&self) -> bool {
+        matches!(self.kind, FmtTokKind::Newline | FmtTokKind::Comment(_))
+    }
+}
+
+fn from_lossless_tok(kind: LosslessTokKind, span: ByteRange) -> FmtTok {
+    let mapped = match kind {
+        LosslessTokKind::Newline => FmtTokKind::Newline,
+        LosslessTokKind::Comment(c) => FmtTokKind::Comment(c),
+        LosslessTokKind::Word(w) => FmtTokKind::Word(w),
+        LosslessTokKind::Number(n) => FmtTokKind::Number(n),
+        LosslessTokKind::Quoted(q) => FmtTokKind::Quoted(q),
+        LosslessTokKind::Symbol(s) => FmtTokKind::Symbol(s),
+        LosslessTokKind::Op(o) => FmtTokKind::Op(o),
+        LosslessTokKind::LParen => FmtTokKind::LParen,
+        LosslessTokKind::RParen => FmtTokKind::RParen,
+        LosslessTokKind::LBracket => FmtTokKind::LBracket,
+        LosslessTokKind::RBracket => FmtTokKind::RBracket,
+        LosslessTokKind::LBrace => FmtTokKind::LBrace,
+        LosslessTokKind::RBrace => FmtTokKind::RBrace,
+        LosslessTokKind::Comma => FmtTokKind::Comma,
+        LosslessTokKind::Semi => FmtTokKind::Semi,
+        LosslessTokKind::Dot => FmtTokKind::Dot,
+        LosslessTokKind::Other(s) => FmtTokKind::Other(s),
+    };
+    FmtTok { kind: mapped, span }
+}
+
+fn from_lossless_tokens(tokens: Vec<LosslessToken>) -> Vec<FmtTok> {
     tokens
+        .into_iter()
+        .map(|t| from_lossless_tok(t.kind, t.span))
+        .collect()
 }
 
-fn is_post_cont(kind: &FmtTokKind) -> bool {
+fn format_token_stream(mut raw_tokens: Vec<FmtTok>) -> String {
+    classify_colon_colon(&mut raw_tokens);
+    let sorted = sort_effect_rows(raw_tokens);
+    let structured = insert_structural_newlines(sorted);
+    layout_and_render(structured)
+}
+
+fn next_code_idx(tokens: &[FmtTok], start: usize) -> Option<usize> {
+    (start..tokens.len()).find(|&i| !tokens[i].is_trivia())
+}
+
+fn is_lower_word(tok: &FmtTok) -> bool {
     matches!(
-        kind,
-        FmtTokKind::Op(op) if matches!(
-            op.as_str(),
-            "**" | "*" | "/" | "%" | "+" | "-" | "++" | ":" | "==" | "/=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "=" | "->" | "=>" | "::" | "?"
-        )
-    ) || matches!(kind, FmtTokKind::Comma)
+        &tok.kind,
+        FmtTokKind::Word(w)
+            if w.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+    )
 }
 
-fn is_pre_cont(kind: &FmtTokKind) -> bool {
+fn is_colon_colon_tok(tok: &FmtTok) -> bool {
     matches!(
-        kind,
-        FmtTokKind::Op(op) if matches!(
-            op.as_str(),
-            "|" | "**" | "*" | "/" | "%" | "+" | "++" | ":" | "==" | "/=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "?" | "->" | "=>"
-        )
-    ) || matches!(kind, FmtTokKind::Word(w) if w == "where")
+        tok.kind,
+        FmtTokKind::Op(ref o) if o == "::"
+    ) || matches!(
+        tok.kind,
+        FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon
+    )
 }
 
-fn format_normalized(src: &str) -> String {
-    let raw_tokens = scan_fmt_tokens(src);
-    let tokens = sort_effect_rows(raw_tokens);
+fn is_refinement_colon_at(tokens: &[FmtTok], lbrace_idx: usize) -> Option<usize> {
+    let i1 = next_code_idx(tokens, lbrace_idx + 1)?;
+    if !is_lower_word(&tokens[i1]) {
+        return None;
+    }
+    let i2 = next_code_idx(tokens, i1 + 1)?;
+    if !is_colon_colon_tok(&tokens[i2]) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut j = i2 + 1;
+    while j < tokens.len() {
+        match &tokens[j].kind {
+            FmtTokKind::LParen | FmtTokKind::LBracket | FmtTokKind::LBrace => depth += 1,
+            FmtTokKind::RParen | FmtTokKind::RBracket => depth = depth.saturating_sub(1),
+            FmtTokKind::RBrace => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            FmtTokKind::Op(o) if o == "=" && depth == 0 => return None,
+            FmtTokKind::Op(o) if o == "|" && depth == 0 => return Some(i2),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
 
-    // Split into lines while tracking SepNl vs Nl and block indentation.
+fn is_dep_fun_colon_at(tokens: &[FmtTok], lparen_idx: usize) -> Option<usize> {
+    let i1 = next_code_idx(tokens, lparen_idx + 1)?;
+    if !is_lower_word(&tokens[i1]) {
+        return None;
+    }
+    let i2 = next_code_idx(tokens, i1 + 1)?;
+    if !is_colon_colon_tok(&tokens[i2]) {
+        return None;
+    }
+    let i3 = next_code_idx(tokens, i2 + 1)?;
+    // Tight `std::List` has zero whitespace around `::` and represents a qualified path.
+    if tokens[i1].span.end == tokens[i2].span.start && tokens[i2].span.end == tokens[i3].span.start
+    {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = i2 + 1;
+    while j < tokens.len() {
+        match &tokens[j].kind {
+            FmtTokKind::LParen => depth += 1,
+            FmtTokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    let after = next_code_idx(tokens, j + 1)?;
+                    if matches!(&tokens[after].kind, FmtTokKind::Op(o) if o == "->") {
+                        return Some(i2);
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn classify_colon_colon(tokens: &mut [FmtTok]) {
+    let mut pre_type_cc = vec![false; tokens.len()];
+    {
+        let mut scan_classifier = NewlineClassifier::new();
+        let mut in_data_scan = false;
+        for idx in 0..tokens.len() {
+            match &tokens[idx].kind {
+                FmtTokKind::Newline => {
+                    let next_role = next_code_idx(tokens, idx + 1).map(|i| tokens[i].layout_role());
+                    if scan_classifier.step_newline(next_role) == NewlineKind::SepNl
+                        && scan_classifier.is_stack_empty()
+                    {
+                        in_data_scan = false;
+                    }
+                }
+                FmtTokKind::Comment(_) => {}
+                _ => {
+                    let role = tokens[idx].layout_role();
+                    if let FmtTokKind::Word(w) = &tokens[idx].kind {
+                        if w == "data" && scan_classifier.is_stack_empty() {
+                            in_data_scan = true;
+                        } else if w == "where" && scan_classifier.is_stack_empty() {
+                            in_data_scan = false;
+                        }
+                    }
+                    if matches!(tokens[idx].kind, FmtTokKind::LParen)
+                        && let Some(cc_idx) = is_dep_fun_colon_at(tokens, idx)
+                    {
+                        pre_type_cc[cc_idx] = true;
+                    }
+                    let ev = scan_classifier.step_token(role);
+                    if ev == Some(Delim::BraceRecord)
+                        && !in_data_scan
+                        && let Some(cc_idx) = is_refinement_colon_at(tokens, idx)
+                    {
+                        pre_type_cc[cc_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut classifier = NewlineClassifier::new();
+    let mut at_item_start = true;
+    let mut item_ident_seen = false;
+    let mut in_import = false;
+    let mut in_data_decl = false;
+    let mut after_pub_kw = false;
+    let mut pub_paren_depth = 0usize;
+    let mut record_is_data_stack: Vec<bool> = Vec::new();
+    let mut at_record_field_start = false;
+
+    for idx in 0..tokens.len() {
+        let is_nl = tokens[idx].kind == FmtTokKind::Newline;
+        if is_nl {
+            let next_role = next_code_idx(tokens, idx + 1).map(|i| tokens[i].layout_role());
+            if classifier.step_newline(next_role) == NewlineKind::SepNl {
+                at_item_start = true;
+                item_ident_seen = false;
+                in_import = false;
+                after_pub_kw = false;
+                if classifier.is_stack_empty() {
+                    in_data_decl = false;
+                }
+            }
+            continue;
+        }
+        if matches!(tokens[idx].kind, FmtTokKind::Comment(_)) {
+            continue;
+        }
+
+        let role = tokens[idx].layout_role();
+        let was_stack_empty = classifier.is_stack_empty();
+        let in_data_record = record_is_data_stack.last().copied().unwrap_or(false);
+
+        let mut new_kind = None;
+        match &tokens[idx].kind {
+            FmtTokKind::Op(op) if op == "::" => {
+                if pub_paren_depth > 0 {
+                    new_kind = Some(FmtTokKind::QualColonColon);
+                } else {
+                    let is_type_sig = pre_type_cc[idx]
+                        || (!in_import
+                            && ((at_item_start && item_ident_seen)
+                                || (in_data_record && at_record_field_start && item_ident_seen)));
+                    new_kind = Some(if is_type_sig {
+                        FmtTokKind::TypeColonColon
+                    } else {
+                        FmtTokKind::QualColonColon
+                    });
+                    at_item_start = false;
+                    at_record_field_start = false;
+                    item_ident_seen = false;
+                    after_pub_kw = false;
+                }
+            }
+            FmtTokKind::LParen => {
+                if after_pub_kw {
+                    pub_paren_depth += 1;
+                } else {
+                    at_item_start = false;
+                    at_record_field_start = false;
+                    item_ident_seen = false;
+                }
+            }
+            FmtTokKind::RParen => {
+                if pub_paren_depth > 0 {
+                    pub_paren_depth -= 1;
+                    if pub_paren_depth == 0 {
+                        after_pub_kw = false;
+                    }
+                } else {
+                    at_item_start = false;
+                    at_record_field_start = false;
+                    item_ident_seen = false;
+                }
+            }
+            FmtTokKind::LBrace => {
+                after_pub_kw = false;
+            }
+            FmtTokKind::RBrace => {
+                at_item_start = false;
+                at_record_field_start = false;
+                item_ident_seen = false;
+                after_pub_kw = false;
+            }
+            FmtTokKind::Semi => {
+                at_item_start = true;
+                item_ident_seen = false;
+                in_import = false;
+                after_pub_kw = false;
+            }
+            FmtTokKind::Comma => {
+                if in_data_record {
+                    at_record_field_start = true;
+                    item_ident_seen = false;
+                    after_pub_kw = false;
+                } else {
+                    at_item_start = false;
+                    item_ident_seen = false;
+                }
+            }
+            FmtTokKind::Op(op) if (op == "=" || op == "|") && in_data_decl && was_stack_empty => {
+                at_item_start = true;
+                item_ident_seen = false;
+                after_pub_kw = false;
+            }
+            FmtTokKind::Word(w) if pub_paren_depth == 0 => {
+                if (at_item_start || at_record_field_start) && w == "pub" {
+                    after_pub_kw = true;
+                } else if (at_item_start || at_record_field_start) && w == "lazy" {
+                    after_pub_kw = false;
+                } else if at_item_start && w == "import" {
+                    in_import = true;
+                    at_item_start = false;
+                    after_pub_kw = false;
+                } else if at_item_start && w == "data" && was_stack_empty {
+                    in_data_decl = true;
+                    at_item_start = false;
+                    after_pub_kw = false;
+                } else if in_data_decl && w == "where" && was_stack_empty {
+                    in_data_decl = false;
+                    at_item_start = false;
+                    after_pub_kw = false;
+                } else if at_item_start || at_record_field_start {
+                    if !item_ident_seen {
+                        item_ident_seen = true;
+                    } else {
+                        at_item_start = false;
+                        at_record_field_start = false;
+                    }
+                    after_pub_kw = false;
+                } else {
+                    at_item_start = false;
+                    at_record_field_start = false;
+                    after_pub_kw = false;
+                }
+            }
+            _ if pub_paren_depth == 0 => {
+                at_item_start = false;
+                at_record_field_start = false;
+                item_ident_seen = false;
+                after_pub_kw = false;
+            }
+            _ => {}
+        }
+
+        if let Some(kind) = new_kind {
+            tokens[idx].kind = kind;
+        }
+
+        match classifier.step_token(role) {
+            Some(Delim::BraceBlock) => {
+                at_item_start = true;
+                item_ident_seen = false;
+                in_import = false;
+                after_pub_kw = false;
+                if in_data_decl {
+                    in_data_decl = false;
+                }
+            }
+            Some(Delim::BraceRecord) if matches!(tokens[idx].kind, FmtTokKind::LBrace) => {
+                let is_data_rec = in_data_decl && was_stack_empty;
+                record_is_data_stack.push(is_data_rec);
+                if is_data_rec {
+                    at_record_field_start = true;
+                    item_ident_seen = false;
+                }
+            }
+            Some(Delim::BraceRecord) => {
+                record_is_data_stack.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_effect_opener_tok(kind: &FmtTokKind, in_type_ctx: bool) -> bool {
+    match kind {
+        FmtTokKind::TypeColonColon => true,
+        FmtTokKind::Op(p) => matches!(p.as_str(), "->" | "=>" | "="),
+        FmtTokKind::LParen | FmtTokKind::Comma if in_type_ctx => true,
+        _ => false,
+    }
+}
+
+fn sort_effect_rows(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut last_code: Option<FmtTokKind> = None;
+    let mut classifier = NewlineClassifier::new();
+    let mut in_type_ctx = false;
+
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            FmtTokKind::Newline => {
+                let next_role = next_code_idx(&tokens, i + 1).map(|k| tokens[k].layout_role());
+                if classifier.step_newline(next_role) == NewlineKind::SepNl {
+                    in_type_ctx = false;
+                }
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            FmtTokKind::Comment(_) => {
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if let FmtTokKind::Op(op) = &tokens[i].kind
+            && op == "<"
+            && last_code
+                .as_ref()
+                .is_some_and(|k| is_effect_opener_tok(k, in_type_ctx))
+        {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            let mut has_nl_or_comment = false;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j].kind {
+                    FmtTokKind::Op(o) if o == "<" => depth += 1,
+                    FmtTokKind::Op(o) if o == ">" => depth -= 1,
+                    FmtTokKind::Newline | FmtTokKind::Comment(_) => {
+                        has_nl_or_comment = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 && !has_nl_or_comment {
+                let inner = &tokens[i + 1..j];
+                let sorted = reorder_effect_inner(inner);
+                classifier.step_token(tokens[i].layout_role());
+                out.push(tokens[i].clone());
+                for tok in sorted {
+                    if !tok.is_trivia() {
+                        classifier.step_token(tok.layout_role());
+                    }
+                    out.push(tok);
+                }
+                classifier.step_token(tokens[j].layout_role());
+                out.push(tokens[j].clone());
+                last_code = Some(FmtTokKind::Op(">".to_owned()));
+                i = j + 1;
+                continue;
+            }
+        }
+
+        match &tokens[i].kind {
+            FmtTokKind::TypeColonColon => in_type_ctx = true,
+            FmtTokKind::Word(w) if w == "type" && classifier.is_stack_empty() => {
+                in_type_ctx = true;
+            }
+            FmtTokKind::Semi => in_type_ctx = false,
+            _ => {}
+        }
+
+        classifier.step_token(tokens[i].layout_role());
+        last_code = Some(tokens[i].kind.clone());
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn reorder_effect_inner(inner: &[FmtTok]) -> Vec<FmtTok> {
+    let mut nested = 0usize;
+    let mut pipe_pos = None;
+    for (idx, tok) in inner.iter().enumerate() {
+        match &tok.kind {
+            FmtTokKind::LParen | FmtTokKind::LBracket | FmtTokKind::LBrace => nested += 1,
+            FmtTokKind::RParen | FmtTokKind::RBracket | FmtTokKind::RBrace => {
+                nested = nested.saturating_sub(1);
+            }
+            FmtTokKind::Op(o) if o == "<" => nested += 1,
+            FmtTokKind::Op(o) if o == ">" => nested = nested.saturating_sub(1),
+            FmtTokKind::Op(o) if o == "|" && nested == 0 => {
+                pipe_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let (head, tail) = match pipe_pos {
+        Some(idx) => (&inner[..idx], Some(&inner[idx..])),
+        None => (inner, None),
+    };
+
+    let mut items: Vec<Vec<FmtTok>> = Vec::new();
+    let mut current = Vec::new();
+    let mut item_nested = 0usize;
+    for tok in head {
+        match &tok.kind {
+            FmtTokKind::LParen | FmtTokKind::LBracket | FmtTokKind::LBrace => item_nested += 1,
+            FmtTokKind::RParen | FmtTokKind::RBracket | FmtTokKind::RBrace => {
+                item_nested = item_nested.saturating_sub(1);
+            }
+            FmtTokKind::Op(o) if o == "<" => item_nested += 1,
+            FmtTokKind::Op(o) if o == ">" => item_nested = item_nested.saturating_sub(1),
+            FmtTokKind::Comma if item_nested == 0 => {
+                if !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        current.push(tok.clone());
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+
+    items.sort_by_key(|item| {
+        let kinds: Vec<FmtTokKind> = item.iter().map(|t| t.kind.clone()).collect();
+        render_line_tokens_with_angle(&kinds, 1)
+    });
+
+    let mut rebuilt = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            rebuilt.push(FmtTok {
+                kind: FmtTokKind::Comma,
+                span: ByteRange::new(0, 0),
+            });
+        }
+        rebuilt.extend(item);
+    }
+    if let Some(tail_slice) = tail {
+        rebuilt.extend(tail_slice.iter().cloned());
+    }
+    rebuilt
+}
+
+fn is_empty_block_ahead(tokens: &[FmtTok], lbrace_idx: usize) -> bool {
+    let Some(next_idx) =
+        (lbrace_idx + 1..tokens.len()).find(|&k| tokens[k].kind != FmtTokKind::Newline)
+    else {
+        return false;
+    };
+    matches!(tokens[next_idx].kind, FmtTokKind::RBrace)
+}
+
+fn insert_structural_newlines(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
+    let mut out: Vec<FmtTok> = Vec::with_capacity(tokens.len() + 16);
+    let mut classifier = NewlineClassifier::new();
+    let mut in_data_eq = false;
+    let mut brace_block_empty_stack: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match &tok.kind {
+            FmtTokKind::Newline => {
+                if brace_block_empty_stack.last() == Some(&true) {
+                    i += 1;
+                    continue;
+                }
+                let next_role = next_code_idx(&tokens, i + 1).map(|k| tokens[k].layout_role());
+                if classifier.step_newline(next_role) == NewlineKind::SepNl
+                    && classifier.is_stack_empty()
+                {
+                    in_data_eq = false;
+                }
+                out.push(tok.clone());
+                i += 1;
+            }
+            FmtTokKind::Comment(_) => {
+                out.push(tok.clone());
+                i += 1;
+            }
+            _ => {
+                let role = tok.layout_role();
+                let was_stack_empty = classifier.is_stack_empty();
+                let stack_top_before = classifier.stack_top();
+
+                if let FmtTokKind::Word(w) = &tok.kind {
+                    if w == "data" && was_stack_empty {
+                        in_data_eq = true;
+                    } else if w == "where" && was_stack_empty {
+                        in_data_eq = false;
+                    }
+                }
+
+                // Insert structural newline before guard `|` lines.
+                if matches!(&tok.kind, FmtTokKind::Op(op) if op == "|")
+                    && matches!(stack_top_before, None | Some(Delim::BraceBlock))
+                    && !in_data_eq
+                    && out
+                        .last()
+                        .is_some_and(|prev| prev.kind != FmtTokKind::Newline)
+                {
+                    out.push(FmtTok {
+                        kind: FmtTokKind::Newline,
+                        span: ByteRange::new(tok.span.start, tok.span.start),
+                    });
+                }
+
+                let event = classifier.step_token(role);
+
+                // Insert structural newline before non-empty block `}`.
+                if matches!(tok.kind, FmtTokKind::RBrace) && event == Some(Delim::BraceBlock) {
+                    let is_empty = brace_block_empty_stack.pop().unwrap_or(false);
+                    if !is_empty
+                        && out
+                            .last()
+                            .is_some_and(|prev| prev.kind != FmtTokKind::Newline)
+                    {
+                        out.push(FmtTok {
+                            kind: FmtTokKind::Newline,
+                            span: ByteRange::new(tok.span.start, tok.span.start),
+                        });
+                    }
+                }
+
+                out.push(tok.clone());
+
+                // Insert structural newline after non-empty block `{`.
+                if matches!(tok.kind, FmtTokKind::LBrace) && event == Some(Delim::BraceBlock) {
+                    let is_empty = is_empty_block_ahead(&tokens, i);
+                    brace_block_empty_stack.push(is_empty);
+                    if !is_empty
+                        && !matches!(
+                            tokens.get(i + 1).map(|t| &t.kind),
+                            Some(FmtTokKind::Newline | FmtTokKind::Comment(_)) | None
+                        )
+                    {
+                        out.push(FmtTok {
+                            kind: FmtTokKind::Newline,
+                            span: ByteRange::new(tok.span.end, tok.span.end),
+                        });
+                    }
+                }
+
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
+fn line_has_case_of(cur_line: &[FmtTokKind]) -> bool {
+    let has_case = cur_line
+        .iter()
+        .any(|t| matches!(t, FmtTokKind::Word(w) if w == "case"));
+    let last_non_comment = cur_line
+        .iter()
+        .rev()
+        .find(|t| !matches!(t, FmtTokKind::Comment(_)));
+    has_case && matches!(last_non_comment, Some(FmtTokKind::Word(w)) if w == "of")
+}
+
+fn layout_and_render(tokens: Vec<FmtTok>) -> String {
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut cur_line: Vec<FmtTokKind> = Vec::new();
-    let mut delim_stack: Vec<Delim> = Vec::new();
+    let mut classifier = NewlineClassifier::new();
     let mut indent_stack: Vec<usize> = Vec::new();
-    let mut last_code_tok: Option<FmtTokKind> = None;
-    let mut pending_block_header = false;
-    let mut case_indent_stack: Vec<usize> = Vec::new();
+    let mut case_indent_stack: Vec<(usize, usize)> = Vec::new();
     let mut cur_line_indent = 0usize;
     let mut pending_blank = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.kind {
             FmtTokKind::Newline => {
-                let is_empty_line = cur_line.is_empty();
-                if is_empty_line {
+                if cur_line.is_empty() {
                     if !lines.is_empty() {
                         pending_blank = true;
                     }
                     continue;
                 }
 
-                // Determine indentation of the line we just finished.
                 let line_starts_with_close = matches!(
                     cur_line.first(),
                     Some(FmtTokKind::RBrace | FmtTokKind::RParen | FmtTokKind::RBracket)
@@ -354,35 +919,26 @@ fn format_normalized(src: &str) -> String {
                     cur_line_indent
                 };
 
-                // Adjust indent_stack for braces/parens opened or closed on this line.
-                let mut line_opened_blocks = 0usize;
                 for item in &cur_line {
                     match item {
                         FmtTokKind::LBrace | FmtTokKind::LParen | FmtTokKind::LBracket => {
                             indent_stack.push(line_indent);
-                            line_opened_blocks += 1;
                         }
                         FmtTokKind::RBrace | FmtTokKind::RParen | FmtTokKind::RBracket => {
-                            if line_opened_blocks > 0 {
-                                indent_stack.pop();
-                                line_opened_blocks -= 1;
-                            } else {
-                                indent_stack.pop();
+                            indent_stack.pop();
+                            while case_indent_stack
+                                .last()
+                                .is_some_and(|&(_, depth)| indent_stack.len() <= depth)
+                            {
+                                case_indent_stack.pop();
                             }
                         }
                         _ => {}
                     }
                 }
-                let _ = line_opened_blocks;
 
-                if cur_line
-                    .iter()
-                    .any(|t| matches!(t, FmtTokKind::Word(w) if w == "case"))
-                    && cur_line
-                        .last()
-                        .is_some_and(|t| matches!(t, FmtTokKind::Word(w) if w == "of"))
-                {
-                    case_indent_stack.push(line_indent);
+                if line_has_case_of(&cur_line) {
+                    case_indent_stack.push((line_indent, indent_stack.len()));
                 }
 
                 if pending_blank && !lines.is_empty() {
@@ -390,117 +946,37 @@ fn format_normalized(src: &str) -> String {
                 }
                 pending_blank = false;
 
-                let rendered = render_line_tokens(&cur_line);
-                lines.push((line_indent, rendered));
+                lines.push((line_indent, render_line_tokens(&cur_line)));
                 cur_line.clear();
 
-                // Compute whether this newline is SepNl or Nl for the upcoming line.
-                let suppressed = matches!(
-                    delim_stack.last(),
-                    Some(Delim::Paren | Delim::Bracket | Delim::BraceRecord | Delim::AngleType)
-                );
-                let next_code = tokens[idx + 1..]
-                    .iter()
-                    .find(|t| !matches!(t.kind, FmtTokKind::Newline | FmtTokKind::Comment(_)))
-                    .map(|t| &t.kind);
+                let next_role = next_code_idx(&tokens, idx + 1).map(|k| tokens[k].layout_role());
+                let nl_kind = classifier.step_newline(next_role);
 
-                let is_nl = suppressed
-                    || last_code_tok.as_ref().is_some_and(is_post_cont)
-                    || next_code.is_some_and(is_pre_cont);
-
-                if !is_nl {
-                    pending_block_header = false;
+                if nl_kind == NewlineKind::SepNl
+                    && indent_stack.is_empty()
+                    && classifier.is_stack_empty()
+                {
+                    case_indent_stack.clear();
                 }
-                let next_is_sep_nl = !is_nl;
 
-                // Determine upcoming line indent based on enclosing block + SepNl/Nl.
                 let base_indent = if let Some(&open_ind) = indent_stack.last() {
                     open_ind + 2
-                } else if let Some(&case_ind) = case_indent_stack.last() {
+                } else if let Some(&(case_ind, _)) = case_indent_stack.last() {
                     case_ind + 2
                 } else {
                     0
                 };
-                cur_line_indent = if next_is_sep_nl {
+                cur_line_indent = if nl_kind == NewlineKind::SepNl {
                     base_indent
                 } else {
                     base_indent + 2
                 };
-
-                // If next line starts with a non-indented top-level signature/decl after case_of, pop case_indent_stack.
-                if base_indent > 0
-                    && indent_stack.is_empty()
-                    && !case_indent_stack.is_empty()
-                    && tokens[idx + 1..]
-                        .iter()
-                        .skip_while(|t| matches!(t.kind, FmtTokKind::Newline))
-                        .nth(1)
-                        .is_some_and(|t| matches!(&t.kind, FmtTokKind::Op(op) if op == "::"))
-                {
-                    case_indent_stack.clear();
-                    cur_line_indent = 0;
-                }
             }
             FmtTokKind::Comment(c) => {
                 cur_line.push(FmtTokKind::Comment(c.clone()));
             }
             other => {
-                match other {
-                    FmtTokKind::Word(w)
-                        if matches!(w.as_str(), "class" | "instance" | "effect")
-                            && delim_stack.is_empty() =>
-                    {
-                        pending_block_header = true;
-                    }
-                    FmtTokKind::LParen => delim_stack.push(Delim::Paren),
-                    FmtTokKind::RParen => {
-                        if delim_stack.last() == Some(&Delim::Paren) {
-                            delim_stack.pop();
-                        }
-                    }
-                    FmtTokKind::LBracket => delim_stack.push(Delim::Bracket),
-                    FmtTokKind::RBracket => {
-                        if delim_stack.last() == Some(&Delim::Bracket) {
-                            delim_stack.pop();
-                        }
-                    }
-                    FmtTokKind::LBrace => {
-                        let is_block = pending_block_header
-                            || matches!(
-                                &last_code_tok,
-                                Some(FmtTokKind::Word(w)) if matches!(w.as_str(), "where" | "of" | "with")
-                            );
-                        pending_block_header = false;
-                        delim_stack.push(if is_block {
-                            Delim::BraceBlock
-                        } else {
-                            Delim::BraceRecord
-                        });
-                    }
-                    FmtTokKind::RBrace => {
-                        if matches!(
-                            delim_stack.last(),
-                            Some(Delim::BraceBlock | Delim::BraceRecord)
-                        ) {
-                            delim_stack.pop();
-                        }
-                    }
-                    FmtTokKind::Op(op) if op == "<" => {
-                        if matches!(
-                            &last_code_tok,
-                            Some(FmtTokKind::Op(p)) if matches!(p.as_str(), "->" | "::" | "=>")
-                        ) {
-                            delim_stack.push(Delim::AngleType);
-                        }
-                    }
-                    FmtTokKind::Op(op)
-                        if op == ">" && delim_stack.last() == Some(&Delim::AngleType) =>
-                    {
-                        delim_stack.pop();
-                    }
-                    _ => {}
-                }
-                last_code_tok = Some(other.clone());
+                classifier.step_token(tok.layout_role());
                 cur_line.push(other.clone());
             }
         }
@@ -541,147 +1017,42 @@ fn format_normalized(src: &str) -> String {
     out
 }
 
-fn sort_effect_rows(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0usize;
-    let mut last_code: Option<FmtTokKind> = None;
-
-    while i < tokens.len() {
-        if let FmtTokKind::Op(op) = &tokens[i].kind
-            && op == "<"
-            && matches!(
-                &last_code,
-                Some(FmtTokKind::Op(p)) if matches!(p.as_str(), "->" | "::" | "=>")
-            )
-        {
-            // Collect until matching `>` on the same effect row (no newlines/comments inside simple rows).
-            let mut j = i + 1;
-            let mut depth = 1usize;
-            let mut has_nl_or_comment = false;
-            while j < tokens.len() && depth > 0 {
-                match &tokens[j].kind {
-                    FmtTokKind::Op(o) if o == "<" => depth += 1,
-                    FmtTokKind::Op(o) if o == ">" => depth -= 1,
-                    FmtTokKind::Newline | FmtTokKind::Comment(_) => {
-                        has_nl_or_comment = true;
-                        break;
-                    }
-                    _ => {}
-                }
-                if depth > 0 {
-                    j += 1;
-                }
-            }
-            if depth == 0 && !has_nl_or_comment {
-                let inner = &tokens[i + 1..j];
-                let sorted = reorder_effect_inner(inner);
-                out.push(tokens[i].clone());
-                out.extend(sorted);
-                out.push(tokens[j].clone());
-                last_code = Some(FmtTokKind::Op(">".to_owned()));
-                i = j + 1;
-                continue;
-            }
-        }
-        if !matches!(tokens[i].kind, FmtTokKind::Newline | FmtTokKind::Comment(_)) {
-            last_code = Some(tokens[i].kind.clone());
-        }
-        out.push(tokens[i].clone());
-        i += 1;
-    }
-    out
-}
-
-fn reorder_effect_inner(inner: &[FmtTok]) -> Vec<FmtTok> {
-    // Split on top-level `|`, then split concrete effects on `,`.
-    let pipe_pos = inner
-        .iter()
-        .position(|t| matches!(&t.kind, FmtTokKind::Op(o) if o == "|"));
-    let (head, tail) = match pipe_pos {
-        Some(idx) => (&inner[..idx], Some(&inner[idx..])),
-        None => (inner, None),
-    };
-
-    let mut items: Vec<Vec<FmtTok>> = Vec::new();
-    let mut current = Vec::new();
-    let mut nested = 0usize;
-    for tok in head {
-        match &tok.kind {
-            FmtTokKind::LParen | FmtTokKind::LBracket => nested += 1,
-            FmtTokKind::RParen | FmtTokKind::RBracket => nested = nested.saturating_sub(1),
-            FmtTokKind::Comma if nested == 0 => {
-                if !current.is_empty() {
-                    items.push(std::mem::take(&mut current));
-                }
-                continue;
-            }
-            _ => {}
-        }
-        current.push(tok.clone());
-    }
-    if !current.is_empty() {
-        items.push(current);
-    }
-
-    items.sort_by_key(|item| {
-        let kinds: Vec<FmtTokKind> = item.iter().map(|t| t.kind.clone()).collect();
-        render_line_tokens(&kinds)
-    });
-
-    let mut rebuilt = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        if idx > 0 {
-            rebuilt.push(FmtTok {
-                kind: FmtTokKind::Comma,
-            });
-        }
-        rebuilt.extend(item);
-    }
-    if let Some(tail_slice) = tail {
-        rebuilt.extend(tail_slice.iter().cloned());
-    }
-    rebuilt
-}
-
 fn render_line_tokens(tokens: &[FmtTokKind]) -> String {
+    render_line_tokens_with_angle(tokens, 0)
+}
+
+fn render_line_tokens_with_angle(tokens: &[FmtTokKind], initial_angle_depth: usize) -> String {
     let mut out = String::new();
-    let mut in_import_line = matches!(tokens.first(), Some(FmtTokKind::Word(w)) if w == "import");
-    let mut angle_depth = 0usize;
+    let mut angle_depth = initial_angle_depth;
+    let mut in_type_ctx = initial_angle_depth > 0
+        || matches!(tokens.first(), Some(FmtTokKind::Word(w)) if w == "type");
     let mut unary_minus_pending = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let prev = idx.checked_sub(1).and_then(|p| tokens.get(p));
         let prev2 = idx.checked_sub(2).and_then(|p| tokens.get(p));
-        let next = tokens.get(idx + 1);
 
-        if idx > 0
-            && !unary_minus_pending
-            && needs_space(prev, prev2, tok, next, in_import_line, angle_depth)
-        {
+        if idx > 0 && !unary_minus_pending && needs_space(prev, prev2, tok, angle_depth) {
             out.push(' ');
         }
         unary_minus_pending = false;
 
         match tok {
-            FmtTokKind::Word(w) => {
-                if idx == 0 && w == "import" {
-                    in_import_line = true;
-                }
-                out.push_str(w);
-            }
+            FmtTokKind::Word(w) | FmtTokKind::Other(w) => out.push_str(w),
             FmtTokKind::Number(n) => out.push_str(n),
             FmtTokKind::Quoted(q) => out.push_str(q),
             FmtTokKind::Symbol(s) => out.push_str(s),
+            FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => {
+                if matches!(tok, FmtTokKind::TypeColonColon) {
+                    in_type_ctx = true;
+                }
+                out.push_str("::");
+            }
             FmtTokKind::Op(op) => {
                 if op == "-" && is_unary_minus(prev) {
                     unary_minus_pending = true;
                 }
-                if op == "<"
-                    && matches!(
-                        prev,
-                        Some(FmtTokKind::Op(p)) if matches!(p.as_str(), "->" | "::" | "=>")
-                    )
-                {
+                if op == "<" && prev.is_some_and(|p| is_effect_opener_tok(p, in_type_ctx)) {
                     angle_depth += 1;
                 } else if op == ">" && angle_depth > 0 {
                     angle_depth -= 1;
@@ -713,6 +1084,7 @@ fn is_unary_minus(prev: Option<&FmtTokKind>) -> bool {
             | FmtTokKind::LBrace
             | FmtTokKind::Comma
             | FmtTokKind::Semi
+            | FmtTokKind::TypeColonColon
             | FmtTokKind::Op(_),
         ) => true,
         Some(FmtTokKind::Word(w)) => matches!(
@@ -736,8 +1108,6 @@ fn needs_space(
     prev: Option<&FmtTokKind>,
     prev2: Option<&FmtTokKind>,
     cur: &FmtTokKind,
-    _next: Option<&FmtTokKind>,
-    in_import_line: bool,
     angle_depth: usize,
 ) -> bool {
     let Some(prev) = prev else {
@@ -748,13 +1118,9 @@ fn needs_space(
         return true;
     }
 
-    // No space around `.` or module `::`
-    if matches!(cur, FmtTokKind::Dot) || matches!(prev, FmtTokKind::Dot) {
-        return false;
-    }
-    if in_import_line
-        && (matches!(cur, FmtTokKind::Op(o) if o == "::")
-            || matches!(prev, FmtTokKind::Op(o) if o == "::"))
+    // No space around `.` or qualifier `::` (expressions, types, import, pub(in ...)).
+    if matches!(cur, FmtTokKind::Dot | FmtTokKind::QualColonColon)
+        || matches!(prev, FmtTokKind::Dot | FmtTokKind::QualColonColon)
     {
         return false;
     }
@@ -774,6 +1140,11 @@ fn needs_space(
         }
     }
 
+    // Visibility modifier `pub(...)` stays tight (`pub(package)`, `pub(in a::b)`).
+    if matches!(prev, FmtTokKind::Word(w) if w == "pub") && matches!(cur, FmtTokKind::LParen) {
+        return false;
+    }
+
     // Tight delimiters
     if matches!(prev, FmtTokKind::LParen | FmtTokKind::LBracket) {
         return false;
@@ -791,6 +1162,550 @@ fn needs_space(
     }
 
     true
+}
+
+fn verify_formatted_output(
+    file: &str,
+    normalized_orig: &str,
+    orig_module: &Module,
+    formatted: &str,
+) -> Result<(), DiagnosticBag> {
+    let mut fmt_bag = DiagnosticBag::new();
+    let Some(fmt_module) = parse_module(file, formatted, &mut fmt_bag) else {
+        fmt_bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01009"),
+            Span::new(file, 1, 1, ByteRange::new(0, 0)),
+            "internal formatter guard rejected formatted output that failed to parse",
+        ));
+        return Err(fmt_bag);
+    };
+
+    let orig_non_trivia = normalized_non_trivia_tokens(normalized_orig);
+    let fmt_non_trivia = normalized_non_trivia_tokens(formatted);
+    if orig_non_trivia != fmt_non_trivia {
+        let mut bag = DiagnosticBag::new();
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01009"),
+            Span::new(file, 1, 1, ByteRange::new(0, 0)),
+            "internal formatter guard detected non-trivia token mismatch after formatting",
+        ));
+        return Err(bag);
+    }
+
+    let canon_orig = canonicalize_module(orig_module);
+    let canon_fmt = canonicalize_module(&fmt_module);
+    if canon_orig != canon_fmt {
+        let mut bag = DiagnosticBag::new();
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01009"),
+            Span::new(file, 1, 1, ByteRange::new(0, 0)),
+            "internal formatter guard detected AST mismatch after formatting",
+        ));
+        return Err(bag);
+    }
+
+    Ok(())
+}
+
+fn normalized_non_trivia_tokens(src: &str) -> Vec<FmtTokKind> {
+    let mut toks = from_lossless_tokens(scan_lossless_tokens(src));
+    classify_colon_colon(&mut toks);
+    let sorted = sort_effect_rows(toks);
+    sorted
+        .into_iter()
+        .filter(|t| !t.is_trivia())
+        .map(|t| match t.kind {
+            FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => {
+                FmtTokKind::Op("::".to_owned())
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn canonicalize_module(module: &Module) -> Module {
+    Module {
+        decls: module
+            .decls
+            .iter()
+            .map(|d| Spanned::new(canonicalize_decl(&d.node), d.span))
+            .collect(),
+    }
+}
+
+fn canonicalize_decl(decl: &Decl) -> Decl {
+    match decl {
+        Decl::Import { vis, target } => Decl::Import {
+            vis: vis.clone(),
+            target: target.clone(),
+        },
+        Decl::Data {
+            vis,
+            name,
+            params,
+            ctors,
+            deriving,
+        } => Decl::Data {
+            vis: vis.clone(),
+            name: name.clone(),
+            params: params.iter().map(canonicalize_type_param).collect(),
+            ctors: ctors
+                .iter()
+                .map(|c| Spanned::new(canonicalize_data_ctor(&c.node), c.span))
+                .collect(),
+            deriving: deriving.clone(),
+        },
+        Decl::TypeAlias {
+            vis,
+            name,
+            params,
+            ty,
+        } => Decl::TypeAlias {
+            vis: vis.clone(),
+            name: name.clone(),
+            params: params.iter().map(canonicalize_type_param).collect(),
+            ty: canonicalize_spanned_type(ty),
+        },
+        Decl::Class {
+            vis,
+            supers,
+            name,
+            params,
+            methods,
+            defaults,
+        } => Decl::Class {
+            vis: vis.clone(),
+            supers: supers.iter().map(canonicalize_spanned_constraint).collect(),
+            name: name.clone(),
+            params: params.iter().map(canonicalize_type_param).collect(),
+            methods: methods
+                .iter()
+                .map(|m| {
+                    let mut mc = m.node.clone();
+                    mc.ty = canonicalize_spanned_type(&m.node.ty);
+                    Spanned::new(mc, m.span)
+                })
+                .collect(),
+            defaults: defaults
+                .iter()
+                .map(|f| Spanned::new(canonicalize_fun_eq(&f.node), f.span))
+                .collect(),
+        },
+        Decl::Effect {
+            vis,
+            name,
+            params,
+            ops,
+        } => Decl::Effect {
+            vis: vis.clone(),
+            name: name.clone(),
+            params: params.iter().map(canonicalize_type_param).collect(),
+            ops: ops
+                .iter()
+                .map(|op| {
+                    let mut oc = op.node.clone();
+                    oc.ty = canonicalize_spanned_type(&op.node.ty);
+                    Spanned::new(oc, op.span)
+                })
+                .collect(),
+        },
+        Decl::Instance {
+            constraints,
+            class_name,
+            args,
+            methods,
+        } => Decl::Instance {
+            constraints: constraints
+                .iter()
+                .map(canonicalize_spanned_constraint)
+                .collect(),
+            class_name: class_name.clone(),
+            args: args.iter().map(canonicalize_spanned_type).collect(),
+            methods: methods
+                .iter()
+                .map(|f| Spanned::new(canonicalize_fun_eq(&f.node), f.span))
+                .collect(),
+        },
+        Decl::Default { types } => Decl::Default {
+            types: types.iter().map(canonicalize_spanned_type).collect(),
+        },
+        Decl::TypeSig {
+            vis,
+            name,
+            is_lazy,
+            ty,
+        } => Decl::TypeSig {
+            vis: vis.clone(),
+            name: name.clone(),
+            is_lazy: *is_lazy,
+            ty: canonicalize_spanned_type(ty),
+        },
+        Decl::FunEq(eq) => Decl::FunEq(canonicalize_fun_eq(eq)),
+    }
+}
+
+fn canonicalize_type_param(p: &TypeParam) -> TypeParam {
+    TypeParam {
+        name: p.name.clone(),
+        kind: p
+            .kind
+            .as_ref()
+            .map(|k| Spanned::new(canonicalize_kind(&k.node), k.span)),
+    }
+}
+
+fn canonicalize_kind(k: &KindExpr) -> KindExpr {
+    k.clone()
+}
+
+fn canonicalize_data_ctor(ctor: &DataCtor) -> DataCtor {
+    let kind = match &ctor.kind {
+        CtorKind::Positional(ts) => {
+            CtorKind::Positional(ts.iter().map(canonicalize_spanned_type).collect())
+        }
+        CtorKind::Record(fields) => CtorKind::Record(
+            fields
+                .iter()
+                .map(|f| {
+                    Spanned::new(
+                        RecordField {
+                            vis: f.node.vis.clone(),
+                            name: f.node.name.clone(),
+                            ty: canonicalize_spanned_type(&f.node.ty),
+                        },
+                        f.span,
+                    )
+                })
+                .collect(),
+        ),
+        CtorKind::Gadt(t) => CtorKind::Gadt(canonicalize_spanned_type(t)),
+    };
+    DataCtor {
+        name: ctor.name.clone(),
+        kind,
+    }
+}
+
+fn canonicalize_spanned_constraint(c: &Spanned<TypeConstraint>) -> Spanned<TypeConstraint> {
+    Spanned::new(
+        TypeConstraint {
+            class_name: c.node.class_name.clone(),
+            args: c.node.args.iter().map(canonicalize_spanned_type).collect(),
+        },
+        c.span,
+    )
+}
+
+fn canonicalize_spanned_type(t: &Spanned<TypeExpr>) -> Spanned<TypeExpr> {
+    Spanned::new(canonicalize_type(&t.node), t.span)
+}
+
+fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
+    match t {
+        TypeExpr::Unit
+        | TypeExpr::Con(_)
+        | TypeExpr::QualifiedCon(_)
+        | TypeExpr::Var(_)
+        | TypeExpr::IntLit(_) => t.clone(),
+        TypeExpr::App(a, b) => TypeExpr::App(
+            Box::new(canonicalize_spanned_type(a)),
+            Box::new(canonicalize_spanned_type(b)),
+        ),
+        TypeExpr::Tuple(xs) => TypeExpr::Tuple(xs.iter().map(canonicalize_spanned_type).collect()),
+        TypeExpr::Fun { param, effect, ret } => TypeExpr::Fun {
+            param: Box::new(canonicalize_spanned_type(param)),
+            effect: effect.as_ref().map(canonicalize_effect_row),
+            ret: Box::new(canonicalize_spanned_type(ret)),
+        },
+        TypeExpr::DepFun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => TypeExpr::DepFun {
+            param_name: param_name.clone(),
+            param: Box::new(canonicalize_spanned_type(param)),
+            effect: effect.as_ref().map(canonicalize_effect_row),
+            ret: Box::new(canonicalize_spanned_type(ret)),
+        },
+        TypeExpr::EffectAnnotated { effect, ty } => TypeExpr::EffectAnnotated {
+            effect: canonicalize_effect_row(effect),
+            ty: Box::new(canonicalize_spanned_type(ty)),
+        },
+        TypeExpr::Constrained { constraints, ty } => TypeExpr::Constrained {
+            constraints: constraints
+                .iter()
+                .map(canonicalize_spanned_constraint)
+                .collect(),
+            ty: Box::new(canonicalize_spanned_type(ty)),
+        },
+        TypeExpr::Refined { var, base, pred } => TypeExpr::Refined {
+            var: var.clone(),
+            base: Box::new(canonicalize_spanned_type(base)),
+            pred: Box::new(canonicalize_spanned_expr(pred)),
+        },
+        TypeExpr::Arith { op, lhs, rhs } => TypeExpr::Arith {
+            op: *op,
+            lhs: Box::new(canonicalize_spanned_type(lhs)),
+            rhs: Box::new(canonicalize_spanned_type(rhs)),
+        },
+        TypeExpr::Lazy(inner) => TypeExpr::Lazy(Box::new(canonicalize_spanned_type(inner))),
+    }
+}
+
+fn canonicalize_effect_row(row: &EffectRowExpr) -> EffectRowExpr {
+    let mut effects: Vec<Spanned<TypeExpr>> =
+        row.effects.iter().map(canonicalize_spanned_type).collect();
+    effects.sort_by_key(|e| type_expr_sort_key(&e.node));
+    EffectRowExpr {
+        effects,
+        tail: row.tail.clone(),
+        bare_vars: row.bare_vars.clone(),
+    }
+}
+
+fn type_expr_sort_key(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Unit => "()".to_owned(),
+        TypeExpr::Con(s) | TypeExpr::Var(s) => s.clone(),
+        TypeExpr::QualifiedCon(segs) => segs.join("::"),
+        TypeExpr::App(a, b) => format!(
+            "{} {}",
+            type_expr_sort_key(&a.node),
+            type_expr_sort_key(&b.node)
+        ),
+        TypeExpr::Tuple(xs) => format!(
+            "({})",
+            xs.iter()
+                .map(|x| type_expr_sort_key(&x.node))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        TypeExpr::IntLit(n) => n.to_string(),
+        TypeExpr::Lazy(inner) => format!("lazy {}", type_expr_sort_key(&inner.node)),
+        TypeExpr::Fun { param, ret, .. } => format!(
+            "({} -> {})",
+            type_expr_sort_key(&param.node),
+            type_expr_sort_key(&ret.node)
+        ),
+        TypeExpr::DepFun {
+            param_name,
+            param,
+            ret,
+            ..
+        } => format!(
+            "(({param_name} :: {}) -> {})",
+            type_expr_sort_key(&param.node),
+            type_expr_sort_key(&ret.node)
+        ),
+        TypeExpr::EffectAnnotated { ty, .. } => type_expr_sort_key(&ty.node),
+        TypeExpr::Constrained { ty, .. } => type_expr_sort_key(&ty.node),
+        TypeExpr::Refined { var, base, .. } => {
+            format!("{{{var} :: {}}}", type_expr_sort_key(&base.node))
+        }
+        TypeExpr::Arith { lhs, rhs, .. } => format!(
+            "({} op {})",
+            type_expr_sort_key(&lhs.node),
+            type_expr_sort_key(&rhs.node)
+        ),
+    }
+}
+
+fn canonicalize_fun_eq(eq: &FunEq) -> FunEq {
+    FunEq {
+        name: eq.name.clone(),
+        is_lazy: eq.is_lazy,
+        params: eq.params.iter().map(canonicalize_spanned_pat).collect(),
+        body: canonicalize_eq_body(&eq.body),
+        where_clauses: eq
+            .where_clauses
+            .iter()
+            .map(|wc| {
+                Spanned::new(
+                    wc.node
+                        .iter()
+                        .map(|w| Spanned::new(canonicalize_where_item(&w.node), w.span))
+                        .collect(),
+                    wc.span,
+                )
+            })
+            .collect(),
+    }
+}
+
+fn canonicalize_where_item(item: &WhereItem) -> WhereItem {
+    match item {
+        WhereItem::Sig { name, is_lazy, ty } => WhereItem::Sig {
+            name: name.clone(),
+            is_lazy: *is_lazy,
+            ty: canonicalize_spanned_type(ty),
+        },
+        WhereItem::Eq(eq) => WhereItem::Eq(canonicalize_fun_eq(eq)),
+    }
+}
+
+fn canonicalize_eq_body(body: &EqBody) -> EqBody {
+    match body {
+        EqBody::Simple(e) => EqBody::Simple(canonicalize_spanned_expr(e)),
+        EqBody::Guarded(branches) => EqBody::Guarded(
+            branches
+                .iter()
+                .map(|b| {
+                    Spanned::new(
+                        GuardBranch {
+                            cond: Spanned::new(
+                                match &b.node.cond.node {
+                                    GuardCond::Otherwise => GuardCond::Otherwise,
+                                    GuardCond::Expr(e) => {
+                                        GuardCond::Expr(canonicalize_spanned_expr(e))
+                                    }
+                                },
+                                b.node.cond.span,
+                            ),
+                            body: canonicalize_spanned_expr(&b.node.body),
+                        },
+                        b.span,
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn canonicalize_spanned_pat(pat: &Spanned<Pattern>) -> Spanned<Pattern> {
+    Spanned::new(canonicalize_pat(&pat.node), pat.span)
+}
+
+fn canonicalize_pat(pat: &Pattern) -> Pattern {
+    match pat {
+        Pattern::Lazy(inner) => Pattern::Lazy(Box::new(canonicalize_spanned_pat(inner))),
+        Pattern::Tuple(xs) => Pattern::Tuple(xs.iter().map(canonicalize_spanned_pat).collect()),
+        Pattern::List(xs) => Pattern::List(xs.iter().map(canonicalize_spanned_pat).collect()),
+        Pattern::Cons(h, t) => Pattern::Cons(
+            Box::new(canonicalize_spanned_pat(h)),
+            Box::new(canonicalize_spanned_pat(t)),
+        ),
+        Pattern::Con { name, args } => Pattern::Con {
+            name: name.clone(),
+            args: args.iter().map(canonicalize_spanned_pat).collect(),
+        },
+        Pattern::Record { name, fields } => Pattern::Record {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, p)| (k.clone(), canonicalize_spanned_pat(p)))
+                .collect(),
+        },
+        _ => pat.clone(),
+    }
+}
+
+fn canonicalize_spanned_expr(expr: &Spanned<Expr>) -> Spanned<Expr> {
+    Spanned::new(canonicalize_expr(&expr.node), expr.span)
+}
+
+fn canonicalize_expr(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Tuple(xs) => Expr::Tuple(xs.iter().map(canonicalize_spanned_expr).collect()),
+        Expr::List(xs) => Expr::List(xs.iter().map(canonicalize_spanned_expr).collect()),
+        Expr::Record { name, fields } => Expr::Record {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, e)| (k.clone(), canonicalize_spanned_expr(e)))
+                .collect(),
+        },
+        Expr::FieldAccess { target, field } => Expr::FieldAccess {
+            target: Box::new(canonicalize_spanned_expr(target)),
+            field: field.clone(),
+        },
+        Expr::Neg(e) => Expr::Neg(Box::new(canonicalize_spanned_expr(e))),
+        Expr::Lazy(e) => Expr::Lazy(Box::new(canonicalize_spanned_expr(e))),
+        Expr::App(f, a) => Expr::App(
+            Box::new(canonicalize_spanned_expr(f)),
+            Box::new(canonicalize_spanned_expr(a)),
+        ),
+        Expr::BinOp { op, lhs, rhs } => Expr::BinOp {
+            op: *op,
+            lhs: Box::new(canonicalize_spanned_expr(lhs)),
+            rhs: Box::new(canonicalize_spanned_expr(rhs)),
+        },
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => Expr::Ternary {
+            cond: Box::new(canonicalize_spanned_expr(cond)),
+            then_br: Box::new(canonicalize_spanned_expr(then_br)),
+            else_br: Box::new(canonicalize_spanned_expr(else_br)),
+        },
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => Expr::Case {
+            scrutinee: Box::new(canonicalize_spanned_expr(scrutinee)),
+            branches: branches
+                .iter()
+                .map(|b| {
+                    Spanned::new(
+                        CaseBranch {
+                            pat: canonicalize_spanned_pat(&b.node.pat),
+                            body: canonicalize_eq_body(&b.node.body),
+                        },
+                        b.span,
+                    )
+                })
+                .collect(),
+        },
+        Expr::Assume { cond, body } => Expr::Assume {
+            cond: Box::new(canonicalize_spanned_expr(cond)),
+            body: Box::new(canonicalize_spanned_expr(body)),
+        },
+        Expr::Perform { effect, op, args } => Expr::Perform {
+            effect: effect.clone(),
+            op: op.clone(),
+            args: args.iter().map(canonicalize_spanned_expr).collect(),
+        },
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => Expr::Handle {
+            body: Box::new(canonicalize_spanned_expr(body)),
+            return_clauses: return_clauses
+                .iter()
+                .map(|rc| {
+                    Spanned::new(
+                        HandleReturnClause {
+                            pat: canonicalize_spanned_pat(&rc.node.pat),
+                            body: canonicalize_spanned_expr(&rc.node.body),
+                        },
+                        rc.span,
+                    )
+                })
+                .collect(),
+            op_clauses: op_clauses
+                .iter()
+                .map(|oc| {
+                    Spanned::new(
+                        HandleOpClause {
+                            effect: oc.node.effect.clone(),
+                            op: oc.node.op.clone(),
+                            params: oc
+                                .node
+                                .params
+                                .iter()
+                                .map(canonicalize_spanned_pat)
+                                .collect(),
+                            body: canonicalize_spanned_expr(&oc.node.body),
+                        },
+                        oc.span,
+                    )
+                })
+                .collect(),
+        },
+        _ => expr.clone(),
+    }
 }
 
 /// Entry point for `emet fmt`.
