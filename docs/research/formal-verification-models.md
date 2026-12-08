@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0011](../adr/0011-dns-resolver-dos-and-spoofing-hardening.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、[ADR 0013](../adr/0013-tls-x509-security-fixes-and-corpus-verification.md)、[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、および [ADR 0016](../adr/0016-emit-binary-mcore-ir.md) に基づき、コンパイラの停止性証明モデル、バイナリ `mcore-ir v1` 符号化および深度境界モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、DNS 圧縮名前復号モデル、定数時間暗号と正規 DER モデル、TLS 1.2/1.3 ハンドシェイクおよび X.509 パス検証モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -113,10 +113,23 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 | `X509Verify.exploreParents_le` | `src/runtime/x509.rs` の `MAX_CHAIN_SIGNATURE_CHECKS` | 署名検証予算が初期値 `100` を超過しない単調性 |
 | `X509Verify.policy_rejects_missing_when_explicit_zero` | `src/runtime/x509.rs` の `policies_valid` | `requireExplicitPolicy = 0` 下での空ポリシー連鎖拒否と有限深さ停止性 |
 
+## バイナリ `mcore-ir` 符号化および深度境界モデル（Lean 4）
+
+`MCOR` v1 バイナリ形式における ZigZag 整数符号化の往復単射性、10 バイト上限付き unsigned LEB128 の往復性、および式ネスト深度上限 `4096` 下での復号有限停止性は、[formal/McoreIr.lean](../../formal/McoreIr.lean) で定義する（[ADR 0016](../adr/0016-emit-binary-mcore-ir.md)）。
+このモデルは、純粋 Rust 実装である [src/compiler/mcore_ir.rs](../../src/compiler/mcore_ir.rs) の `zigzag_encode`、`zigzag_decode`、`encode_uleb128`、`BinaryCursor::read_uleb128`、`MCORE_MAX_EXPR_DEPTH`、`check_expr_depth`、および `decode_expr` に対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.McoreIr.zigzag_roundtrip` | `src/compiler/mcore_ir.rs` の `zigzag_encode` と `zigzag_decode` | 任意整数に対する ZigZag 符号化および復号の往復単射性 |
+| `Emet.McoreIr.zigzag_encode_decode` | `src/compiler/mcore_ir.rs` の `zigzag_decode` と `zigzag_encode` | 非負整数領域での逆方向往復一致 |
+| `Emet.McoreIr.uleb128_roundtrip` | `src/compiler/mcore_ir.rs` の `encode_uleb128` と `read_uleb128` | `u64` 上限値までの 10 バイト以内 unsigned LEB128 往復一致 |
+| `Emet.McoreIr.decodeExprFuel_zero_rejects` | `src/compiler/mcore_ir.rs` の `MCORE_MAX_EXPR_DEPTH` と `decode_expr` | 深度 `4097` 到達時（残余予算 `0`）の即時拒否 |
+| `Emet.McoreIr.mcoreIr_depth_4096_bounded` | `src/compiler/mcore_ir.rs` の `check_expr_depth` と `decode_expr` | 初期予算 `4096` 下での復号有限停止性と深さ上限保証 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg)、[formal/TlsHandshake.cfg](../../formal/TlsHandshake.cfg)）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/McoreIr.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、`lean formal/DnsName.lean`、`lean formal/CryptoConstTime.lean`、および `lean formal/X509Verify.lean` によって証明の型検査を単独で実行できる。

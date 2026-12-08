@@ -1,0 +1,3406 @@
+//! Pure-Rust `mcore-ir v1` (`MCOR`) binary model, iterative encoder/decoder,
+//! and lowering from Emet `mCore` (`ADR 0016`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::check::check_module;
+use crate::compiler::BuildConfig;
+use crate::compiler::mcore::{
+    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, OptimizationStats, PrimOp as CorePrimOp,
+    lower_module_to_mcore, optimize_mcore,
+};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::numeric::{BigInt, BigNat};
+use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
+
+pub use crate::compiler::mcore::{CycleMode, Purity};
+
+pub const MCORE_IR_SCHEMA_VERSION: u32 = 1;
+pub const MCORE_BIN_MAGIC: &[u8; 4] = b"MCOR";
+pub const MCORE_BIN_FLAGS: u16 = 0;
+pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
+
+const CODE_INT_OVERFLOW: DiagnosticCode = DiagnosticCode::from_static("E09001");
+const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
+const CODE_UNRESOLVED_FIELD: DiagnosticCode = DiagnosticCode::from_static("E09003");
+const CODE_INVALID_HEADER: DiagnosticCode = DiagnosticCode::from_static("E09004");
+const CODE_MALFORMED_PAYLOAD: DiagnosticCode = DiagnosticCode::from_static("E09005");
+const CODE_INVALID_INDEX_OR_TAG: DiagnosticCode = DiagnosticCode::from_static("E09006");
+const CODE_DEPTH_EXCEEDED: DiagnosticCode = DiagnosticCode::from_static("E09007");
+const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008");
+
+fn mcore_ir_span() -> Span {
+    Span::new("<mcore-ir>", 1, 1, ByteRange::new(0, 0))
+}
+
+fn err_bag(code: DiagnosticCode, message: impl Into<String>) -> DiagnosticBag {
+    DiagnosticBag::new().with(Diagnostic::error(code, mcore_ir_span(), message))
+}
+
+/// Low-level value representation classification used in `mcore-ir v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FrontendValType {
+    Scalar,
+    HeapPtr,
+    SmallInt,
+    Unknown,
+}
+
+/// Classification for built-in runtime functions declared in `mcore-ir v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuiltinKind {
+    Div,
+    Stub,
+}
+
+/// Algebraic effect handler continuation classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HandlerKind {
+    TailResumptive,
+    Abortive,
+    GeneralCont,
+}
+
+/// Primitive operators supported by `mcore-ir v1` (wire tags `0..=13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FrontendPrimOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Neg,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Append,
+    StrEq,
+}
+
+/// Static numeric constraint predicate attached to `Assume` nodes or function signatures.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstraintPred {
+    GtZero(String),
+    GeZero(String),
+    NeZero(String),
+}
+
+/// Constructor declaration in `mcore-ir v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendCtor {
+    pub name: String,
+    pub tag: u32,
+    pub arity: usize,
+    pub field_names: Vec<String>,
+    pub field_types: Vec<FrontendValType>,
+}
+
+/// Built-in declaration in `mcore-ir v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendBuiltin {
+    pub name: String,
+    pub arity: usize,
+    pub kind: BuiltinKind,
+}
+
+/// Top-level `mcore-ir v1` module payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrontendCoreModule {
+    pub schema_version: u32,
+    pub source_lang: Option<String>,
+    pub ctors: Vec<FrontendCtor>,
+    pub builtins: Vec<FrontendBuiltin>,
+    pub funcs: Vec<FrontendFunc>,
+}
+
+/// Function definition in `mcore-ir v1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrontendFunc {
+    pub name: String,
+    pub is_pub: bool,
+    pub params: Vec<String>,
+    pub param_types: Vec<FrontendValType>,
+    pub ret_type: FrontendValType,
+    pub constraints: Vec<String>,
+    pub erased_params: BTreeSet<usize>,
+    pub assumes: Vec<ConstraintPred>,
+    pub body: FrontendExpr,
+}
+
+/// Pattern match branch in `FrontendExpr::Case`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrontendAlt {
+    pub tag: u32,
+    pub ctor_name: String,
+    pub bindings: Vec<String>,
+    pub body: FrontendExpr,
+}
+
+/// Effect handler operation branch in `FrontendExpr::Handle`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrontendHandler {
+    pub op: String,
+    pub params: Vec<String>,
+    pub kind: HandlerKind,
+    pub body: FrontendExpr,
+}
+
+/// Expression AST for `mcore-ir v1` (wire tags `0..=22`).
+#[derive(Debug, Clone)]
+pub enum FrontendExpr {
+    Var(String),
+    IntLit(i64),
+    BoolLit(bool),
+    StrLit(String),
+    UnitLit,
+    Erased,
+    Let {
+        name: String,
+        value: Box<FrontendExpr>,
+        body: Box<FrontendExpr>,
+        purity: Option<Purity>,
+    },
+    LetThunk {
+        name: String,
+        cycle_mode: CycleMode,
+        value: Box<FrontendExpr>,
+        body: Box<FrontendExpr>,
+    },
+    Force(Box<FrontendExpr>),
+    Join {
+        name: String,
+        params: Vec<String>,
+        body: Box<FrontendExpr>,
+        cont: Box<FrontendExpr>,
+    },
+    Jump {
+        name: String,
+        args: Vec<FrontendExpr>,
+    },
+    Prim {
+        op: FrontendPrimOp,
+        args: Vec<FrontendExpr>,
+    },
+    MakeCon {
+        tag: u32,
+        ctor_name: String,
+        fields: Vec<FrontendExpr>,
+    },
+    Case {
+        scrutinee: Box<FrontendExpr>,
+        alts: Vec<FrontendAlt>,
+        default: Option<Box<FrontendExpr>>,
+    },
+    If {
+        cond: Box<FrontendExpr>,
+        then_br: Box<FrontendExpr>,
+        else_br: Box<FrontendExpr>,
+    },
+    App {
+        func: String,
+        args: Vec<FrontendExpr>,
+        is_tail: bool,
+    },
+    BuiltinCall {
+        name: String,
+        args: Vec<FrontendExpr>,
+    },
+    Closure {
+        func: String,
+        captures: Vec<FrontendExpr>,
+    },
+    CallClosure {
+        closure: Box<FrontendExpr>,
+        args: Vec<FrontendExpr>,
+        is_tail: bool,
+    },
+    Perform {
+        eff: Option<String>,
+        op: String,
+        args: Vec<FrontendExpr>,
+    },
+    Handle {
+        body: Box<FrontendExpr>,
+        handlers: Vec<FrontendHandler>,
+        ret: Option<(String, Box<FrontendExpr>)>,
+    },
+    Resume(Box<FrontendExpr>),
+    Assume {
+        pred: ConstraintPred,
+        body: Box<FrontendExpr>,
+    },
+}
+
+impl PartialEq for FrontendExpr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((lhs, rhs)) = stack.pop() {
+            match (lhs, rhs) {
+                (Self::Var(a), Self::Var(b)) | (Self::StrLit(a), Self::StrLit(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::IntLit(a), Self::IntLit(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::BoolLit(a), Self::BoolLit(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::UnitLit, Self::UnitLit) | (Self::Erased, Self::Erased) => {}
+                (
+                    Self::Let {
+                        name: n1,
+                        value: v1,
+                        body: b1,
+                        purity: p1,
+                    },
+                    Self::Let {
+                        name: n2,
+                        value: v2,
+                        body: b2,
+                        purity: p2,
+                    },
+                ) => {
+                    if n1 != n2 || p1 != p2 {
+                        return false;
+                    }
+                    stack.push((b1, b2));
+                    stack.push((v1, v2));
+                }
+                (
+                    Self::LetThunk {
+                        name: n1,
+                        cycle_mode: m1,
+                        value: v1,
+                        body: b1,
+                    },
+                    Self::LetThunk {
+                        name: n2,
+                        cycle_mode: m2,
+                        value: v2,
+                        body: b2,
+                    },
+                ) => {
+                    if n1 != n2 || m1 != m2 {
+                        return false;
+                    }
+                    stack.push((b1, b2));
+                    stack.push((v1, v2));
+                }
+                (Self::Force(a), Self::Force(b)) | (Self::Resume(a), Self::Resume(b)) => {
+                    stack.push((a, b));
+                }
+                (
+                    Self::Join {
+                        name: n1,
+                        params: p1,
+                        body: b1,
+                        cont: c1,
+                    },
+                    Self::Join {
+                        name: n2,
+                        params: p2,
+                        body: b2,
+                        cont: c2,
+                    },
+                ) => {
+                    if n1 != n2 || p1 != p2 {
+                        return false;
+                    }
+                    stack.push((c1, c2));
+                    stack.push((b1, b2));
+                }
+                (Self::Jump { name: n1, args: a1 }, Self::Jump { name: n2, args: a2 })
+                | (
+                    Self::BuiltinCall { name: n1, args: a1 },
+                    Self::BuiltinCall { name: n2, args: a2 },
+                ) => {
+                    if n1 != n2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (Self::Prim { op: o1, args: a1 }, Self::Prim { op: o2, args: a2 }) => {
+                    if o1 != o2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Self::MakeCon {
+                        tag: t1,
+                        ctor_name: c1,
+                        fields: f1,
+                    },
+                    Self::MakeCon {
+                        tag: t2,
+                        ctor_name: c2,
+                        fields: f2,
+                    },
+                ) => {
+                    if t1 != t2 || c1 != c2 || f1.len() != f2.len() {
+                        return false;
+                    }
+                    for (x, y) in f1.iter().zip(f2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Self::Case {
+                        scrutinee: s1,
+                        alts: a1,
+                        default: d1,
+                    },
+                    Self::Case {
+                        scrutinee: s2,
+                        alts: a2,
+                        default: d2,
+                    },
+                ) => {
+                    if a1.len() != a2.len() {
+                        return false;
+                    }
+                    match (d1, d2) {
+                        (Some(x), Some(y)) => stack.push((x, y)),
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        if x.tag != y.tag || x.ctor_name != y.ctor_name || x.bindings != y.bindings
+                        {
+                            return false;
+                        }
+                        stack.push((&x.body, &y.body));
+                    }
+                    stack.push((s1, s2));
+                }
+                (
+                    Self::If {
+                        cond: c1,
+                        then_br: t1,
+                        else_br: e1,
+                    },
+                    Self::If {
+                        cond: c2,
+                        then_br: t2,
+                        else_br: e2,
+                    },
+                ) => {
+                    stack.push((e1, e2));
+                    stack.push((t1, t2));
+                    stack.push((c1, c2));
+                }
+                (
+                    Self::App {
+                        func: f1,
+                        args: a1,
+                        is_tail: t1,
+                    },
+                    Self::App {
+                        func: f2,
+                        args: a2,
+                        is_tail: t2,
+                    },
+                ) => {
+                    if f1 != f2 || t1 != t2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Self::Closure {
+                        func: f1,
+                        captures: c1,
+                    },
+                    Self::Closure {
+                        func: f2,
+                        captures: c2,
+                    },
+                ) => {
+                    if f1 != f2 || c1.len() != c2.len() {
+                        return false;
+                    }
+                    for (x, y) in c1.iter().zip(c2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Self::CallClosure {
+                        closure: c1,
+                        args: a1,
+                        is_tail: t1,
+                    },
+                    Self::CallClosure {
+                        closure: c2,
+                        args: a2,
+                        is_tail: t2,
+                    },
+                ) => {
+                    if t1 != t2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        stack.push((x, y));
+                    }
+                    stack.push((c1, c2));
+                }
+                (
+                    Self::Perform {
+                        eff: e1,
+                        op: o1,
+                        args: a1,
+                    },
+                    Self::Perform {
+                        eff: e2,
+                        op: o2,
+                        args: a2,
+                    },
+                ) => {
+                    if e1 != e2 || o1 != o2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    for (x, y) in a1.iter().zip(a2.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                (
+                    Self::Handle {
+                        body: b1,
+                        handlers: h1,
+                        ret: r1,
+                    },
+                    Self::Handle {
+                        body: b2,
+                        handlers: h2,
+                        ret: r2,
+                    },
+                ) => {
+                    if h1.len() != h2.len() {
+                        return false;
+                    }
+                    match (r1, r2) {
+                        (Some((v1, rb1)), Some((v2, rb2))) => {
+                            if v1 != v2 {
+                                return false;
+                            }
+                            stack.push((rb1, rb2));
+                        }
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                    for (x, y) in h1.iter().zip(h2.iter()) {
+                        if x.op != y.op || x.params != y.params || x.kind != y.kind {
+                            return false;
+                        }
+                        stack.push((&x.body, &y.body));
+                    }
+                    stack.push((b1, b2));
+                }
+                (Self::Assume { pred: p1, body: b1 }, Self::Assume { pred: p2, body: b2 }) => {
+                    if p1 != p2 {
+                        return false;
+                    }
+                    stack.push((b1, b2));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Drop for FrontendExpr {
+    fn drop(&mut self) {
+        fn push_box(b: &mut Box<FrontendExpr>, work: &mut Vec<FrontendExpr>) {
+            if !matches!(**b, FrontendExpr::UnitLit) {
+                work.push(std::mem::replace(b.as_mut(), FrontendExpr::UnitLit));
+            }
+        }
+
+        fn push_children(expr: &mut FrontendExpr, work: &mut Vec<FrontendExpr>) {
+            match expr {
+                FrontendExpr::Var(_)
+                | FrontendExpr::IntLit(_)
+                | FrontendExpr::BoolLit(_)
+                | FrontendExpr::StrLit(_)
+                | FrontendExpr::UnitLit
+                | FrontendExpr::Erased => {}
+                FrontendExpr::Let { value, body, .. }
+                | FrontendExpr::LetThunk { value, body, .. } => {
+                    push_box(value, work);
+                    push_box(body, work);
+                }
+                FrontendExpr::Force(e)
+                | FrontendExpr::Resume(e)
+                | FrontendExpr::Assume { body: e, .. } => {
+                    push_box(e, work);
+                }
+                FrontendExpr::Join { body, cont, .. } => {
+                    push_box(body, work);
+                    push_box(cont, work);
+                }
+                FrontendExpr::Jump { args, .. }
+                | FrontendExpr::Prim { args, .. }
+                | FrontendExpr::App { args, .. }
+                | FrontendExpr::BuiltinCall { args, .. }
+                | FrontendExpr::Perform { args, .. } => {
+                    work.extend(std::mem::take(args));
+                }
+                FrontendExpr::MakeCon { fields, .. } => {
+                    work.extend(std::mem::take(fields));
+                }
+                FrontendExpr::Case {
+                    scrutinee,
+                    alts,
+                    default,
+                } => {
+                    push_box(scrutinee, work);
+                    for alt in std::mem::take(alts) {
+                        work.push(alt.body);
+                    }
+                    if let Some(mut d) = default.take() {
+                        push_box(&mut d, work);
+                    }
+                }
+                FrontendExpr::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    push_box(cond, work);
+                    push_box(then_br, work);
+                    push_box(else_br, work);
+                }
+                FrontendExpr::Closure { captures, .. } => {
+                    work.extend(std::mem::take(captures));
+                }
+                FrontendExpr::CallClosure { closure, args, .. } => {
+                    push_box(closure, work);
+                    work.extend(std::mem::take(args));
+                }
+                FrontendExpr::Handle {
+                    body,
+                    handlers,
+                    ret,
+                } => {
+                    push_box(body, work);
+                    for h in std::mem::take(handlers) {
+                        work.push(h.body);
+                    }
+                    if let Some((_, mut rb)) = ret.take() {
+                        push_box(&mut rb, work);
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            self,
+            Self::Var(_)
+                | Self::IntLit(_)
+                | Self::BoolLit(_)
+                | Self::StrLit(_)
+                | Self::UnitLit
+                | Self::Erased
+        ) {
+            return;
+        }
+        let mut work = Vec::new();
+        push_children(self, &mut work);
+        while let Some(mut node) = work.pop() {
+            push_children(&mut node, &mut work);
+        }
+    }
+}
+
+impl FrontendCoreModule {
+    /// Validates structural invariants of a `FrontendCoreModule` including depth bounds.
+    pub fn validate(&self) -> Result<(), DiagnosticBag> {
+        if self.schema_version != MCORE_IR_SCHEMA_VERSION {
+            return Err(err_bag(
+                CODE_INVALID_HEADER,
+                format!(
+                    "unsupported mcore-ir schema_version {} (expected {MCORE_IR_SCHEMA_VERSION})",
+                    self.schema_version
+                ),
+            ));
+        }
+
+        for c in &self.ctors {
+            if c.arity != c.field_names.len() {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "ctor '{}' arity {} does not match field_names length {}",
+                        c.name,
+                        c.arity,
+                        c.field_names.len()
+                    ),
+                ));
+            }
+            if c.field_types.len() != c.arity {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "ctor '{}' arity {} does not match field_types length {}",
+                        c.name,
+                        c.arity,
+                        c.field_types.len()
+                    ),
+                ));
+            }
+        }
+
+        for f in &self.funcs {
+            if f.param_types.len() != f.params.len() {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "func '{}' params length {} does not match param_types length {}",
+                        f.name,
+                        f.params.len(),
+                        f.param_types.len()
+                    ),
+                ));
+            }
+            for &idx in &f.erased_params {
+                if idx >= f.params.len() {
+                    return Err(err_bag(
+                        CODE_INVALID_MODULE,
+                        format!(
+                            "func '{}' erased_params index {} out of bounds for {} params",
+                            f.name,
+                            idx,
+                            f.params.len()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.validate_expr_depth(MCORE_MAX_EXPR_DEPTH)
+    }
+
+    /// Verifies iteratively that all function bodies stay within `max_depth`.
+    pub fn validate_expr_depth(&self, max_depth: usize) -> Result<(), DiagnosticBag> {
+        for f in &self.funcs {
+            check_expr_depth(&f.body, max_depth)?;
+        }
+        Ok(())
+    }
+
+    /// Encodes this `FrontendCoreModule` into deterministic `MCOR` v1 binary bytes.
+    pub fn to_binary_bytes(&self) -> Result<Vec<u8>, DiagnosticBag> {
+        self.validate()?;
+
+        let mut strings = StringInterner::new();
+        if let Some(lang) = &self.source_lang {
+            strings.intern(lang);
+        }
+        for c in &self.ctors {
+            strings.intern(&c.name);
+            for fn_name in &c.field_names {
+                strings.intern(fn_name);
+            }
+        }
+        for b in &self.builtins {
+            strings.intern(&b.name);
+        }
+        for f in &self.funcs {
+            strings.intern(&f.name);
+            for p in &f.params {
+                strings.intern(p);
+            }
+            for c in &f.constraints {
+                strings.intern(c);
+            }
+            for a in &f.assumes {
+                strings.intern(constraint_pred_var(a));
+            }
+            collect_expr_strings(&f.body, &mut strings);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(MCORE_BIN_MAGIC);
+        let ver = u16::try_from(self.schema_version).unwrap_or(0);
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.extend_from_slice(&MCORE_BIN_FLAGS.to_le_bytes());
+
+        encode_uleb128(strings.entries.len() as u64, &mut out);
+        for s in &strings.entries {
+            encode_uleb128(s.len() as u64, &mut out);
+            out.extend_from_slice(s.as_bytes());
+        }
+
+        match &self.source_lang {
+            Some(lang) => {
+                out.push(1);
+                encode_uleb128(strings.id(lang) as u64, &mut out);
+            }
+            None => out.push(0),
+        }
+
+        encode_uleb128(self.ctors.len() as u64, &mut out);
+        for c in &self.ctors {
+            encode_uleb128(strings.id(&c.name) as u64, &mut out);
+            encode_uleb128(u64::from(c.tag), &mut out);
+            encode_uleb128(c.arity as u64, &mut out);
+            encode_str_slice(&c.field_names, &strings, &mut out);
+            encode_uleb128(c.field_types.len() as u64, &mut out);
+            for vt in &c.field_types {
+                out.push(val_type_tag(*vt));
+            }
+        }
+
+        encode_uleb128(self.builtins.len() as u64, &mut out);
+        for b in &self.builtins {
+            encode_uleb128(strings.id(&b.name) as u64, &mut out);
+            encode_uleb128(b.arity as u64, &mut out);
+            out.push(builtin_kind_tag(b.kind));
+        }
+
+        encode_uleb128(self.funcs.len() as u64, &mut out);
+        for f in &self.funcs {
+            encode_uleb128(strings.id(&f.name) as u64, &mut out);
+            out.push(u8::from(f.is_pub));
+            encode_str_slice(&f.params, &strings, &mut out);
+            encode_uleb128(f.param_types.len() as u64, &mut out);
+            for vt in &f.param_types {
+                out.push(val_type_tag(*vt));
+            }
+            out.push(val_type_tag(f.ret_type));
+            encode_str_slice(&f.constraints, &strings, &mut out);
+            encode_uleb128(f.erased_params.len() as u64, &mut out);
+            for &idx in &f.erased_params {
+                encode_uleb128(idx as u64, &mut out);
+            }
+            encode_uleb128(f.assumes.len() as u64, &mut out);
+            for pred in &f.assumes {
+                encode_constraint_pred(pred, &strings, &mut out);
+            }
+            encode_expr(&f.body, &strings, &mut out);
+        }
+
+        Ok(out)
+    }
+
+    /// Decodes and validates a `FrontendCoreModule` from `MCOR` v1 binary bytes.
+    pub fn from_binary_bytes(bytes: &[u8]) -> Result<Self, DiagnosticBag> {
+        parse_frontend_core_binary(bytes)
+    }
+}
+
+/// Decodes and validates a `FrontendCoreModule` from `MCOR` v1 binary bytes.
+pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, DiagnosticBag> {
+    if bytes.len() < 8 {
+        return Err(err_bag(
+            CODE_INVALID_HEADER,
+            format!(
+                "truncated mcore-ir binary header: expected at least 8 bytes, got {}",
+                bytes.len()
+            ),
+        ));
+    }
+    if &bytes[0..4] != MCORE_BIN_MAGIC {
+        let detail = if bytes.first() == Some(&b'{') {
+            "deprecated mcore-ir JSON is rejected; expected binary 'MCOR' magic"
+        } else {
+            "invalid mcore-ir binary magic (expected 'MCOR')"
+        };
+        return Err(err_bag(CODE_INVALID_HEADER, detail));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if u32::from(version) != MCORE_IR_SCHEMA_VERSION {
+        return Err(err_bag(
+            CODE_INVALID_HEADER,
+            format!(
+                "unsupported mcore-ir binary schema_version {version} (expected {MCORE_IR_SCHEMA_VERSION})"
+            ),
+        ));
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if flags != MCORE_BIN_FLAGS {
+        return Err(err_bag(
+            CODE_INVALID_HEADER,
+            format!("unsupported mcore-ir binary flags {flags} (expected {MCORE_BIN_FLAGS})"),
+        ));
+    }
+
+    let mut cursor = BinaryCursor::new(&bytes[8..]);
+
+    let str_count = cursor.read_count()?;
+    let mut strings = Vec::with_capacity(str_count);
+    for idx in 0..str_count {
+        let len = cursor.read_count()?;
+        let slice = cursor.read_bytes(len)?;
+        let s = std::str::from_utf8(slice).map_err(|e| {
+            err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!("invalid UTF-8 in mcore-ir string table entry {idx}: {e}"),
+            )
+        })?;
+        strings.push(s.to_owned());
+    }
+
+    let source_lang = if cursor.read_bool("source_lang")? {
+        Some(cursor.read_str(&strings)?)
+    } else {
+        None
+    };
+
+    let ctor_count = cursor.read_count()?;
+    let mut ctors = Vec::with_capacity(ctor_count);
+    for _ in 0..ctor_count {
+        let name = cursor.read_str(&strings)?;
+        let tag = cursor.read_u32()?;
+        let arity = cursor.read_usize()?;
+        let field_names = cursor.read_str_vec(&strings)?;
+        let ft_len = cursor.read_count()?;
+        let mut field_types = Vec::with_capacity(ft_len);
+        for _ in 0..ft_len {
+            field_types.push(decode_val_type(cursor.read_u8()?)?);
+        }
+        ctors.push(FrontendCtor {
+            name,
+            tag,
+            arity,
+            field_names,
+            field_types,
+        });
+    }
+
+    let builtin_count = cursor.read_count()?;
+    let mut builtins = Vec::with_capacity(builtin_count);
+    for _ in 0..builtin_count {
+        let name = cursor.read_str(&strings)?;
+        let arity = cursor.read_usize()?;
+        let kind = decode_builtin_kind(cursor.read_u8()?)?;
+        builtins.push(FrontendBuiltin { name, arity, kind });
+    }
+
+    let func_count = cursor.read_count()?;
+    let mut funcs = Vec::with_capacity(func_count);
+    for _ in 0..func_count {
+        let name = cursor.read_str(&strings)?;
+        let is_pub = cursor.read_bool("is_pub")?;
+        let params = cursor.read_str_vec(&strings)?;
+        let pt_len = cursor.read_count()?;
+        let mut param_types = Vec::with_capacity(pt_len);
+        for _ in 0..pt_len {
+            param_types.push(decode_val_type(cursor.read_u8()?)?);
+        }
+        let ret_type = decode_val_type(cursor.read_u8()?)?;
+        let constraints = cursor.read_str_vec(&strings)?;
+        let erased_len = cursor.read_count()?;
+        let mut erased_params = BTreeSet::new();
+        for _ in 0..erased_len {
+            erased_params.insert(cursor.read_usize()?);
+        }
+        let assumes_len = cursor.read_count()?;
+        let mut assumes = Vec::with_capacity(assumes_len);
+        for _ in 0..assumes_len {
+            assumes.push(decode_constraint_pred(&mut cursor, &strings)?);
+        }
+        let body = decode_expr(&mut cursor, &strings)?;
+        funcs.push(FrontendFunc {
+            name,
+            is_pub,
+            params,
+            param_types,
+            ret_type,
+            constraints,
+            erased_params,
+            assumes,
+            body,
+        });
+    }
+
+    if cursor.remaining() != 0 {
+        return Err(err_bag(
+            CODE_MALFORMED_PAYLOAD,
+            format!(
+                "unexpected {} trailing byte(s) in mcore-ir binary",
+                cursor.remaining()
+            ),
+        ));
+    }
+
+    let module = FrontendCoreModule {
+        schema_version: u32::from(version),
+        source_lang,
+        ctors,
+        builtins,
+        funcs,
+    };
+    module.validate()?;
+    Ok(module)
+}
+
+/// Lowers an Emet [`CoreProgram`] into a validated [`FrontendCoreModule`].
+pub fn lower_core_to_mcore_ir(program: &CoreProgram) -> Result<FrontendCoreModule, DiagnosticBag> {
+    let mut ctors = BTreeMap::new();
+    for (name, meta) in &program.ctors {
+        let field_names = meta
+            .field_names
+            .clone()
+            .unwrap_or_else(|| (0..meta.arity).map(|i| format!("f{i}")).collect());
+        ctors.insert(
+            name.clone(),
+            FrontendCtor {
+                name: name.clone(),
+                tag: meta.tag,
+                arity: meta.arity,
+                field_names,
+                field_types: vec![FrontendValType::Unknown; meta.arity],
+            },
+        );
+    }
+
+    let mut ctx = LowerIrCtx {
+        program_ctors: &program.ctors,
+        ctors,
+        builtins: BTreeMap::new(),
+        next_id: 0,
+        bag: DiagnosticBag::new(),
+    };
+
+    let mut funcs = Vec::with_capacity(program.funcs.len());
+    for cf in &program.funcs {
+        let body = ctx.lower_expr(&cf.body);
+        let param_types = vec![FrontendValType::Unknown; cf.params.len()];
+        let ret_type = cf
+            .return_type
+            .as_ref()
+            .map_or(FrontendValType::Unknown, val_type_from_type_expr);
+        funcs.push(FrontendFunc {
+            name: cf.name.clone(),
+            is_pub: cf.is_pub,
+            params: cf.params.clone(),
+            param_types,
+            ret_type,
+            constraints: Vec::new(),
+            erased_params: BTreeSet::new(),
+            assumes: Vec::new(),
+            body,
+        });
+    }
+
+    if ctx.bag.has_errors(false) {
+        return Err(ctx.bag);
+    }
+
+    let module = FrontendCoreModule {
+        schema_version: MCORE_IR_SCHEMA_VERSION,
+        source_lang: Some("emet".to_owned()),
+        ctors: ctx.ctors.into_values().collect(),
+        builtins: ctx.builtins.into_values().collect(),
+        funcs,
+    };
+    module.validate()?;
+    Ok(module)
+}
+
+/// Intermediate artifacts produced when emitting `mcore-ir v1` from an Emet [`Module`].
+#[derive(Debug, Clone)]
+pub struct McoreIrArtifacts {
+    pub core: CoreProgram,
+    pub stats: OptimizationStats,
+    pub frontend: FrontendCoreModule,
+    pub binary: Vec<u8>,
+}
+
+/// Type-checks, lowers to `mCore`, optionally optimizes, converts to `FrontendCoreModule`,
+/// and encodes into `MCOR` v1 binary bytes.
+pub fn emit_mcore_ir_artifacts(
+    file: &str,
+    source: &str,
+    module: &Module,
+    config: &BuildConfig,
+) -> Result<McoreIrArtifacts, DiagnosticBag> {
+    let mut bag = DiagnosticBag::new();
+    check_module(file, source, module, &mut bag);
+    if bag.has_errors(false) {
+        return Err(bag);
+    }
+
+    let mut core = lower_module_to_mcore(module)?;
+    let stats = if config.optimize {
+        optimize_mcore(&mut core)
+    } else {
+        OptimizationStats::default()
+    };
+    let frontend = lower_core_to_mcore_ir(&core)?;
+    let binary = frontend.to_binary_bytes()?;
+    Ok(McoreIrArtifacts {
+        core,
+        stats,
+        frontend,
+        binary,
+    })
+}
+
+/// Emits `MCOR` v1 binary bytes from a parsed Emet [`Module`].
+pub fn emit_mcore_ir_from_module(
+    file: &str,
+    source: &str,
+    module: &Module,
+    config: &BuildConfig,
+) -> Result<Vec<u8>, DiagnosticBag> {
+    emit_mcore_ir_artifacts(file, source, module, config).map(|a| a.binary)
+}
+
+/// Validates, parses, type-checks, lowers, and encodes Emet source text to `MCOR` v1 bytes.
+pub fn compile_source_to_mcore_ir(
+    file: &str,
+    source: &str,
+    config: &BuildConfig,
+) -> Result<Vec<u8>, DiagnosticBag> {
+    let mut bag = DiagnosticBag::new();
+    let Some(valid_src) = validate_source_bytes(file, source.as_bytes(), &mut bag) else {
+        return Err(bag);
+    };
+    let Some(module) = parse_module(file, &valid_src, &mut bag) else {
+        return Err(bag);
+    };
+    emit_mcore_ir_from_module(file, &valid_src, &module, config)
+}
+
+struct LowerIrCtx<'a> {
+    program_ctors: &'a BTreeMap<String, CtorMeta>,
+    ctors: BTreeMap<String, FrontendCtor>,
+    builtins: BTreeMap<String, FrontendBuiltin>,
+    next_id: usize,
+    bag: DiagnosticBag,
+}
+
+impl<'a> LowerIrCtx<'a> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("_{prefix}_{id}")
+    }
+
+    fn ensure_tuple_ctor(&mut self, arity: usize) -> String {
+        let name = format!("__Tuple{arity}");
+        self.ctors
+            .entry(name.clone())
+            .or_insert_with(|| FrontendCtor {
+                name: name.clone(),
+                tag: 0,
+                arity,
+                field_names: (0..arity).map(|i| format!("f{i}")).collect(),
+                field_types: vec![FrontendValType::Unknown; arity],
+            });
+        name
+    }
+
+    fn ensure_list_ctors(&mut self) {
+        self.ctors
+            .entry("Nil".to_owned())
+            .or_insert_with(|| FrontendCtor {
+                name: "Nil".to_owned(),
+                tag: 0,
+                arity: 0,
+                field_names: Vec::new(),
+                field_types: Vec::new(),
+            });
+        self.ctors
+            .entry("Cons".to_owned())
+            .or_insert_with(|| FrontendCtor {
+                name: "Cons".to_owned(),
+                tag: 1,
+                arity: 2,
+                field_names: vec!["head".to_owned(), "tail".to_owned()],
+                field_types: vec![FrontendValType::Unknown, FrontendValType::HeapPtr],
+            });
+    }
+
+    fn ensure_builtin(&mut self, name: &str, arity: usize, kind: BuiltinKind) {
+        self.builtins
+            .entry(name.to_owned())
+            .or_insert(FrontendBuiltin {
+                name: name.to_owned(),
+                arity,
+                kind,
+            });
+    }
+
+    fn lower_lit(&mut self, lit: &CoreLit) -> FrontendExpr {
+        match lit {
+            CoreLit::Unit => FrontendExpr::UnitLit,
+            CoreLit::Bool(b) => FrontendExpr::BoolLit(*b),
+            CoreLit::Int(n) => {
+                if let Some(v) = bigint_to_i64(n) {
+                    FrontendExpr::IntLit(v)
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        CODE_INT_OVERFLOW,
+                        mcore_ir_span(),
+                        format!(
+                            "integer literal `{n}` exceeds signed 64-bit range [{}..={}] for mcore-ir v1",
+                            i64::MIN,
+                            i64::MAX
+                        ),
+                    ));
+                    FrontendExpr::IntLit(0)
+                }
+            }
+            CoreLit::Nat(n) => {
+                if let Some(v) = bignat_to_i64(n) {
+                    FrontendExpr::IntLit(v)
+                } else {
+                    self.bag.push(Diagnostic::error(
+                        CODE_INT_OVERFLOW,
+                        mcore_ir_span(),
+                        format!(
+                            "natural literal `{n}` exceeds signed 64-bit range [0..={}] for mcore-ir v1",
+                            i64::MAX
+                        ),
+                    ));
+                    FrontendExpr::IntLit(0)
+                }
+            }
+            CoreLit::Rat(r) => {
+                self.bag.push(Diagnostic::error(
+                    CODE_UNSUPPORTED_RAT,
+                    mcore_ir_span(),
+                    format!("exact rational literal `{r}` cannot be represented in mcore-ir v1"),
+                ));
+                FrontendExpr::UnitLit
+            }
+            CoreLit::Char(c) => FrontendExpr::IntLit(i64::from(*c as u32)),
+            CoreLit::String(s) => FrontendExpr::StrLit(s.clone()),
+            CoreLit::Symbol(s) => FrontendExpr::StrLit(format!(":{s}")),
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &CoreExpr) -> FrontendExpr {
+        match expr {
+            CoreExpr::Var(v) => FrontendExpr::Var(v.clone()),
+            CoreExpr::Lit(lit) => self.lower_lit(lit),
+            CoreExpr::Erased => FrontendExpr::Erased,
+            CoreExpr::Let {
+                name,
+                value,
+                body,
+                purity,
+            } => FrontendExpr::Let {
+                name: name.clone(),
+                value: Box::new(self.lower_expr(value)),
+                body: Box::new(self.lower_expr(body)),
+                purity: Some(*purity),
+            },
+            CoreExpr::LetThunk {
+                name,
+                cycle_mode,
+                value,
+                body,
+            } => FrontendExpr::LetThunk {
+                name: name.clone(),
+                cycle_mode: *cycle_mode,
+                value: Box::new(self.lower_expr(value)),
+                body: Box::new(self.lower_expr(body)),
+            },
+            CoreExpr::Force(e) => FrontendExpr::Force(Box::new(self.lower_expr(e))),
+            CoreExpr::Join {
+                name,
+                params,
+                body,
+                cont,
+            } => FrontendExpr::Join {
+                name: name.clone(),
+                params: params.clone(),
+                body: Box::new(self.lower_expr(body)),
+                cont: Box::new(self.lower_expr(cont)),
+            },
+            CoreExpr::Jump { name, args } => FrontendExpr::Jump {
+                name: name.clone(),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+            },
+            CoreExpr::Prim { op, args } => self.lower_prim(*op, args),
+            CoreExpr::MakeCon {
+                tag,
+                ctor_name,
+                fields,
+                ..
+            } => FrontendExpr::MakeCon {
+                tag: *tag,
+                ctor_name: ctor_name.clone(),
+                fields: fields.iter().map(|f| self.lower_expr(f)).collect(),
+            },
+            CoreExpr::MakeTuple(elems) => {
+                let ctor_name = self.ensure_tuple_ctor(elems.len());
+                let fields = elems.iter().map(|e| self.lower_expr(e)).collect();
+                FrontendExpr::MakeCon {
+                    tag: 0,
+                    ctor_name,
+                    fields,
+                }
+            }
+            CoreExpr::MakeList(elems) => {
+                self.ensure_list_ctors();
+                let mut acc = FrontendExpr::MakeCon {
+                    tag: 0,
+                    ctor_name: "Nil".to_owned(),
+                    fields: Vec::new(),
+                };
+                for elem in elems.iter().rev() {
+                    let lowered = self.lower_expr(elem);
+                    acc = FrontendExpr::MakeCon {
+                        tag: 1,
+                        ctor_name: "Cons".to_owned(),
+                        fields: vec![lowered, acc],
+                    };
+                }
+                acc
+            }
+            CoreExpr::FieldGet { target, field } => self.lower_field_get(target, field),
+            CoreExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => self.lower_case(scrutinee, alts, default.as_deref()),
+            CoreExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => FrontendExpr::If {
+                cond: Box::new(self.lower_expr(cond)),
+                then_br: Box::new(self.lower_expr(then_br)),
+                else_br: Box::new(self.lower_expr(else_br)),
+            },
+            CoreExpr::App {
+                func,
+                args,
+                is_tail,
+            } => FrontendExpr::App {
+                func: func.clone(),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                is_tail: *is_tail,
+            },
+            CoreExpr::CallClosure {
+                callee,
+                args,
+                is_tail,
+            } => FrontendExpr::CallClosure {
+                closure: Box::new(self.lower_expr(callee)),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                is_tail: *is_tail,
+            },
+            CoreExpr::Assume { cond, body } => {
+                let lowered_body = self.lower_expr(body);
+                if let Some(pred) = extract_constraint_pred(cond) {
+                    FrontendExpr::Assume {
+                        pred,
+                        body: Box::new(lowered_body),
+                    }
+                } else {
+                    let lowered_cond = self.lower_expr(cond);
+                    self.ensure_builtin("__assume_fail", 0, BuiltinKind::Stub);
+                    FrontendExpr::If {
+                        cond: Box::new(lowered_cond),
+                        then_br: Box::new(lowered_body),
+                        else_br: Box::new(FrontendExpr::BuiltinCall {
+                            name: "__assume_fail".to_owned(),
+                            args: Vec::new(),
+                        }),
+                    }
+                }
+            }
+            CoreExpr::MatchFail => {
+                self.ensure_builtin("__match_fail", 0, BuiltinKind::Stub);
+                FrontendExpr::BuiltinCall {
+                    name: "__match_fail".to_owned(),
+                    args: Vec::new(),
+                }
+            }
+        }
+    }
+
+    fn lower_prim(&mut self, op: CorePrimOp, args: &[CoreExpr]) -> FrontendExpr {
+        let lowered_args: Vec<FrontendExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
+        let has_str = args.iter().any(is_string_core_expr)
+            || lowered_args.iter().any(is_string_frontend_expr);
+        match op {
+            CorePrimOp::Add => FrontendExpr::Prim {
+                op: FrontendPrimOp::Add,
+                args: lowered_args,
+            },
+            CorePrimOp::Sub => FrontendExpr::Prim {
+                op: FrontendPrimOp::Sub,
+                args: lowered_args,
+            },
+            CorePrimOp::Mul => FrontendExpr::Prim {
+                op: FrontendPrimOp::Mul,
+                args: lowered_args,
+            },
+            CorePrimOp::Div => FrontendExpr::Prim {
+                op: FrontendPrimOp::Div,
+                args: lowered_args,
+            },
+            CorePrimOp::Mod => FrontendExpr::Prim {
+                op: FrontendPrimOp::Mod,
+                args: lowered_args,
+            },
+            CorePrimOp::Neg => FrontendExpr::Prim {
+                op: FrontendPrimOp::Neg,
+                args: lowered_args,
+            },
+            CorePrimOp::Eq => FrontendExpr::Prim {
+                op: if has_str {
+                    FrontendPrimOp::StrEq
+                } else {
+                    FrontendPrimOp::Eq
+                },
+                args: lowered_args,
+            },
+            CorePrimOp::Ne => {
+                if has_str {
+                    FrontendExpr::If {
+                        cond: Box::new(FrontendExpr::Prim {
+                            op: FrontendPrimOp::StrEq,
+                            args: lowered_args,
+                        }),
+                        then_br: Box::new(FrontendExpr::BoolLit(false)),
+                        else_br: Box::new(FrontendExpr::BoolLit(true)),
+                    }
+                } else {
+                    FrontendExpr::Prim {
+                        op: FrontendPrimOp::Ne,
+                        args: lowered_args,
+                    }
+                }
+            }
+            CorePrimOp::Lt => FrontendExpr::Prim {
+                op: FrontendPrimOp::Lt,
+                args: lowered_args,
+            },
+            CorePrimOp::Le => FrontendExpr::Prim {
+                op: FrontendPrimOp::Le,
+                args: lowered_args,
+            },
+            CorePrimOp::Gt => FrontendExpr::Prim {
+                op: FrontendPrimOp::Gt,
+                args: lowered_args,
+            },
+            CorePrimOp::Ge => FrontendExpr::Prim {
+                op: FrontendPrimOp::Ge,
+                args: lowered_args,
+            },
+            CorePrimOp::Concat => FrontendExpr::Prim {
+                op: FrontendPrimOp::Append,
+                args: lowered_args,
+            },
+            CorePrimOp::Cons => {
+                self.ensure_list_ctors();
+                if lowered_args.len() == 2 {
+                    FrontendExpr::MakeCon {
+                        tag: 1,
+                        ctor_name: "Cons".to_owned(),
+                        fields: lowered_args,
+                    }
+                } else {
+                    self.ensure_builtin("__cons", lowered_args.len(), BuiltinKind::Stub);
+                    FrontendExpr::BuiltinCall {
+                        name: "__cons".to_owned(),
+                        args: lowered_args,
+                    }
+                }
+            }
+            CorePrimOp::Pow => {
+                self.ensure_builtin("__pow", lowered_args.len(), BuiltinKind::Stub);
+                FrontendExpr::BuiltinCall {
+                    name: "__pow".to_owned(),
+                    args: lowered_args,
+                }
+            }
+        }
+    }
+
+    fn lower_field_get(&mut self, target: &CoreExpr, field: &str) -> FrontendExpr {
+        let lowered_target = self.lower_expr(target);
+        let mut matching: Vec<(&CtorMeta, usize)> = Vec::new();
+        for meta in self.program_ctors.values() {
+            if let Some(fields) = &meta.field_names
+                && let Some(pos) = fields.iter().position(|f| f == field)
+            {
+                matching.push((meta, pos));
+            }
+        }
+        let type_names: BTreeSet<&str> =
+            matching.iter().map(|(m, _)| m.type_name.as_str()).collect();
+        if type_names.len() != 1 {
+            let reason = if type_names.is_empty() {
+                format!("record field `{field}` does not match any constructor in scope")
+            } else {
+                format!("record field `{field}` is ambiguous across multiple record types")
+            };
+            self.bag.push(Diagnostic::error(
+                CODE_UNRESOLVED_FIELD,
+                mcore_ir_span(),
+                reason,
+            ));
+            return FrontendExpr::UnitLit;
+        }
+
+        matching.sort_by(|(a, _), (b, _)| {
+            a.tag
+                .cmp(&b.tag)
+                .then_with(|| a.ctor_name.cmp(&b.ctor_name))
+        });
+        let mut alts = Vec::with_capacity(matching.len());
+        for (meta, pos) in matching {
+            let bindings: Vec<String> = (0..meta.arity).map(|_| self.fresh("fld")).collect();
+            let chosen = bindings[pos].clone();
+            alts.push(FrontendAlt {
+                tag: meta.tag,
+                ctor_name: meta.ctor_name.clone(),
+                bindings,
+                body: FrontendExpr::Var(chosen),
+            });
+        }
+        self.ensure_builtin("__match_fail", 0, BuiltinKind::Stub);
+        FrontendExpr::Case {
+            scrutinee: Box::new(lowered_target),
+            alts,
+            default: Some(Box::new(FrontendExpr::BuiltinCall {
+                name: "__match_fail".to_owned(),
+                args: Vec::new(),
+            })),
+        }
+    }
+
+    fn lower_case(
+        &mut self,
+        scrutinee: &CoreExpr,
+        alts: &[crate::compiler::mcore::CoreAlt],
+        default: Option<&CoreExpr>,
+    ) -> FrontendExpr {
+        let lowered_scrut = self.lower_expr(scrutinee);
+        let lowered_default = default.map(|d| Box::new(self.lower_expr(d)));
+
+        if alts.iter().any(|a| matches!(a.pat, CoreAltTag::Lit(_))) {
+            let scrut_var = self.fresh("scrut");
+            let mut fallback = lowered_default.map_or_else(
+                || {
+                    self.ensure_builtin("__match_fail", 0, BuiltinKind::Stub);
+                    FrontendExpr::BuiltinCall {
+                        name: "__match_fail".to_owned(),
+                        args: Vec::new(),
+                    }
+                },
+                |d| *d,
+            );
+
+            for alt in alts.iter().rev() {
+                let body = self.lower_expr(&alt.body);
+                match &alt.pat {
+                    CoreAltTag::Lit(lit) => {
+                        let is_str = matches!(lit, CoreLit::String(_) | CoreLit::Symbol(_));
+                        let lit_expr = self.lower_lit(lit);
+                        let op = if is_str {
+                            FrontendPrimOp::StrEq
+                        } else {
+                            FrontendPrimOp::Eq
+                        };
+                        fallback = FrontendExpr::If {
+                            cond: Box::new(FrontendExpr::Prim {
+                                op,
+                                args: vec![FrontendExpr::Var(scrut_var.clone()), lit_expr],
+                            }),
+                            then_br: Box::new(body),
+                            else_br: Box::new(fallback),
+                        };
+                    }
+                    _ => {
+                        let (tag, ctor_name) = self.lower_alt_tag(&alt.pat);
+                        fallback = FrontendExpr::Case {
+                            scrutinee: Box::new(FrontendExpr::Var(scrut_var.clone())),
+                            alts: vec![FrontendAlt {
+                                tag,
+                                ctor_name,
+                                bindings: alt.bindings.clone(),
+                                body,
+                            }],
+                            default: Some(Box::new(fallback)),
+                        };
+                    }
+                }
+            }
+
+            return FrontendExpr::Let {
+                name: scrut_var,
+                value: Box::new(lowered_scrut),
+                body: Box::new(fallback),
+                purity: Some(Purity::TotalPure),
+            };
+        }
+
+        let mut frontend_alts = Vec::with_capacity(alts.len());
+        for alt in alts {
+            let (tag, ctor_name) = self.lower_alt_tag(&alt.pat);
+            frontend_alts.push(FrontendAlt {
+                tag,
+                ctor_name,
+                bindings: alt.bindings.clone(),
+                body: self.lower_expr(&alt.body),
+            });
+        }
+        FrontendExpr::Case {
+            scrutinee: Box::new(lowered_scrut),
+            alts: frontend_alts,
+            default: lowered_default,
+        }
+    }
+
+    fn lower_alt_tag(&mut self, pat: &CoreAltTag) -> (u32, String) {
+        match pat {
+            CoreAltTag::Ctor { ctor_name, tag } => (*tag, ctor_name.clone()),
+            CoreAltTag::Tuple { arity } => {
+                let name = self.ensure_tuple_ctor(*arity);
+                (0, name)
+            }
+            CoreAltTag::ListNil => {
+                self.ensure_list_ctors();
+                (0, "Nil".to_owned())
+            }
+            CoreAltTag::ListCons => {
+                self.ensure_list_ctors();
+                (1, "Cons".to_owned())
+            }
+            CoreAltTag::Lit(_) => unreachable!("lit alt handled separately"),
+        }
+    }
+}
+
+fn bignat_to_i64(n: &BigNat) -> Option<i64> {
+    n.to_u64().and_then(|u| i64::try_from(u).ok())
+}
+
+fn bigint_to_i64(n: &BigInt) -> Option<i64> {
+    let mag = n.magnitude().to_u64()?;
+    if n.is_neg() {
+        if mag == i64::MIN.unsigned_abs() {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+fn is_zero_lit(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::Lit(CoreLit::Nat(n)) => n.is_zero(),
+        CoreExpr::Lit(CoreLit::Int(n)) => n.is_zero(),
+        _ => false,
+    }
+}
+
+fn extract_constraint_pred(cond: &CoreExpr) -> Option<ConstraintPred> {
+    let CoreExpr::Prim { op, args } = cond else {
+        return None;
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    match (&args[0], &args[1]) {
+        (CoreExpr::Var(v), lit) if is_zero_lit(lit) => match op {
+            CorePrimOp::Gt => Some(ConstraintPred::GtZero(v.clone())),
+            CorePrimOp::Ge => Some(ConstraintPred::GeZero(v.clone())),
+            CorePrimOp::Ne => Some(ConstraintPred::NeZero(v.clone())),
+            _ => None,
+        },
+        (lit, CoreExpr::Var(v)) if is_zero_lit(lit) => match op {
+            CorePrimOp::Lt => Some(ConstraintPred::GtZero(v.clone())),
+            CorePrimOp::Le => Some(ConstraintPred::GeZero(v.clone())),
+            CorePrimOp::Ne => Some(ConstraintPred::NeZero(v.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_string_core_expr(expr: &CoreExpr) -> bool {
+    matches!(expr, CoreExpr::Lit(CoreLit::String(_) | CoreLit::Symbol(_)))
+}
+
+fn is_string_frontend_expr(expr: &FrontendExpr) -> bool {
+    match expr {
+        FrontendExpr::StrLit(_) => true,
+        FrontendExpr::Prim {
+            op: FrontendPrimOp::Append,
+            args,
+        } => args.iter().any(is_string_frontend_expr),
+        _ => false,
+    }
+}
+
+fn val_type_from_type_expr(ty: &TypeExpr) -> FrontendValType {
+    match ty {
+        TypeExpr::Unit => FrontendValType::Scalar,
+        TypeExpr::Con(name) => match name.as_str() {
+            "Int" | "Nat" | "Bool" | "Char" | "Unit" => FrontendValType::Scalar,
+            "String" | "Symbol" => FrontendValType::HeapPtr,
+            _ => FrontendValType::Unknown,
+        },
+        TypeExpr::Tuple(_)
+        | TypeExpr::Fun { .. }
+        | TypeExpr::DepFun { .. }
+        | TypeExpr::App(_, _) => FrontendValType::HeapPtr,
+        TypeExpr::EffectAnnotated { ty: inner, .. }
+        | TypeExpr::Constrained { ty: inner, .. }
+        | TypeExpr::Refined { base: inner, .. } => val_type_from_type_expr(&inner.node),
+        _ => FrontendValType::Unknown,
+    }
+}
+
+struct StringInterner<'a> {
+    map: HashMap<&'a str, usize>,
+    entries: Vec<&'a str>,
+}
+
+impl<'a> StringInterner<'a> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &'a str) -> usize {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.entries.len();
+        self.entries.push(s);
+        self.map.insert(s, id);
+        id
+    }
+
+    fn id(&self, s: &str) -> usize {
+        self.map[s]
+    }
+}
+
+fn constraint_pred_var(pred: &ConstraintPred) -> &str {
+    match pred {
+        ConstraintPred::GtZero(v) | ConstraintPred::GeZero(v) | ConstraintPred::NeZero(v) => v,
+    }
+}
+
+fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), DiagnosticBag> {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((expr, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(err_bag(
+                CODE_DEPTH_EXCEEDED,
+                format!("mcore-ir expression nesting depth {depth} exceeds limit {max_depth}"),
+            ));
+        }
+        let next = depth + 1;
+        match expr {
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push((body, next));
+                stack.push((value, next));
+            }
+            FrontendExpr::Force(e)
+            | FrontendExpr::Resume(e)
+            | FrontendExpr::Assume { body: e, .. } => {
+                stack.push((e, next));
+            }
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push((cont, next));
+                stack.push((body, next));
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::Perform { args, .. } => {
+                for a in args {
+                    stack.push((a, next));
+                }
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                for f in fields {
+                    stack.push((f, next));
+                }
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                if let Some(d) = default {
+                    stack.push((d, next));
+                }
+                for a in alts {
+                    stack.push((&a.body, next));
+                }
+                stack.push((scrutinee, next));
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push((else_br, next));
+                stack.push((then_br, next));
+                stack.push((cond, next));
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                for c in captures {
+                    stack.push((c, next));
+                }
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                for a in args {
+                    stack.push((a, next));
+                }
+                stack.push((closure, next));
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if let Some((_, rb)) = ret {
+                    stack.push((rb, next));
+                }
+                for h in handlers {
+                    stack.push((&h.body, next));
+                }
+                stack.push((body, next));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner<'a>) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FrontendExpr::Var(s) | FrontendExpr::StrLit(s) => {
+                strings.intern(s);
+            }
+            FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let {
+                name, value, body, ..
+            }
+            | FrontendExpr::LetThunk {
+                name, value, body, ..
+            } => {
+                strings.intern(name);
+                stack.push(body);
+                stack.push(value);
+            }
+            FrontendExpr::Force(e) | FrontendExpr::Resume(e) => {
+                stack.push(e);
+            }
+            FrontendExpr::Join {
+                name,
+                params,
+                body,
+                cont,
+            } => {
+                strings.intern(name);
+                for p in params {
+                    strings.intern(p);
+                }
+                stack.push(cont);
+                stack.push(body);
+            }
+            FrontendExpr::Jump { name, args } | FrontendExpr::BuiltinCall { name, args } => {
+                strings.intern(name);
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::Prim { args, .. } => {
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::MakeCon {
+                ctor_name, fields, ..
+            } => {
+                strings.intern(ctor_name);
+                for f in fields.iter().rev() {
+                    stack.push(f);
+                }
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                if let Some(d) = default {
+                    stack.push(d);
+                }
+                for a in alts.iter().rev() {
+                    strings.intern(&a.ctor_name);
+                    for b in &a.bindings {
+                        strings.intern(b);
+                    }
+                    stack.push(&a.body);
+                }
+                stack.push(scrutinee);
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(else_br);
+                stack.push(then_br);
+                stack.push(cond);
+            }
+            FrontendExpr::App { func, args, .. } => {
+                strings.intern(func);
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::Closure { func, captures } => {
+                strings.intern(func);
+                for c in captures.iter().rev() {
+                    stack.push(c);
+                }
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(closure);
+            }
+            FrontendExpr::Perform { eff, op, args } => {
+                if let Some(e) = eff {
+                    strings.intern(e);
+                }
+                strings.intern(op);
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if let Some((v, rb)) = ret {
+                    strings.intern(v);
+                    stack.push(rb);
+                }
+                for h in handlers.iter().rev() {
+                    strings.intern(&h.op);
+                    for p in &h.params {
+                        strings.intern(p);
+                    }
+                    stack.push(&h.body);
+                }
+                stack.push(body);
+            }
+            FrontendExpr::Assume { pred, body } => {
+                strings.intern(constraint_pred_var(pred));
+                stack.push(body);
+            }
+        }
+    }
+}
+
+fn encode_uleb128(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+const fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+const fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ (-((v & 1) as i64))
+}
+
+fn encode_str_slice(slice: &[String], strings: &StringInterner<'_>, out: &mut Vec<u8>) {
+    encode_uleb128(slice.len() as u64, out);
+    for s in slice {
+        encode_uleb128(strings.id(s) as u64, out);
+    }
+}
+
+const fn val_type_tag(vt: FrontendValType) -> u8 {
+    match vt {
+        FrontendValType::Scalar => 0,
+        FrontendValType::HeapPtr => 1,
+        FrontendValType::SmallInt => 2,
+        FrontendValType::Unknown => 3,
+    }
+}
+
+fn decode_val_type(tag: u8) -> Result<FrontendValType, DiagnosticBag> {
+    match tag {
+        0 => Ok(FrontendValType::Scalar),
+        1 => Ok(FrontendValType::HeapPtr),
+        2 => Ok(FrontendValType::SmallInt),
+        3 => Ok(FrontendValType::Unknown),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid ValType tag {tag}"),
+        )),
+    }
+}
+
+const fn builtin_kind_tag(kind: BuiltinKind) -> u8 {
+    match kind {
+        BuiltinKind::Div => 0,
+        BuiltinKind::Stub => 1,
+    }
+}
+
+fn decode_builtin_kind(tag: u8) -> Result<BuiltinKind, DiagnosticBag> {
+    match tag {
+        0 => Ok(BuiltinKind::Div),
+        1 => Ok(BuiltinKind::Stub),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid BuiltinKind tag {tag}"),
+        )),
+    }
+}
+
+const fn purity_tag(p: Purity) -> u8 {
+    match p {
+        Purity::TotalPure => 0,
+        Purity::PartialPure => 1,
+        Purity::ReadOnlyEffect => 2,
+        Purity::MutOrHostEffect => 3,
+    }
+}
+
+fn decode_purity(tag: u8) -> Result<Purity, DiagnosticBag> {
+    match tag {
+        0 => Ok(Purity::TotalPure),
+        1 => Ok(Purity::PartialPure),
+        2 => Ok(Purity::ReadOnlyEffect),
+        3 => Ok(Purity::MutOrHostEffect),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid Purity tag {tag}"),
+        )),
+    }
+}
+
+const fn cycle_mode_tag(mode: CycleMode) -> u8 {
+    match mode {
+        CycleMode::StrictCycleError => 0,
+        CycleMode::Blackhole => 1,
+    }
+}
+
+fn decode_cycle_mode(tag: u8) -> Result<CycleMode, DiagnosticBag> {
+    match tag {
+        0 => Ok(CycleMode::StrictCycleError),
+        1 => Ok(CycleMode::Blackhole),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid CycleMode tag {tag}"),
+        )),
+    }
+}
+
+const fn handler_kind_tag(kind: HandlerKind) -> u8 {
+    match kind {
+        HandlerKind::TailResumptive => 0,
+        HandlerKind::Abortive => 1,
+        HandlerKind::GeneralCont => 2,
+    }
+}
+
+fn decode_handler_kind(tag: u8) -> Result<HandlerKind, DiagnosticBag> {
+    match tag {
+        0 => Ok(HandlerKind::TailResumptive),
+        1 => Ok(HandlerKind::Abortive),
+        2 => Ok(HandlerKind::GeneralCont),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid HandlerKind tag {tag}"),
+        )),
+    }
+}
+
+const fn prim_op_tag(op: FrontendPrimOp) -> u8 {
+    match op {
+        FrontendPrimOp::Add => 0,
+        FrontendPrimOp::Sub => 1,
+        FrontendPrimOp::Mul => 2,
+        FrontendPrimOp::Div => 3,
+        FrontendPrimOp::Mod => 4,
+        FrontendPrimOp::Neg => 5,
+        FrontendPrimOp::Eq => 6,
+        FrontendPrimOp::Ne => 7,
+        FrontendPrimOp::Lt => 8,
+        FrontendPrimOp::Le => 9,
+        FrontendPrimOp::Gt => 10,
+        FrontendPrimOp::Ge => 11,
+        FrontendPrimOp::Append => 12,
+        FrontendPrimOp::StrEq => 13,
+    }
+}
+
+fn decode_prim_op(tag: u8) -> Result<FrontendPrimOp, DiagnosticBag> {
+    match tag {
+        0 => Ok(FrontendPrimOp::Add),
+        1 => Ok(FrontendPrimOp::Sub),
+        2 => Ok(FrontendPrimOp::Mul),
+        3 => Ok(FrontendPrimOp::Div),
+        4 => Ok(FrontendPrimOp::Mod),
+        5 => Ok(FrontendPrimOp::Neg),
+        6 => Ok(FrontendPrimOp::Eq),
+        7 => Ok(FrontendPrimOp::Ne),
+        8 => Ok(FrontendPrimOp::Lt),
+        9 => Ok(FrontendPrimOp::Le),
+        10 => Ok(FrontendPrimOp::Gt),
+        11 => Ok(FrontendPrimOp::Ge),
+        12 => Ok(FrontendPrimOp::Append),
+        13 => Ok(FrontendPrimOp::StrEq),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid PrimOp tag {tag}"),
+        )),
+    }
+}
+
+fn encode_constraint_pred(pred: &ConstraintPred, strings: &StringInterner<'_>, out: &mut Vec<u8>) {
+    match pred {
+        ConstraintPred::GtZero(v) => {
+            out.push(0);
+            encode_uleb128(strings.id(v) as u64, out);
+        }
+        ConstraintPred::GeZero(v) => {
+            out.push(1);
+            encode_uleb128(strings.id(v) as u64, out);
+        }
+        ConstraintPred::NeZero(v) => {
+            out.push(2);
+            encode_uleb128(strings.id(v) as u64, out);
+        }
+    }
+}
+
+fn decode_constraint_pred(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+) -> Result<ConstraintPred, DiagnosticBag> {
+    let tag = cursor.read_u8()?;
+    let var = cursor.read_str(strings)?;
+    match tag {
+        0 => Ok(ConstraintPred::GtZero(var)),
+        1 => Ok(ConstraintPred::GeZero(var)),
+        2 => Ok(ConstraintPred::NeZero(var)),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid ConstraintPred tag {tag}"),
+        )),
+    }
+}
+
+enum EncodeWork<'a> {
+    Expr(&'a FrontendExpr),
+    Byte(u8),
+    Str(&'a str),
+    Alt(&'a FrontendAlt),
+    Handler(&'a FrontendHandler),
+}
+
+fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<u8>) {
+    let mut stack = vec![EncodeWork::Expr(root)];
+    while let Some(item) = stack.pop() {
+        match item {
+            EncodeWork::Byte(b) => out.push(b),
+            EncodeWork::Str(s) => encode_uleb128(strings.id(s) as u64, out),
+            EncodeWork::Alt(a) => {
+                encode_uleb128(u64::from(a.tag), out);
+                encode_uleb128(strings.id(&a.ctor_name) as u64, out);
+                encode_str_slice(&a.bindings, strings, out);
+                stack.push(EncodeWork::Expr(&a.body));
+            }
+            EncodeWork::Handler(h) => {
+                encode_uleb128(strings.id(&h.op) as u64, out);
+                encode_str_slice(&h.params, strings, out);
+                out.push(handler_kind_tag(h.kind));
+                stack.push(EncodeWork::Expr(&h.body));
+            }
+            EncodeWork::Expr(expr) => match expr {
+                FrontendExpr::Var(v) => {
+                    out.push(0);
+                    encode_uleb128(strings.id(v) as u64, out);
+                }
+                FrontendExpr::IntLit(n) => {
+                    out.push(1);
+                    encode_uleb128(zigzag_encode(*n), out);
+                }
+                FrontendExpr::BoolLit(b) => {
+                    out.push(2);
+                    out.push(u8::from(*b));
+                }
+                FrontendExpr::StrLit(s) => {
+                    out.push(3);
+                    encode_uleb128(strings.id(s) as u64, out);
+                }
+                FrontendExpr::UnitLit => out.push(4),
+                FrontendExpr::Erased => out.push(5),
+                FrontendExpr::Let {
+                    name,
+                    value,
+                    body,
+                    purity,
+                } => {
+                    out.push(6);
+                    encode_uleb128(strings.id(name) as u64, out);
+                    match purity {
+                        Some(p) => {
+                            out.push(1);
+                            out.push(purity_tag(*p));
+                        }
+                        None => out.push(0),
+                    }
+                    stack.push(EncodeWork::Expr(body));
+                    stack.push(EncodeWork::Expr(value));
+                }
+                FrontendExpr::LetThunk {
+                    name,
+                    cycle_mode,
+                    value,
+                    body,
+                } => {
+                    out.push(7);
+                    encode_uleb128(strings.id(name) as u64, out);
+                    out.push(cycle_mode_tag(*cycle_mode));
+                    stack.push(EncodeWork::Expr(body));
+                    stack.push(EncodeWork::Expr(value));
+                }
+                FrontendExpr::Force(e) => {
+                    out.push(8);
+                    stack.push(EncodeWork::Expr(e));
+                }
+                FrontendExpr::Join {
+                    name,
+                    params,
+                    body,
+                    cont,
+                } => {
+                    out.push(9);
+                    encode_uleb128(strings.id(name) as u64, out);
+                    encode_str_slice(params, strings, out);
+                    stack.push(EncodeWork::Expr(cont));
+                    stack.push(EncodeWork::Expr(body));
+                }
+                FrontendExpr::Jump { name, args } => {
+                    out.push(10);
+                    encode_uleb128(strings.id(name) as u64, out);
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
+                FrontendExpr::Prim { op, args } => {
+                    out.push(11);
+                    out.push(prim_op_tag(*op));
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
+                FrontendExpr::MakeCon {
+                    tag,
+                    ctor_name,
+                    fields,
+                } => {
+                    out.push(12);
+                    encode_uleb128(u64::from(*tag), out);
+                    encode_uleb128(strings.id(ctor_name) as u64, out);
+                    encode_uleb128(fields.len() as u64, out);
+                    for f in fields.iter().rev() {
+                        stack.push(EncodeWork::Expr(f));
+                    }
+                }
+                FrontendExpr::Case {
+                    scrutinee,
+                    alts,
+                    default,
+                } => {
+                    out.push(13);
+                    match default {
+                        Some(d) => {
+                            stack.push(EncodeWork::Expr(d));
+                            stack.push(EncodeWork::Byte(1));
+                        }
+                        None => stack.push(EncodeWork::Byte(0)),
+                    }
+                    for a in alts.iter().rev() {
+                        stack.push(EncodeWork::Alt(a));
+                    }
+                    encode_uleb128(alts.len() as u64, out);
+                    stack.push(EncodeWork::Expr(scrutinee));
+                }
+                FrontendExpr::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    out.push(14);
+                    stack.push(EncodeWork::Expr(else_br));
+                    stack.push(EncodeWork::Expr(then_br));
+                    stack.push(EncodeWork::Expr(cond));
+                }
+                FrontendExpr::App {
+                    func,
+                    args,
+                    is_tail,
+                } => {
+                    out.push(15);
+                    encode_uleb128(strings.id(func) as u64, out);
+                    out.push(u8::from(*is_tail));
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
+                FrontendExpr::BuiltinCall { name, args } => {
+                    out.push(16);
+                    encode_uleb128(strings.id(name) as u64, out);
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
+                FrontendExpr::Closure { func, captures } => {
+                    out.push(17);
+                    encode_uleb128(strings.id(func) as u64, out);
+                    encode_uleb128(captures.len() as u64, out);
+                    for c in captures.iter().rev() {
+                        stack.push(EncodeWork::Expr(c));
+                    }
+                }
+                FrontendExpr::CallClosure {
+                    closure,
+                    args,
+                    is_tail,
+                } => {
+                    out.push(18);
+                    out.push(u8::from(*is_tail));
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                    stack.push(EncodeWork::Expr(closure));
+                }
+                FrontendExpr::Perform { eff, op, args } => {
+                    out.push(19);
+                    match eff {
+                        Some(e) => {
+                            out.push(1);
+                            encode_uleb128(strings.id(e) as u64, out);
+                        }
+                        None => out.push(0),
+                    }
+                    encode_uleb128(strings.id(op) as u64, out);
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
+                FrontendExpr::Handle {
+                    body,
+                    handlers,
+                    ret,
+                } => {
+                    out.push(20);
+                    encode_uleb128(handlers.len() as u64, out);
+                    match ret {
+                        Some((v, rb)) => {
+                            stack.push(EncodeWork::Expr(rb));
+                            stack.push(EncodeWork::Str(v));
+                            stack.push(EncodeWork::Byte(1));
+                        }
+                        None => stack.push(EncodeWork::Byte(0)),
+                    }
+                    for h in handlers.iter().rev() {
+                        stack.push(EncodeWork::Handler(h));
+                    }
+                    stack.push(EncodeWork::Expr(body));
+                }
+                FrontendExpr::Resume(e) => {
+                    out.push(21);
+                    stack.push(EncodeWork::Expr(e));
+                }
+                FrontendExpr::Assume { pred, body } => {
+                    out.push(22);
+                    encode_constraint_pred(pred, strings, out);
+                    stack.push(EncodeWork::Expr(body));
+                }
+            },
+        }
+    }
+}
+
+struct BinaryCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinaryCursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, DiagnosticBag> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                "unexpected EOF while reading mcore-ir binary",
+            ));
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_bool(&mut self, field: &str) -> Result<bool, DiagnosticBag> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!("invalid boolean tag {other} for '{field}'"),
+            )),
+        }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], DiagnosticBag> {
+        if len > self.remaining() {
+            return Err(err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!(
+                    "unexpected EOF while reading {len} byte(s) (remaining {})",
+                    self.remaining()
+                ),
+            ));
+        }
+        let slice = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(slice)
+    }
+
+    fn read_uleb128(&mut self) -> Result<u64, DiagnosticBag> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let byte = self.read_u8()?;
+            if shift == 63 && byte > 1 {
+                return Err(err_bag(CODE_MALFORMED_PAYLOAD, "ULEB128 integer overflow"));
+            }
+            val |= u64::from(byte & 0x7f) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+        }
+        Err(err_bag(
+            CODE_MALFORMED_PAYLOAD,
+            "ULEB128 integer exceeded 10 bytes",
+        ))
+    }
+
+    fn read_usize(&mut self) -> Result<usize, DiagnosticBag> {
+        let v = self.read_uleb128()?;
+        usize::try_from(v).map_err(|_| {
+            err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!("integer {v} exceeds usize range"),
+            )
+        })
+    }
+
+    fn read_count(&mut self) -> Result<usize, DiagnosticBag> {
+        let n = self.read_usize()?;
+        if n > self.remaining() {
+            return Err(err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!(
+                    "mcore-ir count {n} exceeds remaining {} byte(s)",
+                    self.remaining()
+                ),
+            ));
+        }
+        Ok(n)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DiagnosticBag> {
+        let v = self.read_uleb128()?;
+        u32::try_from(v).map_err(|_| {
+            err_bag(
+                CODE_MALFORMED_PAYLOAD,
+                format!("integer {v} exceeds u32 range"),
+            )
+        })
+    }
+
+    fn read_str(&mut self, strings: &[String]) -> Result<String, DiagnosticBag> {
+        let id = self.read_usize()?;
+        strings.get(id).cloned().ok_or_else(|| {
+            err_bag(
+                CODE_INVALID_INDEX_OR_TAG,
+                format!(
+                    "out-of-bounds string table index {id} (len {})",
+                    strings.len()
+                ),
+            )
+        })
+    }
+
+    fn read_str_vec(&mut self, strings: &[String]) -> Result<Vec<String>, DiagnosticBag> {
+        let len = self.read_count()?;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_str(strings)?);
+        }
+        Ok(out)
+    }
+}
+
+enum DecodeFrame {
+    Let {
+        depth: usize,
+        name: String,
+        purity: Option<Purity>,
+        value: Option<FrontendExpr>,
+    },
+    LetThunk {
+        depth: usize,
+        name: String,
+        cycle_mode: CycleMode,
+        value: Option<FrontendExpr>,
+    },
+    Force,
+    Join {
+        depth: usize,
+        name: String,
+        params: Vec<String>,
+        body: Option<FrontendExpr>,
+    },
+    Jump {
+        depth: usize,
+        name: String,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    Prim {
+        depth: usize,
+        op: FrontendPrimOp,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    MakeCon {
+        depth: usize,
+        tag: u32,
+        ctor_name: String,
+        total: usize,
+        fields: Vec<FrontendExpr>,
+    },
+    CaseScrutinee {
+        depth: usize,
+        alts_count: usize,
+    },
+    CaseAltBody {
+        depth: usize,
+        scrutinee: Box<FrontendExpr>,
+        alts: Vec<FrontendAlt>,
+        remaining_alts_after: usize,
+        alt_tag: u32,
+        alt_ctor_name: String,
+        alt_bindings: Vec<String>,
+    },
+    CaseDefault {
+        scrutinee: Box<FrontendExpr>,
+        alts: Vec<FrontendAlt>,
+    },
+    If {
+        depth: usize,
+        cond: Option<FrontendExpr>,
+        then_br: Option<FrontendExpr>,
+    },
+    App {
+        depth: usize,
+        func: String,
+        is_tail: bool,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    BuiltinCall {
+        depth: usize,
+        name: String,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    Closure {
+        depth: usize,
+        func: String,
+        total: usize,
+        captures: Vec<FrontendExpr>,
+    },
+    CallClosureClosure {
+        depth: usize,
+        is_tail: bool,
+        args_count: usize,
+    },
+    CallClosureArgs {
+        depth: usize,
+        closure: Box<FrontendExpr>,
+        is_tail: bool,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    Perform {
+        depth: usize,
+        eff: Option<String>,
+        op: String,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
+    HandleBody {
+        depth: usize,
+        handlers_count: usize,
+    },
+    HandleHandlerBody {
+        depth: usize,
+        body: Box<FrontendExpr>,
+        handlers: Vec<FrontendHandler>,
+        remaining_handlers_after: usize,
+        op: String,
+        params: Vec<String>,
+        kind: HandlerKind,
+    },
+    HandleRetBody {
+        body: Box<FrontendExpr>,
+        handlers: Vec<FrontendHandler>,
+        ret_var: String,
+    },
+    Resume,
+    Assume {
+        pred: ConstraintPred,
+    },
+}
+
+fn decode_expr(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+) -> Result<FrontendExpr, DiagnosticBag> {
+    let mut frames: Vec<DecodeFrame> = Vec::new();
+    let mut next_depth = 1usize;
+
+    'outer: loop {
+        if next_depth > MCORE_MAX_EXPR_DEPTH {
+            return Err(err_bag(
+                CODE_DEPTH_EXCEEDED,
+                format!(
+                    "mcore-ir expression nesting depth {next_depth} exceeds limit {MCORE_MAX_EXPR_DEPTH}"
+                ),
+            ));
+        }
+
+        let tag = cursor.read_u8()?;
+        let mut completed: Option<FrontendExpr> = None;
+
+        match tag {
+            0 => completed = Some(FrontendExpr::Var(cursor.read_str(strings)?)),
+            1 => completed = Some(FrontendExpr::IntLit(zigzag_decode(cursor.read_uleb128()?))),
+            2 => completed = Some(FrontendExpr::BoolLit(cursor.read_bool("BoolLit")?)),
+            3 => completed = Some(FrontendExpr::StrLit(cursor.read_str(strings)?)),
+            4 => completed = Some(FrontendExpr::UnitLit),
+            5 => completed = Some(FrontendExpr::Erased),
+            6 => {
+                let name = cursor.read_str(strings)?;
+                let purity = if cursor.read_bool("Let.purity")? {
+                    Some(decode_purity(cursor.read_u8()?)?)
+                } else {
+                    None
+                };
+                frames.push(DecodeFrame::Let {
+                    depth: next_depth,
+                    name,
+                    purity,
+                    value: None,
+                });
+                next_depth += 1;
+            }
+            7 => {
+                let name = cursor.read_str(strings)?;
+                let cycle_mode = decode_cycle_mode(cursor.read_u8()?)?;
+                frames.push(DecodeFrame::LetThunk {
+                    depth: next_depth,
+                    name,
+                    cycle_mode,
+                    value: None,
+                });
+                next_depth += 1;
+            }
+            8 => {
+                frames.push(DecodeFrame::Force);
+                next_depth += 1;
+            }
+            9 => {
+                let name = cursor.read_str(strings)?;
+                let params = cursor.read_str_vec(strings)?;
+                frames.push(DecodeFrame::Join {
+                    depth: next_depth,
+                    name,
+                    params,
+                    body: None,
+                });
+                next_depth += 1;
+            }
+            10 => {
+                let name = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::Jump {
+                        name,
+                        args: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::Jump {
+                        depth: next_depth,
+                        name,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            11 => {
+                let op = decode_prim_op(cursor.read_u8()?)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::Prim {
+                        op,
+                        args: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::Prim {
+                        depth: next_depth,
+                        op,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            12 => {
+                let ctor_tag = cursor.read_u32()?;
+                let ctor_name = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::MakeCon {
+                        tag: ctor_tag,
+                        ctor_name,
+                        fields: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::MakeCon {
+                        depth: next_depth,
+                        tag: ctor_tag,
+                        ctor_name,
+                        total: count,
+                        fields: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            13 => {
+                let alts_count = cursor.read_count()?;
+                frames.push(DecodeFrame::CaseScrutinee {
+                    depth: next_depth,
+                    alts_count,
+                });
+                next_depth += 1;
+            }
+            14 => {
+                frames.push(DecodeFrame::If {
+                    depth: next_depth,
+                    cond: None,
+                    then_br: None,
+                });
+                next_depth += 1;
+            }
+            15 => {
+                let func = cursor.read_str(strings)?;
+                let is_tail = cursor.read_bool("App.is_tail")?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::App {
+                        func,
+                        args: Vec::new(),
+                        is_tail,
+                    });
+                } else {
+                    frames.push(DecodeFrame::App {
+                        depth: next_depth,
+                        func,
+                        is_tail,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            16 => {
+                let name = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::BuiltinCall {
+                        name,
+                        args: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::BuiltinCall {
+                        depth: next_depth,
+                        name,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            17 => {
+                let func = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::Closure {
+                        func,
+                        captures: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::Closure {
+                        depth: next_depth,
+                        func,
+                        total: count,
+                        captures: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            18 => {
+                let is_tail = cursor.read_bool("CallClosure.is_tail")?;
+                let args_count = cursor.read_count()?;
+                frames.push(DecodeFrame::CallClosureClosure {
+                    depth: next_depth,
+                    is_tail,
+                    args_count,
+                });
+                next_depth += 1;
+            }
+            19 => {
+                let eff = if cursor.read_bool("Perform.eff")? {
+                    Some(cursor.read_str(strings)?)
+                } else {
+                    None
+                };
+                let op = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::Perform {
+                        eff,
+                        op,
+                        args: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::Perform {
+                        depth: next_depth,
+                        eff,
+                        op,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
+            }
+            20 => {
+                let handlers_count = cursor.read_count()?;
+                frames.push(DecodeFrame::HandleBody {
+                    depth: next_depth,
+                    handlers_count,
+                });
+                next_depth += 1;
+            }
+            21 => {
+                frames.push(DecodeFrame::Resume);
+                next_depth += 1;
+            }
+            22 => {
+                let pred = decode_constraint_pred(cursor, strings)?;
+                frames.push(DecodeFrame::Assume { pred });
+                next_depth += 1;
+            }
+            other => {
+                return Err(err_bag(
+                    CODE_INVALID_INDEX_OR_TAG,
+                    format!("unknown FrontendExpr tag {other}"),
+                ));
+            }
+        }
+
+        let Some(mut expr) = completed else {
+            continue;
+        };
+
+        while let Some(frame) = frames.pop() {
+            match frame {
+                DecodeFrame::Let {
+                    depth,
+                    name,
+                    purity,
+                    value: None,
+                } => {
+                    frames.push(DecodeFrame::Let {
+                        depth,
+                        name,
+                        purity,
+                        value: Some(expr),
+                    });
+                    next_depth = depth + 1;
+                    continue 'outer;
+                }
+                DecodeFrame::Let {
+                    name,
+                    purity,
+                    value: Some(val),
+                    ..
+                } => {
+                    expr = FrontendExpr::Let {
+                        name,
+                        value: Box::new(val),
+                        body: Box::new(expr),
+                        purity,
+                    };
+                }
+                DecodeFrame::LetThunk {
+                    depth,
+                    name,
+                    cycle_mode,
+                    value: None,
+                } => {
+                    frames.push(DecodeFrame::LetThunk {
+                        depth,
+                        name,
+                        cycle_mode,
+                        value: Some(expr),
+                    });
+                    next_depth = depth + 1;
+                    continue 'outer;
+                }
+                DecodeFrame::LetThunk {
+                    name,
+                    cycle_mode,
+                    value: Some(val),
+                    ..
+                } => {
+                    expr = FrontendExpr::LetThunk {
+                        name,
+                        cycle_mode,
+                        value: Box::new(val),
+                        body: Box::new(expr),
+                    };
+                }
+                DecodeFrame::Force => {
+                    expr = FrontendExpr::Force(Box::new(expr));
+                }
+                DecodeFrame::Join {
+                    depth,
+                    name,
+                    params,
+                    body: None,
+                } => {
+                    frames.push(DecodeFrame::Join {
+                        depth,
+                        name,
+                        params,
+                        body: Some(expr),
+                    });
+                    next_depth = depth + 1;
+                    continue 'outer;
+                }
+                DecodeFrame::Join {
+                    name,
+                    params,
+                    body: Some(body),
+                    ..
+                } => {
+                    expr = FrontendExpr::Join {
+                        name,
+                        params,
+                        body: Box::new(body),
+                        cont: Box::new(expr),
+                    };
+                }
+                DecodeFrame::Jump {
+                    depth,
+                    name,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::Jump {
+                            depth,
+                            name,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Jump { name, args };
+                }
+                DecodeFrame::Prim {
+                    depth,
+                    op,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::Prim {
+                            depth,
+                            op,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Prim { op, args };
+                }
+                DecodeFrame::MakeCon {
+                    depth,
+                    tag,
+                    ctor_name,
+                    total,
+                    mut fields,
+                } => {
+                    fields.push(expr);
+                    if fields.len() < total {
+                        frames.push(DecodeFrame::MakeCon {
+                            depth,
+                            tag,
+                            ctor_name,
+                            total,
+                            fields,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::MakeCon {
+                        tag,
+                        ctor_name,
+                        fields,
+                    };
+                }
+                DecodeFrame::CaseScrutinee { depth, alts_count } => {
+                    let scrutinee = Box::new(expr);
+                    if alts_count > 0 {
+                        let alt_tag = cursor.read_u32()?;
+                        let alt_ctor_name = cursor.read_str(strings)?;
+                        let alt_bindings = cursor.read_str_vec(strings)?;
+                        frames.push(DecodeFrame::CaseAltBody {
+                            depth,
+                            scrutinee,
+                            alts: Vec::with_capacity(alts_count),
+                            remaining_alts_after: alts_count - 1,
+                            alt_tag,
+                            alt_ctor_name,
+                            alt_bindings,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    if cursor.read_bool("Case.default")? {
+                        frames.push(DecodeFrame::CaseDefault {
+                            scrutinee,
+                            alts: Vec::new(),
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Case {
+                        scrutinee,
+                        alts: Vec::new(),
+                        default: None,
+                    };
+                }
+                DecodeFrame::CaseAltBody {
+                    depth,
+                    scrutinee,
+                    mut alts,
+                    remaining_alts_after,
+                    alt_tag,
+                    alt_ctor_name,
+                    alt_bindings,
+                } => {
+                    alts.push(FrontendAlt {
+                        tag: alt_tag,
+                        ctor_name: alt_ctor_name,
+                        bindings: alt_bindings,
+                        body: expr,
+                    });
+                    if remaining_alts_after > 0 {
+                        let next_tag = cursor.read_u32()?;
+                        let next_ctor_name = cursor.read_str(strings)?;
+                        let next_bindings = cursor.read_str_vec(strings)?;
+                        frames.push(DecodeFrame::CaseAltBody {
+                            depth,
+                            scrutinee,
+                            alts,
+                            remaining_alts_after: remaining_alts_after - 1,
+                            alt_tag: next_tag,
+                            alt_ctor_name: next_ctor_name,
+                            alt_bindings: next_bindings,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    if cursor.read_bool("Case.default")? {
+                        frames.push(DecodeFrame::CaseDefault { scrutinee, alts });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Case {
+                        scrutinee,
+                        alts,
+                        default: None,
+                    };
+                }
+                DecodeFrame::CaseDefault { scrutinee, alts } => {
+                    expr = FrontendExpr::Case {
+                        scrutinee,
+                        alts,
+                        default: Some(Box::new(expr)),
+                    };
+                }
+                DecodeFrame::If {
+                    depth,
+                    cond: None,
+                    then_br: None,
+                } => {
+                    frames.push(DecodeFrame::If {
+                        depth,
+                        cond: Some(expr),
+                        then_br: None,
+                    });
+                    next_depth = depth + 1;
+                    continue 'outer;
+                }
+                DecodeFrame::If {
+                    depth,
+                    cond: Some(cond),
+                    then_br: None,
+                } => {
+                    frames.push(DecodeFrame::If {
+                        depth,
+                        cond: Some(cond),
+                        then_br: Some(expr),
+                    });
+                    next_depth = depth + 1;
+                    continue 'outer;
+                }
+                DecodeFrame::If {
+                    cond: Some(cond),
+                    then_br: Some(then_br),
+                    ..
+                } => {
+                    expr = FrontendExpr::If {
+                        cond: Box::new(cond),
+                        then_br: Box::new(then_br),
+                        else_br: Box::new(expr),
+                    };
+                }
+                DecodeFrame::If { cond: None, .. } => unreachable!(),
+                DecodeFrame::App {
+                    depth,
+                    func,
+                    is_tail,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::App {
+                            depth,
+                            func,
+                            is_tail,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::App {
+                        func,
+                        args,
+                        is_tail,
+                    };
+                }
+                DecodeFrame::BuiltinCall {
+                    depth,
+                    name,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::BuiltinCall {
+                            depth,
+                            name,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::BuiltinCall { name, args };
+                }
+                DecodeFrame::Closure {
+                    depth,
+                    func,
+                    total,
+                    mut captures,
+                } => {
+                    captures.push(expr);
+                    if captures.len() < total {
+                        frames.push(DecodeFrame::Closure {
+                            depth,
+                            func,
+                            total,
+                            captures,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Closure { func, captures };
+                }
+                DecodeFrame::CallClosureClosure {
+                    depth,
+                    is_tail,
+                    args_count,
+                } => {
+                    let closure = Box::new(expr);
+                    if args_count == 0 {
+                        expr = FrontendExpr::CallClosure {
+                            closure,
+                            args: Vec::new(),
+                            is_tail,
+                        };
+                    } else {
+                        frames.push(DecodeFrame::CallClosureArgs {
+                            depth,
+                            closure,
+                            is_tail,
+                            total: args_count,
+                            args: Vec::with_capacity(args_count),
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                }
+                DecodeFrame::CallClosureArgs {
+                    depth,
+                    closure,
+                    is_tail,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::CallClosureArgs {
+                            depth,
+                            closure,
+                            is_tail,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::CallClosure {
+                        closure,
+                        args,
+                        is_tail,
+                    };
+                }
+                DecodeFrame::Perform {
+                    depth,
+                    eff,
+                    op,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::Perform {
+                            depth,
+                            eff,
+                            op,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Perform { eff, op, args };
+                }
+                DecodeFrame::HandleBody {
+                    depth,
+                    handlers_count,
+                } => {
+                    let body = Box::new(expr);
+                    if handlers_count > 0 {
+                        let op = cursor.read_str(strings)?;
+                        let params = cursor.read_str_vec(strings)?;
+                        let kind = decode_handler_kind(cursor.read_u8()?)?;
+                        frames.push(DecodeFrame::HandleHandlerBody {
+                            depth,
+                            body,
+                            handlers: Vec::with_capacity(handlers_count),
+                            remaining_handlers_after: handlers_count - 1,
+                            op,
+                            params,
+                            kind,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    if cursor.read_bool("Handle.ret")? {
+                        let ret_var = cursor.read_str(strings)?;
+                        frames.push(DecodeFrame::HandleRetBody {
+                            body,
+                            handlers: Vec::new(),
+                            ret_var,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Handle {
+                        body,
+                        handlers: Vec::new(),
+                        ret: None,
+                    };
+                }
+                DecodeFrame::HandleHandlerBody {
+                    depth,
+                    body,
+                    mut handlers,
+                    remaining_handlers_after,
+                    op,
+                    params,
+                    kind,
+                } => {
+                    handlers.push(FrontendHandler {
+                        op,
+                        params,
+                        kind,
+                        body: expr,
+                    });
+                    if remaining_handlers_after > 0 {
+                        let next_op = cursor.read_str(strings)?;
+                        let next_params = cursor.read_str_vec(strings)?;
+                        let next_kind = decode_handler_kind(cursor.read_u8()?)?;
+                        frames.push(DecodeFrame::HandleHandlerBody {
+                            depth,
+                            body,
+                            handlers,
+                            remaining_handlers_after: remaining_handlers_after - 1,
+                            op: next_op,
+                            params: next_params,
+                            kind: next_kind,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    if cursor.read_bool("Handle.ret")? {
+                        let ret_var = cursor.read_str(strings)?;
+                        frames.push(DecodeFrame::HandleRetBody {
+                            body,
+                            handlers,
+                            ret_var,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::Handle {
+                        body,
+                        handlers,
+                        ret: None,
+                    };
+                }
+                DecodeFrame::HandleRetBody {
+                    body,
+                    handlers,
+                    ret_var,
+                } => {
+                    expr = FrontendExpr::Handle {
+                        body,
+                        handlers,
+                        ret: Some((ret_var, Box::new(expr))),
+                    };
+                }
+                DecodeFrame::Resume => {
+                    expr = FrontendExpr::Resume(Box::new(expr));
+                }
+                DecodeFrame::Assume { pred } => {
+                    expr = FrontendExpr::Assume {
+                        pred,
+                        body: Box::new(expr),
+                    };
+                }
+            }
+        }
+
+        return Ok(expr);
+    }
+}
