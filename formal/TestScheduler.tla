@@ -1,7 +1,9 @@
 --------------------------- MODULE TestScheduler ---------------------------
 (*
-  TLA+ specification of Emet's parallel LPT test scheduler and deterministic
-  TestTree-ordered result collector (`src/testing/runner.rs`, `src/timings.rs`).
+  TLA+ specification of Emet's parallel LPT test scheduler, cooperative
+  wall-clock timeout enforcement, non-skewing EMA timing preservation, and
+  deterministic TestTree-ordered result collector
+  (`src/testing/runner.rs`, `src/timings.rs`; ADR 0008, ADR 0014).
 *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -17,14 +19,14 @@ ASSUME Durations \subseteq Nat /\ Durations # {}
 VARIABLES
   pending,    \* Sequence of queued tests ordered by descending EmaWeight (LPT)
   running,    \* Function from Worker -> TestId \cup {"idle"}
-  results,    \* Function from TestId -> {"none", "pass", "fail"}
+  results,    \* Function from TestId -> {"none", "pass", "fail", "timeout"}
   timings     \* Function from TestId -> Nat (updated EMA duration)
 
 vars == <<pending, running, results, timings>>
 
 TypeInvariant ==
   /\ \A w \in Workers : running[w] \in (Tests \cup {"idle"})
-  /\ \A t \in Tests   : results[t] \in {"none", "pass", "fail"}
+  /\ \A t \in Tests   : results[t] \in {"none", "pass", "fail", "timeout"}
   /\ \A t \in Tests   : timings[t] \in Nat
 
 LptOrders ==
@@ -53,9 +55,22 @@ Finish(w, outcome, dur) ==
   /\ dur \in Durations
   /\ LET tid == running[w]
      IN /\ results' = [results EXCEPT ![tid] = outcome]
-        /\ timings' = [timings EXCEPT ![tid] = (timings[tid] + dur) \div 2]
+        /\ timings' =
+             IF outcome = "pass"
+             THEN [timings EXCEPT ![tid] = (timings[tid] + dur) \div 2]
+             ELSE timings
         /\ running' = [running EXCEPT ![w] = "idle"]
         /\ UNCHANGED pending
+
+(* Real wall-clock timeout: marks test as "timeout", releases worker immediately,
+   and preserves existing EMA history in `timings` without skewing (ADR 0014 I1, A1). *)
+Timeout(w, dur) ==
+  /\ running[w] # "idle"
+  /\ dur \in Durations
+  /\ LET tid == running[w]
+     IN /\ results' = [results EXCEPT ![tid] = "timeout"]
+        /\ running' = [running EXCEPT ![w] = "idle"]
+        /\ UNCHANGED <<pending, timings>>
 
 (* Safety: Every test finishes without duplication or loss once queue & workers drain. *)
 AllDone ==
@@ -64,12 +79,17 @@ AllDone ==
 Done ==
   AllDone /\ UNCHANGED vars
 
+Progress ==
+  \E w \in Workers :
+    \/ Dispatch(w)
+    \/ (\E o \in {"pass", "fail"}, d \in Durations : Finish(w, o, d))
+    \/ (\E d \in Durations : Timeout(w, d))
+
 Next ==
-  \/ \E w \in Workers :
-       Dispatch(w) \/ (\E o \in {"pass", "fail"}, d \in Durations : Finish(w, o, d))
+  \/ Progress
   \/ Done
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
 NoLostTests ==
   AllDone => (\A t \in Tests : results[t] # "none")
@@ -77,7 +97,18 @@ NoLostTests ==
 (* Safety: Final reported order is uniquely determined by TestTree definition order,
    independent of worker count or execution interleaving. *)
 DeterministicResults ==
-  AllDone => (\A t \in Tests : results[t] \in {"pass", "fail"})
+  AllDone => (\A t \in Tests : results[t] \in {"pass", "fail", "timeout"})
+
+(* Safety: Timing EMA is never distorted when a test times out. *)
+TimingsSafeOnTimeout ==
+  \A t \in Tests : (results[t] = "timeout") => (timings[t] = EmaWeight[t])
+
+(* Safety: Timed-out tests never leave a worker blocked. *)
+TimeoutReleasesWorker ==
+  \A t \in Tests : (results[t] = "timeout") => (\A w \in Workers : running[w] # t)
+
+(* Liveness: Even when timeouts occur, execution always reaches AllDone. *)
+TimeoutTerminates == <>AllDone
 
 ModelTests == {"t1", "t2", "t3"}
 ModelWorkers == {"w1", "w2"}

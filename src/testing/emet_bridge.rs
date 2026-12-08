@@ -19,7 +19,7 @@ use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::numeric::{BigInt, BigNat};
 use crate::runtime::RuntimeHostHandler;
 use crate::syntax::{Module, parse_module};
-use crate::testing::doc::{extract_doctests_from_source, format_doctest_failure};
+use crate::testing::doc::{extract_doctests_from_cst, format_doctest_failure, source_to_cst};
 use crate::testing::golden::{GoldenOptions, check_golden_bytes};
 use crate::testing::prop::{Gen, PropOutcome, Range, check_prop};
 use crate::testing::runner::{TestConfig, TestOutputFormat, TestReport, run_test_tree};
@@ -76,18 +76,19 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
     };
 
     if files.is_empty() {
+        let report = TestReport {
+            seed: effective_cfg.seed,
+            jobs: effective_cfg.jobs,
+            results: Vec::new(),
+        };
+        let stdout = if effective_cfg.format == TestOutputFormat::Json {
+            report.render(TestOutputFormat::Json)
+        } else {
+            "No tests found.\n".to_owned()
+        };
         return EmetTestRunOutcome {
-            report: Some(TestReport {
-                seed: effective_cfg.seed,
-                jobs: effective_cfg.jobs,
-                results: Vec::new(),
-            }),
-            stdout: if effective_cfg.format == TestOutputFormat::Json {
-                "{\"seed\":1,\"jobs\":1,\"passed\":0,\"failed\":0,\"skipped\":0,\"results\":[]}\n"
-                    .to_owned()
-            } else {
-                "No tests found.\n".to_owned()
-            },
+            report: Some(report),
+            stdout,
             stderr: String::new(),
             exit_code: 0,
         };
@@ -144,7 +145,8 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         }
 
         if doctests_enabled {
-            let doc_cases = extract_doctests_from_source(&display_path, &arc_src);
+            let cst = source_to_cst(&arc_src);
+            let doc_cases = extract_doctests_from_cst(&display_path, &arc_src, &cst);
             if !doc_cases.is_empty() {
                 let doc_trees: Vec<TestTree> = doc_cases
                     .into_iter()
@@ -763,7 +765,8 @@ fn lower_frozen_tree(
                     let Value::String(src) = content else {
                         return Err("[E08004] invalid virtual doctest payload".to_owned());
                     };
-                    let cases = extract_doctests_from_source(&path_owned, &src);
+                    let cst = source_to_cst(&src);
+                    let cases = extract_doctests_from_cst(&path_owned, &src, &cst);
                     let mut parse_bag = DiagnosticBag::new();
                     let parsed_mod = parse_module(&path_owned, &src, &mut parse_bag)
                         .map(Arc::new)

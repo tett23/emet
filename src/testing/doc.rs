@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::diagnostic::ByteRange;
-use crate::peg_json::{CstElementType, CstNode};
+use crate::peg_json::{CstElementType, CstNode, PegPos, PegRange};
 
 /// A single extracted interactive doctest block (`-- >>> ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,74 @@ struct CommentLine {
     start_offset: usize,
     end_offset: usize,
     body: String,
+}
+
+/// Builds a `peg-hs`-compatible [`CstNode`] containing `--` comment tokens with
+/// 1-based line/column positions and UTF-8 byte offsets.
+#[must_use]
+pub fn source_to_cst(source: &str) -> CstNode {
+    let comments = scan_comment_lines(source);
+    let children: Vec<CstNode> = comments
+        .into_iter()
+        .map(|c| {
+            let text = format!("--{}", c.body);
+            let char_len = text.chars().count();
+            CstNode {
+                node_type: CstElementType::Token,
+                kind: "Comment".to_owned(),
+                label: None,
+                range: PegRange {
+                    start: PegPos {
+                        offset: c.start_offset,
+                        line: c.line,
+                        column: c.column,
+                    },
+                    end: PegPos {
+                        offset: c.end_offset,
+                        line: c.line,
+                        column: c.column + char_len,
+                    },
+                },
+                children: Vec::new(),
+                text: Some(text),
+            }
+        })
+        .collect();
+
+    let (end_line, end_col) = end_line_col(source);
+    CstNode {
+        node_type: CstElementType::Rule,
+        kind: "Module".to_owned(),
+        label: None,
+        range: PegRange {
+            start: PegPos {
+                offset: 0,
+                line: 1,
+                column: 1,
+            },
+            end: PegPos {
+                offset: source.len(),
+                line: end_line,
+                column: end_col,
+            },
+        },
+        children,
+        text: None,
+    }
+}
+
+fn end_line_col(source: &str) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in source.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
 }
 
 /// Extracts `-- >>>` and `:{` / `:}` doctests directly from Emet source text,

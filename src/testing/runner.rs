@@ -5,10 +5,10 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::testing::golden::GoldenOptions;
@@ -505,50 +505,7 @@ fn worker_loop(
                 message: Some(reason),
             }
         } else {
-            let rng = TestRng::for_test(config.seed, &test.test_id);
-            let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
-            let ctx = TestContext {
-                test_id: test.test_id.clone(),
-                seed,
-                rng,
-                effect_class: test.effect_class,
-            };
-            let start = Instant::now();
-            let outcome_res = (test.body)(&ctx);
-            let duration_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            let timed_out = config
-                .timeout_ms
-                .is_some_and(|ms| duration_us > ms.saturating_mul(1000));
-            match outcome_res {
-                Ok(()) if !timed_out => TestCaseResult {
-                    tree_index: idx,
-                    test_id: test.test_id.clone(),
-                    outcome: TestOutcomeKind::Pass,
-                    duration_us,
-                    estimated_us: estimates[idx],
-                    message: None,
-                },
-                Ok(()) => TestCaseResult {
-                    tree_index: idx,
-                    test_id: test.test_id.clone(),
-                    outcome: TestOutcomeKind::Timeout,
-                    duration_us,
-                    estimated_us: estimates[idx],
-                    message: Some("test exceeded configured timeout".to_owned()),
-                },
-                Err(msg) => TestCaseResult {
-                    tree_index: idx,
-                    test_id: test.test_id.clone(),
-                    outcome: if timed_out {
-                        TestOutcomeKind::Timeout
-                    } else {
-                        TestOutcomeKind::Fail
-                    },
-                    duration_us,
-                    estimated_us: estimates[idx],
-                    message: Some(msg),
-                },
-            }
+            run_single_test(idx, test, estimates[idx], config)
         };
 
         // Release any `WithResource` scopes whose last test just finished.
@@ -604,6 +561,138 @@ fn pop_or_steal(worker_id: usize, queues: &mut [VecDeque<usize>]) -> Option<usiz
         .max_by_key(|(_, q)| q.len())
         .map(|(id, _)| id)?;
     queues[victim].pop_front()
+}
+
+fn run_single_test(
+    idx: usize,
+    test: &FlattenedTest,
+    estimated_us: u64,
+    config: &TestConfig,
+) -> TestCaseResult {
+    let rng = TestRng::for_test(config.seed, &test.test_id);
+    let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ctx = TestContext {
+        test_id: test.test_id.clone(),
+        seed,
+        rng,
+        effect_class: test.effect_class,
+        cancelled: Arc::clone(&cancelled),
+    };
+
+    let (outcome_res, duration_us, timed_out) = match config.timeout_ms {
+        None => {
+            let start = Instant::now();
+            let res = (test.body)(&ctx);
+            let dur = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            (res, dur, false)
+        }
+        Some(timeout_ms) => run_with_timeout(idx, &test.body, ctx, cancelled, timeout_ms),
+    };
+
+    match outcome_res {
+        Ok(()) if !timed_out => TestCaseResult {
+            tree_index: idx,
+            test_id: test.test_id.clone(),
+            outcome: TestOutcomeKind::Pass,
+            duration_us,
+            estimated_us,
+            message: None,
+        },
+        Ok(()) => TestCaseResult {
+            tree_index: idx,
+            test_id: test.test_id.clone(),
+            outcome: TestOutcomeKind::Timeout,
+            duration_us,
+            estimated_us,
+            message: Some("test exceeded configured timeout".to_owned()),
+        },
+        Err(msg) => TestCaseResult {
+            tree_index: idx,
+            test_id: test.test_id.clone(),
+            outcome: if timed_out {
+                TestOutcomeKind::Timeout
+            } else {
+                TestOutcomeKind::Fail
+            },
+            duration_us,
+            estimated_us,
+            message: Some(msg),
+        },
+    }
+}
+
+fn run_with_timeout(
+    idx: usize,
+    body: &crate::testing::tree::TestBodyFn,
+    ctx: TestContext,
+    cancelled: Arc<AtomicBool>,
+    timeout_ms: u64,
+) -> (Result<(), String>, u64, bool) {
+    let (tx, rx) = mpsc::sync_channel::<(Result<(), String>, u64)>(1);
+    let body_fn = Arc::clone(body);
+    let start = Instant::now();
+    let spawn_res = thread::Builder::new()
+        .name(format!("emet-test-exec-{idx}"))
+        .spawn(move || {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (body_fn)(&ctx)));
+            let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let res = match outcome {
+                Ok(r) => r,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("test panicked");
+                    Err(format!("test panicked: {msg}"))
+                }
+            };
+            let _ = tx.send((res, elapsed_us));
+        });
+
+    let child = match spawn_res {
+        Ok(h) => h,
+        Err(err) => {
+            let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            return (
+                Err(format!("failed to spawn test execution thread: {err}")),
+                elapsed_us,
+                false,
+            );
+        }
+    };
+
+    match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+        Ok((res, elapsed_us)) => {
+            let _ = child.join();
+            let over_limit = elapsed_us > timeout_ms.saturating_mul(1000);
+            (res, elapsed_us, over_limit)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancelled.store(true, Ordering::Release);
+            let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            // Detach hung worker thread so sibling tests and deterministic reporting proceed.
+            drop(child);
+            (
+                Err(format!(
+                    "test exceeded configured timeout ({timeout_ms} ms)"
+                )),
+                elapsed_us,
+                true,
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.join();
+            let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            (
+                Err("test execution thread disconnected unexpectedly".to_owned()),
+                elapsed_us,
+                false,
+            )
+        }
+    }
 }
 
 fn sort_lpt(indices: &mut [usize], suite: &FlattenedSuite, estimates: &[u64]) {

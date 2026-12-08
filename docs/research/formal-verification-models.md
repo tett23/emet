@@ -1,6 +1,6 @@
 # 形式検証対象モデルの境界と実装対応
 
-本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、および [ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーの安全性モデルを実装モジュールへ対応づける。
+本文書は、[ADR 0006](../adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](../adr/0008-integrated-testing-library-and-parallel-runner.md)、[ADR 0009](../adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0010](../adr/0010-linux-syscall-vdso-and-macos-trust.md)、[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)、および [ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md) に基づき、コンパイラの停止性証明モデル、パス封じ込めと深度ガス付きパーサ停止性モデル、インメモリ ELF64 vDSO と検査付き時刻演算モデル、定数時間暗号と正規 DER モデル、ならびに並列テストランナーと並列状態機械の安全性モデルを実装モジュールへ対応づける。
 
 ## コンパイラ停止性モデル（Lean 4）
 
@@ -33,8 +33,9 @@
 
 ## 並列実行安全性モデル（TLA+）
 
-並列テスト実行器と過去タイミング履歴更新の安全性は、[formal/TestScheduler.tla](../../formal/TestScheduler.tla) で定義する。
-この仕様は、[src/testing/runner.rs](../../src/testing/runner.rs) の LPT スケジューリングと決定論的出力整列、および [src/timings.rs](../../src/timings.rs) の EMA 更新式に対応する。
+並列テスト実行器と過去タイミング履歴更新およびタイムアウト終端の安全性は、[formal/TestScheduler.tla](../../formal/TestScheduler.tla) で定義する。
+並列状態機械の線形化探索と戻り値モデル照合の安全性は、[formal/TestTimeoutAndModel.tla](../../formal/TestTimeoutAndModel.tla) で定義する（[ADR 0014](../adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）。
+これらの仕様は、[src/testing/runner.rs](../../src/testing/runner.rs) の LPT スケジューリング、壁時計タイムアウト監視、および決定論的出力整列、[src/timings.rs](../../src/timings.rs) の EMA 更新規則、ならびに [src/testing/state_machine.rs](../../src/testing/state_machine.rs) の線形化検証に対応する。
 
 | TLA+ モデル要素 | Rust 実装シンボル | 検証する安全性 |
 | --- | --- | --- |
@@ -42,6 +43,11 @@
 | `NoLostTests` | `src/testing/runner.rs` の `run_test_tree` | 全テストの欠落および二重実行の防止 |
 | `DeterministicResults` | `src/testing/runner.rs` の結果整列 | スレッド数に依存しない `TestTree` 順出力 |
 | `Finish` の `timings'` | `src/timings.rs` の `TimingsStore` | 実行時間履歴の原子的な EMA 更新 |
+| `Timeout` と `TimeoutReleasesWorker` | `src/testing/runner.rs` の `run_with_timeout` | 期限超過時の即時 `Timeout` 確定とワーカー解放 |
+| `TimingsSafeOnTimeout` | `src/timings.rs` の `TimingsStore::record_outcome` | タイムアウトおよび失敗時に `ema_duration_us` を歪めない不変条件 |
+| `TimeoutTerminates` | `src/testing/runner.rs` の `execute_dag` | タイムアウト発生時も全テスト報告完了へ収束する活性条件 |
+| `TestTimeoutAndModel` の `ModelOutputMatches` | `src/testing/state_machine.rs` の `check_state_machine_parallel` | 並列実行で受理されたトレースがモデル期待出力と一致する不変条件 |
+| `TestTimeoutAndModel` の `OutputMismatchRejected` | `src/testing/state_machine.rs` の `has_valid_interleaving` | モデル期待値と異なる `Ok(wrong_val)` 出力を必ず拒否する安全性 |
 
 ## 定数時間暗号および正規 DER モデル（Lean 4）
 
@@ -70,7 +76,7 @@
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
-一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
+一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg)、[formal/TestTimeoutAndModel.cfg](../../formal/TestTimeoutAndModel.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
 ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean`、`lean formal/PathContainment.lean`、`lean formal/VdsoAndSyscall.lean`、および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。
