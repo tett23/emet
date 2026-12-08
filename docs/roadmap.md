@@ -9,7 +9,7 @@
 
 ## リリースの予定
 
-現在はリポジトリの立ち上げと v1 向けの仕様策定の段階であり、v1 および FFI 対応を含む v2 のリリース時期は未定である。
+現在は基礎仕様の実装を終えた段階であり、v1 および FFI 対応を含む v2 のリリース時期は未定である。
 これは今の時点の計画であり、今後の ADR と仕様策定の進展によって変わりうる。
 
 ## 扱う事項
@@ -19,17 +19,12 @@
 
 ### フロントエンドとパーサ
 
-- **`peg-hs` による AST と CST の JSON 取得**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：CST（具象構文木）と AST（抽象構文木）の取得には `peg-hs` を用いる。`peg-hs` は現在 rc7 のリリース準備中であり（`tett23/peg-hs ADR 0105`、`accepted-pending`）、リリース後はまず `peg-hs` が出力する AST JSON をフロントエンド入力として接続し、CST JSON は整形やエディタ支援へ順次活用する（`peg-hs` rc7 JSON デコーダ基盤は実装済み）。
-
-### コア言語、評価器、標準ライブラリ、および CLI
-
-- **木構造評価器と言語核の実装**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[仕様書](specifications.md) および採択済み ADR をもとに、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する（基本構文、`Nat <: Int <: Rat`、Maranget 網羅性検査、明示的 `lazy` と `where` メモ化、相互末尾再帰対応の木構造評価器、高階カインド、型クラス、GADTs、依存型、精製型、および `assume` の型システム、ならびに `<|e>` と `<E1 | e>` による Koka 風 Algebraic Effect と限定継続評価は実装済み）。
-- **`emet` CLI と `emet.toml` の実装**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：[emet CLI 仕様の提案](research/cli-specification-proposal.md) および採択済み ADR をもとに、`emet build`（`tett23/mimoid` が生成する `emetc` によるビルド）、`emet test`（バイナリタイミングログ＋人間可読および JSON 出力コマンド付きの並列実行）、`emet repl`、`emet lint`、`emet fmt`、および `emet lsp` を実装する（`emet.toml` とモジュール解決基盤、診断基盤、`emet explain`、および `emet test` は実装済み）。
+- **`peg-hs` rc7 CLI との外部プロセス接続**：CST（具象構文木）と AST（抽象構文木）のデコーダ基盤（`src/peg_json.rs`）は実装済みである。`tett23/peg-hs` rc7（`tett23/peg-hs ADR 0105`）の正式リリース後に外部 `peg-hs` CLI の自動起動を接続する。
 
 ### 形式検証（Lean 4 および TLA+）
 
-- **Lean によるコンパイラ停止性の証明**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）：コンパイラおよびその変換と最適化パスが、有限の入力に対して無限ループせず必ず停止することを Lean 4 で証明する。
-- **TLA+ または Lean 4 によるマルチスレッドでの動作保証の証明**（未実装、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）：コンパイラ、生成コード、およびランタイムにおけるマルチスレッド動作が、データ競合や非決定性を起こさず安全に振る舞うことを、TLA+ または Lean 4 のうち都合のよい手法で証明する。
+- **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
+- **TLA+ または Lean 4 によるマルチスレッド動作保証の完全証明**：並列テストスケジューラの TLA+ 仕様（`formal/TestScheduler.tla`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）をもとに、生成コードと並列ランタイム全体のデータ競合および決定性をモデル検査と証明で検証する。
 
 ## v2 で扱う事項（時期は未定）
 
@@ -38,5 +33,5 @@
 
 ## 未決事項
 
-- **`explain` 診断コードの先頭 2 桁割当**：`emet explain` の診断コードは `tett23/golem` とほぼ同じく `E` と 5 桁の数字を採る方針だが、先頭 2 桁のカテゴリ割当は言語と検査系の仕様がもう少し固まった段階で決める（[emet CLI 仕様の提案](research/cli-specification-proposal.md)）。
+- **`explain` 診断コードの先頭 2 桁割当**：`emet explain` の診断コードは `tett23/golem` とほぼ同じく `E` と 5 桁の数字を採る方針だが、先頭 2 桁のカテゴリ割当は言語と検査系の仕様がもうすこし固まった段階で決める（[emet CLI 仕様の提案](research/cli-specification-proposal.md)）。
 - **テスト自動分割パラメータとワークスティーリングの不変条件**：微小テストの結合閾値や、TLA+ または Lean 4 で検証するワークスティーリングおよび並列スケジューラの不変条件は、しばらくテストランナーの実装と運用を進めて挙動を確かめた後に決める（[標準テストライブラリの仕様調査](research/testing-library-specification.md)）。

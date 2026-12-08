@@ -1,7 +1,7 @@
 # emet 言語仕様書
 
 この仕様書は、Rust で実装する Haskell ライクな純粋関数型プログラミング言語 `emet` の言語核、型およびエフェクト体系、標準ライブラリ、標準テストライブラリ、ならびに `emet` CLI（Command Line Interface、コマンドラインインターフェース）の規範仕様を定める。
-現在 `emet` は設計仕様と基礎 ADR が採択された未実装の段階にあり、各節の規範判断は対応する `docs/adr/`（`Status: accepted-pending`）で定義し、未実装項目の実装順序と未決事項は [docs/roadmap.md](roadmap.md) で管理する。
+初期の言語核、型およびエフェクト体系、標準ライブラリ、標準テストライブラリ、ならびに `emet` CLI の各基礎 ADR（`docs/adr/`）はすべて採択および実装済み（`Status: accepted`）であり、今後の拡張計画と未決事項は [docs/roadmap.md](roadmap.md) で管理する。
 本仕様書と ADR の記述が食い違うときは ADR が正であり、どの節も対応する ADR から再構成できる粒度で記述する。
 
 ## 設計原則
@@ -106,7 +106,7 @@
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
-- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性は Lean 4 で証明し、コンパイラ、生成コード、およびランタイム（並列テストスケジューラを含む）のマルチスレッド動作保証は TLA+ または Lean 4 のうち適した手法で証明する計画である。
+- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）と、並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 
 ## 診断コードと CLI
 
@@ -163,6 +163,6 @@
 - [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`accepted`）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`accepted`）
 - [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`accepted`）
-- [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`accepted-pending`）
+- [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`accepted`）
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`accepted`）
 - [ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化](adr/0008-integrated-testing-library-and-parallel-runner.md)（`accepted`）

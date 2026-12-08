@@ -11,8 +11,8 @@ README.ja.md はその日本語訳である。
 
 ## 状態
 
-現在は初期の[言語仕様書](docs/specifications.md)と基礎 ADR（`docs/adr/` 配下、現在は採択済み未実装の `accepted-pending`）を採択し、言語処理系の実装を控えた段階である。
-実装計画と未決事項は [docs/roadmap.md](docs/roadmap.md) で管理し、既存リポジトリから抽出した調査資料と設計提案は `docs/research/` に置いている。
+初期の[言語仕様書](docs/specifications.md)と基礎 ADR（`docs/adr/` 配下、すべて `accepted`）を採択し、言語核、評価器、コンパイラ基盤、標準ライブラリ、テストランナー、および CLI の基礎実装を完了している。
+今後の計画と未決事項は [docs/roadmap.md](docs/roadmap.md) で管理し、既存リポジトリから抽出した調査資料と設計提案は `docs/research/` に置いている。
 
 - [tett23/golem における Emet 言語仕様の抽出](docs/research/golem-emet-specification.md)
 - [tett23/mimoid における Emet 拡張仕様とバックエンド要件の抽出](docs/research/mimoid-emet-extensions-and-backend.md)
@@ -21,8 +21,10 @@ README.ja.md はその日本語訳である。
 - [標準ライブラリの仕様調査（Haskell 準拠 API と Go 準拠の libc 非依存および OpenSSL 非依存基盤）](docs/research/standard-library-specification.md)
 - [標準テストライブラリの仕様調査（Haskell テストライブラリ群の統合と過去ログ最適化並列ランナー）](docs/research/testing-library-specification.md)
 
-CST と AST の取得には [tett23/peg-hs](https://github.com/tett23/peg-hs) を用いる予定であり、現在 rc7 のリリース準備中で、rc7 が JSON 出力に対応した後にまず AST JSON を入力として Rust 製の木構造評価器を実装し、最小のコードがコンパイルできるようになった段階からコンパイル基盤へ段階移行する計画である。
-また、コンパイラ停止性の証明には Lean 4 を、マルチスレッド動作保証の証明には TLA+ または Lean 4 を用いる計画をロードマップに加えている。
+- [形式検証対象モデルの境界と実装対応](docs/research/formal-verification-models.md)
+
+CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON デコーダに加え、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
+また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla`）を定義している。
 
 ## 概要
 
@@ -39,11 +41,11 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 - **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印上の明示的エフェクト行（`<|e>` や `<E1 | e>`）で表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
 - **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
 
-## 予定している CLI
+## CLI
 
-`emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、現段階では少なくとも次のサブコマンドを持つ予定である（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
+`emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
-- `emet build`：`tett23/mimoid` が生成した `emetc` を用いて `.emet` ソースをビルドする。
+- `emet build`：`mCore`、`mSSA`、および WebAssembly 生成基盤または `--emetc` ドライバを用いて `.emet` ソースをビルドする。
 - `emet test`：標準テスト、ゴールデンテスト、プロパティテスト、および `-- >>>` ドキュメントテストをバイナリ実行履歴最適化付きのマルチスレッドで実行し、`emet test timings` で人間可読形式および JSON 形式で確認できる。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
@@ -67,13 +69,13 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-CI は現在、[Docs ワークフロー](.github/workflows/docs.yml) だけを実装しており、Rust のビルドやテストを行わずに ADR と文書の検査だけを実行する。
-将来のビルド用ワークフローに向けて変更判定スクリプト（`scripts/ci/classify-changes.sh`）も用意しており、ルートの文書と標準の `docs/` 配下の文書だけを更新したときはビルドとテストを省略できる構成としている。
+CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、および `cargo test --locked --all-targets`）と [Docs ワークフロー](.github/workflows/docs.yml) を実行する。
+変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する構成としている。
 
-リポジトリのルートに Rust クレートの最小構成を用意しており、Cargo でプレースホルダのテストを実行できる。
+全テストスイートは次のコマンドで実行できる。
 
 ```sh
-cargo test --all-targets
+cargo test --locked --all-targets
 ```
 
 ## ライセンス

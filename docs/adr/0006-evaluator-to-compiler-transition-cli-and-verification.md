@@ -1,6 +1,6 @@
 # ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
