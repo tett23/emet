@@ -1,0 +1,3 @@
+#!/bin/sh
+# A commit that changes README.md also changes README.ja.md unless marked.
+exec sh "$(git rev-parse --show-toplevel)/scripts/check-translations.sh" staged "$1"

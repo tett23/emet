@@ -1,0 +1,9 @@
+[package]
+name = "emet"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A Haskell-like functional programming language implemented in Rust"
+repository = "https://github.com/tett23/emet"
+
+[dependencies]
