@@ -29,10 +29,22 @@
 | `DeterministicResults` | `src/testing/runner.rs` の結果整列 | スレッド数に依存しない `TestTree` 順出力 |
 | `Finish` の `timings'` | `src/timings.rs` の `TimingsStore` | 実行時間履歴の原子的な EMA 更新 |
 
+## 定数時間暗号および正規 DER モデル（Lean 4）
+
+暗号プリミティブの定数時間ビット論理および正規 DER 符号化の一意性は、[formal/CryptoConstTime.lean](../../formal/CryptoConstTime.lean) で定義する（[ADR 0012](../adr/0012-constant-time-crypto-and-kat-vectors.md)）。
+このモデルは、純粋 Rust 実装である [src/runtime/crypto.rs](../../src/runtime/crypto.rs) のビットマスク選択、ビットスライス AES S-box、マスク付き GHASH 乗算、および正規 DER 整数パーサに対応する。
+
+| Lean 4 モデル要素 | Rust 実装シンボル | 検証する性質 |
+| --- | --- | --- |
+| `Emet.Crypto.ctSelectWord` | `src/runtime/crypto.rs` の `U256::ct_select` | 条件分岐のないビットマスク選択の正当性 |
+| `Emet.Crypto.gf128StepMasked_eq_branch` | `src/runtime/crypto.rs` の `gf128_mul` | マスク演算と分岐仕様の代数等価性 |
+| `Emet.Crypto.aesSboxBitslice_eq_table` | `src/runtime/crypto.rs` の `aes_sbox_bitslice` | 全 256 入力に対する参照 S-box テーブルとの完全一致 |
+| `Emet.Crypto.canonicalDerUint_injective` | `src/runtime/crypto.rs` の `parse_der_uint` | 非負正規 DER 整数バイト列と数値の単射性 |
+
 ## CI と手元の検証境界
 
 CI の Rust ジョブは外部ツールチェーン（`lean` および `tlc`）に依存せず `cargo test` でこれらの対応関係を検査する。
 一方、[.github/workflows/formal.yml](../../.github/workflows/formal.yml) は [ADR 0015](../adr/0015-ci-formal-verification-and-nightly-issues.md) に基づき、[lean-toolchain](../../lean-toolchain)（`leanprover/lean4:v4.7.0`）および有界モデル設定（[formal/TestScheduler.cfg](../../formal/TestScheduler.cfg) 等）を用いて Lean 4 証明と TLA+ モデルを検証する。
 `pull_request` では [scripts/ci/classify-changes.sh](../../scripts/ci/classify-changes.sh) により `docs_only=true` の場合に実行を省略し、それ以外のプルリクエスト、夜間スケジュール（`0 18 * * *`）、および `workflow_dispatch` では `sorry` / `admit` 不在検査、全 `formal/*.lean` の型検査、および全 `formal/*.tla` の `tlc2.TLC` モデル検査を実行する。
 夜間スケジュール実行が失敗した場合は、既存の未解決 `formal-verification-failure` Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を自動起票する。
-ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean` によって証明の型検査を単独で実行できる。
+ローカル環境に Lean 4 が導入されている場合は、`lean formal/Termination.lean` および `lean formal/CryptoConstTime.lean` によって証明の型検査を単独で実行できる。

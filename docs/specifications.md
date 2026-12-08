@@ -106,7 +106,7 @@
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
-- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）と、並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
+- **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、および並列テストスケジューラの安全性仕様（`formal/TestScheduler.tla`）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
 夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
 
@@ -144,6 +144,7 @@
 ただし正格評価に合わせた設計とし、`Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では C の libc に一切依存せず直接システムコール（`Syscall6` 等）と vDSO を呼び出し、macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と async-signal-safe な `pipe` 通知を用いる。
 - **pure Rust ネットワーク、暗号、TLS、および X.509**：`/etc/hosts` と `/etc/resolv.conf` を直接読む DNS リゾルバ（UDP EDNS0 `1232` バイトと `Truncated` 時 TCP フォールバック）、pure Rust 暗号プリミティブ（`openssl` や FFI 非依存）、TLS 1.2 および TLS 1.3、ならびに SAN 検証（CN 無視）と循環および検証回数上限（`maxChainSignatureChecks = 100`）を備えた X.509 パス検証を Go の実装と適合テスト群を手本に実装する。
+  暗号プリミティブでは、ECDSA P-256 署名と演算の固定長定数時間化および RFC 6979 決定的ナンス生成、ビットスライスによる定数時間 AES-128、ビットマスクによる定数時間 GHASH、ならびに冗長先頭 `0x00` バイトを拒否する正規 DER 整数検証を実装し、外部既知ベクタと 4 GiB 超 SHA-256 境界で検証する（[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）。
 
 ## 標準テストライブラリと並列最適化ランナー
 
@@ -171,7 +172,7 @@
 - [ADR 0009: パス封じ込め強制、パーサ再帰深度上限、および境界形式検証](adr/0009-sandbox-path-containment-and-recursion-bounds.md)（`accepted-pending`）
 - [ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合](adr/0010-linux-syscall-vdso-and-macos-trust.md)（`accepted-pending`）
 - [ADR 0011: Go 準拠 DNS リゾルバの DoS およびスプーフィング対策と解決網羅テスト](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)（`accepted-pending`）
-- [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted-pending`）
+- [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted`）
 - [ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)（`accepted-pending`）
 - [ADR 0014: テストランナー実タイムアウトと状態機械検証強化、CI ツールチェーン固定、および並列形式仕様拡張](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)（`accepted-pending`）
 - [ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用](adr/0015-ci-formal-verification-and-nightly-issues.md)（`accepted`）
