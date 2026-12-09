@@ -13,5 +13,9 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 mimoid = { git = "https://github.com/tett23/mimoid.git", rev = "55a52b65ada9d6a71fe9c3d6fd1d3cb8d678d080", default-features = false }
 
+[features]
+default = []
+peghs = []
+
 [profile.test]
 opt-level = 3
