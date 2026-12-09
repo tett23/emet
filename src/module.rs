@@ -9,13 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
 };
-use crate::manifest::{EmetManifest, find_manifest_root};
+use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+use crate::vfs::{OsSourceProvider, SourceProvider};
 
 const CODE_CYCLIC_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03001");
 const CODE_VISIBILITY_VIOLATION: DiagnosticCode = DiagnosticCode::from_static("E03002");
@@ -30,6 +30,8 @@ pub enum PackageOrigin {
     Current,
     /// Built-in standard library (`std::...`).
     Std,
+    /// Host-registered module (`HostModuleSpec`, ADR 0024).
+    Host,
     /// Declared external dependency package (`<dep>::...`).
     Dependency(String),
 }
@@ -94,6 +96,17 @@ impl ModuleId {
         segments: &[String],
         declared_deps: &BTreeSet<String>,
     ) -> Option<Self> {
+        self.resolve_import_with_host(segments, declared_deps, &BTreeSet::new())
+    }
+
+    /// Resolves a `::`-delimited import path relative to `self`, `declared_deps`, and `host_modules`.
+    #[must_use]
+    pub fn resolve_import_with_host(
+        &self,
+        segments: &[String],
+        declared_deps: &BTreeSet<String>,
+        host_modules: &BTreeSet<String>,
+    ) -> Option<Self> {
         let (first, rest) = segments.split_first()?;
         match first.as_str() {
             "package" => Some(Self::new(self.package.clone(), rest.to_vec())),
@@ -117,6 +130,9 @@ impl ModuleId {
                 PackageOrigin::Dependency(other.to_owned()),
                 rest.to_vec(),
             )),
+            _ if host_modules.contains(&segments.join("::")) => {
+                Some(Self::new(PackageOrigin::Host, segments.to_vec()))
+            }
             _ => {
                 let mut segs = self.segments.clone();
                 segs.extend(segments.iter().cloned());
@@ -128,9 +144,13 @@ impl ModuleId {
 
 impl fmt::Display for ModuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.package == PackageOrigin::Host && !self.segments.is_empty() {
+            return f.write_str(&self.segments.join("::"));
+        }
         let root_name = match &self.package {
             PackageOrigin::Current => "package",
             PackageOrigin::Std => "std",
+            PackageOrigin::Host => "host",
             PackageOrigin::Dependency(name) => name.as_str(),
         };
         f.write_str(root_name)?;
@@ -634,7 +654,16 @@ impl Default for ProjectResolution {
 /// cycles (`E03001`), and verifies `pub` visibility rules (`E03002`).
 #[must_use]
 pub fn resolve_project_from_dir(start_dir: &Path) -> ProjectResolution {
-    resolve_project_from_dir_with_overlay(start_dir, &BTreeMap::new())
+    resolve_project_with_provider(start_dir, &OsSourceProvider::new())
+}
+
+/// Resolves an Emet package starting from any directory via a [`SourceProvider`].
+#[must_use]
+pub fn resolve_project_with_provider(
+    start_dir: &Path,
+    provider: &dyn SourceProvider,
+) -> ProjectResolution {
+    resolve_project_with_provider_and_overlay(start_dir, &BTreeMap::new(), provider)
 }
 
 /// Resolves an Emet package merging unsaved/dirty `overlay` file contents over disk files.
@@ -643,9 +672,30 @@ pub fn resolve_project_from_dir_with_overlay(
     start_dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
 ) -> ProjectResolution {
+    resolve_project_with_provider_and_overlay(start_dir, overlay, &OsSourceProvider::new())
+}
+
+/// Resolves an Emet package merging `overlay` file contents via a [`SourceProvider`].
+#[must_use]
+pub fn resolve_project_with_provider_and_overlay(
+    start_dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+) -> ProjectResolution {
+    resolve_project_with_provider_overlay_and_host(start_dir, overlay, provider, &BTreeSet::new())
+}
+
+/// Resolves an Emet package with `overlay`, [`SourceProvider`], and host-registered modules.
+#[must_use]
+pub fn resolve_project_with_provider_overlay_and_host(
+    start_dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &BTreeSet<String>,
+) -> ProjectResolution {
     let mut res = ProjectResolution::default();
 
-    let manifest_root = match find_manifest_root(start_dir) {
+    let manifest_root = match find_manifest_root_with_provider(start_dir, provider) {
         Ok(root) => root,
         Err(bag) => {
             res.diagnostics.extend_bag(bag);
@@ -654,7 +704,7 @@ pub fn resolve_project_from_dir_with_overlay(
     };
     res.manifest_root = Some(manifest_root.clone());
 
-    let manifest = match EmetManifest::load_from_dir(&manifest_root) {
+    let manifest = match EmetManifest::load_with_provider(&manifest_root, provider) {
         Ok(m) => m,
         Err(bag) => {
             res.diagnostics.extend_bag(bag);
@@ -663,7 +713,7 @@ pub fn resolve_project_from_dir_with_overlay(
     };
     res.manifest = manifest.clone();
 
-    let mut loader = ProjectLoader::new(manifest_root, manifest, overlay);
+    let mut loader = ProjectLoader::new(manifest_root, manifest, overlay, provider, host_modules);
     loader.resolve(&mut res);
     res
 }
@@ -694,7 +744,9 @@ struct ResolvedCtor {
     fields: BTreeMap<String, (FieldDecl, ResolvedVisibility)>,
 }
 
-struct ProjectLoader {
+struct ProjectLoader<'a> {
+    provider: &'a dyn SourceProvider,
+    host_modules: &'a BTreeSet<String>,
     packages: BTreeMap<PackageOrigin, PackageData>,
     overlay: BTreeMap<PathBuf, String>,
     bag: DiagnosticBag,
@@ -706,15 +758,17 @@ struct ProjectLoader {
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
-impl ProjectLoader {
+impl<'a> ProjectLoader<'a> {
     fn new(
         root_dir: PathBuf,
         root_manifest: EmetManifest,
         raw_overlay: &BTreeMap<PathBuf, String>,
+        provider: &'a dyn SourceProvider,
+        host_modules: &'a BTreeSet<String>,
     ) -> Self {
         let mut packages = BTreeMap::new();
         let mut bag = DiagnosticBag::new();
-        let entry_file = match root_manifest.resolve_entry_file(&root_dir) {
+        let entry_file = match root_manifest.resolve_entry_file_with_provider(&root_dir, provider) {
             Ok(p) => Some(p),
             Err(err_bag) => {
                 bag.extend_bag(err_bag);
@@ -743,10 +797,15 @@ impl ProjectLoader {
 
         let mut overlay = BTreeMap::new();
         for (p, text) in raw_overlay {
-            overlay.insert(normalize_overlay_path(p), text.clone());
+            overlay.insert(
+                normalize_overlay_path_with_provider(p, provider),
+                text.clone(),
+            );
         }
 
         Self {
+            provider,
+            host_modules,
             packages,
             overlay,
             bag,
@@ -798,21 +857,25 @@ impl ProjectLoader {
                 continue;
             };
             let dep_dir_raw = root_dir.join(&rel_path);
-            let dep_dir = fs::canonicalize(&dep_dir_raw).unwrap_or(dep_dir_raw);
-            let dep_manifest = match EmetManifest::load_from_dir(&dep_dir) {
+            let dep_dir = self
+                .provider
+                .canonicalize(&dep_dir_raw)
+                .unwrap_or(dep_dir_raw);
+            let dep_manifest = match EmetManifest::load_with_provider(&dep_dir, self.provider) {
                 Ok(m) => m,
                 Err(err_bag) => {
                     self.bag.extend_bag(err_bag);
                     continue;
                 }
             };
-            let entry_file = match dep_manifest.resolve_entry_file(&dep_dir) {
-                Ok(p) => p,
-                Err(err_bag) => {
-                    self.bag.extend_bag(err_bag);
-                    continue;
-                }
-            };
+            let entry_file =
+                match dep_manifest.resolve_entry_file_with_provider(&dep_dir, self.provider) {
+                    Ok(p) => p,
+                    Err(err_bag) => {
+                        self.bag.extend_bag(err_bag);
+                        continue;
+                    }
+                };
             let src_dir = entry_file.parent().unwrap_or(&dep_dir).to_path_buf();
             let origin = PackageOrigin::Dependency(dep_name.clone());
             self.packages.insert(
@@ -866,23 +929,23 @@ impl ProjectLoader {
         // (e.g. `src/`) rather than the package root itself.
         if src_dir != root_dir {
             let mut found_files = Vec::new();
-            collect_emet_files(&src_dir, &mut found_files);
-            let canon_src = normalize_overlay_path(&src_dir);
-            let canon_entry = normalize_overlay_path(&entry_file);
+            collect_emet_files_with_provider(&src_dir, self.provider, &mut found_files);
+            let canon_src = normalize_overlay_path_with_provider(&src_dir, self.provider);
+            let canon_entry = normalize_overlay_path_with_provider(&entry_file, self.provider);
             for overlay_path in self.overlay.keys() {
                 if overlay_path.starts_with(&canon_src)
                     && overlay_path.extension().and_then(|s| s.to_str()) == Some("emet")
                     && overlay_path != &canon_entry
-                    && !found_files
-                        .iter()
-                        .any(|f| normalize_overlay_path(f) == *overlay_path)
+                    && !found_files.iter().any(|f| {
+                        normalize_overlay_path_with_provider(f, self.provider) == *overlay_path
+                    })
                 {
                     found_files.push(overlay_path.clone());
                 }
             }
             found_files.sort();
             for file in found_files {
-                if normalize_overlay_path(&file) == canon_entry {
+                if normalize_overlay_path_with_provider(&file, self.provider) == canon_entry {
                     continue;
                 }
                 let base_src = if file.starts_with(&canon_src) {
@@ -911,24 +974,27 @@ impl ProjectLoader {
     }
 
     fn path_available(&self, path: &Path) -> bool {
-        path.is_file() || self.overlay.contains_key(&normalize_overlay_path(path))
+        self.provider.is_file(path)
+            || self
+                .overlay
+                .contains_key(&normalize_overlay_path_with_provider(path, self.provider))
     }
 
     fn load_module_file(&mut self, origin: &PackageOrigin, id: ModuleId, path: &Path) {
         let Some(pkg) = self.packages.get(origin) else {
             return;
         };
-        let norm_path = normalize_overlay_path(path);
+        let norm_path = normalize_overlay_path_with_provider(path, self.provider);
         let rel_base = if path.starts_with(&pkg.root_dir) {
             pkg.root_dir.clone()
         } else {
-            normalize_overlay_path(&pkg.root_dir)
+            normalize_overlay_path_with_provider(&pkg.root_dir, self.provider)
         };
         let rel_path = display_relative_path(&rel_base, path, &pkg.diag_prefix);
         let source = if let Some(dirty) = self.overlay.get(&norm_path) {
             dirty.clone()
         } else {
-            match fs::read_to_string(path) {
+            match self.provider.read_file(path) {
                 Ok(text) => text,
                 Err(err) => {
                     self.bag.push(Diagnostic::error(
@@ -1077,6 +1143,11 @@ impl ProjectLoader {
                     // Version-only dependency not materialized on disk: treat declared dependency as external node.
                     self.graph.add_module(dep_id.clone());
                     return Ok(dep_id);
+                }
+                if self.host_modules.contains(&path.segments.join("::")) {
+                    let host_id = ModuleId::new(PackageOrigin::Host, path.segments.clone());
+                    self.graph.add_module(host_id.clone());
+                    return Ok(host_id);
                 }
                 // Bare relative path: submodule of current module.
                 let mut segs = current_mod.segments.clone();
@@ -1645,12 +1716,15 @@ impl ProjectLoader {
     }
 }
 
-pub(crate) fn normalize_overlay_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
+pub(crate) fn normalize_overlay_path_with_provider(
+    path: &Path,
+    provider: &dyn SourceProvider,
+) -> PathBuf {
+    if let Ok(canon) = provider.canonicalize(path) {
         return canon;
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && let Ok(canon_parent) = provider.canonicalize(parent)
     {
         return canon_parent.join(name);
     }
@@ -1667,22 +1741,22 @@ fn display_relative_path(root: &Path, full: &Path, prefix: &str) -> String {
     format!("{prefix}{normalized}")
 }
 
-fn collect_emet_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn collect_emet_files_with_provider(
+    dir: &Path,
+    provider: &dyn SourceProvider,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(mut names) = provider.read_dir_names(dir) else {
         return;
     };
-    let mut sorted = Vec::new();
-    for entry in entries.flatten() {
-        sorted.push(entry.path());
-    }
-    sorted.sort();
-    for path in sorted {
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    names.sort();
+    for name in names {
         if name.starts_with('.') || name == "target" {
             continue;
         }
-        if path.is_dir() {
-            collect_emet_files(&path, out);
+        let path = dir.join(&name);
+        if provider.is_dir(&path) {
+            collect_emet_files_with_provider(&path, provider, out);
         } else if path.extension().and_then(|s| s.to_str()) == Some("emet") {
             out.push(path);
         }

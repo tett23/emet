@@ -572,6 +572,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "safePos :: Int -> Int\nsafePos n = assume (n > 0) in n",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E04107"),
+        title: "Return value spread limit exceeded",
+        cause: "Unfolded return value node and string spread exceeded the configured max_return_spread limit",
+        explanation: "Evaluation halted because the returned value's unfolded node count and string byte length exceeded `EvalConfig::max_return_spread`, preventing exponential DAG expansion.",
+        example: "Reduce the output size or slice the returned list before returning to the host.",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E07100"),
         title: "Unreachable pattern branch",
         cause: "A case branch or equation can never match because earlier branches subsume it or GADT constraints conflict",

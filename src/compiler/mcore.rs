@@ -1837,6 +1837,28 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
     }
 }
 
+fn extract_field_chain<'a>(
+    target: &'a Expr,
+    last_field: &'a str,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut segs = vec![last_field];
+    let mut cur = target;
+    while let Expr::FieldAccess {
+        target: inner,
+        field,
+    } = cur
+    {
+        segs.push(field.as_str());
+        cur = &inner.node;
+    }
+    if let Expr::Var(root) = cur {
+        segs.reverse();
+        Some((root.as_str(), segs))
+    } else {
+        None
+    }
+}
+
 fn resolve_qualified_symbol(segs: &[String], scope: &FnLowerScope) -> String {
     if segs.len() >= 2 {
         let mod_part = segs[..segs.len() - 1].join("::");
@@ -2066,10 +2088,36 @@ fn lower_expr(
                 fields: lowered_fields,
             })
         }
-        Expr::FieldAccess { target, field } => Ok(CoreExpr::FieldGet {
-            target: Box::new(lower_expr(ctx, &target.node, scope, false, bag)?),
-            field: field.clone(),
-        }),
+        Expr::FieldAccess { target, field } => {
+            if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, field)
+                && !scope.var_types.contains_key(root_var)
+                && !scope.where_fns.contains_key(root_var)
+            {
+                let (mod_key, sym) = match rest_segs.split_last() {
+                    Some((last, prefix)) => {
+                        let key = if prefix.is_empty() {
+                            root_var.to_owned()
+                        } else {
+                            format!("{root_var}::{}", prefix.join("::"))
+                        };
+                        (key, (*last).to_owned())
+                    }
+                    None => (root_var.to_owned(), field.clone()),
+                };
+                if let Some(mod_id) = scope.qualified_aliases.get(&mod_key).or_else(|| {
+                    rest_segs
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|idx| scope.qualified_aliases.get(rest_segs[idx]))
+                }) {
+                    return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
+                }
+            }
+            Ok(CoreExpr::FieldGet {
+                target: Box::new(lower_expr(ctx, &target.node, scope, false, bag)?),
+                field: field.clone(),
+            })
+        }
         Expr::Neg(inner) => {
             // Fold literal `-N` directly into Int/Rat literal when possible.
             match &inner.node {

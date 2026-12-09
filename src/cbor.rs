@@ -284,6 +284,95 @@ impl<'a> CborDecoder<'a> {
     }
 }
 
+/// Encodes a [`JsonValue`] using RFC 8949 Section 4.1 preferred-serialization CBOR.
+pub fn encode_cbor(value: &JsonValue) -> Result<Vec<u8>, CborError> {
+    encode_cbor_with_depth(value, DEFAULT_MAX_CBOR_DEPTH)
+}
+
+/// Encodes a [`JsonValue`] as RFC 8949 CBOR enforcing nesting limit `max_depth`.
+pub fn encode_cbor_with_depth(value: &JsonValue, max_depth: usize) -> Result<Vec<u8>, CborError> {
+    let mut out = Vec::new();
+    encode_item(value, 0, max_depth, &mut out)?;
+    Ok(out)
+}
+
+fn encode_uint_header(major: u8, val: u64, out: &mut Vec<u8>) {
+    let prefix = major << 5;
+    if val <= 23 {
+        out.push(prefix | (val as u8));
+    } else if val <= u64::from(u8::MAX) {
+        out.push(prefix | 24);
+        out.push(val as u8);
+    } else if val <= u64::from(u16::MAX) {
+        out.push(prefix | 25);
+        out.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= u64::from(u32::MAX) {
+        out.push(prefix | 26);
+        out.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        out.push(prefix | 27);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn encode_text(text: &str, out: &mut Vec<u8>) {
+    encode_uint_header(3, text.len() as u64, out);
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn encode_item(
+    value: &JsonValue,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), CborError> {
+    match value {
+        JsonValue::Null => out.push(0xf6),
+        JsonValue::Bool(false) => out.push(0xf4),
+        JsonValue::Bool(true) => out.push(0xf5),
+        JsonValue::Number(raw) => {
+            if let Ok(u) = raw.parse::<u64>() {
+                encode_uint_header(0, u, out);
+            } else if let Ok(i) = raw.parse::<i64>() {
+                // `i` is negative since `u64` failed above.
+                let n = (-1_i128 - i128::from(i)) as u64;
+                encode_uint_header(1, n, out);
+            } else {
+                encode_text(raw, out);
+            }
+        }
+        JsonValue::String(s) => encode_text(s, out),
+        JsonValue::Array(items) => {
+            let next_depth = depth + 1;
+            if next_depth > max_depth {
+                return Err(CborError {
+                    offset: out.len(),
+                    message: format!("CBOR nesting depth exceeds maximum of {max_depth}"),
+                });
+            }
+            encode_uint_header(4, items.len() as u64, out);
+            for item in items {
+                encode_item(item, next_depth, max_depth, out)?;
+            }
+        }
+        JsonValue::Object(entries) => {
+            let next_depth = depth + 1;
+            if next_depth > max_depth {
+                return Err(CborError {
+                    offset: out.len(),
+                    message: format!("CBOR nesting depth exceeds maximum of {max_depth}"),
+                });
+            }
+            encode_uint_header(5, entries.len() as u64, out);
+            for (k, v) in entries {
+                encode_text(k, out);
+                encode_item(v, next_depth, max_depth, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +387,7 @@ mod tests {
                 JsonValue::Array(vec![JsonValue::Number("1".to_owned()), JsonValue::Null])
             )])
         );
+        let encoded = encode_cbor(&val).expect("encode doctest cbor");
+        assert_eq!(encoded, b"\xa1\x61\x61\x82\x01\xf6");
     }
 }

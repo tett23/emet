@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::check::{check_module, check_project_dir};
+use crate::check::check_module;
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
     format_diagnostics,
@@ -21,9 +21,11 @@ use crate::diagnostic::{
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, Value};
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::module::{
-    ImportItems, ModuleId, PackageOrigin, ProjectResolution, resolve_project_from_dir,
+    ImportItems, ModuleId, PackageOrigin, ProjectResolution, resolve_project_with_provider,
 };
 use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
+use crate::typesys::check_project_with_provider;
+use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
     CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput, dump_mcore,
@@ -693,23 +695,29 @@ fn build_single_file_mcore_ir(
 fn lower_package_to_mcore_with_sources(
     project_root: &Path,
 ) -> Result<(LoweredPackage, SourceMap), (DiagnosticBag, SourceMap)> {
-    let res = resolve_project_from_dir(project_root);
+    lower_package_to_mcore_with_provider(project_root, &OsSourceProvider::new())
+}
+
+pub(crate) fn lower_package_to_mcore_with_provider(
+    project_root: &Path,
+    provider: &dyn SourceProvider,
+) -> Result<(LoweredPackage, SourceMap), (DiagnosticBag, SourceMap)> {
+    let res = resolve_project_with_provider(project_root, provider);
     if res.diagnostics.has_errors(false) || res.topological_order.is_none() {
         return Err((res.diagnostics, res.sources));
     }
 
-    let check_bag = check_project_dir(project_root);
+    let check_bag = check_project_with_provider(project_root, provider);
     if check_bag.has_errors(false) {
         return Err((check_bag, res.sources));
     }
 
     let order = res.topological_order.as_deref().unwrap_or(&[]);
     let mut parsed_modules: BTreeMap<ModuleId, Module> = BTreeMap::new();
-    let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
     let mut parse_bag = DiagnosticBag::new();
 
     for mod_id in order {
-        if mod_id.package == PackageOrigin::Std {
+        if matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host) {
             continue;
         }
         let Some(file_label) = res.module_files.get(mod_id) else {
@@ -719,6 +727,26 @@ fn lower_package_to_mcore_with_sources(
             continue;
         };
         if let Some(m) = parse_module(file_label, src, &mut parse_bag) {
+            parsed_modules.insert(mod_id.clone(), m);
+        }
+    }
+    if parse_bag.has_errors(false) {
+        return Err((parse_bag, res.sources));
+    }
+
+    let lowered = lower_parsed_modules_with_res(&res, &parsed_modules)
+        .map_err(|err_bag| (err_bag, res.sources.clone()))?;
+    Ok((lowered, res.sources))
+}
+
+pub(crate) fn lower_parsed_modules_with_res(
+    res: &ProjectResolution,
+    parsed_modules: &BTreeMap<ModuleId, Module>,
+) -> Result<LoweredPackage, DiagnosticBag> {
+    let order = res.topological_order.as_deref().unwrap_or(&[]);
+    let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
+    for mod_id in order {
+        if let Some(m) = parsed_modules.get(mod_id) {
             let mut pub_names = BTreeSet::new();
             for decl in &m.decls {
                 if let Decl::TypeSig { vis, name, .. } = &decl.node
@@ -728,11 +756,7 @@ fn lower_package_to_mcore_with_sources(
                 }
             }
             pub_fn_names.insert(mod_id.clone(), pub_names);
-            parsed_modules.insert(mod_id.clone(), m);
         }
-    }
-    if parse_bag.has_errors(false) {
-        return Err((parse_bag, res.sources));
     }
 
     let mut inputs: Vec<PackageModuleInput<'_>> = Vec::new();
@@ -742,7 +766,7 @@ fn lower_package_to_mcore_with_sources(
         };
         let is_entry = *mod_id == res.entry_module;
         let (imported_symbols, qualified_aliases) =
-            collect_module_import_bindings(mod_id, &res, &pub_fn_names);
+            collect_module_import_bindings(mod_id, res, &pub_fn_names);
         inputs.push(PackageModuleInput {
             module_id: mod_id.to_string(),
             is_entry,
@@ -752,9 +776,20 @@ fn lower_package_to_mcore_with_sources(
         });
     }
 
-    let lowered =
-        lower_modules_to_mcore(&inputs).map_err(|err_bag| (err_bag, res.sources.clone()))?;
-    Ok((lowered, res.sources))
+    lower_modules_to_mcore(&inputs)
+}
+
+pub(crate) fn emit_mcore_ir_from_project_modules(
+    res: &ProjectResolution,
+    parsed_modules: &BTreeMap<ModuleId, Module>,
+    optimize: bool,
+) -> Result<Vec<u8>, DiagnosticBag> {
+    let lowered = lower_parsed_modules_with_res(res, parsed_modules)?;
+    let cfg = BuildConfig {
+        optimize,
+        ..BuildConfig::default()
+    };
+    emit_mcore_ir_from_lowered(lowered, &cfg).map(|a| a.binary)
 }
 
 fn build_package_wasm(
@@ -773,6 +808,20 @@ fn build_package_wasm(
         let _ = stderr.write_all(rendered.as_bytes());
         1
     })
+}
+
+pub(crate) fn emit_package_mcore_ir_with_provider(
+    project_root: &Path,
+    provider: &dyn SourceProvider,
+    optimize: bool,
+) -> Result<Vec<u8>, DiagnosticBag> {
+    let (lowered, _) =
+        lower_package_to_mcore_with_provider(project_root, provider).map_err(|(bag, _)| bag)?;
+    let cfg = BuildConfig {
+        optimize,
+        ..BuildConfig::default()
+    };
+    emit_mcore_ir_from_lowered(lowered, &cfg).map(|a| a.binary)
 }
 
 fn build_package_mcore_ir(
@@ -808,7 +857,7 @@ fn collect_module_import_bindings(
         let Some(dep_id) = resolve_import_target_id(mod_id, &imp.path.segments, res) else {
             continue;
         };
-        if dep_id.package == PackageOrigin::Std {
+        if matches!(dep_id.package, PackageOrigin::Std | PackageOrigin::Host) {
             continue;
         }
         let dep_is_entry = dep_id == res.entry_module;

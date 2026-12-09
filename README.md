@@ -54,6 +54,10 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 - `emet explain`: lists diagnostic codes or prints detailed explanations for given codes.
 - `emet help`: prints command and subcommand help.
 
+## Embedding Library & C ABI
+
+`emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with zero external crate dependencies, exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `Value::HostOpaque`, spread limits, and pure IDE queries) and a CBOR-based C ABI for host runtimes.
+
 ## Development
 
 Install [adr-guard](https://github.com/tett23/adr-guard) v0.13.1 or later, and enable the git hooks in each clone.
