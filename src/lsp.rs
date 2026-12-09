@@ -156,6 +156,111 @@ fn utf16_col_to_utf8_in_line(line_content: &str, character: usize) -> usize {
     byte_col
 }
 
+#[derive(Debug, Clone)]
+struct Utf16LineEntry {
+    start_byte: usize,
+    content_end_byte: usize,
+    non_ascii: Option<Vec<(usize, usize)>>,
+}
+
+/// Precomputed per-line UTF-8 / UTF-16 offset index for `O(log L)` position
+/// conversion while preserving [`utf8_offset_to_lsp_pos`] and
+/// [`lsp_pos_to_utf8_offset`] semantics identically (ADR 0030).
+#[derive(Debug, Clone)]
+pub struct Utf16LineIndex {
+    text_len: usize,
+    lines: Vec<Utf16LineEntry>,
+}
+
+impl Utf16LineIndex {
+    /// Builds a line index in a single pass over `text`.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for raw_line in text.split_inclusive('\n') {
+            let raw_end = start + raw_line.len();
+            let content = raw_line
+                .strip_suffix('\n')
+                .map_or(raw_line, |s| s.strip_suffix('\r').unwrap_or(s));
+            let content_end_byte = start + content.len();
+            let non_ascii = if content.is_ascii() {
+                None
+            } else {
+                let mut pairs = Vec::with_capacity(content.len() / 2 + 1);
+                let mut b = 0usize;
+                let mut u16 = 0usize;
+                pairs.push((0usize, 0usize));
+                for ch in content.chars() {
+                    b += ch.len_utf8();
+                    u16 += ch.len_utf16();
+                    pairs.push((b, u16));
+                }
+                Some(pairs)
+            };
+            lines.push(Utf16LineEntry {
+                start_byte: start,
+                content_end_byte,
+                non_ascii,
+            });
+            start = raw_end;
+        }
+        if bytes.is_empty() || bytes.ends_with(b"\n") {
+            lines.push(Utf16LineEntry {
+                start_byte: bytes.len(),
+                content_end_byte: bytes.len(),
+                non_ascii: None,
+            });
+        }
+        Self {
+            text_len: bytes.len(),
+            lines,
+        }
+    }
+
+    /// Converts a UTF-8 byte offset in `text` to a zero-based LSP `(line, character)`
+    /// UTF-16 position.
+    #[must_use]
+    pub fn utf8_to_lsp_pos(&self, text: &str, offset: usize) -> (usize, usize) {
+        let clamped = floor_char_boundary(text, offset);
+        let line = self
+            .lines
+            .partition_point(|entry| entry.start_byte <= clamped)
+            .saturating_sub(1);
+        let entry = &self.lines[line];
+        let eff = clamped.min(entry.content_end_byte);
+        let rel = eff - entry.start_byte;
+        let col = match &entry.non_ascii {
+            None => rel,
+            Some(pairs) => {
+                let idx = pairs.partition_point(|&(b, _)| b <= rel).saturating_sub(1);
+                pairs[idx].1
+            }
+        };
+        (line, col)
+    }
+
+    /// Converts a zero-based LSP `(line, character)` UTF-16 position to a clamped
+    /// UTF-8 byte offset on a scalar boundary.
+    #[must_use]
+    pub fn lsp_pos_to_utf8_offset(&self, line: usize, character: usize) -> usize {
+        let Some(entry) = self.lines.get(line) else {
+            return self.text_len;
+        };
+        let rel = match &entry.non_ascii {
+            None => character.min(entry.content_end_byte - entry.start_byte),
+            Some(pairs) => {
+                let idx = pairs
+                    .partition_point(|&(_, c)| c <= character)
+                    .saturating_sub(1);
+                pairs[idx].0
+            }
+        };
+        entry.start_byte + rel
+    }
+}
+
 // ============================================================================
 // `parsedPrefix` Recovery
 // ============================================================================
@@ -183,22 +288,32 @@ pub fn recover_parsed_prefix(uri: &str, source: &str) -> ParsedPrefix {
         };
     }
 
-    let boundaries = top_level_decl_boundaries(source);
-    for &end_byte in boundaries.iter().rev() {
-        if end_byte == 0 || end_byte >= source.len() {
-            continue;
-        }
-        let candidate = &source[..end_byte];
+    let boundaries: Vec<usize> = top_level_decl_boundaries(source)
+        .into_iter()
+        .filter(|&end_byte| end_byte > 0 && end_byte < source.len())
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut best: Option<(String, Module)> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = &source[..boundaries[mid]];
         let mut try_bag = DiagnosticBag::new();
         if let Some(module) = parse_module(uri, candidate, &mut try_bag)
             && !try_bag.has_errors(false)
         {
-            return ParsedPrefix {
-                prefix_source: candidate.to_owned(),
-                module,
-                syntax_errors: full_bag,
-            };
+            best = Some((candidate.to_owned(), module));
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
+    }
+    if let Some((prefix_source, module)) = best {
+        return ParsedPrefix {
+            prefix_source,
+            module,
+            syntax_errors: full_bag,
+        };
     }
 
     ParsedPrefix {
@@ -275,6 +390,8 @@ struct DocumentState {
     uri: String,
     version: i64,
     text: String,
+    line_index: Utf16LineIndex,
+    tokens: Vec<LosslessToken>,
     prefix: ParsedPrefix,
     scope: ScopeIndex,
     diagnostics: Vec<Diagnostic>,
@@ -304,6 +421,7 @@ struct WorkspaceSnapshot {
 pub struct LspServer {
     docs: BTreeMap<String, DocumentState>,
     workspaces: BTreeMap<PathBuf, WorkspaceSnapshot>,
+    manifest_cache: BTreeMap<PathBuf, Option<PathBuf>>,
     provider: Arc<dyn SourceProvider>,
     uri_scheme: &'static str,
     shutdown_requested: bool,
@@ -316,6 +434,7 @@ impl Default for LspServer {
         Self {
             docs: BTreeMap::new(),
             workspaces: BTreeMap::new(),
+            manifest_cache: BTreeMap::new(),
             provider: Arc::new(OsSourceProvider::new()),
             uri_scheme: "file://",
             shutdown_requested: false,
@@ -348,12 +467,26 @@ impl LspServer {
         Self {
             docs: BTreeMap::new(),
             workspaces: BTreeMap::new(),
+            manifest_cache: BTreeMap::new(),
             provider: Arc::new(mem),
             uri_scheme: "mem:///",
             shutdown_requested: false,
             exited: false,
             exit_code: 0,
         }
+    }
+
+    fn resolve_manifest_root_cached(&mut self, uri: &str) -> Option<PathBuf> {
+        let p = uri_to_path(uri)?;
+        let search_dir = p.parent().unwrap_or(&p).to_path_buf();
+        if let Some(cached) = self.manifest_cache.get(&search_dir) {
+            return cached.clone();
+        }
+        let found = find_manifest_root_with_provider(&search_dir, self.provider.as_ref())
+            .ok()
+            .map(|r| normalize_overlay_path_with_provider(&r, self.provider.as_ref()));
+        self.manifest_cache.insert(search_dir, found.clone());
+        found
     }
 
     pub(crate) fn open_memory_files(&mut self, files: &BTreeMap<String, String>) {
@@ -364,27 +497,21 @@ impl LspServer {
                 continue;
             }
             let uri = format!("{}{}", self.uri_scheme, rel_path);
+            let line_index = Utf16LineIndex::new(text);
+            let tokens = scan_lossless_tokens(text);
             let prefix = recover_parsed_prefix(&uri, text);
-            let manifest_root = uri_to_path(&uri).and_then(|p| {
-                let search_dir = p.parent().unwrap_or(&p);
-                find_manifest_root_with_provider(search_dir, self.provider.as_ref())
-                    .ok()
-                    .map(|r| normalize_overlay_path_with_provider(&r, self.provider.as_ref()))
-            });
-            let placeholder_scope = resolve_module_scope(
-                &ModuleId::root(PackageOrigin::Current),
-                Some(&prefix.prefix_source),
-                &prefix.module,
-                &BTreeMap::new(),
-            );
+            let manifest_root = self.resolve_manifest_root_cached(&uri);
+            let empty_scope = ScopeIndex::empty(ModuleId::root(PackageOrigin::Current));
             self.docs.insert(
                 uri.clone(),
                 DocumentState {
                     uri: uri.clone(),
                     version: 1,
                     text: text.clone(),
+                    line_index,
+                    tokens,
                     prefix,
-                    scope: placeholder_scope,
+                    scope: empty_scope,
                     diagnostics: Vec::new(),
                     manifest_root: manifest_root.clone(),
                     module_id: None,
@@ -670,12 +797,11 @@ impl LspServer {
         else {
             return Vec::new();
         };
-        let existing = self
-            .docs
-            .get(uri)
-            .map(|d| d.text.clone())
-            .unwrap_or_default();
-        let Some(new_text) = apply_content_changes(&existing, changes) else {
+        let Some(new_text) = (if let Some(doc) = self.docs.get(uri) {
+            apply_content_changes_indexed(&doc.text, &doc.line_index, changes)
+        } else {
+            apply_content_changes("", changes)
+        }) else {
             return Vec::new();
         };
         let prev_version = self.docs.get(uri).map_or(0, |d| d.version);
@@ -694,6 +820,10 @@ impl LspServer {
         else {
             return Vec::new();
         };
+        if let Some(p) = uri_to_path(uri) {
+            let search_dir = p.parent().unwrap_or(&p).to_path_buf();
+            self.manifest_cache.remove(&search_dir);
+        }
         if let Some(text) = params
             .and_then(|p| p.get("text"))
             .and_then(JsonValue::as_str)
@@ -726,27 +856,17 @@ impl LspServer {
     }
 
     fn update_document(&mut self, uri: &str, text: &str, version: i64) -> Vec<JsonValue> {
+        let line_index = Utf16LineIndex::new(text);
+        let tokens = scan_lossless_tokens(text);
         let prefix = recover_parsed_prefix(uri, text);
-        let manifest_root = uri_to_path(uri).and_then(|p| {
-            let search_dir = p.parent().unwrap_or(&p);
-            find_manifest_root_with_provider(search_dir, self.provider.as_ref())
-                .ok()
-                .map(|r| normalize_overlay_path_with_provider(&r, self.provider.as_ref()))
-        });
+        let manifest_root = self.resolve_manifest_root_cached(uri);
 
-        let prev_doc = self.docs.get(uri).cloned();
-        let last_checked_text = prev_doc.as_ref().and_then(|d| d.last_checked_text.clone());
-        let last_checked_artifacts = prev_doc
-            .as_ref()
-            .and_then(|d| d.last_checked_artifacts.clone());
-        let last_checked_scope = prev_doc.as_ref().and_then(|d| d.last_checked_scope.clone());
+        let prev_doc = self.docs.get(uri);
+        let last_checked_text = prev_doc.and_then(|d| d.last_checked_text.clone());
+        let last_checked_artifacts = prev_doc.and_then(|d| d.last_checked_artifacts.clone());
+        let last_checked_scope = prev_doc.and_then(|d| d.last_checked_scope.clone());
 
-        let placeholder_scope = resolve_module_scope(
-            &ModuleId::root(PackageOrigin::Current),
-            Some(&prefix.prefix_source),
-            &prefix.module,
-            &BTreeMap::new(),
-        );
+        let empty_scope = ScopeIndex::empty(ModuleId::root(PackageOrigin::Current));
 
         self.docs.insert(
             uri.to_owned(),
@@ -754,8 +874,10 @@ impl LspServer {
                 uri: uri.to_owned(),
                 version,
                 text: text.to_owned(),
+                line_index,
+                tokens,
                 prefix,
-                scope: placeholder_scope,
+                scope: empty_scope,
                 diagnostics: Vec::new(),
                 manifest_root: manifest_root.clone(),
                 module_id: None,
@@ -819,7 +941,8 @@ impl LspServer {
             }
         }
         let diagnostics = bag.resolve();
-        let notif = publish_diagnostics_notif(uri, &diagnostics, &doc.text);
+        let notif =
+            publish_diagnostics_notif_indexed(uri, &diagnostics, &doc.text, &doc.line_index);
         doc.diagnostics = diagnostics;
         vec![notif]
     }
@@ -923,7 +1046,12 @@ impl LspServer {
                     &declared_deps,
                 );
                 let diags = bag.resolve();
-                notifs.push(publish_diagnostics_notif(&open_uri, &diags, &doc.text));
+                notifs.push(publish_diagnostics_notif_indexed(
+                    &open_uri,
+                    &diags,
+                    &doc.text,
+                    &doc.line_index,
+                ));
                 doc.diagnostics = diags;
             } else {
                 if let Some(ws_scope) = analysis.scopes.get(&mod_id) {
@@ -931,13 +1059,25 @@ impl LspServer {
                     doc.last_checked_text = Some(doc.text.clone());
                     doc.last_checked_artifacts = analysis.artifacts.get(&mod_id).cloned();
                     doc.last_checked_scope = Some(ws_scope.clone());
+                } else {
+                    doc.scope = resolve_module_scope(
+                        &mod_id,
+                        Some(&doc.prefix.prefix_source),
+                        &doc.prefix.module,
+                        &BTreeMap::new(),
+                    );
                 }
                 let file_diags: Vec<Diagnostic> = all_diags
                     .iter()
                     .filter(|d| label.as_deref() == Some(d.span().file.as_str()))
                     .cloned()
                     .collect();
-                notifs.push(publish_diagnostics_notif(&open_uri, &file_diags, &doc.text));
+                notifs.push(publish_diagnostics_notif_indexed(
+                    &open_uri,
+                    &file_diags,
+                    &doc.text,
+                    &doc.line_index,
+                ));
                 doc.diagnostics = file_diags;
             }
         }
@@ -1061,6 +1201,36 @@ fn apply_content_changes(initial: &str, changes: &[JsonValue]) -> Option<String>
     Some(text)
 }
 
+fn apply_content_changes_indexed(
+    initial: &str,
+    initial_index: &Utf16LineIndex,
+    changes: &[JsonValue],
+) -> Option<String> {
+    if changes.len() != 1 {
+        return apply_content_changes(initial, changes);
+    }
+    let change = &changes[0];
+    let new_text = change.get("text").and_then(JsonValue::as_str)?;
+    if let Some(range) = change.get("range") {
+        let start = range.get("start")?;
+        let end = range.get("end")?;
+        let sl = usize::try_from(start.get("line")?.as_u64()?).ok()?;
+        let sc = usize::try_from(start.get("character")?.as_u64()?).ok()?;
+        let el = usize::try_from(end.get("line")?.as_u64()?).ok()?;
+        let ec = usize::try_from(end.get("character")?.as_u64()?).ok()?;
+        let start_byte = initial_index.lsp_pos_to_utf8_offset(sl, sc);
+        let end_byte = initial_index.lsp_pos_to_utf8_offset(el, ec).max(start_byte);
+        let mut text =
+            String::with_capacity(initial.len() - (end_byte - start_byte) + new_text.len());
+        text.push_str(&initial[..start_byte]);
+        text.push_str(new_text);
+        text.push_str(&initial[end_byte..]);
+        Some(text)
+    } else {
+        Some(new_text.to_owned())
+    }
+}
+
 // ============================================================================
 // Semantic Tokens (`textDocument/semanticTokens/full`)
 // ============================================================================
@@ -1091,8 +1261,19 @@ impl LspServer {
         } else {
             doc.prefix.prefix_source.as_str()
         };
-        let raw_tokens = collect_semantic_tokens(target_src, &doc.prefix.module, &doc.scope);
-        let data = encode_semantic_tokens_utf16(target_src, &raw_tokens);
+        if target_src.is_empty() {
+            return JsonValue::Object(vec![("data".into(), JsonValue::Array(Vec::new()))]);
+        }
+        let owned_tokens;
+        let lex_toks: &[LosslessToken] = if target_src.len() == doc.text.len() {
+            &doc.tokens
+        } else {
+            owned_tokens = scan_lossless_tokens(target_src);
+            &owned_tokens
+        };
+        let raw_tokens =
+            collect_semantic_tokens_cached(target_src, lex_toks, &doc.prefix.module, &doc.scope);
+        let data = encode_semantic_tokens_utf16_indexed(target_src, &raw_tokens, &doc.line_index);
         JsonValue::Object(vec![(
             "data".into(),
             JsonValue::Array(
@@ -1104,16 +1285,21 @@ impl LspServer {
     }
 }
 
-fn collect_semantic_tokens(src: &str, module: &Module, scope: &ScopeIndex) -> Vec<RawSemToken> {
+fn collect_semantic_tokens_cached(
+    src: &str,
+    lex_toks: &[LosslessToken],
+    module: &Module,
+    scope: &ScopeIndex,
+) -> Vec<RawSemToken> {
     if src.is_empty() {
         return Vec::new();
     }
-    let lex_toks = scan_lossless_tokens(src);
     let mut decl_kinds: BTreeMap<ByteRange, u32> = BTreeMap::new();
-    collect_decl_ident_spans(src, module, &mut decl_kinds);
+    collect_decl_ident_spans_cached(src, lex_toks, module, &mut decl_kinds);
     for b in &scope.binders {
         if b.kind == BinderKind::WhereBinding {
-            let id_span = find_ident_span_in(src, b.span, &b.name);
+            let id_span = find_ident_span_in_tokens(lex_toks, b.span, &b.name)
+                .unwrap_or_else(|| find_ident_span_in(src, b.span, &b.name));
             decl_kinds.entry(id_span).or_insert(TOK_VARIABLE);
         } else if b.kind != BinderKind::TypeParam && b.kind != BinderKind::RefinementVar {
             let kind = if b.kind == BinderKind::FunParam {
@@ -1125,8 +1311,26 @@ fn collect_semantic_tokens(src: &str, module: &Module, scope: &ScopeIndex) -> Ve
         }
     }
 
-    let mut out = Vec::new();
+    let sorted_refs = scope.sorted_ref_indices();
+    let mut ref_cursor = 0usize;
+    let mut active_refs: Vec<usize> = Vec::new();
+    let mut out = Vec::with_capacity(lex_toks.len());
     for (idx, tok) in lex_toks.iter().enumerate() {
+        let tok_start = tok.span.start;
+        while ref_cursor < sorted_refs.len() {
+            let r_idx = sorted_refs[ref_cursor];
+            let r = &scope.refs[r_idx];
+            if r.span.start <= tok_start {
+                if r.span.end > tok_start {
+                    active_refs.push(r_idx);
+                }
+                ref_cursor += 1;
+            } else {
+                break;
+            }
+        }
+        active_refs.retain(|&r_idx| scope.refs[r_idx].span.end > tok_start);
+
         match &tok.kind {
             LosslessTokKind::Comment(_) => {
                 out.push(RawSemToken {
@@ -1191,13 +1395,22 @@ fn collect_semantic_tokens(src: &str, module: &Module, scope: &ScopeIndex) -> Ve
                     .get(idx + 1)
                     .is_some_and(|t| matches!(t.kind, LosslessTokKind::Dot));
 
+                let best_ref = active_refs
+                    .iter()
+                    .copied()
+                    .min_by_key(|&r_idx| {
+                        let r = &scope.refs[r_idx];
+                        (r.span.end.saturating_sub(r.span.start), r_idx)
+                    })
+                    .map(|r_idx| &scope.refs[r_idx]);
+
                 let tok_type = if next_is_cc {
-                    if is_type_sig_colon_at(&lex_toks, idx) {
+                    if is_type_sig_colon_at(lex_toks, idx) {
                         TOK_FUNCTION
                     } else {
                         TOK_NAMESPACE
                     }
-                } else if let Some(r) = scope.ref_at_offset(tok.span.start) {
+                } else if let Some(r) = best_ref {
                     classify_ref_token(r, w, prev_is_dot, next_is_dot, scope)
                 } else if prev_is_dot {
                     if w.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -1269,44 +1482,48 @@ fn classify_ref_token(
     }
 }
 
-fn collect_decl_ident_spans(src: &str, module: &Module, out: &mut BTreeMap<ByteRange, u32>) {
+fn collect_decl_ident_spans_cached(
+    src: &str,
+    lex_toks: &[LosslessToken],
+    module: &Module,
+    out: &mut BTreeMap<ByteRange, u32>,
+) {
+    let find_ident = |container: ByteRange, ident: &str| {
+        find_ident_span_in_tokens(lex_toks, container, ident)
+            .unwrap_or_else(|| find_ident_span_in(src, container, ident))
+    };
     for decl in &module.decls {
         match &decl.node {
             Decl::Import { .. } => {
-                for tok in scan_lossless_tokens(&src[decl.span.start..decl.span.end]) {
-                    if let LosslessTokKind::Word(w) = tok.kind
+                let start_idx = lex_toks.partition_point(|t| t.span.start < decl.span.start);
+                for tok in &lex_toks[start_idx..] {
+                    if tok.span.start >= decl.span.end {
+                        break;
+                    }
+                    if let LosslessTokKind::Word(w) = &tok.kind
                         && w != "import"
                         && w != "pub"
                         && w != "package"
                         && w != "super"
                         && w != "self"
                     {
-                        out.insert(
-                            ByteRange::new(
-                                decl.span.start + tok.span.start,
-                                decl.span.start + tok.span.end,
-                            ),
-                            TOK_NAMESPACE,
-                        );
+                        out.insert(tok.span, TOK_NAMESPACE);
                     }
                 }
             }
             Decl::Data { name, ctors, .. } => {
-                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+                out.insert(find_ident(decl.span, name), TOK_TYPE);
                 for ctor in ctors {
-                    out.insert(
-                        find_ident_span_in(src, ctor.span, &ctor.node.name),
-                        TOK_ENUM_MEMBER,
-                    );
+                    out.insert(find_ident(ctor.span, &ctor.node.name), TOK_ENUM_MEMBER);
                     if let CtorKind::Record(fields) = &ctor.node.kind {
                         for f in fields {
-                            out.insert(find_ident_span_in(src, f.span, &f.node.name), TOK_PROPERTY);
+                            out.insert(find_ident(f.span, &f.node.name), TOK_PROPERTY);
                         }
                     }
                 }
             }
             Decl::TypeAlias { name, .. } => {
-                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+                out.insert(find_ident(decl.span, name), TOK_TYPE);
             }
             Decl::Class {
                 name,
@@ -1314,35 +1531,35 @@ fn collect_decl_ident_spans(src: &str, module: &Module, out: &mut BTreeMap<ByteR
                 defaults,
                 ..
             } => {
-                out.insert(find_ident_span_in(src, decl.span, name), TOK_TYPE);
+                out.insert(find_ident(decl.span, name), TOK_TYPE);
                 for m in methods {
-                    out.insert(find_ident_span_in(src, m.span, &m.node.name), TOK_FUNCTION);
+                    out.insert(find_ident(m.span, &m.node.name), TOK_FUNCTION);
                 }
                 for d in defaults {
-                    out.insert(find_ident_span_in(src, d.span, &d.node.name), TOK_FUNCTION);
+                    out.insert(find_ident(d.span, &d.node.name), TOK_FUNCTION);
                 }
             }
             Decl::Effect { name, ops, .. } => {
-                out.insert(find_ident_span_in(src, decl.span, name), TOK_MACRO);
+                out.insert(find_ident(decl.span, name), TOK_MACRO);
                 for op in ops {
-                    out.insert(find_ident_span_in(src, op.span, &op.node.name), TOK_MACRO);
+                    out.insert(find_ident(op.span, &op.node.name), TOK_MACRO);
                 }
             }
             Decl::Instance { methods, .. } => {
                 for m in methods {
-                    out.insert(find_ident_span_in(src, m.span, &m.node.name), TOK_FUNCTION);
+                    out.insert(find_ident(m.span, &m.node.name), TOK_FUNCTION);
                 }
             }
             Decl::TypeSig { name, .. } => {
-                out.insert(find_ident_span_in(src, decl.span, name), TOK_FUNCTION);
+                out.insert(find_ident(decl.span, name), TOK_FUNCTION);
             }
             Decl::FunEq(eq) => {
-                out.insert(find_ident_span_in(src, decl.span, &eq.name), TOK_FUNCTION);
+                out.insert(find_ident(decl.span, &eq.name), TOK_FUNCTION);
                 for wc in &eq.where_clauses {
                     for item in &wc.node {
                         match &item.node {
                             WhereItem::Sig { name, .. } => {
-                                out.insert(find_ident_span_in(src, item.span, name), TOK_FUNCTION);
+                                out.insert(find_ident(item.span, name), TOK_FUNCTION);
                             }
                             WhereItem::Eq(weq) => {
                                 let kind = if weq.params.is_empty() {
@@ -1350,7 +1567,7 @@ fn collect_decl_ident_spans(src: &str, module: &Module, out: &mut BTreeMap<ByteR
                                 } else {
                                     TOK_FUNCTION
                                 };
-                                out.insert(find_ident_span_in(src, item.span, &weq.name), kind);
+                                out.insert(find_ident(item.span, &weq.name), kind);
                             }
                         }
                     }
@@ -1361,23 +1578,45 @@ fn collect_decl_ident_spans(src: &str, module: &Module, out: &mut BTreeMap<ByteR
     }
 }
 
-fn encode_semantic_tokens_utf16(src: &str, tokens: &[RawSemToken]) -> Vec<u32> {
-    let mut per_line: Vec<(usize, usize, usize, u32, u32)> = Vec::new();
+fn encode_semantic_tokens_utf16_indexed(
+    src: &str,
+    tokens: &[RawSemToken],
+    line_index: &Utf16LineIndex,
+) -> Vec<u32> {
+    let mut per_line: Vec<(usize, usize, usize, u32, u32)> = Vec::with_capacity(tokens.len());
     for tok in tokens {
         let s = tok.start.min(src.len());
         let e = tok.end.clamp(s, src.len());
         if s >= e {
             continue;
         }
-        let mut cursor = s;
-        for part in src[s..e].split_inclusive('\n') {
-            let trimmed = part.trim_end_matches(['\r', '\n']);
-            let u16_len: usize = trimmed.chars().map(char::len_utf16).sum();
+        let slice = &src[s..e];
+        if !slice.contains('\n') {
+            let trimmed = slice.trim_end_matches('\r');
+            let u16_len = if trimmed.is_ascii() {
+                trimmed.len()
+            } else {
+                trimmed.chars().map(char::len_utf16).sum()
+            };
             if u16_len > 0 {
-                let (line, col) = utf8_offset_to_lsp_pos(src, cursor);
+                let (line, col) = line_index.utf8_to_lsp_pos(src, s);
                 per_line.push((line, col, u16_len, tok.kind, tok.mods));
             }
-            cursor += part.len();
+        } else {
+            let mut cursor = s;
+            for part in slice.split_inclusive('\n') {
+                let trimmed = part.trim_end_matches(['\r', '\n']);
+                let u16_len = if trimmed.is_ascii() {
+                    trimmed.len()
+                } else {
+                    trimmed.chars().map(char::len_utf16).sum()
+                };
+                if u16_len > 0 {
+                    let (line, col) = line_index.utf8_to_lsp_pos(src, cursor);
+                    per_line.push((line, col, u16_len, tok.kind, tok.mods));
+                }
+                cursor += part.len();
+            }
         }
     }
     per_line.sort_by_key(|t| (t.0, t.1));
@@ -1842,7 +2081,7 @@ impl LspServer {
             ]);
         };
 
-        let cursor_byte = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let cursor_byte = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let items = compute_completions(doc, ws, cursor_byte);
         JsonValue::Object(vec![
@@ -2009,25 +2248,33 @@ fn compute_completions(
 
     // 4. General completion with partial AST recovery for cursor line
     let partial = trailing_ident_prefix(line_prefix);
-    let recovered = recover_for_completion(&doc.uri, &doc.text, clamped);
-    let active_module = if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
-        &recovered.module
-    } else {
-        &doc.prefix.module
-    };
-    let active_src = if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
-        recovered.prefix_source.as_str()
-    } else {
-        doc.prefix.prefix_source.as_str()
-    };
-    let active_scope = resolve_module_scope(
-        doc.module_id
-            .as_ref()
-            .unwrap_or(&ModuleId::root(PackageOrigin::Current)),
-        Some(active_src),
-        active_module,
-        &BTreeMap::new(),
-    );
+    let owned_recovered: Option<ParsedPrefix>;
+    let owned_scope: Option<ScopeIndex>;
+    let (active_module, active_scope): (&Module, &ScopeIndex) =
+        if !doc.prefix.syntax_errors.has_errors(false) {
+            (&doc.prefix.module, &doc.scope)
+        } else {
+            let recovered = recover_for_completion(&doc.uri, &doc.text, clamped);
+            if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
+                owned_recovered = Some(recovered);
+                let rec_ref = owned_recovered.as_ref().expect("recovered");
+                let scope = resolve_module_scope(
+                    doc.module_id
+                        .as_ref()
+                        .unwrap_or(&ModuleId::root(PackageOrigin::Current)),
+                    Some(rec_ref.prefix_source.as_str()),
+                    &rec_ref.module,
+                    &BTreeMap::new(),
+                );
+                owned_scope = Some(scope);
+                (
+                    &owned_recovered.as_ref().expect("recovered").module,
+                    owned_scope.as_ref().expect("scope"),
+                )
+            } else {
+                (&doc.prefix.module, &doc.scope)
+            }
+        };
 
     // Local binders & `where` bindings whose function/scope covers cursor
     for decl in &active_module.decls {
@@ -2339,7 +2586,7 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Null;
         };
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((tok_span, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return JsonValue::Null;
@@ -2430,7 +2677,12 @@ impl LspServer {
             ),
             (
                 "range".into(),
-                byte_range_to_lsp_range(&doc.text, tok_span.start, tok_span.end),
+                byte_range_to_lsp_range_indexed(
+                    &doc.text,
+                    &doc.line_index,
+                    tok_span.start,
+                    tok_span.end,
+                ),
             ),
         ])
     }
@@ -2442,7 +2694,7 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Null;
         };
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return JsonValue::Null;
@@ -2509,7 +2761,7 @@ impl LspServer {
             return JsonValue::Null;
         };
 
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return JsonValue::Null;
@@ -2576,7 +2828,7 @@ impl LspServer {
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
 
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return JsonValue::Array(Vec::new());
@@ -2796,7 +3048,7 @@ fn resolve_symbol_at(
         .clone()
         .unwrap_or_else(|| ModuleId::root(PackageOrigin::Current));
 
-    let tok = token_at_offset(&doc.text, offset)?;
+    let tok = token_at_offset_cached(&doc.tokens, &doc.text, offset)?;
     match &tok.kind {
         LosslessTokKind::Number(_)
         | LosslessTokKind::Quoted(_)
@@ -2832,12 +3084,13 @@ fn resolve_symbol_at(
     }
 
     // 2. Check exact local binder definitions (`FunParam`, `CasePattern`, `WhereBinding`, etc.)
-    for b in &doc.scope.binders {
+    for b in doc.scope.binders_containing(offset) {
         if b.kind == BinderKind::TypeParam || b.kind == BinderKind::RefinementVar {
             continue;
         }
         let id_span = if b.kind == BinderKind::WhereBinding {
-            find_ident_span_in(&doc.text, b.span, &b.name)
+            find_ident_span_in_tokens(&doc.tokens, b.span, &b.name)
+                .unwrap_or_else(|| find_ident_span_in(&doc.text, b.span, &b.name))
         } else {
             b.span
         };
@@ -2858,7 +3111,13 @@ fn resolve_symbol_at(
     }
 
     // 3. Check exact top-level declaration identifier positions (TypeSig, FunEq, Data, etc.)
-    if let Some(ns) = find_exact_top_level_decl_at(&doc.text, &doc.prefix.module, tok.span, ident) {
+    if let Some(ns) = find_exact_top_level_decl_at_cached(
+        &doc.text,
+        &doc.tokens,
+        &doc.prefix.module,
+        tok.span,
+        ident,
+    ) {
         return Some((
             tok.span,
             ResolvedTarget::TopLevel {
@@ -2991,28 +3250,36 @@ fn resolve_symbol_at(
     None
 }
 
-fn find_exact_top_level_decl_at(
+fn find_exact_top_level_decl_at_cached(
     src: &str,
+    tokens: &[LosslessToken],
     module: &Module,
     tok_span: ByteRange,
     ident: &str,
 ) -> Option<Namespace> {
-    for decl in &module.decls {
+    let find_ident = |container: ByteRange, name: &str| {
+        find_ident_span_in_tokens(tokens, container, name)
+            .unwrap_or_else(|| find_ident_span_in(src, container, name))
+    };
+    let hi = module
+        .decls
+        .partition_point(|d| d.span.start <= tok_span.start);
+    for decl in module.decls[..hi].iter().rev() {
+        if decl.span.end < tok_span.end {
+            break;
+        }
         match &decl.node {
             Decl::Data { name, ctors, .. } => {
-                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                if name == ident && find_ident(decl.span, name) == tok_span {
                     return Some(Namespace::Type);
                 }
                 for c in ctors {
-                    if c.node.name == ident
-                        && find_ident_span_in(src, c.span, &c.node.name) == tok_span
-                    {
+                    if c.node.name == ident && find_ident(c.span, &c.node.name) == tok_span {
                         return Some(Namespace::Constructor);
                     }
                     if let CtorKind::Record(fields) = &c.node.kind {
                         for f in fields {
-                            if f.node.name == ident
-                                && find_ident_span_in(src, f.span, &f.node.name) == tok_span
+                            if f.node.name == ident && find_ident(f.span, &f.node.name) == tok_span
                             {
                                 return Some(Namespace::Field);
                             }
@@ -3021,42 +3288,36 @@ fn find_exact_top_level_decl_at(
                 }
             }
             Decl::TypeAlias { name, .. }
-                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span =>
+                if name == ident && find_ident(decl.span, name) == tok_span =>
             {
                 return Some(Namespace::Type);
             }
             Decl::Class { name, methods, .. } => {
-                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                if name == ident && find_ident(decl.span, name) == tok_span {
                     return Some(Namespace::Class);
                 }
                 for m in methods {
-                    if m.node.name == ident
-                        && find_ident_span_in(src, m.span, &m.node.name) == tok_span
-                    {
+                    if m.node.name == ident && find_ident(m.span, &m.node.name) == tok_span {
                         return Some(Namespace::Value);
                     }
                 }
             }
             Decl::Effect { name, ops, .. } => {
-                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span {
+                if name == ident && find_ident(decl.span, name) == tok_span {
                     return Some(Namespace::Effect);
                 }
                 for op in ops {
-                    if op.node.name == ident
-                        && find_ident_span_in(src, op.span, &op.node.name) == tok_span
-                    {
+                    if op.node.name == ident && find_ident(op.span, &op.node.name) == tok_span {
                         return Some(Namespace::EffectOp);
                     }
                 }
             }
             Decl::TypeSig { name, .. }
-                if name == ident && find_ident_span_in(src, decl.span, name) == tok_span =>
+                if name == ident && find_ident(decl.span, name) == tok_span =>
             {
                 return Some(Namespace::Value);
             }
-            Decl::FunEq(eq)
-                if eq.name == ident && find_ident_span_in(src, decl.span, &eq.name) == tok_span =>
-            {
+            Decl::FunEq(eq) if eq.name == ident && find_ident(decl.span, &eq.name) == tok_span => {
                 return Some(Namespace::Value);
             }
             _ => {}
@@ -3075,7 +3336,13 @@ fn find_record_field_at(
     ws: Option<&WorkspaceSnapshot>,
 ) -> Option<ResolvedTarget> {
     let mut found_ctor: Option<String> = None;
-    for decl in &module.decls {
+    let hi = module
+        .decls
+        .partition_point(|d| d.span.start <= tok_span.start);
+    for decl in module.decls[..hi].iter().rev() {
+        if decl.span.end < tok_span.end {
+            break;
+        }
         if let Decl::FunEq(eq) = &decl.node {
             find_record_field_in_eq(eq, src, tok_span, ident, &mut found_ctor);
         }
@@ -3355,7 +3622,11 @@ fn find_record_label_span(
 }
 
 fn find_enclosing_top_level(module: &Module, span: ByteRange) -> Option<TopLevelKey> {
-    for decl in &module.decls {
+    let hi = module.decls.partition_point(|d| d.span.start <= span.start);
+    for decl in module.decls[..hi].iter().rev() {
+        if decl.span.end < span.end {
+            break;
+        }
         if decl.span.start <= span.start && span.end <= decl.span.end {
             match &decl.node {
                 Decl::FunEq(eq) => return Some(TopLevelKey::Function(eq.name.clone())),
@@ -4045,7 +4316,7 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return JsonValue::Null;
         };
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((span, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return JsonValue::Null;
@@ -4070,7 +4341,7 @@ impl LspServer {
         JsonValue::Object(vec![
             (
                 "range".into(),
-                byte_range_to_lsp_range(&doc.text, span.start, span.end),
+                byte_range_to_lsp_range_indexed(&doc.text, &doc.line_index, span.start, span.end),
             ),
             ("placeholder".into(), JsonValue::String(placeholder)),
         ])
@@ -4089,7 +4360,7 @@ impl LspServer {
         let Some(doc) = self.docs.get(uri) else {
             return Err((-32602, "document is not open".to_owned()));
         };
-        let offset = lsp_pos_to_utf8_offset(&doc.text, line, ch);
+        let offset = doc.line_index.lsp_pos_to_utf8_offset(line, ch);
         let ws = self.workspace_for_doc(doc);
         let Some((_, resolved)) = resolve_symbol_at(doc, ws, offset) else {
             return Err((-32602, "no renameable symbol at position".to_owned()));
@@ -4851,6 +5122,25 @@ fn make_quickfix_action(title: &str, uri: &str, edits: Vec<JsonValue>) -> JsonVa
 // ============================================================================
 
 fn publish_diagnostics_notif(uri: &str, diags: &[Diagnostic], text: &str) -> JsonValue {
+    let line_index = (!text.is_empty() && !diags.is_empty()).then(|| Utf16LineIndex::new(text));
+    publish_diagnostics_notif_inner(uri, diags, text, line_index.as_ref())
+}
+
+fn publish_diagnostics_notif_indexed(
+    uri: &str,
+    diags: &[Diagnostic],
+    text: &str,
+    line_index: &Utf16LineIndex,
+) -> JsonValue {
+    publish_diagnostics_notif_inner(uri, diags, text, Some(line_index))
+}
+
+fn publish_diagnostics_notif_inner(
+    uri: &str,
+    diags: &[Diagnostic],
+    text: &str,
+    line_index: Option<&Utf16LineIndex>,
+) -> JsonValue {
     let items: Vec<JsonValue> = diags
         .iter()
         .map(|d| {
@@ -4861,6 +5151,8 @@ fn publish_diagnostics_notif(uri: &str, diags: &[Diagnostic], text: &str) -> Jso
             };
             let range = if text.is_empty() {
                 span_to_lsp_range(d.span())
+            } else if let Some(idx) = line_index {
+                byte_range_to_lsp_range_indexed(text, idx, d.span().range.start, d.span().range.end)
             } else {
                 byte_range_to_lsp_range(text, d.span().range.start, d.span().range.end)
             };
@@ -4927,6 +5219,21 @@ fn span_to_lsp_range(span: &Span) -> JsonValue {
 fn byte_range_to_lsp_range(text: &str, start: usize, end: usize) -> JsonValue {
     let (sl, sc) = utf8_offset_to_lsp_pos(text, start);
     let (el, ec) = utf8_offset_to_lsp_pos(text, end.max(start));
+    lsp_range_json(sl, sc, el, ec)
+}
+
+fn byte_range_to_lsp_range_indexed(
+    text: &str,
+    line_index: &Utf16LineIndex,
+    start: usize,
+    end: usize,
+) -> JsonValue {
+    let (sl, sc) = line_index.utf8_to_lsp_pos(text, start);
+    let (el, ec) = line_index.utf8_to_lsp_pos(text, end.max(start));
+    lsp_range_json(sl, sc, el, ec)
+}
+
+fn lsp_range_json(sl: usize, sc: usize, el: usize, ec: usize) -> JsonValue {
     JsonValue::Object(vec![
         (
             "start".into(),
@@ -4958,34 +5265,73 @@ const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
 }
 
-fn token_at_offset(text: &str, offset: usize) -> Option<LosslessToken> {
+fn token_at_offset_cached(
+    tokens: &[LosslessToken],
+    text: &str,
+    offset: usize,
+) -> Option<LosslessToken> {
     let clamped = floor_char_boundary(text, offset);
-    let line_start = text[..clamped].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = text[clamped..]
-        .find('\n')
-        .map_or(text.len(), |i| clamped + i);
-    let line_slice = &text[line_start..line_end];
-    let rel = clamped - line_start;
-    let toks = scan_lossless_tokens(line_slice);
-    for tok in &toks {
-        if tok.span.start <= rel && rel < tok.span.end {
-            return Some(LosslessToken {
-                kind: tok.kind.clone(),
-                span: ByteRange::new(line_start + tok.span.start, line_start + tok.span.end),
-            });
+    let idx = tokens.partition_point(|t| t.span.start <= clamped);
+    if idx > 0 {
+        let tok = &tokens[idx - 1];
+        if tok.span.start <= clamped && clamped < tok.span.end {
+            if matches!(tok.kind, LosslessTokKind::Newline) {
+                return None;
+            }
+            return Some(tok.clone());
+        }
+        if tok.span.start < clamped
+            && clamped == tok.span.end
+            && matches!(tok.kind, LosslessTokKind::Word(_))
+        {
+            return Some(tok.clone());
         }
     }
-    if rel > 0 {
-        for tok in &toks {
-            if tok.span.start < rel
-                && rel == tok.span.end
-                && matches!(tok.kind, LosslessTokKind::Word(_))
-            {
-                return Some(LosslessToken {
-                    kind: tok.kind.clone(),
-                    span: ByteRange::new(line_start + tok.span.start, line_start + tok.span.end),
-                });
+    None
+}
+
+fn find_ident_span_in_tokens(
+    tokens: &[LosslessToken],
+    container: ByteRange,
+    ident: &str,
+) -> Option<ByteRange> {
+    let start_idx = tokens.partition_point(|t| t.span.start < container.start);
+    let mut skip_pub_parens = 0usize;
+    let mut after_pub = false;
+    for tok in &tokens[start_idx..] {
+        if tok.span.start >= container.end {
+            break;
+        }
+        match &tok.kind {
+            LosslessTokKind::Word(w) if w == "pub" => {
+                after_pub = true;
             }
+            LosslessTokKind::LParen if after_pub => {
+                skip_pub_parens += 1;
+            }
+            LosslessTokKind::RParen if skip_pub_parens > 0 => {
+                skip_pub_parens -= 1;
+                if skip_pub_parens == 0 {
+                    after_pub = false;
+                }
+            }
+            LosslessTokKind::Word(w) if skip_pub_parens == 0 => {
+                after_pub = false;
+                if matches!(
+                    w.as_str(),
+                    "data" | "type" | "class" | "effect" | "instance" | "lazy"
+                ) && w != ident
+                {
+                    continue;
+                }
+                if w == ident {
+                    return Some(tok.span);
+                }
+            }
+            _ if skip_pub_parens == 0 => {
+                after_pub = false;
+            }
+            _ => {}
         }
     }
     None

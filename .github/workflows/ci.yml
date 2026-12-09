@@ -28,7 +28,7 @@ jobs:
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: ./scripts/ci/classify-changes.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
-  rust:
+  rust-test:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
@@ -36,9 +36,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
+            ${{ runner.os }}-rust-test-
       - run: rustc --version && cargo fmt --version && cargo clippy --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build release emet binary for LSP budget verification
+        run: cargo build --release --locked --bin emet
+      - run: cargo test --locked --all-targets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tett23/dotfiles
+          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          path: .budget-tools
+          persist-credentials: false
+      - name: Validate docs/budgets.md and measurement scripts
+        env:
+          EMET_BIN: ${{ github.workspace }}/target/release/emet
+        run: sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check
+
+  rust-musl:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
+            ${{ runner.os }}-rust-musl-
       - name: Install x86_64-unknown-linux-musl target
         run: rustup target add x86_64-unknown-linux-musl
       - name: Build static musl emet binary and verify zero libc/openssl/libresolv dynamic deps
@@ -53,7 +95,6 @@ jobs:
               exit 1
             fi
           done
-      - run: cargo test --locked --all-targets
       - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
         run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
 
@@ -81,11 +122,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/nightly.txt', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-${{ hashFiles('src/**', 'fuzz/fuzz_targets/**') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/nightly.txt', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-
+            ${{ runner.os }}-fuzz-${{ matrix.target }}-
       - name: Install nightly and cargo-fuzz
         run: |
           NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
           rustup toolchain install "$NIGHTLY" --profile minimal
-          cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+          if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
+            cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+          fi
       - name: Smoke fuzz ${{ matrix.target }}
         run: sh fuzz/run.sh ${{ matrix.target }} 30
       - name: Upload fuzz artifacts on failure
