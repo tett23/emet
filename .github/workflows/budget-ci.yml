@@ -1,0 +1,112 @@
+name: Budget CI
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: budget-ci-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # workflow_run executes from the default branch; never check out the triggering PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect PR CI critical-path timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/ci-latency.sh collect "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/ci-latency.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-latency-records
+          path: ${{ runner.temp }}/ci-latency.json
+          if-no-files-found: error
+
+  measure:
+    needs: collect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.measure.outputs.ready }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tett23/dotfiles
+          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          path: .budget-tools
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-latency-records
+          path: ${{ runner.temp }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-budget-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-budget-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
+            ${{ runner.os }}-budget-release-
+      - name: Build release emet binary
+        run: cargo build --release --locked --bin emet
+      - name: Summarize CI latency and measure budgets without tokens
+        id: measure
+        env:
+          EMET_CI_LATENCY_RECORDS: ${{ runner.temp }}/ci-latency.json
+          EMET_BIN: ${{ github.workspace }}/target/release/emet
+        run: |
+          sh scripts/ci/ci-latency.sh summary "$EMET_CI_LATENCY_RECORDS" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '.count >= 1' "$EMET_CI_LATENCY_RECORDS" > /dev/null; then
+            sh .budget-tools/bin/budget-check --measure-to "$RUNNER_TEMP/budget-results"
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ steps.measure.outputs.ready == 'true' }}
+        with:
+          name: budget-results
+          path: ${{ runner.temp }}/budget-results
+          if-no-files-found: error
+
+  report:
+    needs: measure
+    if: ${{ needs.measure.outputs.ready == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: budget-ci-report
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tett23/dotfiles
+          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          path: .budget-tools
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: budget-results
+          path: ${{ runner.temp }}
+      - name: Report budget results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: sh .budget-tools/bin/budget-check --report-from "$RUNNER_TEMP/budget-results"

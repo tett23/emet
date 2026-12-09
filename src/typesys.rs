@@ -956,6 +956,11 @@ struct TypeEnv {
 
 impl TypeEnv {
     fn new(_current_module: Option<ModuleId>) -> Self {
+        static BASE_ENV: std::sync::OnceLock<TypeEnv> = std::sync::OnceLock::new();
+        BASE_ENV.get_or_init(Self::build_base).clone()
+    }
+
+    fn build_base() -> Self {
         let mut env = Self {
             types: BTreeMap::new(),
             type_aliases: BTreeMap::new(),
@@ -2577,6 +2582,63 @@ struct PendingIndexObligation {
     span: ByteRange,
 }
 
+#[derive(Clone)]
+struct ScopeEnv<'a> {
+    builtins: &'a BTreeMap<String, Scheme>,
+    tops: &'a BTreeMap<String, Scheme>,
+    locals: BTreeMap<String, Scheme>,
+}
+
+impl<'a> ScopeEnv<'a> {
+    fn new(builtins: &'a BTreeMap<String, Scheme>, tops: &'a BTreeMap<String, Scheme>) -> Self {
+        Self {
+            builtins,
+            tops,
+            locals: BTreeMap::new(),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Scheme> {
+        self.locals
+            .get(name)
+            .or_else(|| self.tops.get(name))
+            .or_else(|| self.builtins.get(name))
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.locals.contains_key(name)
+            || self.tops.contains_key(name)
+            || self.builtins.contains_key(name)
+    }
+
+    fn insert(&mut self, name: String, scheme: Scheme) -> Option<Scheme> {
+        self.locals.insert(name, scheme)
+    }
+}
+
+fn ty_has_meta(ty: &Ty) -> bool {
+    match ty {
+        Ty::Meta(_) => true,
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_meta(a),
+        Ty::Tuple(xs) => xs.iter().any(ty_has_meta),
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            ty_has_meta(param)
+                || matches!(effect.tail, RowTail::Meta(_))
+                || effect.effects.iter().any(ty_has_meta)
+                || ty_has_meta(ret)
+        }
+        Ty::Eff(eff, inner) => {
+            matches!(eff.tail, RowTail::Meta(_))
+                || eff.effects.iter().any(ty_has_meta)
+                || ty_has_meta(inner)
+        }
+        Ty::App(f, a) | Ty::Arith(_, f, a) => ty_has_meta(f) || ty_has_meta(a),
+        _ => false,
+    }
+}
+
 struct TypeEngine<'a> {
     file: &'a str,
     source: &'a str,
@@ -2816,69 +2878,107 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
-        match self.resolve(ty) {
-            Ty::Meta(id) => {
-                out.insert(id);
-            }
-            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_metas(&a, out),
+        match ty {
+            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+                Some(bound) => self.collect_metas(bound, out),
+                None => {
+                    out.insert(*id);
+                }
+            },
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_metas(a, out),
             Ty::Tuple(xs) => {
                 for x in xs {
-                    self.collect_metas(&x, out);
+                    self.collect_metas(x, out);
                 }
             }
             Ty::Fun {
                 param, effect, ret, ..
             } => {
-                self.collect_metas(&param, out);
-                for e in &effect.effects {
-                    self.collect_metas(e, out);
-                }
-                self.collect_metas(&ret, out);
+                self.collect_metas(param, out);
+                self.collect_metas_in_row(effect, out);
+                self.collect_metas(ret, out);
             }
             Ty::Eff(eff, inner) => {
-                for e in &eff.effects {
-                    self.collect_metas(e, out);
-                }
-                self.collect_metas(&inner, out);
+                self.collect_metas_in_row(eff, out);
+                self.collect_metas(inner, out);
             }
             Ty::App(f, a) | Ty::Arith(_, f, a) => {
-                self.collect_metas(&f, out);
-                self.collect_metas(&a, out);
+                self.collect_metas(f, out);
+                self.collect_metas(a, out);
             }
-            Ty::Refined { base, .. } => self.collect_metas(&base, out),
+            Ty::Refined { base, .. } => self.collect_metas(base, out),
             _ => {}
         }
     }
 
+    fn collect_metas_in_row(&self, row: &EffRow, out: &mut BTreeSet<usize>) {
+        for e in &row.effects {
+            self.collect_metas(e, out);
+        }
+        let mut cur_tail = &row.tail;
+        let mut visited = BTreeSet::new();
+        while let RowTail::Meta(id) = *cur_tail {
+            if !visited.insert(id) {
+                break;
+            }
+            if let Some(Some(bound)) = self.row_metas.get(id) {
+                for e in &bound.effects {
+                    self.collect_metas(e, out);
+                }
+                cur_tail = &bound.tail;
+            } else {
+                break;
+            }
+        }
+    }
+
     fn collect_all_row_meta_ids(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
-        match self.resolve(ty) {
-            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_all_row_meta_ids(&a, out),
+        match ty {
+            Ty::Meta(id) => {
+                if let Some(Some(bound)) = self.metas.get(*id) {
+                    self.collect_all_row_meta_ids(bound, out);
+                }
+            }
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.collect_all_row_meta_ids(a, out),
             Ty::Tuple(xs) => {
                 for x in xs {
-                    self.collect_all_row_meta_ids(&x, out);
+                    self.collect_all_row_meta_ids(x, out);
                 }
             }
             Ty::Fun {
                 param, effect, ret, ..
             } => {
-                self.collect_all_row_meta_ids(&param, out);
-                if let RowTail::Meta(id) = effect.tail {
-                    out.insert(id);
-                }
-                self.collect_all_row_meta_ids(&ret, out);
+                self.collect_all_row_meta_ids(param, out);
+                self.collect_row_meta_ids_in_row(effect, out);
+                self.collect_all_row_meta_ids(ret, out);
             }
             Ty::Eff(eff, inner) => {
-                if let RowTail::Meta(id) = eff.tail {
-                    out.insert(id);
-                }
-                self.collect_all_row_meta_ids(&inner, out);
+                self.collect_row_meta_ids_in_row(eff, out);
+                self.collect_all_row_meta_ids(inner, out);
             }
             Ty::App(f, a) | Ty::Arith(_, f, a) => {
-                self.collect_all_row_meta_ids(&f, out);
-                self.collect_all_row_meta_ids(&a, out);
+                self.collect_all_row_meta_ids(f, out);
+                self.collect_all_row_meta_ids(a, out);
             }
-            Ty::Refined { base, .. } => self.collect_all_row_meta_ids(&base, out),
+            Ty::Refined { base, .. } => self.collect_all_row_meta_ids(base, out),
             _ => {}
+        }
+    }
+
+    fn collect_row_meta_ids_in_row(&self, row: &EffRow, out: &mut BTreeSet<usize>) {
+        let mut cur_tail = &row.tail;
+        let mut visited = BTreeSet::new();
+        while let RowTail::Meta(id) = *cur_tail {
+            if !visited.insert(id) {
+                out.insert(id);
+                return;
+            }
+            if let Some(Some(bound)) = self.row_metas.get(id) {
+                cur_tail = &bound.tail;
+            } else {
+                out.insert(id);
+                return;
+            }
         }
     }
 
@@ -3163,7 +3263,7 @@ impl<'a> TypeEngine<'a> {
         span: ByteRange,
         expected: &Ty,
         assumptions: &[Pred],
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
     ) {
         let Ty::Refined { var, base, pred } = self.resolve(expected).unlazy().clone() else {
             return;
@@ -3403,7 +3503,7 @@ impl<'a> TypeEngine<'a> {
         expr: &Expr,
         span: ByteRange,
         expected: &Ty,
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
@@ -3558,7 +3658,7 @@ impl<'a> TypeEngine<'a> {
         &mut self,
         expr: &Expr,
         span: ByteRange,
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
@@ -4244,7 +4344,7 @@ impl<'a> TypeEngine<'a> {
         op: &str,
         args: &[Spanned<Expr>],
         span: ByteRange,
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
@@ -4333,7 +4433,7 @@ impl<'a> TypeEngine<'a> {
         return_clauses: &[Spanned<crate::syntax::HandleReturnClause>],
         op_clauses: &[Spanned<crate::syntax::HandleOpClause>],
         expected: Option<&Ty>,
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
@@ -4514,7 +4614,7 @@ impl<'a> TypeEngine<'a> {
         body: &EqBody,
         _span: ByteRange,
         expected: Option<&Ty>,
-        scope: &BTreeMap<String, Scheme>,
+        scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
         refs: &mut BTreeSet<String>,
@@ -4771,7 +4871,7 @@ impl<'a> TypeEngine<'a> {
         pat: &Pattern,
         span: ByteRange,
         expected: &Ty,
-        scope: &mut BTreeMap<String, Scheme>,
+        scope: &mut ScopeEnv<'_>,
         assumptions: &mut Vec<Pred>,
         local_eqs: &mut BTreeMap<usize, Ty>,
     ) -> bool {
@@ -7079,10 +7179,7 @@ fn check_fun_group_with_ambient(
     ambient_override: Option<EffRow>,
 ) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
-    let mut base_scope = env.builtin_sigs.clone();
-    for (k, v) in &env.top_sigs {
-        base_scope.insert(k.clone(), v.clone());
-    }
+    let mut base_scope = ScopeEnv::new(&env.builtin_sigs, &env.top_sigs);
 
     let (assumed_classes, rigid_sig_ty, _sk_map) = match sig {
         Some(s) => engine.rigidify_scheme(s),
@@ -7155,9 +7252,19 @@ fn check_fun_group_with_ambient(
 
     let mut env_metas = BTreeSet::new();
     let mut env_row_metas = BTreeSet::new();
-    for sc in base_scope.values() {
-        engine.collect_metas(&sc.ty, &mut env_metas);
-        engine.collect_all_row_meta_ids(&sc.ty, &mut env_row_metas);
+    if !where_grouped.is_empty() {
+        for sc in base_scope.locals.values() {
+            if ty_has_meta(&sc.ty) {
+                engine.collect_metas(&sc.ty, &mut env_metas);
+                engine.collect_all_row_meta_ids(&sc.ty, &mut env_row_metas);
+            }
+        }
+        for sc in env.top_sigs.values() {
+            if ty_has_meta(&sc.ty) {
+                engine.collect_metas(&sc.ty, &mut env_metas);
+                engine.collect_all_row_meta_ids(&sc.ty, &mut env_row_metas);
+            }
+        }
     }
 
     let mut where_refs_in_where: BTreeSet<String> = BTreeSet::new();

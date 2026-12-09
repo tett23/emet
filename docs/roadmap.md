@@ -22,9 +22,8 @@
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
 - **TLA+ または Lean 4 によるマルチスレッド動作保証の完全証明**：並列テストスケジューラの TLA+ 仕様（`formal/TestScheduler.tla`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）をもとに、生成コードと並列ランタイム全体のデータ競合および決定性をモデル検査と証明で検証する。
 
-### 言語基盤、標準ライブラリ、ホスト組込、および性能予算
+### 言語基盤、標準ライブラリ、およびホスト組込
 
-- **LSP 応答予算（16 ms）および PR CI 予算（300 s）の導入と非破壊高速化（未実装）**：`Utf16LineIndex`、`DocumentState` キャッシュ、`ScopeIndex` 索引、および CI キャッシュと並列化を導入し、`docs/budgets.md` と `budget-check` で予算を監視する（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
 - **`.emet` 標準ライブラリの完備と Golem 固有型の非予約化（未実装）**：`E01013` による Golem 型予約排除を撤廃し、`stdlib/*.emet` 埋め込み、全 19 標準型クラス、および固定幅数値演算を実装する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
 - **ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API（未実装）**：[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md) の上に、文脈 `pub inline`/`block`/`filter`/`book`/`fn`、外部名、既定値付きキーワード引数、および `call_command` / C ABI を実装する（[ADR 0032](adr/0032-host-command-exports-and-keyword-args.md)）。
 
@@ -32,6 +31,10 @@
 
 - **FFI（Foreign Function Interface、他言語関数インタフェース）への対応**：v1 では libc 非依存および OpenSSL 非依存の自己完結ランタイムを維持して一般 FFI を持たず、v2 で外部言語（C ABI 等）との相互運用を行う FFI 機構を導入する。
 導入にあたっては、Algebraic Effect による作用追跡、メモリ安全境界、およびマルチスレッド安全性（データ競合や停止性への影響分離）と両立する呼び出し規約を ADR で定める。
+
+## 手で確かめる項目
+
+- **分割およびキャッシュ化後の PR CI 所要時間（300 s 以下）の実測確認**：[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md) の実装後、プルリクエスト上で [CI ワークフロー](../.github/workflows/ci.yml) および [Budget CI ワークフロー](../.github/workflows/budget-ci.yml) を実行し、非ドキュメント変更 PR のクリティカルパス所要時間の第 95 百分位が `300` s 以下であることを GitHub Actions の実行ログで確認する。
 
 ## 未決事項
 

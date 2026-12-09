@@ -435,9 +435,57 @@ pub struct ScopeIndex {
     pub imports: Vec<ImportUsage>,
     pub binder_ref_counts: Vec<usize>,
     pub top_level_external_refs: Vec<usize>,
+    sorted_refs: Vec<usize>,
+    ref_prefix_max_end: Vec<usize>,
+    sorted_binders: Vec<usize>,
+    binder_prefix_max_end: Vec<usize>,
 }
 
 impl ScopeIndex {
+    /// Creates an empty [`ScopeIndex`] for `module_id`.
+    #[must_use]
+    pub fn empty(module_id: ModuleId) -> Self {
+        Self {
+            module_id,
+            binders: Vec::new(),
+            top_levels: Vec::new(),
+            refs: Vec::new(),
+            imports: Vec::new(),
+            binder_ref_counts: Vec::new(),
+            top_level_external_refs: Vec::new(),
+            sorted_refs: Vec::new(),
+            ref_prefix_max_end: Vec::new(),
+            sorted_binders: Vec::new(),
+            binder_prefix_max_end: Vec::new(),
+        }
+    }
+
+    /// Returns reference indices sorted by `(span.start, span.end, original_index)`.
+    #[must_use]
+    pub fn sorted_ref_indices(&self) -> &[usize] {
+        &self.sorted_refs
+    }
+
+    /// Returns all binders whose span contains UTF-8 byte `offset`, ordered by `BinderId`.
+    #[must_use]
+    pub fn binders_containing(&self, offset: usize) -> Vec<&BinderInfo> {
+        let hi = self
+            .sorted_binders
+            .partition_point(|&i| self.binders[i].span.start <= offset);
+        let mut out = Vec::new();
+        for j in (0..hi).rev() {
+            if self.binder_prefix_max_end[j] <= offset {
+                break;
+            }
+            let idx = self.sorted_binders[j];
+            let b = &self.binders[idx];
+            if offset < b.span.end {
+                out.push(b);
+            }
+        }
+        out.sort_by_key(|b| b.id.0);
+        out
+    }
     /// Returns unused local parameter or pattern binders (excluding `_`-prefixed names).
     #[must_use]
     pub fn unused_local_binders(&self) -> Vec<&BinderInfo> {
@@ -510,19 +558,47 @@ impl ScopeIndex {
     /// Finds the innermost reference whose span contains UTF-8 byte `offset`.
     #[must_use]
     pub fn ref_at_offset(&self, offset: usize) -> Option<&ScopeRef> {
-        self.refs
-            .iter()
-            .filter(|r| r.span.start <= offset && offset < r.span.end)
-            .min_by_key(|r| r.span.end.saturating_sub(r.span.start))
+        let hi = self
+            .sorted_refs
+            .partition_point(|&i| self.refs[i].span.start <= offset);
+        let mut best: Option<(usize, usize)> = None;
+        for j in (0..hi).rev() {
+            if self.ref_prefix_max_end[j] <= offset {
+                break;
+            }
+            let idx = self.sorted_refs[j];
+            let r = &self.refs[idx];
+            if offset < r.span.end {
+                let len = r.span.end.saturating_sub(r.span.start);
+                if best.is_none_or(|(blen, bidx)| (len, idx) < (blen, bidx)) {
+                    best = Some((len, idx));
+                }
+            }
+        }
+        best.map(|(_, idx)| &self.refs[idx])
     }
 
     /// Finds the innermost local binder whose span contains UTF-8 byte `offset`.
     #[must_use]
     pub fn binder_at_offset(&self, offset: usize) -> Option<&BinderInfo> {
-        self.binders
-            .iter()
-            .filter(|b| b.span.start <= offset && offset < b.span.end)
-            .min_by_key(|b| b.span.end.saturating_sub(b.span.start))
+        let hi = self
+            .sorted_binders
+            .partition_point(|&i| self.binders[i].span.start <= offset);
+        let mut best: Option<(usize, usize)> = None;
+        for j in (0..hi).rev() {
+            if self.binder_prefix_max_end[j] <= offset {
+                break;
+            }
+            let idx = self.sorted_binders[j];
+            let b = &self.binders[idx];
+            if offset < b.span.end {
+                let len = b.span.end.saturating_sub(b.span.start);
+                if best.is_none_or(|(blen, bidx)| (len, idx) < (blen, bidx)) {
+                    best = Some((len, idx));
+                }
+            }
+        }
+        best.map(|(_, idx)| &self.binders[idx])
     }
 
     /// Finds the top-level declaration whose span contains UTF-8 byte `offset`.
@@ -1991,6 +2067,24 @@ impl ScopeResolver {
     }
 
     fn finish(self) -> ScopeIndex {
+        let mut sorted_refs: Vec<usize> = (0..self.refs.len()).collect();
+        sorted_refs.sort_by_key(|&i| (self.refs[i].span.start, self.refs[i].span.end, i));
+        let mut ref_prefix_max_end = Vec::with_capacity(sorted_refs.len());
+        let mut max_end = 0usize;
+        for &i in &sorted_refs {
+            max_end = max_end.max(self.refs[i].span.end);
+            ref_prefix_max_end.push(max_end);
+        }
+
+        let mut sorted_binders: Vec<usize> = (0..self.binders.len()).collect();
+        sorted_binders.sort_by_key(|&i| (self.binders[i].span.start, self.binders[i].span.end, i));
+        let mut binder_prefix_max_end = Vec::with_capacity(sorted_binders.len());
+        let mut max_b_end = 0usize;
+        for &i in &sorted_binders {
+            max_b_end = max_b_end.max(self.binders[i].span.end);
+            binder_prefix_max_end.push(max_b_end);
+        }
+
         ScopeIndex {
             module_id: self.module_id,
             binders: self.binders,
@@ -1999,6 +2093,10 @@ impl ScopeResolver {
             imports: self.imports,
             binder_ref_counts: self.binder_ref_counts,
             top_level_external_refs: self.top_level_external_refs,
+            sorted_refs,
+            ref_prefix_max_end,
+            sorted_binders,
+            binder_prefix_max_end,
         }
     }
 }

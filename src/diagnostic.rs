@@ -198,6 +198,50 @@ impl Span {
     }
 }
 
+/// Precomputed line-start byte offsets for fast batch `Span` construction.
+#[derive(Debug, Clone)]
+pub struct SourceLineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl SourceLineIndex {
+    /// Builds a line-start offset index in a single pass over `source`.
+    #[must_use]
+    pub fn new(source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (idx, &b) in source.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    /// Computes a 1-based [`Span`] from UTF-8 byte offsets in `source`.
+    #[must_use]
+    pub fn span(&self, file: impl Into<String>, source: &str, start: usize, end: usize) -> Span {
+        let safe_start = floor_char_boundary(source, start.min(source.len()));
+        let safe_end = ceil_char_boundary(source, end.clamp(safe_start, source.len()));
+        let line_idx = self
+            .line_starts
+            .partition_point(|&s| s <= safe_start)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx];
+        let slice = &source[line_start..safe_start];
+        let col_offset = if slice.is_ascii() {
+            slice.len()
+        } else {
+            slice.chars().count()
+        };
+        Span {
+            file: file.into(),
+            range: ByteRange::new(safe_start, safe_end),
+            line: line_idx + 1,
+            column: 1 + col_offset,
+        }
+    }
+}
+
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;

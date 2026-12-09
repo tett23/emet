@@ -1,0 +1,202 @@
+-- LSP performance benchmark fixture (202 lines, 100 top-level functions)
+
+fn001 :: Int -> Int
+fn001 x = x + 1
+fn002 :: Int -> Int
+fn002 x = fn001 x + 1
+fn003 :: Int -> Int
+fn003 x = fn002 x + 1
+fn004 :: Int -> Int
+fn004 x = fn003 x + 1
+fn005 :: Int -> Int
+fn005 x = fn004 x + 1
+fn006 :: Int -> Int
+fn006 x = fn005 x + 1
+fn007 :: Int -> Int
+fn007 x = fn006 x + 1
+fn008 :: Int -> Int
+fn008 x = fn007 x + 1
+fn009 :: Int -> Int
+fn009 x = fn008 x + 1
+fn010 :: Int -> Int
+fn010 x = fn009 x + 1
+fn011 :: Int -> Int
+fn011 x = fn010 x + 1
+fn012 :: Int -> Int
+fn012 x = fn011 x + 1
+fn013 :: Int -> Int
+fn013 x = fn012 x + 1
+fn014 :: Int -> Int
+fn014 x = fn013 x + 1
+fn015 :: Int -> Int
+fn015 x = fn014 x + 1
+fn016 :: Int -> Int
+fn016 x = fn015 x + 1
+fn017 :: Int -> Int
+fn017 x = fn016 x + 1
+fn018 :: Int -> Int
+fn018 x = fn017 x + 1
+fn019 :: Int -> Int
+fn019 x = fn018 x + 1
+fn020 :: Int -> Int
+fn020 x = fn019 x + 1
+fn021 :: Int -> Int
+fn021 x = fn020 x + 1
+fn022 :: Int -> Int
+fn022 x = fn021 x + 1
+fn023 :: Int -> Int
+fn023 x = fn022 x + 1
+fn024 :: Int -> Int
+fn024 x = fn023 x + 1
+fn025 :: Int -> Int
+fn025 x = fn024 x + 1
+fn026 :: Int -> Int
+fn026 x = fn025 x + 1
+fn027 :: Int -> Int
+fn027 x = fn026 x + 1
+fn028 :: Int -> Int
+fn028 x = fn027 x + 1
+fn029 :: Int -> Int
+fn029 x = fn028 x + 1
+fn030 :: Int -> Int
+fn030 x = fn029 x + 1
+fn031 :: Int -> Int
+fn031 x = fn030 x + 1
+fn032 :: Int -> Int
+fn032 x = fn031 x + 1
+fn033 :: Int -> Int
+fn033 x = fn032 x + 1
+fn034 :: Int -> Int
+fn034 x = fn033 x + 1
+fn035 :: Int -> Int
+fn035 x = fn034 x + 1
+fn036 :: Int -> Int
+fn036 x = fn035 x + 1
+fn037 :: Int -> Int
+fn037 x = fn036 x + 1
+fn038 :: Int -> Int
+fn038 x = fn037 x + 1
+fn039 :: Int -> Int
+fn039 x = fn038 x + 1
+fn040 :: Int -> Int
+fn040 x = fn039 x + 1
+fn041 :: Int -> Int
+fn041 x = fn040 x + 1
+fn042 :: Int -> Int
+fn042 x = fn041 x + 1
+fn043 :: Int -> Int
+fn043 x = fn042 x + 1
+fn044 :: Int -> Int
+fn044 x = fn043 x + 1
+fn045 :: Int -> Int
+fn045 x = fn044 x + 1
+fn046 :: Int -> Int
+fn046 x = fn045 x + 1
+fn047 :: Int -> Int
+fn047 x = fn046 x + 1
+fn048 :: Int -> Int
+fn048 x = fn047 x + 1
+fn049 :: Int -> Int
+fn049 x = fn048 x + 1
+fn050 :: Int -> Int
+fn050 x = fn049 x + 1
+fn051 :: Int -> Int
+fn051 x = fn050 x + 1
+fn052 :: Int -> Int
+fn052 x = fn051 x + 1
+fn053 :: Int -> Int
+fn053 x = fn052 x + 1
+fn054 :: Int -> Int
+fn054 x = fn053 x + 1
+fn055 :: Int -> Int
+fn055 x = fn054 x + 1
+fn056 :: Int -> Int
+fn056 x = fn055 x + 1
+fn057 :: Int -> Int
+fn057 x = fn056 x + 1
+fn058 :: Int -> Int
+fn058 x = fn057 x + 1
+fn059 :: Int -> Int
+fn059 x = fn058 x + 1
+fn060 :: Int -> Int
+fn060 x = fn059 x + 1
+fn061 :: Int -> Int
+fn061 x = fn060 x + 1
+fn062 :: Int -> Int
+fn062 x = fn061 x + 1
+fn063 :: Int -> Int
+fn063 x = fn062 x + 1
+fn064 :: Int -> Int
+fn064 x = fn063 x + 1
+fn065 :: Int -> Int
+fn065 x = fn064 x + 1
+fn066 :: Int -> Int
+fn066 x = fn065 x + 1
+fn067 :: Int -> Int
+fn067 x = fn066 x + 1
+fn068 :: Int -> Int
+fn068 x = fn067 x + 1
+fn069 :: Int -> Int
+fn069 x = fn068 x + 1
+fn070 :: Int -> Int
+fn070 x = fn069 x + 1
+fn071 :: Int -> Int
+fn071 x = fn070 x + 1
+fn072 :: Int -> Int
+fn072 x = fn071 x + 1
+fn073 :: Int -> Int
+fn073 x = fn072 x + 1
+fn074 :: Int -> Int
+fn074 x = fn073 x + 1
+fn075 :: Int -> Int
+fn075 x = fn074 x + 1
+fn076 :: Int -> Int
+fn076 x = fn075 x + 1
+fn077 :: Int -> Int
+fn077 x = fn076 x + 1
+fn078 :: Int -> Int
+fn078 x = fn077 x + 1
+fn079 :: Int -> Int
+fn079 x = fn078 x + 1
+fn080 :: Int -> Int
+fn080 x = fn079 x + 1
+fn081 :: Int -> Int
+fn081 x = fn080 x + 1
+fn082 :: Int -> Int
+fn082 x = fn081 x + 1
+fn083 :: Int -> Int
+fn083 x = fn082 x + 1
+fn084 :: Int -> Int
+fn084 x = fn083 x + 1
+fn085 :: Int -> Int
+fn085 x = fn084 x + 1
+fn086 :: Int -> Int
+fn086 x = fn085 x + 1
+fn087 :: Int -> Int
+fn087 x = fn086 x + 1
+fn088 :: Int -> Int
+fn088 x = fn087 x + 1
+fn089 :: Int -> Int
+fn089 x = fn088 x + 1
+fn090 :: Int -> Int
+fn090 x = fn089 x + 1
+fn091 :: Int -> Int
+fn091 x = fn090 x + 1
+fn092 :: Int -> Int
+fn092 x = fn091 x + 1
+fn093 :: Int -> Int
+fn093 x = fn092 x + 1
+fn094 :: Int -> Int
+fn094 x = fn093 x + 1
+fn095 :: Int -> Int
+fn095 x = fn094 x + 1
+fn096 :: Int -> Int
+fn096 x = fn095 x + 1
+fn097 :: Int -> Int
+fn097 x = fn096 x + 1
+fn098 :: Int -> Int
+fn098 x = fn097 x + 1
+fn099 :: Int -> Int
+fn099 x = fn098 x + 1
+pub fn100 :: Int -> Int
+fn100 x = fn099 x + 1

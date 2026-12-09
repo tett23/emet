@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::check::check_module;
 use crate::diagnostic::{
-    Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, Severity, SourceMap, Span,
+    Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, Severity, SourceLineIndex, SourceMap,
     format_diagnostics,
 };
 use crate::fmt::discover_emet_files;
@@ -248,13 +248,14 @@ pub(crate) fn emit_scope_lints(
     extra_used: Option<&BTreeSet<(Namespace, String)>>,
     bag: &mut DiagnosticBag,
 ) {
+    let line_index = SourceLineIndex::new(source);
     for imp in scope.unused_imports() {
         let key = imp.display_name();
         if !key.is_empty() {
             bag.push(
                 Diagnostic::warning(
                     CODE_UNUSED_IMPORT,
-                    Span::from_source(file, source, imp.span.start, imp.span.end),
+                    line_index.span(file, source, imp.span.start, imp.span.end),
                     format!("unused import `{key}`"),
                 )
                 .with_help("remove the unused `import` declaration"),
@@ -266,7 +267,7 @@ pub(crate) fn emit_scope_lints(
         bag.push(
             Diagnostic::warning(
                 CODE_UNUSED_PARAM,
-                Span::from_source(file, source, binder.span.start, binder.span.end),
+                line_index.span(file, source, binder.span.start, binder.span.end),
                 format!("unused pattern or parameter variable `{}`", binder.name),
             )
             .with_help(format!(
@@ -291,7 +292,7 @@ pub(crate) fn emit_scope_lints(
         bag.push(
             Diagnostic::warning(
                 CODE_UNUSED_PRIVATE_DECL,
-                Span::from_source(file, source, decl.span.start, decl.span.end),
+                line_index.span(file, source, decl.span.start, decl.span.end),
                 format!("unused private {} `{}`", decl.kind.label(), decl.name),
             )
             .with_help(format!(

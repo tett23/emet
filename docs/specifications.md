@@ -175,6 +175,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 `hover` による局所変数と `where` 束縛と推論型表示および `typeDefinition` ジャンプは、現行バッファと `last_checked_text` が一致するときだけ `TypeCheckArtifacts` を参照し、古いスナップショット上での推測返却を行わない。
 `prepareRename` と `rename` は組み込み名、キーワード、およびリテラルを拒否し、`src/scope.rs` を用いて局所スコープまたはインポート関連モジュール跨ぎの `WorkspaceEdit` を生成し、不正識別子や衝突（`E02104` / `E02108`）を `-32602` で拒否する。
 `formatting` は `format_source` へ接続して構文エラー時は編集を返さず、`codeAction` は要求範囲と `context.only` を尊重した上で `E07102` への衝突安全な `_<name>` 置換と `E07101` および `E02109` の行削除を返す（空の取り込み `import M ()` と `import "<path>" ()` は `E07101` クイックフィックス、補完、およびホバーの名前供給元から除外しつつアウトラインとリネームで保持する、[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
+内部表現では、各文書ごとに事前構築した `Utf16LineIndex`（`formal/LspUtf16.lean` と同値な UTF-8 と UTF-16 変換）、無損失字句列 `Vec<LosslessToken>`、および親ディレクトリ単位のマニフェスト探索キャッシュを保持し、`ScopeIndex` の開始位置二分探索索引、`OnceLock` 共有の標準型環境基盤、`recover_parsed_prefix` の宣言境界二分探索、および非ワークスペース経路の重複 `resolve_module_scope` 排除によって、`didChange`、`semanticTokens/full`、`hover`、および `completion` の応答中央値をすべて `16` ms 以下へ保つ（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
 
 ## 標準ライブラリと独立ランタイム基盤
 
@@ -228,6 +229,15 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
 - **CI スモーク実行と定期ファジング**：プルリクエストおよび `main` プッシュ時は [CI ワークフロー](../.github/workflows/ci.yml) の `fuzz` ジョブ（`docs_only != 'true'` のみ）が全 12 ターゲットを 30 秒ずつスモーク実行し、週 2 回（毎週月曜・木曜 03:23 UTC）の [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) がコーパスをキャッシュ継承しながら `--seeds` 付きで 600 秒ずつ実行する。
 
+## 性能予算と CI 運用
+
+`emet` の応答性と CI 待機時間を継続的に監視するため、性能予算の一覧を [docs/budgets.md](budgets.md) に定めている（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
+
+- **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
+- **PR CI 予算（300 s）**：[CI ワークフロー](../.github/workflows/ci.yml) は `rust` 検査を `rust-test` と `rust-musl` に並列分割し、40 桁 SHA で固定した `actions/cache` で `rust-test`、`rust-musl`、および 12 ターゲット `fuzz` ジョブの成果物を再利用してクリティカルパス所要時間の第 `95` 百分位を `300` s 以下に保つ。
+  `rust-test` 内では `scripts/ci/validate-budgets.sh` が模擬 CI 履歴（`count: 20`、`p95: 300`）で `bin/budget-check --measure-to` の全 `5` 行が `R` となることを検証する。
+- **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
+
 ## ADR 一覧
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`）
@@ -259,3 +269,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`accepted`）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
 - [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
+- [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`accepted`）
