@@ -129,6 +129,9 @@ TLS 1.2 および TLS 1.3 のレコード処理と鍵確立状態の安全性は
 | `Emet.McoreIr.classifyHandlerClause` | `src/effects.rs` の `classify_handler_clause` | `TailResumptive`、`Abortive`、および `GeneralCont` の静的分類モデル |
 | `Emet.McoreIr.handlerKind_exhaustive` | `src/effects.rs` の `classify_handler_clause` | 任意のハンドラ節本体がいずれかの `HandlerKind` へ分類される網羅性 |
 | `Emet.McoreIr.handlerKind_unique` | `src/effects.rs` の `classify_handler_clause` | `TailResumptive`、`Abortive`、および `GeneralCont` の相互排他的一意性 |
+| `Emet.McoreIr.validHeaderFlags` / `v2_flags_within_known_mask` | `src/compiler/mcore_ir.rs` の `parse_frontend_core_binary` | `MCOR` v1（`flags = 0`）および v2（`flags <= 3`）のヘッダ検証境界（[ADR 0025](../adr/0025-mimoid-library-backend-and-mcor-v2.md)） |
+| `Emet.McoreIr.validBigIntWords` / `bigIntWords_bounded` | `src/compiler/mcore_ir.rs` の `MAX_EXACT_INT_WORDS` | `BigIntLit` の 64 ワード（4096 ビット）上限および 65 ワード以上拒否 |
+| `Emet.McoreIr.mcoreIrV2_leaf_tags_depth_one` | `src/compiler/mcore_ir.rs` の `decode_expr` | v2 タグ `23`（`HostOpaqueLit`）と `24`（`BigIntLit`）の葉復号と深さ `4096` 停止性保持 |
 
 ## RFC 8949 最短 CBOR 符号化および深度境界モデル（Lean 4）
 

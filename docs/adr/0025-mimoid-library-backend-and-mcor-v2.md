@@ -1,6 +1,6 @@
 # ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

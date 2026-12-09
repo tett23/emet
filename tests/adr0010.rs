@@ -201,10 +201,10 @@ fn build_synthetic_pt_dynamic_vdso(
 }
 
 #[test]
-fn adr0010_i1_linux_artifacts_have_no_dynamic_c_library_deps() {
+fn adr0025_i1_adr0010_i1_linux_artifacts_have_no_dynamic_c_library_deps() {
     let root = repo_root();
 
-    // 1. No external dependencies in Cargo.toml / Cargo.lock.
+    // 1. Only zero-dependency `mimoid` allowed in Cargo.toml / Cargo.lock.
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -213,10 +213,17 @@ fn adr0010_i1_linux_artifacts_have_no_dynamic_c_library_deps() {
         .split('[')
         .next()
         .unwrap_or("");
-    assert!(
-        deps_section.trim().is_empty(),
-        "`[dependencies]` in Cargo.toml must remain empty"
-    );
+    for line in deps_section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        assert_eq!(
+            key, "mimoid",
+            "only zero-dep `mimoid` is permitted in `[dependencies]`, got `{trimmed}`"
+        );
+    }
 
     // 2. Runtime modules (mod.rs, dns.rs, x509.rs) must gate out std::fs/std::net/std::process on Linux.
     for rel in [

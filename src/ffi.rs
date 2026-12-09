@@ -9,12 +9,14 @@ use std::slice;
 use std::sync::Arc;
 
 use crate::cbor::{encode_cbor, parse_cbor};
+use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
-    EmbedEngine, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation,
-    IdePosition, IdeRange, IdeTextEdit, LoadedProgram, code_actions_at, completions_at,
-    definition_at, document_symbols, format_text, hover_at, lint_project, references_at, rename_at,
-    semantic_tokens, type_definition_at,
+    AbiManifest, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, HostDispatchMode, IdeCodeAction,
+    IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation, IdePosition, IdeRange,
+    IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode, code_actions_at,
+    completions_at, definition_at, document_symbols, format_text, hover_at, lint_project,
+    references_at, rename_at, semantic_tokens, type_definition_at,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
 use crate::json::JsonValue;
@@ -408,6 +410,90 @@ pub unsafe extern "C" fn emet_call_cbor(
             }
             Err(bag) => {
                 write_err_cbor(out_resp_cbor, "evaluation error", Some(&bag));
+                1
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
+/// Compiles a loaded [`EmetProgram`] to target bytes via `mimoid` and returns raw output bytes
+/// in `out_artifact` plus CBOR-encoded `AbiManifest` metadata in `out_resp_cbor`.
+///
+/// # Safety
+///
+/// `program` must be a valid non-null pointer to [`EmetProgram`], `req_cbor_ptr` must be
+/// readable for `req_cbor_len` bytes, and `out_artifact` / `out_resp_cbor` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_compile_cbor(
+    program: *const EmetProgram,
+    req_cbor_ptr: *const u8,
+    req_cbor_len: usize,
+    out_artifact: *mut EmetBytes,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_artifact.is_null() {
+            unsafe {
+                *out_artifact = EmetBytes::empty();
+            }
+        }
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        if program.is_null() {
+            write_err_cbor(out_resp_cbor, "null program pointer", None);
+            return 2;
+        }
+        let Some(req_bytes) = (unsafe { read_cbor_slice(req_cbor_ptr, req_cbor_len) }) else {
+            write_err_cbor(out_resp_cbor, "null CBOR request pointer", None);
+            return 2;
+        };
+        let req = match parse_cbor(req_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_err_cbor(out_resp_cbor, &format!("invalid CBOR request: {e}"), None);
+                return 2;
+            }
+        };
+
+        let opts = match parse_compile_options(&req) {
+            Ok(o) => o,
+            Err(msg) => {
+                write_err_cbor(out_resp_cbor, &msg, None);
+                return 2;
+            }
+        };
+
+        let prog = unsafe { &*program };
+        match prog.inner.compile(&opts) {
+            Ok(compiled) => {
+                if !out_artifact.is_null() {
+                    unsafe {
+                        *out_artifact = EmetBytes::from_vec(compiled.artifact);
+                    }
+                }
+                let resp = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    (
+                        "target".into(),
+                        JsonValue::String(compiled.target.as_str().to_owned()),
+                    ),
+                    ("abi".into(), abi_manifest_to_json(&compiled.abi)),
+                ]);
+                write_json_as_cbor(out_resp_cbor, &resp);
+                0
+            }
+            Err(bag) => {
+                write_err_cbor(out_resp_cbor, "compile failed", Some(&bag));
                 1
             }
         }
@@ -1006,6 +1092,207 @@ fn doc_symbol_to_json(s: &IdeDocumentSymbol) -> JsonValue {
         entries.push(("detail".into(), JsonValue::String(d.clone())));
     }
     JsonValue::Object(entries)
+}
+
+fn parse_compile_options(req: &JsonValue) -> Result<EmbedCompileOptions, String> {
+    let mut opts = EmbedCompileOptions::default();
+    if let Some(t) = req.get("target").and_then(JsonValue::as_str) {
+        opts.target = TargetTriple::parse(t)?;
+    }
+    if let Some(e) = req.get("emit").and_then(JsonValue::as_str) {
+        opts.emit = match e {
+            "auto" => EmbedEmitKind::Auto,
+            "exe" => EmbedEmitKind::Exe,
+            "obj" => EmbedEmitKind::Obj,
+            "staticlib" | "static-lib" | "static_lib" => EmbedEmitKind::StaticLib,
+            "sharedlib" | "shared-lib" | "shared_lib" => EmbedEmitKind::SharedLib,
+            other => return Err(format!("unsupported emit kind `{other}`")),
+        };
+    }
+    if let Some(opt) = req.get("optimize").and_then(JsonValue::as_bool) {
+        opts.optimize = opt;
+    }
+    if let Some(tc) = req.get("tail_call").and_then(JsonValue::as_bool) {
+        opts.tail_call = tc;
+    }
+    if let Some(mod_name) = req.get("host_import_module").and_then(JsonValue::as_str) {
+        opts.host_import_module = mod_name.to_owned();
+    }
+    if let Some(hd) = req.get("host_dispatch").and_then(JsonValue::as_str) {
+        opts.host_dispatch = match hd {
+            "context_table" | "ContextTable" => HostDispatchMode::ContextTable,
+            "direct_extern" | "DirectExtern" => HostDispatchMode::DirectExtern,
+            other => return Err(format!("unsupported host_dispatch `{other}`")),
+        };
+    }
+    if let Some(sp) = req.get("symbol_prefix") {
+        opts.symbol_prefix = match sp {
+            JsonValue::Null => None,
+            JsonValue::String(s) => Some(s.clone()),
+            _ => return Err("symbol_prefix must be string or null".to_owned()),
+        };
+    }
+    if let Some(m) = req.get("metering").and_then(JsonValue::as_str) {
+        opts.limits.metering = match m {
+            "disabled" => MeteringMode::Disabled,
+            "aggregated" => MeteringMode::Aggregated,
+            "exact" => MeteringMode::Exact,
+            other => return Err(format!("unsupported metering mode `{other}`")),
+        };
+    }
+    if let Some(sl) = req.get("step_limit") {
+        if let Some(JsonValue::Number(raw)) = Some(sl) {
+            opts.limits.default_step_limit = raw
+                .parse::<i64>()
+                .map_err(|_| format!("invalid step_limit `{raw}`"))?;
+        } else {
+            return Err("step_limit must be an integer".to_owned());
+        }
+    }
+    if let Some(dl) = req.get("depth_limit").and_then(JsonValue::as_u64) {
+        opts.limits.default_depth_limit =
+            u32::try_from(dl).map_err(|_| format!("depth_limit {dl} overflows u32"))?;
+    }
+    if let Some(hl) = req.get("heap_limit_bytes") {
+        opts.limits.heap_limit_bytes = match hl {
+            JsonValue::Null => None,
+            val => Some(
+                val.as_u64()
+                    .ok_or_else(|| "heap_limit_bytes must be integer or null".to_owned())?,
+            ),
+        };
+    }
+    if let Some(tm) = req.get("trap_mode").and_then(JsonValue::as_str) {
+        opts.limits.trap_mode = match tm {
+            "wasm_trap" | "WasmTrap" => TrapMode::WasmTrap,
+            "structured_error" | "StructuredError" => TrapMode::StructuredError,
+            other => return Err(format!("unsupported trap_mode `{other}`")),
+        };
+    }
+    Ok(opts)
+}
+
+fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
+    match vt {
+        MimoidValType::Scalar => "scalar",
+        MimoidValType::HeapPtr => "heap_ptr",
+        MimoidValType::SmallInt => "small_int",
+        MimoidValType::Unknown => "unknown",
+        MimoidValType::HostOpaque => "host_opaque",
+    }
+}
+
+fn purity_str(p: mimoid::Purity) -> &'static str {
+    match p {
+        mimoid::Purity::TotalPure => "total_pure",
+        mimoid::Purity::PartialPure => "partial_pure",
+        mimoid::Purity::ReadOnlyEffect => "read_only_effect",
+        mimoid::Purity::MutOrHostEffect => "mut_or_host_effect",
+    }
+}
+
+fn abi_manifest_to_json(abi: &AbiManifest) -> JsonValue {
+    let exports = abi
+        .exports
+        .iter()
+        .map(|f| {
+            JsonValue::Object(vec![
+                ("name".into(), JsonValue::String(f.name.clone())),
+                (
+                    "params".into(),
+                    JsonValue::Array(
+                        f.params
+                            .iter()
+                            .map(|vt| JsonValue::String(mimoid_val_type_str(*vt).to_owned()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "ret".into(),
+                    JsonValue::String(mimoid_val_type_str(f.ret).to_owned()),
+                ),
+            ])
+        })
+        .collect();
+    let ctors = abi
+        .ctors
+        .iter()
+        .map(|c| {
+            JsonValue::Object(vec![
+                ("name".into(), JsonValue::String(c.name.clone())),
+                ("tag".into(), JsonValue::Number(c.tag.to_string())),
+                ("arity".into(), JsonValue::Number(c.arity.to_string())),
+                (
+                    "field_types".into(),
+                    JsonValue::Array(
+                        c.field_types
+                            .iter()
+                            .map(|vt| JsonValue::String(mimoid_val_type_str(*vt).to_owned()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let host_effects = abi
+        .host_effects
+        .iter()
+        .map(|he| {
+            JsonValue::Object(vec![
+                (
+                    "eff".into(),
+                    he.eff
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
+                ),
+                ("op".into(), JsonValue::String(he.op.clone())),
+                (
+                    "params".into(),
+                    JsonValue::Array(
+                        he.params
+                            .iter()
+                            .map(|vt| JsonValue::String(mimoid_val_type_str(*vt).to_owned()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "ret".into(),
+                    JsonValue::String(mimoid_val_type_str(he.ret).to_owned()),
+                ),
+                (
+                    "purity".into(),
+                    JsonValue::String(purity_str(he.purity).to_owned()),
+                ),
+                (
+                    "import_module".into(),
+                    he.import_module
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
+                ),
+                (
+                    "import_name".into(),
+                    he.import_name
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
+                ),
+                ("metered".into(), JsonValue::Bool(he.metered)),
+            ])
+        })
+        .collect();
+    let host_opaque_types = abi
+        .host_opaque_types
+        .iter()
+        .map(|s| JsonValue::String(s.clone()))
+        .collect();
+    JsonValue::Object(vec![
+        ("exports".into(), JsonValue::Array(exports)),
+        ("ctors".into(), JsonValue::Array(ctors)),
+        ("host_effects".into(), JsonValue::Array(host_effects)),
+        (
+            "host_opaque_types".into(),
+            JsonValue::Array(host_opaque_types),
+        ),
+    ])
 }
 
 fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {

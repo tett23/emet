@@ -11,8 +11,9 @@ use emet::compiler::mcore::{
 use emet::compiler::mcore_ir::{
     BuiltinKind, ConstraintPred, FrontendAlt, FrontendBuiltin, FrontendCoreModule, FrontendCtor,
     FrontendExpr, FrontendFunc, FrontendHandler, FrontendPrimOp, FrontendValType, HandlerKind,
-    MCORE_BIN_FLAGS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_MAX_EXPR_DEPTH,
-    compile_source_to_mcore_ir, emit_mcore_ir_from_module, lower_core_to_mcore_ir,
+    MAX_EXACT_INT_WORDS, MCORE_BIN_FLAGS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
+    MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir,
+    emit_mcore_ir_from_module, lower_core_to_mcore_ir,
 };
 use emet::compiler::{BuildConfig, EmitKind};
 use emet::diagnostic::{DiagnosticBag, DiagnosticCode};
@@ -91,6 +92,7 @@ fn adr0016_i1_generated_mcor_binary_roundtrip_and_string_dedup() {
         source_lang: Some("emet".to_owned()),
         ctors: Vec::new(),
         builtins: Vec::new(),
+        host_effects: Vec::new(),
         funcs: Vec::new(),
     };
     let empty_bytes = empty_mod.to_binary_bytes().expect("encode empty module");
@@ -151,30 +153,57 @@ main = sumTupleAndList (1, 2) [3, 4] True \"ok\"
 }
 
 #[test]
-fn adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
+fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
     let registry = DiagnosticRegistry::builtin();
     let cfg = BuildConfig {
         emit: EmitKind::McoreIr,
         ..BuildConfig::default()
     };
 
-    // i64::MAX + 1 must fail without truncation.
-    let overflow_pos = "bigPos :: Int\nbigPos = 9223372036854775808\n";
-    let err_pos = compile_source_to_mcore_ir("BigPos.emet", overflow_pos, &cfg)
-        .expect_err("i64::MAX + 1 must be rejected");
+    // i64::MAX + 1 and i64::MIN - 1 now lower cleanly to MCOR v2 BigIntLit (ADR 0025).
+    let big_pos_src = "bigPos :: Int\nbigPos = 9223372036854775808\n";
+    let big_pos_bytes = compile_source_to_mcore_ir("BigPos.emet", big_pos_src, &cfg)
+        .expect("i64::MAX + 1 must lower to MCOR v2 BigIntLit");
+    let big_pos_mod = FrontendCoreModule::from_binary_bytes(&big_pos_bytes).expect("decode BigPos");
+    assert_eq!(big_pos_mod.schema_version, MCORE_IR_SCHEMA_VERSION_V2);
+
+    let big_neg_src = "bigNeg :: Int\nbigNeg = -9223372036854775809\n";
+    let big_neg_bytes = compile_source_to_mcore_ir("BigNeg.emet", big_neg_src, &cfg)
+        .expect("i64::MIN - 1 must lower to MCOR v2 BigIntLit");
+    let big_neg_mod = FrontendCoreModule::from_binary_bytes(&big_neg_bytes).expect("decode BigNeg");
+    assert_eq!(big_neg_mod.schema_version, MCORE_IR_SCHEMA_VERSION_V2);
+
+    // > 64-word (>= 2^4096) BigIntLit must fail with E09001 without truncation.
+    let overflow_mod = FrontendCoreModule {
+        schema_version: MCORE_IR_SCHEMA_VERSION_V2,
+        source_lang: Some("emet".to_owned()),
+        ctors: Vec::new(),
+        builtins: Vec::new(),
+        host_effects: Vec::new(),
+        funcs: vec![FrontendFunc {
+            name: "tooBig".to_owned(),
+            is_pub: true,
+            params: Vec::new(),
+            param_types: Vec::new(),
+            ret_type: FrontendValType::Scalar,
+            constraints: Vec::new(),
+            erased_params: BTreeSet::new(),
+            assumes: Vec::new(),
+            body: FrontendExpr::BigIntLit {
+                neg: false,
+                words: vec![1; MAX_EXACT_INT_WORDS + 1],
+            },
+        }],
+    };
+    let err_pos = overflow_mod
+        .validate()
+        .expect_err("65-word BigIntLit must be rejected");
     let code_pos = first_code(&err_pos).expect("diagnostic code");
+    assert_eq!(code_pos, DiagnosticCode::from_static("E09001"));
     assert!(
         registry.get(code_pos).is_some(),
         "unregistered code {code_pos}"
     );
-
-    // i64::MIN - 1 must fail without truncation.
-    let overflow_neg = "bigNeg :: Int\nbigNeg = -9223372036854775809\n";
-    let err_neg = compile_source_to_mcore_ir("BigNeg.emet", overflow_neg, &cfg)
-        .expect_err("i64::MIN - 1 must be rejected");
-    let code_neg = first_code(&err_neg).expect("diagnostic code");
-    assert_eq!(code_pos, code_neg);
-    assert!(registry.get(code_neg).is_some());
 
     // Rat literal must fail without rounding.
     let rat_src = "half :: Rat\nhalf = 0.5\n";
@@ -193,6 +222,7 @@ fn adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
         source_lang: Some("emet".to_owned()),
         ctors: Vec::new(),
         builtins: Vec::new(),
+        host_effects: Vec::new(),
         funcs: vec![FrontendFunc {
             name: "deep4096".to_owned(),
             is_pub: true,
@@ -216,6 +246,7 @@ fn adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
         source_lang: Some("emet".to_owned()),
         ctors: Vec::new(),
         builtins: Vec::new(),
+        host_effects: Vec::new(),
         funcs: vec![FrontendFunc {
             name: "deep4097".to_owned(),
             is_pub: true,
@@ -275,6 +306,7 @@ fn adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
         source_lang: Some("emet".to_owned()),
         ctors: Vec::new(),
         builtins: Vec::new(),
+        host_effects: Vec::new(),
         funcs: Vec::new(),
     }
     .to_binary_bytes()
@@ -287,8 +319,9 @@ fn adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_rejected() {
         ("legacy_json", br#"{"schema_version":1,"funcs":[]}"#),
         ("short_header", b"MCOR\x01\x00"),
         ("bad_magic", b"NOPE\x01\x00\x00\x00"),
-        ("bad_version", b"MCOR\x02\x00\x00\x00"),
+        ("bad_version", b"MCOR\x03\x00\x00\x00"),
         ("bad_flags", b"MCOR\x01\x00\x01\x00"),
+        ("bad_v2_flags", b"MCOR\x02\x00\x04\x00"),
         ("truncated_eof", &truncated),
         ("trailing_byte", &trailing),
         ("oob_str_id", &oob_str),
@@ -561,6 +594,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             arity: 0,
             kind: BuiltinKind::Stub,
         }],
+        host_effects: Vec::new(),
         funcs: vec![FrontendFunc {
             name: "all23".to_owned(),
             is_pub: true,
@@ -689,7 +723,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
 }
 
 #[test]
-fn adr0016_a2_emet_source_mcore_ir_cli_integration_and_zero_deps() {
+fn adr0025_i1_adr0016_a2_emet_source_mcore_ir_cli_integration_and_zero_deps() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
     let deps_section = cargo_toml
@@ -697,10 +731,17 @@ fn adr0016_a2_emet_source_mcore_ir_cli_integration_and_zero_deps() {
         .nth(1)
         .and_then(|rest| rest.split('[').next())
         .expect("[dependencies] section");
-    assert!(
-        deps_section.trim().is_empty(),
-        "Cargo.toml [dependencies] must stay empty, found:\n{deps_section}"
-    );
+    for line in deps_section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        assert_eq!(
+            key, "mimoid",
+            "Cargo.toml [dependencies] permits only zero-dep `mimoid`, found:\n{deps_section}"
+        );
+    }
 
     let src = "\
 data Point = Point { x :: Int, y :: Int }

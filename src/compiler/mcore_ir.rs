@@ -1,5 +1,5 @@
-//! Pure-Rust `mcore-ir v1` (`MCOR`) binary model, iterative encoder/decoder,
-//! and lowering from Emet `mCore` (`ADR 0016`).
+//! Pure-Rust `mcore-ir v1`/`v2` (`MCOR`) binary model, iterative encoder/decoder,
+//! and lowering from Emet `mCore` (`ADR 0016`, `ADR 0017`, `ADR 0025`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -10,6 +10,7 @@ use crate::compiler::mcore::{
     PrimOp as CorePrimOp, lower_module_to_mcore_with_meta, optimize_mcore,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::embed::HostModuleSpec;
 use crate::numeric::{BigInt, BigNat};
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
 
@@ -17,9 +18,14 @@ pub use crate::compiler::mcore::{CycleMode, Purity};
 pub use crate::effects::HandlerKind;
 
 pub const MCORE_IR_SCHEMA_VERSION: u32 = 1;
+pub const MCORE_IR_SCHEMA_VERSION_V2: u32 = 2;
 pub const MCORE_BIN_MAGIC: &[u8; 4] = b"MCOR";
 pub const MCORE_BIN_FLAGS: u16 = 0;
+pub const MCORE_BIN_FLAG_HOST_EFFECTS: u16 = 0x0001;
+pub const MCORE_BIN_FLAG_BIGINT_LITS: u16 = 0x0002;
+pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS | MCORE_BIN_FLAG_BIGINT_LITS;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
+pub const MAX_EXACT_INT_WORDS: usize = 64;
 
 const CODE_INT_OVERFLOW: DiagnosticCode = DiagnosticCode::from_static("E09001");
 const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
@@ -38,13 +44,14 @@ fn err_bag(code: DiagnosticCode, message: impl Into<String>) -> DiagnosticBag {
     DiagnosticBag::new().with(Diagnostic::error(code, mcore_ir_span(), message))
 }
 
-/// Low-level value representation classification used in `mcore-ir v1`.
+/// Low-level value representation classification used in `mcore-ir v1`/`v2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrontendValType {
     Scalar,
     HeapPtr,
     SmallInt,
     Unknown,
+    HostOpaque,
 }
 
 /// Classification for built-in runtime functions declared in `mcore-ir v1`.
@@ -99,13 +106,27 @@ pub struct FrontendBuiltin {
     pub kind: BuiltinKind,
 }
 
-/// Top-level `mcore-ir v1` module payload.
+/// Host effect operation declaration in `mcore-ir v2` (wire flag `0x0001`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendHostEffect {
+    pub eff: Option<String>,
+    pub op: String,
+    pub params: Vec<FrontendValType>,
+    pub ret: FrontendValType,
+    pub purity: Purity,
+    pub import_module: Option<String>,
+    pub import_name: Option<String>,
+    pub metered: bool,
+}
+
+/// Top-level `mcore-ir v1`/`v2` module payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrontendCoreModule {
     pub schema_version: u32,
     pub source_lang: Option<String>,
     pub ctors: Vec<FrontendCtor>,
     pub builtins: Vec<FrontendBuiltin>,
+    pub host_effects: Vec<FrontendHostEffect>,
     pub funcs: Vec<FrontendFunc>,
 }
 
@@ -141,13 +162,21 @@ pub struct FrontendHandler {
     pub body: FrontendExpr,
 }
 
-/// Expression AST for `mcore-ir v1` (wire tags `0..=22`).
+/// Expression AST for `mcore-ir v1`/`v2` (wire tags `0..=24`).
 #[derive(Debug, Clone)]
 pub enum FrontendExpr {
     Var(String),
     IntLit(i64),
     BoolLit(bool),
     StrLit(String),
+    HostOpaqueLit {
+        type_tag: String,
+        handle: u64,
+    },
+    BigIntLit {
+        neg: bool,
+        words: Vec<u64>,
+    },
     UnitLit,
     Erased,
     Let {
@@ -244,6 +273,28 @@ impl PartialEq for FrontendExpr {
                 }
                 (Self::BoolLit(a), Self::BoolLit(b)) => {
                     if a != b {
+                        return false;
+                    }
+                }
+                (
+                    Self::HostOpaqueLit {
+                        type_tag: t1,
+                        handle: h1,
+                    },
+                    Self::HostOpaqueLit {
+                        type_tag: t2,
+                        handle: h2,
+                    },
+                ) => {
+                    if t1 != t2 || h1 != h2 {
+                        return false;
+                    }
+                }
+                (
+                    Self::BigIntLit { neg: n1, words: w1 },
+                    Self::BigIntLit { neg: n2, words: w2 },
+                ) => {
+                    if n1 != n2 || w1 != w2 {
                         return false;
                     }
                 }
@@ -530,6 +581,8 @@ impl Drop for FrontendExpr {
                 | FrontendExpr::IntLit(_)
                 | FrontendExpr::BoolLit(_)
                 | FrontendExpr::StrLit(_)
+                | FrontendExpr::HostOpaqueLit { .. }
+                | FrontendExpr::BigIntLit { .. }
                 | FrontendExpr::UnitLit
                 | FrontendExpr::Erased => {}
                 FrontendExpr::Let { value, body, .. }
@@ -607,6 +660,8 @@ impl Drop for FrontendExpr {
                 | Self::IntLit(_)
                 | Self::BoolLit(_)
                 | Self::StrLit(_)
+                | Self::HostOpaqueLit { .. }
+                | Self::BigIntLit { .. }
                 | Self::UnitLit
                 | Self::Erased
         ) {
@@ -621,16 +676,67 @@ impl Drop for FrontendExpr {
 }
 
 impl FrontendCoreModule {
+    fn has_v2_features(&self) -> bool {
+        !self.host_effects.is_empty()
+            || self
+                .ctors
+                .iter()
+                .any(|c| c.field_types.contains(&FrontendValType::HostOpaque))
+            || self.funcs.iter().any(|f| {
+                f.ret_type == FrontendValType::HostOpaque
+                    || f.param_types.contains(&FrontendValType::HostOpaque)
+                    || expr_has_v2_only(&f.body)
+            })
+    }
+
+    fn effective_binary_header(&self) -> (u16, u16) {
+        let has_host_effects = !self.host_effects.is_empty();
+        let has_bigint_lits = self.funcs.iter().any(|f| expr_has_bigint_lit(&f.body));
+        let has_v2_only = self.has_v2_features();
+        if has_v2_only {
+            let mut flags = 0u16;
+            if has_host_effects {
+                flags |= MCORE_BIN_FLAG_HOST_EFFECTS;
+            }
+            if has_bigint_lits {
+                flags |= MCORE_BIN_FLAG_BIGINT_LITS;
+            }
+            (MCORE_IR_SCHEMA_VERSION_V2 as u16, flags)
+        } else {
+            (MCORE_IR_SCHEMA_VERSION as u16, MCORE_BIN_FLAGS)
+        }
+    }
+
     /// Validates structural invariants of a `FrontendCoreModule` including depth bounds.
     pub fn validate(&self) -> Result<(), DiagnosticBag> {
-        if self.schema_version != MCORE_IR_SCHEMA_VERSION {
+        if self.schema_version != MCORE_IR_SCHEMA_VERSION
+            && self.schema_version != MCORE_IR_SCHEMA_VERSION_V2
+        {
             return Err(err_bag(
                 CODE_INVALID_HEADER,
                 format!(
-                    "unsupported mcore-ir schema_version {} (expected {MCORE_IR_SCHEMA_VERSION})",
+                    "unsupported mcore-ir schema_version {} (expected {MCORE_IR_SCHEMA_VERSION} or {MCORE_IR_SCHEMA_VERSION_V2})",
                     self.schema_version
                 ),
             ));
+        }
+        if self.schema_version == MCORE_IR_SCHEMA_VERSION && self.has_v2_features() {
+            return Err(err_bag(
+                CODE_INVALID_MODULE,
+                "mcore-ir v1 module cannot contain v2 host effects, HostOpaque types, HostOpaqueLit, or BigIntLit",
+            ));
+        }
+
+        for he in &self.host_effects {
+            if matches!(he.purity, Purity::TotalPure | Purity::PartialPure) {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "host effect '{}' must have ReadOnlyEffect or MutOrHostEffect purity",
+                        he.op
+                    ),
+                ));
+            }
         }
 
         for c in &self.ctors {
@@ -683,6 +789,7 @@ impl FrontendCoreModule {
                     ));
                 }
             }
+            check_expr_bigint_bounds(&f.body)?;
         }
 
         self.validate_expr_depth(MCORE_MAX_EXPR_DEPTH)
@@ -696,9 +803,10 @@ impl FrontendCoreModule {
         Ok(())
     }
 
-    /// Encodes this `FrontendCoreModule` into deterministic `MCOR` v1 binary bytes.
+    /// Encodes this `FrontendCoreModule` into deterministic `MCOR` v1/v2 binary bytes.
     pub fn to_binary_bytes(&self) -> Result<Vec<u8>, DiagnosticBag> {
         self.validate()?;
+        let (ver, flags) = self.effective_binary_header();
 
         let mut strings = StringInterner::new();
         if let Some(lang) = &self.source_lang {
@@ -712,6 +820,18 @@ impl FrontendCoreModule {
         }
         for b in &self.builtins {
             strings.intern(&b.name);
+        }
+        for he in &self.host_effects {
+            if let Some(eff) = &he.eff {
+                strings.intern(eff);
+            }
+            strings.intern(&he.op);
+            if let Some(m) = &he.import_module {
+                strings.intern(m);
+            }
+            if let Some(n) = &he.import_name {
+                strings.intern(n);
+            }
         }
         for f in &self.funcs {
             strings.intern(&f.name);
@@ -729,9 +849,8 @@ impl FrontendCoreModule {
 
         let mut out = Vec::new();
         out.extend_from_slice(MCORE_BIN_MAGIC);
-        let ver = u16::try_from(self.schema_version).unwrap_or(0);
         out.extend_from_slice(&ver.to_le_bytes());
-        out.extend_from_slice(&MCORE_BIN_FLAGS.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
 
         encode_uleb128(strings.entries.len() as u64, &mut out);
         for s in &strings.entries {
@@ -764,6 +883,41 @@ impl FrontendCoreModule {
             encode_uleb128(strings.id(&b.name) as u64, &mut out);
             encode_uleb128(b.arity as u64, &mut out);
             out.push(builtin_kind_tag(b.kind));
+        }
+
+        if ver == MCORE_IR_SCHEMA_VERSION_V2 as u16 && (flags & MCORE_BIN_FLAG_HOST_EFFECTS) != 0 {
+            encode_uleb128(self.host_effects.len() as u64, &mut out);
+            for he in &self.host_effects {
+                match &he.eff {
+                    Some(e) => {
+                        out.push(1);
+                        encode_uleb128(strings.id(e) as u64, &mut out);
+                    }
+                    None => out.push(0),
+                }
+                encode_uleb128(strings.id(&he.op) as u64, &mut out);
+                encode_uleb128(he.params.len() as u64, &mut out);
+                for vt in &he.params {
+                    out.push(val_type_tag(*vt));
+                }
+                out.push(val_type_tag(he.ret));
+                out.push(purity_tag(he.purity));
+                match &he.import_module {
+                    Some(m) => {
+                        out.push(1);
+                        encode_uleb128(strings.id(m) as u64, &mut out);
+                    }
+                    None => out.push(0),
+                }
+                match &he.import_name {
+                    Some(n) => {
+                        out.push(1);
+                        encode_uleb128(strings.id(n) as u64, &mut out);
+                    }
+                    None => out.push(0),
+                }
+                out.push(u8::from(he.metered));
+            }
         }
 
         encode_uleb128(self.funcs.len() as u64, &mut out);
@@ -817,20 +971,36 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         return Err(err_bag(CODE_INVALID_HEADER, detail));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if u32::from(version) != MCORE_IR_SCHEMA_VERSION {
-        return Err(err_bag(
-            CODE_INVALID_HEADER,
-            format!(
-                "unsupported mcore-ir binary schema_version {version} (expected {MCORE_IR_SCHEMA_VERSION})"
-            ),
-        ));
-    }
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    if flags != MCORE_BIN_FLAGS {
-        return Err(err_bag(
-            CODE_INVALID_HEADER,
-            format!("unsupported mcore-ir binary flags {flags} (expected {MCORE_BIN_FLAGS})"),
-        ));
+    match u32::from(version) {
+        MCORE_IR_SCHEMA_VERSION => {
+            if flags != MCORE_BIN_FLAGS {
+                return Err(err_bag(
+                    CODE_INVALID_HEADER,
+                    format!(
+                        "unsupported mcore-ir v1 binary flags {flags} (expected {MCORE_BIN_FLAGS})"
+                    ),
+                ));
+            }
+        }
+        MCORE_IR_SCHEMA_VERSION_V2 => {
+            if (flags & !MCORE_BIN_KNOWN_FLAGS_V2) != 0 {
+                return Err(err_bag(
+                    CODE_INVALID_HEADER,
+                    format!(
+                        "unsupported mcore-ir v2 binary flags 0x{flags:04x} (known 0x{MCORE_BIN_KNOWN_FLAGS_V2:04x})"
+                    ),
+                ));
+            }
+        }
+        _ => {
+            return Err(err_bag(
+                CODE_INVALID_HEADER,
+                format!(
+                    "unsupported mcore-ir binary schema_version {version} (expected {MCORE_IR_SCHEMA_VERSION} or {MCORE_IR_SCHEMA_VERSION_V2})"
+                ),
+            ));
+        }
     }
 
     let mut cursor = BinaryCursor::new(&bytes[8..]);
@@ -865,7 +1035,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         let ft_len = cursor.read_count()?;
         let mut field_types = Vec::with_capacity(ft_len);
         for _ in 0..ft_len {
-            field_types.push(decode_val_type(cursor.read_u8()?)?);
+            field_types.push(decode_val_type(cursor.read_u8()?, version)?);
         }
         ctors.push(FrontendCtor {
             name,
@@ -885,6 +1055,50 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         builtins.push(FrontendBuiltin { name, arity, kind });
     }
 
+    let mut host_effects = Vec::new();
+    if u32::from(version) == MCORE_IR_SCHEMA_VERSION_V2
+        && (flags & MCORE_BIN_FLAG_HOST_EFFECTS) != 0
+    {
+        let he_count = cursor.read_count()?;
+        host_effects.reserve(he_count);
+        for _ in 0..he_count {
+            let eff = if cursor.read_bool("HostEffect.eff")? {
+                Some(cursor.read_str(&strings)?)
+            } else {
+                None
+            };
+            let op = cursor.read_str(&strings)?;
+            let plen = cursor.read_count()?;
+            let mut params = Vec::with_capacity(plen);
+            for _ in 0..plen {
+                params.push(decode_val_type(cursor.read_u8()?, version)?);
+            }
+            let ret = decode_val_type(cursor.read_u8()?, version)?;
+            let purity = decode_purity(cursor.read_u8()?)?;
+            let import_module = if cursor.read_bool("HostEffect.import_module")? {
+                Some(cursor.read_str(&strings)?)
+            } else {
+                None
+            };
+            let import_name = if cursor.read_bool("HostEffect.import_name")? {
+                Some(cursor.read_str(&strings)?)
+            } else {
+                None
+            };
+            let metered = cursor.read_bool("HostEffect.metered")?;
+            host_effects.push(FrontendHostEffect {
+                eff,
+                op,
+                params,
+                ret,
+                purity,
+                import_module,
+                import_name,
+                metered,
+            });
+        }
+    }
+
     let func_count = cursor.read_count()?;
     let mut funcs = Vec::with_capacity(func_count);
     for _ in 0..func_count {
@@ -894,9 +1108,9 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         let pt_len = cursor.read_count()?;
         let mut param_types = Vec::with_capacity(pt_len);
         for _ in 0..pt_len {
-            param_types.push(decode_val_type(cursor.read_u8()?)?);
+            param_types.push(decode_val_type(cursor.read_u8()?, version)?);
         }
-        let ret_type = decode_val_type(cursor.read_u8()?)?;
+        let ret_type = decode_val_type(cursor.read_u8()?, version)?;
         let constraints = cursor.read_str_vec(&strings)?;
         let erased_len = cursor.read_count()?;
         let mut erased_params = BTreeSet::new();
@@ -908,7 +1122,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         for _ in 0..assumes_len {
             assumes.push(decode_constraint_pred(&mut cursor, &strings)?);
         }
-        let body = decode_expr(&mut cursor, &strings)?;
+        let body = decode_expr(&mut cursor, &strings, version)?;
         funcs.push(FrontendFunc {
             name,
             is_pub,
@@ -937,6 +1151,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         source_lang,
         ctors,
         builtins,
+        host_effects,
         funcs,
     };
     module.validate()?;
@@ -945,7 +1160,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
 
 /// Lowers an Emet [`CoreProgram`] into a validated [`FrontendCoreModule`].
 pub fn lower_core_to_mcore_ir(program: &CoreProgram) -> Result<FrontendCoreModule, DiagnosticBag> {
-    lower_core_to_mcore_ir_with_constraints(program, &BTreeMap::new())
+    lower_core_to_mcore_ir_with_options(program, &BTreeMap::new(), &[])
 }
 
 /// Lowers an Emet [`CoreProgram`] with per-function type-class constraints into [`FrontendCoreModule`].
@@ -953,6 +1168,23 @@ pub fn lower_core_to_mcore_ir_with_constraints(
     program: &CoreProgram,
     func_constraints: &BTreeMap<String, Vec<String>>,
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
+    lower_core_to_mcore_ir_with_options(program, func_constraints, &[])
+}
+
+/// Lowers an Emet [`CoreProgram`] with type-class constraints and [`HostModuleSpec`] declarations
+/// into a validated [`FrontendCoreModule`] (`MCOR` v1 or v2 as required).
+pub fn lower_core_to_mcore_ir_with_options(
+    program: &CoreProgram,
+    func_constraints: &BTreeMap<String, Vec<String>>,
+    host_modules: &[HostModuleSpec],
+) -> Result<FrontendCoreModule, DiagnosticBag> {
+    let mut opaque_names = BTreeSet::new();
+    for hm in host_modules {
+        for ot in &hm.opaque_types {
+            opaque_names.insert(ot.name.clone());
+        }
+    }
+
     let mut ctors = BTreeMap::new();
     for (name, meta) in &program.ctors {
         let field_names = meta
@@ -986,7 +1218,9 @@ pub fn lower_core_to_mcore_ir_with_constraints(
         let ret_type = cf
             .return_type
             .as_ref()
-            .map_or(FrontendValType::Unknown, val_type_from_type_expr);
+            .map_or(FrontendValType::Unknown, |ty| {
+                val_type_from_type_expr_with_opaque(ty, &opaque_names)
+            });
         let constraints = func_constraints.get(&cf.name).cloned().unwrap_or_default();
         funcs.push(FrontendFunc {
             name: cf.name.clone(),
@@ -1005,18 +1239,23 @@ pub fn lower_core_to_mcore_ir_with_constraints(
         return Err(ctx.bag);
     }
 
-    let module = FrontendCoreModule {
+    let host_effects = collect_declared_host_effects(&funcs, host_modules, &opaque_names);
+    let mut module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION,
         source_lang: Some("emet".to_owned()),
         ctors: ctx.ctors.into_values().collect(),
         builtins: ctx.builtins.into_values().collect(),
+        host_effects,
         funcs,
     };
+    if module.has_v2_features() {
+        module.schema_version = MCORE_IR_SCHEMA_VERSION_V2;
+    }
     module.validate()?;
     Ok(module)
 }
 
-/// Intermediate artifacts produced when emitting `mcore-ir v1` from an Emet [`Module`].
+/// Intermediate artifacts produced when emitting `mcore-ir v1`/`v2` from an Emet [`Module`].
 #[derive(Debug, Clone)]
 pub struct McoreIrArtifacts {
     pub core: CoreProgram,
@@ -1026,18 +1265,31 @@ pub struct McoreIrArtifacts {
 }
 
 /// Optimizes a lowered `mCore` package, converts it to `FrontendCoreModule`,
-/// and encodes it into `MCOR` v1 binary bytes.
+/// and encodes it into `MCOR` v1/v2 binary bytes.
 pub fn emit_mcore_ir_from_lowered(
+    lowered: LoweredPackage,
+    config: &BuildConfig,
+) -> Result<McoreIrArtifacts, DiagnosticBag> {
+    emit_mcore_ir_from_lowered_with_host(lowered, config, &[])
+}
+
+/// Optimizes a lowered `mCore` package with [`HostModuleSpec`] declarations, converts it
+/// to `FrontendCoreModule`, and encodes it into `MCOR` v1/v2 binary bytes.
+pub fn emit_mcore_ir_from_lowered_with_host(
     mut lowered: LoweredPackage,
     config: &BuildConfig,
+    host_modules: &[HostModuleSpec],
 ) -> Result<McoreIrArtifacts, DiagnosticBag> {
     let stats = if config.optimize {
         optimize_mcore(&mut lowered.program)
     } else {
         OptimizationStats::default()
     };
-    let frontend =
-        lower_core_to_mcore_ir_with_constraints(&lowered.program, &lowered.func_constraints)?;
+    let frontend = lower_core_to_mcore_ir_with_options(
+        &lowered.program,
+        &lowered.func_constraints,
+        host_modules,
+    )?;
     let binary = frontend.to_binary_bytes()?;
     Ok(McoreIrArtifacts {
         core: lowered.program,
@@ -1159,31 +1411,38 @@ impl<'a> LowerIrCtx<'a> {
                 if let Some(v) = bigint_to_i64(n) {
                     FrontendExpr::IntLit(v)
                 } else {
-                    self.bag.push(Diagnostic::error(
-                        CODE_INT_OVERFLOW,
-                        mcore_ir_span(),
-                        format!(
-                            "integer literal `{n}` exceeds signed 64-bit range [{}..={}] for mcore-ir v1",
-                            i64::MIN,
-                            i64::MAX
-                        ),
-                    ));
-                    FrontendExpr::IntLit(0)
+                    let (neg, words) = n.to_sign_and_u64_words();
+                    if words.len() <= MAX_EXACT_INT_WORDS {
+                        FrontendExpr::BigIntLit { neg, words }
+                    } else {
+                        self.bag.push(Diagnostic::error(
+                            CODE_INT_OVERFLOW,
+                            mcore_ir_span(),
+                            format!(
+                                "integer literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
+                            ),
+                        ));
+                        FrontendExpr::IntLit(0)
+                    }
                 }
             }
             CoreLit::Nat(n) => {
                 if let Some(v) = bignat_to_i64(n) {
                     FrontendExpr::IntLit(v)
                 } else {
-                    self.bag.push(Diagnostic::error(
-                        CODE_INT_OVERFLOW,
-                        mcore_ir_span(),
-                        format!(
-                            "natural literal `{n}` exceeds signed 64-bit range [0..={}] for mcore-ir v1",
-                            i64::MAX
-                        ),
-                    ));
-                    FrontendExpr::IntLit(0)
+                    let words = n.to_u64_words();
+                    if words.len() <= MAX_EXACT_INT_WORDS {
+                        FrontendExpr::BigIntLit { neg: false, words }
+                    } else {
+                        self.bag.push(Diagnostic::error(
+                            CODE_INT_OVERFLOW,
+                            mcore_ir_span(),
+                            format!(
+                                "natural literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
+                            ),
+                        ));
+                        FrontendExpr::IntLit(0)
+                    }
                 }
             }
             CoreLit::Rat(r) => {
@@ -1692,12 +1951,16 @@ fn is_string_frontend_expr(expr: &FrontendExpr) -> bool {
     }
 }
 
-fn val_type_from_type_expr(ty: &TypeExpr) -> FrontendValType {
+fn val_type_from_type_expr_with_opaque(
+    ty: &TypeExpr,
+    opaque_names: &BTreeSet<String>,
+) -> FrontendValType {
     match ty {
         TypeExpr::Unit => FrontendValType::Scalar,
         TypeExpr::Con(name) => match name.as_str() {
             "Int" | "Nat" | "Bool" | "Char" | "Unit" => FrontendValType::Scalar,
             "String" | "Symbol" => FrontendValType::HeapPtr,
+            other if opaque_names.contains(other) => FrontendValType::HostOpaque,
             _ => FrontendValType::Unknown,
         },
         TypeExpr::Tuple(_)
@@ -1706,9 +1969,440 @@ fn val_type_from_type_expr(ty: &TypeExpr) -> FrontendValType {
         | TypeExpr::App(_, _) => FrontendValType::HeapPtr,
         TypeExpr::EffectAnnotated { ty: inner, .. }
         | TypeExpr::Constrained { ty: inner, .. }
-        | TypeExpr::Refined { base: inner, .. } => val_type_from_type_expr(&inner.node),
+        | TypeExpr::Refined { base: inner, .. } => {
+            val_type_from_type_expr_with_opaque(&inner.node, opaque_names)
+        }
         _ => FrontendValType::Unknown,
     }
+}
+
+fn val_type_from_type_str(raw: &str, opaque_names: &BTreeSet<String>) -> FrontendValType {
+    let trimmed = raw.trim();
+    if opaque_names.contains(trimmed) {
+        return FrontendValType::HostOpaque;
+    }
+    match trimmed {
+        "Int" | "Nat" | "Bool" | "Char" | "Unit" | "()" => FrontendValType::Scalar,
+        "String" | "Symbol" => FrontendValType::HeapPtr,
+        s if s.contains("->") || (s.starts_with('(') && s.ends_with(')')) => {
+            FrontendValType::HeapPtr
+        }
+        _ => FrontendValType::Unknown,
+    }
+}
+
+fn collect_uncaught_performs(root: &FrontendExpr, out: &mut BTreeSet<(Option<String>, String)>) {
+    let mut stack: Vec<(&FrontendExpr, BTreeSet<String>)> = vec![(root, BTreeSet::new())];
+    while let Some((expr, handled)) = stack.pop() {
+        match expr {
+            FrontendExpr::Perform { eff, op, args } => {
+                if !handled.contains(op) {
+                    out.insert((eff.clone(), op.clone()));
+                }
+                for a in args {
+                    stack.push((a, handled.clone()));
+                }
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                let mut inner_handled = handled.clone();
+                for h in handlers {
+                    inner_handled.insert(h.op.clone());
+                    stack.push((&h.body, handled.clone()));
+                }
+                if let Some((_, rb)) = ret {
+                    stack.push((rb, handled));
+                }
+                stack.push((body, inner_handled));
+            }
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push((value, handled.clone()));
+                stack.push((body, handled));
+            }
+            FrontendExpr::Force(e)
+            | FrontendExpr::Resume(e)
+            | FrontendExpr::Assume { body: e, .. } => {
+                stack.push((e, handled));
+            }
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push((body, handled.clone()));
+                stack.push((cont, handled));
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. } => {
+                for a in args {
+                    stack.push((a, handled.clone()));
+                }
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                for f in fields {
+                    stack.push((f, handled.clone()));
+                }
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                stack.push((scrutinee, handled.clone()));
+                for a in alts {
+                    stack.push((&a.body, handled.clone()));
+                }
+                if let Some(d) = default {
+                    stack.push((d, handled));
+                }
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push((cond, handled.clone()));
+                stack.push((then_br, handled.clone()));
+                stack.push((else_br, handled));
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                for c in captures {
+                    stack.push((c, handled.clone()));
+                }
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.push((closure, handled.clone()));
+                for a in args {
+                    stack.push((a, handled.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn collect_declared_host_effects(
+    funcs: &[FrontendFunc],
+    host_modules: &[HostModuleSpec],
+    opaque_names: &BTreeSet<String>,
+) -> Vec<FrontendHostEffect> {
+    if host_modules.is_empty() {
+        return Vec::new();
+    }
+    let mut uncaught = BTreeSet::new();
+    for f in funcs {
+        collect_uncaught_performs(&f.body, &mut uncaught);
+    }
+    if uncaught.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (eff_opt, op_name) in uncaught {
+        let mut matched = None;
+        for mod_spec in host_modules {
+            for eff_spec in &mod_spec.effects {
+                if let Some(ref e) = eff_opt
+                    && e != &eff_spec.name
+                {
+                    continue;
+                }
+                if let Some(op_spec) = eff_spec.ops.iter().find(|o| o.op == op_name) {
+                    matched = Some((mod_spec, eff_spec, op_spec));
+                    break;
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+        if let Some((mod_spec, eff_spec, op_spec)) = matched
+            && seen.insert((Some(eff_spec.name.clone()), op_spec.op.clone()))
+        {
+            out.push(FrontendHostEffect {
+                eff: Some(eff_spec.name.clone()),
+                op: op_spec.op.clone(),
+                params: op_spec
+                    .args
+                    .iter()
+                    .map(|a| val_type_from_type_str(a, opaque_names))
+                    .collect(),
+                ret: val_type_from_type_str(&op_spec.ret, opaque_names),
+                purity: Purity::MutOrHostEffect,
+                import_module: None,
+                import_name: Some(format!(
+                    "{}_{}_{}",
+                    mod_spec.module_name, eff_spec.name, op_spec.op
+                )),
+                metered: true,
+            });
+        }
+    }
+    out
+}
+
+fn expr_has_bigint_lit(root: &FrontendExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FrontendExpr::BigIntLit { .. } => return true,
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push(body);
+                stack.push(value);
+            }
+            FrontendExpr::Force(e)
+            | FrontendExpr::Resume(e)
+            | FrontendExpr::Assume { body: e, .. } => {
+                stack.push(e);
+            }
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push(cont);
+                stack.push(body);
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::Perform { args, .. } => {
+                stack.extend(args);
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                stack.extend(fields);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                if let Some(d) = default {
+                    stack.push(d);
+                }
+                for a in alts {
+                    stack.push(&a.body);
+                }
+                stack.push(scrutinee);
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(else_br);
+                stack.push(then_br);
+                stack.push(cond);
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                stack.extend(captures);
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.extend(args);
+                stack.push(closure);
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if let Some((_, rb)) = ret {
+                    stack.push(rb);
+                }
+                for h in handlers {
+                    stack.push(&h.body);
+                }
+                stack.push(body);
+            }
+        }
+    }
+    false
+}
+
+fn expr_has_v2_only(root: &FrontendExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FrontendExpr::BigIntLit { .. } | FrontendExpr::HostOpaqueLit { .. } => return true,
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push(body);
+                stack.push(value);
+            }
+            FrontendExpr::Force(e)
+            | FrontendExpr::Resume(e)
+            | FrontendExpr::Assume { body: e, .. } => {
+                stack.push(e);
+            }
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push(cont);
+                stack.push(body);
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::Perform { args, .. } => {
+                stack.extend(args);
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                stack.extend(fields);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                if let Some(d) = default {
+                    stack.push(d);
+                }
+                for a in alts {
+                    stack.push(&a.body);
+                }
+                stack.push(scrutinee);
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(else_br);
+                stack.push(then_br);
+                stack.push(cond);
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                stack.extend(captures);
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.extend(args);
+                stack.push(closure);
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if let Some((_, rb)) = ret {
+                    stack.push(rb);
+                }
+                for h in handlers {
+                    stack.push(&h.body);
+                }
+                stack.push(body);
+            }
+        }
+    }
+    false
+}
+
+fn check_expr_bigint_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            FrontendExpr::BigIntLit { words, .. } => {
+                if words.len() > MAX_EXACT_INT_WORDS {
+                    return Err(err_bag(
+                        CODE_INT_OVERFLOW,
+                        format!(
+                            "BigIntLit words length {} exceeds MAX_EXACT_INT_WORDS ({MAX_EXACT_INT_WORDS})",
+                            words.len()
+                        ),
+                    ));
+                }
+            }
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push(body);
+                stack.push(value);
+            }
+            FrontendExpr::Force(e)
+            | FrontendExpr::Resume(e)
+            | FrontendExpr::Assume { body: e, .. } => {
+                stack.push(e);
+            }
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push(cont);
+                stack.push(body);
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::Perform { args, .. } => {
+                stack.extend(args);
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                stack.extend(fields);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                if let Some(d) = default {
+                    stack.push(d);
+                }
+                for a in alts {
+                    stack.push(&a.body);
+                }
+                stack.push(scrutinee);
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(else_br);
+                stack.push(then_br);
+                stack.push(cond);
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                stack.extend(captures);
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.extend(args);
+                stack.push(closure);
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if let Some((_, rb)) = ret {
+                    stack.push(rb);
+                }
+                for h in handlers {
+                    stack.push(&h.body);
+                }
+                stack.push(body);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct StringInterner<'a> {
@@ -1760,6 +2454,8 @@ fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), Diagnos
             | FrontendExpr::IntLit(_)
             | FrontendExpr::BoolLit(_)
             | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::UnitLit
             | FrontendExpr::Erased => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
@@ -1847,7 +2543,11 @@ fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner
             FrontendExpr::Var(s) | FrontendExpr::StrLit(s) => {
                 strings.intern(s);
             }
+            FrontendExpr::HostOpaqueLit { type_tag, .. } => {
+                strings.intern(type_tag);
+            }
             FrontendExpr::IntLit(_)
+            | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::BoolLit(_)
             | FrontendExpr::UnitLit
             | FrontendExpr::Erased => {}
@@ -2008,18 +2708,20 @@ const fn val_type_tag(vt: FrontendValType) -> u8 {
         FrontendValType::HeapPtr => 1,
         FrontendValType::SmallInt => 2,
         FrontendValType::Unknown => 3,
+        FrontendValType::HostOpaque => 4,
     }
 }
 
-fn decode_val_type(tag: u8) -> Result<FrontendValType, DiagnosticBag> {
+fn decode_val_type(tag: u8, version: u16) -> Result<FrontendValType, DiagnosticBag> {
     match tag {
         0 => Ok(FrontendValType::Scalar),
         1 => Ok(FrontendValType::HeapPtr),
         2 => Ok(FrontendValType::SmallInt),
         3 => Ok(FrontendValType::Unknown),
+        4 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::HostOpaque),
         _ => Err(err_bag(
             CODE_INVALID_INDEX_OR_TAG,
-            format!("invalid ValType tag {tag}"),
+            format!("invalid ValType tag {tag} for mcore-ir version {version}"),
         )),
     }
 }
@@ -2413,6 +3115,19 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                     encode_constraint_pred(pred, strings, out);
                     stack.push(EncodeWork::Expr(body));
                 }
+                FrontendExpr::HostOpaqueLit { type_tag, handle } => {
+                    out.push(23);
+                    encode_uleb128(strings.id(type_tag) as u64, out);
+                    encode_uleb128(*handle, out);
+                }
+                FrontendExpr::BigIntLit { neg, words } => {
+                    out.push(24);
+                    out.push(u8::from(*neg));
+                    encode_uleb128(words.len() as u64, out);
+                    for &w in words {
+                        encode_uleb128(w, out);
+                    }
+                }
             },
         }
     }
@@ -2672,6 +3387,7 @@ enum DecodeFrame {
 fn decode_expr(
     cursor: &mut BinaryCursor<'_>,
     strings: &[String],
+    version: u16,
 ) -> Result<FrontendExpr, DiagnosticBag> {
     let mut frames: Vec<DecodeFrame> = Vec::new();
     let mut next_depth = 1usize;
@@ -2918,6 +3634,28 @@ fn decode_expr(
                 let pred = decode_constraint_pred(cursor, strings)?;
                 frames.push(DecodeFrame::Assume { pred });
                 next_depth += 1;
+            }
+            23 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => {
+                let type_tag = cursor.read_str(strings)?;
+                let handle = cursor.read_uleb128()?;
+                completed = Some(FrontendExpr::HostOpaqueLit { type_tag, handle });
+            }
+            24 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => {
+                let neg = cursor.read_bool("BigIntLit.neg")?;
+                let wlen = cursor.read_count()?;
+                if wlen > MAX_EXACT_INT_WORDS {
+                    return Err(err_bag(
+                        CODE_INT_OVERFLOW,
+                        format!(
+                            "BigIntLit words length {wlen} exceeds MAX_EXACT_INT_WORDS ({MAX_EXACT_INT_WORDS})"
+                        ),
+                    ));
+                }
+                let mut words = Vec::with_capacity(wlen);
+                for _ in 0..wlen {
+                    words.push(cursor.read_uleb128()?);
+                }
+                completed = Some(FrontendExpr::BigIntLit { neg, words });
             }
             other => {
                 return Err(err_bag(

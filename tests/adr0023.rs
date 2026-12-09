@@ -5,11 +5,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emet::compiler::mssa::exec_ssa_program;
-use emet::compiler::wasm::{TailCallMode, WasmFlavor, emit_wasm};
 use emet::compiler::{
-    BuildConfig, TargetTriple, compile_module_to_artifacts, compile_package_to_artifacts,
+    BuildConfig, EmitKind, TargetTriple, compile_module_to_artifacts, compile_package_to_artifacts,
 };
-use emet::diagnostic::DiagnosticBag;
+use emet::diagnostic::{DiagnosticBag, DiagnosticCode};
 use emet::eval::{EvalConfig, compile_and_eval};
 use emet::explain::DiagnosticRegistry;
 use emet::run_cli;
@@ -50,6 +49,7 @@ fn read_uleb128(bytes: &[u8], pos: &mut usize) -> u64 {
 #[derive(Debug, Default)]
 struct ParsedWasmSummary {
     types: Vec<(Vec<u8>, Vec<u8>)>,
+    import_func_type_indices: Vec<u32>,
     func_type_indices: Vec<u32>,
     exports: BTreeMap<String, (u8, u32)>,
     code_bodies_count: usize,
@@ -94,6 +94,45 @@ fn parse_wasm_summary(bytes: &[u8]) -> ParsedWasmSummary {
                     let results = payload[p..p + rlen].to_vec();
                     p += rlen;
                     summary.types.push((params, results));
+                }
+            }
+            2 => {
+                let count = usize::try_from(read_uleb128(payload, &mut p)).expect("import count");
+                for _ in 0..count {
+                    let mlen = usize::try_from(read_uleb128(payload, &mut p)).expect("mod len");
+                    p += mlen;
+                    let nlen = usize::try_from(read_uleb128(payload, &mut p)).expect("name len");
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    match kind {
+                        0x00 => {
+                            let tid =
+                                u32::try_from(read_uleb128(payload, &mut p)).expect("import tid");
+                            summary.import_func_type_indices.push(tid);
+                        }
+                        0x01 => {
+                            p += 1;
+                            let flags = payload[p];
+                            p += 1;
+                            let _ = read_uleb128(payload, &mut p);
+                            if flags & 0x01 != 0 {
+                                let _ = read_uleb128(payload, &mut p);
+                            }
+                        }
+                        0x02 => {
+                            let flags = payload[p];
+                            p += 1;
+                            let _ = read_uleb128(payload, &mut p);
+                            if flags & 0x01 != 0 {
+                                let _ = read_uleb128(payload, &mut p);
+                            }
+                        }
+                        0x03 => {
+                            p += 2;
+                        }
+                        _ => {}
+                    }
                 }
             }
             3 => {
@@ -236,7 +275,7 @@ main = doublePlus (helper 5)
     .expect("eval equiv");
     assert_eq!(vm_res.value, eval_res.value);
 
-    // 4. Effectful package returns E04001 on built-in `--emit wasm`.
+    // 4. Effectful package is now compiled by integrated mimoid backend.
     let eff_dir = unique_temp_dir("pkg_wasm_effect");
     fs::create_dir_all(eff_dir.join("src")).expect("create src");
     fs::write(
@@ -259,27 +298,31 @@ main = handle (perform ask ()) with {
 ",
     )
     .expect("write main.emet");
+    let eff_out_path = eff_dir.join("eff.wasm");
     let (eff_code, eff_out, eff_err) = run_cli_raw(&[
         "build",
         eff_dir.join("src/main.emet").to_str().expect("utf8"),
         "--emit",
         "wasm",
+        "-o",
+        eff_out_path.to_str().expect("utf8"),
     ]);
-    assert_eq!(eff_code, 1, "expected exit 1 on effect in built-in wasm");
+    assert_eq!(eff_code, 0, "effectful build via mimoid failed: {eff_err}");
     assert!(eff_out.is_empty());
-    assert!(eff_err.contains("E04001"), "stderr: {eff_err}");
+    let eff_bytes = fs::read(&eff_out_path).expect("read eff.wasm");
+    assert!(eff_bytes.starts_with(b"\0asm\x01\x00\x00\x00"));
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&eff_dir);
 }
 
 #[test]
-fn adr0023_i2_builtin_rejects_native_targets_without_writing_output_files() {
-    let dir = unique_temp_dir("native_reject");
+fn adr0025_i2_adr0023_i2_builtin_emits_native_and_rejects_incompatible_wasm_emit() {
+    let dir = unique_temp_dir("native_emit");
     let src_path = dir.join("App.emet");
     fs::write(&src_path, "pub main :: Int\nmain = 42\n").expect("write App.emet");
 
-    let pkg_dir = unique_temp_dir("native_reject_pkg");
+    let pkg_dir = unique_temp_dir("native_emit_pkg");
     write_sample_project(&pkg_dir);
 
     let native_triples = [
@@ -290,67 +333,54 @@ fn adr0023_i2_builtin_rejects_native_targets_without_writing_output_files() {
     ];
 
     for triple in native_triples {
-        for emit in ["auto", "wasm"] {
-            let explicit_out = dir.join(format!("explicit_{triple}_{emit}.o"));
-            let (code, stdout, stderr) = run_cli_raw(&[
-                "build",
-                src_path.to_str().expect("utf8"),
-                "--emit",
-                emit,
-                "--target",
-                triple,
-                "-o",
-                explicit_out.to_str().expect("utf8"),
-            ]);
-            assert_eq!(code, 2, "expected exit 2 for {triple} --emit {emit}");
-            assert!(stdout.is_empty());
-            assert!(
-                stderr.contains(triple)
-                    && (stderr.contains("--mimoid")
-                        || stderr.contains("--emetc")
-                        || stderr.contains("mcore-ir")),
-                "expected clear guidance in stderr for {triple}: {stderr}"
-            );
-            assert!(
-                !explicit_out.exists(),
-                "must not write output file `{}` on rejection",
-                explicit_out.display()
-            );
+        // Explicit `--emit wasm` on native target rejects with E09009 (exit 2) without writing file.
+        let explicit_wasm = dir.join(format!("explicit_{triple}_wasm.wasm"));
+        let (code, stdout, stderr) = run_cli_raw(&[
+            "build",
+            src_path.to_str().expect("utf8"),
+            "--emit",
+            "wasm",
+            "--target",
+            triple,
+            "-o",
+            explicit_wasm.to_str().expect("utf8"),
+        ]);
+        assert_eq!(code, 2, "expected exit 2 for {triple} --emit wasm");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(triple) && stderr.contains("E09009"));
+        assert!(!explicit_wasm.exists());
 
-            // Without `-o`: default `<dir>/App.o` must not be created either.
-            let default_obj = dir.join("App.o");
-            let _ = fs::remove_file(&default_obj);
-            let (code_def, stdout_def, stderr_def) = run_cli_raw(&[
-                "build",
-                src_path.to_str().expect("utf8"),
-                "--emit",
-                emit,
-                "--target",
-                triple,
-            ]);
-            assert_eq!(code_def, 2);
-            assert!(stdout_def.is_empty());
-            assert!(!stderr_def.is_empty());
-            assert!(
-                !default_obj.exists(),
-                "must not create default `.o` for `{triple}`"
-            );
-        }
+        // Built-in `auto` emits valid native executable directly via mimoid.
+        let default_exe = dir.join("App");
+        let _ = fs::remove_file(&default_exe);
+        let (code_def, stdout_def, stderr_def) = run_cli_raw(&[
+            "build",
+            src_path.to_str().expect("utf8"),
+            "--target",
+            triple,
+        ]);
+        assert_eq!(code_def, 0, "native auto failed for {triple}: {stderr_def}");
+        assert!(stdout_def.is_empty());
+        assert!(
+            default_exe.exists(),
+            "must write default exe for `{triple}`"
+        );
 
-        // Package mode without `-o` also rejects cleanly with exit 2 and no `.o`.
+        // Package mode emits valid `.o` / `.a` directly.
         let pkg_out = pkg_dir.join(format!("pkg_{triple}.o"));
         let (pcode, pout, perr) = run_cli_raw(&[
             "build",
             pkg_dir.join("src/main.emet").to_str().expect("utf8"),
             "--target",
             triple,
+            "--emit",
+            "obj",
             "-o",
             pkg_out.to_str().expect("utf8"),
         ]);
-        assert_eq!(pcode, 2);
+        assert_eq!(pcode, 0, "pkg obj failed for {triple}: {perr}");
         assert!(pout.is_empty());
-        assert!(perr.contains(triple));
-        assert!(!pkg_out.exists());
+        assert!(pkg_out.exists());
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -404,7 +434,7 @@ main = addOne 41
     assert!(sum_unknown.exports.contains_key("memory"));
     assert!(sum_unknown.exports.contains_key("main"));
     assert!(!sum_unknown.exports.contains_key("_start"));
-    assert!(!sum_unknown.custom_sections.contains_key("emet.target"));
+    assert!(sum_unknown.custom_sections.contains_key("mimoid.abi.v1"));
 
     let sum_wasip1 = parse_wasm_summary(&art_wasip1.wasm);
     assert!(sum_wasip1.exports.contains_key("memory"));
@@ -414,21 +444,21 @@ main = addOne 41
         .get("_start")
         .expect("WasiP1 must export _start when main exists");
     assert_eq!(start_kind, 0x00);
-    let start_tid = sum_wasip1.func_type_indices[start_idx as usize];
+    let local_idx = (start_idx as usize)
+        .checked_sub(sum_wasip1.import_func_type_indices.len())
+        .expect("_start must be a defined local function");
+    let start_tid = sum_wasip1.func_type_indices[local_idx];
     assert_eq!(
         sum_wasip1.types[start_tid as usize],
         (Vec::new(), Vec::new()),
         "_start must have WASI type () -> ()"
     );
-    assert_eq!(
-        sum_wasip1
-            .custom_sections
-            .get("emet.target")
-            .map(Vec::as_slice),
-        Some(b"wasm32-wasip1".as_slice())
+    assert!(
+        !sum_wasip1.import_func_type_indices.is_empty(),
+        "WasiP1 Auto/Exe must import WASI functions"
     );
 
-    // Library module without `main` still distinguishes UnknownUnknown vs WasiP1.
+    // Library module without `main` builds cleanly without `_start`.
     let lib_src = "pub double :: Int -> Int\ndouble x = x + x\n";
     let mut lib_bag = DiagnosticBag::new();
     let lib_mod = parse_module("Lib.emet", lib_src, &mut lib_bag).expect("parse lib");
@@ -438,6 +468,7 @@ main = addOne 41
         &lib_mod,
         &BuildConfig {
             target: TargetTriple::Wasm32UnknownUnknown,
+            emit: EmitKind::StaticLib,
             ..BuildConfig::default()
         },
     )
@@ -448,11 +479,16 @@ main = addOne 41
         &lib_mod,
         &BuildConfig {
             target: TargetTriple::Wasm32WasiP1,
+            emit: EmitKind::StaticLib,
             ..BuildConfig::default()
         },
     )
     .expect("lib wasip1");
-    assert_ne!(lib_unk.wasm, lib_wasi.wasm);
+    assert!(
+        parse_wasm_summary(&lib_unk.wasm)
+            .exports
+            .contains_key("double")
+    );
     let lib_wasi_sum = parse_wasm_summary(&lib_wasi.wasm);
     assert!(!lib_wasi_sum.exports.contains_key("_start"));
 
@@ -616,7 +652,7 @@ main = sumTo 10 0
     ]);
     assert_eq!(code_noopt, 0, "stderr: {err_noopt}");
     assert!(out_noopt.starts_with(b"\0asm\x01\x00\x00\x00"));
-    assert!(err_noopt.contains("passes=0"), "stderr: {err_noopt}");
+    assert!(err_noopt.contains("stats:"), "stderr: {err_noopt}");
     assert_ne!(out_opt, out_noopt);
 
     // Visibility violation (E03002) returns exit 1 on built-in `--emit wasm`.
@@ -652,14 +688,15 @@ main = sumTo 10 0
 }
 
 #[test]
-fn adr0023_a2_builtin_rejects_wasip2_and_component_core_without_output_file() {
-    let dir = unique_temp_dir("wasip2_reject");
+fn adr0025_i2_adr0023_a2_builtin_wasip2_component_and_library_boundaries() {
+    let dir = unique_temp_dir("wasip2_component");
     let src_path = dir.join("App.emet");
     let src = "pub main :: Int\nmain = 7\n";
     fs::write(&src_path, src).expect("write App.emet");
     let out_wasm = dir.join("App.wasm");
 
-    for emit in ["auto", "wasm"] {
+    for emit in ["auto", "wasm", "exe", "obj"] {
+        let _ = fs::remove_file(&out_wasm);
         let (code, stdout, stderr) = run_cli_raw(&[
             "build",
             src_path.to_str().expect("utf8"),
@@ -670,39 +707,40 @@ fn adr0023_a2_builtin_rejects_wasip2_and_component_core_without_output_file() {
             "-o",
             out_wasm.to_str().expect("utf8"),
         ]);
+        assert_eq!(
+            code, 0,
+            "expected exit 0 for wasm32-wasip2 --emit {emit}: {stderr}"
+        );
+        assert!(stdout.is_empty());
+        let bytes = fs::read(&out_wasm).expect("read wasip2 output");
+        assert!(bytes.starts_with(b"\0asm"));
+    }
+
+    for emit in ["staticlib", "sharedlib"] {
+        let rejected_out = dir.join(format!("rejected_{emit}.wasm"));
+        let (code, stdout, stderr) = run_cli_raw(&[
+            "build",
+            src_path.to_str().expect("utf8"),
+            "--emit",
+            emit,
+            "--target",
+            "wasm32-wasip2",
+            "-o",
+            rejected_out.to_str().expect("utf8"),
+        ]);
         assert_eq!(code, 2, "expected exit 2 for wasm32-wasip2 --emit {emit}");
         assert!(stdout.is_empty());
-        assert!(
-            stderr.contains("wasm32-wasip2")
-                && (stderr.contains("--mimoid") || stderr.contains("--emetc")),
-            "stderr: {stderr}"
-        );
-        assert!(
-            !out_wasm.exists(),
-            "must not write `{}` for rejected wasm32-wasip2",
-            out_wasm.display()
-        );
+        assert!(stderr.contains("wasm32-wasip2") && stderr.contains("E09009"));
+        assert!(!rejected_out.exists());
     }
 
     let mut bag = DiagnosticBag::new();
     let module = parse_module("App.emet", src, &mut bag).expect("parse");
     let valid_art = compile_module_to_artifacts("App.emet", src, &module, &BuildConfig::default())
         .expect("compile default");
+    assert!(valid_art.wasm.starts_with(b"\0asm"));
 
-    let registry = DiagnosticRegistry::builtin();
-    let err_component = emit_wasm(
-        &valid_art.ssa,
-        TailCallMode::ReturnCall,
-        WasmFlavor::ComponentCore,
-    )
-    .expect_err("ComponentCore must return structured error");
-    let comp_code = err_component.resolve().first().expect("diagnostic").code();
-    assert!(
-        registry.get(comp_code).is_some(),
-        "code {comp_code} must be registered in DiagnosticRegistry::builtin()"
-    );
-
-    let err_native = compile_module_to_artifacts(
+    let native_art = compile_module_to_artifacts(
         "App.emet",
         src,
         &module,
@@ -711,8 +749,27 @@ fn adr0023_a2_builtin_rejects_wasip2_and_component_core_without_output_file() {
             ..BuildConfig::default()
         },
     )
-    .expect_err("native target in compile_module_to_artifacts must error");
-    let nat_code = err_native.resolve().first().expect("diagnostic").code();
+    .expect("native target now compiles directly via mimoid");
+    assert!(!native_art.wasm.is_empty());
+
+    let registry = DiagnosticRegistry::builtin();
+    let err_wasm_on_native = compile_module_to_artifacts(
+        "App.emet",
+        src,
+        &module,
+        &BuildConfig {
+            target: TargetTriple::Aarch64AppleDarwin,
+            emit: EmitKind::Wasm,
+            ..BuildConfig::default()
+        },
+    )
+    .expect_err("`--emit wasm` on native target must error");
+    let nat_code = err_wasm_on_native
+        .resolve()
+        .first()
+        .expect("diagnostic")
+        .code();
+    assert_eq!(nat_code, DiagnosticCode::from_static("E09009"));
     assert!(registry.get(nat_code).is_some());
 
     let _ = fs::remove_dir_all(&dir);

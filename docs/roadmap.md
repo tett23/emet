@@ -17,10 +17,6 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
-### 組み込みライブラリとコード生成統合
-
-- **`mimoid` ライブラリ統合、`MCOR` v2、および埋め込み AOT コンパイル API（未実装）**：[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md) に基づき、`Cargo.toml` への依存ゼロ `mimoid` 統合、`emet build` のコード生成一本化、`MCOR` v2 符号化と Lean 4 証明、ならびに `emet::embed` と `emet_compile_cbor` の AOT コンパイル API を実装する。
-
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

@@ -45,7 +45,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
-- `emet build`：`mCore`、`mSSA`、および WebAssembly 生成基盤または `--emetc` ドライバを用いて `.emet` ソースをビルドする。
+- `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースをビルドする。
 - `emet test`：標準テスト、ゴールデンテスト、プロパティテスト、および `-- >>>` ドキュメントテストをバイナリ実行履歴最適化付きのマルチスレッドで実行し、`emet test timings` で人間可読形式および JSON 形式で確認できる。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
@@ -56,7 +56,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 ## 組み込みライブラリと C ABI
 
-`emet` は外部クレート依存ゼロのまま `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI を提供する。
+`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`）を提供する。
 
 ## 開発
 

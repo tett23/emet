@@ -54,6 +54,14 @@ int32_t emet_call_cbor(
     EmetBytes *out_resp_cbor
 );
 
+int32_t emet_compile_cbor(
+    const EmetProgram *program,
+    const uint8_t *req_cbor_ptr,
+    size_t req_cbor_len,
+    EmetBytes *out_artifact,
+    EmetBytes *out_resp_cbor
+);
+
 int32_t emet_ide_query_cbor(
     const EmetEngine *engine,
     const uint8_t *req_cbor_ptr,

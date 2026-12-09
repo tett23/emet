@@ -1,5 +1,5 @@
 //! Embeddable library facade (`emet::embed`), host extension registry,
-//! and pure IDE query API (ADR 0024).
+//! pure IDE query API (ADR 0024), and `mimoid` AOT compilation API (ADR 0025).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::compiler::mcore_ir::compile_source_to_mcore_ir;
 use crate::compiler::{
-    BuildConfig as IrBuildConfig, emit_mcore_ir_from_project_modules,
-    emit_package_mcore_ir_with_provider,
+    BuildConfig as IrBuildConfig, TargetTriple, compile_mcore_bytes_with_mimoid,
+    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{
@@ -27,6 +27,10 @@ use crate::typesys::{
 };
 
 pub use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
+pub use mimoid::{
+    AbiCtorSig, AbiFuncSig, AbiManifest, HostDispatchMode, MeteringMode, ResourceLimits, TrapMode,
+    ValType as MimoidValType,
+};
 
 type HostCallInvoker<'a> = dyn FnMut(&str, Vec<Value>) -> Result<EvalResult, DiagnosticBag> + 'a;
 
@@ -116,6 +120,68 @@ pub struct HostModuleSpec {
     pub opaque_types: Vec<HostOpaqueTypeSpec>,
     pub functions: Vec<HostFunctionSpec>,
     pub effects: Vec<HostEffectSpec>,
+}
+
+/// Output artifact mode for embedded AOT compilation via `mimoid` (ADR 0025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbedEmitKind {
+    #[default]
+    Auto,
+    Exe,
+    Obj,
+    StaticLib,
+    SharedLib,
+}
+
+impl EmbedEmitKind {
+    #[must_use]
+    pub const fn to_mimoid(self) -> mimoid::EmitKind {
+        match self {
+            Self::Auto => mimoid::EmitKind::Auto,
+            Self::Exe => mimoid::EmitKind::Exe,
+            Self::Obj => mimoid::EmitKind::Obj,
+            Self::StaticLib => mimoid::EmitKind::StaticLib,
+            Self::SharedLib => mimoid::EmitKind::SharedLib,
+        }
+    }
+}
+
+/// Options controlling embedded compilation of a [`LoadedProgram`] via `mimoid` (ADR 0025).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedCompileOptions {
+    pub target: TargetTriple,
+    pub emit: EmbedEmitKind,
+    pub optimize: bool,
+    pub tail_call: bool,
+    pub limits: ResourceLimits,
+    pub host_import_module: String,
+    pub host_dispatch: HostDispatchMode,
+    pub symbol_prefix: Option<String>,
+}
+
+impl Default for EmbedCompileOptions {
+    fn default() -> Self {
+        Self {
+            target: TargetTriple::Wasm32UnknownUnknown,
+            emit: EmbedEmitKind::Auto,
+            optimize: true,
+            tail_call: true,
+            limits: ResourceLimits::default(),
+            host_import_module: "golem_host".to_owned(),
+            host_dispatch: HostDispatchMode::ContextTable,
+            symbol_prefix: None,
+        }
+    }
+}
+
+/// Compiled target artifact and embedded ABI metadata produced by [`LoadedProgram::compile`].
+#[derive(Debug, Clone)]
+pub struct CompiledProgramArtifact {
+    pub target: TargetTriple,
+    pub artifact: Vec<u8>,
+    pub wasm: Vec<u8>,
+    pub mcore_ir: Vec<u8>,
+    pub abi: AbiManifest,
 }
 
 /// Public export metadata reported by [`LoadedProgram::exports`].
@@ -359,14 +425,33 @@ impl EmbedEngine {
         self.load_project(Path::new(""), &mem)
     }
 
-    /// Compiles an `emet.toml` package via `provider` directly to `mcore-ir v1` (`MCOR`) bytes.
+    /// Compiles an `emet.toml` package via `provider` directly to `mcore-ir v1`/`v2` (`MCOR`) bytes.
     pub fn emit_mcore_ir(
         &self,
         root_dir: &Path,
         provider: &dyn SourceProvider,
         optimize: bool,
     ) -> Result<Vec<u8>, DiagnosticBag> {
-        emit_package_mcore_ir_with_provider(root_dir, provider, optimize)
+        emit_package_mcore_ir_with_provider(root_dir, provider, &self.host_modules, optimize)
+    }
+
+    /// Loads and AOT-compiles an `emet.toml` package via `provider` using `mimoid`.
+    pub fn compile_project(
+        &self,
+        root_dir: &Path,
+        provider: &dyn SourceProvider,
+        opts: &EmbedCompileOptions,
+    ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
+        self.load_project(root_dir, provider)?.compile(opts)
+    }
+
+    /// Loads and AOT-compiles an in-memory project map using `mimoid`.
+    pub fn compile_memory_project(
+        &self,
+        files: &BTreeMap<String, String>,
+        opts: &EmbedCompileOptions,
+    ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
+        self.load_memory_project(files)?.compile(opts)
     }
 
     /// Compiles a single Emet source string directly to `mcore-ir v1` (`MCOR`) bytes.
@@ -458,9 +543,51 @@ impl LoadedProgram {
         .map_err(|d| DiagnosticBag::new().with(d))
     }
 
-    /// Lowers this loaded multi-module program directly to `mcore-ir v1` (`MCOR`) bytes.
+    /// Lowers this loaded multi-module program directly to `mcore-ir v1`/`v2` (`MCOR`) bytes.
     pub fn emit_mcore_ir(&self, optimize: bool) -> Result<Vec<u8>, DiagnosticBag> {
-        emit_mcore_ir_from_project_modules(&self.resolution, &self.parsed_modules, optimize)
+        self.emit_mcore_ir_v2(optimize)
+    }
+
+    /// Lowers this loaded multi-module program including `HostModuleSpec` declarations and
+    /// >64-bit exact integers to `MCOR` v2 (or v1 when no v2 features are used).
+    pub fn emit_mcore_ir_v2(&self, optimize: bool) -> Result<Vec<u8>, DiagnosticBag> {
+        emit_mcore_ir_from_project_modules(
+            &self.resolution,
+            &self.parsed_modules,
+            &self.host_modules,
+            optimize,
+        )
+    }
+
+    /// Compiles this loaded multi-module program in memory using the embedded `mimoid` backend.
+    pub fn compile(
+        &self,
+        opts: &EmbedCompileOptions,
+    ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
+        let mcor_bytes = self.emit_mcore_ir_v2(opts.optimize)?;
+        let mimoid_opts = mimoid::CompileOptions {
+            tail_call_mode: if opts.tail_call {
+                mimoid::TailCallMode::ReturnCall
+            } else {
+                mimoid::TailCallMode::PlainCall
+            },
+            optimize: opts.optimize,
+            target: opts.target.to_mimoid(),
+            emit: opts.emit.to_mimoid(),
+            limits: opts.limits,
+            host_import_module: opts.host_import_module.clone(),
+            host_dispatch: opts.host_dispatch,
+            symbol_prefix: opts.symbol_prefix.clone(),
+            emit_ir_dumps: false,
+        };
+        let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
+        Ok(CompiledProgramArtifact {
+            target: opts.target,
+            artifact: out.artifact,
+            wasm: out.wasm,
+            mcore_ir: mcor_bytes,
+            abi: out.abi,
+        })
     }
 }
 

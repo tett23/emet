@@ -773,7 +773,7 @@ main = applyBox (Box 5) 0
 }
 
 #[test]
-fn adr0024_a3_cargo_lib_crate_types_include_header_and_zero_deps() {
+fn adr0025_i1_adr0024_a3_cargo_lib_crate_types_include_header_and_zero_deps() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(cargo_toml.contains("[lib]"));
@@ -785,10 +785,17 @@ fn adr0024_a3_cargo_lib_crate_types_include_header_and_zero_deps() {
         .split('[')
         .next()
         .unwrap_or("");
-    assert!(
-        deps_section.trim().is_empty(),
-        "[dependencies] must remain empty: {deps_section}"
-    );
+    for line in deps_section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        assert_eq!(
+            key, "mimoid",
+            "only zero-dep `mimoid` is permitted in `[dependencies]`: {deps_section}"
+        );
+    }
 
     let header = fs::read_to_string(root.join("include/emet.h")).expect("read include/emet.h");
     for sym in [
@@ -797,6 +804,7 @@ fn adr0024_a3_cargo_lib_crate_types_include_header_and_zero_deps() {
         "emet_load_memory_project",
         "emet_program_free",
         "emet_call_cbor",
+        "emet_compile_cbor",
         "emet_ide_query_cbor",
         "emet_buffer_free",
     ] {
