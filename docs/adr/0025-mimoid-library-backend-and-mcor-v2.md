@@ -1,6 +1,6 @@
 # ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md"],"kind":"supplement","note":"mimoid 最新 PoC への rev 更新、MCOR v2 拡張フラグ 0x001F とタグ 25..=29、LetRec 降下、およびマルチ .mcor 静的リンクを追加"}]
 
 ## 文脈
 
