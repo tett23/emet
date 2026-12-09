@@ -17,6 +17,10 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
+### 検証と品質保証
+
+- **非信頼入力ファジング基盤と CI 導入（未実装）**：[ADR 0029](adr/0029-untrusted-input-fuzzing-and-ci.md) に基づき、`fuzz/` 隔離パッケージ、12 個のファズターゲット、実行上限付き `fuzz/run.sh`、PR スモーク実行および週 2 回定期実行 CI ワークフローを実装する。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
