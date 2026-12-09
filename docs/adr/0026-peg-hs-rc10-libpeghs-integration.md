@@ -1,6 +1,6 @@
 # ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
