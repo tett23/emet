@@ -19,7 +19,6 @@
 
 ### コンパイラ統合とモジュール構文
 
-- **`mimoid` 最新 PoC 追従と `MCOR` v2 拡張（未実装）**：[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md) に基づき、`tett23/mimoid` 確定 `rev` 更新、`MimoidValType::Float64` の C ABI 対応、`MCOR` v2 拡張（フラグ `0x001F`、タグ `25..=29`、`PrimOp` `14..=58`）、相互再帰 `where` の `LetRec` 降下、`--link-mcor` および `EmbedEngine::link_and_compile_mcore_binaries`、ならびに `formal/McoreIr.lean` 定理拡張を実装する（`tett23/mimoid` の `origin/main` プッシュ後に着手する）。
 - **空の取り込み構文 `import M ()` と `import "<path>" ()`（未実装）**：[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md) に基づき、空の取り込み構文、`RelativePath` 解決と非公開非推移意味論、`E03009` 重複取り込みと `E03010` 矛盾取り込み診断、`E07101` 除外、ならびに `emet fmt` と LSP の整合を実装する。
 
 ### 形式検証（Lean 4 および TLA+）
