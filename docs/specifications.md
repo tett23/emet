@@ -222,7 +222,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`superseded`）
 - [ADR 0008: 本体統合の標準テストライブラリ、`emet test`、およびバイナリ実行履歴最適化](adr/0008-integrated-testing-library-and-parallel-runner.md)（`superseded`）
 - [ADR 0009: パス封じ込め強制、パーサ再帰深度上限、および境界形式検証](adr/0009-sandbox-path-containment-and-recursion-bounds.md)（`accepted`）
-- [ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合](adr/0010-linux-syscall-vdso-and-macos-trust.md)（`accepted`）
+- [ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合](adr/0010-linux-syscall-vdso-and-macos-trust.md)（`superseded`）
 - [ADR 0011: Go 準拠 DNS リゾルバの DoS およびスプーフィング対策と解決網羅テスト](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)（`accepted`）
 - [ADR 0012: 暗号プリミティブの定数時間実装、正規 DER 検証、および外部既知ベクタ完全検証](adr/0012-constant-time-crypto-and-kat-vectors.md)（`accepted`）
 - [ADR 0013: TLS 1.2/1.3 および X.509 脆弱性修正、コーパス適合検証統合、ならびに状態遷移形式検証](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)（`accepted`）
@@ -235,5 +235,6 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化](adr/0020-scope-resolved-linter-and-package-analysis.md)（`accepted`）
 - [ADR 0021: LSP の全機能実装とワークスペース解決および UTF-16 位置整合](adr/0021-lsp-full-features-workspace-and-utf16.md)（`accepted`）
 - [ADR 0022: REPL の対話支援完成と欠落ホストエフェクト実装](adr/0022-repl-completion-imports-and-missing-host-effects.md)（`accepted`）
-- [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`accepted`）
-- [ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)（`accepted`）
+- [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`superseded`）
+- [ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)（`superseded`）
+- [ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API](adr/0025-mimoid-library-backend-and-mcor-v2.md)（`accepted-pending`）

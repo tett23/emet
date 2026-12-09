@@ -1,6 +1,6 @@
 # ADR 0017: フル言語機能対応の `mcore-ir` 降下、パッケージ単位解決、およびバックエンド連携
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0023-builtin-package-wasm-build-and-target-boundaries.md"],"kind":"supplement","note":"内蔵 Wasm パッケージビルド統合および WASI とネイティブターゲット境界の明確化を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0023-builtin-package-wasm-build-and-target-boundaries.md","docs/adr/0025-mimoid-library-backend-and-mcor-v2.md"],"kind":"supplement","note":"内蔵 Wasm パッケージビルド統合、ターゲット境界、および mimoid クレート統合と MCOR v2 出力を追加"}]
 
 ## 文脈
 

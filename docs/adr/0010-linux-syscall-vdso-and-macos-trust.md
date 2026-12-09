@@ -1,6 +1,6 @@
 # ADR 0010: Linux 完全 libc 非依存システムコール境界、インメモリ vDSO 解決、および macOS 信頼検証統合
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0025-mimoid-library-backend-and-mcor-v2.md"],"kind":"supplement","note":"Cargo [dependencies] に外部依存ゼロの mimoid クレートを許可しつつ静的 musl 非 libc 契約を維持"}]
 
 ## 文脈
 

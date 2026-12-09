@@ -1,6 +1,6 @@
 # ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0025-mimoid-library-backend-and-mcor-v2.md"],"kind":"supplement","note":"組み込みコード生成を mimoid へ一本化し、内蔵 emet build で全 7 ターゲットおよびライブラリ出力に対応"}]
 
 ## 文脈
 

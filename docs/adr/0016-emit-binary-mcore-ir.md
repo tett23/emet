@@ -1,6 +1,6 @@
 # ADR 0016: バイナリ形式 `mcore-ir` の生成、`--emit mcore-ir`、および形式検証
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0017-full-language-mcore-ir-lowering-and-package-build.md"],"kind":"supplement","note":"代数的エフェクト、型クラス、部分適用クロージャ、パッケージ統合、および mimoid 経由連携を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0017-full-language-mcore-ir-lowering-and-package-build.md","docs/adr/0025-mimoid-library-backend-and-mcor-v2.md"],"kind":"supplement","note":"代数的エフェクト、型クラス、部分適用クロージャ、パッケージ統合、MCOR v2（HostOpaque・FrontendHostEffect・BigIntLit）、および mimoid クレート直接統合を追加"}]
 
 ## 文脈
 
