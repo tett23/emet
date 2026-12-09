@@ -1,0 +1,10 @@
+import std::Functor
+
+pub class Functor f => Applicative f where {
+  pure :: a -> f a
+  ap :: f (a -> <|e> b) -> f a -> <|e> f b
+  liftA2 :: (a -> b -> <|e> c) -> f a -> f b -> <|e> f c
+}
+
+pub pureMaybe :: a -> Maybe a
+pureMaybe x = Just x

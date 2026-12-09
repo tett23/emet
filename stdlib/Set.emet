@@ -1,0 +1,25 @@
+pub empty :: Set a
+
+pub singleton :: a -> Set a
+
+pub insert :: Ord a => a -> Set a -> Set a
+
+pub delete :: Ord a => a -> Set a -> Set a
+
+pub member :: Ord a => a -> Set a -> Bool
+
+pub size :: Set a -> Int
+
+pub null :: Set a -> Bool
+
+pub fromList :: Ord a => List a -> Set a
+
+pub toList :: Set a -> List a
+
+pub union :: Ord a => Set a -> Set a -> Set a
+
+pub intersection :: Ord a => Set a -> Set a -> Set a
+
+pub difference :: Ord a => Set a -> Set a -> Set a
+
+pub isSubsetOf :: Ord a => Set a -> Set a -> Bool

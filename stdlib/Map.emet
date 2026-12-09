@@ -1,0 +1,27 @@
+pub empty :: Map k v
+
+pub singleton :: k -> v -> Map k v
+
+pub insert :: Ord k => k -> v -> Map k v -> Map k v
+
+pub lookup :: Ord k => k -> Map k v -> Maybe v
+
+pub delete :: Ord k => k -> Map k v -> Map k v
+
+pub member :: Ord k => k -> Map k v -> Bool
+
+pub size :: Map k v -> Int
+
+pub null :: Map k v -> Bool
+
+pub fromList :: Ord k => List (k, v) -> Map k v
+
+pub toList :: Map k v -> List (k, v)
+
+pub keys :: Map k v -> List k
+
+pub elems :: Map k v -> List v
+
+pub map :: (v -> <|e> w) -> Map k v -> <|e> Map k w
+
+pub union :: Ord k => Map k v -> Map k v -> Map k v

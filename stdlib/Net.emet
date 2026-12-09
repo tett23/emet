@@ -1,0 +1,9 @@
+pub effect Net {
+  fetch :: String -> String
+  resolve :: String -> List String
+  tlsGet :: String -> String
+}
+
+pub fetch :: String -> <Net> String
+pub resolve :: String -> <Net> List String
+pub tlsGet :: String -> <Net> String

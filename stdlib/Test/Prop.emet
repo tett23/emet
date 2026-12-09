@@ -1,0 +1,24 @@
+pub prop :: String -> Gen a -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub propN :: Nat -> String -> Gen a -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub forAll :: Gen a -> (a -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit
+pub constant :: a -> Range a
+pub constantFrom :: a -> a -> a -> Range a
+pub linear :: Int -> Int -> Range Int
+pub linearFrom :: Int -> Int -> Int -> Range Int
+pub bounds :: Range a -> (a, a)
+pub origin :: Range a -> a
+pub int :: Range Int -> Gen Int
+pub nat :: Range Nat -> Gen Nat
+pub bool :: Gen Bool
+pub char :: Char -> Char -> Gen Char
+pub string :: Range Int -> Gen Char -> Gen String
+pub list :: Range Int -> Gen a -> Gen (List a)
+pub maybe :: Gen a -> Gen (Maybe a)
+pub either :: Gen a -> Gen b -> Gen (Either a b)
+pub tuple :: Gen a -> Gen b -> Gen (a, b)
+pub constantGen :: a -> Gen a
+pub element :: List a -> Gen a
+pub choose :: Int -> Int -> Gen Int
+pub mapGen :: (a -> b) -> Gen a -> Gen b
+pub bindGen :: Gen a -> (a -> Gen b) -> Gen b
+pub filterGen :: (a -> Bool) -> Gen a -> Gen a

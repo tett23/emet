@@ -1,0 +1,3 @@
+pub sequential :: String -> s -> List (StateCommand s) -> TestTree
+pub parallel :: String -> s -> List (StateCommand s) -> TestTree
+pub command :: String -> (s -> Bool) -> Gen a -> (s -> a -> s) -> (a -> <Fail, Rand, Trace> Bool) -> StateCommand s

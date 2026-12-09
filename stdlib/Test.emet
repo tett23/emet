@@ -1,0 +1,22 @@
+pub testGroup :: String -> List TestTree -> TestTree
+pub withResource :: (Unit -> <Fail, Trace> a) -> (a -> <Fail, Trace> Unit) -> (a -> TestTree) -> TestTree
+pub after :: DependencyType -> String -> TestTree -> TestTree
+pub withSandbox :: (Unit -> <Fail, Rand, Trace, File, Dir, Path, Clock, Time, Env> Unit) -> Unit -> <Fail, Rand, Trace> Unit
+pub sandbox :: String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path, Clock, Time, Env> Unit) -> TestTree
+pub withHostEffects :: String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path, Env, Time, Clock, Console, Net, Process, Exit, Timeout> Unit) -> TestTree
+pub describe :: String -> List TestTree -> TestTree
+pub it :: String -> (Unit -> <Fail, Rand, Trace> Unit) -> TestTree
+pub itHost :: String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path, Env, Time, Clock, Console, Net, Process, Exit, Timeout> Unit) -> TestTree
+pub before :: (Unit -> <Fail, Rand, Trace> a) -> (a -> TestTree) -> TestTree
+pub around :: ((a -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit) -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub assertBool :: String -> Bool -> <Fail> Unit
+pub assertEqual :: Eq a => Show a => String -> a -> a -> <Fail> Unit
+pub assertNotEqual :: Eq a => Show a => String -> a -> a -> <Fail> Unit
+pub assertFailure :: String -> <Fail> a
+pub shouldBe :: Eq a => Show a => a -> a -> <Fail> Unit
+pub shouldNotBe :: Eq a => Show a => a -> a -> <Fail> Unit
+pub prop :: String -> Gen a -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub exhaustive :: String -> List (List a) -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub goldenVsFile :: String -> String -> String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path> Unit) -> TestTree
+pub goldenVsString :: String -> String -> (Unit -> <Fail, Rand, Trace> String) -> TestTree
+pub doctestFile :: String -> TestTree

@@ -1,0 +1,5 @@
+pub class Eq a where {
+  eq :: a -> a -> Bool
+  neq :: a -> a -> Bool
+  neq x y = not (eq x y)
+}

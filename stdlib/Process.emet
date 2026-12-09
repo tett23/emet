@@ -1,0 +1,5 @@
+pub effect Process {
+  run :: String -> List String -> Int
+}
+
+pub run :: String -> List String -> <Process> Int

@@ -1,0 +1,7 @@
+import std::Monoid
+
+pub class Foldable t where {
+  foldMap :: Monoid m => (a -> <|e> m) -> t a -> <|e> m
+  foldr :: (a -> b -> <|e> b) -> b -> t a -> <|e> b
+  foldl' :: (b -> a -> <|e> b) -> b -> t a -> <|e> b
+}

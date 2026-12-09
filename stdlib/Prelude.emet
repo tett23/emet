@@ -1,0 +1,35 @@
+import std::Eq
+import std::Ord
+import std::Show
+import std::Read
+import std::Enum
+import std::Bounded
+import std::Num
+import std::Real
+import std::Integral
+import std::Fractional
+import std::RealFrac
+import std::Semigroup
+import std::Monoid
+import std::Functor
+import std::Applicative
+import std::Monad
+import std::MonadFail
+import std::Foldable
+import std::Traversable
+import std::Function
+import std::Tuple
+import std::Maybe
+import std::Either
+import std::List
+import std::Int
+
+pub not :: Bool -> Bool
+not True = False
+not False = True
+
+pub even :: Int -> Bool
+even x = x % 2 == 0
+
+pub odd :: Int -> Bool
+odd x = x % 2 /= 0

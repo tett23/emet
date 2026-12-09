@@ -1,0 +1,6 @@
+import std::Num
+import std::Ord
+
+pub class (Num a, Ord a) => Real a where {
+  toRational :: a -> Rat
+}

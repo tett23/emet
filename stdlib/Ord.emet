@@ -1,0 +1,13 @@
+import std::Eq
+
+pub data Ordering = LT | EQ | GT
+
+pub class Eq a => Ord a where {
+  compare :: a -> a -> Int
+  ordering :: a -> a -> Ordering
+  min :: a -> a -> a
+  max :: a -> a -> a
+  ordering x y = compare x y < 0 ? LT : (compare x y == 0 ? EQ : GT)
+  min x y = compare x y <= 0 ? x : y
+  max x y = compare x y >= 0 ? x : y
+}

@@ -1,0 +1,12 @@
+import std::Int
+
+pub class Bounded a where {
+  minBound :: a
+  maxBound :: a
+}
+
+pub minInt64 :: Int
+minInt64 = Int.minBound64
+
+pub maxInt64 :: Int
+maxInt64 = Int.maxBound64

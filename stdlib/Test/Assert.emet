@@ -1,0 +1,6 @@
+pub assertBool :: String -> Bool -> <Fail> Unit
+pub assertEqual :: Eq a => Show a => String -> a -> a -> <Fail> Unit
+pub assertNotEqual :: Eq a => Show a => String -> a -> a -> <Fail> Unit
+pub assertFailure :: String -> <Fail> a
+pub shouldBe :: Eq a => Show a => a -> a -> <Fail> Unit
+pub shouldNotBe :: Eq a => Show a => a -> a -> <Fail> Unit

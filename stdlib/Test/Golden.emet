@@ -1,0 +1,3 @@
+pub goldenVsFile :: String -> String -> String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path> Unit) -> TestTree
+pub goldenVsString :: String -> String -> (Unit -> <Fail, Rand, Trace> String) -> TestTree
+pub goldenVsStringDiff :: String -> String -> (String -> String -> String) -> (Unit -> <Fail, Rand, Trace> String) -> TestTree

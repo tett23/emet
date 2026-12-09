@@ -1319,122 +1319,497 @@ impl TypeEnv {
     }
 
     fn register_builtin_classes(&mut self) {
-        // Eq a
-        let eq_ty = Ty::Fun {
-            param_name: None,
-            param: Box::new(Ty::Var("a".to_owned())),
-            effect: EffRow::pure(),
-            ret: Box::new(Ty::Fun {
-                param_name: None,
-                param: Box::new(Ty::Var("a".to_owned())),
-                effect: EffRow::pure(),
-                ret: Box::new(Ty::Bool),
-            }),
+        let var_a = Ty::Var("a".to_owned());
+        let var_b = Ty::Var("b".to_owned());
+        let var_c = Ty::Var("c".to_owned());
+        let var_k = Ty::Var("k".to_owned());
+        let var_v = Ty::Var("v".to_owned());
+        let var_f = Ty::Var("f".to_owned());
+        let var_m = Ty::Var("m".to_owned());
+        let var_t = Ty::Var("t".to_owned());
+        let eff_e = EffRow {
+            effects: Vec::new(),
+            tail: RowTail::Var("e".to_owned()),
         };
-        let mut eq_methods = BTreeMap::new();
-        eq_methods.insert("eq".to_owned(), eq_ty.clone());
-        self.classes.insert(
-            "Eq".to_owned(),
-            ClassInfo {
-                supers: Vec::new(),
-                params: vec![("a".to_owned(), Kind::Star)],
-                methods: eq_methods,
-                defaults: BTreeSet::new(),
-            },
-        );
-        self.builtin_sigs.insert(
-            "eq".to_owned(),
-            Scheme {
-                constraints: vec![ClassConstraint {
-                    class_name: "Eq".to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                ty: eq_ty,
-            },
+        let fun_pure = |p: Ty, r: Ty| Ty::Fun {
+            param_name: None,
+            param: Box::new(p),
+            effect: EffRow::pure(),
+            ret: Box::new(r),
+        };
+        let fun_eff = |p: Ty, eff: EffRow, r: Ty| Ty::Fun {
+            param_name: None,
+            param: Box::new(p),
+            effect: eff,
+            ret: Box::new(r),
+        };
+        let app1 = |f: Ty, a: Ty| Ty::App(Box::new(f), Box::new(a));
+        let app_con1 = |c: &str, a: Ty| app1(Ty::Con(c.to_owned()), a);
+        let app_con2 = |c: &str, a: Ty, b: Ty| app1(app_con1(c, a), b);
+        let cc = |cls: &str, args: Vec<Ty>| ClassConstraint {
+            class_name: cls.to_owned(),
+            args,
+        };
+        let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+
+        type MethodSpec = (&'static str, Vec<ClassConstraint>, Ty);
+        let register_cls = |env: &mut TypeEnv,
+                            cls_name: &str,
+                            supers: Vec<ClassConstraint>,
+                            params: Vec<(&str, Kind)>,
+                            methods: Vec<MethodSpec>,
+                            defaults: &[&str]| {
+            let class_constraint = cc(
+                cls_name,
+                params
+                    .iter()
+                    .map(|(n, _)| Ty::Var((*n).to_owned()))
+                    .collect(),
+            );
+            let mut method_map = BTreeMap::new();
+            for (mname, extra_cs, mty) in methods {
+                method_map.insert(mname.to_owned(), mty.clone());
+                let mut constraints = vec![class_constraint.clone()];
+                constraints.extend(extra_cs);
+                env.builtin_sigs.insert(
+                    mname.to_owned(),
+                    Scheme {
+                        constraints,
+                        ty: mty,
+                    },
+                );
+            }
+            env.classes.insert(
+                cls_name.to_owned(),
+                ClassInfo {
+                    supers,
+                    params: params.into_iter().map(|(n, k)| (n.to_owned(), k)).collect(),
+                    methods: method_map,
+                    defaults: defaults.iter().map(|s| (*s).to_owned()).collect(),
+                },
+            );
+        };
+
+        // 1. Eq a
+        let eq_ty = fun_pure(var_a.clone(), fun_pure(var_a.clone(), Ty::Bool));
+        register_cls(
+            self,
+            "Eq",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![
+                ("eq", Vec::new(), eq_ty.clone()),
+                ("neq", Vec::new(), eq_ty),
+            ],
+            &["neq"],
         );
 
-        // Eq a => Ord a
-        let cmp_ty = Ty::Fun {
-            param_name: None,
-            param: Box::new(Ty::Var("a".to_owned())),
-            effect: EffRow::pure(),
-            ret: Box::new(Ty::Fun {
-                param_name: None,
-                param: Box::new(Ty::Var("a".to_owned())),
-                effect: EffRow::pure(),
-                ret: Box::new(Ty::Int),
-            }),
-        };
-        let mut ord_methods = BTreeMap::new();
-        ord_methods.insert("compare".to_owned(), cmp_ty.clone());
-        self.classes.insert(
-            "Ord".to_owned(),
-            ClassInfo {
-                supers: vec![ClassConstraint {
-                    class_name: "Eq".to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                params: vec![("a".to_owned(), Kind::Star)],
-                methods: ord_methods,
-                defaults: BTreeSet::new(),
-            },
+        // 2. Eq a => Ord a
+        let cmp_ty = fun_pure(var_a.clone(), fun_pure(var_a.clone(), Ty::Int));
+        let ord_ty = fun_pure(
+            var_a.clone(),
+            fun_pure(var_a.clone(), Ty::Con("Ordering".to_owned())),
         );
-        self.builtin_sigs.insert(
-            "compare".to_owned(),
-            Scheme {
-                constraints: vec![ClassConstraint {
-                    class_name: "Ord".to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                ty: cmp_ty,
-            },
+        let minmax_ty = fun_pure(var_a.clone(), fun_pure(var_a.clone(), var_a.clone()));
+        register_cls(
+            self,
+            "Ord",
+            vec![cc("Eq", vec![var_a.clone()])],
+            vec![("a", Kind::Star)],
+            vec![
+                ("compare", Vec::new(), cmp_ty),
+                ("ordering", Vec::new(), ord_ty),
+                ("min", Vec::new(), minmax_ty.clone()),
+                ("max", Vec::new(), minmax_ty),
+            ],
+            &["ordering", "min", "max"],
         );
 
-        // Show a
-        let show_ty = Ty::Fun {
-            param_name: None,
-            param: Box::new(Ty::Var("a".to_owned())),
-            effect: EffRow::pure(),
-            ret: Box::new(Ty::String),
-        };
-        let mut show_methods = BTreeMap::new();
-        show_methods.insert("show".to_owned(), show_ty.clone());
-        self.classes.insert(
-            "Show".to_owned(),
-            ClassInfo {
-                supers: Vec::new(),
-                params: vec![("a".to_owned(), Kind::Star)],
-                methods: show_methods,
-                defaults: BTreeSet::new(),
-            },
+        // 3. Show a
+        register_cls(
+            self,
+            "Show",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![("show", Vec::new(), fun_pure(var_a.clone(), Ty::String))],
+            &[],
         );
-        self.builtin_sigs.insert(
-            "show".to_owned(),
-            Scheme {
-                constraints: vec![ClassConstraint {
-                    class_name: "Show".to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                ty: show_ty,
-            },
+
+        // 4. Read a
+        register_cls(
+            self,
+            "Read",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![(
+                "read",
+                Vec::new(),
+                fun_pure(Ty::String, Ty::Maybe(Box::new(var_a.clone()))),
+            )],
+            &[],
+        );
+
+        // 5. Enum a
+        let endo_a = fun_pure(var_a.clone(), var_a.clone());
+        register_cls(
+            self,
+            "Enum",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![
+                ("succ", Vec::new(), endo_a.clone()),
+                ("pred", Vec::new(), endo_a.clone()),
+                ("toEnum", Vec::new(), fun_pure(Ty::Int, var_a.clone())),
+                ("fromEnum", Vec::new(), fun_pure(var_a.clone(), Ty::Int)),
+            ],
+            &["succ", "pred"],
+        );
+
+        // 6. Bounded a
+        register_cls(
+            self,
+            "Bounded",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![
+                ("minBound", Vec::new(), var_a.clone()),
+                ("maxBound", Vec::new(), var_a.clone()),
+            ],
+            &[],
+        );
+
+        // 7. Num a
+        register_cls(
+            self,
+            "Num",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![
+                ("abs", Vec::new(), endo_a.clone()),
+                ("negate", Vec::new(), endo_a.clone()),
+                ("signum", Vec::new(), endo_a.clone()),
+            ],
+            &[],
+        );
+
+        // 8. (Num a, Ord a) => Real a
+        register_cls(
+            self,
+            "Real",
+            vec![
+                cc("Num", vec![var_a.clone()]),
+                cc("Ord", vec![var_a.clone()]),
+            ],
+            vec![("a", Kind::Star)],
+            vec![("toRational", Vec::new(), fun_pure(var_a.clone(), Ty::Rat))],
+            &[],
+        );
+
+        // 9. (Real a, Enum a) => Integral a
+        let bin_a = fun_pure(var_a.clone(), fun_pure(var_a.clone(), var_a.clone()));
+        register_cls(
+            self,
+            "Integral",
+            vec![
+                cc("Real", vec![var_a.clone()]),
+                cc("Enum", vec![var_a.clone()]),
+            ],
+            vec![("a", Kind::Star)],
+            vec![
+                ("quot", Vec::new(), bin_a.clone()),
+                ("rem", Vec::new(), bin_a.clone()),
+                ("div", Vec::new(), bin_a.clone()),
+                ("mod", Vec::new(), bin_a.clone()),
+                ("toInteger", Vec::new(), fun_pure(var_a.clone(), Ty::Int)),
+                ("gcd", Vec::new(), bin_a.clone()),
+                ("lcm", Vec::new(), bin_a.clone()),
+            ],
+            &["div", "mod", "gcd", "lcm"],
+        );
+
+        // 10. Num a => Fractional a
+        register_cls(
+            self,
+            "Fractional",
+            vec![cc("Num", vec![var_a.clone()])],
+            vec![("a", Kind::Star)],
+            vec![
+                ("recip", Vec::new(), endo_a),
+                ("fromRational", Vec::new(), fun_pure(Ty::Rat, var_a.clone())),
+            ],
+            &["recip"],
+        );
+
+        // 11. (Real a, Fractional a) => RealFrac a
+        let frac_to_int = fun_pure(var_a.clone(), Ty::Int);
+        register_cls(
+            self,
+            "RealFrac",
+            vec![
+                cc("Real", vec![var_a.clone()]),
+                cc("Fractional", vec![var_a.clone()]),
+            ],
+            vec![("a", Kind::Star)],
+            vec![
+                (
+                    "properFraction",
+                    Vec::new(),
+                    fun_pure(var_a.clone(), Ty::Tuple(vec![Ty::Int, var_a.clone()])),
+                ),
+                ("truncate", Vec::new(), frac_to_int.clone()),
+                ("round", Vec::new(), frac_to_int.clone()),
+                ("ceiling", Vec::new(), frac_to_int.clone()),
+                ("floor", Vec::new(), frac_to_int),
+            ],
+            &["truncate", "round", "ceiling", "floor"],
+        );
+
+        // 12. Semigroup a
+        register_cls(
+            self,
+            "Semigroup",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            vec![("append", Vec::new(), bin_a)],
+            &[],
+        );
+
+        // 13. Semigroup a => Monoid a
+        register_cls(
+            self,
+            "Monoid",
+            vec![cc("Semigroup", vec![var_a.clone()])],
+            vec![("a", Kind::Star)],
+            vec![
+                ("mempty", Vec::new(), var_a.clone()),
+                (
+                    "mconcat",
+                    Vec::new(),
+                    fun_pure(Ty::List(Box::new(var_a.clone())), var_a.clone()),
+                ),
+            ],
+            &["mconcat"],
+        );
+
+        // 14. Functor (f :: * -> *)
+        let fa = app1(var_f.clone(), var_a.clone());
+        let fb = app1(var_f.clone(), var_b.clone());
+        let fc = app1(var_f.clone(), var_c.clone());
+        register_cls(
+            self,
+            "Functor",
+            Vec::new(),
+            vec![("f", star_to_star.clone())],
+            vec![
+                (
+                    "fmap",
+                    Vec::new(),
+                    fun_pure(
+                        fun_eff(var_a.clone(), eff_e.clone(), var_b.clone()),
+                        fun_eff(fa.clone(), eff_e.clone(), fb.clone()),
+                    ),
+                ),
+                (
+                    "mapConst",
+                    Vec::new(),
+                    fun_pure(var_a.clone(), fun_pure(fb.clone(), fa.clone())),
+                ),
+            ],
+            &["mapConst"],
+        );
+
+        // 15. Functor f => Applicative (f :: * -> *)
+        register_cls(
+            self,
+            "Applicative",
+            vec![cc("Functor", vec![var_f.clone()])],
+            vec![("f", star_to_star.clone())],
+            vec![
+                ("pure", Vec::new(), fun_pure(var_a.clone(), fa.clone())),
+                (
+                    "ap",
+                    Vec::new(),
+                    fun_pure(
+                        app1(
+                            var_f.clone(),
+                            fun_eff(var_a.clone(), eff_e.clone(), var_b.clone()),
+                        ),
+                        fun_eff(fa.clone(), eff_e.clone(), fb.clone()),
+                    ),
+                ),
+                (
+                    "liftA2",
+                    Vec::new(),
+                    fun_pure(
+                        fun_pure(
+                            var_a.clone(),
+                            fun_eff(var_b.clone(), eff_e.clone(), var_c.clone()),
+                        ),
+                        fun_pure(fa, fun_eff(fb, eff_e.clone(), fc)),
+                    ),
+                ),
+            ],
+            &["ap", "liftA2"],
+        );
+
+        // 16. Applicative m => Monad (m :: * -> *)
+        let ma = app1(var_m.clone(), var_a.clone());
+        let mb = app1(var_m.clone(), var_b.clone());
+        register_cls(
+            self,
+            "Monad",
+            vec![cc("Applicative", vec![var_m.clone()])],
+            vec![("m", star_to_star.clone())],
+            vec![
+                (
+                    "bind",
+                    Vec::new(),
+                    fun_pure(
+                        ma.clone(),
+                        fun_eff(
+                            fun_eff(var_a.clone(), eff_e.clone(), mb.clone()),
+                            eff_e.clone(),
+                            mb.clone(),
+                        ),
+                    ),
+                ),
+                (
+                    "seq",
+                    Vec::new(),
+                    fun_pure(ma.clone(), fun_pure(mb.clone(), mb)),
+                ),
+            ],
+            &["seq"],
+        );
+
+        // 17. Monad m => MonadFail (m :: * -> *)
+        register_cls(
+            self,
+            "MonadFail",
+            vec![cc("Monad", vec![var_m.clone()])],
+            vec![("m", star_to_star.clone())],
+            vec![("fail", Vec::new(), fun_pure(Ty::String, ma))],
+            &[],
+        );
+
+        // 18. Foldable (t :: * -> *)
+        let ta = app1(var_t.clone(), var_a.clone());
+        let tb = app1(var_t.clone(), var_b.clone());
+        register_cls(
+            self,
+            "Foldable",
+            Vec::new(),
+            vec![("t", star_to_star.clone())],
+            vec![
+                (
+                    "foldMap",
+                    vec![cc("Monoid", vec![var_m.clone()])],
+                    fun_pure(
+                        fun_eff(var_a.clone(), eff_e.clone(), var_m.clone()),
+                        fun_eff(ta.clone(), eff_e.clone(), var_m),
+                    ),
+                ),
+                (
+                    "foldr",
+                    Vec::new(),
+                    fun_pure(
+                        fun_pure(
+                            var_a.clone(),
+                            fun_eff(var_b.clone(), eff_e.clone(), var_b.clone()),
+                        ),
+                        fun_pure(
+                            var_b.clone(),
+                            fun_eff(ta.clone(), eff_e.clone(), var_b.clone()),
+                        ),
+                    ),
+                ),
+                (
+                    "foldl'",
+                    Vec::new(),
+                    fun_pure(
+                        fun_pure(
+                            var_b.clone(),
+                            fun_eff(var_a.clone(), eff_e.clone(), var_b.clone()),
+                        ),
+                        fun_pure(
+                            var_b.clone(),
+                            fun_eff(ta.clone(), eff_e.clone(), var_b.clone()),
+                        ),
+                    ),
+                ),
+            ],
+            &["foldMap", "foldl'"],
+        );
+
+        // 19. (Functor t, Foldable t) => Traversable (t :: * -> *)
+        register_cls(
+            self,
+            "Traversable",
+            vec![
+                cc("Functor", vec![var_t.clone()]),
+                cc("Foldable", vec![var_t.clone()]),
+            ],
+            vec![("t", star_to_star)],
+            vec![
+                (
+                    "traverse",
+                    vec![cc("Applicative", vec![var_f.clone()])],
+                    fun_pure(
+                        fun_eff(
+                            var_a.clone(),
+                            eff_e.clone(),
+                            app1(var_f.clone(), var_b.clone()),
+                        ),
+                        fun_eff(ta, eff_e, app1(var_f.clone(), tb)),
+                    ),
+                ),
+                (
+                    "sequenceA",
+                    vec![cc("Applicative", vec![var_f.clone()])],
+                    fun_pure(
+                        app1(var_t.clone(), app1(var_f.clone(), var_a.clone())),
+                        app1(var_f, app1(var_t, var_a.clone())),
+                    ),
+                ),
+            ],
+            &["sequenceA"],
         );
 
         self.builtin_sigs.insert(
             "not".to_owned(),
             Scheme {
                 constraints: Vec::new(),
-                ty: Ty::Fun {
-                    param_name: None,
-                    param: Box::new(Ty::Bool),
-                    effect: EffRow::pure(),
-                    ret: Box::new(Ty::Bool),
-                },
+                ty: fun_pure(Ty::Bool, Ty::Bool),
             },
         );
 
-        // Builtin instances for Eq, Ord, Show on primitive types
+        let fixed_signed = [
+            Ty::Con("Int8".to_owned()),
+            Ty::Con("Int16".to_owned()),
+            Ty::Con("Int32".to_owned()),
+            Ty::Con("Int64".to_owned()),
+        ];
+        let fixed_unsigned = [
+            Ty::Con("Word".to_owned()),
+            Ty::Con("Word8".to_owned()),
+            Ty::Con("Word16".to_owned()),
+            Ty::Con("Word32".to_owned()),
+            Ty::Con("Word64".to_owned()),
+        ];
+        let add_inst = |env: &mut TypeEnv, cls: &str, cs: Vec<ClassConstraint>, arg: Ty| {
+            env.instances
+                .entry(cls.to_owned())
+                .or_default()
+                .push(InstanceInfo {
+                    constraints: cs,
+                    class_name: cls.to_owned(),
+                    args: vec![arg],
+                    span: ByteRange::new(0, 0),
+                });
+        };
+
+        // Eq / Ord / Show
         for cls in ["Eq", "Ord", "Show"] {
-            let list = self.instances.entry(cls.to_owned()).or_default();
             for prim in [
                 Ty::Nat,
                 Ty::Int,
@@ -1446,109 +1821,281 @@ impl TypeEnv {
                 Ty::Symbol,
                 Ty::Con("Ordering".to_owned()),
                 Ty::Con("Bytes".to_owned()),
-                Ty::Con("Word".to_owned()),
-                Ty::Con("Word8".to_owned()),
-                Ty::Con("Word16".to_owned()),
-                Ty::Con("Word32".to_owned()),
-                Ty::Con("Word64".to_owned()),
-                Ty::Con("Int8".to_owned()),
-                Ty::Con("Int16".to_owned()),
-                Ty::Con("Int32".to_owned()),
-                Ty::Con("Int64".to_owned()),
                 Ty::Con("Ratio".to_owned()),
             ] {
-                list.push(InstanceInfo {
-                    constraints: Vec::new(),
-                    class_name: cls.to_owned(),
-                    args: vec![prim],
-                    span: ByteRange::new(0, 0),
-                });
+                add_inst(self, cls, Vec::new(), prim);
             }
-            list.push(InstanceInfo {
-                constraints: vec![ClassConstraint {
-                    class_name: cls.to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                class_name: cls.to_owned(),
-                args: vec![Ty::List(Box::new(Ty::Var("a".to_owned())))],
-                span: ByteRange::new(0, 0),
-            });
-            list.push(InstanceInfo {
-                constraints: vec![ClassConstraint {
-                    class_name: cls.to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                class_name: cls.to_owned(),
-                args: vec![Ty::Maybe(Box::new(Ty::Var("a".to_owned())))],
-                span: ByteRange::new(0, 0),
-            });
-            list.push(InstanceInfo {
-                constraints: vec![ClassConstraint {
-                    class_name: cls.to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                class_name: cls.to_owned(),
-                args: vec![Ty::App(
-                    Box::new(Ty::Con("NonEmpty".to_owned())),
-                    Box::new(Ty::Var("a".to_owned())),
-                )],
-                span: ByteRange::new(0, 0),
-            });
-            list.push(InstanceInfo {
-                constraints: vec![ClassConstraint {
-                    class_name: cls.to_owned(),
-                    args: vec![Ty::Var("a".to_owned())],
-                }],
-                class_name: cls.to_owned(),
-                args: vec![Ty::App(
-                    Box::new(Ty::Con("Set".to_owned())),
-                    Box::new(Ty::Var("a".to_owned())),
-                )],
-                span: ByteRange::new(0, 0),
-            });
-            list.push(InstanceInfo {
-                constraints: vec![
-                    ClassConstraint {
-                        class_name: cls.to_owned(),
-                        args: vec![Ty::Var("a".to_owned())],
-                    },
-                    ClassConstraint {
-                        class_name: cls.to_owned(),
-                        args: vec![Ty::Var("b".to_owned())],
-                    },
+            for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+                add_inst(self, cls, Vec::new(), w.clone());
+            }
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                Ty::List(Box::new(var_a.clone())),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                Ty::Maybe(Box::new(var_a.clone())),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("NonEmpty", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("Set", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()]), cc(cls, vec![var_b.clone()])],
+                app_con2("Either", var_a.clone(), var_b.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_k.clone()]), cc(cls, vec![var_v.clone()])],
+                app_con2("Map", var_k.clone(), var_v.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()]), cc(cls, vec![var_b.clone()])],
+                Ty::Tuple(vec![var_a.clone(), var_b.clone()]),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![
+                    cc(cls, vec![var_a.clone()]),
+                    cc(cls, vec![var_b.clone()]),
+                    cc(cls, vec![var_c.clone()]),
                 ],
-                class_name: cls.to_owned(),
-                args: vec![Ty::App(
-                    Box::new(Ty::App(
-                        Box::new(Ty::Con("Either".to_owned())),
-                        Box::new(Ty::Var("a".to_owned())),
-                    )),
-                    Box::new(Ty::Var("b".to_owned())),
-                )],
-                span: ByteRange::new(0, 0),
-            });
-            list.push(InstanceInfo {
-                constraints: vec![
-                    ClassConstraint {
-                        class_name: cls.to_owned(),
-                        args: vec![Ty::Var("k".to_owned())],
-                    },
-                    ClassConstraint {
-                        class_name: cls.to_owned(),
-                        args: vec![Ty::Var("v".to_owned())],
-                    },
+                Ty::Tuple(vec![var_a.clone(), var_b.clone(), var_c.clone()]),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![
+                    cc(cls, vec![var_a.clone()]),
+                    cc(cls, vec![var_b.clone()]),
+                    cc(cls, vec![var_c.clone()]),
+                    cc(cls, vec![Ty::Var("d".to_owned())]),
                 ],
-                class_name: cls.to_owned(),
-                args: vec![Ty::App(
-                    Box::new(Ty::App(
-                        Box::new(Ty::Con("Map".to_owned())),
-                        Box::new(Ty::Var("k".to_owned())),
-                    )),
-                    Box::new(Ty::Var("v".to_owned())),
-                )],
-                span: ByteRange::new(0, 0),
-            });
+                Ty::Tuple(vec![
+                    var_a.clone(),
+                    var_b.clone(),
+                    var_c.clone(),
+                    Ty::Var("d".to_owned()),
+                ]),
+            );
         }
+
+        // Read
+        for prim in [
+            Ty::Nat,
+            Ty::Int,
+            Ty::Rat,
+            Ty::Bool,
+            Ty::Unit,
+            Ty::Char,
+            Ty::String,
+            Ty::Con("Ordering".to_owned()),
+        ] {
+            add_inst(self, "Read", Vec::new(), prim);
+        }
+        for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+            add_inst(self, "Read", Vec::new(), w.clone());
+        }
+        add_inst(
+            self,
+            "Read",
+            vec![cc("Read", vec![var_a.clone()])],
+            Ty::Maybe(Box::new(var_a.clone())),
+        );
+        add_inst(
+            self,
+            "Read",
+            vec![cc("Read", vec![var_a.clone()])],
+            Ty::List(Box::new(var_a.clone())),
+        );
+
+        // Enum
+        for prim in [
+            Ty::Nat,
+            Ty::Int,
+            Ty::Bool,
+            Ty::Unit,
+            Ty::Char,
+            Ty::Con("Ordering".to_owned()),
+        ] {
+            add_inst(self, "Enum", Vec::new(), prim);
+        }
+        for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+            add_inst(self, "Enum", Vec::new(), w.clone());
+        }
+
+        // Bounded
+        for prim in [
+            Ty::Int,
+            Ty::Bool,
+            Ty::Unit,
+            Ty::Char,
+            Ty::Con("Ordering".to_owned()),
+        ] {
+            add_inst(self, "Bounded", Vec::new(), prim);
+        }
+        for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+            add_inst(self, "Bounded", Vec::new(), w.clone());
+        }
+        add_inst(
+            self,
+            "Bounded",
+            vec![
+                cc("Bounded", vec![var_a.clone()]),
+                cc("Bounded", vec![var_b.clone()]),
+            ],
+            Ty::Tuple(vec![var_a.clone(), var_b.clone()]),
+        );
+        add_inst(
+            self,
+            "Bounded",
+            vec![
+                cc("Bounded", vec![var_a.clone()]),
+                cc("Bounded", vec![var_b.clone()]),
+                cc("Bounded", vec![var_c.clone()]),
+            ],
+            Ty::Tuple(vec![var_a.clone(), var_b.clone(), var_c.clone()]),
+        );
+
+        // Num & Real
+        for cls in ["Num", "Real"] {
+            for prim in [Ty::Nat, Ty::Int, Ty::Rat, Ty::Con("Ratio".to_owned())] {
+                add_inst(self, cls, Vec::new(), prim);
+            }
+            for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+                add_inst(self, cls, Vec::new(), w.clone());
+            }
+        }
+
+        // Integral
+        for prim in [Ty::Nat, Ty::Int] {
+            add_inst(self, "Integral", Vec::new(), prim);
+        }
+        for w in fixed_signed.iter().chain(fixed_unsigned.iter()) {
+            add_inst(self, "Integral", Vec::new(), w.clone());
+        }
+
+        // Fractional & RealFrac
+        for cls in ["Fractional", "RealFrac"] {
+            add_inst(self, cls, Vec::new(), Ty::Rat);
+            add_inst(self, cls, Vec::new(), Ty::Con("Ratio".to_owned()));
+        }
+
+        // Semigroup & Monoid
+        for prim in [
+            Ty::String,
+            Ty::Unit,
+            Ty::Con("Ordering".to_owned()),
+            Ty::Con("Bytes".to_owned()),
+        ] {
+            add_inst(self, "Semigroup", Vec::new(), prim.clone());
+            add_inst(self, "Monoid", Vec::new(), prim);
+        }
+        for cls in ["Semigroup", "Monoid"] {
+            add_inst(self, cls, Vec::new(), Ty::List(Box::new(var_a.clone())));
+            add_inst(
+                self,
+                cls,
+                vec![cc("Ord", vec![var_a.clone()])],
+                app_con1("Set", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc("Semigroup", vec![var_a.clone()])],
+                Ty::Maybe(Box::new(var_a.clone())),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc("Ord", vec![var_k.clone()])],
+                app_con2("Map", var_k.clone(), var_v.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()]), cc(cls, vec![var_b.clone()])],
+                Ty::Tuple(vec![var_a.clone(), var_b.clone()]),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![
+                    cc(cls, vec![var_a.clone()]),
+                    cc(cls, vec![var_b.clone()]),
+                    cc(cls, vec![var_c.clone()]),
+                ],
+                Ty::Tuple(vec![var_a.clone(), var_b.clone(), var_c.clone()]),
+            );
+        }
+        add_inst(
+            self,
+            "Semigroup",
+            Vec::new(),
+            app_con1("NonEmpty", var_a.clone()),
+        );
+        add_inst(
+            self,
+            "Semigroup",
+            Vec::new(),
+            app_con2("Either", var_a.clone(), var_b.clone()),
+        );
+
+        // Functor / Applicative / Monad / MonadFail / Foldable / Traversable
+        let unary_list = Ty::Con("List".to_owned());
+        let unary_maybe = Ty::Con("Maybe".to_owned());
+        let unary_ne = Ty::Con("NonEmpty".to_owned());
+        let unary_set = Ty::Con("Set".to_owned());
+        let unary_gen = Ty::Con("Gen".to_owned());
+        let unary_either_a = app_con1("Either", var_a.clone());
+        let unary_map_k = app_con1("Map", var_k);
+
+        for cls in ["Functor", "Applicative", "Monad"] {
+            for t in [
+                unary_list.clone(),
+                unary_maybe.clone(),
+                unary_ne.clone(),
+                unary_either_a.clone(),
+                unary_gen.clone(),
+            ] {
+                add_inst(self, cls, Vec::new(), t);
+            }
+        }
+        add_inst(self, "Functor", Vec::new(), unary_map_k.clone());
+
+        add_inst(self, "MonadFail", Vec::new(), unary_list.clone());
+        add_inst(self, "MonadFail", Vec::new(), unary_maybe.clone());
+
+        for cls in ["Foldable", "Traversable"] {
+            for t in [
+                unary_list.clone(),
+                unary_maybe.clone(),
+                unary_ne.clone(),
+                unary_either_a.clone(),
+                unary_map_k.clone(),
+            ] {
+                add_inst(self, cls, Vec::new(), t);
+            }
+        }
+        add_inst(self, "Foldable", Vec::new(), unary_set);
     }
 
     fn export_public_into(&self, target: &mut TypeEnv, module: &Module) {
@@ -1612,6 +2159,9 @@ impl TypeEnv {
             }
         }
         for (cls_name, insts) in &self.instances {
+            if pub_classes.contains(cls_name) {
+                target.instances.remove(cls_name);
+            }
             let entry = target.instances.entry(cls_name.clone()).or_default();
             for inst in insts {
                 if inst.span != ByteRange::new(0, 0)
@@ -3074,8 +3624,24 @@ impl<'a> TypeEngine<'a> {
                     Ok(())
                 }
             }
-            // Numeric widening Nat <: Int <: Rat
+            // Numeric widening Nat <: Int <: Rat, plus Nat literal compatibility with fixed-width integers
             (Ty::Nat, Ty::Int | Ty::Rat) | (Ty::Int, Ty::Rat) => Ok(()),
+            (Ty::Nat, Ty::Con(w))
+                if matches!(
+                    w.as_str(),
+                    "Int8"
+                        | "Int16"
+                        | "Int32"
+                        | "Int64"
+                        | "Word"
+                        | "Word8"
+                        | "Word16"
+                        | "Word32"
+                        | "Word64"
+                ) =>
+            {
+                Ok(())
+            }
             (Ty::List(x), Ty::List(y)) => self.unify_sub(x, y, assumptions, local_eqs),
             (Ty::Maybe(x), Ty::Maybe(y)) => self.unify_sub(x, y, assumptions, local_eqs),
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
@@ -3640,6 +4206,16 @@ impl<'a> TypeEngine<'a> {
                 refs,
                 ambient,
             ),
+            Expr::Neg(inner)
+                if matches!(inner.node, Expr::Nat(_))
+                    && matches!(
+                        &exp,
+                        Ty::Con(w)
+                            if matches!(w.as_str(), "Int8" | "Int16" | "Int32" | "Int64")
+                    ) =>
+            {
+                exp
+            }
             _ => {
                 let inferred =
                     self.infer_expr(expr, span, scope, assumptions, local_eqs, refs, ambient);
@@ -3694,17 +4270,6 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             Expr::Qualified(segs) => {
-                if is_golem_ir_path(segs) || segs.first().is_some_and(|s| is_golem_ir_name(s)) {
-                    self.bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E01013"),
-                        span_for(self.file, self.source, span),
-                        format!(
-                            "Golem-specific IR symbol `{}` is excluded from Emet core",
-                            segs.join(".")
-                        ),
-                    ));
-                    return self.fresh_meta();
-                }
                 if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
                     let scheme = stdlib_scheme(spec.signature, self.env);
                     let inst = self.instantiate_scheme(&scheme, span);
@@ -3744,14 +4309,6 @@ impl<'a> TypeEngine<'a> {
                 self.fresh_meta()
             }
             Expr::Con(name) => {
-                if is_golem_ir_name(name) {
-                    self.bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E01013"),
-                        span_for(self.file, self.source, span),
-                        format!("Golem-specific IR `{name}` is excluded from Emet core"),
-                    ));
-                    return self.fresh_meta();
-                }
                 if let Some(cdef) = self.env.ctors.get(name) {
                     self.instantiate_ctor_type(cdef)
                 } else {
@@ -3979,6 +4536,14 @@ impl<'a> TypeEngine<'a> {
                 match resolved.numeric_tier() {
                     Some(NumericTier::Nat | NumericTier::Int) => Ty::Int,
                     Some(NumericTier::Rat) => Ty::Rat,
+                    None if matches!(
+                        resolved.strip_refined(),
+                        Ty::Con(w)
+                            if matches!(w.as_str(), "Int8" | "Int16" | "Int32" | "Int64" | "Ratio")
+                    ) =>
+                    {
+                        resolved
+                    }
                     None if matches!(
                         resolved.strip_refined(),
                         Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_)
@@ -4834,6 +5399,40 @@ impl<'a> TypeEngine<'a> {
                             } else {
                                 res
                             }
+                        } else if let (Ty::Con(wl), Ty::Con(wr)) =
+                            (l.strip_refined(), r.strip_refined())
+                            && wl == wr
+                            && matches!(
+                                wl.as_str(),
+                                "Int8"
+                                    | "Int16"
+                                    | "Int32"
+                                    | "Int64"
+                                    | "Word"
+                                    | "Word8"
+                                    | "Word16"
+                                    | "Word32"
+                                    | "Word64"
+                                    | "Ratio"
+                            )
+                        {
+                            Ty::Con(wl.clone())
+                        } else if let (Ty::Con(w), Ty::Nat) | (Ty::Nat, Ty::Con(w)) =
+                            (l.strip_refined(), r.strip_refined())
+                            && matches!(
+                                w.as_str(),
+                                "Int8"
+                                    | "Int16"
+                                    | "Int32"
+                                    | "Int64"
+                                    | "Word"
+                                    | "Word8"
+                                    | "Word16"
+                                    | "Word32"
+                                    | "Word64"
+                            )
+                        {
+                            Ty::Con(w.clone())
                         } else {
                             self.bag.push(Diagnostic::error(
                                 DiagnosticCode::from_static("E02101"),
@@ -5739,78 +6338,6 @@ fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
 }
 
 // ============================================================================
-// Golem Exclusion Check
-// ============================================================================
-
-fn is_golem_ir_path(segs: &[String]) -> bool {
-    let Some(first) = segs.first() else {
-        return false;
-    };
-    matches!(first.as_str(), "Inline" | "Block")
-        || (first == "Layout" && segs.get(1).is_some_and(|s| s == "Drawing"))
-}
-
-fn is_golem_ir_name(name: &str) -> bool {
-    name == "Host"
-}
-
-fn check_type_expr_golem(
-    file: &str,
-    source: &str,
-    ty: &TypeExpr,
-    span: ByteRange,
-    bag: &mut DiagnosticBag,
-) {
-    match ty {
-        TypeExpr::QualifiedCon(segs) if is_golem_ir_path(segs) => {
-            bag.push(Diagnostic::error(
-                DiagnosticCode::from_static("E01013"),
-                span_for(file, source, span),
-                format!(
-                    "Golem-specific IR type `{}` is excluded from Emet core",
-                    segs.join(".")
-                ),
-            ));
-        }
-        TypeExpr::Con(name) if is_golem_ir_name(name) => {
-            bag.push(Diagnostic::error(
-                DiagnosticCode::from_static("E01013"),
-                span_for(file, source, span),
-                format!("Golem-specific IR type `{name}` is excluded from Emet core"),
-            ));
-        }
-        TypeExpr::App(a, b) | TypeExpr::Arith { lhs: a, rhs: b, .. } => {
-            check_type_expr_golem(file, source, &a.node, a.span, bag);
-            check_type_expr_golem(file, source, &b.node, b.span, bag);
-        }
-        TypeExpr::Tuple(elems) => {
-            for e in elems {
-                check_type_expr_golem(file, source, &e.node, e.span, bag);
-            }
-        }
-        TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
-            check_type_expr_golem(file, source, &param.node, param.span, bag);
-            check_type_expr_golem(file, source, &ret.node, ret.span, bag);
-        }
-        TypeExpr::EffectAnnotated { ty, .. } => {
-            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
-        }
-        TypeExpr::Constrained { constraints, ty } => {
-            for c in constraints {
-                for a in &c.node.args {
-                    check_type_expr_golem(file, source, &a.node, a.span, bag);
-                }
-            }
-            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
-        }
-        TypeExpr::Refined { base, .. } | TypeExpr::Lazy(base) => {
-            check_type_expr_golem(file, source, &base.node, base.span, bag);
-        }
-        _ => {}
-    }
-}
-
-// ============================================================================
 // Module & Multi-Module Checking Entry Points
 // ============================================================================
 
@@ -6240,7 +6767,6 @@ fn check_module_with_env_repl(
             Decl::TypeAlias {
                 name, params, ty, ..
             } => {
-                check_type_expr_golem(file, source, &ty.node, ty.span, bag);
                 if !seen_local_types.insert(name.clone()) {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02104"),
@@ -6308,7 +6834,6 @@ fn check_module_with_env_repl(
                 let (field_names, field_types, ret_type, quantified_vars) = match &c.node.kind {
                     CtorKind::Positional(tys) => {
                         for t in tys {
-                            check_type_expr_golem(file, source, &t.node, t.span, bag);
                             if let Some(tk) = kc.infer_type_expr_kind(
                                 file,
                                 source,
@@ -6341,13 +6866,6 @@ fn check_module_with_env_repl(
                         let mut fnames = Vec::with_capacity(fields.len());
                         let mut ftys = Vec::with_capacity(fields.len());
                         for f in fields {
-                            check_type_expr_golem(
-                                file,
-                                source,
-                                &f.node.ty.node,
-                                f.node.ty.span,
-                                bag,
-                            );
                             if !seen_fields.insert(f.node.name.clone()) {
                                 bag.push(Diagnostic::error(
                                     DiagnosticCode::from_static("E02104"),
@@ -6386,7 +6904,6 @@ fn check_module_with_env_repl(
                         (Some(fnames), ftys, ret, qv)
                     }
                     CtorKind::Gadt(ty) => {
-                        check_type_expr_golem(file, source, &ty.node, ty.span, bag);
                         let mut gadt_vk = BTreeMap::new();
                         if let Some(tk) = kc.infer_type_expr_kind(
                             file,
@@ -6499,7 +7016,6 @@ fn check_module_with_env_repl(
             let base_vk: BTreeMap<String, Kind> = param_kinds.iter().cloned().collect();
             let mut op_map = BTreeMap::new();
             for op in ops {
-                check_type_expr_golem(file, source, &op.node.ty.node, op.node.ty.span, bag);
                 let mut op_vk = base_vk.clone();
                 if let Some(ok) = kc.infer_type_expr_kind(
                     file,
@@ -6587,8 +7103,8 @@ fn check_module_with_env_repl(
             // Pre-insert class so recursive/method references can look up param kinds
             let temp_kind = build_arrow_kind(&param_kinds);
             let mut method_map = BTreeMap::new();
+            let mut method_constraints = BTreeMap::new();
             for m in methods {
-                check_type_expr_golem(file, source, &m.node.ty.node, m.node.ty.span, bag);
                 let mut m_vk = class_vk.clone();
                 if let Some(mk) = kc.infer_type_expr_kind(
                     file,
@@ -6615,7 +7131,9 @@ fn check_module_with_env_repl(
                     }
                 }
                 class_vk = param_kinds.iter().cloned().collect();
-                method_map.insert(m.node.name.clone(), lower_type_expr(&m.node.ty.node, env));
+                let mscheme = lower_scheme(&m.node.ty.node, env);
+                method_map.insert(m.node.name.clone(), mscheme.ty);
+                method_constraints.insert(m.node.name.clone(), mscheme.constraints);
             }
 
             let resolved_params: Vec<(String, Kind)> = param_kinds
@@ -6649,16 +7167,21 @@ fn check_module_with_env_repl(
                     .collect(),
             };
             for (mname, mty) in &method_map {
+                let mut constraints = vec![class_constraint.clone()];
+                if let Some(extra) = method_constraints.get(mname) {
+                    constraints.extend(extra.iter().cloned());
+                }
                 env.top_sigs.insert(
                     mname.clone(),
                     Scheme {
-                        constraints: vec![class_constraint.clone()],
+                        constraints,
                         ty: mty.clone(),
                     },
                 );
             }
 
             let _ = temp_kind;
+            env.instances.remove(name);
             env.classes.insert(
                 name.clone(),
                 ClassInfo {
@@ -6677,7 +7200,6 @@ fn check_module_with_env_repl(
         if let Decl::Default { types } = &decl.node {
             let mut valid = Vec::new();
             for t in types {
-                check_type_expr_golem(file, source, &t.node, t.span, bag);
                 let lowered = lower_type_expr(&t.node, env);
                 if lowered.numeric_tier().is_some() {
                     valid.push(lowered);
@@ -6734,7 +7256,6 @@ fn check_module_with_env_repl(
                 kind_ok = false;
             } else {
                 for (arg, (_, exp_k)) in args.iter().zip(cinfo.params.iter()) {
-                    check_type_expr_golem(file, source, &arg.node, arg.span, bag);
                     if let Some(ak) = kc.infer_type_expr_kind(
                         file,
                         source,
@@ -6887,7 +7408,6 @@ fn check_module_with_env_repl(
     let mut seen_local_sigs: BTreeSet<String> = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
-            check_type_expr_golem(file, source, &ty.node, ty.span, bag);
             let mut sig_vk = BTreeMap::new();
             let mut inner_ty = &ty.node;
             while let TypeExpr::Constrained {
@@ -7202,7 +7722,6 @@ fn check_fun_group_with_ambient(
             for item in &wc.node {
                 match &item.node {
                     WhereItem::Sig { name, ty, .. } => {
-                        check_type_expr_golem(file, source, &ty.node, ty.span, engine.bag);
                         let mut vk = BTreeMap::new();
                         let _ = kc.infer_type_expr_kind(
                             file, source, &ty.node, ty.span, env, &mut vk, engine.bag,

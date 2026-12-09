@@ -209,12 +209,18 @@ impl HandlerFrame {
 }
 
 #[derive(Debug, Clone)]
+struct TypeHint {
+    head: String,
+    ty: TypeExpr,
+}
+
+#[derive(Debug, Clone)]
 struct CapturedCont {
     handler: HandlerFrame,
     handle_tail: bool,
     frames: Vec<Frame>,
     call_return_count: usize,
-    hints: Vec<String>,
+    hints: Vec<TypeHint>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +236,7 @@ enum ThunkState {
         trace_name: Option<String>,
         expr: Expr,
         env: Env,
+        type_hint: Option<TypeHint>,
     },
     Busy,
     Done(RuntimeVal),
@@ -310,6 +317,7 @@ struct ClassMethodDispatch {
     dispatch_arg_pos: Option<usize>,
     instances: BTreeMap<String, Rc<FnDef>>,
     default_fn: Option<Rc<FnDef>>,
+    builtin_canonical: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -363,6 +371,69 @@ impl Program {
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
+        for &(mname, arity, dispatch_arg_pos, canonical) in [
+            ("eq", 2usize, Some(0usize), "eq"),
+            ("neq", 2, Some(0), "Eq.neq"),
+            ("compare", 2, Some(0), "compare"),
+            ("ordering", 2, Some(0), "Ord.ordering"),
+            ("min", 2, Some(0), "Ord.min"),
+            ("max", 2, Some(0), "Ord.max"),
+            ("show", 1, Some(0), "show"),
+            ("read", 1, None, "Read.read"),
+            ("succ", 1, Some(0), "Enum.succ"),
+            ("pred", 1, Some(0), "Enum.pred"),
+            ("toEnum", 1, None, "Enum.toEnum"),
+            ("fromEnum", 1, Some(0), "Enum.fromEnum"),
+            ("minBound", 0, None, "Bounded.minBound"),
+            ("maxBound", 0, None, "Bounded.maxBound"),
+            ("abs", 1, Some(0), "Num.abs"),
+            ("negate", 1, Some(0), "Num.negate"),
+            ("signum", 1, Some(0), "Num.signum"),
+            ("toRational", 1, Some(0), "Real.toRational"),
+            ("quot", 2, Some(0), "Integral.quot"),
+            ("rem", 2, Some(0), "Integral.rem"),
+            ("div", 2, Some(0), "Integral.div"),
+            ("mod", 2, Some(0), "Integral.mod"),
+            ("toInteger", 1, Some(0), "Integral.toInteger"),
+            ("gcd", 2, Some(0), "Integral.gcd"),
+            ("lcm", 2, Some(0), "Integral.lcm"),
+            ("recip", 1, Some(0), "Fractional.recip"),
+            ("fromRational", 1, None, "Fractional.fromRational"),
+            ("properFraction", 1, Some(0), "RealFrac.properFraction"),
+            ("truncate", 1, Some(0), "RealFrac.truncate"),
+            ("round", 1, Some(0), "RealFrac.round"),
+            ("ceiling", 1, Some(0), "RealFrac.ceiling"),
+            ("floor", 1, Some(0), "RealFrac.floor"),
+            ("append", 2, Some(0), "Semigroup.append"),
+            ("mempty", 0, None, "Monoid.mempty"),
+            ("mconcat", 1, None, "Monoid.mconcat"),
+            ("fmap", 2, Some(1), "Functor.fmap"),
+            ("mapConst", 2, Some(1), "Functor.mapConst"),
+            ("pure", 1, None, "Applicative.pure"),
+            ("ap", 2, Some(0), "Applicative.ap"),
+            ("liftA2", 3, Some(1), "Applicative.liftA2"),
+            ("bind", 2, Some(0), "Monad.bind"),
+            ("seq", 2, Some(0), "Monad.seq"),
+            ("fail", 1, None, "MonadFail.fail"),
+            ("foldMap", 2, Some(1), "Foldable.foldMap"),
+            ("foldr", 3, Some(2), "Foldable.foldr"),
+            ("foldl'", 3, Some(2), "Foldable.foldl'"),
+            ("traverse", 2, Some(1), "Traversable.traverse"),
+            ("sequenceA", 1, Some(0), "Traversable.sequenceA"),
+        ]
+        .iter()
+        {
+            class_methods.insert(
+                mname.to_owned(),
+                ClassMethodDispatch {
+                    arity,
+                    dispatch_arg_pos,
+                    instances: BTreeMap::new(),
+                    default_fn: None,
+                    builtin_canonical: Some(canonical),
+                },
+            );
+        }
         let mut op_to_effect: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>> =
             BTreeMap::new();
@@ -701,6 +772,7 @@ impl Program {
                                     dispatch_arg_pos,
                                     instances: BTreeMap::new(),
                                     default_fn,
+                                    builtin_canonical: None,
                                 },
                             );
                         }
@@ -900,6 +972,7 @@ impl Program {
                                 dispatch_arg_pos,
                                 instances: BTreeMap::new(),
                                 default_fn,
+                                builtin_canonical: None,
                             },
                         );
                     }
@@ -1072,10 +1145,19 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
             type_expr_head_name(&ty.node)
         }
         TypeExpr::Unit => Some("Unit".to_owned()),
+        TypeExpr::Tuple(_) => Some("Tuple".to_owned()),
         TypeExpr::Con(n) => Some(n.clone()),
         TypeExpr::App(f, _) => type_expr_head_name(&f.node),
         _ => None,
     }
+}
+
+fn type_expr_hint_from(ty: &TypeExpr) -> Option<TypeHint> {
+    let head = type_expr_head_name(ty)?;
+    Some(TypeHint {
+        head,
+        ty: unwrap_sig_wrappers(ty).clone(),
+    })
 }
 
 fn unwrap_sig_wrappers(mut ty: &TypeExpr) -> &TypeExpr {
@@ -1510,6 +1592,7 @@ enum Frame {
     },
     ForceThunk {
         cell: Rc<RefCell<ThunkState>>,
+        saved_hint_len: usize,
         tail: bool,
     },
     UnaryNeg,
@@ -1633,7 +1716,7 @@ enum Frame {
         handle_tail: bool,
         captured_frames: Vec<Frame>,
         call_return_count: usize,
-        captured_hints: Vec<String>,
+        captured_hints: Vec<TypeHint>,
         clauses: Vec<HandlerOpFrame>,
         clause_idx: usize,
         args: Vec<RuntimeVal>,
@@ -1645,7 +1728,7 @@ enum Frame {
         handle_tail: bool,
         captured_frames: Vec<Frame>,
         call_return_count: usize,
-        captured_hints: Vec<String>,
+        captured_hints: Vec<TypeHint>,
     },
     ForceBuiltinArgs {
         name: String,
@@ -1656,6 +1739,15 @@ enum Frame {
     StdHo(StdHoState),
     SubcallStop,
     ForceTopResult,
+}
+
+#[derive(Debug, Clone)]
+enum TraverseKind {
+    List,
+    Maybe,
+    NonEmpty,
+    EitherRight,
+    Map(Vec<RuntimeVal>),
 }
 
 #[derive(Debug, Clone)]
@@ -1676,6 +1768,66 @@ enum StdHoState {
         tail: bool,
     },
     WrapJust,
+    WrapJustTail {
+        tail: bool,
+    },
+    WrapRightTail {
+        tail: bool,
+    },
+    WrapNonEmptyHead {
+        f: RuntimeVal,
+        tail_list: RuntimeVal,
+        tail: bool,
+    },
+    MapIntoNonEmpty {
+        head: RuntimeVal,
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    WrapTupleLast {
+        prefix: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    FoldMap {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Option<RuntimeVal>,
+        tail: bool,
+    },
+    ListAp {
+        fs: VecDeque<RuntimeVal>,
+        orig_xs: Vec<RuntimeVal>,
+        cur_f: RuntimeVal,
+        rem_xs: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        is_non_empty: bool,
+        tail: bool,
+    },
+    ListLiftA2 {
+        f: RuntimeVal,
+        rem_a: VecDeque<RuntimeVal>,
+        orig_b: Vec<RuntimeVal>,
+        cur_a: RuntimeVal,
+        rem_b: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        is_non_empty: bool,
+        tail: bool,
+    },
+    NonEmptyBind {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    Traverse {
+        f: RuntimeVal,
+        kind: TraverseKind,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
     Map {
         f: RuntimeVal,
         rem: VecDeque<RuntimeVal>,
@@ -1875,7 +2027,7 @@ struct Machine<'a> {
     _reentrant_guard: Option<ReentrantChildGuard>,
     non_tail_depth: usize,
     kont: Vec<Frame>,
-    target_type_hints: Vec<String>,
+    target_type_hints: Vec<TypeHint>,
     exit_code: Option<i64>,
 }
 
@@ -2052,6 +2204,7 @@ impl<'a> Machine<'a> {
                     trace_name,
                     expr,
                     env,
+                    type_hint,
                 } => {
                     *cell.borrow_mut() = ThunkState::Busy;
                     if self.config.record_trace
@@ -2059,8 +2212,13 @@ impl<'a> Machine<'a> {
                     {
                         self.stats.trace.push(tname);
                     }
+                    let saved_hint_len = self.target_type_hints.len();
+                    if let Some(hint) = type_hint {
+                        self.target_type_hints.push(hint);
+                    }
                     self.kont.push(Frame::ForceThunk {
                         cell: Rc::clone(cell),
+                        saved_hint_len,
                         tail,
                     });
                     return Ok(Control::Eval {
@@ -2105,6 +2263,7 @@ impl<'a> Machine<'a> {
                     trace_name: None,
                     expr: inner.node,
                     env,
+                    type_hint: None,
                 }));
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::Thunk(thunk),
@@ -2150,15 +2309,19 @@ impl<'a> Machine<'a> {
                             tail,
                         })
                     }
-                } else if let Some(disp) = self.program.class_methods.get(&name) {
-                    Ok(Control::ApplyVal {
-                        val: RuntimeVal::PartialClassMethod {
-                            name,
-                            arity: disp.arity,
-                            args: Vec::new(),
-                        },
-                        tail,
-                    })
+                } else if let Some(disp) = self.program.class_methods.get(&name).cloned() {
+                    if disp.arity == 0 {
+                        self.dispatch_class_method_saturated(&name, &disp, Vec::new(), tail)
+                    } else {
+                        Ok(Control::ApplyVal {
+                            val: RuntimeVal::PartialClassMethod {
+                                name,
+                                arity: disp.arity,
+                                args: Vec::new(),
+                            },
+                            tail,
+                        })
+                    }
                 } else if name == "show" || name == "eq" || name == "compare" || name == "not" {
                     let arity = if name == "show" || name == "not" {
                         1
@@ -2580,7 +2743,7 @@ impl<'a> Machine<'a> {
                     }
                 } else {
                     Err(Self::err(
-                        "E01013",
+                        "E02101",
                         format!("unsupported qualified symbol `{}`", segs.join(".")),
                     ))
                 }
@@ -2823,7 +2986,7 @@ impl<'a> Machine<'a> {
         handle_tail: bool,
         captured_frames: Vec<Frame>,
         call_return_count: usize,
-        captured_hints: Vec<String>,
+        captured_hints: Vec<TypeHint>,
         clauses: Vec<HandlerOpFrame>,
         mut clause_idx: usize,
         args: Vec<RuntimeVal>,
@@ -3004,9 +3167,9 @@ impl<'a> Machine<'a> {
             self.stats.trace.push(format!("call:{}", fn_def.name));
         }
         if let Some(ref rt) = fn_def.return_type
-            && let Some(head_name) = type_expr_head_name(rt)
+            && let Some(hint) = type_expr_hint_from(rt)
         {
-            self.target_type_hints.push(head_name);
+            self.target_type_hints.push(hint);
         }
         let base_env = fn_def
             .captured_env
@@ -3033,13 +3196,19 @@ impl<'a> Machine<'a> {
         let where_env = Env::where_frame(Rc::clone(&where_map), Some(base_env));
 
         let mut where_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+        let mut where_sigs: BTreeMap<String, TypeExpr> = BTreeMap::new();
         for wc in &last_eq.where_clauses {
             for item in &wc.node {
-                if let WhereItem::Eq(weq) = &item.node {
-                    where_eqs
-                        .entry(weq.name.clone())
-                        .or_default()
-                        .push(weq.clone());
+                match &item.node {
+                    WhereItem::Eq(weq) => {
+                        where_eqs
+                            .entry(weq.name.clone())
+                            .or_default()
+                            .push(weq.clone());
+                    }
+                    WhereItem::Sig { name, ty, .. } => {
+                        where_sigs.insert(name.clone(), ty.node.clone());
+                    }
                 }
             }
         }
@@ -3047,6 +3216,7 @@ impl<'a> Machine<'a> {
         let mut map_ref = where_map.borrow_mut();
         for (wname, weqs) in where_eqs {
             let arity = weqs.first().map_or(0, |e| e.params.len());
+            let sig_ty = where_sigs.get(&wname);
             if arity == 0
                 && weqs.len() == 1
                 && let EqBody::Simple(body_expr) = &weqs[0].body
@@ -3055,6 +3225,7 @@ impl<'a> Machine<'a> {
                     trace_name: Some(format!("thunk:{wname}")),
                     expr: body_expr.node.clone(),
                     env: where_env.clone(),
+                    type_hint: sig_ty.and_then(type_expr_hint_from),
                 }));
                 map_ref.insert(wname, RuntimeVal::Thunk(thunk));
             } else {
@@ -3070,7 +3241,7 @@ impl<'a> Machine<'a> {
                     name: wname.clone(),
                     arity,
                     lazy_params,
-                    return_type: None,
+                    return_type: sig_ty.map(|t| extract_ret_type(t, arity)),
                     equations: weqs,
                     captured_env: Some(where_env.clone()),
                 });
@@ -3270,15 +3441,18 @@ impl<'a> Machine<'a> {
             }
             Frame::ForceThunk {
                 cell,
+                saved_hint_len,
                 tail: outer_tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::ForceThunk {
                         cell,
+                        saved_hint_len,
                         tail: outer_tail,
                     });
                     return Ok(StepResult::Next(self.force_or_continue(val, true)?));
                 }
+                self.target_type_hints.truncate(saved_hint_len);
                 *cell.borrow_mut() = ThunkState::Done(val.clone());
                 Ok(StepResult::Next(Control::ApplyVal {
                     val,
@@ -3853,6 +4027,7 @@ impl<'a> Machine<'a> {
                     trace_name: None,
                     expr: arg_expr,
                     env: env.clone(),
+                    type_hint: None,
                 }));
                 evaluated.push(RuntimeVal::Thunk(thunk));
             } else {
@@ -3963,26 +4138,21 @@ impl<'a> Machine<'a> {
                     } else {
                         Vec::new()
                     };
-                    let fn_def = self.resolve_class_method_fn(&name, &args)?;
+                    let Some(disp) = self.program.class_methods.get(&name).cloned() else {
+                        return Err(Self::err(
+                            "E02102",
+                            format!("unknown class method `{name}`"),
+                        ));
+                    };
                     if !rest.is_empty() {
                         self.kont.push(Frame::ApplyExcess { extra: rest, tail });
-                        self.push_non_tail_call()?;
-                        Ok(StepResult::Next(Control::InvokeFn {
-                            fn_def,
-                            args,
-                            tail: true,
-                        }))
+                        Ok(StepResult::Next(self.dispatch_class_method_saturated(
+                            &name, &disp, args, false,
+                        )?))
                     } else {
-                        if tail {
-                            self.stats.tail_calls += 1;
-                        } else {
-                            self.push_non_tail_call()?;
-                        }
-                        Ok(StepResult::Next(Control::InvokeFn {
-                            fn_def,
-                            args,
-                            tail: true,
-                        }))
+                        Ok(StepResult::Next(self.dispatch_class_method_saturated(
+                            &name, &disp, args, tail,
+                        )?))
                     }
                 }
             }
@@ -4026,37 +4196,58 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn resolve_class_method_fn(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<Rc<FnDef>> {
-        let Some(disp) = self.program.class_methods.get(name) else {
-            return Err(Self::err(
-                "E02102",
-                format!("unknown class method `{name}`"),
-            ));
-        };
-        if let Some(pos) = disp.dispatch_arg_pos
-            && let Some(arg) = args.get(pos)
-            && let Some(tname) = runtime_val_type_name(arg)
-            && let Some(fn_def) = disp.instances.get(tname)
-        {
-            return Ok(Rc::clone(fn_def));
+    fn dispatch_class_method_saturated(
+        &mut self,
+        name: &str,
+        disp: &ClassMethodDispatch,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        if let Some(fn_def) = self.try_resolve_class_method_fn(disp, &args) {
+            if tail {
+                self.stats.tail_calls += 1;
+            } else {
+                self.push_non_tail_call()?;
+            }
+            return Ok(Control::InvokeFn {
+                fn_def,
+                args,
+                tail: true,
+            });
         }
-        if let Some(hint) = self.target_type_hints.last()
-            && let Some(fn_def) = disp.instances.get(hint)
-        {
-            return Ok(Rc::clone(fn_def));
-        }
-        if disp.instances.len() == 1
-            && let Some(fn_def) = disp.instances.values().next()
-        {
-            return Ok(Rc::clone(fn_def));
-        }
-        if let Some(def) = &disp.default_fn {
-            return Ok(Rc::clone(def));
+        if let Some(canonical) = disp.builtin_canonical {
+            return self.eval_builtin_fn_control(canonical, args, tail);
         }
         Err(Self::err(
             "E02114",
             format!("could not resolve instance for class method `{name}`"),
         ))
+    }
+
+    fn try_resolve_class_method_fn(
+        &self,
+        disp: &ClassMethodDispatch,
+        args: &[RuntimeVal],
+    ) -> Option<Rc<FnDef>> {
+        if let Some(pos) = disp.dispatch_arg_pos
+            && let Some(arg) = args.get(pos)
+            && let Some(tname) = runtime_val_type_name(arg)
+            && let Some(fn_def) = disp.instances.get(tname)
+        {
+            return Some(Rc::clone(fn_def));
+        }
+        if let Some(hint) = self.target_type_hints.last()
+            && let Some(fn_def) = disp.instances.get(&hint.head)
+        {
+            return Some(Rc::clone(fn_def));
+        }
+        if disp.builtin_canonical.is_none()
+            && disp.instances.len() == 1
+            && let Some(fn_def) = disp.instances.values().next()
+        {
+            return Some(Rc::clone(fn_def));
+        }
+        disp.default_fn.as_ref().map(Rc::clone)
     }
 
     fn apply_saturated_ctrl(
@@ -4457,6 +4648,611 @@ impl<'a> Machine<'a> {
         }
 
         match (name, args.as_slice()) {
+            ("Maybe.bind", [_, _]) => {
+                let f = args.pop().unwrap();
+                let m = args.pop().unwrap();
+                match m {
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Nothing" && fields.is_empty() => Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    }),
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.apply_saturated_ctrl(f, vec![x], tail)
+                    }
+                    _ => Err(Self::err("E02101", "Maybe.bind expects Maybe")),
+                }
+            }
+            ("Functor.fmap", [_, _]) => {
+                let x = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                match x {
+                    RuntimeVal::List(_) => {
+                        self.eval_builtin_fn_control("List.map", vec![f, x], tail)
+                    }
+                    RuntimeVal::Data { ref type_name, .. } if type_name == "Map" => {
+                        self.eval_builtin_fn_control("Map.map", vec![f, x], tail)
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Nothing" && fields.is_empty() => Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    }),
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        let v = fields.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![v], false)
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Either".to_owned(),
+                            ctor_name: "Left".to_owned(),
+                            fields,
+                            field_names: None,
+                        },
+                        tail,
+                    }),
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        let v = fields.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![v], false)
+                    }
+                    RuntimeVal::Data {
+                        type_name,
+                        mut fields,
+                        ..
+                    } if type_name == "NonEmpty" && fields.len() == 2 => {
+                        let t = fields.pop().unwrap();
+                        let h = fields.pop().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::WrapNonEmptyHead {
+                            f: f.clone(),
+                            tail_list: t,
+                            tail,
+                        }));
+                        self.apply_saturated_ctrl(f, vec![h], false)
+                    }
+                    RuntimeVal::Tuple(mut elems) if !elems.is_empty() => {
+                        let last = elems.pop().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::WrapTupleLast {
+                            prefix: elems,
+                            tail,
+                        }));
+                        self.apply_saturated_ctrl(f, vec![last], false)
+                    }
+                    _ => Err(Self::err("E02114", "no Functor instance for runtime value")),
+                }
+            }
+            ("Functor.mapConst", [_, _]) => {
+                let fb = args.pop().unwrap();
+                let a = args.pop().unwrap();
+                Ok(Control::ApplyVal {
+                    val: map_const_val(&a, &fb)?,
+                    tail,
+                })
+            }
+            ("Applicative.pure", [_]) => {
+                let x = args.pop().unwrap();
+                let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                Ok(Control::ApplyVal {
+                    val: applicative_pure_for_head(x, head),
+                    tail,
+                })
+            }
+            ("Applicative.ap", [_, _]) => {
+                let ma = args.pop().unwrap();
+                let mf = args.pop().unwrap();
+                match (mf, ma) {
+                    (RuntimeVal::Data { ctor_name: c1, .. }, _) if c1 == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        })
+                    }
+                    (_, RuntimeVal::Data { ctor_name: c2, .. }) if c2 == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        })
+                    }
+                    (
+                        RuntimeVal::Data {
+                            ctor_name: c1,
+                            fields: mut f1,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            ctor_name: c2,
+                            fields: mut f2,
+                            ..
+                        },
+                    ) if c1 == "Just" && f1.len() == 1 && c2 == "Just" && f2.len() == 1 => {
+                        let f = f1.pop().unwrap();
+                        let a = f2.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![a], false)
+                    }
+                    (
+                        ref e @ RuntimeVal::Data {
+                            ctor_name: ref c1, ..
+                        },
+                        _,
+                    ) if c1 == "Left" => Ok(Control::ApplyVal {
+                        val: e.clone(),
+                        tail,
+                    }),
+                    (
+                        _,
+                        ref e @ RuntimeVal::Data {
+                            ctor_name: ref c2, ..
+                        },
+                    ) if c2 == "Left" => Ok(Control::ApplyVal {
+                        val: e.clone(),
+                        tail,
+                    }),
+                    (
+                        RuntimeVal::Data {
+                            ctor_name: c1,
+                            fields: mut f1,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            ctor_name: c2,
+                            fields: mut f2,
+                            ..
+                        },
+                    ) if c1 == "Right" && f1.len() == 1 && c2 == "Right" && f2.len() == 1 => {
+                        let f = f1.pop().unwrap();
+                        let a = f2.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![a], false)
+                    }
+                    (RuntimeVal::List(cf), RuntimeVal::List(cx)) => {
+                        let mut fs: VecDeque<RuntimeVal> = list_cell_to_vec(&cf).into();
+                        let xs = list_cell_to_vec(&cx);
+                        if let Some(cur_f) = fs.pop_front() {
+                            let mut rem_xs: VecDeque<RuntimeVal> = xs.clone().into();
+                            if let Some(first_x) = rem_xs.pop_front() {
+                                self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                                    fs,
+                                    orig_xs: xs,
+                                    cur_f: cur_f.clone(),
+                                    rem_xs,
+                                    acc: Vec::new(),
+                                    is_non_empty: false,
+                                    tail,
+                                }));
+                                self.apply_saturated_ctrl(cur_f, vec![first_x], false)
+                            } else {
+                                Ok(Control::ApplyVal {
+                                    val: vec_to_list_val(Vec::new()),
+                                    tail,
+                                })
+                            }
+                        } else {
+                            Ok(Control::ApplyVal {
+                                val: vec_to_list_val(Vec::new()),
+                                tail,
+                            })
+                        }
+                    }
+                    (
+                        ref a @ RuntimeVal::Data {
+                            type_name: ref t1, ..
+                        },
+                        ref b @ RuntimeVal::Data {
+                            type_name: ref t2, ..
+                        },
+                    ) if t1 == "NonEmpty" && t2 == "NonEmpty" => {
+                        let mut fs: VecDeque<RuntimeVal> = unpack_non_empty(a)?.into();
+                        let xs = unpack_non_empty(b)?;
+                        let cur_f = fs.pop_front().unwrap();
+                        let mut rem_xs: VecDeque<RuntimeVal> = xs.clone().into();
+                        let first_x = rem_xs.pop_front().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                            fs,
+                            orig_xs: xs,
+                            cur_f: cur_f.clone(),
+                            rem_xs,
+                            acc: Vec::new(),
+                            is_non_empty: true,
+                            tail,
+                        }));
+                        self.apply_saturated_ctrl(cur_f, vec![first_x], false)
+                    }
+                    _ => Err(Self::err(
+                        "E02114",
+                        "no Applicative instance for runtime value",
+                    )),
+                }
+            }
+            ("Applicative.liftA2", [_, _, _]) => {
+                let mb = args.pop().unwrap();
+                let ma = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                match (ma, mb) {
+                    (RuntimeVal::Data { ctor_name: c1, .. }, _) if c1 == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        })
+                    }
+                    (_, RuntimeVal::Data { ctor_name: c2, .. }) if c2 == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        })
+                    }
+                    (
+                        RuntimeVal::Data {
+                            ctor_name: c1,
+                            fields: mut f1,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            ctor_name: c2,
+                            fields: mut f2,
+                            ..
+                        },
+                    ) if c1 == "Just" && f1.len() == 1 && c2 == "Just" && f2.len() == 1 => {
+                        let a = f1.pop().unwrap();
+                        let b = f2.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![a, b], false)
+                    }
+                    (
+                        ref e @ RuntimeVal::Data {
+                            ctor_name: ref c1, ..
+                        },
+                        _,
+                    ) if c1 == "Left" => Ok(Control::ApplyVal {
+                        val: e.clone(),
+                        tail,
+                    }),
+                    (
+                        _,
+                        ref e @ RuntimeVal::Data {
+                            ctor_name: ref c2, ..
+                        },
+                    ) if c2 == "Left" => Ok(Control::ApplyVal {
+                        val: e.clone(),
+                        tail,
+                    }),
+                    (
+                        RuntimeVal::Data {
+                            ctor_name: c1,
+                            fields: mut f1,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            ctor_name: c2,
+                            fields: mut f2,
+                            ..
+                        },
+                    ) if c1 == "Right" && f1.len() == 1 && c2 == "Right" && f2.len() == 1 => {
+                        let a = f1.pop().unwrap();
+                        let b = f2.pop().unwrap();
+                        self.kont
+                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.apply_saturated_ctrl(f, vec![a, b], false)
+                    }
+                    (RuntimeVal::List(ca), RuntimeVal::List(cb)) => {
+                        let mut rem_a: VecDeque<RuntimeVal> = list_cell_to_vec(&ca).into();
+                        let orig_b = list_cell_to_vec(&cb);
+                        if let Some(cur_a) = rem_a.pop_front() {
+                            let mut rem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
+                            if let Some(first_b) = rem_b.pop_front() {
+                                self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                                    f: f.clone(),
+                                    rem_a,
+                                    orig_b,
+                                    cur_a: cur_a.clone(),
+                                    rem_b,
+                                    acc: Vec::new(),
+                                    is_non_empty: false,
+                                    tail,
+                                }));
+                                self.apply_saturated_ctrl(f, vec![cur_a, first_b], false)
+                            } else {
+                                Ok(Control::ApplyVal {
+                                    val: vec_to_list_val(Vec::new()),
+                                    tail,
+                                })
+                            }
+                        } else {
+                            Ok(Control::ApplyVal {
+                                val: vec_to_list_val(Vec::new()),
+                                tail,
+                            })
+                        }
+                    }
+                    (
+                        ref a @ RuntimeVal::Data {
+                            type_name: ref t1, ..
+                        },
+                        ref b @ RuntimeVal::Data {
+                            type_name: ref t2, ..
+                        },
+                    ) if t1 == "NonEmpty" && t2 == "NonEmpty" => {
+                        let mut rem_a: VecDeque<RuntimeVal> = unpack_non_empty(a)?.into();
+                        let orig_b = unpack_non_empty(b)?;
+                        let cur_a = rem_a.pop_front().unwrap();
+                        let mut rem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
+                        let first_b = rem_b.pop_front().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                            f: f.clone(),
+                            rem_a,
+                            orig_b,
+                            cur_a: cur_a.clone(),
+                            rem_b,
+                            acc: Vec::new(),
+                            is_non_empty: true,
+                            tail,
+                        }));
+                        self.apply_saturated_ctrl(f, vec![cur_a, first_b], false)
+                    }
+                    _ => Err(Self::err(
+                        "E02114",
+                        "no Applicative instance for runtime value",
+                    )),
+                }
+            }
+            ("Monad.bind", [_, _]) => {
+                let f = args.pop().unwrap();
+                let m = args.pop().unwrap();
+                match m {
+                    RuntimeVal::Data { ref type_name, .. } if type_name == "Maybe" => {
+                        self.eval_builtin_fn_control("Maybe.bind", vec![m, f], tail)
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Either".to_owned(),
+                            ctor_name: "Left".to_owned(),
+                            fields,
+                            field_names: None,
+                        },
+                        tail,
+                    }),
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        let x = fields.pop().unwrap();
+                        self.apply_saturated_ctrl(f, vec![x], tail)
+                    }
+                    RuntimeVal::List(_) => {
+                        self.eval_builtin_fn_control("List.concatMap", vec![f, m], tail)
+                    }
+                    RuntimeVal::Data { ref type_name, .. } if type_name == "NonEmpty" => {
+                        let mut rem: VecDeque<RuntimeVal> = unpack_non_empty(&m)?.into();
+                        let first = rem.pop_front().unwrap();
+                        self.kont.push(Frame::StdHo(StdHoState::NonEmptyBind {
+                            f: f.clone(),
+                            rem,
+                            acc: Vec::new(),
+                            tail,
+                        }));
+                        self.apply_saturated_ctrl(f, vec![first], false)
+                    }
+                    _ => Err(Self::err("E02114", "no Monad instance for runtime value")),
+                }
+            }
+            ("Monad.seq", [_, _]) => {
+                let mb = args.pop().unwrap();
+                let ma = args.pop().unwrap();
+                match ma {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        })
+                    }
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Just" => {
+                        Ok(Control::ApplyVal { val: mb, tail })
+                    }
+                    RuntimeVal::Data { ref ctor_name, .. } if ctor_name == "Left" => {
+                        Ok(Control::ApplyVal { val: ma, tail })
+                    }
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Right" => {
+                        Ok(Control::ApplyVal { val: mb, tail })
+                    }
+                    RuntimeVal::List(ca) => {
+                        let xs = list_cell_to_vec(&ca);
+                        let ys = match mb {
+                            RuntimeVal::List(cb) => list_cell_to_vec(&cb),
+                            _ => return Err(Self::err("E02101", "Monad.seq expects List")),
+                        };
+                        let mut out = Vec::with_capacity(xs.len() * ys.len());
+                        for _ in xs {
+                            out.extend(ys.iter().cloned());
+                        }
+                        Ok(Control::ApplyVal {
+                            val: vec_to_list_val(out),
+                            tail,
+                        })
+                    }
+                    RuntimeVal::Data { ref type_name, .. } if type_name == "NonEmpty" => {
+                        let xs = unpack_non_empty(&ma)?;
+                        let ys = unpack_non_empty(&mb)?;
+                        let mut out = Vec::with_capacity(xs.len() * ys.len());
+                        for _ in xs {
+                            out.extend(ys.iter().cloned());
+                        }
+                        Ok(Control::ApplyVal {
+                            val: pack_non_empty(out)?,
+                            tail,
+                        })
+                    }
+                    _ => Err(Self::err("E02114", "no Monad instance for runtime value")),
+                }
+            }
+            ("MonadFail.fail", [RuntimeVal::String(_)]) => {
+                let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                let val = match head {
+                    Some("List") => vec_to_list_val(Vec::new()),
+                    _ => make_nothing(),
+                };
+                Ok(Control::ApplyVal { val, tail })
+            }
+            ("Foldable.foldMap", [_, _]) => {
+                let container = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = extract_foldable_elems(&container)?.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FoldMap {
+                        f: f.clone(),
+                        rem,
+                        acc: None,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![first], false)
+                } else {
+                    let hint = self.target_type_hints.last().map(|h| &h.ty);
+                    Ok(Control::ApplyVal {
+                        val: mempty_for_type_expr(hint),
+                        tail,
+                    })
+                }
+            }
+            ("Foldable.foldr", [_, _, _]) => {
+                let container = args.pop().unwrap();
+                let init = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let mut rem = extract_foldable_elems(&container)?;
+                if let Some(last) = rem.pop() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![last, init], false)
+                } else {
+                    Ok(Control::ApplyVal { val: init, tail })
+                }
+            }
+            ("Foldable.foldl'", [_, _, _]) => {
+                let container = args.pop().unwrap();
+                let init = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<RuntimeVal> = extract_foldable_elems(&container)?.into();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                        f: f.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![init, first], false)
+                } else {
+                    Ok(Control::ApplyVal { val: init, tail })
+                }
+            }
+            ("Traversable.traverse", [_, _]) => {
+                let container = args.pop().unwrap();
+                let f = args.pop().unwrap();
+                let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                match container {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: applicative_pure_for_head(make_nothing(), head),
+                            tail,
+                        })
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Left" => Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(
+                            RuntimeVal::Data {
+                                type_name: "Either".to_owned(),
+                                ctor_name: "Left".to_owned(),
+                                fields,
+                                field_names: None,
+                            },
+                            head,
+                        ),
+                        tail,
+                    }),
+                    _ => {
+                        let (kind, elems) = unpack_traversable(&container)?;
+                        let mut rem: VecDeque<RuntimeVal> = elems.into();
+                        if let Some(first) = rem.pop_front() {
+                            self.kont.push(Frame::StdHo(StdHoState::Traverse {
+                                f: f.clone(),
+                                kind,
+                                rem,
+                                acc: Vec::new(),
+                                tail,
+                            }));
+                            self.apply_saturated_ctrl(f, vec![first], false)
+                        } else {
+                            let empty_c = wrap_traversable_container(Vec::new(), &kind)?;
+                            Ok(Control::ApplyVal {
+                                val: applicative_pure_for_head(empty_c, head),
+                                tail,
+                            })
+                        }
+                    }
+                }
+            }
+            ("Traversable.sequenceA", [_]) => {
+                let container = args.pop().unwrap();
+                let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                match container {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        Ok(Control::ApplyVal {
+                            val: applicative_pure_for_head(make_nothing(), head),
+                            tail,
+                        })
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Left" => Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(
+                            RuntimeVal::Data {
+                                type_name: "Either".to_owned(),
+                                ctor_name: "Left".to_owned(),
+                                fields,
+                                field_names: None,
+                            },
+                            head,
+                        ),
+                        tail,
+                    }),
+                    _ => {
+                        let (kind, elems) = unpack_traversable(&container)?;
+                        let val = if elems.is_empty() {
+                            let empty_c = wrap_traversable_container(Vec::new(), &kind)?;
+                            applicative_pure_for_head(empty_c, head)
+                        } else {
+                            combine_traversable(&elems, &kind, head)?
+                        };
+                        Ok(Control::ApplyVal { val, tail })
+                    }
+                }
+            }
             ("Function.apply", [_, _]) => {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -4865,6 +5661,283 @@ impl<'a> Machine<'a> {
                 val: make_just(val),
                 tail: false,
             })),
+            StdHoState::WrapJustTail { tail } => Ok(StepResult::Next(Control::ApplyVal {
+                val: make_just(val),
+                tail,
+            })),
+            StdHoState::WrapRightTail { tail } => Ok(StepResult::Next(Control::ApplyVal {
+                val: RuntimeVal::Data {
+                    type_name: "Either".to_owned(),
+                    ctor_name: "Right".to_owned(),
+                    fields: vec![val],
+                    field_names: None,
+                },
+                tail,
+            })),
+            StdHoState::WrapNonEmptyHead { f, tail_list, tail } => {
+                let RuntimeVal::List(cell) = tail_list else {
+                    return Err(Self::err("E02101", "corrupt NonEmpty tail"));
+                };
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(&cell).into();
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::MapIntoNonEmpty {
+                        head: val,
+                        f: f.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "NonEmpty".to_owned(),
+                            ctor_name: "NonEmpty".to_owned(),
+                            fields: vec![val, vec_to_list_val(Vec::new())],
+                            field_names: None,
+                        },
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::MapIntoNonEmpty {
+                head,
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::MapIntoNonEmpty {
+                        head,
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "NonEmpty".to_owned(),
+                            ctor_name: "NonEmpty".to_owned(),
+                            fields: vec![head, vec_to_list_val(acc)],
+                            field_names: None,
+                        },
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::WrapTupleLast { mut prefix, tail } => {
+                prefix.push(val);
+                Ok(StepResult::Next(Control::ApplyVal {
+                    val: RuntimeVal::Tuple(prefix),
+                    tail,
+                }))
+            }
+            StdHoState::FoldMap {
+                f,
+                mut rem,
+                acc,
+                tail,
+            } => {
+                let next_acc = match acc {
+                    None => val,
+                    Some(prev) => semigroup_append_vals(prev, val, &self.program.ctor_order)?,
+                };
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FoldMap {
+                        f: f.clone(),
+                        rem,
+                        acc: Some(next_acc),
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: next_acc,
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::ListAp {
+                mut fs,
+                orig_xs,
+                mut cur_f,
+                mut rem_xs,
+                mut acc,
+                is_non_empty,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(nx) = rem_xs.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                        fs,
+                        orig_xs,
+                        cur_f: cur_f.clone(),
+                        rem_xs,
+                        acc,
+                        is_non_empty,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        cur_f,
+                        vec![nx],
+                        false,
+                    )?));
+                }
+                while let Some(nf) = fs.pop_front() {
+                    let mut nrem: VecDeque<RuntimeVal> = orig_xs.clone().into();
+                    if let Some(nx) = nrem.pop_front() {
+                        cur_f = nf;
+                        self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                            fs,
+                            orig_xs,
+                            cur_f: cur_f.clone(),
+                            rem_xs: nrem,
+                            acc,
+                            is_non_empty,
+                            tail,
+                        }));
+                        return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                            cur_f,
+                            vec![nx],
+                            false,
+                        )?));
+                    }
+                }
+                let out = if is_non_empty {
+                    pack_non_empty(acc)?
+                } else {
+                    vec_to_list_val(acc)
+                };
+                Ok(StepResult::Next(Control::ApplyVal { val: out, tail }))
+            }
+            StdHoState::ListLiftA2 {
+                f,
+                mut rem_a,
+                orig_b,
+                mut cur_a,
+                mut rem_b,
+                mut acc,
+                is_non_empty,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(nb) = rem_b.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                        f: f.clone(),
+                        rem_a,
+                        orig_b,
+                        cur_a: cur_a.clone(),
+                        rem_b,
+                        acc,
+                        is_non_empty,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![cur_a, nb],
+                        false,
+                    )?));
+                }
+                while let Some(na) = rem_a.pop_front() {
+                    let mut nrem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
+                    if let Some(nb) = nrem_b.pop_front() {
+                        cur_a = na;
+                        self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                            f: f.clone(),
+                            rem_a,
+                            orig_b,
+                            cur_a: cur_a.clone(),
+                            rem_b: nrem_b,
+                            acc,
+                            is_non_empty,
+                            tail,
+                        }));
+                        return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                            f,
+                            vec![cur_a, nb],
+                            false,
+                        )?));
+                    }
+                }
+                let out = if is_non_empty {
+                    pack_non_empty(acc)?
+                } else {
+                    vec_to_list_val(acc)
+                };
+                Ok(StepResult::Next(Control::ApplyVal { val: out, tail }))
+            }
+            StdHoState::NonEmptyBind {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.extend(unpack_non_empty(&val)?);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::NonEmptyBind {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: pack_non_empty(acc)?,
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Traverse {
+                f,
+                kind,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Traverse {
+                        f: f.clone(),
+                        kind,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                    let combined = combine_traversable(&acc, &kind, head)?;
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: combined,
+                        tail,
+                    }))
+                }
+            }
             StdHoState::Map {
                 f,
                 mut rem,
@@ -5999,21 +7072,113 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
+            ("Read.read", [RuntimeVal::String(s)]) => {
+                let hint = self.target_type_hints.last().map(|h| &h.ty);
+                Ok(read_for_type_expr(s, hint))
+            }
             ("Read.readInt", [RuntimeVal::String(s)]) => match s.trim().parse::<i64>() {
                 Ok(v) => Ok(make_just(RuntimeVal::Int(BigInt::from_i64(v)))),
                 Err(_) => Ok(make_nothing()),
             },
-            ("Enum.succ", [n]) => {
-                let i = expect_int(n)?;
-                Ok(RuntimeVal::Int(
-                    i.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?,
-                ))
+            ("Enum.succ", [v]) => enum_step(v, 1),
+            ("Enum.pred", [v]) => enum_step(v, -1),
+            ("Enum.toEnum", [n]) => {
+                let i = runtime_int_to_i64(n)
+                    .ok_or_else(|| Self::err("E04104", "Enum.toEnum index out of range"))?;
+                let head = self.target_type_hints.last().map(|h| h.head.as_str());
+                enum_from_int(i, head)
             }
-            ("Enum.pred", [n]) => {
-                let i = expect_int(n)?;
-                Ok(RuntimeVal::Int(
-                    i.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?,
-                ))
+            ("Enum.fromEnum", [v]) => Ok(RuntimeVal::Int(BigInt::from_i64(enum_to_int(v)?))),
+            ("Bounded.minBound", []) => {
+                let hint = self.target_type_hints.last().map(|h| &h.ty);
+                Ok(bounded_for_type_expr(hint, false))
+            }
+            ("Bounded.maxBound", []) => {
+                let hint = self.target_type_hints.last().map(|h| &h.ty);
+                Ok(bounded_for_type_expr(hint, true))
+            }
+            ("Num.abs", [n]) => match n {
+                RuntimeVal::Rat(r) => {
+                    let abs_num = BigInt::from_nat(r.numerator().abs());
+                    Ok(RuntimeVal::Rat(
+                        BigRat::new(abs_num, r.denominator().clone()).map_err(map_num_err)?,
+                    ))
+                }
+                _ => {
+                    let i = expect_int(n)?;
+                    Ok(RuntimeVal::Int(if i.is_neg() { i.negate() } else { i }))
+                }
+            },
+            ("Num.negate", [n]) => match n {
+                RuntimeVal::Rat(r) => Ok(RuntimeVal::Rat(r.negate())),
+                _ => Ok(RuntimeVal::Int(expect_int(n)?.negate())),
+            },
+            ("Num.signum", [n]) => match n {
+                RuntimeVal::Rat(r) => {
+                    let s = if r.is_zero() {
+                        0
+                    } else if r.numerator().is_neg() {
+                        -1
+                    } else {
+                        1
+                    };
+                    Ok(RuntimeVal::Rat(BigRat::from_int(BigInt::from_i64(s))))
+                }
+                _ => {
+                    let i = expect_int(n)?;
+                    let s = if i.is_zero() {
+                        0
+                    } else if i.is_neg() {
+                        -1
+                    } else {
+                        1
+                    };
+                    Ok(RuntimeVal::Int(BigInt::from_i64(s)))
+                }
+            },
+            ("Real.toRational", [n]) => Ok(RuntimeVal::Rat(expect_rat(n)?)),
+            ("Integral.toInteger", [n]) => Ok(RuntimeVal::Int(expect_int(n)?)),
+            ("Fractional.recip", [v]) => {
+                let r = expect_rat(v)?;
+                let inv = BigRat::from_int(BigInt::from_i64(1))
+                    .checked_div(&r)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(inv))
+            }
+            ("Fractional.fromRational", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
+            ("RealFrac.properFraction", [v]) => {
+                let r = expect_rat(v)?;
+                let den = BigInt::from_nat(r.denominator().clone());
+                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let frac = BigRat::new(rem, r.denominator().clone()).map_err(map_num_err)?;
+                Ok(RuntimeVal::Tuple(vec![
+                    RuntimeVal::Int(q),
+                    RuntimeVal::Rat(frac),
+                ]))
+            }
+            ("RealFrac.floor", [_v]) => self.eval_builtin_fn("Ratio.floor", args),
+            ("RealFrac.ceiling", [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
+            ("RealFrac.truncate", [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
+            ("RealFrac.round", [_v]) => self.eval_builtin_fn("Ratio.round", args),
+            ("Semigroup.append", [a, b]) => {
+                semigroup_append_vals(a.clone(), b.clone(), &self.program.ctor_order)
+            }
+            ("Monoid.mempty", []) => {
+                let hint = self.target_type_hints.last().map(|h| &h.ty);
+                Ok(mempty_for_type_expr(hint))
+            }
+            ("Monoid.mconcat", [RuntimeVal::List(cell)]) => {
+                let xs = list_cell_to_vec(cell);
+                let mut iter = xs.into_iter();
+                if let Some(mut acc) = iter.next() {
+                    for x in iter {
+                        acc = semigroup_append_vals(acc, x, &self.program.ctor_order)?;
+                    }
+                    Ok(acc)
+                } else {
+                    let hint = self.target_type_hints.last().map(|h| &h.ty);
+                    Ok(mempty_for_type_expr(hint))
+                }
             }
             ("Int.abs", [n]) => {
                 let i = expect_int(n)?;
@@ -6031,8 +7196,96 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Int(BigInt::from_i64(s)))
             }
+            ("Int.minBound8", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i8::MIN)))),
+            ("Int.maxBound8", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i8::MAX)))),
+            ("Int.minBound16", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i16::MIN)))),
+            ("Int.maxBound16", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i16::MAX)))),
+            ("Int.minBound32", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i32::MIN)))),
+            ("Int.maxBound32", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i32::MAX)))),
             ("Int.minBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MIN))),
             ("Int.maxBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MAX))),
+            ("Int.toInt8", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as i8;
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }
+            ("Int.toInt16", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as i16;
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }
+            ("Int.toInt32", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as i32;
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }
+            ("Int.toInt64", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0);
+                Ok(RuntimeVal::Int(BigInt::from_i64(v)))
+            }
+            ("Int.fromInt8" | "Int.fromInt16" | "Int.fromInt32" | "Int.fromInt64", [n]) => {
+                Ok(RuntimeVal::Int(expect_int(n)?))
+            }
+            ("Int.add8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i8);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.sub8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i8);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.mul8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i8);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.add16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i16);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.sub16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i16);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.mul16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i16);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.add32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i32);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.sub32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i32);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.mul32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i32);
+                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
+            }
+            ("Int.add64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Int.sub64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Int.mul64", [a, b]) => {
+                let x = runtime_int_to_i64(a)
+                    .unwrap_or(0)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0));
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
             ("Int.toRat", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
             ("Integral.even", [n]) => {
                 let (_, rem) = expect_int(n)?
@@ -6115,9 +7368,76 @@ impl<'a> Machine<'a> {
                 let v = runtime_int_to_i64(n).unwrap_or(0) as u8;
                 Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
             }
+            ("Word.toWord16", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as u16;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }
+            ("Word.toWord32", [n]) => {
+                let v = runtime_int_to_i64(n).unwrap_or(0) as u32;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }
             ("Word.toWord64", [n]) => {
                 let v = runtime_int_to_i64(n).unwrap_or(0) as u64;
                 Ok(RuntimeVal::Nat(BigNat::from_u64(v)))
+            }
+            ("Word.minBound8" | "Word.minBound16" | "Word.minBound32" | "Word.minBound64", []) => {
+                Ok(RuntimeVal::Nat(BigNat::from_u64(0)))
+            }
+            ("Word.maxBound8", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u8::MAX)))),
+            ("Word.maxBound16", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u16::MAX)))),
+            ("Word.maxBound32", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u32::MAX)))),
+            ("Word.maxBound64", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::MAX))),
+            ("Word.fromWord8" | "Word.fromWord16" | "Word.fromWord32" | "Word.fromWord64", [n]) => {
+                let v = match n {
+                    RuntimeVal::Nat(nat) => nat.clone(),
+                    _ => BigNat::from_u64(runtime_int_to_i64(n).unwrap_or(0) as u64),
+                };
+                Ok(RuntimeVal::Nat(v))
+            }
+            ("Word.add8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u8);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.sub8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u8);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.mul8", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u8);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.add16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u16);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.sub16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u16);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.mul16", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u16);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.add32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
+                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u32);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.sub32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
+                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u32);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
+            }
+            ("Word.mul32", [a, b]) => {
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
+                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u32);
+                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
             }
             ("Word.add64", [a, b]) => {
                 let x = runtime_int_to_i64(a)
@@ -6172,6 +7492,35 @@ impl<'a> Machine<'a> {
                 let x = runtime_int_to_i64(a).unwrap_or(0);
                 Ok(RuntimeVal::Bool(idx < 64 && ((x >> idx) & 1) != 0))
             }
+            ("Bits.setBit", [a, b]) => {
+                let idx = runtime_int_to_usize(b);
+                let x = runtime_int_to_i64(a).unwrap_or(0);
+                let res = if idx < 64 { x | (1i64 << idx) } else { x };
+                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
+            }
+            ("Bits.clearBit", [a, b]) => {
+                let idx = runtime_int_to_usize(b);
+                let x = runtime_int_to_i64(a).unwrap_or(0);
+                let res = if idx < 64 { x & !(1i64 << idx) } else { x };
+                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
+            }
+            ("Bits.complementBit", [a, b]) => {
+                let idx = runtime_int_to_usize(b);
+                let x = runtime_int_to_i64(a).unwrap_or(0);
+                let res = if idx < 64 { x ^ (1i64 << idx) } else { x };
+                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
+            }
+            ("Bits.bitSize", [_]) => Ok(RuntimeVal::Int(BigInt::from_i64(64))),
+            ("Bits.rotateL", [a, b]) => {
+                let s = (runtime_int_to_usize(b) % 64) as u32;
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u64).rotate_left(s) as i64;
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
+            ("Bits.rotateR", [a, b]) => {
+                let s = (runtime_int_to_usize(b) % 64) as u32;
+                let x = (runtime_int_to_i64(a).unwrap_or(0) as u64).rotate_right(s) as i64;
+                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
+            }
             ("Ratio.make", [a, b]) => {
                 let num = expect_int(a)?;
                 let den = expect_int(b)?;
@@ -6184,6 +7533,7 @@ impl<'a> Machine<'a> {
                     Ok(make_just(RuntimeVal::Rat(r)))
                 }
             }
+            ("Ratio.fromInt", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
             ("Ratio.numerator", [v]) => {
                 let r = expect_rat(v)?;
                 Ok(RuntimeVal::Int(r.numerator().clone()))
@@ -6198,6 +7548,31 @@ impl<'a> Machine<'a> {
                     .checked_div(&r)
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(inv))
+            }
+            ("Ratio.properFraction", [_v]) => self.eval_builtin_fn("RealFrac.properFraction", args),
+            ("Ratio.add", [a, b]) => {
+                let r = expect_rat(a)?
+                    .checked_add(&expect_rat(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(r))
+            }
+            ("Ratio.sub", [a, b]) => {
+                let r = expect_rat(a)?
+                    .checked_sub(&expect_rat(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(r))
+            }
+            ("Ratio.mul", [a, b]) => {
+                let r = expect_rat(a)?
+                    .checked_mul(&expect_rat(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(r))
+            }
+            ("Ratio.div", [a, b]) => {
+                let r = expect_rat(a)?
+                    .checked_div(&expect_rat(b)?)
+                    .map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(r))
             }
             ("Ratio.floor", [v]) => {
                 let r = expect_rat(v)?;
@@ -6271,6 +7646,675 @@ fn make_just(v: RuntimeVal) -> RuntimeVal {
         ctor_name: "Just".to_owned(),
         fields: vec![v],
         field_names: None,
+    }
+}
+
+fn make_ordering(ctor: &str) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Ordering".to_owned(),
+        ctor_name: ctor.to_owned(),
+        fields: Vec::new(),
+        field_names: None,
+    }
+}
+
+fn unpack_non_empty(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    let RuntimeVal::Data {
+        type_name, fields, ..
+    } = val
+    else {
+        return Err(Machine::err("E02101", "expected NonEmpty"));
+    };
+    if type_name != "NonEmpty" || fields.len() != 2 {
+        return Err(Machine::err("E02101", "expected NonEmpty"));
+    }
+    let RuntimeVal::List(cell) = &fields[1] else {
+        return Err(Machine::err("E02101", "corrupt NonEmpty tail"));
+    };
+    let mut out = vec![fields[0].clone()];
+    out.extend(list_cell_to_vec(cell));
+    Ok(out)
+}
+
+fn pack_non_empty(mut elems: Vec<RuntimeVal>) -> EvalRes<RuntimeVal> {
+    if elems.is_empty() {
+        return Err(Machine::err("E02101", "empty NonEmpty"));
+    }
+    let head = elems.remove(0);
+    Ok(RuntimeVal::Data {
+        type_name: "NonEmpty".to_owned(),
+        ctor_name: "NonEmpty".to_owned(),
+        fields: vec![head, vec_to_list_val(elems)],
+        field_names: None,
+    })
+}
+
+fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
+    match fb {
+        RuntimeVal::List(cell) => {
+            let n = list_cell_to_vec(cell).len();
+            Ok(vec_to_list_val(vec![a.clone(); n]))
+        }
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => Ok(make_nothing()),
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Just" => Ok(make_just(a.clone())),
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Left" => Ok(fb.clone()),
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Right" => Ok(RuntimeVal::Data {
+            type_name: "Either".to_owned(),
+            ctor_name: "Right".to_owned(),
+            fields: vec![a.clone()],
+            field_names: None,
+        }),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if type_name == "NonEmpty" && fields.len() == 2 => {
+            let tail_len = match &fields[1] {
+                RuntimeVal::List(c) => list_cell_to_vec(c).len(),
+                _ => 0,
+            };
+            Ok(RuntimeVal::Data {
+                type_name: "NonEmpty".to_owned(),
+                ctor_name: "NonEmpty".to_owned(),
+                fields: vec![a.clone(), vec_to_list_val(vec![a.clone(); tail_len])],
+                field_names: None,
+            })
+        }
+        RuntimeVal::Data { type_name, .. } if type_name == "Map" => {
+            let entries = unpack_map_entries(fb)?;
+            Ok(pack_map_entries(
+                entries.into_iter().map(|(k, _)| (k, a.clone())).collect(),
+            ))
+        }
+        RuntimeVal::Tuple(elems) if !elems.is_empty() => {
+            let mut out = elems.clone();
+            if let Some(last) = out.last_mut() {
+                *last = a.clone();
+            }
+            Ok(RuntimeVal::Tuple(out))
+        }
+        _ => Err(Machine::err(
+            "E02114",
+            "no Functor instance for runtime value",
+        )),
+    }
+}
+
+fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
+    match head {
+        Some("List") => vec_to_list_val(vec![x]),
+        Some("NonEmpty") => RuntimeVal::Data {
+            type_name: "NonEmpty".to_owned(),
+            ctor_name: "NonEmpty".to_owned(),
+            fields: vec![x, vec_to_list_val(Vec::new())],
+            field_names: None,
+        },
+        Some("Either") => RuntimeVal::Data {
+            type_name: "Either".to_owned(),
+            ctor_name: "Right".to_owned(),
+            fields: vec![x],
+            field_names: None,
+        },
+        _ => make_just(x),
+    }
+}
+
+fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    match val {
+        RuntimeVal::List(cell) => Ok(list_cell_to_vec(cell)),
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => Ok(Vec::new()),
+        RuntimeVal::Data {
+            ctor_name, fields, ..
+        } if ctor_name == "Just" && fields.len() == 1 => Ok(vec![fields[0].clone()]),
+        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Left" => Ok(Vec::new()),
+        RuntimeVal::Data {
+            ctor_name, fields, ..
+        } if ctor_name == "Right" && fields.len() == 1 => Ok(vec![fields[0].clone()]),
+        RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty" => unpack_non_empty(val),
+        RuntimeVal::Data { type_name, .. } if type_name == "Set" => unpack_set_items(val),
+        RuntimeVal::Data { type_name, .. } if type_name == "Map" => Ok(unpack_map_entries(val)?
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()),
+        _ => Err(Machine::err(
+            "E02114",
+            "no Foldable instance for runtime value",
+        )),
+    }
+}
+
+fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal>)> {
+    match val {
+        RuntimeVal::List(cell) => Ok((TraverseKind::List, list_cell_to_vec(cell))),
+        RuntimeVal::Data {
+            ctor_name, fields, ..
+        } if ctor_name == "Just" && fields.len() == 1 => {
+            Ok((TraverseKind::Maybe, vec![fields[0].clone()]))
+        }
+        RuntimeVal::Data {
+            ctor_name, fields, ..
+        } if ctor_name == "Right" && fields.len() == 1 => {
+            Ok((TraverseKind::EitherRight, vec![fields[0].clone()]))
+        }
+        RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty" => {
+            Ok((TraverseKind::NonEmpty, unpack_non_empty(val)?))
+        }
+        RuntimeVal::Data { type_name, .. } if type_name == "Map" => {
+            let entries = unpack_map_entries(val)?;
+            let mut keys = Vec::with_capacity(entries.len());
+            let mut vals = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                keys.push(k);
+                vals.push(v);
+            }
+            Ok((TraverseKind::Map(keys), vals))
+        }
+        _ => Err(Machine::err(
+            "E02114",
+            "no Traversable instance for runtime value",
+        )),
+    }
+}
+
+fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> EvalRes<RuntimeVal> {
+    match kind {
+        TraverseKind::List => Ok(vec_to_list_val(vals)),
+        TraverseKind::Maybe => match vals.into_iter().next() {
+            Some(v) => Ok(make_just(v)),
+            None => Ok(make_nothing()),
+        },
+        TraverseKind::NonEmpty => pack_non_empty(vals),
+        TraverseKind::EitherRight => {
+            let v = vals
+                .into_iter()
+                .next()
+                .ok_or_else(|| Machine::err("E02101", "empty Either traversal"))?;
+            Ok(RuntimeVal::Data {
+                type_name: "Either".to_owned(),
+                ctor_name: "Right".to_owned(),
+                fields: vec![v],
+                field_names: None,
+            })
+        }
+        TraverseKind::Map(keys) => Ok(pack_map_entries(keys.iter().cloned().zip(vals).collect())),
+    }
+}
+
+fn combine_traversable(
+    elems: &[RuntimeVal],
+    kind: &TraverseKind,
+    hint: Option<&str>,
+) -> EvalRes<RuntimeVal> {
+    let Some(first) = elems.first() else {
+        return Ok(applicative_pure_for_head(
+            wrap_traversable_container(Vec::new(), kind)?,
+            hint,
+        ));
+    };
+    match first {
+        RuntimeVal::Data { type_name, .. } if type_name == "Maybe" => {
+            let mut inner = Vec::with_capacity(elems.len());
+            for el in elems {
+                match el {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        return Ok(make_nothing());
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        inner.push(fields[0].clone());
+                    }
+                    _ => return Err(Machine::err("E02101", "mismatched Applicative in traverse")),
+                }
+            }
+            Ok(make_just(wrap_traversable_container(inner, kind)?))
+        }
+        RuntimeVal::Data { type_name, .. } if type_name == "Either" => {
+            let mut inner = Vec::with_capacity(elems.len());
+            for el in elems {
+                match el {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Left" => {
+                        return Ok(el.clone());
+                    }
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        inner.push(fields[0].clone());
+                    }
+                    _ => return Err(Machine::err("E02101", "mismatched Applicative in traverse")),
+                }
+            }
+            Ok(RuntimeVal::Data {
+                type_name: "Either".to_owned(),
+                ctor_name: "Right".to_owned(),
+                fields: vec![wrap_traversable_container(inner, kind)?],
+                field_names: None,
+            })
+        }
+        RuntimeVal::List(_) | RuntimeVal::Data { .. } => {
+            let is_non_empty = matches!(
+                first,
+                RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty"
+            );
+            let mut combos: Vec<Vec<RuntimeVal>> = vec![Vec::new()];
+            for el in elems {
+                let choices = match el {
+                    RuntimeVal::List(c) => list_cell_to_vec(c),
+                    RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty" => {
+                        unpack_non_empty(el)?
+                    }
+                    _ => {
+                        return Err(Machine::err(
+                            "E02114",
+                            "unsupported Applicative in Traversable",
+                        ));
+                    }
+                };
+                let mut next = Vec::with_capacity(combos.len().saturating_mul(choices.len()));
+                for prefix in &combos {
+                    for choice in &choices {
+                        let mut p = prefix.clone();
+                        p.push(choice.clone());
+                        next.push(p);
+                    }
+                }
+                combos = next;
+            }
+            let wrapped: EvalRes<Vec<RuntimeVal>> = combos
+                .into_iter()
+                .map(|c| wrap_traversable_container(c, kind))
+                .collect();
+            let wrapped = wrapped?;
+            if is_non_empty {
+                pack_non_empty(wrapped)
+            } else {
+                Ok(vec_to_list_val(wrapped))
+            }
+        }
+        _ => Err(Machine::err(
+            "E02114",
+            "unsupported Applicative in Traversable",
+        )),
+    }
+}
+
+fn semigroup_append_vals(
+    a: RuntimeVal,
+    b: RuntimeVal,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    match (a, b) {
+        (RuntimeVal::Unit, RuntimeVal::Unit) => Ok(RuntimeVal::Unit),
+        (RuntimeVal::String(mut sa), RuntimeVal::String(sb)) => {
+            sa.push_str(&sb);
+            Ok(RuntimeVal::String(sa))
+        }
+        (RuntimeVal::List(ca), RuntimeVal::List(cb)) => {
+            let mut out = list_cell_to_vec(&ca);
+            out.extend(list_cell_to_vec(&cb));
+            Ok(vec_to_list_val(out))
+        }
+        (
+            RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                ..
+            },
+            ref b_val @ RuntimeVal::Data {
+                type_name: ref tb, ..
+            },
+        ) if ta == "Ordering" && tb == "Ordering" => match ca.as_str() {
+            "LT" => Ok(make_ordering("LT")),
+            "GT" => Ok(make_ordering("GT")),
+            _ => Ok(b_val.clone()),
+        },
+        (
+            ref a_val @ RuntimeVal::Data {
+                type_name: ref ta, ..
+            },
+            ref b_val @ RuntimeVal::Data {
+                type_name: ref tb, ..
+            },
+        ) if ta == "Bytes" && tb == "Bytes" => {
+            let mut out = unpack_bytes(a_val)?;
+            out.extend(unpack_bytes(b_val)?);
+            Ok(pack_bytes(&out))
+        }
+        (
+            ref a_val @ RuntimeVal::Data {
+                type_name: ref ta, ..
+            },
+            ref b_val @ RuntimeVal::Data {
+                type_name: ref tb, ..
+            },
+        ) if ta == "NonEmpty" && tb == "NonEmpty" => {
+            let mut out = unpack_non_empty(a_val)?;
+            out.extend(unpack_non_empty(b_val)?);
+            pack_non_empty(out)
+        }
+        (
+            ref a_val @ RuntimeVal::Data {
+                type_name: ref ta, ..
+            },
+            ref b_val @ RuntimeVal::Data {
+                type_name: ref tb, ..
+            },
+        ) if ta == "Set" && tb == "Set" => {
+            let mut out = unpack_set_items(a_val)?;
+            for item in unpack_set_items(b_val)? {
+                out = set_insert_sorted(out, item, ctor_order)?;
+            }
+            Ok(pack_set_items(out))
+        }
+        (
+            ref a_val @ RuntimeVal::Data {
+                type_name: ref ta, ..
+            },
+            ref b_val @ RuntimeVal::Data {
+                type_name: ref tb, ..
+            },
+        ) if ta == "Map" && tb == "Map" => {
+            let mut out = unpack_map_entries(b_val)?;
+            for (k, v) in unpack_map_entries(a_val)? {
+                out = map_insert_sorted(out, k, v, ctor_order)?;
+            }
+            Ok(pack_map_entries(out))
+        }
+        (RuntimeVal::Data { ctor_name, .. }, y) if ctor_name == "Nothing" => Ok(y),
+        (x, RuntimeVal::Data { ctor_name, .. }) if ctor_name == "Nothing" => Ok(x),
+        (
+            RuntimeVal::Data {
+                ctor_name: ca,
+                fields: mut fa,
+                ..
+            },
+            RuntimeVal::Data {
+                ctor_name: cb,
+                fields: mut fb,
+                ..
+            },
+        ) if ca == "Just" && cb == "Just" && fa.len() == 1 && fb.len() == 1 => {
+            let x = fa.pop().unwrap();
+            let y = fb.pop().unwrap();
+            Ok(make_just(semigroup_append_vals(x, y, ctor_order)?))
+        }
+        (RuntimeVal::Data { ctor_name, .. }, y) if ctor_name == "Left" => Ok(y),
+        (ref x @ RuntimeVal::Data { ref ctor_name, .. }, _) if ctor_name == "Right" => {
+            Ok(x.clone())
+        }
+        (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
+            let mut out = Vec::with_capacity(xs.len());
+            for (x, y) in xs.into_iter().zip(ys) {
+                out.push(semigroup_append_vals(x, y, ctor_order)?);
+            }
+            Ok(RuntimeVal::Tuple(out))
+        }
+        _ => Err(Machine::err(
+            "E02114",
+            "no Semigroup instance for runtime values",
+        )),
+    }
+}
+
+fn mempty_for_type_expr(ty: Option<&TypeExpr>) -> RuntimeVal {
+    let Some(t) = ty else {
+        return vec_to_list_val(Vec::new());
+    };
+    let t = unwrap_sig_wrappers(t);
+    match t {
+        TypeExpr::Unit => RuntimeVal::Unit,
+        TypeExpr::Con(n) if n == "String" => RuntimeVal::String(String::new()),
+        TypeExpr::Con(n) if n == "Ordering" => make_ordering("EQ"),
+        TypeExpr::Con(n) if n == "Bytes" => pack_bytes(&[]),
+        TypeExpr::Con(n) if n == "Set" => pack_set_items(Vec::new()),
+        TypeExpr::Con(n) if n == "Map" => pack_map_entries(Vec::new()),
+        TypeExpr::App(f, _) => match type_expr_head_name(&f.node).as_deref() {
+            Some("Maybe") => make_nothing(),
+            Some("Set") => pack_set_items(Vec::new()),
+            Some("Map") => pack_map_entries(Vec::new()),
+            _ => vec_to_list_val(Vec::new()),
+        },
+        TypeExpr::Tuple(ts) => RuntimeVal::Tuple(
+            ts.iter()
+                .map(|elem| mempty_for_type_expr(Some(&elem.node)))
+                .collect(),
+        ),
+        _ => vec_to_list_val(Vec::new()),
+    }
+}
+
+fn bounded_for_type_expr(ty: Option<&TypeExpr>, is_max: bool) -> RuntimeVal {
+    let Some(t) = ty else {
+        return RuntimeVal::Int(BigInt::from_i64(if is_max { i64::MAX } else { i64::MIN }));
+    };
+    let t = unwrap_sig_wrappers(t);
+    match t {
+        TypeExpr::Unit => RuntimeVal::Unit,
+        TypeExpr::Con(n) => match n.as_str() {
+            "Bool" => RuntimeVal::Bool(is_max),
+            "Char" => RuntimeVal::Char(if is_max { '\u{10FFFF}' } else { '\0' }),
+            "Ordering" => make_ordering(if is_max { "GT" } else { "LT" }),
+            "Int8" => RuntimeVal::Int(BigInt::from_i64(if is_max {
+                i64::from(i8::MAX)
+            } else {
+                i64::from(i8::MIN)
+            })),
+            "Int16" => RuntimeVal::Int(BigInt::from_i64(if is_max {
+                i64::from(i16::MAX)
+            } else {
+                i64::from(i16::MIN)
+            })),
+            "Int32" => RuntimeVal::Int(BigInt::from_i64(if is_max {
+                i64::from(i32::MAX)
+            } else {
+                i64::from(i32::MIN)
+            })),
+            "Word8" => RuntimeVal::Nat(BigNat::from_u64(if is_max {
+                u64::from(u8::MAX)
+            } else {
+                0
+            })),
+            "Word16" => RuntimeVal::Nat(BigNat::from_u64(if is_max {
+                u64::from(u16::MAX)
+            } else {
+                0
+            })),
+            "Word32" => RuntimeVal::Nat(BigNat::from_u64(if is_max {
+                u64::from(u32::MAX)
+            } else {
+                0
+            })),
+            "Word64" | "Word" => {
+                RuntimeVal::Nat(BigNat::from_u64(if is_max { u64::MAX } else { 0 }))
+            }
+            _ => RuntimeVal::Int(BigInt::from_i64(if is_max { i64::MAX } else { i64::MIN })),
+        },
+        TypeExpr::Tuple(ts) => RuntimeVal::Tuple(
+            ts.iter()
+                .map(|elem| bounded_for_type_expr(Some(&elem.node), is_max))
+                .collect(),
+        ),
+        _ => RuntimeVal::Int(BigInt::from_i64(if is_max { i64::MAX } else { i64::MIN })),
+    }
+}
+
+fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
+    let s = raw.trim();
+    let target_ty = ty.map(|t| {
+        let u = unwrap_sig_wrappers(t);
+        if let TypeExpr::App(f, a) = u
+            && type_expr_head_name(&f.node).as_deref() == Some("Maybe")
+        {
+            unwrap_sig_wrappers(&a.node)
+        } else {
+            u
+        }
+    });
+    let Some(t) = target_ty else {
+        return match BigInt::from_decimal(s) {
+            Ok(i) => make_just(RuntimeVal::Int(i)),
+            Err(_) => make_nothing(),
+        };
+    };
+    match t {
+        TypeExpr::Unit => {
+            if s == "()" {
+                make_just(RuntimeVal::Unit)
+            } else {
+                make_nothing()
+            }
+        }
+        TypeExpr::Con(n) => match n.as_str() {
+            "Bool" => match s {
+                "True" => make_just(RuntimeVal::Bool(true)),
+                "False" => make_just(RuntimeVal::Bool(false)),
+                _ => make_nothing(),
+            },
+            "Ordering" => match s {
+                "LT" | "EQ" | "GT" => make_just(make_ordering(s)),
+                _ => make_nothing(),
+            },
+            "Nat" => match BigNat::from_decimal(s) {
+                Ok(v) => make_just(RuntimeVal::Nat(v)),
+                Err(_) => make_nothing(),
+            },
+            "Int" => match BigInt::from_decimal(s) {
+                Ok(v) => make_just(RuntimeVal::Int(v)),
+                Err(_) => make_nothing(),
+            },
+            "Int8" => s.parse::<i8>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }),
+            "Int16" => s.parse::<i16>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }),
+            "Int32" => s.parse::<i32>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
+            }),
+            "Int64" => s.parse::<i64>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Int(BigInt::from_i64(v)))
+            }),
+            "Word8" => s.parse::<u8>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }),
+            "Word16" => s.parse::<u16>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }),
+            "Word32" => s.parse::<u32>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
+            }),
+            "Word64" | "Word" => s.parse::<u64>().ok().map_or_else(make_nothing, |v| {
+                make_just(RuntimeVal::Nat(BigNat::from_u64(v)))
+            }),
+            "Rat" => match BigRat::from_literal(s) {
+                Ok(r) => make_just(RuntimeVal::Rat(r)),
+                Err(_) => make_nothing(),
+            },
+            "String" => make_just(RuntimeVal::String(raw.to_owned())),
+            "Char" => {
+                let mut chars = raw.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => make_just(RuntimeVal::Char(c)),
+                    _ => make_nothing(),
+                }
+            }
+            _ => make_nothing(),
+        },
+        _ => make_nothing(),
+    }
+}
+
+fn enum_step(val: &RuntimeVal, delta: i64) -> EvalRes<RuntimeVal> {
+    match val {
+        RuntimeVal::Bool(b) => match (*b, delta) {
+            (false, 1) => Ok(RuntimeVal::Bool(true)),
+            (true, -1) => Ok(RuntimeVal::Bool(false)),
+            _ => Err(Machine::err("E04104", "Enum.Bool out of bounds")),
+        },
+        RuntimeVal::Char(c) => {
+            let code = i64::from(u32::from(*c)) + delta;
+            let u = u32::try_from(code)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| Machine::err("E04104", "Enum.Char out of bounds"))?;
+            Ok(RuntimeVal::Char(u))
+        }
+        RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            ..
+        } if type_name == "Ordering" => {
+            let idx = match ctor_name.as_str() {
+                "LT" => 0i64,
+                "EQ" => 1,
+                "GT" => 2,
+                _ => return Err(Machine::err("E02101", "invalid Ordering")),
+            };
+            enum_from_int(idx + delta, Some("Ordering"))
+        }
+        RuntimeVal::Nat(n) => {
+            let i = BigInt::from_nat(n.clone())
+                .checked_add(&BigInt::from_i64(delta))
+                .map_err(map_num_err)?;
+            Ok(RuntimeVal::Int(i))
+        }
+        _ => {
+            let i = expect_int(val)?
+                .checked_add(&BigInt::from_i64(delta))
+                .map_err(map_num_err)?;
+            Ok(RuntimeVal::Int(i))
+        }
+    }
+}
+
+fn enum_from_int(i: i64, head: Option<&str>) -> EvalRes<RuntimeVal> {
+    match head {
+        Some("Bool") => match i {
+            0 => Ok(RuntimeVal::Bool(false)),
+            1 => Ok(RuntimeVal::Bool(true)),
+            _ => Err(Machine::err("E04104", "Enum.toEnum Bool out of bounds")),
+        },
+        Some("Unit") => match i {
+            0 => Ok(RuntimeVal::Unit),
+            _ => Err(Machine::err("E04104", "Enum.toEnum Unit out of bounds")),
+        },
+        Some("Ordering") => match i {
+            0 => Ok(make_ordering("LT")),
+            1 => Ok(make_ordering("EQ")),
+            2 => Ok(make_ordering("GT")),
+            _ => Err(Machine::err("E04104", "Enum.toEnum Ordering out of bounds")),
+        },
+        Some("Char") => {
+            let u = u32::try_from(i)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| Machine::err("E04104", "Enum.toEnum Char out of bounds"))?;
+            Ok(RuntimeVal::Char(u))
+        }
+        Some("Word" | "Word8" | "Word16" | "Word32" | "Word64" | "Nat") => {
+            let u = u64::try_from(i)
+                .map_err(|_| Machine::err("E04104", "Enum.toEnum unsigned out of bounds"))?;
+            Ok(RuntimeVal::Nat(BigNat::from_u64(u)))
+        }
+        _ => Ok(RuntimeVal::Int(BigInt::from_i64(i))),
+    }
+}
+
+fn enum_to_int(val: &RuntimeVal) -> EvalRes<i64> {
+    match val {
+        RuntimeVal::Unit => Ok(0),
+        RuntimeVal::Bool(b) => Ok(i64::from(*b)),
+        RuntimeVal::Char(c) => Ok(i64::from(u32::from(*c))),
+        RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            ..
+        } if type_name == "Ordering" => match ctor_name.as_str() {
+            "LT" => Ok(0),
+            "EQ" => Ok(1),
+            "GT" => Ok(2),
+            _ => Err(Machine::err("E02101", "invalid Ordering")),
+        },
+        _ => runtime_int_to_i64(val)
+            .ok_or_else(|| Machine::err("E04104", "Enum.fromEnum integer overflow")),
     }
 }
 

@@ -1,0 +1,25 @@
+pub empty :: Bytes
+
+pub singleton :: Nat -> Bytes
+
+pub fromList :: List Nat -> Bytes
+
+pub toList :: Bytes -> List Nat
+
+pub fromString :: String -> Bytes
+
+pub toString :: Bytes -> Maybe String
+
+pub length :: Bytes -> Int
+
+pub null :: Bytes -> Bool
+
+pub concat :: Bytes -> Bytes -> Bytes
+
+pub concatList :: List Bytes -> Bytes
+
+pub slice :: Int -> Int -> Bytes -> Bytes
+
+pub index :: Bytes -> Int -> Maybe Nat
+
+pub sha256 :: Bytes -> Bytes

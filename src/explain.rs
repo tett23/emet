@@ -286,10 +286,10 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E01013"),
-        title: "Excluded Golem-specific construct or IR type",
-        cause: "Program uses Golem-only publication modifiers or typesetting IR types excluded from core Emet",
-        explanation: "Emet core omits Golem `.gm` modifiers (`inline`, `block`, `filter`, `fn` after `pub`) and Golem IR types (`Inline.*`, `Block.*`, `Layout.Drawing`, `Host`). Use standard `pub` and core types.",
-        example: "pub render :: String -> String\nrender s = s",
+        title: "Retired Golem-specific exclusion diagnostic",
+        cause: "Retired diagnostic code formerly assigned to Golem-only modifiers and IR types",
+        explanation: "Formerly issued for Golem `.gm` modifiers and typesetting IR types; retired in ADR 0031 because those identifiers are no longer reserved in Emet core. This code is never emitted.",
+        example: "pub inline :: Int -> Int\ninline x = x",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E01014"),

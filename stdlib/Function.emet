@@ -1,0 +1,17 @@
+pub id :: a -> a
+id x = x
+
+pub const :: a -> b -> a
+const x _ = x
+
+pub flip :: (a -> b -> c) -> b -> a -> c
+flip f y x = f x y
+
+pub compose :: (b -> c) -> (a -> b) -> a -> c
+compose f g x = f (g x)
+
+pub on :: (b -> b -> c) -> (a -> b) -> a -> a -> c
+on op f x y = op (f x) (f y)
+
+pub apply :: (a -> <|e> b) -> a -> <|e> b
+apply f x = f x

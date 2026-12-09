@@ -1866,20 +1866,6 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
 
-        // Check excluded Golem publication modifiers (`pub inline`, `pub block`, `pub filter`, `pub fn`).
-        if let Some(TokKind::Lower(w)) = self.peek_kind().cloned()
-            && matches!(w.as_str(), "inline" | "block" | "filter" | "fn")
-        {
-            let span = self.cur_span();
-            self.err_span(
-                "E01013",
-                span,
-                format!("Golem-specific modifier `pub {w}` is excluded from Emet core"),
-            );
-            self.pos += 1;
-            return VisibilitySpec::Pub;
-        }
-
         if self.peek_kind() != Some(&TokKind::LParen) {
             return VisibilitySpec::Pub;
         }

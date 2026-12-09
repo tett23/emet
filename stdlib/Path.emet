@@ -1,0 +1,7 @@
+pub effect Path {
+  canonicalize :: String -> String
+  pathExists :: String -> Bool
+}
+
+pub canonicalize :: String -> <Path> String
+pub pathExists :: String -> <Path> Bool

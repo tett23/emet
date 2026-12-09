@@ -1,0 +1,15 @@
+pub effect File {
+  read :: String -> String
+  write :: String -> String -> Unit
+  exists :: String -> Bool
+  remove :: String -> Unit
+  readBytes :: String -> Bytes
+  writeBytes :: String -> Bytes -> Unit
+}
+
+pub read :: String -> <File> String
+pub write :: String -> String -> <File> Unit
+pub exists :: String -> <File> Bool
+pub remove :: String -> <File> Unit
+pub readBytes :: String -> <File> Bytes
+pub writeBytes :: String -> Bytes -> <File> Unit

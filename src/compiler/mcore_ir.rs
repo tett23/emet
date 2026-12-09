@@ -1374,8 +1374,10 @@ pub fn lower_core_to_mcore_ir_with_options(
         );
     }
 
+    let defined_funcs: BTreeSet<String> = program.funcs.iter().map(|f| f.name.clone()).collect();
     let mut ctx = LowerIrCtx {
         program_ctors: &program.ctors,
+        defined_funcs,
         ctors,
         builtins: BTreeMap::new(),
         next_id: 0,
@@ -1516,6 +1518,7 @@ pub fn compile_source_to_mcore_ir(
 
 struct LowerIrCtx<'a> {
     program_ctors: &'a BTreeMap<String, CtorMeta>,
+    defined_funcs: BTreeSet<String>,
     ctors: BTreeMap<String, FrontendCtor>,
     builtins: BTreeMap<String, FrontendBuiltin>,
     next_id: usize,
@@ -1740,15 +1743,36 @@ impl<'a> LowerIrCtx<'a> {
                 func,
                 args,
                 is_tail,
-            } => FrontendExpr::App {
-                func: func.clone(),
-                args: args.iter().map(|a| self.lower_expr(a)).collect(),
-                is_tail: *is_tail,
-            },
-            CoreExpr::Closure { func, captures } => FrontendExpr::Closure {
-                func: func.clone(),
-                captures: captures.iter().map(|c| self.lower_expr(c)).collect(),
-            },
+            } => {
+                let lowered_args: Vec<FrontendExpr> =
+                    args.iter().map(|a| self.lower_expr(a)).collect();
+                if !self.defined_funcs.contains(func)
+                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                {
+                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                    FrontendExpr::BuiltinCall {
+                        name: func.clone(),
+                        args: lowered_args,
+                    }
+                } else {
+                    FrontendExpr::App {
+                        func: func.clone(),
+                        args: lowered_args,
+                        is_tail: *is_tail,
+                    }
+                }
+            }
+            CoreExpr::Closure { func, captures } => {
+                if !self.defined_funcs.contains(func)
+                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                {
+                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                }
+                FrontendExpr::Closure {
+                    func: func.clone(),
+                    captures: captures.iter().map(|c| self.lower_expr(c)).collect(),
+                }
+            }
             CoreExpr::CallClosure {
                 callee,
                 args,

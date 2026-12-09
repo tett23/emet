@@ -13,8 +13,8 @@ pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, Module, Pattern, TypeConstraint,
-    TypeExpr, VisibilitySpec, WhereItem,
+    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
+    TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
 };
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
@@ -640,9 +640,34 @@ pub fn lower_modules_to_mcore(
         let mut local_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
         let mut local_order: Vec<String> = Vec::new();
         let mut mod_renames = m_in.imported_symbols.clone();
+        for exp in crate::stdlib::prelude_exports() {
+            mod_renames
+                .entry(exp.name.to_owned())
+                .or_insert_with(|| exp.canonical.to_owned());
+            ctx.fn_arities
+                .entry(exp.canonical.to_owned())
+                .or_insert(exp.arity);
+        }
 
         for decl in &m_in.module.decls {
             match &decl.node {
+                Decl::Import {
+                    target: ImportTarget::ModulePath(segs),
+                    empty: false,
+                    ..
+                } => {
+                    if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
+                        let mod_name = segs[1..].join(".");
+                        for exp in crate::stdlib::module_exports(&mod_name) {
+                            mod_renames
+                                .entry(exp.name.to_owned())
+                                .or_insert_with(|| exp.canonical.to_owned());
+                            ctx.fn_arities
+                                .entry(exp.canonical.to_owned())
+                                .or_insert(exp.arity);
+                        }
+                    }
+                }
                 Decl::Data { name, ctors, .. } => {
                     for (tag_idx, ctor) in ctors.iter().enumerate() {
                         let (arity, field_names) = match &ctor.node.kind {
@@ -1909,8 +1934,24 @@ fn resolve_qualified_symbol(segs: &[String], scope: &FnLowerScope) -> String {
         {
             return mangle_module_symbol(mod_id, false, sym);
         }
+        if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
+            return spec.canonical.to_owned();
+        }
     }
     segs.join("::")
+}
+
+fn resolve_qualified_symbol_arity(
+    segs: &[String],
+    scope: &FnLowerScope,
+    fn_arities: &BTreeMap<String, usize>,
+) -> (String, Option<usize>) {
+    let resolved = resolve_qualified_symbol(segs, scope);
+    let arity = fn_arities
+        .get(&resolved)
+        .copied()
+        .or_else(|| crate::stdlib::lookup_qualified_segs(segs).map(|s| s.arity));
+    (resolved, arity)
 }
 
 fn build_saturated_call(
@@ -2049,8 +2090,9 @@ fn lower_expr(
             }
         }
         Expr::Qualified(segs) => {
-            let resolved = resolve_qualified_symbol(segs, scope);
-            if let Some(&arity) = ctx.fn_arities.get(&resolved) {
+            let (resolved, arity_opt) =
+                resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
+            if let Some(arity) = arity_opt {
                 if arity == 0 {
                     Ok(CoreExpr::App {
                         func: resolved,
@@ -2539,8 +2581,9 @@ fn lower_app_chain(
             })
         }
         Expr::Qualified(segs) => {
-            let resolved = resolve_qualified_symbol(segs, scope);
-            if let Some(&arity) = ctx.fn_arities.get(&resolved) {
+            let (resolved, arity_opt) =
+                resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
+            if let Some(arity) = arity_opt {
                 return Ok(build_saturated_call(resolved, args, arity, tail_pos));
             }
             Ok(CoreExpr::CallClosure {

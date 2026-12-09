@@ -1,0 +1,5 @@
+pub effect Timeout {
+  afterMs :: Int -> Unit
+}
+
+pub afterMs :: Int -> <Timeout> Unit

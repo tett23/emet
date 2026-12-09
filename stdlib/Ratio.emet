@@ -1,0 +1,31 @@
+pub make :: Int -> Int -> Maybe Rat
+
+pub fromInt :: Int -> Rat
+
+pub numerator :: Rat -> Int
+
+pub denominator :: Rat -> Int
+
+pub recip :: Rat -> Rat
+
+pub properFraction :: Rat -> (Int, Rat)
+
+pub floor :: Rat -> Int
+
+pub ceiling :: Rat -> Int
+
+pub truncate :: Rat -> Int
+
+pub round :: Rat -> Int
+
+pub add :: Rat -> Rat -> Rat
+add x y = x + y
+
+pub sub :: Rat -> Rat -> Rat
+sub x y = x - y
+
+pub mul :: Rat -> Rat -> Rat
+mul x y = x * y
+
+pub div :: Rat -> Rat -> Rat
+div x y = x / y

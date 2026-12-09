@@ -1,0 +1,5 @@
+pub effect Exit {
+  exitWith :: Int -> Unit
+}
+
+pub exitWith :: Int -> <Exit> Unit

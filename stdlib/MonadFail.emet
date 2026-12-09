@@ -1,0 +1,8 @@
+import std::Monad
+
+pub class Monad m => MonadFail m where {
+  fail :: String -> m a
+}
+
+pub failMaybe :: String -> Maybe a
+failMaybe _ = Nothing

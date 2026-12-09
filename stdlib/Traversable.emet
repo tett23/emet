@@ -1,0 +1,12 @@
+import std::Functor
+import std::Foldable
+import std::Applicative
+
+pub class (Functor t, Foldable t) => Traversable t where {
+  traverse :: Applicative f => (a -> <|e> f b) -> t a -> <|e> f (t b)
+  sequenceA :: Applicative f => t (f a) -> f (t a)
+}
+
+pub mapMaybe :: (a -> <|e> b) -> Maybe a -> <|e> Maybe b
+mapMaybe _ Nothing = Nothing
+mapMaybe f (Just x) = Just (f x)

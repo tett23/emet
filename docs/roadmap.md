@@ -24,7 +24,6 @@
 
 ### 言語基盤、標準ライブラリ、およびホスト組込
 
-- **`.emet` 標準ライブラリの完備と Golem 固有型の非予約化（未実装）**：`E01013` による Golem 型予約排除を撤廃し、`stdlib/*.emet` 埋め込み、全 19 標準型クラス、および固定幅数値演算を実装する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
 - **ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API（未実装）**：[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md) の上に、文脈 `pub inline`/`block`/`filter`/`book`/`fn`、外部名、既定値付きキーワード引数、および `call_command` / C ABI を実装する（[ADR 0032](adr/0032-host-command-exports-and-keyword-args.md)）。
 
 ## v2 で扱う事項（時期は未定）

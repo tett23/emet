@@ -1,0 +1,7 @@
+pub effect Console {
+  print :: String -> Unit
+  readLine :: Unit -> String
+}
+
+pub print :: String -> <Console> Unit
+pub readLine :: Unit -> <Console> String

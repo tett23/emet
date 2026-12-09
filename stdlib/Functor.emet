@@ -1,0 +1,5 @@
+pub class Functor f where {
+  fmap :: (a -> <|e> b) -> f a -> <|e> f b
+  mapConst :: a -> f b -> f a
+  mapConst x fa = fmap (const x) fa
+}
