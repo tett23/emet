@@ -1,12 +1,16 @@
-//! Decoder for `tett23/peg-hs` rc7/rc8 `{ cst, ast, errors }` JSON and CBOR outputs
-//! (`tett23/peg-hs ADR 0105`, `ADR 0107`, `ADR 0108`).
+//! Decoder for `tett23/peg-hs` rc7/rc8/rc10 `{ cst, ast, errors }` JSON and CBOR outputs
+//! (`tett23/peg-hs ADR 0105`, `ADR 0107`, `ADR 0108`, `ADR 0113`).
 
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_int;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::cbor::parse_cbor;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::json::{JsonValue, parse_json};
+use crate::json::{JsonValue, parse_json, render_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CaseBranch, ClassMethodSig, CtorKind, DataCtor, Decl, EffectOpSig, EffectRowExpr,
@@ -138,13 +142,850 @@ pub enum PegPayloadFormat {
     Cbor,
 }
 
-/// Configuration for invoking an external `peg-hs` rc8 CLI binary.
+/// Configuration for invoking `libpeghs` or an external `peg-hs` CLI binary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PegHsConfig {
     pub peg_hs_path: Option<PathBuf>,
+    pub libpeghs_path: Option<PathBuf>,
     pub interpret: bool,
     pub entry: Option<String>,
     pub ghc_args: Vec<String>,
+}
+
+const PEGHS_JSON: c_int = 0;
+const PEGHS_CBOR: c_int = 1;
+
+#[repr(C)]
+struct RawPegHsGrammar {
+    _private: [u8; 0],
+}
+
+type PegHsGrammarLoadFn = unsafe extern "C" fn(
+    request: *const u8,
+    len: usize,
+    grammar: *mut *mut RawPegHsGrammar,
+    diagnostics: *mut *mut u8,
+    diagnostics_len: *mut usize,
+) -> c_int;
+type PegHsGrammarFreeFn = unsafe extern "C" fn(grammar: *mut RawPegHsGrammar);
+type PegHsParseFn = unsafe extern "C" fn(
+    grammar: *const RawPegHsGrammar,
+    input: *const u8,
+    len: usize,
+    format: c_int,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int;
+type PegHsFreeFn = unsafe extern "C" fn(bytes: *mut u8);
+type PegHsVersionFn = unsafe extern "C" fn() -> *const std::ffi::c_char;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(all(unix, not(target_env = "musl"))), allow(dead_code))]
+struct PeghsVtable {
+    peghs_grammar_load: PegHsGrammarLoadFn,
+    peghs_grammar_free: PegHsGrammarFreeFn,
+    peghs_parse: PegHsParseFn,
+    peghs_free: PegHsFreeFn,
+    peghs_version: PegHsVersionFn,
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+struct DlHandle(*mut std::ffi::c_void);
+
+#[cfg(all(unix, not(target_env = "musl")))]
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                dlfcn::dlclose(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(all(unix, not(target_env = "musl"))))]
+struct DlHandle;
+
+struct LibPegHsInner {
+    _dl: Option<DlHandle>,
+    vtable: PeghsVtable,
+    version: String,
+}
+
+// SAFETY: `DlHandle` is an opaque process-wide dynamic library handle, and
+// `tett23/peg-hs ADR 0113` guarantees thread-safe concurrent access.
+unsafe impl Send for LibPegHsInner {}
+unsafe impl Sync for LibPegHsInner {}
+
+/// Handle to a loaded `tett23/peg-hs` rc10 `libpeghs` C ABI library.
+#[derive(Clone)]
+pub struct LibPegHs {
+    inner: Arc<LibPegHsInner>,
+}
+
+impl std::fmt::Debug for LibPegHs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibPegHs")
+            .field("version", &self.inner.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A compiled in-memory `.hpeg` grammar loaded via `libpeghs`.
+pub struct LoadedPegGrammar {
+    lib: Arc<LibPegHs>,
+    raw: *mut RawPegHsGrammar,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for LoadedPegGrammar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedPegGrammar")
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LoadedPegGrammar {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.lib.inner.vtable.peghs_grammar_free)(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+// SAFETY: `tett23/peg-hs ADR 0113` guarantees that a single `peghs_grammar`
+// handle may be passed to `peghs_parse` from any number of threads at once,
+// while `Drop` executes uniquely on the final owner.
+unsafe impl Send for LoadedPegGrammar {}
+unsafe impl Sync for LoadedPegGrammar {}
+
+struct PegHsBytesGuard {
+    ptr: *mut u8,
+    free_fn: PegHsFreeFn,
+}
+
+impl Drop for PegHsBytesGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct PegHsGrammarGuard {
+    ptr: *mut RawPegHsGrammar,
+    free_fn: PegHsGrammarFreeFn,
+}
+
+impl PegHsGrammarGuard {
+    fn disarm(&mut self) -> *mut RawPegHsGrammar {
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        ptr
+    }
+}
+
+impl Drop for PegHsGrammarGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+mod dlfcn {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    #[cfg(target_os = "macos")]
+    pub const RTLD_LAZY: c_int = 0x1;
+    #[cfg(target_os = "macos")]
+    pub const RTLD_LOCAL: c_int = 0x4;
+    #[cfg(target_os = "macos")]
+    pub const RTLD_NODELETE: c_int = 0x80;
+
+    #[cfg(target_os = "linux")]
+    pub const RTLD_LAZY: c_int = 0x1;
+    #[cfg(target_os = "linux")]
+    pub const RTLD_LOCAL: c_int = 0x0;
+    #[cfg(target_os = "linux")]
+    pub const RTLD_NODELETE: c_int = 0x01000;
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub const RTLD_LAZY: c_int = 0x1;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub const RTLD_LOCAL: c_int = 0x0;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub const RTLD_NODELETE: c_int = 0x0;
+
+    #[cfg_attr(target_os = "macos", link(name = "System"))]
+    #[cfg_attr(target_os = "linux", link(name = "dl"))]
+    unsafe extern "C" {
+        pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
+        pub fn dlerror() -> *const c_char;
+    }
+
+    pub fn last_dlerror() -> String {
+        let ptr = unsafe { dlerror() };
+        if ptr.is_null() {
+            "unknown dynamic linker error".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "peghs",
+    not(target_env = "musl"),
+    not(target_arch = "wasm32"),
+    any(target_os = "macos", target_os = "linux")
+))]
+mod linked_peghs {
+    use std::ffi::{c_char, c_int};
+
+    use super::{PeghsVtable, RawPegHsGrammar};
+
+    unsafe extern "C" {
+        fn peghs_grammar_load(
+            request: *const u8,
+            len: usize,
+            grammar: *mut *mut RawPegHsGrammar,
+            diagnostics: *mut *mut u8,
+            diagnostics_len: *mut usize,
+        ) -> c_int;
+        fn peghs_grammar_free(grammar: *mut RawPegHsGrammar);
+        fn peghs_parse(
+            grammar: *const RawPegHsGrammar,
+            input: *const u8,
+            len: usize,
+            format: c_int,
+            out: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> c_int;
+        fn peghs_free(bytes: *mut u8);
+        fn peghs_version() -> *const c_char;
+    }
+
+    pub fn vtable() -> PeghsVtable {
+        PeghsVtable {
+            peghs_grammar_load,
+            peghs_grammar_free,
+            peghs_parse,
+            peghs_free,
+            peghs_version,
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+fn lookup_raw_sym(
+    handle: *mut std::ffi::c_void,
+    symbol: &std::ffi::CStr,
+    lib_path: &Path,
+) -> Result<*mut std::ffi::c_void, DiagnosticBag> {
+    unsafe {
+        dlfcn::dlerror();
+    }
+    let ptr = unsafe { dlfcn::dlsym(handle, symbol.as_ptr()) };
+    let err = unsafe { dlfcn::dlerror() };
+    if ptr.is_null() || !err.is_null() {
+        let detail = if err.is_null() {
+            "symbol resolved to null".to_owned()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(err) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        return Err(cbor_diag_bag(
+            0,
+            format!(
+                "failed to resolve `{}` in `{}`: {detail}",
+                symbol.to_string_lossy(),
+                lib_path.display()
+            ),
+        ));
+    }
+    Ok(ptr)
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+fn read_version(vtable: PeghsVtable) -> String {
+    let ptr = unsafe { (vtable.peghs_version)() };
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+fn dlopen_and_bind(path: &Path) -> Result<LibPegHs, DiagnosticBag> {
+    if path.as_os_str().is_empty() {
+        return Err(cbor_diag_bag(
+            0,
+            "`libpeghs` library path must not be empty",
+        ));
+    }
+    let Some(path_str) = path.to_str() else {
+        return Err(cbor_diag_bag(
+            0,
+            format!("non-UTF-8 `libpeghs` path `{}`", path.display()),
+        ));
+    };
+    let c_path = std::ffi::CString::new(path_str).map_err(|_| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "`libpeghs` path contains interior NUL byte: `{}`",
+                path.display()
+            ),
+        )
+    })?;
+
+    unsafe {
+        dlfcn::dlerror();
+    }
+    // Keep the GHC threaded RTS mapped across `dlclose` (`RTLD_NODELETE`) because
+    // `libpeghs` starts the RTS once per process and never calls `hs_exit`.
+    let handle = unsafe {
+        dlfcn::dlopen(
+            c_path.as_ptr(),
+            dlfcn::RTLD_LAZY | dlfcn::RTLD_LOCAL | dlfcn::RTLD_NODELETE,
+        )
+    };
+    if handle.is_null() {
+        let detail = dlfcn::last_dlerror();
+        return Err(cbor_diag_bag(
+            0,
+            format!(
+                "failed to load `libpeghs` at `{}`: {detail}",
+                path.display()
+            ),
+        ));
+    }
+    let dl = DlHandle(handle);
+
+    let vtable = PeghsVtable {
+        peghs_grammar_load: unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, PegHsGrammarLoadFn>(lookup_raw_sym(
+                dl.0,
+                c"peghs_grammar_load",
+                path,
+            )?)
+        },
+        peghs_grammar_free: unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, PegHsGrammarFreeFn>(lookup_raw_sym(
+                dl.0,
+                c"peghs_grammar_free",
+                path,
+            )?)
+        },
+        peghs_parse: unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, PegHsParseFn>(lookup_raw_sym(
+                dl.0,
+                c"peghs_parse",
+                path,
+            )?)
+        },
+        peghs_free: unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, PegHsFreeFn>(lookup_raw_sym(
+                dl.0,
+                c"peghs_free",
+                path,
+            )?)
+        },
+        peghs_version: unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, PegHsVersionFn>(lookup_raw_sym(
+                dl.0,
+                c"peghs_version",
+                path,
+            )?)
+        },
+    };
+
+    let version = read_version(vtable);
+    Ok(LibPegHs {
+        inner: Arc::new(LibPegHsInner {
+            _dl: Some(dl),
+            vtable,
+            version,
+        }),
+    })
+}
+
+#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+fn platform_libpeghs_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libpeghs.dylib"
+    } else {
+        "libpeghs.so"
+    }
+}
+
+#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+fn find_in_peghs_dir(dir: &Path) -> Option<PathBuf> {
+    let filename = platform_libpeghs_filename();
+    [
+        dir.join(filename),
+        dir.join("shared").join(filename),
+        dir.join("lib").join("shared").join(filename),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+fn open_from_env_and_defaults() -> Result<LibPegHs, DiagnosticBag> {
+    if let Some(env_file) = std::env::var_os("LIBPEGHS")
+        && !env_file.is_empty()
+    {
+        return dlopen_and_bind(Path::new(&env_file));
+    }
+
+    if let Some(env_dir) = std::env::var_os("PEGHS_LIB_DIR")
+        && !env_dir.is_empty()
+    {
+        let dir = Path::new(&env_dir);
+        let found = find_in_peghs_dir(dir).ok_or_else(|| {
+            cbor_diag_bag(
+                0,
+                format!(
+                    "could not locate `{}` under `PEGHS_LIB_DIR` (`{}`)",
+                    platform_libpeghs_filename(),
+                    dir.display()
+                ),
+            )
+        })?;
+        return dlopen_and_bind(&found);
+    }
+
+    let filename = platform_libpeghs_filename();
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join(filename));
+        candidates.push(exe_dir.join("shared").join(filename));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        candidates.push(PathBuf::from(home).join(".local/lib").join(filename));
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/opt/homebrew/lib").join(filename));
+    candidates.push(PathBuf::from("/usr/local/lib").join(filename));
+
+    for path in candidates {
+        if path.is_file()
+            && let Ok(lib) = dlopen_and_bind(&path)
+        {
+            return Ok(lib);
+        }
+    }
+
+    dlopen_and_bind(Path::new(filename)).map_err(|_| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "could not locate `{filename}` via `--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, or standard library search paths"
+            ),
+        )
+    })
+}
+
+fn format_warning_item(item: &JsonValue) -> String {
+    match item {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Object(_) => {
+            let msg = item
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .map_or_else(|| render_json(item), str::to_owned);
+            let file = item.get("file").and_then(JsonValue::as_str);
+            let line = item.get("line").and_then(JsonValue::as_u64);
+            let col = item.get("column").and_then(JsonValue::as_u64);
+            match (file, line, col) {
+                (Some(f), Some(l), Some(c)) => format!("{f}:{l}:{c}: {msg}"),
+                (None, Some(l), Some(c)) => format!("{l}:{c}: {msg}"),
+                (Some(f), _, _) => format!("{f}: {msg}"),
+                _ => msg,
+            }
+        }
+        other => render_json(other),
+    }
+}
+
+fn decode_load_warnings(diag_bytes: &[u8]) -> Result<Vec<String>, String> {
+    if diag_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = std::str::from_utf8(diag_bytes)
+        .map_err(|e| format!("invalid UTF-8 in libpeghs warnings payload: {e}"))?;
+    let val =
+        parse_json(text).map_err(|e| format!("invalid JSON in libpeghs warnings payload: {e}"))?;
+    let items = val
+        .as_array()
+        .ok_or_else(|| "expected JSON array for libpeghs warnings payload".to_owned())?;
+    Ok(items.iter().map(format_warning_item).collect())
+}
+
+fn decode_load_errors(diag_bytes: &[u8]) -> DiagnosticBag {
+    let mut bag = DiagnosticBag::new();
+    let fallback = |msg: String| {
+        let mut b = DiagnosticBag::new();
+        b.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01014"),
+            Span::new("<peg-grammar>", 1, 1, ByteRange::new(0, 0)),
+            msg,
+        ));
+        b
+    };
+
+    if diag_bytes.is_empty() {
+        return fallback("libpeghs failed to load grammar (empty diagnostics)".to_owned());
+    }
+    let Ok(text) = std::str::from_utf8(diag_bytes) else {
+        return fallback("libpeghs returned non-UTF-8 grammar diagnostics".to_owned());
+    };
+    let Ok(val) = parse_json(text) else {
+        return fallback(format!("libpeghs grammar error: {text}"));
+    };
+    let Some(items) = val.as_array() else {
+        return fallback(format!("libpeghs grammar error: {text}"));
+    };
+    if items.is_empty() {
+        return fallback("libpeghs failed to load grammar (empty diagnostic list)".to_owned());
+    }
+
+    for item in items {
+        let file = item
+            .get("file")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("<peg-grammar>");
+        let line = item
+            .get("line")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let column = item
+            .get("column")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let msg = item
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .map_or_else(|| render_json(item), str::to_owned);
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01014"),
+            Span::new(file, line, column, ByteRange::new(0, 0)),
+            msg,
+        ));
+    }
+    bag
+}
+
+fn decode_load_bad_request(diag_bytes: &[u8]) -> DiagnosticBag {
+    if let Ok(text) = std::str::from_utf8(diag_bytes)
+        && let Ok(val) = parse_json(text)
+        && let Some(reason) = val.get("error").and_then(JsonValue::as_str)
+    {
+        return cbor_diag_bag(0, format!("invalid libpeghs grammar request: {reason}"));
+    }
+    cbor_diag_bag(0, "invalid libpeghs grammar request (status 2)")
+}
+
+fn decode_non_utf8_parse_error(out_bytes: &[u8], format: PegPayloadFormat) -> DiagnosticBag {
+    let parsed = match format {
+        PegPayloadFormat::Cbor => parse_cbor(out_bytes).ok(),
+        PegPayloadFormat::Json => std::str::from_utf8(out_bytes)
+            .ok()
+            .and_then(|s| parse_json(s).ok()),
+    };
+
+    if let Some(val) = parsed {
+        let msg = val
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("invalid UTF-8 input");
+        let offset = val
+            .get("offset")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        let line = val
+            .get("line")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let column = val
+            .get("column")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let mut bag = DiagnosticBag::new();
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E01014"),
+            Span::new("<peg-input>", line, column, ByteRange::new(offset, offset)),
+            msg,
+        ));
+        return bag;
+    }
+
+    cbor_diag_bag(0, "peghs_parse reported non-UTF-8 input (status 2)")
+}
+
+impl LibPegHs {
+    /// Opens `libpeghs` according to explicit path, linked feature, environment variables,
+    /// and standard platform library search paths.
+    pub fn open(explicit: Option<&Path>) -> Result<Self, DiagnosticBag> {
+        #[cfg(not(all(unix, not(target_env = "musl"))))]
+        {
+            let _ = explicit;
+            Err(cbor_diag_bag(
+                0,
+                "in-process `libpeghs` loading is not supported on this target platform",
+            ))
+        }
+
+        #[cfg(all(unix, not(target_env = "musl")))]
+        {
+            if let Some(path) = explicit {
+                return dlopen_and_bind(path);
+            }
+
+            #[cfg(all(
+                feature = "peghs",
+                not(target_arch = "wasm32"),
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            {
+                let vtable = linked_peghs::vtable();
+                let version = read_version(vtable);
+                Ok(Self {
+                    inner: Arc::new(LibPegHsInner {
+                        _dl: None,
+                        vtable,
+                        version,
+                    }),
+                })
+            }
+
+            #[cfg(not(feature = "peghs"))]
+            {
+                open_from_env_and_defaults()
+            }
+        }
+    }
+
+    /// Returns the `peghs_version()` string reported by the loaded library.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.inner.version
+    }
+
+    /// Compiles and loads a `.hpeg` grammar in memory with optional `entry` rule and `%import` sources.
+    pub fn load_grammar(
+        &self,
+        grammar: &str,
+        entry: Option<&str>,
+        imports: &BTreeMap<String, String>,
+    ) -> Result<LoadedPegGrammar, DiagnosticBag> {
+        let entry_val = match entry {
+            Some(e) => JsonValue::String(e.to_owned()),
+            None => JsonValue::Null,
+        };
+        let imports_val = JsonValue::Object(
+            imports
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect(),
+        );
+        let request = render_json(&JsonValue::Object(vec![
+            ("grammar".to_owned(), JsonValue::String(grammar.to_owned())),
+            ("entry".to_owned(), entry_val),
+            ("imports".to_owned(), imports_val),
+        ]));
+        let req_bytes = request.as_bytes();
+        let req_ptr = if req_bytes.is_empty() {
+            c"".as_ptr().cast::<u8>()
+        } else {
+            req_bytes.as_ptr()
+        };
+
+        let mut raw_grammar: *mut RawPegHsGrammar = std::ptr::null_mut();
+        let mut diag_ptr: *mut u8 = std::ptr::null_mut();
+        let mut diag_len: usize = 0;
+
+        let rc = unsafe {
+            (self.inner.vtable.peghs_grammar_load)(
+                req_ptr,
+                req_bytes.len(),
+                &raw mut raw_grammar,
+                &raw mut diag_ptr,
+                &raw mut diag_len,
+            )
+        };
+
+        let _diag_guard = PegHsBytesGuard {
+            ptr: diag_ptr,
+            free_fn: self.inner.vtable.peghs_free,
+        };
+        let mut grammar_guard = PegHsGrammarGuard {
+            ptr: raw_grammar,
+            free_fn: self.inner.vtable.peghs_grammar_free,
+        };
+
+        let diag_bytes: &[u8] = if diag_ptr.is_null() || diag_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(diag_ptr, diag_len) }
+        };
+
+        match rc {
+            0 => {
+                if grammar_guard.ptr.is_null() {
+                    return Err(cbor_diag_bag(
+                        0,
+                        "peghs_grammar_load returned status 0 with null grammar handle",
+                    ));
+                }
+                let warnings =
+                    decode_load_warnings(diag_bytes).map_err(|msg| cbor_diag_bag(0, msg))?;
+                let raw = grammar_guard.disarm();
+                Ok(LoadedPegGrammar {
+                    lib: Arc::new(self.clone()),
+                    raw,
+                    warnings,
+                })
+            }
+            1 => Err(decode_load_errors(diag_bytes)),
+            2 => Err(decode_load_bad_request(diag_bytes)),
+            -1 => Err(cbor_diag_bag(
+                0,
+                "peghs_grammar_load failed: invalid argument (-1)",
+            )),
+            -2 => Err(cbor_diag_bag(
+                0,
+                "peghs_grammar_load failed: Haskell runtime exception (-2)",
+            )),
+            other => Err(cbor_diag_bag(
+                0,
+                format!("peghs_grammar_load failed with unexpected status {other}"),
+            )),
+        }
+    }
+}
+
+impl LoadedPegGrammar {
+    /// Returns any grammar-load warnings emitted when compiling this `.hpeg` grammar.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Parses UTF-8 input bytes into `{ cst, ast, errors }` using CBOR (`PEGHS_CBOR`).
+    pub fn parse_cbor_bytes(&self, input: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+        self.parse_bytes(input, PegPayloadFormat::Cbor)
+    }
+
+    /// Parses UTF-8 input bytes using the requested [`PegPayloadFormat`].
+    pub fn parse_bytes(
+        &self,
+        input: &[u8],
+        format: PegPayloadFormat,
+    ) -> Result<PegParseOutput, DiagnosticBag> {
+        let c_format = match format {
+            PegPayloadFormat::Json => PEGHS_JSON,
+            PegPayloadFormat::Cbor => PEGHS_CBOR,
+        };
+        let in_ptr = if input.is_empty() {
+            c"".as_ptr().cast::<u8>()
+        } else {
+            input.as_ptr()
+        };
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            (self.lib.inner.vtable.peghs_parse)(
+                self.raw,
+                in_ptr,
+                input.len(),
+                c_format,
+                &raw mut out_ptr,
+                &raw mut out_len,
+            )
+        };
+
+        let _out_guard = PegHsBytesGuard {
+            ptr: out_ptr,
+            free_fn: self.lib.inner.vtable.peghs_free,
+        };
+        let out_bytes: &[u8] = if out_ptr.is_null() || out_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) }
+        };
+
+        match rc {
+            0 | 1 => {
+                if out_ptr.is_null() || out_len == 0 {
+                    return Err(cbor_diag_bag(
+                        0,
+                        format!("peghs_parse returned status {rc} with empty or null payload"),
+                    ));
+                }
+                decode_peg_payload(out_bytes, format)
+            }
+            2 => Err(decode_non_utf8_parse_error(out_bytes, format)),
+            -1 => Err(cbor_diag_bag(
+                0,
+                "peghs_parse failed: invalid argument (-1)",
+            )),
+            -2 => Err(cbor_diag_bag(
+                0,
+                "peghs_parse failed: Haskell runtime exception (-2)",
+            )),
+            other => Err(cbor_diag_bag(
+                0,
+                format!("peghs_parse failed with unexpected status {other}"),
+            )),
+        }
+    }
+
+    /// Parses `input` with CBOR, records syntax errors as diagnostics, and lowers AST into [`Module`].
+    pub fn parse_str_to_module(
+        &self,
+        file: &str,
+        input: &str,
+        bag: &mut DiagnosticBag,
+    ) -> Option<Module> {
+        match self.parse_cbor_bytes(input.as_bytes()) {
+            Ok(peg_out) => peg_ast_to_module(file, &peg_out, bag),
+            Err(err_bag) => {
+                bag.extend_bag(err_bag);
+                None
+            }
+        }
+    }
 }
 
 fn cbor_diag_bag(offset: usize, message: impl Into<String>) -> DiagnosticBag {
@@ -218,7 +1059,8 @@ pub fn decode_peg_auto(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
     decode_peg_payload(bytes, detect_peg_payload_format(bytes))
 }
 
-/// Extracts `--peg-hs <PATH>` (or `--peg-hs=<PATH>`) from CLI arguments if present.
+/// Extracts `--peg-hs <PATH>` / `--peg-hs=<PATH>` and `--libpeghs <PATH>` / `--libpeghs=<PATH>`
+/// from CLI arguments if present.
 pub fn parse_peg_hs_flag(args: &[String]) -> Result<(PegHsConfig, Vec<String>), DiagnosticBag> {
     let mut cfg = PegHsConfig::default();
     let mut rest = Vec::with_capacity(args.len());
@@ -239,6 +1081,21 @@ pub fn parse_peg_hs_flag(args: &[String]) -> Result<(PegHsConfig, Vec<String>), 
                 return Err(cbor_diag_bag(0, "`--peg-hs=` path must not be empty"));
             }
             cfg.peg_hs_path = Some(PathBuf::from(val));
+            idx += 1;
+        } else if arg == "--libpeghs" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(cbor_diag_bag(0, "`--libpeghs` requires a library path"));
+            };
+            if val.trim().is_empty() {
+                return Err(cbor_diag_bag(0, "`--libpeghs` path must not be empty"));
+            }
+            cfg.libpeghs_path = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--libpeghs=") {
+            if val.trim().is_empty() {
+                return Err(cbor_diag_bag(0, "`--libpeghs=` path must not be empty"));
+            }
+            cfg.libpeghs_path = Some(PathBuf::from(val));
             idx += 1;
         } else {
             rest.push(args[idx].clone());
@@ -315,9 +1172,180 @@ pub fn resolve_peg_hs_bin(explicit: Option<&Path>) -> Result<PathBuf, Diagnostic
     })
 }
 
-/// Runs `peg-hs parse --format cbor` against `grammar_path` and `input_path`,
-/// decoding the stdout CBOR item or propagating stderr as `E01014`.
-pub fn run_peg_hs_parse_cbor(
+fn validate_peg_import_path(raw: &str) -> Result<(), DiagnosticBag> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+        || !raw.ends_with(".hpeg")
+    {
+        return Err(cbor_diag_bag(
+            0,
+            format!("invalid `%import` path `{raw}`: expected relative `.hpeg` path"),
+        ));
+    }
+    for seg in raw.split('/') {
+        let valid_seg = !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        if !valid_seg {
+            return Err(cbor_diag_bag(
+                0,
+                format!("invalid `%import` path component `{seg}` in `{raw}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scan_import_directives(source: &str) -> Result<Vec<String>, DiagnosticBag> {
+    let mut found = Vec::new();
+    let mut in_haskell_block = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if in_haskell_block {
+            if trimmed.contains("}%") {
+                in_haskell_block = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("%{") && !trimmed.contains("}%") {
+            in_haskell_block = true;
+            continue;
+        }
+        let Some(after) = trimmed.strip_prefix("%import") else {
+            continue;
+        };
+        if !after.starts_with([' ', '\t']) && !after.is_empty() {
+            continue;
+        }
+        let raw = after.split("--").next().unwrap_or("").trim();
+        validate_peg_import_path(raw)?;
+        found.push(raw.to_owned());
+    }
+    Ok(found)
+}
+
+fn read_contained_import(root_dir: &Path, raw: &str) -> Result<String, DiagnosticBag> {
+    validate_peg_import_path(raw)?;
+    let mut cur = root_dir.to_path_buf();
+    for seg in raw.split('/') {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|err| {
+            cbor_diag_bag(
+                0,
+                format!(
+                    "failed to inspect `%import {raw}` at `{}`: {err}",
+                    cur.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "`%import {raw}` must not traverse symlinks (`{}`)",
+                    cur.display()
+                ),
+            ));
+        }
+    }
+    let meta = fs::symlink_metadata(&cur).map_err(|err| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "failed to stat `%import {raw}` at `{}`: {err}",
+                cur.display()
+            ),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(cbor_diag_bag(
+            0,
+            format!(
+                "`%import {raw}` at `{}` is not a regular file",
+                cur.display()
+            ),
+        ));
+    }
+    fs::read_to_string(&cur).map_err(|err| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "failed to read `%import {raw}` at `{}`: {err}",
+                cur.display()
+            ),
+        )
+    })
+}
+
+fn collect_peg_imports(
+    root_dir: &Path,
+    root_grammar: &str,
+) -> Result<BTreeMap<String, String>, DiagnosticBag> {
+    let mut imports = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for imp in scan_import_directives(root_grammar)? {
+        queue.push_back(imp);
+    }
+    while let Some(rel) = queue.pop_front() {
+        if imports.contains_key(&rel) {
+            continue;
+        }
+        let content = read_contained_import(root_dir, &rel)?;
+        for nested in scan_import_directives(&content)? {
+            if !imports.contains_key(&nested) {
+                queue.push_back(nested);
+            }
+        }
+        imports.insert(rel, content);
+    }
+    Ok(imports)
+}
+
+fn run_inprocess_libpeghs(
+    lib: &LibPegHs,
+    grammar_path: &Path,
+    input_path: &Path,
+    config: &PegHsConfig,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    let grammar_src = fs::read_to_string(grammar_path).map_err(|err| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "failed to read grammar file `{}`: {err}",
+                grammar_path.display()
+            ),
+        )
+    })?;
+    let input_bytes = fs::read(input_path).map_err(|err| {
+        cbor_diag_bag(
+            0,
+            format!(
+                "failed to read input file `{}`: {err}",
+                input_path.display()
+            ),
+        )
+    })?;
+    let root_dir = match grammar_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let imports = collect_peg_imports(root_dir, &grammar_src)?;
+    let loaded = lib.load_grammar(&grammar_src, config.entry.as_deref(), &imports)?;
+    loaded.parse_cbor_bytes(&input_bytes)
+}
+
+fn env_libpeghs_explicitly_set() -> bool {
+    std::env::var_os("LIBPEGHS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("PEGHS_LIB_DIR").is_some_and(|v| !v.is_empty())
+}
+
+fn run_external_peg_hs_cli(
     grammar_path: &Path,
     input_path: &Path,
     config: &PegHsConfig,
@@ -383,6 +1411,34 @@ pub fn run_peg_hs_parse_cbor(
         0,
         format!("`peg-hs parse --format cbor` exited with {code_desc}: {detail}"),
     ))
+}
+
+/// Parses `input_path` using `grammar_path` via `libpeghs` (in-process) or external `peg-hs` CLI,
+/// decoding the CBOR output or reporting errors as `E01014`.
+pub fn run_peg_hs_parse_cbor(
+    grammar_path: &Path,
+    input_path: &Path,
+    config: &PegHsConfig,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    if let Some(explicit_lib) = config.libpeghs_path.as_deref() {
+        let lib = LibPegHs::open(Some(explicit_lib))?;
+        return run_inprocess_libpeghs(&lib, grammar_path, input_path, config);
+    }
+
+    if config.peg_hs_path.is_some() {
+        return run_external_peg_hs_cli(grammar_path, input_path, config);
+    }
+
+    match LibPegHs::open(None) {
+        Ok(lib) => run_inprocess_libpeghs(&lib, grammar_path, input_path, config),
+        Err(err) => {
+            if env_libpeghs_explicitly_set() {
+                Err(err)
+            } else {
+                run_external_peg_hs_cli(grammar_path, input_path, config)
+            }
+        }
+    }
 }
 
 fn decode_root(root: &JsonValue) -> Result<PegParseOutput, String> {

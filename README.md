@@ -23,7 +23,7 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 
 - [Formal verification models and traceability boundaries](docs/research/formal-verification-models.md) (in Japanese)
 
-CST and AST JSON decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7, alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
+CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
 ## Overview

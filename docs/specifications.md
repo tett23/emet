@@ -36,6 +36,10 @@
 CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 Rust 実装とし、RFC 8949 第 4.1 節（Preferred Serialization）に適合する主の型 `0`（`u64`）、`1`（`i64` 範囲の負の整数）、`3`（有効な UTF-8 テキスト文字列）、`4`（定長配列）、`5`（メンバ順を保持する UTF-8 文字列鍵の定長写像）、および単純値 `0xf4`（`false`）、`0xf5`（`true`）、`0xf6`（`null`）のみを受理する。
 非最短の整数または長さ符号化、不定長（`info == 31`）、バイト列（主の型 `2`）、タグ（主の型 `6`）、浮動小数点数（`0xf9`、`0xfa`、`0xfb`）、単純値 `20..=22` 以外の単純値と予約 `info`（`28..=30`）、非文字列の写像鍵、不正 UTF-8、途中切れ EOF、先頭データ項目後の余剰バイト、ネスト深度上限 `DEFAULT_MAX_CBOR_DEPTH = 256` の超過、および `peg-hs` スキーマ違反はパニックせず診断コード `E01014` で拒否する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
 外部 `peg-hs` CLI との連携（`PegHsConfig`、`resolve_peg_hs_bin`、`run_peg_hs_parse_cbor`）は `--peg-hs`、環境変数 `PEG_HS`、および `PATH` の順に実行ファイルを解決し、`peg-hs parse --format cbor`（必要時 `--interpret`、`--entry`、`--ghc-arg` を付与）を起動して `decode_peg_cbor` で復号するとともに、`tett23/peg-hs ADR 0108` に従う開始規則配下の末尾 `ERROR` 子ノードを含む部分エラー CST と `ast: null` についても構造を損なわず `extract_doctests_from_cst` と診断報告へ接続する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
+さらに `tett23/peg-hs` rc10 の `libpeghs` C ABI（`peghs_grammar_load`、`peghs_grammar_free`、`peghs_parse`、`peghs_free`、`peghs_version`）によるインプロセス解析として、`src/peg_json.rs` に外部クレート非依存の `LibPegHs` と `LoadedPegGrammar`（`Send + Sync` および RAII 解放）、`PegHsConfig::libpeghs_path`、および `--libpeghs` フラグを備える（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md)）。
+既定の Unix 非 `musl` ビルドでは `dlopen`（`RTLD_LAZY | RTLD_LOCAL` かつ GHC RTS 常駐のための `RTLD_NODELETE`）と `dlsym` で実行時に動的ロードし、任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する。
+`run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
+インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
 
 ### 文字コード、コメント、識別子、および予約語
 
@@ -239,6 +243,6 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0023: 内蔵ビルド経路のパッケージ統合および WASI とネイティブターゲット境界の明確化](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)（`superseded`）
 - [ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)（`superseded`）
 - [ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API](adr/0025-mimoid-library-backend-and-mcor-v2.md)（`superseded`）
-- [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted-pending`）
+- [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`accepted`）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted-pending`）

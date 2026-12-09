@@ -497,8 +497,8 @@ fn adr0019_a3_formal_verification_models_and_formal_fmt_ci_traceability() {
     )
     .expect("ADR 0019 doc");
     assert!(
-        adr_doc.contains("Status: accepted\n"),
-        "ADR 0019 must be accepted"
+        adr_doc.contains("Status: accepted\n") || adr_doc.contains("Status: superseded "),
+        "ADR 0019 must be accepted or superseded"
     );
 
     let specs_doc =

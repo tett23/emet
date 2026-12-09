@@ -17,10 +17,6 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
-### `peg-hs` ライブラリ連携
-
-- **`libpeghs` C ABI 統合とインプロセス解析（未実装）**：[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) に基づき、`dlopen` と任意 feature `peghs` の二経路による `libpeghs` C ABI バインディング、`LibPegHs` / `LoadedPegGrammar` API、`--libpeghs` / `LIBPEGHS` / `PEGHS_LIB_DIR` 解決、ならびに安全な `%import` 収集を実装する。
-
 ### コンパイラ統合とモジュール構文
 
 - **空の取り込み構文 `import M ()` と `import "<path>" ()`（未実装）**：[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md) に基づき、空の取り込み構文、`RelativePath` 解決と非公開非推移意味論、`E03009` 重複取り込みと `E03010` 矛盾取り込み診断、`E07101` 除外、ならびに `emet fmt` と LSP の整合を実装する。
