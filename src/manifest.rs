@@ -593,22 +593,49 @@ impl<'a> TomlParser<'a> {
             self.push_syntax_error(str_start, self.pos, "unterminated escape in string literal");
             return None;
         };
-        self.pos += 1;
         match code {
-            b'"' => Some('"'),
-            b'\\' => Some('\\'),
-            b'b' => Some('\u{0008}'),
-            b'f' => Some('\u{000C}'),
-            b'n' => Some('\n'),
-            b'r' => Some('\r'),
-            b't' => Some('\t'),
-            b'u' => self.parse_unicode_escape(esc_start, 4),
-            b'U' => self.parse_unicode_escape(esc_start, 8),
-            other => {
+            b'"' => {
+                self.pos += 1;
+                Some('"')
+            }
+            b'\\' => {
+                self.pos += 1;
+                Some('\\')
+            }
+            b'b' => {
+                self.pos += 1;
+                Some('\u{0008}')
+            }
+            b'f' => {
+                self.pos += 1;
+                Some('\u{000C}')
+            }
+            b'n' => {
+                self.pos += 1;
+                Some('\n')
+            }
+            b'r' => {
+                self.pos += 1;
+                Some('\r')
+            }
+            b't' => {
+                self.pos += 1;
+                Some('\t')
+            }
+            b'u' => {
+                self.pos += 1;
+                self.parse_unicode_escape(esc_start, 4)
+            }
+            b'U' => {
+                self.pos += 1;
+                self.parse_unicode_escape(esc_start, 8)
+            }
+            _ => {
+                let ch = self.next_char()?;
                 self.push_syntax_error(
                     esc_start,
                     self.pos,
-                    format!("invalid escape sequence `\\{}`", other as char),
+                    format!("invalid escape sequence `\\{ch}`"),
                 );
                 None
             }
@@ -617,12 +644,23 @@ impl<'a> TomlParser<'a> {
 
     fn parse_unicode_escape(&mut self, esc_start: usize, digits: usize) -> Option<char> {
         let hex_start = self.pos;
-        if self.pos + digits > self.bytes.len() {
+        let raw_end = hex_start.saturating_add(digits);
+        if raw_end > self.bytes.len() {
             self.push_syntax_error(esc_start, self.bytes.len(), "incomplete unicode escape");
             return None;
         }
-        let hex = &self.src[hex_start..hex_start + digits];
-        self.pos += digits;
+        let hex_bytes = &self.bytes[hex_start..raw_end];
+        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+            let mut end = raw_end;
+            while end < self.bytes.len() && !self.src.is_char_boundary(end) {
+                end += 1;
+            }
+            self.pos = end;
+            self.push_syntax_error(esc_start, self.pos, "invalid hex digits in unicode escape");
+            return None;
+        }
+        let hex = std::str::from_utf8(hex_bytes).ok()?;
+        self.pos = raw_end;
         let Ok(cp) = u32::from_str_radix(hex, 16) else {
             self.push_syntax_error(esc_start, self.pos, "invalid hex digits in unicode escape");
             return None;

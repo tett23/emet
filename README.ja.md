@@ -73,8 +73,8 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、および `cargo test --locked --all-targets`）、[Docs ワークフロー](.github/workflows/docs.yml)、および [Formal ワークフロー](.github/workflows/formal.yml)（文書限定でないプルリクエストと夜間スケジュールでの Lean 4 証明検査および TLC モデル検査）を実行する。
-変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する構成としている。
+CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked --all-targets`、および 12 ターゲットのスモークファジング）、[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)（文書限定でないプルリクエストと夜間スケジュールでの Lean 4 証明検査および TLC モデル検査）、および [Scheduled fuzzing ワークフロー](.github/workflows/fuzz-scheduled.yml)（隔離された `fuzz/` ワークスペースでの週 2 回 600 秒のファジング）を実行する。
+変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルド、ファズスモーク実行、およびテストを省略する構成としている。
 
 全テストスイートは次のコマンドで実行できる。
 

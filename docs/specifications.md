@@ -220,6 +220,14 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開する。
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は依存ゼロの `mimoid` のみ）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する。
 
+## 非信頼入力ファジング基盤
+
+外部入力境界の堅牢性を継続的に検証するため、本体ワークスペースから隔離した `cargo-fuzz`（libFuzzer）基盤を `fuzz/` に配置している（[ADR 0029](adr/0029-untrusted-input-fuzzing-and-ci.md)）。
+
+- **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
+- **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **CI スモーク実行と定期ファジング**：プルリクエストおよび `main` プッシュ時は [CI ワークフロー](../.github/workflows/ci.yml) の `fuzz` ジョブ（`docs_only != 'true'` のみ）が全 12 ターゲットを 30 秒ずつスモーク実行し、週 2 回（毎週月曜・木曜 03:23 UTC）の [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) がコーパスをキャッシュ継承しながら `--seeds` 付きで 600 秒ずつ実行する。
+
 ## ADR 一覧
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`）
@@ -250,4 +258,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`accepted`）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
-- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted-pending`）
+- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）

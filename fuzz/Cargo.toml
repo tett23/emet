@@ -1,0 +1,100 @@
+[package]
+name = "emet-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+emet = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "syntax_fmt"
+path = "fuzz_targets/syntax_fmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_toml"
+path = "fuzz_targets/manifest_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cbor_decode"
+path = "fuzz_targets/cbor_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_decode"
+path = "fuzz_targets/json_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peg_payload"
+path = "fuzz_targets/peg_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcor_decode"
+path = "fuzz_targets/mcor_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsp_protocol"
+path = "fuzz_targets/lsp_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "embed_cabi"
+path = "fuzz_targets/embed_cabi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_decode"
+path = "fuzz_targets/dns_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x509_der_pem"
+path = "fuzz_targets/x509_der_pem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_record"
+path = "fuzz_targets/tls_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_and_os"
+path = "fuzz_targets/crypto_and_os.rs"
+test = false
+doc = false
+bench = false

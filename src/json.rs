@@ -210,7 +210,10 @@ struct JsonParser<'a> {
 
 impl<'a> JsonParser<'a> {
     fn err_at(&self, offset: usize, message: impl Into<String>) -> JsonError {
-        let clamped = offset.min(self.src.len());
+        let mut clamped = offset.min(self.src.len());
+        while clamped > 0 && !self.src.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         let prefix = &self.src[..clamped];
         let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
         let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
@@ -386,7 +389,8 @@ impl<'a> JsonParser<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let Some(&esc) = self.bytes.get(self.pos) else {
+                let esc_pos = self.pos;
+                let Some(&esc) = self.bytes.get(esc_pos) else {
                     return Err(self.err_here("unterminated escape in JSON string"));
                 };
                 self.pos += 1;
@@ -425,7 +429,9 @@ impl<'a> JsonParser<'a> {
                             out.push(ch);
                         }
                     }
-                    _ => return Err(self.err_here("invalid escape sequence in JSON string")),
+                    _ => {
+                        return Err(self.err_at(esc_pos, "invalid escape sequence in JSON string"));
+                    }
                 }
             } else {
                 let ch = self.src[self.pos..]

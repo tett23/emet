@@ -73,8 +73,8 @@ The hooks enforce two repository rules locally:
 - `.githooks/pre-commit` runs `adr-guard` to ensure committed ADRs are immutable except for status lines and links, and that ADR references have links.
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
-CI runs the [CI workflow](.github/workflows/ci.yml) (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked --all-targets`), the [Docs workflow](.github/workflows/docs.yml), and the [Formal workflow](.github/workflows/formal.yml) (Lean 4 proof checking and TLC model checking on non-doc pull requests and nightly schedules).
-A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds and tests.
+CI runs the [CI workflow](.github/workflows/ci.yml) (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked --all-targets`, and 12-target smoke fuzzing), the [Docs workflow](.github/workflows/docs.yml), the [Formal workflow](.github/workflows/formal.yml) (Lean 4 proof checking and TLC model checking on non-doc pull requests and nightly schedules), and the [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml) (twice-weekly 600-second runs over the isolated `fuzz/` workspace).
+A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds, fuzz smoke runs, and tests.
 
 Run the full test suite with Cargo:
 
