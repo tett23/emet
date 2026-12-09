@@ -56,3 +56,42 @@ jobs:
       - run: cargo test --locked --all-targets
       - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
         run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
+
+  fuzz:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - syntax_fmt
+          - manifest_toml
+          - cbor_decode
+          - json_decode
+          - peg_payload
+          - mcor_decode
+          - lsp_protocol
+          - embed_cabi
+          - dns_decode
+          - x509_der_pem
+          - tls_record
+          - crypto_and_os
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+      - name: Smoke fuzz ${{ matrix.target }}
+        run: sh fuzz/run.sh ${{ matrix.target }} 30
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

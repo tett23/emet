@@ -1,6 +1,6 @@
 # ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
