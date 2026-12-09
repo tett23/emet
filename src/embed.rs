@@ -287,7 +287,6 @@ impl EmbedEngine {
         let res = checked.resolution;
         let order = res.topological_order.as_deref().unwrap_or(&[]);
         let entry_id = res.entry_module.clone();
-        let declared_deps: BTreeSet<String> = res.manifest.dependencies.keys().cloned().collect();
         let host_names: BTreeSet<String> = self
             .host_modules
             .iter()
@@ -311,13 +310,12 @@ impl EmbedEngine {
         let mut entry_import_named: BTreeMap<ModuleId, Vec<String>> = BTreeMap::new();
         if let Some(imports) = res.module_imports.get(&entry_id) {
             for imp in imports {
-                if let Some(target_id) = entry_id.resolve_import_with_host(
-                    &imp.path.segments,
-                    &declared_deps,
-                    &host_names,
-                ) {
+                if matches!(imp.items, ImportItems::Empty) {
+                    continue;
+                }
+                if let Some(target_id) = res.resolve_import_target(&entry_id, imp, &host_names) {
                     match &imp.items {
-                        ImportItems::Module => {}
+                        ImportItems::Module | ImportItems::Empty => {}
                         ImportItems::All => {
                             entry_import_all.insert(target_id);
                         }
@@ -334,10 +332,37 @@ impl EmbedEngine {
             }
         }
 
+        // Compute modules reachable from `entry_id` through non-empty imports only,
+        // ensuring empty imports (`import M ()`) neither expose symbols nor leak transitively.
+        let mut reachable_non_empty: BTreeSet<ModuleId> = BTreeSet::new();
+        let mut active_host_names: BTreeSet<String> = BTreeSet::new();
+        let mut seen_empty_host_names: BTreeSet<String> = BTreeSet::new();
+        let mut work: Vec<ModuleId> = vec![entry_id.clone()];
+        while let Some(cur) = work.pop() {
+            if let Some(imports) = res.module_imports.get(&cur) {
+                for imp in imports {
+                    if let Some(target_id) = res.resolve_import_target(&cur, imp, &host_names) {
+                        if matches!(imp.items, ImportItems::Empty) {
+                            if target_id.package == PackageOrigin::Host {
+                                seen_empty_host_names.insert(target_id.segments.join("::"));
+                            }
+                            continue;
+                        }
+                        if target_id.package == PackageOrigin::Host {
+                            active_host_names.insert(target_id.segments.join("::"));
+                        } else if reachable_non_empty.insert(target_id.clone()) {
+                            work.push(target_id);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut imported = Vec::new();
         for mod_id in order {
             if *mod_id == entry_id
                 || matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host)
+                || !reachable_non_empty.contains(mod_id)
             {
                 continue;
             }
@@ -366,6 +391,16 @@ impl EmbedEngine {
                 export_unqualified: false,
             });
         }
+
+        let active_host_modules: Vec<HostModuleSpec> = self
+            .host_modules
+            .iter()
+            .filter(|h| {
+                active_host_names.contains(&h.module_name)
+                    || !seen_empty_host_names.contains(&h.module_name)
+            })
+            .cloned()
+            .collect();
 
         let mut exports = Vec::new();
         let entry_art = checked.artifacts.get(&entry_id);
@@ -403,7 +438,7 @@ impl EmbedEngine {
             parsed_modules,
             entry_module,
             imported,
-            host_modules: self.host_modules.clone(),
+            host_modules: active_host_modules,
             host_handler: self.host_handler.clone(),
             eval_config: self.eval_config.clone(),
             exports,

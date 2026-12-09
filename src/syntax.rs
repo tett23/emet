@@ -155,6 +155,7 @@ pub enum Decl {
     Import {
         vis: VisibilitySpec,
         target: ImportTarget,
+        empty: bool,
     },
     Data {
         vis: VisibilitySpec,
@@ -511,6 +512,19 @@ pub const MAX_SYNTAX_DEPTH: usize = 256;
 
 /// Parses an Emet module from source text, emitting all independent lex/parse diagnostics.
 pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
+    let module = parse_module_recover(file, source, bag)?;
+    if bag.has_errors(false) {
+        None
+    } else {
+        Some(module)
+    }
+}
+
+pub(crate) fn parse_module_recover(
+    file: &str,
+    source: &str,
+    bag: &mut DiagnosticBag,
+) -> Option<Module> {
     if source.starts_with('\u{FEFF}') || source.contains('\r') {
         let _ = validate_source_bytes(file, source.as_bytes(), bag);
         return None;
@@ -527,12 +541,7 @@ pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option
         depth: 0,
         depth_exceeded: false,
     };
-    let module = parser.parse_module();
-    if bag.has_errors(false) {
-        None
-    } else {
-        Some(module)
-    }
+    Some(parser.parse_module())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1126,6 +1135,7 @@ pub(crate) enum LayoutTokRole {
     Pipe,
     Comma,
     Minus,
+    Star,
     PreAndPostContOp,
     Other,
 }
@@ -1152,8 +1162,8 @@ impl LayoutTokRole {
             TokKind::Pipe => Self::Pipe,
             TokKind::Comma => Self::Comma,
             TokKind::Minus => Self::Minus,
+            TokKind::Star => Self::Star,
             TokKind::Pow
-            | TokKind::Star
             | TokKind::Slash
             | TokKind::Percent
             | TokKind::Plus
@@ -1190,8 +1200,9 @@ impl LayoutTokRole {
                 ">" => Self::Gt,
                 "|" => Self::Pipe,
                 "-" => Self::Minus,
-                "**" | "*" | "/" | "%" | "+" | "++" | ":" | "==" | "/=" | "<=" | ">=" | "&&"
-                | "||" | "?" => Self::PreAndPostContOp,
+                "*" => Self::Star,
+                "**" | "/" | "%" | "+" | "++" | ":" | "==" | "/=" | "<=" | ">=" | "&&" | "||"
+                | "?" => Self::PreAndPostContOp,
                 _ => Self::Other,
             };
         }
@@ -1202,6 +1213,7 @@ impl LayoutTokRole {
         matches!(
             self,
             Self::PreAndPostContOp
+                | Self::Star
                 | Self::Minus
                 | Self::Lt
                 | Self::Gt
@@ -1218,6 +1230,7 @@ impl LayoutTokRole {
             self,
             Self::Pipe
                 | Self::PreAndPostContOp
+                | Self::Star
                 | Self::Lt
                 | Self::Gt
                 | Self::Where
@@ -1329,7 +1342,11 @@ impl NewlineClassifier {
             }
             _ => {}
         }
-        self.last_code = Some(role);
+        if role == LayoutTokRole::Star && self.last_code == Some(LayoutTokRole::ColonColon) {
+            self.last_code = Some(LayoutTokRole::Other);
+        } else {
+            self.last_code = Some(role);
+        }
         delim_event
     }
 }
@@ -1919,6 +1936,7 @@ impl<'a> Parser<'a> {
         match self.peek_kind().cloned() {
             Some(TokKind::Keyword("import")) => {
                 self.pos += 1;
+                let mut has_item_suffix = false;
                 let target = match self.peek_kind().cloned() {
                     Some(TokKind::StringLit(p)) => {
                         self.pos += 1;
@@ -1934,6 +1952,7 @@ impl<'a> Parser<'a> {
                             if self.peek_kind() == Some(&TokKind::ColonColon) {
                                 self.pos += 1;
                                 if self.peek_kind() == Some(&TokKind::LBrace) {
+                                    has_item_suffix = true;
                                     self.pos += 1;
                                     while let Some(k) = self.peek_kind() {
                                         if matches!(k, TokKind::RBrace) {
@@ -1946,6 +1965,7 @@ impl<'a> Parser<'a> {
                                     }
                                     break;
                                 } else if self.peek_kind() == Some(&TokKind::Star) {
+                                    has_item_suffix = true;
                                     self.pos += 1;
                                     break;
                                 }
@@ -1961,8 +1981,55 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                 };
+                let mut empty = false;
+                if !has_item_suffix {
+                    match self.peek_kind().cloned() {
+                        Some(TokKind::UnitLit) => {
+                            self.pos += 1;
+                            empty = true;
+                        }
+                        Some(TokKind::LParen) => {
+                            self.pos += 1;
+                            if self.peek_kind() == Some(&TokKind::RParen) {
+                                self.pos += 1;
+                                empty = true;
+                            } else {
+                                let msg = if self.peek().is_none()
+                                    || self.peek_kind() == Some(&TokKind::SepNl)
+                                {
+                                    "unclosed `(` in empty import; expected `)`"
+                                } else {
+                                    "empty import `()` cannot contain import items; use `::{...}` for named imports"
+                                };
+                                self.err_span("E01009", self.cur_span(), msg);
+                                self.skip_to_next_sep_or_rbrace();
+                                return None;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(self.peek_kind(), Some(TokKind::UnitLit | TokKind::LParen)) {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        "empty import `()` cannot be combined with `::{...}` or `::*`",
+                    );
+                    self.skip_to_next_sep_or_rbrace();
+                    return None;
+                }
+                if let Some(k) = self.peek_kind()
+                    && *k != TokKind::SepNl
+                {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        "unexpected trailing tokens on `import` declaration",
+                    );
+                    self.skip_to_next_sep_or_rbrace();
+                    return None;
+                }
                 Some(Spanned::new(
-                    Decl::Import { vis, target },
+                    Decl::Import { vis, target, empty },
                     ByteRange::new(start, self.prev_span().end),
                 ))
             }

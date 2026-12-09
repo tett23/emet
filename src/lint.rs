@@ -22,7 +22,7 @@ use crate::manifest::find_manifest_root;
 use crate::module::{ModuleId, PackageOrigin, ProjectResolution};
 use crate::scope::{
     ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, resolve_module_scope,
-    resolve_module_scope_with_deps,
+    resolve_module_scope_with_deps_and_rel,
 };
 use crate::syntax::{Module, parse_module};
 use crate::typesys::{
@@ -178,12 +178,21 @@ pub(crate) fn lint_project_with_provider_and_overlay(
                 );
             }
         }
-        let scope = resolve_module_scope_with_deps(
+        let mut relative_targets = BTreeMap::new();
+        if let Some(imports) = res.module_imports.get(mod_id) {
+            for imp in imports {
+                if let (Some(rel), Some(tid)) = (&imp.relative_path, &imp.resolved_module) {
+                    relative_targets.insert(rel.clone(), tid.clone());
+                }
+            }
+        }
+        let scope = resolve_module_scope_with_deps_and_rel(
             mod_id,
             Some(src.as_str()),
             module,
             &external_exports,
             &declared_deps,
+            &relative_targets,
         );
         scopes_map.insert(mod_id.clone(), scope.clone());
         resolved_scopes.push((

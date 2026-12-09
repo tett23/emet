@@ -29,6 +29,10 @@
 可視範囲を広げる際は Rust に合わせて `pub`（全体公開）、`pub(package)`（パッケージ内公開）、`pub(super)`（親モジュール公開）、および `pub(in <path>)`（指定祖先モジュール配下公開）を用い、データ型やレコードのフィールド可視性も同じ規則に従う（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md)）。
 権限範囲を超えた越境アクセスは静的エラーとする。
 - **循環参照の禁止**：モジュール間の参照有向グラフを構築し、自己参照または 2 モジュール以上にまたがる閉路を検出した場合は、コンパイル時エラーとして拒否する。
+- **相対パス取り込みと空の取り込み（`import M ()` と `import "<path>" ()`）**：`import "<path>"` は呼び出し元ファイルの親ディレクトリを起点に相対パスを解決し、パッケージルート外越境とシンボリックリンク逸脱を `E03006` で拒否したうえで対象ファイルを依存循環検査（`E03001`）と型検査へ含める（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)、[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
+  末尾に空の括弧 `()`（間の空白と `--` 行コメントを許容）を付けた `import M ()` と `import "<path>" ()` は対象モジュールやファイルの存在、依存循環、および型診断を検査しつつ、公開定義、修飾別名、`std::` 記号、`HostModuleSpec`、および REPL 記号を一切導入せず他モジュールへも推移させない。
+  括弧内に識別子や記号を記述する形式（`import M (a)`）、閉じ括弧欠落、ならびに `::{...}` または `::*` との併用は `E01009` で拒否する。
+  同一ファイル内で同一対象を同じ形で 2 回以上取り込んだ場合は 2 行目以降に重複取り込み `E03009` を報告し、通常取り込みと空の取り込みを混在させた場合は対象ごとに後出形の先頭行へ矛盾取り込み `E03010` を報告する。
 
 ## 字句、レイアウト、および構文規則
 
@@ -150,7 +154,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md)） |
 | `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md)） |
-| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | `src/syntax.rs` と共有した非欠落字句および `SepNl`/`Nl` 判定、修飾子 `::` 密着整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証、冪等性（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md)） |
+| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | `src/syntax.rs` と共有した非欠落字句および `SepNl`/`Nl` 判定、修飾子 `::` と空の取り込み `import M ()` および `import "<path>" ()` の単一スペース整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証、冪等性（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md), [ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)） |
 | `emet lsp` | Language Server Protocol サーバーを起動する | `--stdio` JSON-RPC 2.0、`positionEncoding: "utf-16"`、増分 `textDocumentSync: 2`、`parsedPrefix` 部分復旧、`emet.toml` オーバーレイ、`semanticTokens/full`、階層 `documentSymbol`、`formatting`、`completion`、`hover`、`definition`、`typeDefinition`、`references`、`prepareRename` とスコープ対応 `rename`、および `codeAction`（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md)） |
 | `emet explain [<CODE>...]` | 診断コードの一覧または詳細解説を表示する | 引数なし一覧、重複排除、未知および不正コード時終了コード 2（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)） |
 | `emet help [<SUBCOMMAND>]` | 全体または個別サブコマンドのヘルプを表示する | `emet --help` および `emet <subcommand> --help` と同価（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
@@ -158,7 +162,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 ### 静的リンタ規則とパッケージ横断検査
 
 `emet lint` は、`src/scope.rs` のレキシカルスコープ解決器（`resolve_module_scope`）を用いて、シャドーイングを含む局所束縛とモジュール間の公開シンボル参照を厳密に追跡する（[ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md)）。
-未使用 `import` 警告（`E07101`）は `Prelude` を除外し、対象モジュールからの非修飾参照または修飾参照が 1 件も解決されない場合にだけ報告する。
+未使用 `import` 警告（`E07101`）は `Prelude` および空の取り込み（`import M ()` と `import "<path>" ()`）を除外し、対象モジュールからの非修飾参照または修飾参照が 1 件も解決されない場合にだけ報告する（[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
 未使用パターンおよび仮引数警告（`E07102`）は `_` 始まりを除外し、レキシカルな束縛 `BinderId` 単位で参照が 0 件の束縛だけを報告する。
 未使用プライベート最上位宣言警告（`E07103`）は `pub` および限定公開、`main`、ならびに `test_tree_binding_names` に含まれるテスト宣言を除外し、他宣言から参照されない関数、データ型（構築子とフィールドを含む）、型別名、型クラス、およびエフェクトへ報告する。
 引数省略（`.`）またはディレクトリ指定時に `emet.toml` を検出した場合はプロジェクト全体をトポロジカル順に型検査およびリンタ検査し、`E02113`、`E03001`、`E03002`、`E02109`、および `E07100` から `E07103` を決定論的順で報告する。
@@ -170,7 +174,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 構文エラーを含む編集中バッファでもコメントおよび文字列中の括弧に阻害されない `parsedPrefix` 復旧を行い、`semanticTokens/full`、階層 `documentSymbol`（`TypeSig` と `FunEq` の統合、`where` 子要素、`Struct` と `Enum` の区別、識別子 `selectionRange`）、`definition`、および `completion` を返す。
 `hover` による局所変数と `where` 束縛と推論型表示および `typeDefinition` ジャンプは、現行バッファと `last_checked_text` が一致するときだけ `TypeCheckArtifacts` を参照し、古いスナップショット上での推測返却を行わない。
 `prepareRename` と `rename` は組み込み名、キーワード、およびリテラルを拒否し、`src/scope.rs` を用いて局所スコープまたはインポート関連モジュール跨ぎの `WorkspaceEdit` を生成し、不正識別子や衝突（`E02104` / `E02108`）を `-32602` で拒否する。
-`formatting` は `format_source` へ接続して構文エラー時は編集を返さず、`codeAction` は要求範囲と `context.only` を尊重した上で `E07102` への衝突安全な `_<name>` 置換と `E07101` および `E02109` の行削除を返す。
+`formatting` は `format_source` へ接続して構文エラー時は編集を返さず、`codeAction` は要求範囲と `context.only` を尊重した上で `E07102` への衝突安全な `_<name>` 置換と `E07101` および `E02109` の行削除を返す（空の取り込み `import M ()` と `import "<path>" ()` は `E07101` クイックフィックス、補完、およびホバーの名前供給元から除外しつつアウトラインとリネームで保持する、[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
 
 ## 標準ライブラリと独立ランタイム基盤
 
@@ -245,4 +249,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API](adr/0025-mimoid-library-backend-and-mcor-v2.md)（`superseded`）
 - [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`accepted`）
-- [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted-pending`）
+- [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）

@@ -426,6 +426,9 @@ pub fn complete_repl_input(session: &ReplSession, line_prefix: &str) -> Vec<Stri
                 &mut import_bag,
             );
             for item in &resolved.modules {
+                if item.aliases.is_empty() && !item.import_all && item.import_named.is_none() {
+                    continue;
+                }
                 let mut pub_syms = Vec::new();
                 for decl in &item.module.decls {
                     match &decl.node {
@@ -470,6 +473,7 @@ pub fn complete_repl_input(session: &ReplSession, line_prefix: &str) -> Vec<Stri
             for decl in &module.decls {
                 if let Decl::Import {
                     target: ImportTarget::ModulePath(segs),
+                    empty: false,
                     ..
                 } = &decl.node
                     && segs.first().is_some_and(|s| s == "std")
@@ -655,11 +659,13 @@ enum ImportItemFilter {
     Module,
     All,
     Named(Vec<String>),
+    Empty,
 }
 
 #[derive(Debug, Clone)]
 struct ReplImportSpec {
     segs: Vec<String>,
+    relative_path: Option<String>,
     filter: ImportItemFilter,
     span: ByteRange,
 }
@@ -683,6 +689,7 @@ fn parse_import_spec_from_slice(slice: &str, segs: &[String], span: ByteRange) -
     };
     ReplImportSpec {
         segs: segs.to_vec(),
+        relative_path: None,
         filter,
         span,
     }
@@ -691,15 +698,31 @@ fn parse_import_spec_from_slice(slice: &str, segs: &[String], span: ByteRange) -
 fn collect_import_specs(source: &str, module: &Module) -> Vec<ReplImportSpec> {
     let mut specs = Vec::new();
     for decl in &module.decls {
-        if let Decl::Import {
-            target: ImportTarget::ModulePath(segs),
-            ..
-        } = &decl.node
-        {
+        if let Decl::Import { target, empty, .. } = &decl.node {
             let slice = source
                 .get(decl.span.start..decl.span.end.min(source.len()))
                 .unwrap_or("");
-            specs.push(parse_import_spec_from_slice(slice, segs, decl.span));
+            match target {
+                ImportTarget::ModulePath(segs) => {
+                    let mut spec = parse_import_spec_from_slice(slice, segs, decl.span);
+                    if *empty {
+                        spec.filter = ImportItemFilter::Empty;
+                    }
+                    specs.push(spec);
+                }
+                ImportTarget::RelativePath(p) => {
+                    specs.push(ReplImportSpec {
+                        segs: Vec::new(),
+                        relative_path: Some(p.clone()),
+                        filter: if *empty {
+                            ImportItemFilter::Empty
+                        } else {
+                            ImportItemFilter::All
+                        },
+                        span: decl.span,
+                    });
+                }
+            }
         }
     }
     specs
@@ -714,7 +737,7 @@ fn resolve_repl_imports(
     let specs = collect_import_specs(source, module);
     let non_std: Vec<ReplImportSpec> = specs
         .into_iter()
-        .filter(|s| s.segs.first().is_some_and(|f| f != "std"))
+        .filter(|s| s.relative_path.is_some() || s.segs.first().is_some_and(|f| f != "std"))
         .collect();
     if non_std.is_empty() {
         return ResolvedReplImports::default();
@@ -766,16 +789,21 @@ fn resolve_repl_imports(
         manifest_info,
         active_stack: Vec::new(),
         loaded_keys: BTreeSet::new(),
+        non_empty_deps: BTreeSet::new(),
         ordered: Vec::new(),
     };
 
+    let mut direct_non_empty = BTreeSet::new();
     for spec in &non_std {
-        let Some(mod_key) = loader.load_recursive("<repl>", source, &[], spec, bag) else {
+        let Some(mod_key) = loader.load_recursive("<repl>", source, &[], spec, bag, true) else {
             continue;
         };
+        if !matches!(spec.filter, ImportItemFilter::Empty) {
+            direct_non_empty.insert(mod_key.clone());
+        }
         if let Some(entry) = loader.ordered.iter_mut().find(|m| m.module_key == mod_key) {
             match &spec.filter {
-                ImportItemFilter::Module => {}
+                ImportItemFilter::Module | ImportItemFilter::Empty => {}
                 ImportItemFilter::All => entry.import_all = true,
                 ImportItemFilter::Named(names) => {
                     let list = entry.import_named.get_or_insert_with(Vec::new);
@@ -789,6 +817,16 @@ fn resolve_repl_imports(
         }
     }
 
+    for entry in &mut loader.ordered {
+        if !direct_non_empty.contains(&entry.module_key)
+            && !loader.non_empty_deps.contains(&entry.module_key)
+        {
+            entry.aliases.clear();
+            entry.import_all = false;
+            entry.import_named = None;
+        }
+    }
+
     ResolvedReplImports {
         modules: loader.ordered,
     }
@@ -799,6 +837,7 @@ struct ReplModuleLoader {
     manifest_info: Option<(EmetManifest, PathBuf)>,
     active_stack: Vec<String>,
     loaded_keys: BTreeSet<String>,
+    non_empty_deps: BTreeSet<String>,
     ordered: Vec<LoadedReplModule>,
 }
 
@@ -986,6 +1025,122 @@ impl ReplModuleLoader {
         }
     }
 
+    fn resolve_relative_target(
+        &self,
+        caller_file: &str,
+        caller_src: &str,
+        rel_str: &str,
+        span: ByteRange,
+        bag: &mut DiagnosticBag,
+    ) -> Option<(String, Vec<String>, PathBuf)> {
+        let diag_span = Span::from_source(caller_file, caller_src, span.start, span.end);
+        if rel_str.is_empty()
+            || rel_str.contains('\0')
+            || rel_str.contains('\\')
+            || Path::new(rel_str).is_absolute()
+        {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E03006"),
+                diag_span,
+                format!("relative import `{rel_str}` escapes import root"),
+            ));
+            return None;
+        }
+
+        let Ok(canon_root) = fs::canonicalize(&self.root_dir) else {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E03006"),
+                diag_span,
+                format!("unresolved relative import `{rel_str}`"),
+            ));
+            return None;
+        };
+
+        let caller_rel_dir = if caller_file == "<repl>" {
+            PathBuf::new()
+        } else {
+            let caller_path =
+                fs::canonicalize(caller_file).unwrap_or_else(|_| PathBuf::from(caller_file));
+            caller_path
+                .strip_prefix(&canon_root)
+                .ok()
+                .or_else(|| caller_path.strip_prefix(&self.root_dir).ok())
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
+        };
+
+        let mut segs: Vec<std::ffi::OsString> = caller_rel_dir
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        for comp in Path::new(rel_str).components() {
+            match comp {
+                std::path::Component::Normal(s) => segs.push(s.to_os_string()),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if segs.pop().is_none() {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E03006"),
+                            diag_span,
+                            format!("relative import `{rel_str}` escapes import root"),
+                        ));
+                        return None;
+                    }
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03006"),
+                        diag_span,
+                        format!("relative import `{rel_str}` escapes import root"),
+                    ));
+                    return None;
+                }
+            }
+        }
+        if segs.is_empty() {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E03006"),
+                diag_span,
+                format!("invalid relative import `{rel_str}`"),
+            ));
+            return None;
+        }
+        let mut rel_from_root = PathBuf::new();
+        for s in &segs {
+            rel_from_root.push(s);
+        }
+
+        let resolved = match crate::runtime::resolve_contained_path(&canon_root, &rel_from_root) {
+            Ok(p) => p,
+            Err(reason) => {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E03006"),
+                    diag_span,
+                    format!("unresolved relative import `{rel_str}`: {reason}"),
+                ));
+                return None;
+            }
+        };
+        if !resolved.is_file() {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E03006"),
+                diag_span,
+                format!("unresolved relative import `{rel_str}`"),
+            ));
+            return None;
+        }
+        let rel_key = segs
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some((format!("rel:{rel_key}"), Vec::new(), resolved))
+    }
+
     fn load_recursive(
         &mut self,
         caller_file: &str,
@@ -993,15 +1148,20 @@ impl ReplModuleLoader {
         caller_segs: &[String],
         spec: &ReplImportSpec,
         bag: &mut DiagnosticBag,
+        from_root_level: bool,
     ) -> Option<String> {
-        let (mod_key, norm_segs, file_path) = self.resolve_target_path(
-            caller_segs,
-            &spec.segs,
-            caller_file,
-            caller_src,
-            spec.span,
-            bag,
-        )?;
+        let (mod_key, norm_segs, file_path) = if let Some(rel_str) = &spec.relative_path {
+            self.resolve_relative_target(caller_file, caller_src, rel_str, spec.span, bag)?
+        } else {
+            self.resolve_target_path(
+                caller_segs,
+                &spec.segs,
+                caller_file,
+                caller_src,
+                spec.span,
+                bag,
+            )?
+        };
 
         if let Some(pos) = self.active_stack.iter().position(|k| k == &mod_key) {
             let mut chain: Vec<String> = self.active_stack[pos..].to_vec();
@@ -1012,6 +1172,11 @@ impl ReplModuleLoader {
                 format!("cyclic module import detected: {}", chain.join(" -> ")),
             ));
             return None;
+        }
+
+        let is_non_empty = !matches!(spec.filter, ImportItemFilter::Empty);
+        if !from_root_level && is_non_empty {
+            self.non_empty_deps.insert(mod_key.clone());
         }
 
         if self.loaded_keys.contains(&mod_key) {
@@ -1036,7 +1201,7 @@ impl ReplModuleLoader {
         self.active_stack.push(mod_key.clone());
         let sub_specs = collect_import_specs(&src, &parsed);
         for sub in &sub_specs {
-            if sub.segs.first().is_some_and(|f| f == "std") {
+            if sub.relative_path.is_none() && sub.segs.first().is_some_and(|f| f == "std") {
                 if sub.segs.len() < 2 || !is_std_module(&sub.segs[1..]) {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E03006"),
@@ -1049,26 +1214,29 @@ impl ReplModuleLoader {
                 }
                 continue;
             }
-            let _ = self.load_recursive(&file_label, &src, &norm_segs, sub, bag);
+            let _ = self.load_recursive(&file_label, &src, &norm_segs, sub, bag, false);
         }
         self.active_stack.pop();
 
-        let mut aliases = vec![mod_key.clone()];
-        if let Some(last) = norm_segs.last() {
-            if !aliases.contains(last) {
-                aliases.push(last.clone());
-            }
-            let mut chars = last.chars();
-            if let Some(first_ch) = chars.next() {
-                let cap = format!("{}{}", first_ch.to_ascii_uppercase(), chars.as_str());
-                if !aliases.contains(&cap) {
-                    aliases.push(cap);
+        let mut aliases = Vec::new();
+        if spec.relative_path.is_none() {
+            aliases.push(mod_key.clone());
+            if let Some(last) = norm_segs.last() {
+                if !aliases.contains(last) {
+                    aliases.push(last.clone());
+                }
+                let mut chars = last.chars();
+                if let Some(first_ch) = chars.next() {
+                    let cap = format!("{}{}", first_ch.to_ascii_uppercase(), chars.as_str());
+                    if !aliases.contains(&cap) {
+                        aliases.push(cap);
+                    }
                 }
             }
-        }
-        let req_joined = spec.segs.join("::");
-        if !aliases.contains(&req_joined) {
-            aliases.push(req_joined);
+            let req_joined = spec.segs.join("::");
+            if !aliases.contains(&req_joined) {
+                aliases.push(req_joined);
+            }
         }
 
         self.loaded_keys.insert(mod_key.clone());

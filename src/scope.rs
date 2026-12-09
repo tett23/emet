@@ -162,6 +162,7 @@ pub struct ImportUsage {
     pub target: ImportTarget,
     pub resolved_module: Option<ModuleId>,
     pub is_prelude: bool,
+    pub is_empty: bool,
     pub qualified_refs: Vec<ByteRange>,
     pub resolved_refs: Vec<ByteRange>,
 }
@@ -450,12 +451,12 @@ impl ScopeIndex {
             .collect()
     }
 
-    /// Returns unused `import` declarations (excluding `Prelude`).
+    /// Returns unused `import` declarations (excluding `Prelude` and empty `()` imports).
     #[must_use]
     pub fn unused_imports(&self) -> Vec<&ImportUsage> {
         self.imports
             .iter()
-            .filter(|imp| !imp.is_prelude && !imp.is_used())
+            .filter(|imp| !imp.is_prelude && !imp.is_empty && !imp.is_used())
             .collect()
     }
 
@@ -555,8 +556,35 @@ pub fn resolve_module_scope_with_deps(
     external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
     declared_deps: &BTreeSet<String>,
 ) -> ScopeIndex {
+    let empty_rel = BTreeMap::new();
+    resolve_module_scope_with_deps_and_rel(
+        module_id,
+        source,
+        module,
+        external_exports,
+        declared_deps,
+        &empty_rel,
+    )
+}
+
+/// Resolves scopes with declared dependencies and resolved relative path targets.
+#[must_use]
+pub fn resolve_module_scope_with_deps_and_rel(
+    module_id: &ModuleId,
+    source: Option<&str>,
+    module: &Module,
+    external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
+    declared_deps: &BTreeSet<String>,
+    relative_targets: &BTreeMap<String, ModuleId>,
+) -> ScopeIndex {
     let mut resolver = ScopeResolver::new(module_id.clone());
-    resolver.collect_imports(source, module, external_exports, declared_deps);
+    resolver.collect_imports(
+        source,
+        module,
+        external_exports,
+        declared_deps,
+        relative_targets,
+    );
     resolver.collect_top_levels(module);
     resolver.resolve_decls(module);
     resolver.finish()
@@ -566,6 +594,7 @@ struct PreparedImport {
     import_index: usize,
     span: ByteRange,
     target_module: Option<ModuleId>,
+    is_empty: bool,
     aliases: Vec<String>,
     named_items: Option<BTreeSet<String>>,
     exports: ExportedModuleSymbols,
@@ -737,66 +766,90 @@ impl ScopeResolver {
         module: &Module,
         external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
         declared_deps: &BTreeSet<String>,
+        relative_targets: &BTreeMap<String, ModuleId>,
     ) {
         for decl in &module.decls {
-            let Decl::Import { target, .. } = &decl.node else {
+            let Decl::Import { target, empty, .. } = &decl.node else {
                 continue;
             };
+            let is_empty = *empty;
             let import_index = self.imports.len();
-            let named_items = source.and_then(|src| parse_import_named_items(src, decl.span));
+            let named_items = if is_empty {
+                None
+            } else {
+                source.and_then(|src| parse_import_named_items(src, decl.span))
+            };
 
-            let (resolved_module, is_prelude, aliases, exports, has_known_exports) = match target {
-                ImportTarget::ModulePath(segs) => {
-                    let is_prelude =
-                        segs.as_slice() == ["std", "Prelude"] || segs.as_slice() == ["Prelude"];
-                    let resolved = self.module_id.resolve_import(segs, declared_deps);
-                    let mut aliases = build_module_aliases(segs, resolved.as_ref());
+            let (resolved_module, is_prelude, aliases, exports, has_known_exports) = if is_empty {
+                let resolved = match target {
+                    ImportTarget::ModulePath(segs) => {
+                        self.module_id.resolve_import(segs, declared_deps)
+                    }
+                    ImportTarget::RelativePath(p) => relative_targets.get(p).cloned(),
+                };
+                (
+                    resolved,
+                    false,
+                    Vec::new(),
+                    ExportedModuleSymbols::default(),
+                    true,
+                )
+            } else {
+                match target {
+                    ImportTarget::ModulePath(segs) => {
+                        let is_prelude =
+                            segs.as_slice() == ["std", "Prelude"] || segs.as_slice() == ["Prelude"];
+                        let resolved = self.module_id.resolve_import(segs, declared_deps);
+                        let mut aliases = build_module_aliases(segs, resolved.as_ref());
 
-                    let (exports, has_known_exports) = if resolved
-                        .as_ref()
-                        .is_some_and(|m| m.package == PackageOrigin::Std)
-                    {
-                        if let Some(std_exp) = ExportedModuleSymbols::from_std_module(segs) {
-                            (std_exp, true)
+                        let (exports, has_known_exports) = if resolved
+                            .as_ref()
+                            .is_some_and(|m| m.package == PackageOrigin::Std)
+                        {
+                            if let Some(std_exp) = ExportedModuleSymbols::from_std_module(segs) {
+                                (std_exp, true)
+                            } else {
+                                (ExportedModuleSymbols::default(), false)
+                            }
+                        } else if let Some(ref dep_id) = resolved
+                            && let Some(ext) = external_exports.get(dep_id)
+                        {
+                            (ext.clone(), true)
                         } else {
                             (ExportedModuleSymbols::default(), false)
-                        }
-                    } else if let Some(ref dep_id) = resolved
-                        && let Some(ext) = external_exports.get(dep_id)
-                    {
-                        (ext.clone(), true)
-                    } else {
-                        (ExportedModuleSymbols::default(), false)
-                    };
+                        };
 
-                    if segs.first().is_some_and(|s| s == "std") && segs.len() >= 2 {
-                        let joined = segs[1..].join(".");
-                        let norm = normalize_module_name(&joined);
-                        if !aliases.iter().any(|a| a == norm) {
-                            aliases.push(norm.to_owned());
+                        if segs.first().is_some_and(|s| s == "std") && segs.len() >= 2 {
+                            let joined = segs[1..].join(".");
+                            let norm = normalize_module_name(&joined);
+                            if !aliases.iter().any(|a| a == norm) {
+                                aliases.push(norm.to_owned());
+                            }
                         }
-                    }
 
-                    (resolved, is_prelude, aliases, exports, has_known_exports)
-                }
-                ImportTarget::RelativePath(p) => {
-                    let stem = Path::new(p)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(p);
-                    let is_prelude = stem == "Prelude";
-                    let mut aliases = vec![stem.to_owned()];
-                    let cap = capitalize_first(stem);
-                    if cap != stem {
-                        aliases.push(cap);
+                        (resolved, is_prelude, aliases, exports, has_known_exports)
                     }
-                    (
-                        None,
-                        is_prelude,
-                        aliases,
-                        ExportedModuleSymbols::default(),
-                        false,
-                    )
+                    ImportTarget::RelativePath(p) => {
+                        let resolved = relative_targets.get(p).cloned();
+                        let (exports, has_known_exports) = if let Some(ref dep_id) = resolved
+                            && let Some(ext) = external_exports.get(dep_id)
+                        {
+                            (ext.clone(), true)
+                        } else {
+                            (ExportedModuleSymbols::default(), false)
+                        };
+                        let stem = Path::new(p)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(p);
+                        let is_prelude = stem == "Prelude";
+                        let mut aliases = vec![stem.to_owned()];
+                        let cap = capitalize_first(stem);
+                        if cap != stem {
+                            aliases.push(cap);
+                        }
+                        (resolved, is_prelude, aliases, exports, has_known_exports)
+                    }
                 }
             };
 
@@ -806,6 +859,7 @@ impl ScopeResolver {
                 target: target.clone(),
                 resolved_module: resolved_module.clone(),
                 is_prelude,
+                is_empty,
                 qualified_refs: Vec::new(),
                 resolved_refs: Vec::new(),
             });
@@ -813,6 +867,7 @@ impl ScopeResolver {
                 import_index,
                 span: decl.span,
                 target_module: resolved_module,
+                is_empty,
                 aliases,
                 named_items,
                 exports,
@@ -1825,6 +1880,9 @@ impl ScopeResolver {
     fn find_unqualified_import(&self, ns: Namespace, name: &str) -> Option<(usize, ScopeTarget)> {
         // Iterate in reverse import order (last matching import shadows earlier ones, matching TypeEnv).
         for imp in self.prepared_imports.iter().rev() {
+            if imp.is_empty {
+                continue;
+            }
             if let Some(items) = &imp.named_items
                 && !items.contains(name)
             {
@@ -1860,6 +1918,9 @@ impl ScopeResolver {
         let norm_name = normalize_module_name(norm_std);
 
         for imp in self.prepared_imports.iter().rev() {
+            if imp.is_empty {
+                continue;
+            }
             let matches_alias = imp.aliases.iter().any(|a| {
                 a == &dot_prefix
                     || a == &colon_prefix
@@ -1965,18 +2026,6 @@ fn parse_import_named_items(source: &str, span: ByteRange) -> Option<BTreeSet<St
         && let Some(rel_close) = snippet[open + 3..].find('}')
     {
         let inner = &snippet[open + 3..open + 3 + rel_close];
-        let set: BTreeSet<String> = inner
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        return Some(set);
-    }
-    if let Some(open) = snippet.find('(')
-        && let Some(rel_close) = snippet[open + 1..].find(')')
-    {
-        let inner = &snippet[open + 1..open + 1 + rel_close];
         let set: BTreeSet<String> = inner
             .split(',')
             .map(str::trim)

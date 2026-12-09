@@ -1,6 +1,6 @@
 # ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

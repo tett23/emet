@@ -17,10 +17,6 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
-### コンパイラ統合とモジュール構文
-
-- **空の取り込み構文 `import M ()` と `import "<path>" ()`（未実装）**：[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md) に基づき、空の取り込み構文、`RelativePath` 解決と非公開非推移意味論、`E03009` 重複取り込みと `E03010` 矛盾取り込み診断、`E07101` 除外、ならびに `emet fmt` と LSP の整合を実装する。
-
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

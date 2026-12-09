@@ -1214,11 +1214,14 @@ fn normalized_non_trivia_tokens(src: &str) -> Vec<FmtTokKind> {
     sorted
         .into_iter()
         .filter(|t| !t.is_trivia())
-        .map(|t| match t.kind {
+        .flat_map(|t| match t.kind {
             FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => {
-                FmtTokKind::Op("::".to_owned())
+                vec![FmtTokKind::Op("::".to_owned())]
             }
-            other => other,
+            FmtTokKind::Word(ref w) if w == "()" => {
+                vec![FmtTokKind::LParen, FmtTokKind::RParen]
+            }
+            other => vec![other],
         })
         .collect()
 }
@@ -1235,9 +1238,10 @@ fn canonicalize_module(module: &Module) -> Module {
 
 fn canonicalize_decl(decl: &Decl) -> Decl {
     match decl {
-        Decl::Import { vis, target } => Decl::Import {
+        Decl::Import { vis, target, empty } => Decl::Import {
             vis: vis.clone(),
             target: target.clone(),
+            empty: *empty,
         },
         Decl::Data {
             vis,
