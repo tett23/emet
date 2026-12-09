@@ -8,13 +8,15 @@
 //!   for declarations, constructors, and record fields (`E03002`, `E03007`, `E03008`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
 };
 use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
 const CODE_CYCLIC_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03001");
@@ -22,6 +24,8 @@ const CODE_VISIBILITY_VIOLATION: DiagnosticCode = DiagnosticCode::from_static("E
 const CODE_UNRESOLVED_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03006");
 const CODE_INVALID_VISIBILITY: DiagnosticCode = DiagnosticCode::from_static("E03007");
 const CODE_PRIVATE_IN_PUBLIC: DiagnosticCode = DiagnosticCode::from_static("E03008");
+const CODE_DUPLICATE_IMPORT: DiagnosticCode = DiagnosticCode::from_static("E03009");
+const CODE_CONFLICTING_IMPORT: DiagnosticCode = DiagnosticCode::from_static("E03010");
 
 /// Origin package of a module.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -357,12 +361,15 @@ pub enum ImportItems {
     Module,
     Named(Vec<(String, Span)>),
     All,
+    Empty,
 }
 
 /// Parsed `import` declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportDecl {
     pub path: ModulePath,
+    pub relative_path: Option<String>,
+    pub resolved_module: Option<ModuleId>,
     pub items: ImportItems,
     pub span: Span,
 }
@@ -620,6 +627,27 @@ pub struct ProjectResolution {
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
 }
 
+impl ProjectResolution {
+    /// Resolves `imp` (module path or relative file path) in `caller_mod` using pre-resolved
+    /// module IDs when available and falling back to `ModuleId` path resolution.
+    #[must_use]
+    pub fn resolve_import_target(
+        &self,
+        caller_mod: &ModuleId,
+        imp: &ImportDecl,
+        host_names: &BTreeSet<String>,
+    ) -> Option<ModuleId> {
+        if let Some(resolved) = &imp.resolved_module {
+            return Some(resolved.clone());
+        }
+        if imp.relative_path.is_some() {
+            return None;
+        }
+        let declared_deps: BTreeSet<String> = self.manifest.dependencies.keys().cloned().collect();
+        caller_mod.resolve_import_with_host(&imp.path.segments, &declared_deps, host_names)
+    }
+}
+
 impl Default for ProjectResolution {
     fn default() -> Self {
         Self {
@@ -828,6 +856,7 @@ impl<'a> ProjectLoader<'a> {
         } else {
             self.graph.topological_order()
         };
+        self.check_duplicate_and_conflicting_imports();
         self.resolve_visibilities();
         self.check_cross_module_accesses();
         self.check_private_in_public();
@@ -1039,9 +1068,20 @@ impl<'a> ProjectLoader<'a> {
                 .map(|u| (u.imports.clone(), u.accesses.clone()))
                 .unwrap_or_default();
 
-            for imp in imports {
-                match self.resolve_module_path(&origin, &mod_id, &imp.path, &imp.span) {
+            for (imp_idx, imp) in imports.into_iter().enumerate() {
+                match self.resolve_import_decl(&origin, &mod_id, &imp) {
                     Ok(target_id) => {
+                        if let Some(list) = self.module_imports.get_mut(&mod_id)
+                            && let Some(entry) = list.get_mut(imp_idx)
+                        {
+                            entry.resolved_module = Some(target_id.clone());
+                        }
+                        if let Some(pkg_mut) = self.packages.get_mut(&origin)
+                            && let Some(unit_mut) = pkg_mut.modules.get_mut(&mod_id)
+                            && let Some(entry) = unit_mut.imports.get_mut(imp_idx)
+                        {
+                            entry.resolved_module = Some(target_id.clone());
+                        }
                         self.graph
                             .add_edge(mod_id.clone(), target_id.clone(), imp.span);
                         if matches!(
@@ -1073,6 +1113,208 @@ impl<'a> ProjectLoader<'a> {
                     ) && !processed.contains(&target_id)
                     {
                         queue.push_back((target_id.package.clone(), target_id));
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_import_decl(
+        &mut self,
+        current_pkg: &PackageOrigin,
+        current_mod: &ModuleId,
+        imp: &ImportDecl,
+    ) -> Result<ModuleId, Box<Diagnostic>> {
+        if let Some(resolved) = &imp.resolved_module {
+            return Ok(resolved.clone());
+        }
+        if let Some(rel_str) = &imp.relative_path {
+            return self.resolve_relative_path(current_pkg, current_mod, rel_str, &imp.span);
+        }
+        self.resolve_module_path(current_pkg, current_mod, &imp.path, &imp.span)
+    }
+
+    fn resolve_relative_path(
+        &mut self,
+        current_pkg: &PackageOrigin,
+        current_mod: &ModuleId,
+        rel_str: &str,
+        span: &Span,
+    ) -> Result<ModuleId, Box<Diagnostic>> {
+        if rel_str.is_empty()
+            || rel_str.contains('\0')
+            || rel_str.contains('\\')
+            || Path::new(rel_str).is_absolute()
+        {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("relative import `{rel_str}` escapes package root"),
+            )));
+        }
+
+        let Some(pkg) = self.packages.get(current_pkg) else {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("unknown package for relative import `{rel_str}`"),
+            )));
+        };
+        let pkg_root = pkg.root_dir.clone();
+        let pkg_src_dir = pkg.src_dir.clone();
+        let pkg_entry = pkg.entry_file.clone();
+        let canon_root = normalize_overlay_path_with_provider(&pkg_root, self.provider);
+
+        let caller_rel_dir = self
+            .module_paths
+            .get(current_mod)
+            .and_then(|p| {
+                p.strip_prefix(&canon_root)
+                    .ok()
+                    .or_else(|| p.strip_prefix(&pkg_root).ok())
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_default();
+
+        let rel_from_root = normalize_rel_from_root(&caller_rel_dir, rel_str).ok_or_else(|| {
+            Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("relative import `{rel_str}` escapes package root"),
+            ))
+        })?;
+
+        let resolved_path = match self.provider.resolve_contained(&canon_root, &rel_from_root) {
+            Ok(p) => p,
+            Err(reason) => {
+                // Allow dirty overlay files whose parent exists inside canon_root when not a symlink escape.
+                let fallback = canon_root.join(&rel_from_root);
+                let norm_fallback = normalize_overlay_path_with_provider(&fallback, self.provider);
+                if self.overlay.contains_key(&norm_fallback) && !reason.contains("symlink") {
+                    norm_fallback
+                } else {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_UNRESOLVED_MODULE,
+                        span.clone(),
+                        format!("unresolved relative import `{rel_str}`: {reason}"),
+                    )));
+                }
+            }
+        };
+
+        if self.provider.is_dir(&resolved_path) || !self.path_available(&resolved_path) {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("unresolved relative import `{rel_str}`"),
+            )));
+        }
+
+        let norm_resolved = normalize_overlay_path_with_provider(&resolved_path, self.provider);
+        let canon_entry = pkg_entry
+            .as_ref()
+            .map(|p| normalize_overlay_path_with_provider(p, self.provider));
+        let canon_src = normalize_overlay_path_with_provider(&pkg_src_dir, self.provider);
+
+        let target_id = if canon_entry.as_ref() == Some(&norm_resolved) {
+            ModuleId::root(current_pkg.clone())
+        } else if let Some(mid) = module_id_from_file(current_pkg, &canon_src, &norm_resolved) {
+            mid
+        } else if let Some(mid) = module_id_from_file(current_pkg, &pkg_src_dir, &resolved_path) {
+            mid
+        } else {
+            let rel_display = rel_from_root
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            ModuleId::new(current_pkg.clone(), vec!["__rel".to_owned(), rel_display])
+        };
+
+        let already_loaded = self
+            .packages
+            .get(current_pkg)
+            .is_some_and(|p| p.modules.contains_key(&target_id));
+        if !already_loaded {
+            self.load_module_file(current_pkg, target_id.clone(), &resolved_path);
+        }
+        Ok(target_id)
+    }
+
+    fn check_duplicate_and_conflicting_imports(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            let Some(pkg) = self.packages.get(&origin) else {
+                continue;
+            };
+            let pkg_root = pkg.root_dir.clone();
+            let canon_root = normalize_overlay_path_with_provider(&pkg_root, self.provider);
+            let units: Vec<ModuleUnit> = pkg.modules.values().cloned().collect();
+
+            for unit in units {
+                let caller_rel_dir = self
+                    .module_paths
+                    .get(&unit.id)
+                    .and_then(|p| {
+                        p.strip_prefix(&canon_root)
+                            .ok()
+                            .or_else(|| p.strip_prefix(&pkg_root).ok())
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    })
+                    .unwrap_or_default();
+
+                let mut groups: BTreeMap<ImportTargetKey, (Vec<usize>, Vec<usize>)> =
+                    BTreeMap::new();
+                for (idx, imp) in unit.imports.iter().enumerate() {
+                    let key = if let Some(resolved) = &imp.resolved_module {
+                        ImportTargetKey::Resolved(resolved.clone())
+                    } else if let Some(rel) = &imp.relative_path {
+                        ImportTargetKey::UnresolvedRelative(normalize_unresolved_relative(
+                            &caller_rel_dir,
+                            rel,
+                        ))
+                    } else {
+                        ImportTargetKey::UnresolvedModule(imp.path.segments.join("::"))
+                    };
+                    let entry = groups.entry(key).or_default();
+                    if matches!(imp.items, ImportItems::Empty) {
+                        entry.1.push(idx);
+                    } else {
+                        entry.0.push(idx);
+                    }
+                }
+
+                for (key, (reg, emp)) in groups {
+                    for &idx in reg.iter().skip(1) {
+                        self.bag.push(Diagnostic::error(
+                            CODE_DUPLICATE_IMPORT,
+                            unit.imports[idx].span.clone(),
+                            format!("duplicate module import `{}`", key.describe()),
+                        ));
+                    }
+                    for &idx in emp.iter().skip(1) {
+                        self.bag.push(Diagnostic::error(
+                            CODE_DUPLICATE_IMPORT,
+                            unit.imports[idx].span.clone(),
+                            format!("duplicate empty module import `{}`", key.describe()),
+                        ));
+                    }
+                    if let (Some(&first_reg), Some(&first_emp)) = (reg.first(), emp.first()) {
+                        let conflict_idx = if first_reg < first_emp {
+                            first_emp
+                        } else {
+                            first_reg
+                        };
+                        self.bag.push(Diagnostic::error(
+                            CODE_CONFLICTING_IMPORT,
+                            unit.imports[conflict_idx].span.clone(),
+                            format!(
+                                "conflicting regular and empty import of `{}`",
+                                key.describe()
+                            ),
+                        ));
                     }
                 }
             }
@@ -1368,18 +1610,21 @@ impl<'a> ProjectLoader<'a> {
                 let mut imported_symbols: BTreeMap<String, ModuleId> = BTreeMap::new();
 
                 for imp in &unit.imports {
-                    let Ok(target_mod) =
-                        self.resolve_module_path(&origin, &unit.id, &imp.path, &imp.span)
-                    else {
+                    if matches!(imp.items, ImportItems::Empty) {
+                        continue;
+                    }
+                    let Ok(target_mod) = self.resolve_import_decl(&origin, &unit.id, imp) else {
                         continue;
                     };
 
-                    if let Some(alias) = imp.path.segments.last() {
+                    if imp.relative_path.is_none()
+                        && let Some(alias) = imp.path.segments.last()
+                    {
                         imported_modules.insert(alias.clone(), target_mod.clone());
                     }
 
                     match &imp.items {
-                        ImportItems::Module => {}
+                        ImportItems::Module | ImportItems::Empty => {}
                         ImportItems::All => {
                             if let Some(target_pkg) = self.packages.get(&target_mod.package) {
                                 for ((m_id, name), rdecl) in &target_pkg.resolved_decls {
@@ -1794,6 +2039,128 @@ fn is_std_module(segments: &[String]) -> bool {
     crate::stdlib::is_std_module(segments)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ImportTargetKey {
+    Resolved(ModuleId),
+    UnresolvedModule(String),
+    UnresolvedRelative(String),
+}
+
+impl ImportTargetKey {
+    fn describe(&self) -> String {
+        match self {
+            Self::Resolved(id) => id.to_string(),
+            Self::UnresolvedModule(name) | Self::UnresolvedRelative(name) => name.clone(),
+        }
+    }
+}
+
+fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathBuf> {
+    if rel_str.is_empty() || rel_str.contains('\0') || rel_str.contains('\\') {
+        return None;
+    }
+    let rel_path = Path::new(rel_str);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let mut segs: Vec<OsString> = caller_rel_dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => segs.push(s.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segs.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for s in segs {
+        out.push(s);
+    }
+    Some(out)
+}
+
+fn normalize_unresolved_relative(caller_rel_dir: &Path, rel_str: &str) -> String {
+    if let Some(norm) = normalize_rel_from_root(caller_rel_dir, rel_str) {
+        return norm
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    rel_str.trim().to_owned()
+}
+
+/// Checks a standalone parsed [`Module`] (without project `emet.toml`) for duplicate (`E03009`)
+/// and conflicting regular/empty (`E03010`) imports.
+pub(crate) fn check_duplicate_and_conflicting_imports_in_module(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+) {
+    let mut groups: BTreeMap<ImportTargetKey, (Vec<ByteRange>, Vec<ByteRange>)> = BTreeMap::new();
+    for decl in &module.decls {
+        let Decl::Import { target, empty, .. } = &decl.node else {
+            continue;
+        };
+        let key = match target {
+            ImportTarget::ModulePath(segs) => ImportTargetKey::UnresolvedModule(segs.join("::")),
+            ImportTarget::RelativePath(p) => {
+                ImportTargetKey::UnresolvedRelative(normalize_unresolved_relative(Path::new(""), p))
+            }
+        };
+        let entry = groups.entry(key).or_default();
+        if *empty {
+            entry.1.push(decl.span);
+        } else {
+            entry.0.push(decl.span);
+        }
+    }
+
+    for (key, (reg, emp)) in groups {
+        for &sp in reg.iter().skip(1) {
+            bag.push(Diagnostic::error(
+                CODE_DUPLICATE_IMPORT,
+                Span::from_source(file, source, sp.start, sp.end),
+                format!("duplicate module import `{}`", key.describe()),
+            ));
+        }
+        for &sp in emp.iter().skip(1) {
+            bag.push(Diagnostic::error(
+                CODE_DUPLICATE_IMPORT,
+                Span::from_source(file, source, sp.start, sp.end),
+                format!("duplicate empty module import `{}`", key.describe()),
+            ));
+        }
+        if let (Some(&first_reg), Some(&first_emp)) = (reg.first(), emp.first()) {
+            let conflict_sp = if first_reg.start < first_emp.start {
+                first_emp
+            } else {
+                first_reg
+            };
+            bag.push(Diagnostic::error(
+                CODE_CONFLICTING_IMPORT,
+                Span::from_source(file, source, conflict_sp.start, conflict_sp.end),
+                format!(
+                    "conflicting regular and empty import of `{}`",
+                    key.describe()
+                ),
+            ));
+        }
+    }
+}
+
 /// Lightweight parser for `.emet` `import`, `pub(...)` declarations, and cross-module accesses.
 fn parse_module_unit(
     id: ModuleId,
@@ -1802,8 +2169,26 @@ fn parse_module_unit(
     bag: &mut DiagnosticBag,
 ) -> ModuleUnit {
     let mut imports = Vec::new();
+    let mut syn_bag = DiagnosticBag::new();
+    if let Some(parsed_mod) = parse_module_recover(file_path, source, &mut syn_bag) {
+        for diag in syn_bag.resolve() {
+            if diag.code().as_str() == "E01009" && diag.message().contains("import") {
+                bag.push(diag);
+            }
+        }
+        for decl in &parsed_mod.decls {
+            if let Decl::Import { target, empty, .. } = &decl.node
+                && let Some(imp) =
+                    parse_import_decl_from_ast(file_path, source, decl.span, target, *empty, bag)
+            {
+                imports.push(imp);
+            }
+        }
+    }
+
     let mut decls = Vec::new();
     let mut accesses = Vec::new();
+    let mut import_paren_depth = 0usize;
 
     let mut offset = 0usize;
     for raw_line in source.split('\n') {
@@ -1812,6 +2197,10 @@ fn parse_module_unit(
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let code_part = strip_line_comment(line);
         let trimmed = code_part.trim();
+        if import_paren_depth > 0 {
+            import_paren_depth = update_paren_depth(import_paren_depth, code_part);
+            continue;
+        }
         if trimmed.is_empty() {
             continue;
         }
@@ -1819,9 +2208,7 @@ fn parse_module_unit(
         let trimmed_start = line_start + indent;
 
         if indent == 0 && trimmed.starts_with("import") && after_kw(trimmed, "import") {
-            if let Some(imp) = parse_import_line(file_path, source, trimmed_start, trimmed, bag) {
-                imports.push(imp);
-            }
+            import_paren_depth = update_paren_depth(0, code_part);
             continue;
         }
 
@@ -1841,6 +2228,87 @@ fn parse_module_unit(
         imports,
         decls,
         accesses,
+    }
+}
+
+fn update_paren_depth(mut depth: usize, s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn parse_import_decl_from_ast(
+    file: &str,
+    source: &str,
+    decl_span: ByteRange,
+    target: &ImportTarget,
+    empty: bool,
+    bag: &mut DiagnosticBag,
+) -> Option<ImportDecl> {
+    let span = Span::from_source(file, source, decl_span.start, decl_span.end);
+    let snippet = source.get(decl_span.start..decl_span.end).unwrap_or("");
+    match target {
+        ImportTarget::RelativePath(p) => Some(ImportDecl {
+            path: ModulePath {
+                segments: Vec::new(),
+            },
+            relative_path: Some(p.clone()),
+            resolved_module: None,
+            items: if empty {
+                ImportItems::Empty
+            } else {
+                ImportItems::All
+            },
+            span,
+        }),
+        ImportTarget::ModulePath(segs) => {
+            let path = match ModulePath::parse(&segs.join("::")) {
+                Ok(p) => p,
+                Err(msg) => {
+                    bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
+                    return None;
+                }
+            };
+            let items = if empty {
+                ImportItems::Empty
+            } else if let Some(brace_pos) = snippet.find("::{")
+                && let Some(close_pos) = snippet[brace_pos + 3..].find('}')
+            {
+                let items_raw = &snippet[brace_pos + 3..brace_pos + 3 + close_pos];
+                let items_base = decl_span.start + brace_pos + 3;
+                ImportItems::Named(parse_item_list(file, source, items_base, items_raw))
+            } else if snippet.trim_end().ends_with("::*") {
+                ImportItems::All
+            } else {
+                ImportItems::Module
+            };
+            Some(ImportDecl {
+                path,
+                relative_path: None,
+                resolved_module: None,
+                items,
+                span,
+            })
+        }
     }
 }
 
@@ -1878,91 +2346,6 @@ fn strip_line_comment(line: &str) -> &str {
         idx += 1;
     }
     line
-}
-
-fn parse_import_line(
-    file: &str,
-    source: &str,
-    line_start: usize,
-    trimmed: &str,
-    bag: &mut DiagnosticBag,
-) -> Option<ImportDecl> {
-    let rest = trimmed["import".len()..].trim_start();
-    let rest_offset = line_start + (trimmed.len() - rest.len());
-    let span = Span::from_source(file, source, line_start, line_start + trimmed.len());
-
-    // Form 1: `import foo::bar::{a, b}` or `import foo::bar::*`
-    if let Some(brace_pos) = rest.find("::{") {
-        let mod_raw = rest[..brace_pos].trim();
-        let after_brace = &rest[brace_pos + 3..];
-        let close_pos = after_brace.find('}')?;
-        let items_raw = &after_brace[..close_pos];
-        let path = match ModulePath::parse(mod_raw) {
-            Ok(p) => p,
-            Err(msg) => {
-                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
-                return None;
-            }
-        };
-        let items_base = rest_offset + brace_pos + 3;
-        let items = parse_item_list(file, source, items_base, items_raw);
-        return Some(ImportDecl {
-            path,
-            items: ImportItems::Named(items),
-            span,
-        });
-    }
-
-    if let Some(mod_raw) = rest.strip_suffix("::*") {
-        let path = match ModulePath::parse(mod_raw) {
-            Ok(p) => p,
-            Err(msg) => {
-                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
-                return None;
-            }
-        };
-        return Some(ImportDecl {
-            path,
-            items: ImportItems::All,
-            span,
-        });
-    }
-
-    // Form 2: `import foo::bar (a, b)`
-    if let Some(paren_pos) = rest.find('(') {
-        let mod_raw = rest[..paren_pos].trim();
-        let after_paren = &rest[paren_pos + 1..];
-        let close_pos = after_paren.find(')')?;
-        let items_raw = &after_paren[..close_pos];
-        let path = match ModulePath::parse(mod_raw) {
-            Ok(p) => p,
-            Err(msg) => {
-                bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
-                return None;
-            }
-        };
-        let items_base = rest_offset + paren_pos + 1;
-        let items = parse_item_list(file, source, items_base, items_raw);
-        return Some(ImportDecl {
-            path,
-            items: ImportItems::Named(items),
-            span,
-        });
-    }
-
-    // Form 3: `import foo::bar`
-    let path = match ModulePath::parse(rest) {
-        Ok(p) => p,
-        Err(msg) => {
-            bag.push(Diagnostic::error(CODE_UNRESOLVED_MODULE, span, msg));
-            return None;
-        }
-    };
-    Some(ImportDecl {
-        path,
-        items: ImportItems::Module,
-        span,
-    })
 }
 
 fn parse_item_list(file: &str, source: &str, base_offset: usize, raw: &str) -> Vec<(String, Span)> {

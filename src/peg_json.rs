@@ -677,9 +677,17 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
     match constructor.as_str() {
         "ImportDecl" => {
             let path = ast_text(fields.first().ok_or("ImportDecl missing path")?)?;
+            let empty = match fields.get(2) {
+                Some(AstValue::Text(s)) => s == "empty",
+                Some(AstValue::Node { constructor, .. }) => {
+                    constructor == "Empty" || constructor == "True"
+                }
+                _ => false,
+            };
             Ok(Decl::Import {
                 vis: convert_vis(fields.get(1)),
                 target: ImportTarget::RelativePath(path.to_owned()),
+                empty,
             })
         }
         "TypeAliasDecl" => {

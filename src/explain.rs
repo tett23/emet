@@ -460,6 +460,20 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "pub data Token = Token String\npub parse :: String -> Token",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E03009"),
+        title: "Duplicate module import",
+        cause: "The same module target is imported multiple times with the same regular or empty form in one file",
+        explanation: "Import each module target at most once per file, or merge selected names into a single `::{...}` import.",
+        example: "import package::helper::{a, b}",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E03010"),
+        title: "Conflicting regular and empty import",
+        cause: "The same module target is imported both as a regular import and as an empty `()` import in one file",
+        explanation: "Do not mix regular imports (`import M`, `import M::{...}`, `import M::*`) with empty imports (`import M ()`) for the same target in one file.",
+        example: "import package::helper ()",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E04001"),
         title: "Unhandled algebraic effect",
         cause: "Algebraic effect remains unhandled at a closed effect boundary or entry point",

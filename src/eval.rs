@@ -563,6 +563,13 @@ impl Program {
         let mut functions = BTreeMap::new();
 
         for imp_mod in imported {
+            let is_empty_only = imp_mod.aliases.is_empty()
+                && !imp_mod.import_all
+                && imp_mod.import_named.is_none()
+                && !imp_mod.export_unqualified;
+            if is_empty_only {
+                continue;
+            }
             let mut dep_sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
             let mut dep_sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
             let mut dep_pub_names = BTreeSet::new();
@@ -584,6 +591,7 @@ impl Program {
                 match &decl.node {
                     Decl::Import {
                         target: ImportTarget::ModulePath(segs),
+                        empty: false,
                         ..
                     } => {
                         if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
@@ -804,6 +812,7 @@ impl Program {
             match &decl.node {
                 Decl::Import {
                     target: ImportTarget::ModulePath(segs),
+                    empty: false,
                     ..
                 } if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 => {
                     let mod_name = segs[1..].join(".");

@@ -944,7 +944,14 @@ fn collect_module_import_bindings(
     };
 
     for imp in imports {
-        let Some(dep_id) = resolve_import_target_id(mod_id, &imp.path.segments, res) else {
+        if matches!(imp.items, ImportItems::Empty) {
+            continue;
+        }
+        let Some(dep_id) = imp
+            .resolved_module
+            .clone()
+            .or_else(|| resolve_import_target_id(mod_id, &imp.path.segments, res))
+        else {
             continue;
         };
         if matches!(dep_id.package, PackageOrigin::Std | PackageOrigin::Host) {
@@ -952,7 +959,9 @@ fn collect_module_import_bindings(
         }
         let dep_is_entry = dep_id == res.entry_module;
         let dep_id_str = dep_id.to_string();
-        if let Some(last_seg) = dep_id.segments.last() {
+        if imp.relative_path.is_none()
+            && let Some(last_seg) = dep_id.segments.last()
+        {
             qualified_aliases.insert(last_seg.clone(), dep_id_str.clone());
             let mut chars = last_seg.chars();
             if let Some(first) = chars.next() {
@@ -966,6 +975,7 @@ fn collect_module_import_bindings(
             continue;
         };
         match &imp.items {
+            ImportItems::Empty => {}
             ImportItems::Named(names) => {
                 for (sym, _) in names {
                     if pub_fns.contains(sym) {

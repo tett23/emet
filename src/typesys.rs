@@ -1186,6 +1186,9 @@ impl TypeEnv {
     }
 
     fn load_host_module(&mut self, spec: &HostModuleSpec, items: &ImportItems) {
+        if matches!(items, ImportItems::Empty) {
+            return;
+        }
         for opaque in &spec.opaque_types {
             let mut kind = Kind::Star;
             for _ in &opaque.type_params {
@@ -1246,7 +1249,7 @@ impl TypeEnv {
             let scheme = stdlib_scheme(&func.signature, self);
             mod_sigs.insert(func.name.clone(), scheme.clone());
             let expose_unqualified = match items {
-                ImportItems::Module => false,
+                ImportItems::Module | ImportItems::Empty => false,
                 ImportItems::All => true,
                 ImportItems::Named(list) => list.iter().any(|(n, _)| n == &func.name),
             };
@@ -5789,6 +5792,7 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
         for decl in &imp.module.decls {
             if let Decl::Import {
                 target: ImportTarget::ModulePath(segs),
+                empty: false,
                 ..
             } = &decl.node
             {
@@ -5837,6 +5841,9 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
 
     let mut env = TypeEnv::new(None);
     for imp in imported {
+        if imp.aliases.is_empty() && !imp.import_all && imp.import_named.is_none() {
+            continue;
+        }
         let Some((dep_env, _)) = mod_envs.get(imp.module_key) else {
             continue;
         };
@@ -5917,6 +5924,7 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
 
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
+    crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
     let _ = check_module_with_artifacts(file, source, module, bag);
 }
 
@@ -5994,7 +6002,6 @@ pub(crate) fn check_project_modules_with_provider_overlay_and_host(
         };
     };
 
-    let declared_deps: BTreeSet<String> = res.manifest.dependencies.keys().cloned().collect();
     let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
 
     for mod_id in &order {
@@ -6021,41 +6028,39 @@ pub(crate) fn check_project_modules_with_provider_overlay_and_host(
         let mut env = TypeEnv::new(Some(mod_id.clone()));
         if let Some(imports) = res.module_imports.get(mod_id) {
             for imp in imports {
+                if matches!(imp.items, ImportItems::Empty) {
+                    continue;
+                }
                 let key = imp.path.segments.join("::");
                 if let Some(hspec) = host_by_name.get(key.as_str()) {
                     env.load_host_module(hspec, &imp.items);
                 }
-            }
-        }
-        for decl in &module.decls {
-            if let Decl::Import {
-                target: ImportTarget::ModulePath(segs),
-                ..
-            } = &decl.node
-                && let Some(dep_id) =
-                    mod_id.resolve_import_with_host(segs, &declared_deps, &host_names)
-                && let (Some(dep_env), Some((_, _, dep_mod))) =
-                    (mod_envs.get(&dep_id), parsed.get(&dep_id))
-            {
-                dep_env.export_public_into(&mut env, dep_mod);
-                if let Some(last_seg) = dep_id.segments.last() {
-                    let mut pub_sigs = BTreeMap::new();
-                    for d in &dep_mod.decls {
-                        if let Decl::TypeSig { vis, name, .. } = &d.node
-                            && *vis != VisibilitySpec::Private
-                            && let Some(sc) = dep_env.top_sigs.get(name)
-                        {
-                            pub_sigs.insert(name.clone(), sc.clone());
+                if let Some(dep_id) = res.resolve_import_target(mod_id, imp, &host_names)
+                    && let (Some(dep_env), Some((_, _, dep_mod))) =
+                        (mod_envs.get(&dep_id), parsed.get(&dep_id))
+                {
+                    dep_env.export_public_into(&mut env, dep_mod);
+                    if imp.relative_path.is_none()
+                        && let Some(last_seg) = dep_id.segments.last()
+                    {
+                        let mut pub_sigs = BTreeMap::new();
+                        for d in &dep_mod.decls {
+                            if let Decl::TypeSig { vis, name, .. } = &d.node
+                                && *vis != VisibilitySpec::Private
+                                && let Some(sc) = dep_env.top_sigs.get(name)
+                            {
+                                pub_sigs.insert(name.clone(), sc.clone());
+                            }
                         }
-                    }
-                    env.qualified_sigs
-                        .entry(last_seg.clone())
-                        .or_default()
-                        .extend(pub_sigs.clone());
-                    let mut chars = last_seg.chars();
-                    if let Some(first) = chars.next() {
-                        let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
-                        env.qualified_sigs.entry(cap).or_default().extend(pub_sigs);
+                        env.qualified_sigs
+                            .entry(last_seg.clone())
+                            .or_default()
+                            .extend(pub_sigs.clone());
+                        let mut chars = last_seg.chars();
+                        if let Some(first) = chars.next() {
+                            let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                            env.qualified_sigs.entry(cap).or_default().extend(pub_sigs);
+                        }
                     }
                 }
             }
@@ -6111,6 +6116,7 @@ fn check_module_with_env_repl(
     for decl in &module.decls {
         if let Decl::Import {
             target: ImportTarget::ModulePath(segs),
+            empty,
             ..
         } = &decl.node
             && segs.first().is_some_and(|s| s == "std")
@@ -6121,7 +6127,7 @@ fn check_module_with_env_repl(
                     span_for(file, source, decl.span),
                     format!("unresolved standard library module `{}`", segs.join("::")),
                 ));
-            } else {
+            } else if !*empty {
                 env.load_std_module_imports(&segs[1..].join("."));
             }
         }

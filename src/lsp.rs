@@ -779,6 +779,12 @@ impl LspServer {
         let mut bag = doc.prefix.syntax_errors.clone();
         if !doc.prefix.prefix_source.is_empty() {
             if !doc.prefix.syntax_errors.has_errors(false) {
+                crate::module::check_duplicate_and_conflicting_imports_in_module(
+                    uri,
+                    &doc.text,
+                    &doc.prefix.module,
+                    &mut bag,
+                );
                 let artifacts =
                     check_module_with_artifacts(uri, &doc.text, &doc.prefix.module, &mut bag);
                 let mod_id = ModuleId::root(PackageOrigin::Current);
@@ -1433,7 +1439,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
     while idx < decls.len() {
         let decl = &decls[idx];
         match &decl.node {
-            Decl::Import { target, .. } => {
+            Decl::Import { target, empty, .. } => {
                 let name = match target {
                     ImportTarget::ModulePath(segs) => segs.join("::"),
                     ImportTarget::RelativePath(p) => p.clone(),
@@ -1442,7 +1448,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                 items.push(make_doc_symbol(
                     text,
                     &name,
-                    None,
+                    empty.then(|| "()".to_owned()),
                     2, // Module
                     decl.span,
                     sel,
@@ -1931,6 +1937,9 @@ fn compute_completions(
             }
         }
         for imp in &doc.scope.imports {
+            if imp.is_empty {
+                continue;
+            }
             let mod_matches = imp.display_name().eq_ignore_ascii_case(mod_qual)
                 || matches!(&imp.target, ImportTarget::ModulePath(s) if s.join("::") == mod_qual || s.last().is_some_and(|l| l.eq_ignore_ascii_case(mod_qual)));
             if mod_matches && let Some(ref target_id) = imp.resolved_module {
@@ -1980,6 +1989,9 @@ fn compute_completions(
             }
             if let Some(snap) = ws {
                 for imp in &doc.scope.imports {
+                    if imp.is_empty {
+                        continue;
+                    }
                     if let Some(ref tid) = imp.resolved_module
                         && let Some(exp) = snap.exports.get(tid)
                     {
@@ -2081,6 +2093,9 @@ fn compute_completions(
 
     // Imported modules (unqualified exports + module alias names)
     for imp in &doc.scope.imports {
+        if imp.is_empty {
+            continue;
+        }
         let alias = imp.display_name();
         if alias.starts_with(partial) {
             push_item(alias, 9, Some("module".to_owned()));
@@ -2311,6 +2326,7 @@ enum ResolvedTarget {
     },
     ImportTarget {
         target_module: Option<ModuleId>,
+        is_empty: bool,
     },
     NonRenameable,
 }
@@ -2390,9 +2406,13 @@ impl LspServer {
             }
             ResolvedTarget::ImportTarget {
                 target_module: Some(mod_id),
-                ..
+                is_empty,
             } => {
-                hover_lines.push(format!("`import {mod_id}`"));
+                if is_empty {
+                    hover_lines.push(format!("`import {mod_id} ()`"));
+                } else {
+                    hover_lines.push(format!("`import {mod_id}`"));
+                }
             }
             _ => {}
         }
@@ -2805,6 +2825,7 @@ fn resolve_symbol_at(
                 tok.span,
                 ResolvedTarget::ImportTarget {
                     target_module: imp.resolved_module.clone(),
+                    is_empty: imp.is_empty,
                 },
             ));
         }
@@ -2904,6 +2925,7 @@ fn resolve_symbol_at(
                         tok.span,
                         ResolvedTarget::ImportTarget {
                             target_module: imp.resolved_module.clone(),
+                            is_empty: imp.is_empty,
                         },
                     ));
                 }
@@ -2924,6 +2946,7 @@ fn resolve_symbol_at(
                     tok.span,
                     ResolvedTarget::ImportTarget {
                         target_module: None,
+                        is_empty: false,
                     },
                 ));
             }
@@ -3073,6 +3096,9 @@ fn find_record_field_at(
     }
     if let Some(snap) = ws {
         for imp in &scope.imports {
+            if imp.is_empty {
+                continue;
+            }
             if let Some(ref tid) = imp.resolved_module
                 && let Some(exp) = snap.exports.get(tid)
                 && exp.constructors.contains(&ctor_name)
@@ -4439,11 +4465,11 @@ fn collect_named_import_item_spans(
     out: &mut Vec<ByteRange>,
 ) {
     for imp in &scope.imports {
-        if imp.resolved_module.as_ref() != Some(target_mod) {
+        if imp.is_empty || imp.resolved_module.as_ref() != Some(target_mod) {
             continue;
         }
         let snippet = src.get(imp.span.start..imp.span.end).unwrap_or("");
-        if snippet.contains("::{") || snippet.contains('(') {
+        if snippet.contains("::{") {
             for tok in scan_lossless_tokens(snippet) {
                 if let LosslessTokKind::Word(w) = tok.kind
                     && w == sym_name
