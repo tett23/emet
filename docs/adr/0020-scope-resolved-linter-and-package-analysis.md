@@ -1,6 +1,6 @@
 # ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"空の取り込み行の E07101 除外および重複・矛盾取り込み E03009 と E03010 を追加"}]
 
 ## 文脈
 

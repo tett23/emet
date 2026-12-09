@@ -1,6 +1,6 @@
 # ADR 0019: ロスレス CST フォーマッタの完全化と構造改行およびレイアウト整合
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"空の取り込み import M () および import \"<path>\" () の空白整形を追加"}]
 
 ## 文脈
 

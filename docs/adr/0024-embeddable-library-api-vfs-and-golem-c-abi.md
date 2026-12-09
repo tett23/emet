@@ -1,6 +1,6 @@
 # ADR 0024: Golem 組み込み向けライブラリ API、仮想ファイルシステム、および C ABI 境界
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0025-mimoid-library-backend-and-mcor-v2.md"],"kind":"supplement","note":"MCOR v2 出力、embed AOT コンパイル API（LoadedProgram::compile と compile_memory_project）、および C ABI emet_compile_cbor を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0025-mimoid-library-backend-and-mcor-v2.md","docs/adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md"],"kind":"supplement","note":"MCOR v2 出力、embed AOT コンパイル API（LoadedProgram::compile と compile_memory_project）、C ABI emet_compile_cbor、Float64 ABI 写像、および link_and_compile_mcore_binaries を追加"}]
 
 ## 文脈
 

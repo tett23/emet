@@ -21,6 +21,11 @@
 
 - **`libpeghs` C ABI 統合とインプロセス解析（未実装）**：[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) に基づき、`dlopen` と任意 feature `peghs` の二経路による `libpeghs` C ABI バインディング、`LibPegHs` / `LoadedPegGrammar` API、`--libpeghs` / `LIBPEGHS` / `PEGHS_LIB_DIR` 解決、ならびに安全な `%import` 収集を実装する。
 
+### コンパイラ統合とモジュール構文
+
+- **`mimoid` 最新 PoC 追従と `MCOR` v2 拡張（未実装）**：[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md) に基づき、`tett23/mimoid` 確定 `rev` 更新、`MimoidValType::Float64` の C ABI 対応、`MCOR` v2 拡張（フラグ `0x001F`、タグ `25..=29`、`PrimOp` `14..=58`）、相互再帰 `where` の `LetRec` 降下、`--link-mcor` および `EmbedEngine::link_and_compile_mcore_binaries`、ならびに `formal/McoreIr.lean` 定理拡張を実装する（`tett23/mimoid` の `origin/main` プッシュ後に着手する）。
+- **空の取り込み構文 `import M ()` と `import "<path>" ()`（未実装）**：[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md) に基づき、空の取り込み構文、`RelativePath` 解決と非公開非推移意味論、`E03009` 重複取り込みと `E03010` 矛盾取り込み診断、`E07101` 除外、ならびに `emet fmt` と LSP の整合を実装する。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

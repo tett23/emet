@@ -1,6 +1,6 @@
 # ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md"],"kind":"supplement","note":"entry パス封じ込めと TomlParser 再帰深度上限、および仮想ファイルシステム抽象 SourceProvider を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md","docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"entry パス封じ込めと TomlParser 再帰深度上限、仮想ファイルシステム抽象 SourceProvider、ならびに空の取り込みと相対パス解決を追加"}]
 
 ## 文脈
 
