@@ -58,7 +58,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 なお、`handle ... with` の `return` 節と `Monad` の衝突回避規則は型クラス細部仕様で確定する。
   - 非採用の予約語（診断対象）：`as`, `if`, `then`, `else`, `for`, `while`, `let`（および `assume ... in` 以外の文脈における単独の `in`）。
 誤って記述された場合は専用診断として報告する。
-  - Golem 固有の `.gm` 向け公開修飾語（`inline`, `block`, `filter`, `fn`）および Golem 意味論 IR 型（`Inline.*`, `Block.*`, `Layout.Drawing`, `Host`）は、汎用言語仕様の核から除外する。
+  - `tett23/golem` 固有型（`Inline`、`Block`、`Layout`、`Drawing`、`Pdf`、`File`、`Setting`、`Inlines`、`Blocks`、`Varargs`、`Host`）および公開修飾語（`inline`、`block`、`filter`、`book`、`fn`）は汎用言語核で予約または禁止せず、一般定義および `HostModuleSpec`（[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)）からの注入を許容し、旧診断コード `E01013` は廃止コードとして欠番保持する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
 
 ### リテラルと演算子
 
@@ -94,6 +94,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **数値階層と基本型**：浮動小数点数を除いた任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、および 2 要素以上タプルを基本型とする。
 - **高階カインド（HKT）**：値型カインド `*`、型構築子カインド `* -> *`、および依存型用値種別（`Int -> * -> *` 等）を静的に検査し、`Functor f`、`Applicative f`、`Monad m`、`Foldable t`、`Traversable t` などの高階型多相を表現する。
 - **型クラスと導出**：`class`（スーパークラス制約およびメソッド型内のエフェクト行を含む）、`instance`（重複および非整合検出）、制約矢印 `=>`、`deriving`（`Eq`, `Ord`, `Show` 等）、および算術制約曖昧性解決の `default`（既定 `Rat`）を提供する。
+標準環境には 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）の定義、多相メソッド、標準インスタンス、および固定幅数値型（`Int8`, `Int16`, `Int32`, `Int64`, `Word`, `Word8`, `Word16`, `Word32`, `Word64`, `Ratio`）を登録する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
 - **GADTs、依存型、精製型、および `assume`**：コンストラクタごとに明示的な結果型を定義できる GADTs（パターンマッチ時の局所型等式精製と型不整合による到達不能判定を含む）、値パラメータ `(n :: Int)`、インデックス付きデータ型（`Vec (n :: Int) a` 等）、依存関数型、および精製型（`{k :: Int | k > 0}`）を最初から言語核に組み込む。
 型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
 
@@ -180,8 +181,9 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 
 標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
 
-- **言語側標準ライブラリ**：`Prelude`、`Eq`、`Ord`、`Show`、`Read`、`Enum`、`Bounded`、数値および制御型クラス（`Functor`, `Applicative`, `Monad`, `Foldable`, `Traversable`）、`List`、`String`、`Symbol`、`Bytes`、`Map`、`Set`、ならびにエフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net` 等）を Haskell 標準ライブラリにならって提供し、実際の利用に応じて収録範囲を調整する。
-ただし正格評価に合わせた設計とし、`Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
+- **言語側標準ライブラリ**：`Prelude`、全 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）の全 55 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
+  これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
+  また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。

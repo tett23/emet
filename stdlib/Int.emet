@@ -1,0 +1,47 @@
+pub abs :: Int -> Int
+abs x = x < 0 ? (-x) : x
+
+pub negate :: Int -> Int
+negate x = -x
+
+pub signum :: Int -> Int
+signum x | x < 0 = -1
+         | x == 0 = 0
+         | otherwise = 1
+
+pub minBound8 :: Int8
+pub maxBound8 :: Int8
+pub minBound16 :: Int16
+pub maxBound16 :: Int16
+pub minBound32 :: Int32
+pub maxBound32 :: Int32
+pub minBound64 :: Int
+pub maxBound64 :: Int
+
+pub toInt8 :: Int -> Int8
+pub toInt16 :: Int -> Int16
+pub toInt32 :: Int -> Int32
+pub toInt64 :: Int -> Int64
+
+pub fromInt8 :: Int8 -> Int
+pub fromInt16 :: Int16 -> Int
+pub fromInt32 :: Int32 -> Int
+pub fromInt64 :: Int64 -> Int
+
+pub add8 :: Int8 -> Int8 -> Int8
+pub sub8 :: Int8 -> Int8 -> Int8
+pub mul8 :: Int8 -> Int8 -> Int8
+
+pub add16 :: Int16 -> Int16 -> Int16
+pub sub16 :: Int16 -> Int16 -> Int16
+pub mul16 :: Int16 -> Int16 -> Int16
+
+pub add32 :: Int32 -> Int32 -> Int32
+pub sub32 :: Int32 -> Int32 -> Int32
+pub mul32 :: Int32 -> Int32 -> Int32
+
+pub add64 :: Int64 -> Int64 -> Int64
+pub sub64 :: Int64 -> Int64 -> Int64
+pub mul64 :: Int64 -> Int64 -> Int64
+
+pub toRat :: Int -> Rat

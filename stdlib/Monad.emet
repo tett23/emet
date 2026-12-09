@@ -1,0 +1,10 @@
+import std::Applicative
+
+pub class Applicative m => Monad m where {
+  bind :: m a -> (a -> <|e> m b) -> <|e> m b
+  seq :: m a -> m b -> m b
+}
+
+pub bindMaybe :: Maybe a -> (a -> <|e> Maybe b) -> <|e> Maybe b
+bindMaybe Nothing _ = Nothing
+bindMaybe (Just x) f = f x

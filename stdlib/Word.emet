@@ -1,0 +1,37 @@
+pub fromNat :: Nat -> Nat
+fromNat n = n
+
+pub toWord8 :: Int -> Nat
+pub toWord16 :: Int -> Nat
+pub toWord32 :: Int -> Nat
+pub toWord64 :: Int -> Nat
+
+pub minBound8 :: Word8
+pub maxBound8 :: Word8
+pub minBound16 :: Word16
+pub maxBound16 :: Word16
+pub minBound32 :: Word32
+pub maxBound32 :: Word32
+pub minBound64 :: Word64
+pub maxBound64 :: Word64
+
+pub fromWord8 :: Word8 -> Nat
+pub fromWord16 :: Word16 -> Nat
+pub fromWord32 :: Word32 -> Nat
+pub fromWord64 :: Word64 -> Nat
+
+pub add8 :: Nat -> Nat -> Nat
+pub sub8 :: Nat -> Nat -> Nat
+pub mul8 :: Nat -> Nat -> Nat
+
+pub add16 :: Nat -> Nat -> Nat
+pub sub16 :: Nat -> Nat -> Nat
+pub mul16 :: Nat -> Nat -> Nat
+
+pub add32 :: Nat -> Nat -> Nat
+pub sub32 :: Nat -> Nat -> Nat
+pub mul32 :: Nat -> Nat -> Nat
+
+pub add64 :: Int -> Int -> Int
+pub sub64 :: Int -> Int -> Int
+pub mul64 :: Int -> Int -> Int

@@ -822,20 +822,24 @@ pos x = assume (x > 0) in x
     let assume_bag = check_source("assume.emet", assume_src);
     assert!(!has_code(&assume_bag.resolve(), "E01004"));
 
-    // Excluded Golem-specific pub modifiers and IR types -> E01013.
+    // Unreserved Golem-related identifiers and types (ADR 0031 supersedes E01013 exclusion).
     let golem_src = "\
-pub inline f :: Int -> Int
-f x = x
+data Inline = Text String
+type Blocks = List Inline
+pub inline :: Int -> Int
+inline x = x
 ";
     let golem_bag = check_source("golem.emet", golem_src);
-    assert!(has_code(&golem_bag.resolve(), "E01013"));
+    let golem_diags = golem_bag.resolve();
+    assert!(!has_code(&golem_diags, "E01013"));
+    assert!(!golem_bag.has_errors(false));
 
     let golem_ir_src = "\
 g :: Inline.Inline -> Int
 g x = 0
 ";
     let golem_ir_bag = check_source("golem_ir.emet", golem_ir_src);
-    assert!(has_code(&golem_ir_bag.resolve(), "E01013"));
+    assert!(!has_code(&golem_ir_bag.resolve(), "E01013"));
 
     // Invalid `where` positions -> E01008.
     let non_last_where = "\

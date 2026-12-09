@@ -1,0 +1,9 @@
+pub effect Time {
+  unixSecs :: Unit -> Int
+  monotonicNanos :: Unit -> Int
+  sleepMs :: Int -> Unit
+}
+
+pub unixSecs :: Unit -> <Time> Int
+pub monotonicNanos :: Unit -> <Time> Int
+pub sleepMs :: Int -> <Time> Unit

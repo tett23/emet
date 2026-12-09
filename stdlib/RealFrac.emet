@@ -1,0 +1,10 @@
+import std::Real
+import std::Fractional
+
+pub class (Real a, Fractional a) => RealFrac a where {
+  properFraction :: a -> (Int, a)
+  truncate :: a -> Int
+  round :: a -> Int
+  ceiling :: a -> Int
+  floor :: a -> Int
+}

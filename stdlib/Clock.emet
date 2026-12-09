@@ -1,0 +1,5 @@
+pub effect Clock {
+  now :: Unit -> Int
+}
+
+pub now :: Unit -> <Clock> Int

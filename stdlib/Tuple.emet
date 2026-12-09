@@ -1,0 +1,14 @@
+pub fst :: (a, b) -> a
+fst (a, _) = a
+
+pub snd :: (a, b) -> b
+snd (_, b) = b
+
+pub swap :: (a, b) -> (b, a)
+swap (a, b) = (b, a)
+
+pub curry :: ((a, b) -> c) -> a -> b -> c
+curry f a b = f (a, b)
+
+pub uncurry :: (a -> b -> c) -> (a, b) -> c
+uncurry f (a, b) = f a b

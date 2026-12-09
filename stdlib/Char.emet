@@ -1,0 +1,19 @@
+pub ord :: Char -> Int
+
+pub chr :: Int -> Maybe Char
+
+pub isAlpha :: Char -> Bool
+
+pub isDigit :: Char -> Bool
+
+pub isAlphaNum :: Char -> Bool
+
+pub isSpace :: Char -> Bool
+
+pub isUpper :: Char -> Bool
+
+pub isLower :: Char -> Bool
+
+pub toUpper :: Char -> Char
+
+pub toLower :: Char -> Char

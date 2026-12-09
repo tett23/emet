@@ -1,0 +1,162 @@
+pub map :: (a -> <|e> b) -> List a -> <|e> List b
+map _ [] = []
+map f (x : xs) = f x : map f xs
+
+pub foldl' :: (b -> a -> <|e> b) -> b -> List a -> <|e> b
+foldl' _ acc [] = acc
+foldl' f acc (x : xs) = foldl' f (f acc x) xs
+
+pub foldl :: (b -> a -> <|e> b) -> b -> List a -> <|e> b
+foldl f acc xs = foldl' f acc xs
+
+pub foldr :: (a -> b -> <|e> b) -> b -> List a -> <|e> b
+foldr _ acc [] = acc
+foldr f acc (x : xs) = f x (foldr f acc xs)
+
+pub select :: (a -> <|e> Bool) -> List a -> <|e> List a
+select _ [] = []
+select p (x : xs) = p x ? (x : select p xs) : select p xs
+
+pub sort :: Ord a => List a -> List a
+
+pub sortBy :: (a -> a -> Int) -> List a -> List a
+
+pub length :: List a -> Int
+length xs = go 0 xs
+  where {
+    go n [] = n
+    go n (_ : rest) = go (n + 1) rest
+  }
+
+pub null :: List a -> Bool
+null [] = True
+null (_ : _) = False
+
+pub head :: List a -> Maybe a
+head [] = Nothing
+head (x : _) = Just x
+
+pub tail :: List a -> Maybe (List a)
+tail [] = Nothing
+tail (_ : xs) = Just xs
+
+pub last :: List a -> Maybe a
+last [] = Nothing
+last [x] = Just x
+last (_ : xs) = last xs
+
+pub init :: List a -> Maybe (List a)
+init [] = Nothing
+init [_] = Just []
+init (x : xs) = case init xs of {
+  Nothing -> Nothing
+  Just rest -> Just (x : rest)
+}
+
+pub reverse :: List a -> List a
+reverse xs = go [] xs
+  where {
+    go acc [] = acc
+    go acc (y : ys) = go (y : acc) ys
+  }
+
+pub concat :: List (List a) -> List a
+concat [] = []
+concat (xs : xss) = xs ++ concat xss
+
+pub concatMap :: (a -> <|e> List b) -> List a -> <|e> List b
+concatMap _ [] = []
+concatMap f (x : xs) = f x ++ concatMap f xs
+
+pub take :: Int -> List a -> List a
+take n _ | n <= 0 = []
+take _ [] = []
+take n (x : xs) = x : take (n - 1) xs
+
+pub drop :: Int -> List a -> List a
+drop n xs | n <= 0 = xs
+drop _ [] = []
+drop n (_ : xs) = drop (n - 1) xs
+
+pub takeWhile :: (a -> <|e> Bool) -> List a -> <|e> List a
+takeWhile _ [] = []
+takeWhile p (x : xs) = p x ? (x : takeWhile p xs) : []
+
+pub dropWhile :: (a -> <|e> Bool) -> List a -> <|e> List a
+dropWhile _ [] = []
+dropWhile p (x : xs) = p x ? dropWhile p xs : (x : xs)
+
+pub elem :: Eq a => a -> List a -> Bool
+elem _ [] = False
+elem target (x : xs) = eq target x ? True : elem target xs
+
+pub find :: (a -> <|e> Bool) -> List a -> <|e> Maybe a
+find _ [] = Nothing
+find p (x : xs) = p x ? Just x : find p xs
+
+pub zip :: List a -> List b -> List (a, b)
+zip [] _ = []
+zip _ [] = []
+zip (x : xs) (y : ys) = (x, y) : zip xs ys
+
+pub zipWith :: (a -> b -> <|e> c) -> List a -> List b -> <|e> List c
+zipWith _ [] _ = []
+zipWith _ _ [] = []
+zipWith f (x : xs) (y : ys) = f x y : zipWith f xs ys
+
+pub unzip :: List (a, b) -> (List a, List b)
+unzip [] = ([], [])
+unzip ((x, y) : rest) = case unzip rest of {
+  (xs, ys) -> (x : xs, y : ys)
+}
+
+pub any :: (a -> <|e> Bool) -> List a -> <|e> Bool
+any _ [] = False
+any p (x : xs) = p x ? True : any p xs
+
+pub all :: (a -> <|e> Bool) -> List a -> <|e> Bool
+all _ [] = True
+all p (x : xs) = p x ? all p xs : False
+
+pub sum :: List Int -> Int
+sum xs = foldl' addStep 0 xs
+  where {
+    addStep a b = a + b
+  }
+
+pub product :: List Int -> Int
+product xs = foldl' mulStep 1 xs
+  where {
+    mulStep a b = a * b
+  }
+
+pub and :: List Bool -> Bool
+and [] = True
+and (x : xs) = x && and xs
+
+pub or :: List Bool -> Bool
+or [] = False
+or (x : xs) = x || or xs
+
+pub nub :: Eq a => List a -> List a
+nub [] = []
+nub (x : xs) = x : nub (selectDifferent x xs)
+  where {
+    selectDifferent _ [] = []
+    selectDifferent v (y : ys) = eq v y ? selectDifferent v ys : (y : selectDifferent v ys)
+  }
+
+pub intersperse :: a -> List a -> List a
+intersperse _ [] = []
+intersperse _ [x] = [x]
+intersperse sep (x : xs) = x : sep : intersperse sep xs
+
+pub intercalate :: List a -> List (List a) -> List a
+intercalate sep xss = concat (intersperse sep xss)
+
+pub replicate :: Int -> a -> List a
+replicate n _ | n <= 0 = []
+replicate n x = x : replicate (n - 1) x
+
+pub append :: List a -> List a -> List a
+append xs ys = xs ++ ys

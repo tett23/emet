@@ -1,0 +1,7 @@
+pub describe :: String -> List TestTree -> TestTree
+pub it :: String -> (Unit -> <Fail, Rand, Trace> Unit) -> TestTree
+pub itHost :: String -> (Unit -> <Fail, Rand, Trace, File, Dir, Path, Env, Time, Clock, Console, Net, Process, Exit, Timeout> Unit) -> TestTree
+pub before :: (Unit -> <Fail, Rand, Trace> a) -> (a -> TestTree) -> TestTree
+pub around :: ((a -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit) -> (a -> <Fail, Rand, Trace> Unit) -> TestTree
+pub shouldBe :: Eq a => Show a => a -> a -> <Fail> Unit
+pub shouldNotBe :: Eq a => Show a => a -> a -> <Fail> Unit

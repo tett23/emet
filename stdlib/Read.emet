@@ -1,0 +1,6 @@
+pub class Read a where {
+  read :: String -> Maybe a
+}
+
+pub readInt :: String -> Maybe Int
+readInt s = read s

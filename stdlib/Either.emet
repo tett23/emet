@@ -1,0 +1,31 @@
+pub data Either a b = Left a | Right b
+
+pub either :: (a -> c) -> (b -> c) -> Either a b -> c
+either fl _ (Left x) = fl x
+either _ fr (Right y) = fr y
+
+pub isLeft :: Either a b -> Bool
+isLeft (Left _) = True
+isLeft (Right _) = False
+
+pub isRight :: Either a b -> Bool
+isRight (Right _) = True
+isRight (Left _) = False
+
+pub fromLeft :: a -> Either a b -> a
+fromLeft _ (Left x) = x
+fromLeft def (Right _) = def
+
+pub fromRight :: b -> Either a b -> b
+fromRight def (Left _) = def
+fromRight _ (Right y) = y
+
+pub lefts :: List (Either a b) -> List a
+lefts [] = []
+lefts (Left x : xs) = x : lefts xs
+lefts (Right _ : xs) = lefts xs
+
+pub rights :: List (Either a b) -> List b
+rights [] = []
+rights (Left _ : xs) = rights xs
+rights (Right y : xs) = y : rights xs

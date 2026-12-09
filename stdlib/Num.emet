@@ -1,0 +1,5 @@
+pub class Num a where {
+  abs :: a -> a
+  negate :: a -> a
+  signum :: a -> a
+}

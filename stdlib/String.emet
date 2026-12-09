@@ -1,0 +1,44 @@
+pub length :: String -> Int
+
+pub null :: String -> Bool
+
+pub concat :: List String -> String
+
+pub intercalate :: String -> List String -> String
+
+pub split :: String -> String -> List String
+
+pub lines :: String -> List String
+
+pub unlines :: List String -> String
+
+pub words :: String -> List String
+
+pub unwords :: List String -> String
+
+pub trim :: String -> String
+
+pub toUpper :: String -> String
+
+pub toLower :: String -> String
+
+pub startsWith :: String -> String -> Bool
+
+pub endsWith :: String -> String -> Bool
+
+pub contains :: String -> String -> Bool
+
+pub replace :: String -> String -> String -> String
+
+pub chars :: String -> List Char
+
+pub fromChars :: List Char -> String
+
+pub take :: Int -> String -> String
+
+pub drop :: Int -> String -> String
+
+pub reverse :: String -> String
+
+pub append :: String -> String -> String
+append a b = a ++ b

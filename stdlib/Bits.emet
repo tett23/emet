@@ -1,0 +1,27 @@
+pub bitAnd :: Int -> Int -> Int
+
+pub bitOr :: Int -> Int -> Int
+
+pub bitXor :: Int -> Int -> Int
+
+pub bitNot :: Int -> Int
+
+pub shiftL :: Int -> Int -> Int
+
+pub shiftR :: Int -> Int -> Int
+
+pub popCount :: Int -> Int
+
+pub testBit :: Int -> Int -> Bool
+
+pub setBit :: Int -> Int -> Int
+
+pub clearBit :: Int -> Int -> Int
+
+pub complementBit :: Int -> Int -> Int
+
+pub bitSize :: Int -> Int
+
+pub rotateL :: Int -> Int -> Int
+
+pub rotateR :: Int -> Int -> Int

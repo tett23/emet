@@ -1,6 +1,6 @@
 # ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

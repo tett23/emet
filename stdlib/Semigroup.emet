@@ -1,0 +1,3 @@
+pub class Semigroup a where {
+  append :: a -> a -> a
+}

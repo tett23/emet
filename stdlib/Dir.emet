@@ -1,0 +1,11 @@
+pub effect Dir {
+  listDir :: String -> List String
+  createDir :: String -> Unit
+  currentDir :: Unit -> String
+  removeDir :: String -> Unit
+}
+
+pub listDir :: String -> <Dir> List String
+pub createDir :: String -> <Dir> Unit
+pub currentDir :: Unit -> <Dir> String
+pub removeDir :: String -> <Dir> Unit

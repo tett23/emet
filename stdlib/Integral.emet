@@ -1,0 +1,14 @@
+import std::Real
+import std::Enum
+
+pub class (Real a, Enum a) => Integral a where {
+  quot :: a -> a -> a
+  rem :: a -> a -> a
+  div :: a -> a -> a
+  mod :: a -> a -> a
+  toInteger :: a -> Int
+}
+
+pub gcd :: Integral a => a -> a -> a
+
+pub lcm :: Integral a => a -> a -> a

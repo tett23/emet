@@ -1,0 +1,14 @@
+pub data NonEmpty a = NonEmpty a (List a)
+
+pub fromList :: List a -> Maybe (NonEmpty a)
+fromList [] = Nothing
+fromList (x : xs) = Just (NonEmpty x xs)
+
+pub toList :: NonEmpty a -> List a
+toList (NonEmpty x xs) = x : xs
+
+pub head :: NonEmpty a -> a
+head (NonEmpty x _) = x
+
+pub tail :: NonEmpty a -> List a
+tail (NonEmpty _ xs) = xs

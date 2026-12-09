@@ -1,0 +1,6 @@
+import std::Num
+
+pub class Num a => Fractional a where {
+  recip :: a -> a
+  fromRational :: Rat -> a
+}
