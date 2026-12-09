@@ -1,6 +1,6 @@
 # ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0026-peg-hs-rc10-libpeghs-integration.md"],"kind":"supplement","note":"peg-hs rc10 の libpeghs C ABI 統合およびインプロセス解析経路を追加"}]
 
 ## 文脈
 
