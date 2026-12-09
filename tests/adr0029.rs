@@ -322,6 +322,18 @@ fn adr0029_i1_all_fuzz_targets_survive_empty_boundary_and_max_len_inputs() {
     assert!(parse_json(&minimized_crash).is_err());
     assert!(parse_json("\"\\é").is_err());
     assert!(parse_json("\"\\u\u{fffd}").is_err());
+
+    // Regression (CI manifest_toml fuzz crash `Ilxc//9g//9cdQcR////MA==`):
+    // invalid multi-byte unicode/escape in TOML strings must return Err without panicking.
+    let toml_crash = String::from_utf8_lossy(&[
+        34, 92, 92, 255, 255, 96, 255, 255, 92, 117, 7, 17, 255, 255, 255, 48,
+    ])
+    .into_owned();
+    assert!(parse_toml("emet.toml", &toml_crash).is_err());
+    assert!(parse_toml("emet.toml", "k = \"\\u\u{fffd}0\"").is_err());
+    assert!(parse_toml("emet.toml", "k = \"\\U\u{fffd}0\"").is_err());
+    assert!(parse_toml("emet.toml", "k = [\"\\u\u{fffd}0\", 1]").is_err());
+    assert!(parse_toml("emet.toml", "k = [\"\\\u{fffd}\", 1]").is_err());
 }
 
 #[test]
