@@ -23,7 +23,7 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 
 - [Formal verification models and traceability boundaries](docs/research/formal-verification-models.md) (in Japanese)
 
-CST and AST JSON decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7, alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
+CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
 ## Overview
@@ -45,7 +45,7 @@ Key characteristics inherited from the initial Emet specification include:
 
 The `emet` command follows a Rust-toolchain-style subcommand layout with project configuration in `emet.toml`, providing the following subcommands (see [the CLI specification proposal](docs/research/cli-specification-proposal.md)):
 
-- `emet build`: compiles `.emet` sources via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries) or an optional external driver (`--mimoid` / `--emetc`).
+- `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries) or an optional external driver (`--mimoid` / `--emetc`).
 - `emet test`: runs standard library, golden, property, and `-- >>>` doc tests in parallel using a binary timing cache for load splitting, with `emet test timings` to inspect timings in human-readable or JSON formats.
 - `emet repl`: starts an interactive evaluation session.
 - `emet lint`: runs static lint checks.
@@ -56,7 +56,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 
 ## Embedding Library & C ABI
 
-`emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `Value::HostOpaque`, spread limits, and pure IDE queries) and a CBOR-based C ABI (`emet_call_cbor`, `emet_compile_cbor`, `emet_ide_query_cbor`) for host runtimes.
+`emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `Value::HostOpaque`, spread limits, and pure IDE queries) and a CBOR-based C ABI (`emet_call_cbor`, `emet_compile_cbor`, `emet_ide_query_cbor`) for host runtimes.
 
 ## Development
 

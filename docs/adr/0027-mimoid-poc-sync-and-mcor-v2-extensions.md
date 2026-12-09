@@ -1,6 +1,6 @@
 # ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

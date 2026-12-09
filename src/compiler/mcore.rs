@@ -166,6 +166,14 @@ pub struct CoreHandler {
     pub body: CoreExpr,
 }
 
+/// One recursive binding inside [`CoreExpr::LetRec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRecBinding {
+    pub name: String,
+    pub cycle_mode: CycleMode,
+    pub value: CoreExpr,
+}
+
 /// `mCore` expression AST (ANF + Join/Jump + TailApp + Purity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreExpr {
@@ -182,6 +190,10 @@ pub enum CoreExpr {
         name: String,
         cycle_mode: CycleMode,
         value: Box<CoreExpr>,
+        body: Box<CoreExpr>,
+    },
+    LetRec {
+        bindings: Vec<CoreRecBinding>,
         body: Box<CoreExpr>,
     },
     Force(Box<CoreExpr>),
@@ -267,6 +279,9 @@ impl CoreExpr {
                 ..
             } => purity.join(value.purity()).join(body.purity()),
             Self::LetThunk { value, body, .. } => value.purity().join(body.purity()),
+            Self::LetRec { bindings, body } => bindings
+                .iter()
+                .fold(body.purity(), |acc, b| acc.join(b.value.purity())),
             Self::Force(inner) => Purity::PartialPure.join(inner.purity()),
             Self::Join { body, cont, .. } => body.purity().join(cont.purity()),
             Self::Jump { args, .. } => args
@@ -343,6 +358,9 @@ impl CoreExpr {
             Self::Let { value, body, .. }
             | Self::LetThunk { value, body, .. }
             | Self::Assume { cond: value, body } => 1 + value.size() + body.size(),
+            Self::LetRec { bindings, body } => {
+                1 + bindings.iter().map(|b| b.value.size()).sum::<usize>() + body.size()
+            }
             Self::Join { body, cont, .. } => 1 + body.size() + cont.size(),
             Self::Jump { args, .. }
             | Self::Prim { args, .. }
@@ -1466,13 +1484,34 @@ fn lower_function(
         }
     }
 
-    for (wname, wval) in where_thunks.into_iter().rev() {
-        body = CoreExpr::LetThunk {
-            name: wname,
-            cycle_mode: CycleMode::StrictCycleError,
-            value: Box::new(wval),
+    let has_forward_or_mutual_where = where_thunks.len() >= 2
+        && where_thunks.iter().enumerate().any(|(i, (_, val))| {
+            where_thunks[i + 1..]
+                .iter()
+                .any(|(later_name, _)| expr_mentions_var(val, later_name))
+        });
+    if has_forward_or_mutual_where {
+        let bindings = where_thunks
+            .into_iter()
+            .map(|(wname, wval)| CoreRecBinding {
+                name: wname,
+                cycle_mode: CycleMode::StrictCycleError,
+                value: wval,
+            })
+            .collect();
+        body = CoreExpr::LetRec {
+            bindings,
             body: Box::new(body),
         };
+    } else {
+        for (wname, wval) in where_thunks.into_iter().rev() {
+            body = CoreExpr::LetThunk {
+                name: wname,
+                cycle_mode: CycleMode::StrictCycleError,
+                value: Box::new(wval),
+                body: Box::new(body),
+            };
+        }
     }
 
     let purity = body.purity();
@@ -2630,6 +2669,34 @@ fn optimize_expr(
                 c1 || c2,
             )
         }
+        CoreExpr::LetRec { bindings, body } => {
+            let mut sub_thunks = active_thunks.clone();
+            for rb in &bindings {
+                sub_thunks.insert(rb.name.clone());
+            }
+            let mut changed = false;
+            let new_bindings = bindings
+                .into_iter()
+                .map(|rb| {
+                    let (v, c) = optimize_expr(rb.value, &sub_thunks, stats);
+                    changed |= c;
+                    CoreRecBinding {
+                        name: rb.name,
+                        cycle_mode: rb.cycle_mode,
+                        value: v,
+                    }
+                })
+                .collect();
+            let (b, c_body) = optimize_expr(*body, &sub_thunks, stats);
+            changed |= c_body;
+            (
+                CoreExpr::LetRec {
+                    bindings: new_bindings,
+                    body: Box::new(b),
+                },
+                changed,
+            )
+        }
         CoreExpr::Join {
             name,
             params,
@@ -2765,6 +2832,14 @@ fn expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
         } => {
             expr_mentions_var(value, target) || (name != target && expr_mentions_var(body, target))
         }
+        CoreExpr::LetRec { bindings, body } => {
+            let bound_here = bindings.iter().any(|rb| rb.name == target);
+            !bound_here
+                && (expr_mentions_var(body, target)
+                    || bindings
+                        .iter()
+                        .any(|rb| expr_mentions_var(&rb.value, target)))
+        }
         CoreExpr::Join {
             params, body, cont, ..
         } => {
@@ -2837,6 +2912,13 @@ fn count_tail_calls(expr: &CoreExpr) -> usize {
         | CoreExpr::LetThunk { value, body, .. }
         | CoreExpr::Assume { cond: value, body } => {
             count_tail_calls(value) + count_tail_calls(body)
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            bindings
+                .iter()
+                .map(|rb| count_tail_calls(&rb.value))
+                .sum::<usize>()
+                + count_tail_calls(body)
         }
         CoreExpr::Join { body, cont, .. } => count_tail_calls(body) + count_tail_calls(cont),
         CoreExpr::If {
@@ -2924,6 +3006,15 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
         } => {
             let _ = writeln!(out, "{pad}LetThunk {name} ({cycle_mode:?}) =");
             dump_expr(out, value, indent + 2);
+            let _ = writeln!(out, "{pad}in");
+            dump_expr(out, body, indent + 2);
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let _ = writeln!(out, "{pad}LetRec ({} bindings) =", bindings.len());
+            for rb in bindings {
+                let _ = writeln!(out, "{pad}  {} ({:?}) =", rb.name, rb.cycle_mode);
+                dump_expr(out, &rb.value, indent + 4);
+            }
             let _ = writeln!(out, "{pad}in");
             dump_expr(out, body, indent + 2);
         }

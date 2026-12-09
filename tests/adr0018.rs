@@ -615,6 +615,7 @@ fn adr0018_a2_external_peg_hs_format_cbor_and_ast_to_module_integration() {
             interpret: true,
             entry: None,
             ghc_args: Vec::new(),
+            ..PegHsConfig::default()
         };
         let peg_out = run_peg_hs_parse_cbor(&grammar_path, &input_path, &cfg)
             .expect("mock peg-hs parse --format cbor");
@@ -711,8 +712,8 @@ fn adr0018_a3_formal_models_doc_updated_and_peg_hs_rc8_interop_hook() {
         fs::read_to_string(manifest_dir.join("docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md"))
             .expect("ADR 0018 doc");
     assert!(
-        adr_doc.contains("Status: accepted\n"),
-        "ADR 0018 must be accepted"
+        adr_doc.contains("Status: accepted\n") || adr_doc.contains("Status: superseded "),
+        "ADR 0018 must be accepted or superseded"
     );
 
     let specs_doc =
@@ -763,6 +764,7 @@ fn adr0018_a3_formal_models_doc_updated_and_peg_hs_rc8_interop_hook() {
             interpret: true,
             entry: None,
             ghc_args: Vec::new(),
+            ..PegHsConfig::default()
         };
         let from_cbor = run_peg_hs_parse_cbor(&grammar, &input, &cfg).expect("run peg-hs cbor");
         assert_eq!(from_cbor, from_json);

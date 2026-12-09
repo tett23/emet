@@ -23,7 +23,7 @@ README.ja.md はその日本語訳である。
 
 - [形式検証対象モデルの境界と実装対応](docs/research/formal-verification-models.md)
 
-CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON デコーダに加え、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
+CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
 また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
 ## 概要
@@ -45,7 +45,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
-- `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースをビルドする。
+- `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
 - `emet test`：標準テスト、ゴールデンテスト、プロパティテスト、および `-- >>>` ドキュメントテストをバイナリ実行履歴最適化付きのマルチスレッドで実行し、`emet test timings` で人間可読形式および JSON 形式で確認できる。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
@@ -56,7 +56,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 ## 組み込みライブラリと C ABI
 
-`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`）を提供する。
+`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`）を提供する。
 
 ## 開発
 

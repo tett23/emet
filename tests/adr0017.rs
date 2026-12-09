@@ -51,10 +51,28 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
             collect_handlers(value, out);
             collect_handlers(body, out);
         }
-        FrontendExpr::Force(e) | FrontendExpr::Resume(e) | FrontendExpr::Assume { body: e, .. } => {
+        FrontendExpr::LetRec { bindings, body } => {
+            for rb in bindings {
+                collect_handlers(&rb.value, out);
+            }
+            collect_handlers(body, out);
+        }
+        FrontendExpr::Force(e)
+        | FrontendExpr::Resume(e)
+        | FrontendExpr::Throw(e)
+        | FrontendExpr::Assume { body: e, .. } => {
             collect_handlers(e, out);
         }
-        FrontendExpr::Join { body, cont, .. } => {
+        FrontendExpr::Join { body, cont, .. }
+        | FrontendExpr::While {
+            cond: body,
+            body: cont,
+        }
+        | FrontendExpr::TryCatch {
+            body,
+            handler: cont,
+            ..
+        } => {
             collect_handlers(body, out);
             collect_handlers(cont, out);
         }
@@ -111,6 +129,7 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
         | FrontendExpr::StrLit(_)
         | FrontendExpr::HostOpaqueLit { .. }
         | FrontendExpr::BigIntLit { .. }
+        | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
         | FrontendExpr::Erased => {}
     }
@@ -122,10 +141,23 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
             expr_has_closure(value) || expr_has_closure(body)
         }
-        FrontendExpr::Force(e) | FrontendExpr::Resume(e) | FrontendExpr::Assume { body: e, .. } => {
-            expr_has_closure(e)
+        FrontendExpr::LetRec { bindings, body } => {
+            bindings.iter().any(|rb| expr_has_closure(&rb.value)) || expr_has_closure(body)
         }
-        FrontendExpr::Join { body, cont, .. } => expr_has_closure(body) || expr_has_closure(cont),
+        FrontendExpr::Force(e)
+        | FrontendExpr::Resume(e)
+        | FrontendExpr::Throw(e)
+        | FrontendExpr::Assume { body: e, .. } => expr_has_closure(e),
+        FrontendExpr::Join { body, cont, .. }
+        | FrontendExpr::While {
+            cond: body,
+            body: cont,
+        }
+        | FrontendExpr::TryCatch {
+            body,
+            handler: cont,
+            ..
+        } => expr_has_closure(body) || expr_has_closure(cont),
         FrontendExpr::Jump { args, .. }
         | FrontendExpr::Prim { args, .. }
         | FrontendExpr::App { args, .. }
@@ -164,6 +196,7 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         | FrontendExpr::StrLit(_)
         | FrontendExpr::HostOpaqueLit { .. }
         | FrontendExpr::BigIntLit { .. }
+        | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
         | FrontendExpr::Erased => false,
     }

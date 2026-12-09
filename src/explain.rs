@@ -293,9 +293,9 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E01014"),
-        title: "Invalid peg-hs CBOR payload or external parser invocation",
-        cause: "Input CBOR fails RFC 8949 subset validation, exceeds nesting depth, violates peg-hs rc8 schema, or peg-hs --format cbor fails",
-        explanation: "Provide a valid RFC 8949 preferred-serialization CBOR item (major types 0, 1, 3, 4, 5, and simple values false/true/null, depth <= 256) with top-level `{ cst, ast, errors }` matching the peg-hs rc8 schema, and ensure `peg-hs` is reachable via `--peg-hs`, `PEG_HS`, or `PATH`.",
+        title: "Invalid peg-hs CBOR payload or parser invocation",
+        cause: "Input CBOR fails RFC 8949 subset validation, exceeds nesting depth, violates peg-hs rc8 schema, or libpeghs C ABI / peg-hs --format cbor fails",
+        explanation: "Provide a valid RFC 8949 preferred-serialization CBOR item (major types 0, 1, 3, 4, 5, and simple values false/true/null, depth <= 256) with top-level `{ cst, ast, errors }` matching the peg-hs rc8 schema. For in-process parsing via `libpeghs` C ABI, pass `--libpeghs` or set `LIBPEGHS` / `PEGHS_LIB_DIR` (or install into standard library search paths) and supply valid grammar and UTF-8 input; for external CLI parsing, ensure `peg-hs` is reachable via `--peg-hs`, `PEG_HS`, or `PATH`.",
         example: "peg-hs parse --format cbor Main.emet",
     },
     DiagnosticEntry {
@@ -687,7 +687,7 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E09004"),
         title: "Invalid or unsupported mcore-ir binary header",
         cause: "Input bytes have a truncated header, non-MCOR magic (such as legacy JSON), unsupported schema version, or invalid flags",
-        explanation: "`mcore-ir` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1` (with flags `0`) or version `2` (with known flags `0x0003`). Legacy JSON payloads are rejected.",
+        explanation: "`mcore-ir` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1` (with flags `0`) or version `2` (with known flags `0x001F`). Legacy JSON payloads are rejected.",
         example: "emet build Main.emet --emit mcore-ir -o Main.mcore",
     },
     DiagnosticEntry {
@@ -701,8 +701,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E09006"),
         title: "Invalid string index or IR tag in mcore-ir binary",
         cause: "MCOR binary references an out-of-bounds string table index or unknown enum/expression tag",
-        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be valid for the header `schema_version` (v1: 0..=22, v2: 0..=24).",
-        example: "Verify the producer emits valid `mcore-ir v1/v2` (`FrontendExpr` tags 0..=22 for v1, 0..=24 for v2, `PrimOp` tags 0..=13).",
+        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be valid for the header `schema_version` (v1: 0..=22, v2: 0..=29).",
+        example: "Verify the producer emits valid `mcore-ir v1/v2` (`FrontendExpr` tags 0..=22 for v1, 0..=29 for v2, `PrimOp` tags 0..=13 for v1, 0..=58 for v2).",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09007"),

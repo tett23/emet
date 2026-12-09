@@ -327,6 +327,11 @@ fn lower_tail(
             sub_env.insert(name.clone(), slot);
             lower_tail(b, body, &sub_env)
         }
+        CoreExpr::LetRec { .. } => Err(DiagnosticBag::new().with(Diagnostic::error(
+            DiagnosticCode::from_static("E09009"),
+            Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
+            "mutually recursive `LetRec` is not supported by the built-in mSSA VM; use AOT compilation via `mimoid`",
+        ))),
         CoreExpr::Join {
             name,
             params,
@@ -527,6 +532,11 @@ fn lower_val(
             sub_env.insert(name.clone(), slot);
             lower_val(b, body, &sub_env)
         }
+        CoreExpr::LetRec { .. } => Err(DiagnosticBag::new().with(Diagnostic::error(
+            DiagnosticCode::from_static("E09009"),
+            Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
+            "mutually recursive `LetRec` is not supported by the built-in mSSA VM; use AOT compilation via `mimoid`",
+        ))),
         CoreExpr::Join {
             name,
             params,

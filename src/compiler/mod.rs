@@ -54,6 +54,7 @@ Options:
       --emetc <PATH>     Override compiler driver binary path
       --emetc-mcore-ir   Pass MCOR binary via stdin when invoking --emetc
       --mimoid <PATH>    Override built-in mimoid crate with external mimoid binary (or MIMOID env var)
+      --link-mcor <PATH> Statically link additional .mcor binary module(s) before compilation (repeatable)
       --dump-mcore       Print mCore IR to stderr
       --dump-mssa        Print mSSA IR to stderr
       --stats            Print optimization statistics to stderr
@@ -226,25 +227,35 @@ fn validate_target_emit(target: TargetTriple, emit: EmitKind) -> Result<(), Diag
     Ok(())
 }
 
+pub(crate) fn map_mimoid_error(err: mimoid::CompileError) -> DiagnosticBag {
+    let code = match err.kind {
+        mimoid::CompileErrorKind::Unsupported => CODE_UNSUPPORTED_BUILTIN_TARGET,
+        mimoid::CompileErrorKind::UnhandledEffect => DiagnosticCode::from_static("E04001"),
+        mimoid::CompileErrorKind::Decode => DiagnosticCode::from_static("E09005"),
+        mimoid::CompileErrorKind::Validation
+        | mimoid::CompileErrorKind::Lowering
+        | mimoid::CompileErrorKind::Backend => DiagnosticCode::from_static("E09008"),
+    };
+    DiagnosticBag::new().with(Diagnostic::error(
+        code,
+        Span::new("<mimoid>", 1, 1, ByteRange::new(0, 0)),
+        err.message,
+    ))
+}
+
 pub(crate) fn compile_mcore_bytes_with_mimoid(
     mcor_bytes: &[u8],
     opts: &mimoid::CompileOptions,
 ) -> Result<mimoid::CompileOutput, DiagnosticBag> {
-    mimoid::compile_mcore_binary(mcor_bytes, opts).map_err(|err| {
-        let code = match err.kind {
-            mimoid::CompileErrorKind::Unsupported => CODE_UNSUPPORTED_BUILTIN_TARGET,
-            mimoid::CompileErrorKind::UnhandledEffect => DiagnosticCode::from_static("E04001"),
-            mimoid::CompileErrorKind::Decode => DiagnosticCode::from_static("E09005"),
-            mimoid::CompileErrorKind::Validation
-            | mimoid::CompileErrorKind::Lowering
-            | mimoid::CompileErrorKind::Backend => DiagnosticCode::from_static("E09008"),
-        };
-        DiagnosticBag::new().with(Diagnostic::error(
-            code,
-            Span::new("<mimoid>", 1, 1, ByteRange::new(0, 0)),
-            err.message,
-        ))
-    })
+    mimoid::compile_mcore_binary(mcor_bytes, opts).map_err(map_mimoid_error)
+}
+
+/// Statically links multiple `MCOR` binary modules and compiles them via `mimoid`.
+pub fn link_mcore_binaries_with_mimoid(
+    binaries: &[&[u8]],
+    opts: &mimoid::CompileOptions,
+) -> Result<mimoid::CompileOutput, DiagnosticBag> {
+    mimoid::compile_mcore_binaries(binaries, opts).map_err(map_mimoid_error)
 }
 
 fn mimoid_options_from_build_config(cfg: &BuildConfig) -> mimoid::CompileOptions {
@@ -273,6 +284,7 @@ pub struct BuildConfig {
     pub emetc_path: Option<PathBuf>,
     pub emetc_mcore_ir: bool,
     pub mimoid_path: Option<PathBuf>,
+    pub link_mcors: Vec<PathBuf>,
     pub dump_mcore: bool,
     pub dump_mssa: bool,
     pub stats: bool,
@@ -291,6 +303,7 @@ impl Default for BuildConfig {
             emetc_path: None,
             emetc_mcore_ir: false,
             mimoid_path: None,
+            link_mcors: Vec::new(),
             dump_mcore: false,
             dump_mssa: false,
             stats: false,
@@ -498,6 +511,15 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
+                "--link-mcor" => {
+                    let Some(val) = args.get(idx + 1) else {
+                        let _ = writeln!(stderr, "error: `--link-mcor` requires a path");
+                        return 2;
+                    };
+                    cfg.link_mcors.push(PathBuf::from(val));
+                    idx += 2;
+                    continue;
+                }
                 "--dump-mcore" => {
                     cfg.dump_mcore = true;
                     idx += 1;
@@ -544,17 +566,39 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         idx += 1;
     }
 
-    let (resolved_input, project_root) = match resolve_build_input(input_path.as_deref()) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            let _ = writeln!(stderr, "error: {msg}");
-            return 2;
+    let only_link_mcors =
+        input_path.is_none() && !cfg.link_mcors.is_empty() && resolve_build_input(None).is_err();
+
+    let (resolved_input, project_root) = if only_link_mcors {
+        (cfg.link_mcors[0].clone(), None)
+    } else {
+        match resolve_build_input(input_path.as_deref()) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = writeln!(stderr, "error: {msg}");
+                return 2;
+            }
         }
     };
 
     let default_ext = cfg.target.default_extension_for(cfg.emit);
     let write_stdout = output_path.as_deref() == Some(Path::new("-"));
     let resolved_output = output_path.unwrap_or_else(|| resolved_input.with_extension(default_ext));
+
+    let mut extra_mcor_bytes: Vec<Vec<u8>> = Vec::with_capacity(cfg.link_mcors.len());
+    for mcor_path in &cfg.link_mcors {
+        match fs::read(mcor_path) {
+            Ok(bytes) => extra_mcor_bytes.push(bytes),
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "error: failed to read `{}`: {err}",
+                    mcor_path.display()
+                );
+                return 2;
+            }
+        }
+    }
 
     // Resolve optional external compiler driver override (`--mimoid` / `MIMOID` or `--emetc` / `EMETC`).
     let mut mimoid_driver: Option<PathBuf> = None;
@@ -598,22 +642,45 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 2;
     }
 
-    let ir_art = if let Some(root) = &project_root {
+    let ir_art = if only_link_mcors {
+        None
+    } else if let Some(root) = &project_root {
         match build_package_mcore_ir(root, &cfg, stderr) {
-            Ok(a) => a,
+            Ok(a) => Some(a),
             Err(code) => return code,
         }
     } else {
         match build_single_file_mcore_ir(&resolved_input, &cfg, stderr) {
-            Ok(a) => a,
+            Ok(a) => Some(a),
             Err(code) => return code,
         }
     };
 
+    let mut all_mcor_slices: Vec<&[u8]> = Vec::new();
+    if let Some(ref art) = ir_art {
+        all_mcor_slices.push(art.binary.as_slice());
+    }
+    for bytes in &extra_mcor_bytes {
+        all_mcor_slices.push(bytes.as_slice());
+    }
+
     if let Some(driver) = mimoid_driver {
+        let driver_input = if extra_mcor_bytes.is_empty() {
+            ir_art.as_ref().expect("ir_art present").binary.clone()
+        } else {
+            match mimoid::link_mcore_binaries(&all_mcor_slices).map_err(map_mimoid_error) {
+                Ok(merged) => merged,
+                Err(err_bag) => {
+                    let sm = SourceMap::new();
+                    let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                    let _ = stderr.write_all(rendered.as_bytes());
+                    return 1;
+                }
+            }
+        };
         return invoke_mimoid_mcore_ir(
             &driver,
-            &ir_art.binary,
+            &driver_input,
             &resolved_output,
             &cfg,
             stdout,
@@ -622,44 +689,59 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     }
 
     if cfg.emit == EmitKind::McoreIr {
-        let ssa_opt = if cfg.dump_mssa {
-            let sm = SourceMap::new();
-            match lower_mcore_to_mssa(&ir_art.core) {
-                Ok(s) => Some(s),
-                Err(err_bag) => {
-                    let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-                    let _ = stderr.write_all(rendered.as_bytes());
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-
-        if cfg.dump_mcore {
-            let _ = stderr.write_all(mcore::dump_mcore(&ir_art.core).as_bytes());
-        }
-        if cfg.dump_mssa
-            && let Some(ssa) = &ssa_opt
+        if let Some(ref art) = ir_art
+            && extra_mcor_bytes.is_empty()
         {
-            let _ = stderr.write_all(mssa::dump_mssa(ssa).as_bytes());
+            let ssa_opt = if cfg.dump_mssa {
+                let sm = SourceMap::new();
+                match lower_mcore_to_mssa(&art.core) {
+                    Ok(s) => Some(s),
+                    Err(err_bag) => {
+                        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                        let _ = stderr.write_all(rendered.as_bytes());
+                        return 1;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if cfg.dump_mcore {
+                let _ = stderr.write_all(mcore::dump_mcore(&art.core).as_bytes());
+            }
+            if cfg.dump_mssa
+                && let Some(ssa) = &ssa_opt
+            {
+                let _ = stderr.write_all(mssa::dump_mssa(ssa).as_bytes());
+            }
+            if cfg.stats {
+                let _ = stderr.write_all(format_stats(&art.stats).as_bytes());
+            }
+            return write_build_output(&resolved_output, write_stdout, &art.binary, stdout, stderr);
         }
-        if cfg.stats {
-            let _ = stderr.write_all(format_stats(&ir_art.stats).as_bytes());
-        }
-        return write_build_output(
-            &resolved_output,
-            write_stdout,
-            &ir_art.binary,
-            stdout,
-            stderr,
-        );
+
+        let merged = match mimoid::link_mcore_binaries(&all_mcor_slices).map_err(map_mimoid_error) {
+            Ok(bytes) => bytes,
+            Err(err_bag) => {
+                let sm = SourceMap::new();
+                let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+                let _ = stderr.write_all(rendered.as_bytes());
+                return 1;
+            }
+        };
+        return write_build_output(&resolved_output, write_stdout, &merged, stdout, stderr);
     }
 
-    let mimoid_out = match compile_mcore_bytes_with_mimoid(
-        &ir_art.binary,
-        &mimoid_options_from_build_config(&cfg),
-    ) {
+    let mimoid_res = if extra_mcor_bytes.is_empty() {
+        compile_mcore_bytes_with_mimoid(
+            &ir_art.as_ref().expect("ir_art present").binary,
+            &mimoid_options_from_build_config(&cfg),
+        )
+    } else {
+        link_mcore_binaries_with_mimoid(&all_mcor_slices, &mimoid_options_from_build_config(&cfg))
+    };
+
+    let mimoid_out = match mimoid_res {
         Ok(out) => out,
         Err(err_bag) => {
             let sm = SourceMap::new();

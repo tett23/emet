@@ -7,8 +7,10 @@
   - `HandlerKind` / `classify_handler_clause` (`HandlerKind`, `classifyHandlerClause`,
     `handlerKind_exhaustive`, `handlerKind_unique`)
   - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding including
-    `Closure`, `CallClosure`, `Perform`, `Handle`, `Resume`, `HostOpaqueLit` (23), and
-    `BigIntLit` (24) (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`, `validBigIntWords`)
+    `Closure`, `CallClosure`, `Perform`, `Handle`, `Resume`, `HostOpaqueLit` (23),
+    `BigIntLit` (24), `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28),
+    and `TryCatch` (29) (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`,
+    `validValTypeTag`, `validPrimOpTag`, `validBigIntWords`)
 -/
 
 namespace Emet.McoreIr
@@ -155,7 +157,7 @@ theorem uleb128_roundtrip (n : Nat) (tail : List Nat) (hBound : n < 2 ^ 64) :
 /-- Maximum expression nesting depth matching `MCORE_MAX_EXPR_DEPTH` in `src/compiler/mcore_ir.rs`. -/
 def maxExprDepth : Nat := 4096
 
-/-- Core expression shape modeling leaf, unary, binary, ternary, and effect/closure nodes. -/
+/-- Core expression shape modeling leaf, unary, binary, ternary, effect/closure, and `LetRec` nodes. -/
 inductive ExprNode where
   | leaf (tag : Nat)
   | unary (tag : Nat) (inner : ExprNode)
@@ -164,36 +166,86 @@ inductive ExprNode where
   | performNode (arg : ExprNode)
   | handleNode (body handler ret : ExprNode)
   | closureNode (capture : ExprNode)
-  deriving DecidableEq, Repr
+  | letRecNode (bindings : List ExprNode) (body : ExprNode)
+  deriving Repr
 
-/-- Nesting depth of a decoded `ExprNode`. -/
-def ExprNode.depth : ExprNode → Nat
-  | .leaf _ => 1
-  | .unary _ inner => 1 + inner.depth
-  | .binary _ lhs rhs => 1 + max lhs.depth rhs.depth
-  | .ternary _ a b c => 1 + max a.depth (max b.depth c.depth)
-  | .performNode arg => 1 + arg.depth
-  | .handleNode body handler ret => 1 + max body.depth (max handler.depth ret.depth)
-  | .closureNode capture => 1 + capture.depth
+mutual
+  /-- Nesting depth of a decoded `ExprNode`. -/
+  def ExprNode.depth : ExprNode → Nat
+    | .leaf _ => 1
+    | .unary _ inner => 1 + inner.depth
+    | .binary _ lhs rhs => 1 + max lhs.depth rhs.depth
+    | .ternary _ a b c => 1 + max a.depth (max b.depth c.depth)
+    | .performNode arg => 1 + arg.depth
+    | .handleNode body handler ret => 1 + max body.depth (max handler.depth ret.depth)
+    | .closureNode capture => 1 + capture.depth
+    | .letRecNode bindings body => 1 + max (ExprNode.listDepth bindings) body.depth
+
+  /-- Maximum nesting depth across a list of sibling `ExprNode` bindings. -/
+  def ExprNode.listDepth : List ExprNode → Nat
+    | [] => 0
+    | x :: xs => max x.depth (ExprNode.listDepth xs)
+end
+
+/-- Helper decoding a fixed number of expression subtrees using `f`. -/
+def decodeExprListAux (f : List Nat → Option (ExprNode × List Nat)) :
+    Nat → List Nat → Option (List ExprNode × List Nat)
+  | 0, tokens => some ([], tokens)
+  | count + 1, tokens =>
+      match f tokens with
+      | none => none
+      | some (head, rem1) =>
+          match decodeExprListAux f count rem1 with
+          | none => none
+          | some (tail, rem2) => some (head :: tail, rem2)
+
+theorem decodeExprListAux_depth_le (f : List Nat → Option (ExprNode × List Nat)) (k : Nat)
+    (hf : ∀ ts x rem, f ts = some (x, rem) → x.depth ≤ k)
+    (count : Nat) (tokens : List Nat) (xs : List ExprNode) (rem : List Nat)
+    (h : decodeExprListAux f count tokens = some (xs, rem)) :
+    ExprNode.listDepth xs ≤ k := by
+  induction count generalizing tokens xs rem with
+  | zero =>
+      simp only [decodeExprListAux, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, _⟩
+      simp [ExprNode.listDepth]
+  | succ c ih =>
+      unfold decodeExprListAux at h
+      cases h1 : f tokens with
+      | none => simp [h1] at h
+      | some res1 =>
+          rcases res1 with ⟨hd, r1⟩
+          simp only [h1] at h
+          cases h2 : decodeExprListAux f c r1 with
+          | none => simp [h2] at h
+          | some res2 =>
+              rcases res2 with ⟨tl, r2⟩
+              simp only [h2, Option.some.injEq, Prod.mk.injEq] at h
+              rcases h with ⟨rfl, _⟩
+              have hhd := hf tokens hd r1 h1
+              have htl := ih r1 tl r2 h2
+              simp only [ExprNode.listDepth]
+              omega
 
 /--
   Fuel-bounded expression decoder matching the iterative stack decoder's depth bound:
   each recursion decrements remaining depth `fuel` by 1 (`fuel + 1 → fuel`), and `fuel = 0`
   immediately rejects with `none`, guaranteeing termination on arbitrary byte streams.
-  Covers tags `0..=24` including `Closure` (17), `CallClosure` (18), `Perform` (19),
-  `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23), and `BigIntLit` (24).
+  Covers tags `0..=29` including `Closure` (17), `CallClosure` (18), `Perform` (19),
+  `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23), `BigIntLit` (24),
+  `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28), and `TryCatch` (29).
 -/
 def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | 0, _ => none
   | _, [] => none
   | fuel + 1, tag :: rest =>
-      if tag ≤ 5 ∨ tag = 23 ∨ tag = 24 then
+      if tag ≤ 5 ∨ tag = 23 ∨ tag = 24 ∨ tag = 26 then
         some (.leaf tag, rest)
-      else if tag = 8 ∨ tag = 21 ∨ tag = 22 then
+      else if tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (inner, rem) => some (.unary tag inner, rem)
-      else if tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 then
+      else if tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (lhs, rem1) =>
@@ -228,6 +280,16 @@ def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
                 match decodeExprFuel fuel rem2 with
                 | none => none
                 | some (r, rem3) => some (.handleNode body h r, rem3)
+      else if tag = 25 then
+        match rest with
+        | [] => none
+        | count :: rem0 =>
+            match decodeExprListAux (decodeExprFuel fuel) count rem0 with
+            | none => none
+            | some (bindings, rem1) =>
+                match decodeExprFuel fuel rem1 with
+                | none => none
+                | some (body, rem2) => some (.letRecNode bindings body, rem2)
       else
         none
 
@@ -248,13 +310,13 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
       | nil => simp [decodeExprFuel] at h
       | cons tag rest =>
           unfold decodeExprFuel at h
-          by_cases hleaf : tag ≤ 5 ∨ tag = 23 ∨ tag = 24
+          by_cases hleaf : tag ≤ 5 ∨ tag = 23 ∨ tag = 24 ∨ tag = 26
           · simp only [hleaf, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
             rcases h with ⟨rfl, _⟩
             simp [ExprNode.depth]
             omega
           · simp only [hleaf, ↓reduceIte] at h
-            by_cases hunary : tag = 8 ∨ tag = 21 ∨ tag = 22
+            by_cases hunary : tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28
             · simp only [hunary, ↓reduceIte] at h
               cases h1 : decodeExprFuel k rest with
               | none => simp [h1] at h
@@ -266,7 +328,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                   simp only [ExprNode.depth]
                   omega
             · simp only [hunary, ↓reduceIte] at h
-              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18
+              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29
               · simp only [hbin, ↓reduceIte] at h
                 cases h1 : decodeExprFuel k rest with
                 | none => simp [h1] at h
@@ -355,7 +417,29 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                                     have hd3 := ih r2 rt r3 h3
                                     simp only [ExprNode.depth]
                                     omega
-                      · simp [hhan] at h
+                      · simp only [hhan, ↓reduceIte] at h
+                        by_cases hletrec : tag = 25
+                        · simp only [hletrec, ↓reduceIte] at h
+                          cases rest with
+                          | nil => simp at h
+                          | cons count rem0 =>
+                              cases h1 : decodeExprListAux (decodeExprFuel k) count rem0 with
+                              | none => simp [h1] at h
+                              | some res1 =>
+                                  rcases res1 with ⟨bindings, r1⟩
+                                  simp only [h1] at h
+                                  cases h2 : decodeExprFuel k r1 with
+                                  | none => simp [h2] at h
+                                  | some res2 =>
+                                      rcases res2 with ⟨body, r2⟩
+                                      simp only [h2, Option.some.injEq, Prod.mk.injEq] at h
+                                      rcases h with ⟨rfl, _⟩
+                                      have hd1 := decodeExprListAux_depth_le (decodeExprFuel k) k
+                                        (fun ts x r hx => ih ts x r hx) count rem0 bindings r1 h1
+                                      have hd2 := ih r1 body r2 h2
+                                      simp only [ExprNode.depth]
+                                      omega
+                        · simp [hletrec] at h
 
 /-- Under initial budget `maxExprDepth = 4096`, decoding terminates and bounds depth by `4096`. -/
 theorem mcoreIr_depth_4096_bounded (tokens : List Nat) (node : ExprNode) (rem : List Nat)
@@ -445,14 +529,14 @@ theorem handlerKind_unique (e : ClauseExpr) :
   cases mentionsResume e <;> cases isTailResumptive e <;> simp
 
 -- ============================================================================
--- 5. MCOR v2 Header Flags, 64-Word BigInt Bound, and v2 Leaf Tags (ADR 0025)
+-- 5. MCOR v2 Header Flags, Tags, 64-Word BigInt Bound, and v2 Extensions (ADR 0025, ADR 0027)
 -- ============================================================================
 
 /-- Maximum 64-bit limbs allowed in `FrontendExpr::BigIntLit` (`src/compiler/mcore_ir.rs::MAX_EXACT_INT_WORDS`). -/
 def maxExactIntWords : Nat := 64
 
-/-- Known v2 flag mask (`HAS_HOST_EFFECTS = 0x1 | HAS_BIGINT_LITS = 0x2 = 3`). -/
-def v2KnownFlagsMask : Nat := 3
+/-- Known v2 flag mask (`0x001F = 31`). -/
+def v2KnownFlagsMask : Nat := 31
 
 /-- Models `parse_frontend_core_binary` header `(schema_version, flags)` validation. -/
 def validHeaderFlags (ver flags : Nat) : Bool :=
@@ -465,12 +549,12 @@ theorem v1_flags_must_be_zero (flags : Nat) :
   exact h
 
 theorem v2_flags_within_known_mask (flags : Nat) :
-    validHeaderFlags 2 flags = true → flags ≤ 3 := by
+    validHeaderFlags 2 flags = true → flags ≤ 31 := by
   intro h
   simp [validHeaderFlags, v2KnownFlagsMask] at h
   exact h
 
-theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 3 < flags) :
+theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 31 < flags) :
     validHeaderFlags 2 flags = false := by
   simp [validHeaderFlags, v2KnownFlagsMask]
   omega
@@ -480,6 +564,50 @@ theorem unsupported_schema_version_rejected (ver flags : Nat) (hne1 : ver ≠ 1)
   have hv1 : (ver == 1) = false := beq_false_of_ne hne1
   have hv2 : (ver == 2) = false := beq_false_of_ne hne2
   simp [validHeaderFlags, hv1, hv2]
+
+/-- Models `decode_val_type` tag validation (`v1`: `0..=3`, `v2`: `0..=5`). -/
+def validValTypeTag (ver tag : Nat) : Bool :=
+  (ver == 1 && tag ≤ 3) || (ver == 2 && tag ≤ 5)
+
+theorem v1_valTypeTag_bounded (tag : Nat) (h : validValTypeTag 1 tag = true) : tag ≤ 3 := by
+  simp [validValTypeTag] at h
+  exact h
+
+theorem v2_valTypeTag_bounded (tag : Nat) (h : validValTypeTag 2 tag = true) : tag ≤ 5 := by
+  simp [validValTypeTag] at h
+  exact h
+
+theorem invalid_v1_valTypeTag_rejected (tag : Nat) (h : 3 < tag) :
+    validValTypeTag 1 tag = false := by
+  simp [validValTypeTag]
+  omega
+
+theorem invalid_v2_valTypeTag_rejected (tag : Nat) (h : 5 < tag) :
+    validValTypeTag 2 tag = false := by
+  simp [validValTypeTag]
+  omega
+
+/-- Models `decode_prim_op` tag validation (`v1`: `0..=13`, `v2`: `0..=58`). -/
+def validPrimOpTag (ver tag : Nat) : Bool :=
+  (ver == 1 && tag ≤ 13) || (ver == 2 && tag ≤ 58)
+
+theorem v1_primOpTag_bounded (tag : Nat) (h : validPrimOpTag 1 tag = true) : tag ≤ 13 := by
+  simp [validPrimOpTag] at h
+  exact h
+
+theorem v2_primOpTag_bounded (tag : Nat) (h : validPrimOpTag 2 tag = true) : tag ≤ 58 := by
+  simp [validPrimOpTag] at h
+  exact h
+
+theorem invalid_v1_primOpTag_rejected (tag : Nat) (h : 13 < tag) :
+    validPrimOpTag 1 tag = false := by
+  simp [validPrimOpTag]
+  omega
+
+theorem invalid_v2_primOpTag_rejected (tag : Nat) (h : 58 < tag) :
+    validPrimOpTag 2 tag = false := by
+  simp [validPrimOpTag]
+  omega
 
 /-- Models `BigIntLit` limb count bound `words.len() ≤ MAX_EXACT_INT_WORDS`. -/
 def validBigIntWords (wlen : Nat) : Bool :=
@@ -495,11 +623,11 @@ theorem bigIntWords_overflow_rejected (wlen : Nat) (h : 65 ≤ wlen) :
   simp [validBigIntWords, maxExactIntWords]
   omega
 
-/-- v2 tags `23` (`HostOpaqueLit`) and `24` (`BigIntLit`) decode as leaves when `fuel > 0`. -/
+/-- v2 tags `23` (`HostOpaqueLit`), `24` (`BigIntLit`), and `26` (`FloatLit`) decode as leaves when `fuel > 0`. -/
 theorem mcoreIrV2_leaf_tags_depth_one (fuel tag : Nat) (rest : List Nat)
-    (hleaf : tag = 23 ∨ tag = 24) :
+    (hleaf : tag = 23 ∨ tag = 24 ∨ tag = 26) :
     decodeExprFuel (fuel + 1) (tag :: rest) = some (.leaf tag, rest) := by
   unfold decodeExprFuel
-  rcases hleaf with rfl | rfl <;> simp
+  rcases hleaf with rfl | rfl | rfl <;> simp
 
 end Emet.McoreIr
