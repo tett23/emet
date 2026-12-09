@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::compiler::mcore_ir::compile_source_to_mcore_ir;
 use crate::compiler::{
     BuildConfig as IrBuildConfig, TargetTriple, compile_mcore_bytes_with_mimoid,
-    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider,
+    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider, map_mimoid_error,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{
@@ -466,6 +466,39 @@ impl EmbedEngine {
             ..IrBuildConfig::default()
         };
         compile_source_to_mcore_ir(file, source, &cfg)
+    }
+
+    /// Statically links multiple in-memory `MCOR` binary modules and AOT-compiles
+    /// them into the selected target artifact with an embedded [`AbiManifest`].
+    pub fn link_and_compile_mcore_binaries(
+        &self,
+        binaries: &[&[u8]],
+        opts: &EmbedCompileOptions,
+    ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
+        let linked_mcor = mimoid::link_mcore_binaries(binaries).map_err(map_mimoid_error)?;
+        let mimoid_opts = mimoid::CompileOptions {
+            tail_call_mode: if opts.tail_call {
+                mimoid::TailCallMode::ReturnCall
+            } else {
+                mimoid::TailCallMode::PlainCall
+            },
+            optimize: opts.optimize,
+            target: opts.target.to_mimoid(),
+            emit: opts.emit.to_mimoid(),
+            limits: opts.limits,
+            host_import_module: opts.host_import_module.clone(),
+            host_dispatch: opts.host_dispatch,
+            symbol_prefix: opts.symbol_prefix.clone(),
+            emit_ir_dumps: false,
+        };
+        let out = compile_mcore_bytes_with_mimoid(&linked_mcor, &mimoid_opts)?;
+        Ok(CompiledProgramArtifact {
+            target: opts.target,
+            artifact: out.artifact,
+            wasm: out.wasm,
+            mcore_ir: linked_mcor,
+            abi: out.abi,
+        })
     }
 }
 

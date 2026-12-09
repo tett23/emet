@@ -1179,6 +1179,7 @@ fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
         MimoidValType::SmallInt => "small_int",
         MimoidValType::Unknown => "unknown",
         MimoidValType::HostOpaque => "host_opaque",
+        MimoidValType::Float64 => "float64",
     }
 }
 
@@ -1302,5 +1303,31 @@ fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
         s.clone()
     } else {
         "unknown panic".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mimoid_val_type_str_maps_float64() {
+        assert_eq!(mimoid_val_type_str(MimoidValType::Float64), "float64");
+        let abi = AbiManifest {
+            exports: vec![mimoid::AbiFuncSig {
+                name: "f64_id".to_owned(),
+                params: vec![MimoidValType::Float64],
+                ret: MimoidValType::Float64,
+            }],
+            ctors: Vec::new(),
+            host_effects: Vec::new(),
+            host_opaque_types: Vec::new(),
+        };
+        let json = abi_manifest_to_json(&abi);
+        let exports = json.get("exports").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(
+            exports[0].get("ret").and_then(JsonValue::as_str),
+            Some("float64")
+        );
     }
 }

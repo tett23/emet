@@ -673,7 +673,7 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E09004"),
         title: "Invalid or unsupported mcore-ir binary header",
         cause: "Input bytes have a truncated header, non-MCOR magic (such as legacy JSON), unsupported schema version, or invalid flags",
-        explanation: "`mcore-ir` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1` (with flags `0`) or version `2` (with known flags `0x0003`). Legacy JSON payloads are rejected.",
+        explanation: "`mcore-ir` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1` (with flags `0`) or version `2` (with known flags `0x001F`). Legacy JSON payloads are rejected.",
         example: "emet build Main.emet --emit mcore-ir -o Main.mcore",
     },
     DiagnosticEntry {
@@ -687,8 +687,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E09006"),
         title: "Invalid string index or IR tag in mcore-ir binary",
         cause: "MCOR binary references an out-of-bounds string table index or unknown enum/expression tag",
-        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be valid for the header `schema_version` (v1: 0..=22, v2: 0..=24).",
-        example: "Verify the producer emits valid `mcore-ir v1/v2` (`FrontendExpr` tags 0..=22 for v1, 0..=24 for v2, `PrimOp` tags 0..=13).",
+        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be valid for the header `schema_version` (v1: 0..=22, v2: 0..=29).",
+        example: "Verify the producer emits valid `mcore-ir v1/v2` (`FrontendExpr` tags 0..=22 for v1, 0..=29 for v2, `PrimOp` tags 0..=13 for v1, 0..=58 for v2).",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09007"),
