@@ -1,6 +1,6 @@
 # ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
