@@ -1,10 +1,9 @@
-//! Compiler pipeline (`mCore` -> `mSSA` -> WebAssembly + deterministic VM)
-//! and `emet build` CLI driver (ADR 0006).
+//! Compiler pipeline (`mCore` -> `mcore-ir` -> `mimoid`, plus `mSSA` VM)
+//! and `emet build` CLI driver (ADR 0006, ADR 0016, ADR 0017, ADR 0023, ADR 0025).
 
 pub mod mcore;
 pub mod mcore_ir;
 pub mod mssa;
-pub mod wasm;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -18,6 +17,7 @@ use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
     format_diagnostics,
 };
+use crate::embed::HostModuleSpec;
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, Value};
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::module::{
@@ -28,30 +28,32 @@ use crate::typesys::check_project_with_provider;
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
-    CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput, dump_mcore,
-    lower_module_to_mcore, lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
+    CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput, lower_module_to_mcore,
+    lower_module_to_mcore_with_meta, lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
 };
-use mcore_ir::{McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered};
-use mssa::{SsaProgram, dump_mssa, exec_ssa_program, lower_mcore_to_mssa};
-use wasm::{TailCallMode, WasmFlavor, emit_wasm};
+use mcore_ir::{
+    McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered,
+    emit_mcore_ir_from_lowered_with_host, lower_core_to_mcore_ir_with_constraints,
+};
+use mssa::{SsaProgram, exec_ssa_program, lower_mcore_to_mssa};
 
 pub const BUILD_HELP: &str = "\
-Build Emet sources to WebAssembly, mcore-ir v1 (MCOR), or target artifacts
+Build Emet sources to WebAssembly, native binaries, mcore-ir (MCOR), or library artifacts
 
 Usage:
   emet build [<INPUT.emet>] [OPTIONS]
 
 Options:
   -o <OUTPUT>            Write compiled output to <OUTPUT> (use `-` for stdout)
-      --emit <KIND>      Output artifact kind: auto, wasm, or mcore-ir (default: auto)
+      --emit <KIND>      Output artifact kind: auto, wasm, mcore-ir, exe, obj, staticlib, or sharedlib (default: auto)
       --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)
       --release          Enable optimizations (default)
       --no-opt           Disable mCore optimizations
       --no-tail-call     Disable WebAssembly return_call tail-call emission
       --wasm-compiler    Use WASI compiler mode when delegating to emetc
       --emetc <PATH>     Override compiler driver binary path
-      --emetc-mcore-ir   Pass MCOR v1 binary via stdin when invoking --emetc
-      --mimoid <PATH>    Compile via mimoid backend using MCOR v1 binary (or MIMOID env var)
+      --emetc-mcore-ir   Pass MCOR binary via stdin when invoking --emetc
+      --mimoid <PATH>    Override built-in mimoid crate with external mimoid binary (or MIMOID env var)
       --dump-mcore       Print mCore IR to stderr
       --dump-mssa        Print mSSA IR to stderr
       --stats            Print optimization statistics to stderr
@@ -66,18 +68,37 @@ pub enum EmitKind {
     Auto,
     Wasm,
     McoreIr,
+    Exe,
+    Obj,
+    StaticLib,
+    SharedLib,
 }
 
 impl EmitKind {
-    /// Parses an `--emit` flag value (`auto`, `wasm`, or `mcore-ir`).
+    /// Parses an `--emit` flag value (`auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, `sharedlib`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "auto" => Ok(Self::Auto),
             "wasm" => Ok(Self::Wasm),
             "mcore-ir" => Ok(Self::McoreIr),
+            "exe" => Ok(Self::Exe),
+            "obj" => Ok(Self::Obj),
+            "staticlib" | "static-lib" | "static_lib" => Ok(Self::StaticLib),
+            "sharedlib" | "shared-lib" | "shared_lib" => Ok(Self::SharedLib),
             other => Err(format!(
-                "unsupported emit kind `{other}` (expected auto, wasm, or mcore-ir)"
+                "unsupported emit kind `{other}` (expected auto, wasm, mcore-ir, exe, obj, staticlib, or sharedlib)"
             )),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_mimoid(self) -> mimoid::EmitKind {
+        match self {
+            Self::Auto | Self::Wasm | Self::McoreIr => mimoid::EmitKind::Auto,
+            Self::Exe => mimoid::EmitKind::Exe,
+            Self::Obj => mimoid::EmitKind::Obj,
+            Self::StaticLib => mimoid::EmitKind::StaticLib,
+            Self::SharedLib => mimoid::EmitKind::SharedLib,
         }
     }
 }
@@ -124,13 +145,24 @@ impl TargetTriple {
     }
 
     #[must_use]
-    pub const fn wasm_flavor(self) -> WasmFlavor {
+    pub const fn to_mimoid(self) -> mimoid::TargetTriple {
         match self {
-            Self::Wasm32UnknownUnknown => WasmFlavor::UnknownUnknown,
-            Self::Wasm32WasiP1 => WasmFlavor::WasiP1,
-            Self::Wasm32WasiP2 => WasmFlavor::ComponentCore,
-            _ => WasmFlavor::UnknownUnknown,
+            Self::Wasm32UnknownUnknown => mimoid::TargetTriple::Wasm32UnknownUnknown,
+            Self::Wasm32WasiP1 => mimoid::TargetTriple::Wasm32Wasip1,
+            Self::Wasm32WasiP2 => mimoid::TargetTriple::Wasm32Wasip2,
+            Self::Aarch64AppleDarwin => mimoid::TargetTriple::Aarch64AppleDarwin,
+            Self::Aarch64UnknownLinuxGnu => mimoid::TargetTriple::Aarch64UnknownLinuxGnu,
+            Self::X86_64UnknownLinuxGnu => mimoid::TargetTriple::X86_64UnknownLinuxGnu,
+            Self::X86_64UnknownLinuxMusl => mimoid::TargetTriple::X86_64UnknownLinuxMusl,
         }
+    }
+
+    #[must_use]
+    pub const fn is_wasm(self) -> bool {
+        matches!(
+            self,
+            Self::Wasm32UnknownUnknown | Self::Wasm32WasiP1 | Self::Wasm32WasiP2
+        )
     }
 
     #[must_use]
@@ -141,37 +173,93 @@ impl TargetTriple {
         }
     }
 
-    /// Returns `true` if the built-in compiler backend can emit binaries directly.
+    /// Returns the default output file extension (empty string for native executables).
+    #[must_use]
+    pub const fn default_extension_for(self, emit: EmitKind) -> &'static str {
+        if matches!(emit, EmitKind::McoreIr) {
+            return "mcore";
+        }
+        if self.is_wasm() {
+            return "wasm";
+        }
+        match emit {
+            EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm => "",
+            EmitKind::Obj => "o",
+            EmitKind::StaticLib => "a",
+            EmitKind::SharedLib => match self {
+                Self::Aarch64AppleDarwin => "dylib",
+                _ => "so",
+            },
+            EmitKind::McoreIr => "mcore",
+        }
+    }
+
+    /// Returns `true` for Wasm targets supported directly without `--emit exe`/`obj`/etc.
     #[must_use]
     pub const fn supports_builtin_wasm(self) -> bool {
-        matches!(self, Self::Wasm32UnknownUnknown | Self::Wasm32WasiP1)
+        self.is_wasm()
     }
 }
 
 const CODE_UNSUPPORTED_BUILTIN_TARGET: DiagnosticCode = DiagnosticCode::from_static("E09009");
 
-fn validate_builtin_target(target: TargetTriple) -> Result<(), DiagnosticBag> {
-    if target.supports_builtin_wasm() {
-        return Ok(());
+fn validate_target_emit(target: TargetTriple, emit: EmitKind) -> Result<(), DiagnosticBag> {
+    if emit == EmitKind::Wasm && !target.is_wasm() {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_UNSUPPORTED_BUILTIN_TARGET,
+            Span::new("<cli>", 1, 1, ByteRange::new(0, 0)),
+            format!(
+                "native target `{}` cannot be compiled with `--emit wasm`; omit `--emit` or use `--emit exe|obj|staticlib|sharedlib|mcore-ir`",
+                target.as_str()
+            ),
+        )));
     }
-    let msg = match target {
-        TargetTriple::Wasm32WasiP2 => {
-            "target `wasm32-wasip2` component-model emission is not supported by the built-in WebAssembly backend; use `--mimoid`, `--emetc`, or `--emit mcore-ir`".to_owned()
-        }
-        TargetTriple::Aarch64AppleDarwin
-        | TargetTriple::Aarch64UnknownLinuxGnu
-        | TargetTriple::X86_64UnknownLinuxGnu
-        | TargetTriple::X86_64UnknownLinuxMusl => format!(
-            "native target `{}` is not supported by the built-in WebAssembly backend; use `--mimoid`, `--emetc`, or `--emit mcore-ir`",
-            target.as_str()
-        ),
-        TargetTriple::Wasm32UnknownUnknown | TargetTriple::Wasm32WasiP1 => unreachable!(),
-    };
-    Err(DiagnosticBag::new().with(Diagnostic::error(
-        CODE_UNSUPPORTED_BUILTIN_TARGET,
-        Span::new("<cli>", 1, 1, ByteRange::new(0, 0)),
-        msg,
-    )))
+    if target == TargetTriple::Wasm32WasiP2
+        && matches!(emit, EmitKind::StaticLib | EmitKind::SharedLib)
+    {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_UNSUPPORTED_BUILTIN_TARGET,
+            Span::new("<cli>", 1, 1, ByteRange::new(0, 0)),
+            "target `wasm32-wasip2` does not support `--emit staticlib` or `--emit sharedlib`",
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn compile_mcore_bytes_with_mimoid(
+    mcor_bytes: &[u8],
+    opts: &mimoid::CompileOptions,
+) -> Result<mimoid::CompileOutput, DiagnosticBag> {
+    mimoid::compile_mcore_binary(mcor_bytes, opts).map_err(|err| {
+        let code = match err.kind {
+            mimoid::CompileErrorKind::Unsupported => CODE_UNSUPPORTED_BUILTIN_TARGET,
+            mimoid::CompileErrorKind::UnhandledEffect => DiagnosticCode::from_static("E04001"),
+            mimoid::CompileErrorKind::Decode => DiagnosticCode::from_static("E09005"),
+            mimoid::CompileErrorKind::Validation
+            | mimoid::CompileErrorKind::Lowering
+            | mimoid::CompileErrorKind::Backend => DiagnosticCode::from_static("E09008"),
+        };
+        DiagnosticBag::new().with(Diagnostic::error(
+            code,
+            Span::new("<mimoid>", 1, 1, ByteRange::new(0, 0)),
+            err.message,
+        ))
+    })
+}
+
+fn mimoid_options_from_build_config(cfg: &BuildConfig) -> mimoid::CompileOptions {
+    mimoid::CompileOptions {
+        tail_call_mode: if cfg.tail_call {
+            mimoid::TailCallMode::ReturnCall
+        } else {
+            mimoid::TailCallMode::PlainCall
+        },
+        optimize: cfg.optimize,
+        target: cfg.target.to_mimoid(),
+        emit: cfg.emit.to_mimoid(),
+        emit_ir_dumps: cfg.dump_mcore || cfg.dump_mssa,
+        ..mimoid::CompileOptions::default()
+    }
 }
 
 /// Configuration for compiler lowering and `emet build`.
@@ -221,60 +309,61 @@ pub struct CompiledArtifacts {
     pub stats: OptimizationStats,
 }
 
-/// Lowers a parsed [`Module`] through `mCore` -> `mSSA` -> WebAssembly binary.
+/// Lowers a parsed [`Module`] through `mCore` -> `mcore-ir` -> `mimoid` (plus `mSSA` when pure).
 pub fn compile_module_to_artifacts(
     file: &str,
     source: &str,
     module: &Module,
     config: &BuildConfig,
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
-    validate_builtin_target(config.target)?;
+    validate_target_emit(config.target, config.emit)?;
     let mut bag = DiagnosticBag::new();
     check_module(file, source, module, &mut bag);
     if bag.has_errors(false) {
         return Err(bag);
     }
 
-    let core = lower_module_to_mcore(module)?;
-    compile_core_to_artifacts(core, config)
+    let lowered = lower_module_to_mcore_with_meta(module)?;
+    compile_lowered_to_artifacts(lowered, config)
 }
 
-/// Resolves, checks, and compiles an `emet.toml` package to `mCore` -> `mSSA` -> WebAssembly.
+/// Resolves, checks, and compiles an `emet.toml` package to `mCore` -> `mcore-ir` -> `mimoid` (plus `mSSA` when pure).
 pub fn compile_package_to_artifacts(
     project_root: &Path,
     config: &BuildConfig,
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
-    validate_builtin_target(config.target)?;
+    validate_target_emit(config.target, config.emit)?;
     let (lowered, _) = lower_package_to_mcore_with_sources(project_root).map_err(|(bag, _)| bag)?;
-    compile_core_to_artifacts(lowered.program, config)
+    compile_lowered_to_artifacts(lowered, config)
 }
 
-fn compile_core_to_artifacts(
-    mut core: CoreProgram,
+fn compile_lowered_to_artifacts(
+    lowered: LoweredPackage,
     config: &BuildConfig,
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
-    validate_builtin_target(config.target)?;
+    let mut core = lowered.program;
     let stats = if config.optimize {
         optimize_mcore(&mut core)
     } else {
         OptimizationStats::default()
     };
-    let ssa = lower_mcore_to_mssa(&core)?;
-    let tail_mode = if config.tail_call {
-        TailCallMode::ReturnCall
-    } else {
-        TailCallMode::PlainCall
-    };
-    let wasm = emit_wasm(&ssa, tail_mode, config.target.wasm_flavor())?;
+    let frontend = lower_core_to_mcore_ir_with_constraints(&core, &lowered.func_constraints)?;
+    let mcor_bytes = frontend.to_binary_bytes()?;
+    let mimoid_out =
+        compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
+    let ssa = lower_mcore_to_mssa(&core).unwrap_or_else(|_| SsaProgram {
+        funcs: Vec::new(),
+        ctors: core.ctors.clone(),
+    });
     Ok(CompiledArtifacts {
         core,
         ssa,
-        wasm,
+        wasm: mimoid_out.artifact,
         stats,
     })
 }
 
-/// Parses, type-checks, compiles to `mCore` -> `mSSA` -> Wasm, and executes
+/// Parses, type-checks, compiles to `mCore` -> `mSSA`, and executes
 /// `fn_name` in the deterministic `mSSA` VM for differential testing.
 pub fn compile_and_run_compiled(
     file: &str,
@@ -290,8 +379,16 @@ pub fn compile_and_run_compiled(
     };
     let mut cfg = build_cfg.clone();
     cfg.assume_mode = eval_cfg.assume_mode;
-    let artifacts = compile_module_to_artifacts(file, source, &module, &cfg)?;
-    exec_ssa_program(&artifacts.ssa, fn_name, args, eval_cfg)
+    check_module(file, source, &module, &mut bag);
+    if bag.has_errors(false) {
+        return Err(bag);
+    }
+    let mut core = lower_module_to_mcore(&module)?;
+    if cfg.optimize {
+        let _ = optimize_mcore(&mut core);
+    }
+    let ssa = lower_mcore_to_mssa(&core)?;
+    exec_ssa_program(&ssa, fn_name, args, eval_cfg)
 }
 
 /// Entry point for `emet build`.
@@ -329,7 +426,7 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     let Some(val) = args.get(idx + 1) else {
                         let _ = writeln!(
                             stderr,
-                            "error: `--emit` requires `auto`, `wasm`, or `mcore-ir`"
+                            "error: `--emit` requires `auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, or `sharedlib`"
                         );
                         return 2;
                     };
@@ -455,15 +552,11 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         }
     };
 
-    let default_ext = if cfg.emit == EmitKind::McoreIr {
-        "mcore"
-    } else {
-        cfg.target.default_extension()
-    };
+    let default_ext = cfg.target.default_extension_for(cfg.emit);
     let write_stdout = output_path.as_deref() == Some(Path::new("-"));
     let resolved_output = output_path.unwrap_or_else(|| resolved_input.with_extension(default_ext));
 
-    // Resolve external compiler driver (`--mimoid` / `MIMOID` or `--emetc` / `EMETC`).
+    // Resolve optional external compiler driver override (`--mimoid` / `MIMOID` or `--emetc` / `EMETC`).
     let mut mimoid_driver: Option<PathBuf> = None;
     if cfg.emit != EmitKind::McoreIr {
         if let Some(m) = cfg
@@ -495,30 +588,40 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         }
     }
 
-    if cfg.emit == EmitKind::McoreIr || mimoid_driver.is_some() {
-        let ir_art = if let Some(root) = &project_root {
-            match build_package_mcore_ir(root, &cfg, stderr) {
-                Ok(a) => a,
-                Err(code) => return code,
-            }
-        } else {
-            match build_single_file_mcore_ir(&resolved_input, &cfg, stderr) {
-                Ok(a) => a,
-                Err(code) => return code,
-            }
-        };
+    if mimoid_driver.is_none()
+        && cfg.emit != EmitKind::McoreIr
+        && let Err(err_bag) = validate_target_emit(cfg.target, cfg.emit)
+    {
+        let sm = SourceMap::new();
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return 2;
+    }
 
-        if let Some(driver) = mimoid_driver {
-            return invoke_mimoid_mcore_ir(
-                &driver,
-                &ir_art.binary,
-                &resolved_output,
-                &cfg,
-                stdout,
-                stderr,
-            );
+    let ir_art = if let Some(root) = &project_root {
+        match build_package_mcore_ir(root, &cfg, stderr) {
+            Ok(a) => a,
+            Err(code) => return code,
         }
+    } else {
+        match build_single_file_mcore_ir(&resolved_input, &cfg, stderr) {
+            Ok(a) => a,
+            Err(code) => return code,
+        }
+    };
 
+    if let Some(driver) = mimoid_driver {
+        return invoke_mimoid_mcore_ir(
+            &driver,
+            &ir_art.binary,
+            &resolved_output,
+            &cfg,
+            stdout,
+            stderr,
+        );
+    }
+
+    if cfg.emit == EmitKind::McoreIr {
         let ssa_opt = if cfg.dump_mssa {
             let sm = SourceMap::new();
             match lower_mcore_to_mssa(&ir_art.core) {
@@ -534,12 +637,12 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         };
 
         if cfg.dump_mcore {
-            let _ = stderr.write_all(dump_mcore(&ir_art.core).as_bytes());
+            let _ = stderr.write_all(mcore::dump_mcore(&ir_art.core).as_bytes());
         }
         if cfg.dump_mssa
             && let Some(ssa) = &ssa_opt
         {
-            let _ = stderr.write_all(dump_mssa(ssa).as_bytes());
+            let _ = stderr.write_all(mssa::dump_mssa(ssa).as_bytes());
         }
         if cfg.stats {
             let _ = stderr.write_all(format_stats(&ir_art.stats).as_bytes());
@@ -553,42 +656,58 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         );
     }
 
-    if let Err(err_bag) = validate_builtin_target(cfg.target) {
-        let sm = SourceMap::new();
-        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return 2;
-    }
-
-    let artifacts = if let Some(root) = &project_root {
-        match build_package_wasm(root, &cfg, stderr) {
-            Ok(a) => a,
-            Err(code) => return code,
-        }
-    } else {
-        match build_single_file_wasm(&resolved_input, &cfg, stderr) {
-            Ok(a) => a,
-            Err(code) => return code,
+    let mimoid_out = match compile_mcore_bytes_with_mimoid(
+        &ir_art.binary,
+        &mimoid_options_from_build_config(&cfg),
+    ) {
+        Ok(out) => out,
+        Err(err_bag) => {
+            let sm = SourceMap::new();
+            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            let has_unsupported = err_bag
+                .resolve()
+                .iter()
+                .any(|d| d.code() == CODE_UNSUPPORTED_BUILTIN_TARGET);
+            return if has_unsupported { 2 } else { 1 };
         }
     };
 
     if cfg.dump_mcore {
-        let _ = stderr.write_all(dump_mcore(&artifacts.core).as_bytes());
+        let _ = writeln!(stderr, "; mCore IR");
+        let _ = stderr.write_all(mimoid_out.mcore_ir.as_bytes());
     }
     if cfg.dump_mssa {
-        let _ = stderr.write_all(dump_mssa(&artifacts.ssa).as_bytes());
+        let _ = writeln!(stderr, "; mSSA IR");
+        let _ = stderr.write_all(mimoid_out.mssa_ir.as_bytes());
     }
     if cfg.stats {
-        let _ = stderr.write_all(format_stats(&artifacts.stats).as_bytes());
+        let _ = stderr.write_all(format_mimoid_stats(&mimoid_out.stats).as_bytes());
     }
 
     write_build_output(
         &resolved_output,
         write_stdout,
-        &artifacts.wasm,
+        &mimoid_out.artifact,
         stdout,
         stderr,
     )
+}
+
+fn format_mimoid_stats(stats: &mimoid::OptimizationStats) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "; stats: dicts={} handlers_tail={} handlers_cont={} inlined={} loops={} tail_calls={} rc_drops={}",
+        stats.dicts_eliminated,
+        stats.tail_resumptive_handlers,
+        stats.general_cont_handlers,
+        stats.inlined_calls,
+        stats.loops_lowered,
+        stats.tail_calls_emitted,
+        stats.rc_drops_emitted
+    );
+    s
 }
 
 fn format_stats(stats: &OptimizationStats) -> String {
@@ -664,19 +783,6 @@ fn parse_single_build_file(
         return Err(1);
     };
     Ok((file_label, source, sm, module))
-}
-
-fn build_single_file_wasm(
-    resolved_input: &Path,
-    cfg: &BuildConfig,
-    stderr: &mut dyn Write,
-) -> Result<CompiledArtifacts, i32> {
-    let (file_label, source, sm, module) = parse_single_build_file(resolved_input, cfg, stderr)?;
-    compile_module_to_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        1
-    })
 }
 
 fn build_single_file_mcore_ir(
@@ -782,6 +888,7 @@ pub(crate) fn lower_parsed_modules_with_res(
 pub(crate) fn emit_mcore_ir_from_project_modules(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
+    host_modules: &[HostModuleSpec],
     optimize: bool,
 ) -> Result<Vec<u8>, DiagnosticBag> {
     let lowered = lower_parsed_modules_with_res(res, parsed_modules)?;
@@ -789,30 +896,13 @@ pub(crate) fn emit_mcore_ir_from_project_modules(
         optimize,
         ..BuildConfig::default()
     };
-    emit_mcore_ir_from_lowered(lowered, &cfg).map(|a| a.binary)
-}
-
-fn build_package_wasm(
-    project_root: &Path,
-    cfg: &BuildConfig,
-    stderr: &mut dyn Write,
-) -> Result<CompiledArtifacts, i32> {
-    let (lowered, sources) =
-        lower_package_to_mcore_with_sources(project_root).map_err(|(err_bag, sources)| {
-            let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
-            let _ = stderr.write_all(rendered.as_bytes());
-            1
-        })?;
-    compile_core_to_artifacts(lowered.program, cfg).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        1
-    })
+    emit_mcore_ir_from_lowered_with_host(lowered, &cfg, host_modules).map(|a| a.binary)
 }
 
 pub(crate) fn emit_package_mcore_ir_with_provider(
     project_root: &Path,
     provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
     optimize: bool,
 ) -> Result<Vec<u8>, DiagnosticBag> {
     let (lowered, _) =
@@ -821,7 +911,7 @@ pub(crate) fn emit_package_mcore_ir_with_provider(
         optimize,
         ..BuildConfig::default()
     };
-    emit_mcore_ir_from_lowered(lowered, &cfg).map(|a| a.binary)
+    emit_mcore_ir_from_lowered_with_host(lowered, &cfg, host_modules).map(|a| a.binary)
 }
 
 fn build_package_mcore_ir(
@@ -1010,8 +1100,20 @@ fn invoke_mimoid_mcore_ir(
         .arg(output)
         .arg("--target")
         .arg(cfg.target.as_str());
-    if output.extension().and_then(|e| e.to_str()) == Some("o") {
-        cmd.arg("--emit").arg("obj");
+    if !cfg.emit.to_mimoid().is_library() && cfg.emit != EmitKind::Obj {
+        if let Some(ext) = output.extension().and_then(|e| e.to_str())
+            && ext == "o"
+        {
+            cmd.arg("--emit").arg("obj");
+        }
+    } else {
+        let emit_str = match cfg.emit {
+            EmitKind::Obj => "obj",
+            EmitKind::StaticLib => "staticlib",
+            EmitKind::SharedLib => "sharedlib",
+            _ => "auto",
+        };
+        cmd.arg("--emit").arg(emit_str);
     }
     if !cfg.optimize {
         cmd.arg("--no-opt");

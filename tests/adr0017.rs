@@ -109,6 +109,8 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
         | FrontendExpr::IntLit(_)
         | FrontendExpr::BoolLit(_)
         | FrontendExpr::StrLit(_)
+        | FrontendExpr::HostOpaqueLit { .. }
+        | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::UnitLit
         | FrontendExpr::Erased => {}
     }
@@ -160,6 +162,8 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         | FrontendExpr::IntLit(_)
         | FrontendExpr::BoolLit(_)
         | FrontendExpr::StrLit(_)
+        | FrontendExpr::HostOpaqueLit { .. }
+        | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::UnitLit
         | FrontendExpr::Erased => false,
     }

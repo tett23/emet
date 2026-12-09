@@ -114,6 +114,24 @@ impl BigNat {
         }
     }
 
+    /// Exports little-endian base-`2^64` words with trailing zeros trimmed.
+    #[must_use]
+    pub fn to_u64_words(&self) -> Vec<u64> {
+        let mut words: Vec<u64> = self
+            .limbs
+            .chunks(2)
+            .map(|c| {
+                let lo = u64::from(c[0]);
+                let hi = u64::from(*c.get(1).unwrap_or(&0));
+                lo | (hi << 32)
+            })
+            .collect();
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        words
+    }
+
     /// Checks whether `self` fits within [`MAX_NUMERIC_BITS`] (`< 2^4096`).
     pub fn check_limit(&self) -> Result<(), NumericError> {
         if self.bit_len() > MAX_NUMERIC_BITS {
@@ -493,6 +511,16 @@ impl BigInt {
     #[must_use]
     pub fn abs(&self) -> BigNat {
         self.mag.clone()
+    }
+
+    /// Exports `(is_negative, little_endian_u64_words)`.
+    #[must_use]
+    pub fn to_sign_and_u64_words(&self) -> (bool, Vec<u64>) {
+        if self.is_zero() {
+            (false, Vec::new())
+        } else {
+            (self.neg, self.mag.to_u64_words())
+        }
     }
 
     /// Exact addition without bit limit enforcement.

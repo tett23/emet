@@ -168,7 +168,7 @@ fn adr0007_i1_stdlib_public_apis_have_no_io_or_floats() {
 }
 
 #[test]
-fn adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
+fn adr0025_i1_adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
     let root = repo_root();
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let deps_section = cargo_toml
@@ -178,14 +178,30 @@ fn adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
         .split('[')
         .next()
         .unwrap_or("");
-    assert!(
-        deps_section.trim().is_empty(),
-        "`[dependencies]` in Cargo.toml must remain empty, got:\n{deps_section}"
-    );
+    for line in deps_section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        assert_eq!(
+            key, "mimoid",
+            "only zero-dep `mimoid` is permitted in `[dependencies]`, got `{trimmed}`"
+        );
+    }
 
     let lock_path = root.join("Cargo.lock");
     if lock_path.exists() {
         let cargo_lock = fs::read_to_string(lock_path).expect("read Cargo.lock");
+        for line in cargo_lock.lines() {
+            if let Some(pkg) = line.strip_prefix("name = \"") {
+                let name = pkg.trim_end_matches('"');
+                assert!(
+                    name == "emet" || name == "mimoid",
+                    "unexpected package `{name}` in Cargo.lock"
+                );
+            }
+        }
         for forbidden_crate in [
             "name = \"libc\"",
             "name = \"openssl\"",

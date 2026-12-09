@@ -650,9 +650,9 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09001"),
-        title: "Integer literal outside signed 64-bit range for mcore-ir v1",
-        cause: "Int or Nat literal in mCore exceeds signed 64-bit range [-2^63, 2^63 - 1] required by mcore-ir v1",
-        explanation: "`mcore-ir v1` (`MCOR`) encodes integer literals as signed 64-bit integers (`i64`) via ZigZag and LEB128 and rejects out-of-range integers without truncation.",
+        title: "Integer literal exceeds mcore-ir 4096-bit bound",
+        cause: "Int or Nat literal in mCore exceeds signed 64-bit range for mcore-ir v1 or MAX_EXACT_INT_WORDS (64 words / < 2^4096) for mcore-ir v2",
+        explanation: "`mcore-ir v2` (`MCOR`) encodes signed 64-bit integers as `IntLit` and larger integers up to 64 64-bit words (< 2^4096) as `BigIntLit`, rejecting larger magnitudes without truncation.",
         example: "limit :: Int\nlimit = 9223372036854775807",
     },
     DiagnosticEntry {
@@ -672,8 +672,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09004"),
         title: "Invalid or unsupported mcore-ir binary header",
-        cause: "Input bytes have a truncated header, non-MCOR magic (such as legacy JSON), unsupported schema version, or nonzero flags",
-        explanation: "`mcore-ir v1` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1`, and little-endian `u16` flags `0`. Legacy JSON payloads are rejected.",
+        cause: "Input bytes have a truncated header, non-MCOR magic (such as legacy JSON), unsupported schema version, or invalid flags",
+        explanation: "`mcore-ir` streams must begin with the 8-byte header `MCOR`, little-endian `u16` version `1` (with flags `0`) or version `2` (with known flags `0x0003`). Legacy JSON payloads are rejected.",
         example: "emet build Main.emet --emit mcore-ir -o Main.mcore",
     },
     DiagnosticEntry {
@@ -687,8 +687,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E09006"),
         title: "Invalid string index or IR tag in mcore-ir binary",
         cause: "MCOR binary references an out-of-bounds string table index or unknown enum/expression tag",
-        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be within the `mcore-ir v1` specification.",
-        example: "Verify the producer emits `mcore-ir v1` (`FrontendExpr` tags 0..=22, `PrimOp` tags 0..=13).",
+        explanation: "String indices in an `MCOR` payload must refer to an entry in its string table, and all type/operator/expression tags must be valid for the header `schema_version` (v1: 0..=22, v2: 0..=24).",
+        example: "Verify the producer emits valid `mcore-ir v1/v2` (`FrontendExpr` tags 0..=22 for v1, 0..=24 for v2, `PrimOp` tags 0..=13).",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09007"),
@@ -706,9 +706,9 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09009"),
-        title: "Unsupported target for built-in compiler backend",
-        cause: "Built-in code generation received a native target triple or wasm32-wasip2 component target without an external driver",
-        explanation: "The built-in backend emits core WebAssembly modules for `wasm32-unknown-unknown` and `wasm32-wasip1` only. Native targets and `wasm32-wasip2` require `--mimoid`, `--emetc`, or `--emit mcore-ir`.",
-        example: "emet build Main.emet --emit mcore-ir --target aarch64-apple-darwin -o Main.mcore",
+        title: "Incompatible target and emit combination",
+        cause: "Requested `--emit` format is incompatible with the selected target triple (such as `--emit wasm` on native target or library emit on `wasm32-wasip2`)",
+        explanation: "Use `--emit auto`, `exe`, `obj`, `staticlib`, `sharedlib`, or `mcore-ir` for native targets, and avoid `staticlib`/`sharedlib` on `wasm32-wasip2`.",
+        example: "emet build Main.emet --target aarch64-apple-darwin --emit exe -o main",
     },
 ];

@@ -1,13 +1,14 @@
 /-
-  Formal model for Emet's binary `mcore-ir v1` (`MCOR`) wire encoding,
-  algebraic effect handler classification, and depth bounds (ADR 0016, ADR 0017).
+  Formal model for Emet's binary `mcore-ir v1`/`v2` (`MCOR`) wire encoding,
+  algebraic effect handler classification, and depth bounds (ADR 0016, ADR 0017, ADR 0025).
   Traces directly to `src/compiler/mcore_ir.rs` and `src/effects.rs`:
   - `zigzag_encode` / `zigzag_decode` (`zigzagEncode`, `zigzagDecode`, `zigzag_roundtrip`)
   - `encode_uleb128` / `read_uleb128` (`uleb128Encode`, `uleb128Decode`, `uleb128_roundtrip`)
   - `HandlerKind` / `classify_handler_clause` (`HandlerKind`, `classifyHandlerClause`,
     `handlerKind_exhaustive`, `handlerKind_unique`)
   - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding including
-    `Closure`, `CallClosure`, `Perform`, `Handle`, and `Resume` (`maxExprDepth`, `decodeExprFuel`)
+    `Closure`, `CallClosure`, `Perform`, `Handle`, `Resume`, `HostOpaqueLit` (23), and
+    `BigIntLit` (24) (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`, `validBigIntWords`)
 -/
 
 namespace Emet.McoreIr
@@ -179,14 +180,14 @@ def ExprNode.depth : ExprNode → Nat
   Fuel-bounded expression decoder matching the iterative stack decoder's depth bound:
   each recursion decrements remaining depth `fuel` by 1 (`fuel + 1 → fuel`), and `fuel = 0`
   immediately rejects with `none`, guaranteeing termination on arbitrary byte streams.
-  Covers tags `0..=22` including `Closure` (17), `CallClosure` (18), `Perform` (19),
-  `Handle` (20), `Resume` (21), and `Assume` (22).
+  Covers tags `0..=24` including `Closure` (17), `CallClosure` (18), `Perform` (19),
+  `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23), and `BigIntLit` (24).
 -/
 def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | 0, _ => none
   | _, [] => none
   | fuel + 1, tag :: rest =>
-      if tag ≤ 5 then
+      if tag ≤ 5 ∨ tag = 23 ∨ tag = 24 then
         some (.leaf tag, rest)
       else if tag = 8 ∨ tag = 21 ∨ tag = 22 then
         match decodeExprFuel fuel rest with
@@ -247,7 +248,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
       | nil => simp [decodeExprFuel] at h
       | cons tag rest =>
           unfold decodeExprFuel at h
-          by_cases hleaf : tag ≤ 5
+          by_cases hleaf : tag ≤ 5 ∨ tag = 23 ∨ tag = 24
           · simp only [hleaf, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
             rcases h with ⟨rfl, _⟩
             simp [ExprNode.depth]
@@ -442,5 +443,63 @@ theorem handlerKind_unique (e : ClauseExpr) :
     (classifyHandlerClause e = .generalCont ↔ mentionsResume e = true ∧ isTailResumptive e = false) := by
   unfold classifyHandlerClause
   cases mentionsResume e <;> cases isTailResumptive e <;> simp
+
+-- ============================================================================
+-- 5. MCOR v2 Header Flags, 64-Word BigInt Bound, and v2 Leaf Tags (ADR 0025)
+-- ============================================================================
+
+/-- Maximum 64-bit limbs allowed in `FrontendExpr::BigIntLit` (`src/compiler/mcore_ir.rs::MAX_EXACT_INT_WORDS`). -/
+def maxExactIntWords : Nat := 64
+
+/-- Known v2 flag mask (`HAS_HOST_EFFECTS = 0x1 | HAS_BIGINT_LITS = 0x2 = 3`). -/
+def v2KnownFlagsMask : Nat := 3
+
+/-- Models `parse_frontend_core_binary` header `(schema_version, flags)` validation. -/
+def validHeaderFlags (ver flags : Nat) : Bool :=
+  (ver == 1 && flags == 0) || (ver == 2 && flags ≤ v2KnownFlagsMask)
+
+theorem v1_flags_must_be_zero (flags : Nat) :
+    validHeaderFlags 1 flags = true → flags = 0 := by
+  intro h
+  simp [validHeaderFlags] at h
+  exact h
+
+theorem v2_flags_within_known_mask (flags : Nat) :
+    validHeaderFlags 2 flags = true → flags ≤ 3 := by
+  intro h
+  simp [validHeaderFlags, v2KnownFlagsMask] at h
+  exact h
+
+theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 3 < flags) :
+    validHeaderFlags 2 flags = false := by
+  simp [validHeaderFlags, v2KnownFlagsMask]
+  omega
+
+theorem unsupported_schema_version_rejected (ver flags : Nat) (hne1 : ver ≠ 1) (hne2 : ver ≠ 2) :
+    validHeaderFlags ver flags = false := by
+  have hv1 : (ver == 1) = false := beq_false_of_ne hne1
+  have hv2 : (ver == 2) = false := beq_false_of_ne hne2
+  simp [validHeaderFlags, hv1, hv2]
+
+/-- Models `BigIntLit` limb count bound `words.len() ≤ MAX_EXACT_INT_WORDS`. -/
+def validBigIntWords (wlen : Nat) : Bool :=
+  decide (wlen ≤ maxExactIntWords)
+
+theorem bigIntWords_bounded (wlen : Nat) (h : validBigIntWords wlen = true) :
+    wlen ≤ 64 := by
+  simp [validBigIntWords, maxExactIntWords] at h
+  exact h
+
+theorem bigIntWords_overflow_rejected (wlen : Nat) (h : 65 ≤ wlen) :
+    validBigIntWords wlen = false := by
+  simp [validBigIntWords, maxExactIntWords]
+  omega
+
+/-- v2 tags `23` (`HostOpaqueLit`) and `24` (`BigIntLit`) decode as leaves when `fuel > 0`. -/
+theorem mcoreIrV2_leaf_tags_depth_one (fuel tag : Nat) (rest : List Nat)
+    (hleaf : tag = 23 ∨ tag = 24) :
+    decodeExprFuel (fuel + 1) (tag :: rest) = some (.leaf tag, rest) := by
+  unfold decodeExprFuel
+  rcases hleaf with rfl | rfl <;> simp
 
 end Emet.McoreIr
