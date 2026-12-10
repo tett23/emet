@@ -45,6 +45,7 @@ fn just(v: Value) -> Value {
     Value::Data {
         type_name: "Maybe".to_owned(),
         ctor_name: "Just".to_owned(),
+        type_module: None,
         fields: vec![v],
         field_names: None,
     }
@@ -54,6 +55,7 @@ fn nothing() -> Value {
     Value::Data {
         type_name: "Maybe".to_owned(),
         ctor_name: "Nothing".to_owned(),
+        type_module: None,
         fields: Vec::new(),
         field_names: None,
     }

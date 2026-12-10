@@ -538,12 +538,14 @@ fn make_maybe(val: Option<Value>) -> Value {
         Some(v) => Value::Data {
             type_name: "Maybe".to_owned(),
             ctor_name: "Just".to_owned(),
+            type_module: None,
             fields: vec![v],
             field_names: None,
         },
         None => Value::Data {
             type_name: "Maybe".to_owned(),
             ctor_name: "Nothing".to_owned(),
+            type_module: None,
             fields: Vec::new(),
             field_names: None,
         },
@@ -581,6 +583,7 @@ fn bytes_to_value(bytes: &[u8]) -> Value {
     Value::Data {
         type_name: "Bytes".to_owned(),
         ctor_name: "Bytes".to_owned(),
+        type_module: None,
         fields: vec![Value::List(
             bytes
                 .iter()

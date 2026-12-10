@@ -939,12 +939,14 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                 Some(v) => FrozenVal::Data {
                     type_name: "Maybe".to_owned(),
                     ctor_name: "Just".to_owned(),
+                    type_module: None,
                     fields: vec![v.clone()],
                     field_names: None,
                 },
                 None => FrozenVal::Data {
                     type_name: "Maybe".to_owned(),
                     ctor_name: "Nothing".to_owned(),
+                    type_module: None,
                     fields: Vec::new(),
                     field_names: None,
                 },
@@ -958,6 +960,7 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                     gen_b.clone().map(|b| FrozenVal::Data {
                         type_name: "Either".to_owned(),
                         ctor_name: "Right".to_owned(),
+                        type_module: None,
                         fields: vec![b.clone()],
                         field_names: None,
                     })
@@ -965,6 +968,7 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                     gen_a.clone().map(|a| FrozenVal::Data {
                         type_name: "Either".to_owned(),
                         ctor_name: "Left".to_owned(),
+                        type_module: None,
                         fields: vec![a.clone()],
                         field_names: None,
                     })

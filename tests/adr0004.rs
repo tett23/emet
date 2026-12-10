@@ -140,6 +140,7 @@ main = handle (effCase ()) with {
         Value::Data {
             type_name: "Maybe".to_owned(),
             ctor_name: "Just".to_owned(),
+            type_module: None,
             fields: vec![Value::Int(BigInt::from_i64(15))],
             field_names: None,
         }

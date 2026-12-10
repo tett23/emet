@@ -13,7 +13,7 @@ use crate::compiler::{
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{
     EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule, Value,
-    eval_modules_with_host,
+    eval_modules_with_host_and_entry,
 };
 use crate::fmt::format_source;
 use crate::json::JsonValue;
@@ -123,6 +123,47 @@ pub struct HostModuleSpec {
     pub opaque_types: Vec<HostOpaqueTypeSpec>,
     pub functions: Vec<HostFunctionSpec>,
     pub effects: Vec<HostEffectSpec>,
+}
+
+impl HostModuleSpec {
+    /// Validates that the host module specification does not collide with
+    /// protected built-in host effects or built-in test effects.
+    #[allow(clippy::result_large_err)]
+    pub fn validate(&self) -> Result<(), Diagnostic> {
+        let span = Span::new("<host-module>", 1, 1, ByteRange::new(0, 0));
+        if self.module_name.trim().is_empty() {
+            return Err(Diagnostic::error(
+                DiagnosticCode::from_static("E03006"),
+                span,
+                "host module name must not be empty",
+            ));
+        }
+        for eff in &self.effects {
+            if crate::effects::is_protected_host_effect(&eff.name)
+                || crate::effects::is_builtin_test_effect(&eff.name)
+            {
+                return Err(Diagnostic::error(
+                    DiagnosticCode::from_static("E04006"),
+                    span,
+                    format!(
+                        "host module `{}` cannot register protected or built-in effect `{}`",
+                        self.module_name, eff.name
+                    ),
+                ));
+            }
+            if eff.name.trim().is_empty() {
+                return Err(Diagnostic::error(
+                    DiagnosticCode::from_static("E04002"),
+                    span,
+                    format!(
+                        "host module `{}` contains an effect with an empty name",
+                        self.module_name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Output artifact mode for embedded AOT compilation via `mimoid` (ADR 0025).
@@ -308,6 +349,11 @@ impl EmbedEngine {
         self.host_handler = Some(handler);
     }
 
+    /// Clears the engine's registered [`HostEffectHandler`].
+    pub fn clear_host_handler(&mut self) {
+        self.host_handler = None;
+    }
+
     /// Registers a custom host module (opaque types, functions, and effects).
     #[must_use]
     pub fn with_host_module(mut self, spec: HostModuleSpec) -> Self {
@@ -326,6 +372,32 @@ impl EmbedEngine {
         } else {
             self.host_modules.push(spec);
         }
+    }
+
+    /// Validates and registers or replaces a custom host module by `module_name`.
+    #[allow(clippy::result_large_err)]
+    pub fn try_register_host_module(&mut self, spec: HostModuleSpec) -> Result<(), Diagnostic> {
+        spec.validate()?;
+        self.register_host_module(spec);
+        Ok(())
+    }
+
+    /// Removes the host module matching `module_name`, returning whether one existed.
+    pub fn unregister_host_module(&mut self, module_name: &str) -> bool {
+        let before = self.host_modules.len();
+        self.host_modules.retain(|m| m.module_name != module_name);
+        self.host_modules.len() != before
+    }
+
+    /// Removes all registered custom host modules from this engine.
+    pub fn clear_host_modules(&mut self) {
+        self.host_modules.clear();
+    }
+
+    /// Returns the currently registered custom host modules.
+    #[must_use]
+    pub fn host_modules(&self) -> &[HostModuleSpec] {
+        &self.host_modules
     }
 
     /// Loads, resolves, and statically typechecks an `emet.toml` project via `provider`.
@@ -698,8 +770,10 @@ impl LoadedProgram {
             .host_handler
             .as_deref()
             .map(|h| h as &dyn HostEffectHandler);
-        eval_modules_with_host(
+        let entry_key = self.resolution.entry_module.to_string();
+        eval_modules_with_host_and_entry(
             &self.entry_module,
+            &entry_key,
             &self.imported,
             &self.host_modules,
             fn_name,

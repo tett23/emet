@@ -836,6 +836,8 @@ struct DataInfo {
 #[derive(Debug, Clone)]
 struct CtorDef {
     type_name: String,
+    #[allow(dead_code)]
+    type_module: Option<String>,
     quantified_vars: BTreeSet<String>,
     field_names: Option<Vec<String>>,
     field_types: Vec<Ty>,
@@ -941,6 +943,7 @@ struct EffectInfo {
 
 #[derive(Debug, Clone)]
 struct TypeEnv {
+    current_module: Option<String>,
     types: BTreeMap<String, DataInfo>,
     type_aliases: BTreeMap<String, (Vec<String>, Ty)>,
     ctors: BTreeMap<String, CtorDef>,
@@ -955,13 +958,16 @@ struct TypeEnv {
 }
 
 impl TypeEnv {
-    fn new(_current_module: Option<ModuleId>) -> Self {
+    fn new(current_module: Option<ModuleId>) -> Self {
         static BASE_ENV: std::sync::OnceLock<TypeEnv> = std::sync::OnceLock::new();
-        BASE_ENV.get_or_init(Self::build_base).clone()
+        let mut env = BASE_ENV.get_or_init(Self::build_base).clone();
+        env.current_module = current_module.map(|m| m.to_string());
+        env
     }
 
     fn build_base() -> Self {
         let mut env = Self {
+            current_module: None,
             types: BTreeMap::new(),
             type_aliases: BTreeMap::new(),
             ctors: BTreeMap::new(),
@@ -1043,6 +1049,7 @@ impl TypeEnv {
             "True".to_owned(),
             CtorDef {
                 type_name: "Bool".to_owned(),
+                type_module: None,
                 quantified_vars: BTreeSet::new(),
                 field_names: None,
                 field_types: Vec::new(),
@@ -1053,6 +1060,7 @@ impl TypeEnv {
             "False".to_owned(),
             CtorDef {
                 type_name: "Bool".to_owned(),
+                type_module: None,
                 quantified_vars: BTreeSet::new(),
                 field_names: None,
                 field_types: Vec::new(),
@@ -1065,6 +1073,7 @@ impl TypeEnv {
             "Nothing".to_owned(),
             CtorDef {
                 type_name: "Maybe".to_owned(),
+                type_module: None,
                 quantified_vars: maybe_q.clone(),
                 field_names: None,
                 field_types: Vec::new(),
@@ -1075,6 +1084,7 @@ impl TypeEnv {
             "Just".to_owned(),
             CtorDef {
                 type_name: "Maybe".to_owned(),
+                type_module: None,
                 quantified_vars: maybe_q,
                 field_names: None,
                 field_types: vec![Ty::Var("a".to_owned())],
@@ -1086,6 +1096,7 @@ impl TypeEnv {
                 ord_ctor.to_owned(),
                 CtorDef {
                     type_name: "Ordering".to_owned(),
+                    type_module: None,
                     quantified_vars: BTreeSet::new(),
                     field_names: None,
                     field_types: Vec::new(),
@@ -1098,6 +1109,7 @@ impl TypeEnv {
                 dep_ctor.to_owned(),
                 CtorDef {
                     type_name: "DependencyType".to_owned(),
+                    type_module: None,
                     quantified_vars: BTreeSet::new(),
                     field_names: None,
                     field_types: Vec::new(),
@@ -1110,6 +1122,7 @@ impl TypeEnv {
                 del_ctor.to_owned(),
                 CtorDef {
                     type_name: "DeleteOutput".to_owned(),
+                    type_module: None,
                     quantified_vars: BTreeSet::new(),
                     field_names: None,
                     field_types: Vec::new(),
@@ -1131,6 +1144,7 @@ impl TypeEnv {
             "Left".to_owned(),
             CtorDef {
                 type_name: "Either".to_owned(),
+                type_module: None,
                 quantified_vars: either_q.clone(),
                 field_names: None,
                 field_types: vec![Ty::Var("a".to_owned())],
@@ -1141,6 +1155,7 @@ impl TypeEnv {
             "Right".to_owned(),
             CtorDef {
                 type_name: "Either".to_owned(),
+                type_module: None,
                 quantified_vars: either_q,
                 field_names: None,
                 field_types: vec![Ty::Var("b".to_owned())],
@@ -1153,6 +1168,7 @@ impl TypeEnv {
             "NonEmpty".to_owned(),
             CtorDef {
                 type_name: "NonEmpty".to_owned(),
+                type_module: None,
                 quantified_vars: ne_q,
                 field_names: None,
                 field_types: vec![
@@ -6950,6 +6966,7 @@ fn check_module_with_env_repl(
                 } else {
                     let cdef = CtorDef {
                         type_name: name.clone(),
+                        type_module: env.current_module.clone(),
                         quantified_vars,
                         field_names,
                         field_types,
@@ -8451,6 +8468,7 @@ pub fn infer_data_nonneg_indices(
             let (ftys, ret) = split_fun_ty(&lowered);
             defs.push(CtorDef {
                 type_name: type_name.to_owned(),
+                type_module: None,
                 quantified_vars: BTreeSet::new(),
                 field_names: None,
                 field_types: ftys,

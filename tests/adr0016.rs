@@ -622,6 +622,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
         "Point".to_owned(),
         CtorMeta {
             type_name: "Point".to_owned(),
+            type_module: None,
             ctor_name: "Point".to_owned(),
             tag: 0,
             order: 0,

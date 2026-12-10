@@ -542,6 +542,7 @@ showColor = show Green
         Value::Data {
             type_name: "Maybe".to_owned(),
             ctor_name: "Just".to_owned(),
+            type_module: None,
             fields: vec![Value::Int(BigInt::from_i64(42))],
             field_names: None,
         }
@@ -560,6 +561,7 @@ showColor = show Green
         Value::Data {
             type_name: "Box".to_owned(),
             ctor_name: "Box".to_owned(),
+            type_module: Some("package".to_owned()),
             fields: vec![Value::Int(BigInt::from_i64(10))],
             field_names: None,
         }

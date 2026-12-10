@@ -24,7 +24,6 @@
 
 ### 言語基盤、標準ライブラリ、およびホスト組込
 
-- **C ABI ホストモジュール登録、`$data` 定義元付与、および `explain` 公開（未実装）**：[include/emet.h](../include/emet.h) からのホストモジュール登録および関数呼び戻し、`$data.module` 出力、ならびに `emet_explain_cbor` を実装する（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
 - **取り込み解決、網羅性検査、およびロード時 `allowed_effects` 検査（未実装）**：外部 `data` 網羅性、別モジュール内取り込み解決、明示 `import` とローカル定義の衝突診断、閉包検査設定 `closure_only`、ならびにロード時 `E04010` 拒否を実装する（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
 
 ## v2 で扱う事項（時期は未定）

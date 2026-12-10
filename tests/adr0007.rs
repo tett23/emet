@@ -867,6 +867,7 @@ testPrelude = (Prelude.fst (10, 20), Prelude.fromMaybe 99 Nothing, Prelude.id 7)
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Just".to_owned(),
+                type_module: None,
                 fields: vec![Value::Int(BigInt::from_i64(2))],
                 field_names: None,
             },
