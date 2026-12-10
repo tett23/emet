@@ -1,6 +1,6 @@
 # ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0038-mimoid-head-sync-and-compile-options.md"],"kind":"supplement","note":"mimoid HEAD (840acc9) への rev 更新、fuzz/Cargo.lock 同期、および CompileOptions::default() 継承追従を追加"}]
 
 ## 文脈
 
