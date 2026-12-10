@@ -516,10 +516,12 @@ struct FnLowerScope {
 }
 
 struct LowerCtx {
+    base_ctors: &'static BTreeMap<String, CtorMeta>,
     ctors: BTreeMap<String, CtorMeta>,
     module_ctors: BTreeMap<(String, String), CtorMeta>,
     fn_arities: BTreeMap<String, usize>,
     fn_ret_types: BTreeMap<String, String>,
+    base_op_to_effects: &'static BTreeMap<String, Vec<String>>,
     op_to_effects: BTreeMap<String, Vec<String>>,
     classes: BTreeMap<String, ClassMeta>,
     method_to_class: BTreeMap<String, ClassMethodMeta>,
@@ -532,10 +534,22 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
+    fn get_ctor(&self, ctor_name: &str) -> Option<&CtorMeta> {
+        self.ctors
+            .get(ctor_name)
+            .or_else(|| self.base_ctors.get(ctor_name))
+    }
+
     fn lookup_ctor(&self, module_id: &str, ctor_name: &str) -> Option<&CtorMeta> {
         self.module_ctors
             .get(&(module_id.to_owned(), ctor_name.to_owned()))
-            .or_else(|| self.ctors.get(ctor_name))
+            .or_else(|| self.get_ctor(ctor_name))
+    }
+
+    fn get_op_effects(&self, op: &str) -> Option<&Vec<String>> {
+        self.op_to_effects
+            .get(op)
+            .or_else(|| self.base_op_to_effects.get(op))
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -630,11 +644,13 @@ pub fn lower_modules_to_mcore(
     modules: &[PackageModuleInput<'_>],
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let mut ctx = LowerCtx {
-        ctors: default_ctors(),
+        base_ctors: default_ctors(),
+        ctors: BTreeMap::new(),
         module_ctors: BTreeMap::new(),
         fn_arities: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
-        op_to_effects: default_op_to_effects(),
+        base_op_to_effects: default_op_to_effects(),
+        op_to_effects: BTreeMap::new(),
         classes: BTreeMap::new(),
         method_to_class: BTreeMap::new(),
         instance_methods: BTreeMap::new(),
@@ -715,6 +731,12 @@ pub fn lower_modules_to_mcore(
                 }
                 Decl::Effect { name, ops, .. } => {
                     for op_sig in ops {
+                        if !ctx.op_to_effects.contains_key(&op_sig.node.name)
+                            && let Some(base_effs) = ctx.base_op_to_effects.get(&op_sig.node.name)
+                        {
+                            ctx.op_to_effects
+                                .insert(op_sig.node.name.clone(), base_effs.clone());
+                        }
                         let entry = ctx
                             .op_to_effects
                             .entry(op_sig.node.name.clone())
@@ -1021,11 +1043,15 @@ pub fn lower_modules_to_mcore(
     if bag.has_errors(false) {
         Err(bag)
     } else {
+        let ctors = if ctx.ctors.is_empty() {
+            ctx.base_ctors.clone()
+        } else {
+            let mut merged = ctx.base_ctors.clone();
+            merged.extend(ctx.ctors);
+            merged
+        };
         Ok(LoweredPackage {
-            program: CoreProgram {
-                funcs,
-                ctors: ctx.ctors,
-            },
+            program: CoreProgram { funcs, ctors },
             func_constraints: ctx.func_constraints,
         })
     }
@@ -1045,43 +1071,49 @@ pub fn mangle_module_symbol(module_id: &str, is_entry: bool, name: &str) -> Stri
     }
 }
 
-fn default_op_to_effects() -> BTreeMap<String, Vec<String>> {
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
-        let entry = map.entry(spec.op.to_owned()).or_default();
-        let eff = spec.effect.to_owned();
-        if !entry.contains(&eff) {
-            entry.push(eff);
+fn default_op_to_effects() -> &'static BTreeMap<String, Vec<String>> {
+    static MAP: std::sync::OnceLock<BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
+            let entry = map.entry(spec.op.to_owned()).or_default();
+            let eff = spec.effect.to_owned();
+            if !entry.contains(&eff) {
+                entry.push(eff);
+            }
         }
-    }
-    map
+        map
+    })
 }
 
-fn default_ctors() -> BTreeMap<String, CtorMeta> {
-    let mut map = BTreeMap::new();
-    for (name, ty, tag, order, arity) in [
-        ("False", "Bool", 0, 0, 0),
-        ("True", "Bool", 1, 1, 0),
-        ("Nothing", "Maybe", 0, 0, 0),
-        ("Just", "Maybe", 1, 1, 1),
-        ("LT", "Ordering", 0, 0, 0),
-        ("EQ", "Ordering", 1, 1, 0),
-        ("GT", "Ordering", 2, 2, 0),
-    ] {
-        map.insert(
-            name.to_owned(),
-            CtorMeta {
-                type_name: ty.to_owned(),
-                type_module: None,
-                ctor_name: name.to_owned(),
-                tag,
-                order,
-                arity,
-                field_names: None,
-            },
-        );
-    }
-    map
+fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
+    static MAP: std::sync::OnceLock<BTreeMap<String, CtorMeta>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for (name, ty, tag, order, arity) in [
+            ("False", "Bool", 0, 0, 0),
+            ("True", "Bool", 1, 1, 0),
+            ("Nothing", "Maybe", 0, 0, 0),
+            ("Just", "Maybe", 1, 1, 1),
+            ("LT", "Ordering", 0, 0, 0),
+            ("EQ", "Ordering", 1, 1, 0),
+            ("GT", "Ordering", 2, 2, 0),
+        ] {
+            map.insert(
+                name.to_owned(),
+                CtorMeta {
+                    type_name: ty.to_owned(),
+                    type_module: None,
+                    ctor_name: name.to_owned(),
+                    tag,
+                    order,
+                    arity,
+                    field_names: None,
+                },
+            );
+        }
+        map
+    })
 }
 
 fn count_gadt_arity(ty: &TypeExpr) -> usize {
@@ -1790,7 +1822,7 @@ fn compile_single_pattern(
             })
         }
         Pattern::Con { name, args } => {
-            let tag = ctx.ctors.get(name).map_or(0, |m| m.tag);
+            let tag = ctx.get_ctor(name).map_or(0, |m| m.tag);
             let vars: Vec<String> = (0..args.len()).map(|_| ctx.fresh("fld")).collect();
             let sub_pairs: Vec<(CoreExpr, &Pattern)> = vars
                 .iter()
@@ -1813,7 +1845,7 @@ fn compile_single_pattern(
             })
         }
         Pattern::Record { name, fields } => {
-            let meta = ctx.ctors.get(name).cloned();
+            let meta = ctx.get_ctor(name).cloned();
             let tag = meta.as_ref().map_or(0, |m| m.tag);
             let field_order: Vec<String> = meta
                 .and_then(|m| m.field_names)
@@ -1868,10 +1900,10 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
             if name == "True" || name == "False" {
                 Some("Bool".to_owned())
             } else {
-                ctx.ctors.get(name).map(|m| m.type_name.clone())
+                ctx.get_ctor(name).map(|m| m.type_name.clone())
             }
         }
-        Expr::Record { name, .. } => ctx.ctors.get(name).map(|m| m.type_name.clone()),
+        Expr::Record { name, .. } => ctx.get_ctor(name).map(|m| m.type_name.clone()),
         Expr::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
         Expr::List(_) => Some("List".to_owned()),
         Expr::Var(v) => {
@@ -1912,7 +1944,7 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
                 head = &f.node;
             }
             match head {
-                Expr::Con(c) => ctx.ctors.get(c).map(|m| m.type_name.clone()),
+                Expr::Con(c) => ctx.get_ctor(c).map(|m| m.type_name.clone()),
                 Expr::Var(v) => {
                     let resolved = scope
                         .module_renames
@@ -2365,7 +2397,7 @@ fn lower_expr(
             let resolved_eff = if effect.is_some() {
                 effect.clone()
             } else {
-                ctx.op_to_effects.get(op).and_then(|cands| {
+                ctx.get_op_effects(op).and_then(|cands| {
                     if cands.len() == 1 {
                         Some(cands[0].clone())
                     } else {
@@ -2662,24 +2694,25 @@ const fn map_binop(op: BinOp) -> PrimOp {
 /// preserving traps and non-termination in [`Purity::PartialPure`].
 pub fn optimize_mcore(program: &mut CoreProgram) -> OptimizationStats {
     let mut stats = OptimizationStats::default();
+    let mut final_tail_calls = 0usize;
     for _pass in 0..MAX_OPT_PASSES {
         let mut changed = false;
+        let mut pass_tail_calls = 0usize;
         stats.passes_run += 1;
         let thunks = BTreeSet::new();
         for func in &mut program.funcs {
-            let (new_body, pass_changed) = optimize_expr(func.body.clone(), &thunks, &mut stats);
-            if pass_changed {
-                func.body = new_body;
-                changed = true;
-            }
+            let body = std::mem::replace(&mut func.body, CoreExpr::Erased);
+            let (new_body, pass_changed, tc) = optimize_expr(body, &thunks, &mut stats, None);
+            func.body = new_body;
+            changed |= pass_changed;
+            pass_tail_calls += tc;
         }
+        final_tail_calls = pass_tail_calls;
         if !changed {
             break;
         }
     }
-    for func in &program.funcs {
-        stats.tail_calls_marked += count_tail_calls(&func.body);
-    }
+    stats.tail_calls_marked = final_tail_calls;
     stats
 }
 
@@ -2687,7 +2720,8 @@ fn optimize_expr(
     expr: CoreExpr,
     active_thunks: &BTreeSet<String>,
     stats: &mut OptimizationStats,
-) -> (CoreExpr, bool) {
+    mut out_fv: Option<&mut BTreeSet<String>>,
+) -> (CoreExpr, bool, usize) {
     match expr {
         CoreExpr::Let {
             name,
@@ -2695,12 +2729,40 @@ fn optimize_expr(
             body,
             purity,
         } => {
-            let (v, c1) = optimize_expr(*value, active_thunks, stats);
-            let (b, c2) = optimize_expr(*body, active_thunks, stats);
+            let mut val_fv_opt = out_fv.is_some().then(BTreeSet::new);
+            let (v, c1, tc_v) = optimize_expr(*value, active_thunks, stats, val_fv_opt.as_mut());
+            let (b, c2, tc_b, (mentions_name, had_name)) = match out_fv.as_deref_mut() {
+                Some(parent_fv) => {
+                    let had_name = parent_fv.remove(&name);
+                    let (b, c2, tc_b) = optimize_expr(*body, active_thunks, stats, Some(parent_fv));
+                    let mentions = parent_fv.contains(&name);
+                    (b, c2, tc_b, (mentions, had_name))
+                }
+                None => {
+                    let mut local_fv = BTreeSet::new();
+                    let (b, c2, tc_b) =
+                        optimize_expr(*body, active_thunks, stats, Some(&mut local_fv));
+                    let mentions = local_fv.contains(&name);
+                    (b, c2, tc_b, (mentions, false))
+                }
+            };
             let effective_purity = purity.join(v.purity());
-            if effective_purity == Purity::TotalPure && !expr_mentions_var(&b, &name) {
+            if effective_purity == Purity::TotalPure && !mentions_name {
                 stats.eliminated_dead_lets += 1;
-                return (b, true);
+                if let Some(parent_fv) = out_fv
+                    && had_name
+                {
+                    parent_fv.insert(name);
+                }
+                return (b, true, tc_b);
+            }
+            if let Some(parent_fv) = out_fv {
+                if !had_name {
+                    parent_fv.remove(&name);
+                }
+                if let Some(val_fv) = val_fv_opt {
+                    parent_fv.extend(val_fv);
+                }
             }
             (
                 CoreExpr::Let {
@@ -2710,6 +2772,7 @@ fn optimize_expr(
                     purity: effective_purity,
                 },
                 c1 || c2,
+                tc_v + tc_b,
             )
         }
         CoreExpr::LetThunk {
@@ -2720,9 +2783,19 @@ fn optimize_expr(
         } => {
             let mut sub_thunks = active_thunks.clone();
             sub_thunks.insert(name.clone());
-            let (v, c1) = optimize_expr(*value, &sub_thunks, stats);
-            let (b, c2) = optimize_expr(*body, &sub_thunks, stats);
-            let references_any_thunk = sub_thunks.iter().any(|t| expr_mentions_var(&v, t));
+            let mut val_fv = BTreeSet::new();
+            let (v, c1, tc_v) = optimize_expr(*value, &sub_thunks, stats, Some(&mut val_fv));
+            let had_name = out_fv
+                .as_deref_mut()
+                .is_some_and(|parent_fv| parent_fv.remove(&name));
+            let (b, c2, tc_b) = optimize_expr(*body, &sub_thunks, stats, out_fv.as_deref_mut());
+            let references_any_thunk = sub_thunks.iter().any(|t| val_fv.contains(t));
+            if let Some(parent_fv) = out_fv {
+                if !had_name {
+                    parent_fv.remove(&name);
+                }
+                parent_fv.extend(val_fv);
+            }
             if v.purity() == Purity::TotalPure && !references_any_thunk {
                 stats.promoted_thunks += 1;
                 return (
@@ -2733,6 +2806,7 @@ fn optimize_expr(
                         purity: Purity::TotalPure,
                     },
                     true,
+                    tc_v + tc_b,
                 );
             }
             (
@@ -2743,19 +2817,25 @@ fn optimize_expr(
                     body: Box::new(b),
                 },
                 c1 || c2,
+                tc_v + tc_b,
             )
         }
         CoreExpr::LetRec { bindings, body } => {
             let mut sub_thunks = active_thunks.clone();
+            let mut prev_present = Vec::with_capacity(bindings.len());
             for rb in &bindings {
                 sub_thunks.insert(rb.name.clone());
+                prev_present.push(out_fv.as_deref_mut().is_some_and(|fv| fv.remove(&rb.name)));
             }
             let mut changed = false;
-            let new_bindings = bindings
+            let mut total_tc = 0usize;
+            let new_bindings: Vec<CoreRecBinding> = bindings
                 .into_iter()
                 .map(|rb| {
-                    let (v, c) = optimize_expr(rb.value, &sub_thunks, stats);
+                    let (v, c, tc) =
+                        optimize_expr(rb.value, &sub_thunks, stats, out_fv.as_deref_mut());
                     changed |= c;
+                    total_tc += tc;
                     CoreRecBinding {
                         name: rb.name,
                         cycle_mode: rb.cycle_mode,
@@ -2763,14 +2843,26 @@ fn optimize_expr(
                     }
                 })
                 .collect();
-            let (b, c_body) = optimize_expr(*body, &sub_thunks, stats);
+            let (b, c_body, tc_body) =
+                optimize_expr(*body, &sub_thunks, stats, out_fv.as_deref_mut());
             changed |= c_body;
+            total_tc += tc_body;
+            if let Some(fv) = out_fv {
+                for (rb, was_present) in new_bindings.iter().zip(prev_present) {
+                    if was_present {
+                        fv.insert(rb.name.clone());
+                    } else {
+                        fv.remove(&rb.name);
+                    }
+                }
+            }
             (
                 CoreExpr::LetRec {
                     bindings: new_bindings,
                     body: Box::new(b),
                 },
                 changed,
+                total_tc,
             )
         }
         CoreExpr::Join {
@@ -2779,8 +2871,21 @@ fn optimize_expr(
             body,
             cont,
         } => {
-            let (b, c1) = optimize_expr(*body, active_thunks, stats);
-            let (k, c2) = optimize_expr(*cont, active_thunks, stats);
+            let prev_present: Vec<bool> = match out_fv.as_deref_mut() {
+                Some(fv) => params.iter().map(|p| fv.remove(p)).collect(),
+                None => Vec::new(),
+            };
+            let (b, c1, tc_b) = optimize_expr(*body, active_thunks, stats, out_fv.as_deref_mut());
+            if let Some(fv) = out_fv.as_deref_mut() {
+                for (p, was_present) in params.iter().zip(prev_present) {
+                    if was_present {
+                        fv.insert(p.clone());
+                    } else {
+                        fv.remove(p);
+                    }
+                }
+            }
+            let (k, c2, tc_k) = optimize_expr(*cont, active_thunks, stats, out_fv);
             (
                 CoreExpr::Join {
                     name,
@@ -2789,6 +2894,7 @@ fn optimize_expr(
                     cont: Box::new(k),
                 },
                 c1 || c2,
+                tc_b + tc_k,
             )
         }
         CoreExpr::If {
@@ -2796,26 +2902,34 @@ fn optimize_expr(
             then_br,
             else_br,
         } => {
-            let (c, c0) = optimize_expr(*cond, active_thunks, stats);
-            let (t, c1) = optimize_expr(*then_br, active_thunks, stats);
-            let (e, c2) = optimize_expr(*else_br, active_thunks, stats);
+            let (c, c0, tc_c) = optimize_expr(*cond, active_thunks, stats, out_fv.as_deref_mut());
             match c {
                 CoreExpr::Lit(CoreLit::Bool(true)) => {
+                    let (t, _, tc_t) = optimize_expr(*then_br, active_thunks, stats, out_fv);
+                    let _ = optimize_expr(*else_br, active_thunks, stats, None);
                     stats.folded_constants += 1;
-                    (t, true)
+                    (t, true, tc_t)
                 }
                 CoreExpr::Lit(CoreLit::Bool(false)) => {
+                    let _ = optimize_expr(*then_br, active_thunks, stats, None);
+                    let (e, _, tc_e) = optimize_expr(*else_br, active_thunks, stats, out_fv);
                     stats.folded_constants += 1;
-                    (e, true)
+                    (e, true, tc_e)
                 }
-                other => (
-                    CoreExpr::If {
-                        cond: Box::new(other),
-                        then_br: Box::new(t),
-                        else_br: Box::new(e),
-                    },
-                    c0 || c1 || c2,
-                ),
+                other => {
+                    let (t, c1, tc_t) =
+                        optimize_expr(*then_br, active_thunks, stats, out_fv.as_deref_mut());
+                    let (e, c2, tc_e) = optimize_expr(*else_br, active_thunks, stats, out_fv);
+                    (
+                        CoreExpr::If {
+                            cond: Box::new(other),
+                            then_br: Box::new(t),
+                            else_br: Box::new(e),
+                        },
+                        c0 || c1 || c2,
+                        tc_c + tc_t + tc_e,
+                    )
+                }
             }
         }
         CoreExpr::Case {
@@ -2823,18 +2937,35 @@ fn optimize_expr(
             alts,
             default,
         } => {
-            let (s, mut changed) = optimize_expr(*scrutinee, active_thunks, stats);
+            let (s, mut changed, mut total_tc) =
+                optimize_expr(*scrutinee, active_thunks, stats, out_fv.as_deref_mut());
             let new_alts = alts
                 .into_iter()
                 .map(|alt| {
-                    let (b, c) = optimize_expr(alt.body, active_thunks, stats);
+                    let prev_present: Vec<bool> = match out_fv.as_deref_mut() {
+                        Some(fv) => alt.bindings.iter().map(|b| fv.remove(b)).collect(),
+                        None => Vec::new(),
+                    };
+                    let (b, c, tc) =
+                        optimize_expr(alt.body, active_thunks, stats, out_fv.as_deref_mut());
+                    if let Some(fv) = out_fv.as_deref_mut() {
+                        for (bnd, was_present) in alt.bindings.iter().zip(prev_present) {
+                            if was_present {
+                                fv.insert(bnd.clone());
+                            } else {
+                                fv.remove(bnd);
+                            }
+                        }
+                    }
                     changed |= c;
+                    total_tc += tc;
                     CoreAlt { body: b, ..alt }
                 })
                 .collect();
             let new_default = default.map(|d| {
-                let (db, c) = optimize_expr(*d, active_thunks, stats);
+                let (db, c, tc) = optimize_expr(*d, active_thunks, stats, out_fv);
                 changed |= c;
+                total_tc += tc;
                 Box::new(db)
             });
             (
@@ -2844,17 +2975,19 @@ fn optimize_expr(
                     default: new_default,
                 },
                 changed,
+                total_tc,
             )
         }
         CoreExpr::Assume { cond, body } => {
-            let (c, c1) = optimize_expr(*cond, active_thunks, stats);
-            let (b, c2) = optimize_expr(*body, active_thunks, stats);
+            let (c, c1, tc_c) = optimize_expr(*cond, active_thunks, stats, out_fv.as_deref_mut());
+            let (b, c2, tc_b) = optimize_expr(*body, active_thunks, stats, out_fv);
             (
                 CoreExpr::Assume {
                     cond: Box::new(c),
                     body: Box::new(b),
                 },
                 c1 || c2,
+                tc_c + tc_b,
             )
         }
         CoreExpr::Handle {
@@ -2862,18 +2995,44 @@ fn optimize_expr(
             handlers,
             ret,
         } => {
-            let (b, mut changed) = optimize_expr(*body, active_thunks, stats);
+            let (b, mut changed, mut total_tc) =
+                optimize_expr(*body, active_thunks, stats, out_fv.as_deref_mut());
             let new_handlers = handlers
                 .into_iter()
                 .map(|h| {
-                    let (hb, c) = optimize_expr(h.body, active_thunks, stats);
+                    let prev_present: Vec<bool> = match out_fv.as_deref_mut() {
+                        Some(fv) => h.params.iter().map(|p| fv.remove(p)).collect(),
+                        None => Vec::new(),
+                    };
+                    let (hb, c, tc) =
+                        optimize_expr(h.body, active_thunks, stats, out_fv.as_deref_mut());
+                    if let Some(fv) = out_fv.as_deref_mut() {
+                        for (p, was_present) in h.params.iter().zip(prev_present) {
+                            if was_present {
+                                fv.insert(p.clone());
+                            } else {
+                                fv.remove(p);
+                            }
+                        }
+                    }
                     changed |= c;
+                    total_tc += tc;
                     CoreHandler { body: hb, ..h }
                 })
                 .collect();
             let new_ret = ret.map(|(v, rb)| {
-                let (new_rb, c) = optimize_expr(*rb, active_thunks, stats);
+                let had_v = out_fv.as_deref_mut().is_some_and(|fv| fv.remove(&v));
+                let (new_rb, c, tc) =
+                    optimize_expr(*rb, active_thunks, stats, out_fv.as_deref_mut());
+                if let Some(fv) = out_fv {
+                    if had_v {
+                        fv.insert(v.clone());
+                    } else {
+                        fv.remove(&v);
+                    }
+                }
                 changed |= c;
+                total_tc += tc;
                 (v, Box::new(new_rb))
             });
             (
@@ -2883,13 +3042,230 @@ fn optimize_expr(
                     ret: new_ret,
                 },
                 changed,
+                total_tc,
             )
         }
         CoreExpr::Resume(inner) => {
-            let (e, c) = optimize_expr(*inner, active_thunks, stats);
-            (CoreExpr::Resume(Box::new(e)), c)
+            let (e, c, tc) = optimize_expr(*inner, active_thunks, stats, out_fv);
+            (CoreExpr::Resume(Box::new(e)), c, tc)
         }
-        other => (other, false),
+        other => {
+            let tc = match out_fv {
+                Some(fv) => collect_fv_and_tail_calls(&other, fv),
+                None => count_tail_calls_fast(&other),
+            };
+            (other, false, tc)
+        }
+    }
+}
+
+fn count_tail_calls_fast(expr: &CoreExpr) -> usize {
+    match expr {
+        CoreExpr::App { is_tail: true, .. } | CoreExpr::CallClosure { is_tail: true, .. } => 1,
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            count_tail_calls_fast(e)
+        }
+        CoreExpr::Let { value, body, .. }
+        | CoreExpr::LetThunk { value, body, .. }
+        | CoreExpr::Assume { cond: value, body } => {
+            count_tail_calls_fast(value) + count_tail_calls_fast(body)
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            bindings
+                .iter()
+                .map(|rb| count_tail_calls_fast(&rb.value))
+                .sum::<usize>()
+                + count_tail_calls_fast(body)
+        }
+        CoreExpr::Join { body, cont, .. } => {
+            count_tail_calls_fast(body) + count_tail_calls_fast(cont)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            count_tail_calls_fast(cond)
+                + count_tail_calls_fast(then_br)
+                + count_tail_calls_fast(else_br)
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            count_tail_calls_fast(scrutinee)
+                + alts
+                    .iter()
+                    .map(|a| count_tail_calls_fast(&a.body))
+                    .sum::<usize>()
+                + default.as_ref().map_or(0, |d| count_tail_calls_fast(d))
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            count_tail_calls_fast(body)
+                + handlers
+                    .iter()
+                    .map(|h| count_tail_calls_fast(&h.body))
+                    .sum::<usize>()
+                + ret.as_ref().map_or(0, |(_, r)| count_tail_calls_fast(r))
+        }
+        _ => 0,
+    }
+}
+
+fn with_bound_names<R>(
+    out_fv: &mut BTreeSet<String>,
+    names: &[String],
+    f: impl FnOnce(&mut BTreeSet<String>) -> R,
+) -> R {
+    let prev: Vec<bool> = names.iter().map(|n| out_fv.remove(n)).collect();
+    let res = f(out_fv);
+    for (n, was_present) in names.iter().zip(prev) {
+        if was_present {
+            out_fv.insert(n.clone());
+        } else {
+            out_fv.remove(n);
+        }
+    }
+    res
+}
+
+fn collect_fv_and_tail_calls(expr: &CoreExpr, out_fv: &mut BTreeSet<String>) -> usize {
+    match expr {
+        CoreExpr::Var(v) => {
+            out_fv.insert(v.clone());
+            0
+        }
+        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => 0,
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            collect_fv_and_tail_calls(e, out_fv)
+        }
+        CoreExpr::Let {
+            name, value, body, ..
+        }
+        | CoreExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            let tc_v = collect_fv_and_tail_calls(value, out_fv);
+            let had = out_fv.remove(name);
+            let tc_b = collect_fv_and_tail_calls(body, out_fv);
+            if had {
+                out_fv.insert(name.clone());
+            } else {
+                out_fv.remove(name);
+            }
+            tc_v + tc_b
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let names: Vec<String> = bindings.iter().map(|rb| rb.name.clone()).collect();
+            with_bound_names(out_fv, &names, |fv| {
+                let mut tc = 0usize;
+                for rb in bindings {
+                    tc += collect_fv_and_tail_calls(&rb.value, fv);
+                }
+                tc + collect_fv_and_tail_calls(body, fv)
+            })
+        }
+        CoreExpr::Join {
+            params, body, cont, ..
+        } => {
+            let tc_b = with_bound_names(out_fv, params, |fv| collect_fv_and_tail_calls(body, fv));
+            tc_b + collect_fv_and_tail_calls(cont, out_fv)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::Perform { args, .. } => {
+            for a in args {
+                let _ = collect_fv_and_tail_calls(a, out_fv);
+            }
+            0
+        }
+        CoreExpr::App {
+            func,
+            args,
+            is_tail,
+        } => {
+            out_fv.insert(func.clone());
+            for a in args {
+                let _ = collect_fv_and_tail_calls(a, out_fv);
+            }
+            usize::from(*is_tail)
+        }
+        CoreExpr::Closure { func, captures } => {
+            out_fv.insert(func.clone());
+            for a in captures {
+                let _ = collect_fv_and_tail_calls(a, out_fv);
+            }
+            0
+        }
+        CoreExpr::CallClosure {
+            callee,
+            args,
+            is_tail,
+        } => {
+            let _ = collect_fv_and_tail_calls(callee, out_fv);
+            for a in args {
+                let _ = collect_fv_and_tail_calls(a, out_fv);
+            }
+            usize::from(*is_tail)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_fv_and_tail_calls(cond, out_fv)
+                + collect_fv_and_tail_calls(then_br, out_fv)
+                + collect_fv_and_tail_calls(else_br, out_fv)
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            let mut tc = collect_fv_and_tail_calls(scrutinee, out_fv);
+            for alt in alts {
+                tc += with_bound_names(out_fv, &alt.bindings, |fv| {
+                    collect_fv_and_tail_calls(&alt.body, fv)
+                });
+            }
+            if let Some(d) = default {
+                tc += collect_fv_and_tail_calls(d, out_fv);
+            }
+            tc
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            let mut tc = collect_fv_and_tail_calls(body, out_fv);
+            for h in handlers {
+                tc += with_bound_names(out_fv, &h.params, |fv| {
+                    collect_fv_and_tail_calls(&h.body, fv)
+                });
+            }
+            if let Some((v, rb)) = ret {
+                let had = out_fv.remove(v);
+                tc += collect_fv_and_tail_calls(rb, out_fv);
+                if had {
+                    out_fv.insert(v.clone());
+                } else {
+                    out_fv.remove(v);
+                }
+            }
+            tc
+        }
+        CoreExpr::Assume { cond, body } => {
+            collect_fv_and_tail_calls(cond, out_fv) + collect_fv_and_tail_calls(body, out_fv)
+        }
     }
 }
 
@@ -2975,58 +3351,6 @@ fn expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
         CoreExpr::Assume { cond, body } => {
             expr_mentions_var(cond, target) || expr_mentions_var(body, target)
         }
-    }
-}
-
-fn count_tail_calls(expr: &CoreExpr) -> usize {
-    match expr {
-        CoreExpr::App { is_tail: true, .. } | CoreExpr::CallClosure { is_tail: true, .. } => 1,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            count_tail_calls(e)
-        }
-        CoreExpr::Let { value, body, .. }
-        | CoreExpr::LetThunk { value, body, .. }
-        | CoreExpr::Assume { cond: value, body } => {
-            count_tail_calls(value) + count_tail_calls(body)
-        }
-        CoreExpr::LetRec { bindings, body } => {
-            bindings
-                .iter()
-                .map(|rb| count_tail_calls(&rb.value))
-                .sum::<usize>()
-                + count_tail_calls(body)
-        }
-        CoreExpr::Join { body, cont, .. } => count_tail_calls(body) + count_tail_calls(cont),
-        CoreExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => count_tail_calls(cond) + count_tail_calls(then_br) + count_tail_calls(else_br),
-        CoreExpr::Case {
-            scrutinee,
-            alts,
-            default,
-        } => {
-            count_tail_calls(scrutinee)
-                + alts
-                    .iter()
-                    .map(|a| count_tail_calls(&a.body))
-                    .sum::<usize>()
-                + default.as_ref().map_or(0, |d| count_tail_calls(d))
-        }
-        CoreExpr::Handle {
-            body,
-            handlers,
-            ret,
-        } => {
-            count_tail_calls(body)
-                + handlers
-                    .iter()
-                    .map(|h| count_tail_calls(&h.body))
-                    .sum::<usize>()
-                + ret.as_ref().map_or(0, |(_, r)| count_tail_calls(r))
-        }
-        _ => 0,
     }
 }
 

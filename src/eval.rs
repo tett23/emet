@@ -260,11 +260,17 @@ enum ThunkState {
     Done(RuntimeVal),
 }
 
+const SMALL_SCOPE_LIMIT: usize = 8;
+
 #[derive(Debug, Clone)]
 enum EnvNode {
     Scope {
         module_key: Option<String>,
         bindings: BTreeMap<String, RuntimeVal>,
+        parent: Option<Env>,
+    },
+    SmallScope {
+        bindings: Vec<(String, RuntimeVal)>,
         parent: Option<Env>,
     },
     WhereFrame {
@@ -283,6 +289,20 @@ impl Env {
             bindings,
             parent,
         }))
+    }
+
+    fn extend_from_vec(parent: Env, bindings: Vec<(String, RuntimeVal)>) -> Self {
+        if bindings.is_empty() {
+            return parent;
+        }
+        if bindings.len() <= SMALL_SCOPE_LIMIT {
+            return Self(Rc::new(EnvNode::SmallScope {
+                bindings,
+                parent: Some(parent),
+            }));
+        }
+        let map: BTreeMap<String, RuntimeVal> = bindings.into_iter().collect();
+        Self::scope(map, Some(parent))
     }
 
     fn module_scope(bindings: BTreeMap<String, RuntimeVal>, module_key: String) -> Self {
@@ -312,7 +332,7 @@ impl Env {
                     }
                     cur = parent.as_ref();
                 }
-                EnvNode::WhereFrame { parent, .. } => {
+                EnvNode::SmallScope { parent, .. } | EnvNode::WhereFrame { parent, .. } => {
                     cur = parent.as_ref();
                 }
             }
@@ -328,6 +348,12 @@ impl Env {
                     bindings, parent, ..
                 } => {
                     if let Some(v) = bindings.get(name) {
+                        return Some(v.clone());
+                    }
+                    cur = parent.as_ref();
+                }
+                EnvNode::SmallScope { bindings, parent } => {
+                    if let Some((_, v)) = bindings.iter().rev().find(|(k, _)| k == name) {
                         return Some(v.clone());
                     }
                     cur = parent.as_ref();
@@ -2168,6 +2194,12 @@ enum MatchStep {
     NeedForce(Rc<RefCell<ThunkState>>),
 }
 
+enum MatchIntoStep {
+    Matched,
+    Mismatch,
+    NeedForce(Rc<RefCell<ThunkState>>),
+}
+
 #[derive(Clone)]
 struct ReentrantBudget {
     remaining_steps: u64,
@@ -3678,20 +3710,21 @@ impl<'a> Machine<'a> {
                 tail: handle_tail,
             });
         };
-        match try_match_pattern(&ret_clause.pat.node, &val) {
-            MatchStep::Matched(bindings) => {
-                let ret_env = Env::scope(bindings, Some(handler.env));
+        let mut bindings = Vec::new();
+        match try_match_pattern_into(&ret_clause.pat.node, &val, &mut bindings) {
+            MatchIntoStep::Matched => {
+                let ret_env = Env::extend_from_vec(handler.env, bindings);
                 Ok(Control::Eval {
                     expr: ret_clause.body.node,
                     env: ret_env,
                     tail: handle_tail,
                 })
             }
-            MatchStep::Mismatch => Err(Self::err(
+            MatchIntoStep::Mismatch => Err(Self::err(
                 "E04105",
                 "non-exhaustive pattern match in `handle` return clause",
             )),
-            MatchStep::NeedForce(cell) => {
+            MatchIntoStep::NeedForce(cell) => {
                 self.kont.push(Frame::ResumeHandleReturn {
                     handler,
                     saved_hint_len,
@@ -3869,11 +3902,11 @@ impl<'a> Machine<'a> {
             ));
         }
         let eq = &fn_def.equations[eq_idx];
-        let mut combined_bindings = BTreeMap::new();
+        let mut combined_bindings = Vec::new();
         for (arg_idx, (pat, val)) in eq.params.iter().zip(args.iter()).enumerate() {
-            match try_match_pattern(&pat.node, val) {
-                MatchStep::Matched(b) => combined_bindings.extend(b),
-                MatchStep::Mismatch => {
+            match try_match_pattern_into(&pat.node, val, &mut combined_bindings) {
+                MatchIntoStep::Matched => {}
+                MatchIntoStep::Mismatch => {
                     return Ok(Control::MatchEqs {
                         fn_def,
                         eq_idx: eq_idx + 1,
@@ -3882,7 +3915,7 @@ impl<'a> Machine<'a> {
                         tail,
                     });
                 }
-                MatchStep::NeedForce(cell) => {
+                MatchIntoStep::NeedForce(cell) => {
                     self.kont.push(Frame::ResumeEqMatch {
                         fn_def,
                         eq_idx,
@@ -3896,7 +3929,7 @@ impl<'a> Machine<'a> {
             }
         }
 
-        let body_env = Env::scope(combined_bindings, Some(fn_env.clone()));
+        let body_env = Env::extend_from_vec(fn_env.clone(), combined_bindings);
         match &eq.body {
             EqBody::Simple(e) => Ok(Control::Eval {
                 expr: e.node.clone(),
@@ -3928,9 +3961,10 @@ impl<'a> Machine<'a> {
                 "non-exhaustive pattern match in `case` expression",
             ));
         }
-        match try_match_pattern(&branches[branch_idx].pat.node, &scrutinee) {
-            MatchStep::Matched(bindings) => {
-                let branch_env = Env::scope(bindings, Some(env.clone()));
+        let mut bindings = Vec::new();
+        match try_match_pattern_into(&branches[branch_idx].pat.node, &scrutinee, &mut bindings) {
+            MatchIntoStep::Matched => {
+                let branch_env = Env::extend_from_vec(env.clone(), bindings);
                 match &branches[branch_idx].body {
                     EqBody::Simple(e) => Ok(Control::Eval {
                         expr: e.node.clone(),
@@ -3947,14 +3981,14 @@ impl<'a> Machine<'a> {
                     ),
                 }
             }
-            MatchStep::Mismatch => Ok(Control::MatchCase {
+            MatchIntoStep::Mismatch => Ok(Control::MatchCase {
                 scrutinee,
                 branches,
                 branch_idx: branch_idx + 1,
                 env,
                 tail,
             }),
-            MatchStep::NeedForce(cell) => {
+            MatchIntoStep::NeedForce(cell) => {
                 self.kont.push(Frame::ResumeCaseMatch {
                     branches,
                     branch_idx,
@@ -9727,92 +9761,85 @@ enum StepResult {
 }
 
 fn try_match_pattern(pat: &Pattern, val: &RuntimeVal) -> MatchStep {
+    let mut bindings = Vec::new();
+    match try_match_pattern_into(pat, val, &mut bindings) {
+        MatchIntoStep::Matched => MatchStep::Matched(bindings.into_iter().collect()),
+        MatchIntoStep::Mismatch => MatchStep::Mismatch,
+        MatchIntoStep::NeedForce(cell) => MatchStep::NeedForce(cell),
+    }
+}
+
+fn try_match_pattern_into(
+    pat: &Pattern,
+    val: &RuntimeVal,
+    out: &mut Vec<(String, RuntimeVal)>,
+) -> MatchIntoStep {
     match pat {
-        Pattern::Wildcard => MatchStep::Matched(BTreeMap::new()),
+        Pattern::Wildcard => MatchIntoStep::Matched,
         Pattern::Var(name) => {
-            let mut m = BTreeMap::new();
-            m.insert(name.clone(), val.clone());
-            MatchStep::Matched(m)
+            out.push((name.clone(), val.clone()));
+            MatchIntoStep::Matched
         }
-        Pattern::Lazy(inner) => try_match_pattern(&inner.node, val),
+        Pattern::Lazy(inner) => try_match_pattern_into(&inner.node, val, out),
         _ => {
             if let RuntimeVal::Thunk(cell) = val {
-                return MatchStep::NeedForce(Rc::clone(cell));
+                return MatchIntoStep::NeedForce(Rc::clone(cell));
             }
             match (pat, val) {
-                (Pattern::Unit, RuntimeVal::Unit) => MatchStep::Matched(BTreeMap::new()),
-                (Pattern::Bool(a), RuntimeVal::Bool(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
-                (Pattern::Nat(a), RuntimeVal::Nat(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
+                (Pattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
+                (Pattern::Bool(a), RuntimeVal::Bool(b)) if a == b => MatchIntoStep::Matched,
+                (Pattern::Nat(a), RuntimeVal::Nat(b)) if a == b => MatchIntoStep::Matched,
                 (Pattern::Nat(a), RuntimeVal::Int(b)) if &BigInt::from_nat(a.clone()) == b => {
-                    MatchStep::Matched(BTreeMap::new())
+                    MatchIntoStep::Matched
                 }
                 (Pattern::NegNat(a), RuntimeVal::Int(b))
                     if &BigInt::from_nat(a.clone()).negate() == b =>
                 {
-                    MatchStep::Matched(BTreeMap::new())
+                    MatchIntoStep::Matched
                 }
-                (Pattern::Rat(a), RuntimeVal::Rat(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
+                (Pattern::Rat(a), RuntimeVal::Rat(b)) if a == b => MatchIntoStep::Matched,
                 (Pattern::NegRat(a), RuntimeVal::Rat(b)) if &a.negate() == b => {
-                    MatchStep::Matched(BTreeMap::new())
+                    MatchIntoStep::Matched
                 }
-                (Pattern::Char(a), RuntimeVal::Char(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
-                (Pattern::String(a), RuntimeVal::String(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
-                (Pattern::Symbol(a), RuntimeVal::Symbol(b)) if a == b => {
-                    MatchStep::Matched(BTreeMap::new())
-                }
+                (Pattern::Char(a), RuntimeVal::Char(b)) if a == b => MatchIntoStep::Matched,
+                (Pattern::String(a), RuntimeVal::String(b)) if a == b => MatchIntoStep::Matched,
+                (Pattern::Symbol(a), RuntimeVal::Symbol(b)) if a == b => MatchIntoStep::Matched,
                 (Pattern::Tuple(ps), RuntimeVal::Tuple(vs)) if ps.len() == vs.len() => {
-                    let mut acc = BTreeMap::new();
                     for (p, v) in ps.iter().zip(vs.iter()) {
-                        match try_match_pattern(&p.node, v) {
-                            MatchStep::Matched(b) => acc.extend(b),
+                        match try_match_pattern_into(&p.node, v, out) {
+                            MatchIntoStep::Matched => {}
                             other => return other,
                         }
                     }
-                    MatchStep::Matched(acc)
+                    MatchIntoStep::Matched
                 }
                 (Pattern::List(ps), RuntimeVal::List(cell)) => {
                     let mut cur = Rc::clone(cell);
-                    let mut acc = BTreeMap::new();
                     for p in ps {
                         let Some((h, t)) = list_uncons(&cur) else {
-                            return MatchStep::Mismatch;
+                            return MatchIntoStep::Mismatch;
                         };
-                        match try_match_pattern(&p.node, &h) {
-                            MatchStep::Matched(b) => acc.extend(b),
+                        match try_match_pattern_into(&p.node, &h, out) {
+                            MatchIntoStep::Matched => {}
                             other => return other,
                         }
                         cur = t;
                     }
                     if list_uncons(&cur).is_none() {
-                        MatchStep::Matched(acc)
+                        MatchIntoStep::Matched
                     } else {
-                        MatchStep::Mismatch
+                        MatchIntoStep::Mismatch
                     }
                 }
                 (Pattern::Cons(hp, tp), RuntimeVal::List(cell)) => match list_uncons(cell) {
                     Some((h, t)) => {
-                        let mut acc = BTreeMap::new();
-                        match try_match_pattern(&hp.node, &h) {
-                            MatchStep::Matched(b) => acc.extend(b),
+                        match try_match_pattern_into(&hp.node, &h, out) {
+                            MatchIntoStep::Matched => {}
                             other => return other,
                         }
-                        match try_match_pattern(&tp.node, &RuntimeVal::List(t)) {
-                            MatchStep::Matched(b) => acc.extend(b),
-                            other => return other,
-                        }
-                        MatchStep::Matched(acc)
+                        try_match_pattern_into(&tp.node, &RuntimeVal::List(t), out)
                     }
-                    None => MatchStep::Mismatch,
+                    None => MatchIntoStep::Mismatch,
                 },
                 (
                     Pattern::Con { name, args },
@@ -9820,14 +9847,13 @@ fn try_match_pattern(pat: &Pattern, val: &RuntimeVal) -> MatchStep {
                         ctor_name, fields, ..
                     },
                 ) if name == ctor_name && args.len() == fields.len() => {
-                    let mut acc = BTreeMap::new();
                     for (p, v) in args.iter().zip(fields.iter()) {
-                        match try_match_pattern(&p.node, v) {
-                            MatchStep::Matched(b) => acc.extend(b),
+                        match try_match_pattern_into(&p.node, v, out) {
+                            MatchIntoStep::Matched => {}
                             other => return other,
                         }
                     }
-                    MatchStep::Matched(acc)
+                    MatchIntoStep::Matched
                 }
                 (
                     Pattern::Record {
@@ -9841,19 +9867,18 @@ fn try_match_pattern(pat: &Pattern, val: &RuntimeVal) -> MatchStep {
                         ..
                     },
                 ) if name == ctor_name => {
-                    let mut acc = BTreeMap::new();
                     for (fname, fpat) in pfields {
                         let Some(idx) = fnames.iter().position(|n| n == fname) else {
-                            return MatchStep::Mismatch;
+                            return MatchIntoStep::Mismatch;
                         };
-                        match try_match_pattern(&fpat.node, &fields[idx]) {
-                            MatchStep::Matched(b) => acc.extend(b),
+                        match try_match_pattern_into(&fpat.node, &fields[idx], out) {
+                            MatchIntoStep::Matched => {}
                             other => return other,
                         }
                     }
-                    MatchStep::Matched(acc)
+                    MatchIntoStep::Matched
                 }
-                _ => MatchStep::Mismatch,
+                _ => MatchIntoStep::Mismatch,
             }
         }
     }
@@ -11307,6 +11332,17 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                 bindings, parent, ..
             } => {
                 // Skip top-level global scope when parent is None to avoid duplicating whole program
+                if parent.is_none() {
+                    break;
+                }
+                let frozen_map = bindings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), freeze_runtime_val(v, seen_envs)))
+                    .collect();
+                layers.push(frozen_map);
+                cur = parent.as_ref();
+            }
+            EnvNode::SmallScope { bindings, parent } => {
                 if parent.is_none() {
                     break;
                 }
