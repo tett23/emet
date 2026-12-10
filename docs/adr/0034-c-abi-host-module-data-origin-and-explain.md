@@ -1,6 +1,6 @@
 # ADR 0034: C ABI ホストモジュール登録および関数呼び戻し、`$data` 定義モジュール修飾、および `explain` C ABI の導入
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

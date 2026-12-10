@@ -1,6 +1,6 @@
 # ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

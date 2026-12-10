@@ -1,6 +1,6 @@
 # ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
