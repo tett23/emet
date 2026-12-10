@@ -64,10 +64,10 @@ fn empty_module_with_body(name: &str, body: FrontendExpr) -> FrontendCoreModule 
 }
 
 #[test]
-fn adr0027_i1_cargo_mimoid_latest_rev_musl_and_float64_c_abi() {
+fn adr0038_i1_adr0027_i1_cargo_mimoid_latest_rev_musl_and_float64_c_abi() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "30a6d1ce8483a292af57dcb5aee35ff46f3b9d65";
+    let expected_rev = "840acc992e32eb277ff0b87a64a1049c68bde672";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -888,7 +888,7 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
 }
 
 #[test]
-fn adr0027_a3_docs_specifications_formal_table_and_readme_synced() {
+fn adr0038_a3_adr0027_a3_docs_specifications_formal_table_and_readme_synced() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let adr27 =
         fs::read_to_string(root.join("docs/adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md"))
@@ -900,8 +900,8 @@ fn adr0027_a3_docs_specifications_formal_table_and_readme_synced() {
     let readme = fs::read_to_string(root.join("README.md")).expect("README.md");
     let readme_ja = fs::read_to_string(root.join("README.ja.md")).expect("README.ja.md");
 
-    assert!(adr27.contains("Status: accepted\n"));
-    assert!(specs.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`accepted`）"));
+    assert!(adr27.contains("Status: superseded ["));
+    assert!(specs.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`"));
     assert!(specs.contains("0x001F") || specs.contains("0x001f"));
     assert!(specs.contains("--link-mcor"));
     assert!(specs.contains("link_and_compile_mcore_binaries"));

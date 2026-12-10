@@ -58,7 +58,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 ## Embedding Library & C ABI
 
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
-It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`.
+It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
 ## Development
 
