@@ -58,6 +58,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 ## Embedding Library & C ABI
 
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `Value::HostOpaque`, spread limits, and pure IDE queries) and a CBOR-based C ABI (`emet_call_cbor`, `emet_compile_cbor`, `emet_ide_query_cbor`) for host runtimes.
+It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`.
 
 ## Development
 
@@ -74,7 +75,7 @@ The hooks enforce two repository rules locally:
 - `.githooks/pre-commit` runs `adr-guard` to ensure committed ADRs are immutable except for status lines and links, and that ADR references have links.
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
-CI runs the [CI workflow](.github/workflows/ci.yml) (parallel cached `rust-test`, `rust-musl`, and 12-target smoke `fuzz` jobs covering `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked --all-targets`, static musl verification, and `scripts/ci/validate-budgets.sh`), the [Budget CI workflow](.github/workflows/budget-ci.yml) (three-stage `collect`/`measure`/`report` checks against [docs/budgets.md](docs/budgets.md) enforcing 16 ms LSP medians and a 300 s PR CI P95 budget), the [Docs workflow](.github/workflows/docs.yml), the [Formal workflow](.github/workflows/formal.yml) (Lean 4 proof checking and TLC model checking on non-doc pull requests and nightly schedules), and the [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml) (twice-weekly 600-second runs over the isolated `fuzz/` workspace).
+CI runs the [CI workflow](.github/workflows/ci.yml) (parallel cached `rust-test`, `rust-musl`, and 12-target smoke `fuzz` jobs covering `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked --all-targets`, static musl verification, `wasm32-wasip1` `libemet.a` build verification, and `scripts/ci/validate-budgets.sh`), the [Budget CI workflow](.github/workflows/budget-ci.yml) (three-stage `collect`/`measure`/`report` checks against [docs/budgets.md](docs/budgets.md) enforcing 16 ms LSP medians and a 300 s PR CI P95 budget), the [Docs workflow](.github/workflows/docs.yml), the [Formal workflow](.github/workflows/formal.yml) (Lean 4 proof checking and TLC model checking on non-doc pull requests and nightly schedules), and the [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml) (twice-weekly 600-second runs over the isolated `fuzz/` workspace).
 A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds, fuzz smoke runs, and tests.
 
 Run the full test suite with Cargo:

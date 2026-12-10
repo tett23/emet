@@ -189,6 +189,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
+  WebAssembly ターゲットの `wasm32-wasip1`（`target_os = "wasi"`）では外部クレートを追加せず、`wasi_snapshot_preview1` の `random_get` 直接宣言、`OnceLock<Instant>` 基準の `monotonic_nanos`、`SystemTime` の `wall_time_secs`、`std::thread::sleep` による `sleep_ms`、非対応 POSIX 機能（`SigNote`、`pid`、`RawTermiosGuard`）への `ENOSYS`（`52`）返却、`hostname` の `None` 返却、および空の `CertPool::load_system_roots` を実装する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
   サンドボックスが指定された `RuntimeHostHandler` は、正規化済みの `canonical_sandbox_root` を保持し、未存在リーフを含む各要素のシンボリックリンク解決結果がその配下に収まることを強制する（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
   また `RuntimeHostHandler` は、`Console.readLine`（注入可能リーダ対応、末尾改行除去、および EOF 時空文字列返却）と `Exit.exitWith`（`std::process::exit` を呼ばずに `exit_code: Option<i64>` として評価器およびランナー境界へ伝播する構造化終了シグナル）を含む組み込みホストエフェクト一式を実行する（[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md)）。
 - **pure Rust ネットワーク、暗号、TLS、および X.509**：`/etc/hosts` と `/etc/resolv.conf` を直接読む DNS リゾルバ（UDP EDNS0 `1232` バイトと `Truncated` 時 TCP フォールバック）、pure Rust 暗号プリミティブ（`openssl` や FFI 非依存）、TLS 1.2 および TLS 1.3、ならびに SAN 検証（CN 無視）と循環および検証回数上限（`maxChainSignatureChecks = 100`）を備えた X.509 パス検証を Go の実装と適合テスト群を手本に実装する。
@@ -223,6 +224,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
   また、`EmbedEngine::emit_mcore_ir` および `LoadedProgram::emit_mcore_ir` / `emit_mcore_ir_v2` は外部プロセスを起動せずインメモリ `Vec<u8>` として `MCOR` v1/v2 を返し、`EmbedEngine::compile_project`、`EmbedEngine::compile_memory_project`、`EmbedEngine::link_and_compile_mcore_binaries`、および `LoadedProgram::compile` は `EmbedCompileOptions`（`target`、`emit`、`ResourceLimits`、`HostDispatchMode`）と `HostModuleSpec`（`opaque_types` と `effects`）を統合して `mimoid` による AOT コンパイル済みバイト列と `AbiManifest`（Wasm 時はカスタムセクション `mimoid.abi.v1`、`Float64` は `"float64"` へ写像）を返す（[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）。
 - **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開する。
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は依存ゼロの `mimoid` のみ）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する。
+  また `cargo build --target wasm32-wasip1 --lib --locked`（および `--release`）により、外部 WASI クレートおよび `wasi-libc` への依存なしで `wasm32-wasip1` 向け静的ライブラリ `libemet.a` を生成する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
 
 ## 非信頼入力ファジング基盤
 
@@ -238,6 +240,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
 - **PR CI 予算（300 s）**：[CI ワークフロー](../.github/workflows/ci.yml) は `rust` 検査を `rust-test` と `rust-musl` に並列分割し、40 桁 SHA で固定した `actions/cache` で `rust-test`、`rust-musl`、および 12 ターゲット `fuzz` ジョブの成果物を再利用してクリティカルパス所要時間の第 `95` 百分位を `300` s 以下に保つ。
+  `rust-test` には `wasm32-wasip1` ターゲット導入を、`rust-musl` には静的 `musl` 検証に加えて `wasm32-wasip1` の `clippy` と `libemet.a` 生成検証を組み込んでいる（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
   `rust-test` 内では `scripts/ci/validate-budgets.sh` が模擬 CI 履歴（`count: 20`、`p95: 300`）で `bin/budget-check --measure-to` の全 `5` 行が `R` となることを検証する。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
@@ -274,3 +277,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
 - [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`accepted`）
 - [ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備](adr/0036-golem-stdlib-list-and-string-functions.md)（`accepted`）
+- [ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応](adr/0037-wasm32-wasip1-staticlib-support.md)（`accepted`）

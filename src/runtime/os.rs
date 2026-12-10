@@ -22,6 +22,7 @@ impl fmt::Display for OsError {
 
 impl std::error::Error for OsError {}
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
 const EINVAL: i32 = 22;
@@ -30,6 +31,8 @@ const EOVERFLOW: i32 = 75;
 const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
 const EAGAIN: i32 = 35;
+#[cfg(target_os = "wasi")]
+const ENOSYS: i32 = 52;
 
 /// Resolved vDSO function pointers in the current process address space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2221,11 +2224,60 @@ pub mod darwin {
     }
 }
 
+#[cfg(target_os = "wasi")]
+mod wasi {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use super::{EINVAL, EOVERFLOW, OsError};
+
+    static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    unsafe extern "C" {
+        fn random_get(buf: *mut u8, buf_len: usize) -> u16;
+    }
+
+    pub fn wall_time_secs() -> Result<i64, OsError> {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| OsError { errno: EINVAL })?;
+        i64::try_from(dur.as_secs()).map_err(|_| OsError { errno: EOVERFLOW })
+    }
+
+    pub fn monotonic_nanos() -> Result<u64, OsError> {
+        let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+        u64::try_from(origin.elapsed().as_nanos()).map_err(|_| OsError { errno: EOVERFLOW })
+    }
+
+    pub fn sleep_ms(ms: u64) -> Result<(), OsError> {
+        std::thread::sleep(Duration::from_millis(ms));
+        Ok(())
+    }
+
+    pub fn random_bytes(buf: &mut [u8]) -> Result<(), OsError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `buf.as_mut_ptr()` points to `buf.len()` writable bytes for the call duration.
+        let code = unsafe { random_get(buf.as_mut_ptr(), buf.len()) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(OsError {
+                errno: i32::from(code),
+            })
+        }
+    }
+}
+
 /// Async-signal-safe pipe notification primitive modeled after Go's `sigNote` (`os_darwin.go`).
 ///
 /// Only the write end is `O_NONBLOCK`; the read end remains blocking for `wait` (`sigNoteSleep`).
 pub struct SigNote {
+    #[cfg_attr(target_os = "wasi", allow(dead_code))]
     read_fd: i32,
+    #[cfg_attr(target_os = "wasi", allow(dead_code))]
     write_fd: i32,
 }
 
@@ -2250,6 +2302,10 @@ impl SigNote {
                 write_fd: wfd,
             })
         }
+        #[cfg(target_os = "wasi")]
+        {
+            Err(OsError { errno: ENOSYS })
+        }
     }
 
     /// Returns whether the read end has `O_NONBLOCK` enabled (expected `false`).
@@ -2263,6 +2319,10 @@ impl SigNote {
         #[cfg(target_os = "macos")]
         {
             darwin::fd_has_nonblock(self.read_fd)
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            false
         }
     }
 
@@ -2278,64 +2338,89 @@ impl SigNote {
         {
             darwin::fd_has_nonblock(self.write_fd)
         }
+        #[cfg(target_os = "wasi")]
+        {
+            false
+        }
     }
 
     /// Sends a wakeup byte without allocating or locking (`EINTR`/`EAGAIN` safe).
     pub fn wake(&self) -> Result<(), OsError> {
-        let byte = [1u8; 1];
-        #[cfg(target_os = "linux")]
-        let res = linux::write_fd(self.write_fd, &byte);
-        #[cfg(target_os = "macos")]
-        let res = darwin::write_fd(self.write_fd, &byte);
-        match res {
-            Ok(_) => Ok(()),
-            Err(e) if e.errno == EAGAIN => Ok(()),
-            Err(e) => Err(e),
+        #[cfg(target_os = "wasi")]
+        {
+            Err(OsError { errno: ENOSYS })
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let byte = [1u8; 1];
+            #[cfg(target_os = "linux")]
+            let res = linux::write_fd(self.write_fd, &byte);
+            #[cfg(target_os = "macos")]
+            let res = darwin::write_fd(self.write_fd, &byte);
+            match res {
+                Ok(_) => Ok(()),
+                Err(e) if e.errno == EAGAIN => Ok(()),
+                Err(e) => Err(e),
+            }
         }
     }
 
     /// Blocks until a wakeup byte is received (modeled after Go's `sigNoteSleep`).
     pub fn wait(&self) -> Result<(), OsError> {
-        let mut byte = [0u8; 1];
-        #[cfg(target_os = "linux")]
-        let n = linux::read_fd(self.read_fd, &mut byte)?;
-        #[cfg(target_os = "macos")]
-        let n = darwin::read_fd(self.read_fd, &mut byte)?;
-        if n == 0 {
-            return Err(OsError { errno: EIO });
+        #[cfg(target_os = "wasi")]
+        {
+            Err(OsError { errno: ENOSYS })
         }
-        Ok(())
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut byte = [0u8; 1];
+            #[cfg(target_os = "linux")]
+            let n = linux::read_fd(self.read_fd, &mut byte)?;
+            #[cfg(target_os = "macos")]
+            let n = darwin::read_fd(self.read_fd, &mut byte)?;
+            if n == 0 {
+                return Err(OsError { errno: EIO });
+            }
+            Ok(())
+        }
     }
 
     /// Non-blocking poll + drain of pending notification bytes; returns `true` if signaled.
     pub fn try_wait(&self) -> Result<bool, OsError> {
-        let mut buf = [0u8; 64];
-        let mut signaled = false;
-        loop {
-            #[cfg(target_os = "linux")]
-            let readable = {
-                let mut pfd = [linux::PollFd {
-                    fd: self.read_fd,
-                    events: linux::POLLIN,
-                    revents: 0,
-                }];
-                linux::poll(&mut pfd, 0)? > 0 && (pfd[0].revents & linux::POLLIN) != 0
-            };
-            #[cfg(target_os = "macos")]
-            let readable = darwin::poll_readable(self.read_fd)?;
+        #[cfg(target_os = "wasi")]
+        {
+            Err(OsError { errno: ENOSYS })
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut buf = [0u8; 64];
+            let mut signaled = false;
+            loop {
+                #[cfg(target_os = "linux")]
+                let readable = {
+                    let mut pfd = [linux::PollFd {
+                        fd: self.read_fd,
+                        events: linux::POLLIN,
+                        revents: 0,
+                    }];
+                    linux::poll(&mut pfd, 0)? > 0 && (pfd[0].revents & linux::POLLIN) != 0
+                };
+                #[cfg(target_os = "macos")]
+                let readable = darwin::poll_readable(self.read_fd)?;
 
-            if !readable {
-                return Ok(signaled);
-            }
-            #[cfg(target_os = "linux")]
-            let res = linux::read_fd(self.read_fd, &mut buf);
-            #[cfg(target_os = "macos")]
-            let res = darwin::read_fd(self.read_fd, &mut buf);
-            match res {
-                Ok(0) => return Ok(signaled),
-                Ok(_) => signaled = true,
-                Err(e) if e.errno == EAGAIN => return Ok(signaled),
-                Err(e) => return Err(e),
+                if !readable {
+                    return Ok(signaled);
+                }
+                #[cfg(target_os = "linux")]
+                let res = linux::read_fd(self.read_fd, &mut buf);
+                #[cfg(target_os = "macos")]
+                let res = darwin::read_fd(self.read_fd, &mut buf);
+                match res {
+                    Ok(0) => return Ok(signaled),
+                    Ok(_) => signaled = true,
+                    Err(e) if e.errno == EAGAIN => return Ok(signaled),
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -2366,6 +2451,10 @@ pub fn pid() -> Result<u32, OsError> {
     {
         Ok(darwin::current_pid())
     }
+    #[cfg(target_os = "wasi")]
+    {
+        Err(OsError { errno: ENOSYS })
+    }
 }
 
 /// Returns a monotonic clock timestamp in nanoseconds.
@@ -2378,6 +2467,10 @@ pub fn monotonic_nanos() -> Result<u64, OsError> {
     {
         darwin::monotonic_nanos()
     }
+    #[cfg(target_os = "wasi")]
+    {
+        wasi::monotonic_nanos()
+    }
 }
 
 /// Returns wall-clock UNIX epoch seconds.
@@ -2389,6 +2482,10 @@ pub fn wall_time_secs() -> Result<i64, OsError> {
     #[cfg(target_os = "macos")]
     {
         darwin::wall_time_secs()
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        wasi::wall_time_secs()
     }
 }
 
@@ -2403,6 +2500,10 @@ pub fn random_bytes(buf: &mut [u8]) -> Result<(), OsError> {
         darwin::random_bytes(buf);
         Ok(())
     }
+    #[cfg(target_os = "wasi")]
+    {
+        wasi::random_bytes(buf)
+    }
 }
 
 /// Sleeps for `ms` milliseconds.
@@ -2414,6 +2515,10 @@ pub fn sleep_ms(ms: u64) -> Result<(), OsError> {
     #[cfg(target_os = "macos")]
     {
         darwin::sleep_ms(ms)
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        wasi::sleep_ms(ms)
     }
 }
 
@@ -2428,10 +2533,15 @@ pub fn hostname() -> Option<String> {
     {
         darwin::hostname()
     }
+    #[cfg(target_os = "wasi")]
+    {
+        None
+    }
 }
 
 /// RAII guard switching a TTY file descriptor to raw non-canonical mode and restoring on drop.
 pub struct RawTermiosGuard {
+    #[cfg_attr(target_os = "wasi", allow(dead_code))]
     fd: i32,
     #[cfg(target_os = "linux")]
     orig: linux::KernelTermios,
@@ -2451,6 +2561,11 @@ impl RawTermiosGuard {
         {
             let orig = darwin::enable_raw_termios(fd)?;
             Ok(Self { fd, orig })
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            let _ = fd;
+            Err(OsError { errno: ENOSYS })
         }
     }
 }

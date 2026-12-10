@@ -47,6 +47,8 @@ jobs:
             ${{ runner.os }}-rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
             ${{ runner.os }}-rust-test-
       - run: rustc --version && cargo fmt --version && cargo clippy --version
+      - name: Install wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build release emet binary for LSP budget verification
@@ -97,6 +99,15 @@ jobs:
           done
       - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
         run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
+      - name: Install wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - name: Build wasm32-wasip1 staticlib and verify archive
+        run: |
+          set -eu
+          cargo clippy --target wasm32-wasip1 --lib --locked -- -D warnings
+          RUSTFLAGS="-D warnings" cargo build --locked --target wasm32-wasip1 --lib
+          test -f target/wasm32-wasip1/debug/libemet.a
+          ar -t target/wasm32-wasip1/debug/libemet.a >/dev/null
 
   fuzz:
     needs: classify
