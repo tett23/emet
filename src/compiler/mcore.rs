@@ -213,6 +213,7 @@ pub enum CoreExpr {
     },
     MakeCon {
         type_name: String,
+        type_module: Option<String>,
         tag: u32,
         ctor_name: String,
         field_names: Option<Vec<String>>,
@@ -404,6 +405,7 @@ impl CoreExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtorMeta {
     pub type_name: String,
+    pub type_module: Option<String>,
     pub ctor_name: String,
     pub tag: u32,
     pub order: usize,
@@ -484,6 +486,7 @@ struct PendingInstance {
     inst_fn_name: String,
     type_key: String,
     eqs: Vec<FunEq>,
+    module_id: String,
     module_renames: BTreeMap<String, String>,
     qualified_aliases: BTreeMap<String, String>,
 }
@@ -496,12 +499,14 @@ struct PendingTopFn {
     full_sig: Option<TypeExpr>,
     eqs: Vec<FunEq>,
     constraints: Vec<TypeConstraint>,
+    module_id: String,
     module_renames: BTreeMap<String, String>,
     qualified_aliases: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct FnLowerScope {
+    module_id: String,
     module_renames: BTreeMap<String, String>,
     qualified_aliases: BTreeMap<String, String>,
     where_fns: BTreeMap<String, WhereFnInfo>,
@@ -512,6 +517,7 @@ struct FnLowerScope {
 
 struct LowerCtx {
     ctors: BTreeMap<String, CtorMeta>,
+    module_ctors: BTreeMap<(String, String), CtorMeta>,
     fn_arities: BTreeMap<String, usize>,
     fn_ret_types: BTreeMap<String, String>,
     op_to_effects: BTreeMap<String, Vec<String>>,
@@ -526,6 +532,12 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
+    fn lookup_ctor(&self, module_id: &str, ctor_name: &str) -> Option<&CtorMeta> {
+        self.module_ctors
+            .get(&(module_id.to_owned(), ctor_name.to_owned()))
+            .or_else(|| self.ctors.get(ctor_name))
+    }
+
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id += 1;
@@ -569,6 +581,7 @@ impl LowerCtx {
             }
         }
         let scope = FnLowerScope {
+            module_id: pending.module_id,
             module_renames: pending.module_renames,
             qualified_aliases: pending.qualified_aliases,
             where_fns: BTreeMap::new(),
@@ -618,6 +631,7 @@ pub fn lower_modules_to_mcore(
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let mut ctx = LowerCtx {
         ctors: default_ctors(),
+        module_ctors: BTreeMap::new(),
         fn_arities: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
         op_to_effects: default_op_to_effects(),
@@ -669,6 +683,11 @@ pub fn lower_modules_to_mcore(
                     }
                 }
                 Decl::Data { name, ctors, .. } => {
+                    let type_module = if m_in.module_id.is_empty() {
+                        Some("package".to_owned())
+                    } else {
+                        Some(m_in.module_id.clone())
+                    };
                     for (tag_idx, ctor) in ctors.iter().enumerate() {
                         let (arity, field_names) = match &ctor.node.kind {
                             CtorKind::Positional(tys) => (tys.len(), None),
@@ -678,17 +697,20 @@ pub fn lower_modules_to_mcore(
                             ),
                             CtorKind::Gadt(ty) => (count_gadt_arity(&ty.node), None),
                         };
-                        ctx.ctors.insert(
-                            ctor.node.name.clone(),
-                            CtorMeta {
-                                type_name: name.clone(),
-                                ctor_name: ctor.node.name.clone(),
-                                tag: u32::try_from(tag_idx).unwrap_or(u32::MAX),
-                                order: tag_idx,
-                                arity,
-                                field_names,
-                            },
+                        let meta = CtorMeta {
+                            type_name: name.clone(),
+                            type_module: type_module.clone(),
+                            ctor_name: ctor.node.name.clone(),
+                            tag: u32::try_from(tag_idx).unwrap_or(u32::MAX),
+                            order: tag_idx,
+                            arity,
+                            field_names,
+                        };
+                        ctx.module_ctors.insert(
+                            (m_in.module_id.clone(), ctor.node.name.clone()),
+                            meta.clone(),
                         );
+                        ctx.ctors.insert(ctor.node.name.clone(), meta);
                     }
                 }
                 Decl::Effect { name, ops, .. } => {
@@ -738,6 +760,7 @@ pub fn lower_modules_to_mcore(
                         dict_ctor.clone(),
                         CtorMeta {
                             type_name: dict_ctor.clone(),
+                            type_module: None,
                             ctor_name: dict_ctor,
                             tag: 0,
                             order: 0,
@@ -825,6 +848,7 @@ pub fn lower_modules_to_mcore(
                         inst_fn_name,
                         type_key: type_key.clone(),
                         eqs: meqs,
+                        module_id: m_in.module_id.clone(),
                         module_renames: mod_renames.clone(),
                         qualified_aliases: m_in.qualified_aliases.clone(),
                     });
@@ -849,6 +873,7 @@ pub fn lower_modules_to_mcore(
                                 inst_fn_name,
                                 type_key: type_key.clone(),
                                 eqs: def_eqs.clone(),
+                                module_id: m_in.module_id.clone(),
                                 module_renames: mod_renames.clone(),
                                 qualified_aliases: m_in.qualified_aliases.clone(),
                             });
@@ -879,6 +904,7 @@ pub fn lower_modules_to_mcore(
                 full_sig,
                 eqs: eqs.clone(),
                 constraints: constraints.clone(),
+                module_id: m_in.module_id.clone(),
                 module_renames: mod_renames.clone(),
                 qualified_aliases: m_in.qualified_aliases.clone(),
             };
@@ -896,6 +922,7 @@ pub fn lower_modules_to_mcore(
         let mut spec_type_map = BTreeMap::new();
         spec_type_map.insert("a".to_owned(), inst.type_key);
         let scope = FnLowerScope {
+            module_id: inst.module_id,
             module_renames: inst.module_renames,
             qualified_aliases: inst.qualified_aliases,
             where_fns: BTreeMap::new(),
@@ -936,6 +963,7 @@ pub fn lower_modules_to_mcore(
 
         if pfn.constraints.is_empty() {
             let scope = FnLowerScope {
+                module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
@@ -964,6 +992,7 @@ pub fn lower_modules_to_mcore(
                 dict_param_names.push(dname);
             }
             let scope = FnLowerScope {
+                module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
@@ -1043,6 +1072,7 @@ fn default_ctors() -> BTreeMap<String, CtorMeta> {
             name.to_owned(),
             CtorMeta {
                 type_name: ty.to_owned(),
+                type_module: None,
                 ctor_name: name.to_owned(),
                 tag,
                 order,
@@ -2116,11 +2146,12 @@ fn lower_expr(
             if name == "False" {
                 return Ok(CoreExpr::Lit(CoreLit::Bool(false)));
             }
-            let meta = ctx.ctors.get(name).cloned();
+            let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();
             Ok(CoreExpr::MakeCon {
                 type_name: meta
                     .as_ref()
                     .map_or_else(|| name.clone(), |m| m.type_name.clone()),
+                type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
                 tag: meta.as_ref().map_or(0, |m| m.tag),
                 ctor_name: name.clone(),
                 field_names: meta.and_then(|m| m.field_names),
@@ -2148,7 +2179,7 @@ fn lower_expr(
             Ok(CoreExpr::MakeList(items))
         }
         Expr::Record { name, fields } => {
-            let meta = ctx.ctors.get(name).cloned();
+            let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();
             let ordered_names: Vec<String> = meta
                 .as_ref()
                 .and_then(|m| m.field_names.clone())
@@ -2163,6 +2194,7 @@ fn lower_expr(
                 type_name: meta
                     .as_ref()
                     .map_or_else(|| name.clone(), |m| m.type_name.clone()),
+                type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
                 tag: meta.as_ref().map_or(0, |m| m.tag),
                 ctor_name: name.clone(),
                 field_names: Some(ordered_names),
@@ -2478,11 +2510,12 @@ fn lower_app_chain(
             }
         }
         Expr::Con(ctor_name) => {
-            let meta = ctx.ctors.get(ctor_name).cloned();
+            let meta = ctx.lookup_ctor(&scope.module_id, ctor_name).cloned();
             Ok(CoreExpr::MakeCon {
                 type_name: meta
                     .as_ref()
                     .map_or_else(|| ctor_name.clone(), |m| m.type_name.clone()),
+                type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
                 tag: meta.as_ref().map_or(0, |m| m.tag),
                 ctor_name: ctor_name.clone(),
                 field_names: meta.and_then(|m| m.field_names),

@@ -126,6 +126,7 @@ fn adr0009_i1_rejects_symlink_escape_for_read_write_and_remove() {
     let bytes_val = Value::Data {
         type_name: "Bytes".to_owned(),
         ctor_name: "Bytes".to_owned(),
+        type_module: None,
         fields: vec![Value::List(vec![Value::Nat(BigNat::from_u64(65))])],
         field_names: None,
     };

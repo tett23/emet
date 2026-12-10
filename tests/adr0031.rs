@@ -311,12 +311,14 @@ usePolyMonad = polyMonad 41
     let just = |v: Value| Value::Data {
         type_name: "Maybe".to_owned(),
         ctor_name: "Just".to_owned(),
+        type_module: None,
         fields: vec![v],
         field_names: None,
     };
     let nothing = || Value::Data {
         type_name: "Maybe".to_owned(),
         ctor_name: "Nothing".to_owned(),
+        type_module: None,
         fields: Vec::new(),
         field_names: None,
     };
@@ -462,12 +464,14 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Just".to_owned(),
+                type_module: None,
                 fields: vec![Value::Int(BigInt::from_i64(42))],
                 field_names: None,
             },
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Nothing".to_owned(),
+                type_module: None,
                 fields: Vec::new(),
                 field_names: None,
             },
@@ -559,6 +563,7 @@ main = (Int.sub16 (Int.toInt16 10) (Int.toInt16 3), Int.mul32 (Int.toInt32 6) (I
             Value::Data {
                 type_name: "Ordering".to_owned(),
                 ctor_name: "LT".to_owned(),
+                type_module: None,
                 fields: Vec::new(),
                 field_names: None,
             },
@@ -567,6 +572,7 @@ main = (Int.sub16 (Int.toInt16 10) (Int.toInt16 3), Int.mul32 (Int.toInt32 6) (I
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Just".to_owned(),
+                type_module: None,
                 fields: vec![Value::Int(BigInt::from_i64(5))],
                 field_names: None,
             },
@@ -753,6 +759,7 @@ testFixed = (Int.minBound8, Int.maxBound8, Int.add8 120 20, Word.minBound8, Word
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Just".to_owned(),
+                type_module: None,
                 fields: vec![Value::Rat(
                     BigRat::from_int(BigInt::from_i64(3))
                         .checked_div(&BigRat::from_int(BigInt::from_i64(4)))
@@ -764,6 +771,7 @@ testFixed = (Int.minBound8, Int.maxBound8, Int.add8 120 20, Word.minBound8, Word
             Value::Data {
                 type_name: "Maybe".to_owned(),
                 ctor_name: "Just".to_owned(),
+                type_module: None,
                 fields: vec![Value::Int(BigInt::from_i64(11))],
                 field_names: None,
             },

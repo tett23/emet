@@ -13,12 +13,15 @@ use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
     AbiManifest, AnnotationInfo, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, ExportInfo,
-    HostDispatchMode, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation,
-    IdePosition, IdeRange, IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode,
-    TypeStruct, code_actions_at, completions_at, definition_at, document_symbols, format_text,
-    hover_at, lint_project, references_at, rename_at, semantic_tokens, type_definition_at,
+    HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback, HostFunctionSpec,
+    HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol,
+    IdeHover, IdeLocation, IdePosition, IdeRange, IdeTextEdit, LoadedProgram, MeteringMode,
+    MimoidValType, TrapMode, TypeStruct, code_actions_at, completions_at, definition_at,
+    document_symbols, format_text, hover_at, lint_project, references_at, rename_at,
+    semantic_tokens, type_definition_at,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
+use crate::explain::DiagnosticRegistry;
 use crate::json::JsonValue;
 use crate::lsp::{annotation_to_json, annotation_value_to_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -73,6 +76,20 @@ pub type EmetHostCallback = Option<
     ) -> i32,
 >;
 
+/// C callback function pointer for executing host-module functions across the C ABI.
+pub type EmetHostFnCallback = Option<
+    unsafe extern "C" fn(
+        user_data: *mut c_void,
+        module_ptr: *const u8,
+        module_len: usize,
+        fn_ptr: *const u8,
+        fn_len: usize,
+        args_cbor_ptr: *const u8,
+        args_cbor_len: usize,
+        out_result_cbor: *mut EmetBytes,
+    ) -> i32,
+>;
+
 /// Opaque engine handle managed across the C ABI.
 pub struct EmetEngine {
     inner: EmbedEngine,
@@ -81,6 +98,60 @@ pub struct EmetEngine {
 /// Opaque loaded program handle managed across the C ABI.
 pub struct EmetProgram {
     inner: LoadedProgram,
+}
+
+fn encode_host_args_cbor(args: &[Value]) -> Result<Vec<u8>, Box<Diagnostic>> {
+    encode_cbor(&JsonValue::Array(args.iter().map(value_to_json).collect())).map_err(|e| {
+        Box::new(Diagnostic::error(
+            DiagnosticCode::from_static("E04001"),
+            Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+            format!("failed to encode host args to CBOR: {e}"),
+        ))
+    })
+}
+
+fn decode_c_callback_result(
+    rc: i32,
+    out: EmetBytes,
+    context: &str,
+) -> Result<Value, Box<Diagnostic>> {
+    let result_json = if !out.ptr.is_null() && out.len > 0 {
+        let bytes = unsafe { slice::from_raw_parts(out.ptr, out.len) };
+        let parsed = parse_cbor(bytes);
+        unsafe { emet_buffer_free(out) };
+        Some(parsed)
+    } else {
+        unsafe { emet_buffer_free(out) };
+        None
+    };
+
+    if rc != 0 {
+        let msg = match result_json {
+            Some(Ok(JsonValue::String(s))) => s,
+            _ => format!("host callback returned error code {rc} for `{context}`"),
+        };
+        return Err(Box::new(Diagnostic::error(
+            DiagnosticCode::from_static("E04001"),
+            Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+            msg,
+        )));
+    }
+
+    match result_json {
+        None => Ok(Value::Unit),
+        Some(Ok(j)) => json_to_value(&j).map_err(|msg| {
+            Box::new(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                msg,
+            ))
+        }),
+        Some(Err(e)) => Err(Box::new(Diagnostic::error(
+            DiagnosticCode::from_static("E04001"),
+            Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+            format!("invalid CBOR returned by host callback: {e}"),
+        ))),
+    }
 }
 
 struct CAbiHostHandler {
@@ -104,15 +175,7 @@ impl HostEffectHandler for CAbiHostHandler {
         op: &str,
         args: &[Value],
     ) -> Result<Value, Diagnostic> {
-        let encoded_args = encode_cbor(&JsonValue::Array(args.iter().map(value_to_json).collect()))
-            .map_err(|e| {
-                Diagnostic::error(
-                    DiagnosticCode::from_static("E04001"),
-                    Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
-                    format!("failed to encode host effect args to CBOR: {e}"),
-                )
-            })?;
-
+        let encoded_args = encode_host_args_cbor(args).map_err(|b| *b)?;
         let mut out = EmetBytes::empty();
         let rc = unsafe {
             (self.callback)(
@@ -126,45 +189,27 @@ impl HostEffectHandler for CAbiHostHandler {
                 &mut out,
             )
         };
-
-        let result_json = if !out.ptr.is_null() && out.len > 0 {
-            let bytes = unsafe { slice::from_raw_parts(out.ptr, out.len) };
-            let parsed = parse_cbor(bytes);
-            unsafe { emet_buffer_free(out) };
-            Some(parsed)
-        } else {
-            unsafe { emet_buffer_free(out) };
-            None
-        };
-
-        if rc != 0 {
-            let msg = match result_json {
-                Some(Ok(JsonValue::String(s))) => s,
-                _ => format!("host callback returned error code {rc} for `{effect}.{op}`"),
-            };
-            return Err(Diagnostic::error(
-                DiagnosticCode::from_static("E04001"),
-                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
-                msg,
-            ));
-        }
-
-        match result_json {
-            None => Ok(Value::Unit),
-            Some(Ok(j)) => json_to_value(&j).map_err(|msg| {
-                Diagnostic::error(
-                    DiagnosticCode::from_static("E04001"),
-                    Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
-                    msg,
-                )
-            }),
-            Some(Err(e)) => Err(Diagnostic::error(
-                DiagnosticCode::from_static("E04001"),
-                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
-                format!("invalid CBOR returned by host callback: {e}"),
-            )),
-        }
+        decode_c_callback_result(rc, out, &format!("{effect}.{op}")).map_err(|b| *b)
     }
+}
+
+/// Allocates an owned [`EmetBytes`] buffer by copying `len` bytes from `ptr`.
+///
+/// Returns [`EmetBytes::empty`] (`cap == 0`) when `len == 0` or `ptr` is null.
+///
+/// # Safety
+///
+/// When `len > 0` and `ptr` is non-null, `ptr` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_bytes_new(ptr: *const u8, len: usize) -> EmetBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        if len == 0 || ptr.is_null() {
+            return EmetBytes::empty();
+        }
+        let bytes = unsafe { slice::from_raw_parts(ptr, len) }.to_vec();
+        EmetBytes::from_vec(bytes)
+    }))
+    .unwrap_or_else(|_| EmetBytes::empty())
 }
 
 /// Allocates a new opaque [`EmetEngine`] handle.
@@ -197,7 +242,9 @@ pub unsafe extern "C" fn emet_engine_free(engine: *mut EmetEngine) {
     }));
 }
 
-/// Registers a C ABI host effect callback on `engine`.
+/// Registers or clears a C ABI host effect callback on `engine`.
+///
+/// Passing `None` (`NULL`) clears any previously registered host callback.
 ///
 /// # Safety
 ///
@@ -220,7 +267,126 @@ pub unsafe extern "C" fn emet_engine_set_host_callback(
                 callback: cb,
                 user_data_addr: user_data as usize,
             }));
+        } else {
+            eng.inner.clear_host_handler();
         }
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// Validates and registers (or replaces) a host module specification encoded as RFC 8949 CBOR.
+///
+/// # Safety
+///
+/// `engine` must be a valid non-null pointer to [`EmetEngine`]. `spec_cbor_ptr` must
+/// be readable for `spec_cbor_len` bytes, and `out_diag_cbor` must be valid when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_engine_register_host_module_cbor(
+    engine: *mut EmetEngine,
+    spec_cbor_ptr: *const u8,
+    spec_cbor_len: usize,
+    fn_callback: EmetHostFnCallback,
+    user_data: *mut c_void,
+    out_diag_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_diag_cbor.is_null() {
+            unsafe {
+                *out_diag_cbor = EmetBytes::empty();
+            }
+        }
+        if engine.is_null() {
+            write_err_cbor(out_diag_cbor, "null engine pointer", None);
+            return 2;
+        }
+        let Some(spec_bytes) = (unsafe { read_cbor_slice(spec_cbor_ptr, spec_cbor_len) }) else {
+            write_err_cbor(out_diag_cbor, "null CBOR host module spec pointer", None);
+            return 2;
+        };
+        let decoded = match parse_cbor(spec_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_err_cbor(
+                    out_diag_cbor,
+                    &format!("invalid CBOR host module spec: {e}"),
+                    None,
+                );
+                return 2;
+            }
+        };
+        let spec = match parse_host_module_spec_cbor(&decoded, fn_callback, user_data) {
+            Ok(s) => s,
+            Err(msg) => {
+                write_err_cbor(out_diag_cbor, &msg, None);
+                return 2;
+            }
+        };
+        let eng = unsafe { &mut *engine };
+        match eng.inner.try_register_host_module(spec) {
+            Ok(()) => 0,
+            Err(diag) => {
+                let msg = diag.message().to_owned();
+                let bag = DiagnosticBag::new().with(diag);
+                write_err_cbor(out_diag_cbor, &msg, Some(&bag));
+                1
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_diag_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
+/// Unregisters a previously registered host module by UTF-8 name.
+///
+/// # Safety
+///
+/// `engine` must be a valid non-null pointer to [`EmetEngine`], and `name_ptr`
+/// must be readable for `name_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_engine_unregister_host_module(
+    engine: *mut EmetEngine,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return 2;
+        }
+        let Some(name_bytes) = (unsafe { read_cbor_slice(name_ptr, name_len) }) else {
+            return 2;
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return 2;
+        };
+        if name.trim().is_empty() {
+            return 2;
+        }
+        let eng = unsafe { &mut *engine };
+        eng.inner.unregister_host_module(name);
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// Clears all registered host modules from `engine`.
+///
+/// # Safety
+///
+/// `engine` must be a valid non-null pointer to [`EmetEngine`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_engine_clear_host_modules(engine: *mut EmetEngine) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return 2;
+        }
+        let eng = unsafe { &mut *engine };
+        eng.inner.clear_host_modules();
         0
     }))
     .unwrap_or(-1)
@@ -576,6 +742,54 @@ pub unsafe extern "C" fn emet_ide_query_cbor(
     }
 }
 
+/// Looks up built-in diagnostic explanation metadata for a code such as `"E02102"`.
+///
+/// # Safety
+///
+/// `code_ptr` must be readable for `code_len` bytes, and `out_resp_cbor` must be
+/// valid when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_explain_cbor(
+    code_ptr: *const u8,
+    code_len: usize,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        let Some(code_bytes) = (unsafe { read_cbor_slice(code_ptr, code_len) }) else {
+            write_err_cbor(out_resp_cbor, "null diagnostic code pointer", None);
+            return 2;
+        };
+        let Ok(code_str) = std::str::from_utf8(code_bytes) else {
+            write_err_cbor(out_resp_cbor, "invalid UTF-8 diagnostic code", None);
+            return 2;
+        };
+        match explain_entry_fields(code_str) {
+            Ok(fields) => {
+                let mut entries = vec![("ok".into(), JsonValue::Bool(true))];
+                entries.extend(fields);
+                write_json_as_cbor(out_resp_cbor, &JsonValue::Object(entries));
+                0
+            }
+            Err((rc, msg)) => {
+                write_err_cbor(out_resp_cbor, &msg, None);
+                rc
+            }
+        }
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
 /// Frees an [`EmetBytes`] buffer previously allocated by the Emet C ABI.
 ///
 /// # Safety
@@ -760,8 +974,48 @@ fn dispatch_ide_query(
                 .ok_or_else(|| (2, "missing `source` or matching file".to_owned(), None))?;
             Ok(query_imports_json(file, src))
         }
+        "explain" => {
+            let code_str = req
+                .get("code")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| (2, "missing string field `code`".to_owned(), None))?;
+            explain_entry_fields(code_str)
+                .map(JsonValue::Object)
+                .map_err(|(rc, msg)| (rc, msg, None))
+        }
         other => Err((2, format!("unknown IDE query kind `{other}`"), None)),
     }
+}
+
+fn explain_entry_fields(code_str: &str) -> Result<Vec<(String, JsonValue)>, (i32, String)> {
+    let trimmed = code_str.trim();
+    if trimmed.is_empty() {
+        return Err((2, "empty diagnostic code".to_owned()));
+    }
+    let code = DiagnosticCode::parse_normalized(trimmed).map_err(|e| (2, e.to_string()))?;
+    let Some(entry) = DiagnosticRegistry::builtin().get(code) else {
+        return Err((1, format!("unknown diagnostic code `{code}`")));
+    };
+    Ok(vec![
+        (
+            "code".into(),
+            JsonValue::String(entry.code.as_str().to_owned()),
+        ),
+        ("title".into(), JsonValue::String(entry.title.to_owned())),
+        ("cause".into(), JsonValue::String(entry.cause.to_owned())),
+        (
+            "explanation".into(),
+            JsonValue::String(entry.explanation.to_owned()),
+        ),
+        (
+            "example".into(),
+            JsonValue::String(entry.example.to_owned()),
+        ),
+        (
+            "text".into(),
+            JsonValue::String(DiagnosticRegistry::render_entry(entry)),
+        ),
+    ])
 }
 
 fn extract_files_map(val: Option<&JsonValue>) -> Result<BTreeMap<String, String>, String> {
@@ -792,6 +1046,179 @@ fn parse_files_and_config(
     }
     let files = extract_files_map(Some(val))?;
     Ok((files, None))
+}
+
+fn parse_string_array(val: Option<&JsonValue>, field: &str) -> Result<Vec<String>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(format!("`{field}` must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("all elements of `{field}` must be strings"));
+        };
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn make_c_host_fn_callback(
+    module_name: String,
+    fn_name: String,
+    fn_callback: EmetHostFnCallback,
+    user_data_addr: usize,
+) -> HostFnCallback {
+    match fn_callback {
+        Some(cb) => Arc::new(move |_ctx, args| {
+            let encoded_args = encode_host_args_cbor(args)?;
+            let mut out = EmetBytes::empty();
+            let rc = unsafe {
+                cb(
+                    user_data_addr as *mut c_void,
+                    module_name.as_ptr(),
+                    module_name.len(),
+                    fn_name.as_ptr(),
+                    fn_name.len(),
+                    encoded_args.as_ptr(),
+                    encoded_args.len(),
+                    &mut out,
+                )
+            };
+            decode_c_callback_result(rc, out, &format!("{module_name}.{fn_name}"))
+        }),
+        None => Arc::new(move |_ctx, _args| {
+            Err(Box::new(Diagnostic::error(
+                DiagnosticCode::from_static("E04001"),
+                Span::new("<ffi>", 1, 1, ByteRange::new(0, 0)),
+                format!(
+                    "host function `{module_name}.{fn_name}` called without registered C ABI function callback"
+                ),
+            )))
+        }),
+    }
+}
+
+fn parse_host_module_spec_cbor(
+    val: &JsonValue,
+    fn_callback: EmetHostFnCallback,
+    user_data: *mut c_void,
+) -> Result<HostModuleSpec, String> {
+    let module_name = val
+        .get("module_name")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "missing string field `module_name`".to_owned())?
+        .to_owned();
+
+    let mut opaque_types = Vec::new();
+    if let Some(ot_val) = val.get("opaque_types") {
+        let arr = ot_val
+            .as_array()
+            .ok_or_else(|| "`opaque_types` must be an array".to_owned())?;
+        for item in arr {
+            let name = item
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "opaque type entry missing string `name`".to_owned())?
+                .to_owned();
+            let type_params = parse_string_array(item.get("type_params"), "type_params")?;
+            opaque_types.push(HostOpaqueTypeSpec { name, type_params });
+        }
+    }
+
+    let user_data_addr = user_data as usize;
+    let mut functions = Vec::new();
+    if let Some(fns_val) = val.get("functions") {
+        let arr = fns_val
+            .as_array()
+            .ok_or_else(|| "`functions` must be an array".to_owned())?;
+        for item in arr {
+            let name = item
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "host function entry missing string `name`".to_owned())?
+                .to_owned();
+            let signature = item
+                .get("signature")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "host function entry missing string `signature`".to_owned())?
+                .to_owned();
+            let arity = match item.get("arity") {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        "host function `arity` must be an unsigned integer".to_owned()
+                    })?;
+                    usize::try_from(raw)
+                        .map_err(|_| format!("host function `arity` {raw} overflows usize"))?
+                }
+                None => signature.split("->").count().saturating_sub(1),
+            };
+            let required_effect = match item.get("required_effect") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err("host function `required_effect` must be string or null".to_owned());
+                }
+            };
+            let callback = make_c_host_fn_callback(
+                module_name.clone(),
+                name.clone(),
+                fn_callback,
+                user_data_addr,
+            );
+            functions.push(HostFunctionSpec {
+                name,
+                signature,
+                arity,
+                required_effect,
+                callback,
+            });
+        }
+    }
+
+    let mut effects = Vec::new();
+    if let Some(effs_val) = val.get("effects") {
+        let arr = effs_val
+            .as_array()
+            .ok_or_else(|| "`effects` must be an array".to_owned())?;
+        for item in arr {
+            let name = item
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "host effect entry missing string `name`".to_owned())?
+                .to_owned();
+            let mut ops = Vec::new();
+            if let Some(ops_val) = item.get("ops") {
+                let ops_arr = ops_val
+                    .as_array()
+                    .ok_or_else(|| "host effect `ops` must be an array".to_owned())?;
+                for op_item in ops_arr {
+                    let op = op_item
+                        .get("op")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "host effect op entry missing string `op`".to_owned())?
+                        .to_owned();
+                    let args = parse_string_array(op_item.get("args"), "args")?;
+                    let ret = op_item
+                        .get("ret")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "host effect op entry missing string `ret`".to_owned())?
+                        .to_owned();
+                    ops.push(HostEffectOpSpec { op, args, ret });
+                }
+            }
+            effects.push(HostEffectSpec { name, ops });
+        }
+    }
+
+    Ok(HostModuleSpec {
+        module_name,
+        opaque_types,
+        functions,
+        effects,
+    })
 }
 
 fn parse_eval_config(val: &JsonValue, base: &EvalConfig) -> EvalConfig {
@@ -908,12 +1335,19 @@ fn value_to_json(val: &Value) -> JsonValue {
         Value::Data {
             type_name,
             ctor_name,
+            type_module,
             fields,
             field_names,
         } => {
             let mut entries = vec![
                 ("type".into(), JsonValue::String(type_name.clone())),
                 ("ctor".into(), JsonValue::String(ctor_name.clone())),
+                (
+                    "module".into(),
+                    type_module
+                        .as_ref()
+                        .map_or(JsonValue::Null, |m| JsonValue::String(m.clone())),
+                ),
                 (
                     "fields".into(),
                     JsonValue::Array(fields.iter().map(value_to_json).collect()),
@@ -1019,6 +1453,13 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| "missing $data.ctor".to_owned())?
                     .to_owned();
+                let type_module = match data.get("module") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(s)) => Some(s.clone()),
+                    Some(_) => {
+                        return Err("invalid $data.module (expected string or null)".to_owned());
+                    }
+                };
                 let raw_fields = data
                     .get("fields")
                     .and_then(JsonValue::as_array)
@@ -1038,6 +1479,7 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                 return Ok(Value::Data {
                     type_name,
                     ctor_name,
+                    type_module,
                     fields,
                     field_names,
                 });

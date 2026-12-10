@@ -63,6 +63,7 @@ pub enum SsaInst {
     AllocCon {
         dst: VReg,
         type_name: String,
+        type_module: Option<String>,
         tag: u32,
         ctor_name: String,
         field_names: Option<Vec<String>>,
@@ -607,6 +608,7 @@ fn lower_val(
         }
         CoreExpr::MakeCon {
             type_name,
+            type_module,
             tag,
             ctor_name,
             field_names,
@@ -620,6 +622,7 @@ fn lower_val(
             b.emit(SsaInst::AllocCon {
                 dst,
                 type_name: type_name.clone(),
+                type_module: type_module.clone(),
                 tag: *tag,
                 ctor_name: ctor_name.clone(),
                 field_names: field_names.clone(),
@@ -784,6 +787,7 @@ fn lower_val(
                 b.emit(SsaInst::AllocCon {
                     dst,
                     type_name: "__Closure".to_owned(),
+                    type_module: None,
                     tag: 0,
                     ctor_name: "__Closure".to_owned(),
                     field_names: None,
@@ -917,6 +921,7 @@ enum VmVal {
     List(Vec<VmVal>),
     Data {
         type_name: String,
+        type_module: Option<String>,
         tag: u32,
         ctor_name: String,
         field_names: Option<Vec<String>>,
@@ -1059,6 +1064,7 @@ impl<'a> Vm<'a> {
             }
             VmVal::Data {
                 type_name,
+                type_module,
                 tag,
                 ctor_name,
                 field_names,
@@ -1070,6 +1076,7 @@ impl<'a> Vm<'a> {
                 }
                 Ok(VmVal::Data {
                     type_name,
+                    type_module,
                     tag,
                     ctor_name,
                     field_names,
@@ -1128,6 +1135,7 @@ impl<'a> Vm<'a> {
                         SsaInst::AllocCon {
                             dst,
                             type_name,
+                            type_module,
                             tag,
                             ctor_name,
                             field_names,
@@ -1139,6 +1147,7 @@ impl<'a> Vm<'a> {
                             }
                             regs[*dst] = VmVal::Data {
                                 type_name: type_name.clone(),
+                                type_module: type_module.clone(),
                                 tag: *tag,
                                 ctor_name: ctor_name.clone(),
                                 field_names: field_names.clone(),
@@ -1409,10 +1418,12 @@ fn value_to_vm(val: Value) -> VmVal {
         Value::Data {
             type_name,
             ctor_name,
+            type_module,
             fields,
             field_names,
         } => VmVal::Data {
             type_name,
+            type_module,
             tag: 0,
             ctor_name,
             field_names,
@@ -1438,6 +1449,7 @@ fn vm_to_value(val: VmVal) -> Value {
         VmVal::List(xs) => Value::List(xs.into_iter().map(vm_to_value).collect()),
         VmVal::Data {
             type_name,
+            type_module,
             ctor_name,
             field_names,
             fields,
@@ -1445,6 +1457,7 @@ fn vm_to_value(val: VmVal) -> Value {
         } => Value::Data {
             type_name,
             ctor_name,
+            type_module,
             fields: fields.into_iter().map(vm_to_value).collect(),
             field_names,
         },
@@ -1760,6 +1773,7 @@ fn widen_value_for_type(
             Value::Data {
                 type_name,
                 ctor_name,
+                type_module,
                 fields,
                 field_names,
             },
@@ -1769,6 +1783,7 @@ fn widen_value_for_type(
             Value::Data {
                 type_name,
                 ctor_name,
+                type_module,
                 fields,
                 field_names,
             }

@@ -607,6 +607,7 @@ fn adr0022_a3_all_builtin_host_effects_covered_by_runtime_host_handler() {
                 "Bytes" => Value::Data {
                     type_name: "Bytes".to_owned(),
                     ctor_name: "Bytes".to_owned(),
+                    type_module: None,
                     fields: vec![Value::List(Vec::new())],
                     field_names: None,
                 },
