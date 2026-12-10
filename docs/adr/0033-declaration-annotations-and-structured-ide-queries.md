@@ -1,6 +1,6 @@
 # ADR 0033: 汎用宣言注釈構文 `@name(...)`、公開シグネチャ構造、および取り込み一覧の IDE 問い合わせ拡張
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

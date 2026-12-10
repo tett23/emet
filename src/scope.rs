@@ -1243,6 +1243,7 @@ impl ScopeResolver {
                     class_name,
                     args,
                     methods,
+                    ..
                 } => {
                     self.current_owner = Some(TopLevelKey::Instance(idx));
                     let mut ivars = BTreeSet::new();
@@ -1270,7 +1271,7 @@ impl ScopeResolver {
                     self.current_owner = None;
                     idx += 1;
                 }
-                Decl::Default { types } => {
+                Decl::Default { types, .. } => {
                     self.current_owner = Some(TopLevelKey::Default(idx));
                     for t in types {
                         self.resolve_type_expr(&t.node, t.span, TypeContext::Type);

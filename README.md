@@ -33,7 +33,7 @@ This project aims to extract and evolve Emet as a standalone Haskell-like progra
 
 Key characteristics inherited from the initial Emet specification include:
 
-- **Layout-independent syntax**: separates declarations, `where` bindings, and `case` branches by newlines without indentation rules or semicolons.
+- **Layout-independent syntax and declaration annotations**: separates declarations, `where` bindings, and `case` branches by newlines without indentation rules or semicolons, and supports stackable `@ident` / `@ident(...)` annotations before top-level declarations without reserving host-specific modifiers.
 - **Static typing with Hindley-Milner inference, higher-kinded types, GADTs, and dependent refinements**: requires top-level type signatures while inferring local bindings, provides all 19 standard type classes (`Eq` through `Traversable`), supports higher-kinded polymorphism and GADTs, and incorporates dependent types, refinement types, and `assume` from the start.
 - **Embedded `.emet` standard library and fixed-width numbers**: embeds all 55 standard library `.emet` modules in the binary (`stdlib/`) with `OnceLock` parse caching for disk-free `MemorySourceProvider` resolution, full evaluator and `mcore-ir` lowering coverage, fixed-width `Int8`..`Int64` / `Word8`..`Word64` / `Ratio` operations, and an unreserved core namespace that allows user and host types such as `Inline` and `Block`.
 - **Rust-style project, visibility, and module resolution**: configures packages with `emet.toml`, follows Rust module and `pub` visibility rules, supports relative imports (`import "<path>"`) and validation-only empty imports (`import M ()`, `import "<path>" ()`) with duplicate/conflict checks (`E03009`, `E03010`), and rejects cyclic module dependencies at compile time.
@@ -57,7 +57,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 
 ## Embedding Library & C ABI
 
-`emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `Value::HostOpaque`, spread limits, and pure IDE queries) and a CBOR-based C ABI (`emet_call_cbor`, `emet_compile_cbor`, `emet_ide_query_cbor`) for host runtimes.
+`emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `Value::HostOpaque`, spread limits, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_call_cbor`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, and annotated `document_symbols`) for host runtimes.
 
 ## Development
 

@@ -229,6 +229,7 @@ enum FmtTokKind {
     Comma,
     Semi,
     Dot,
+    At,
     Other(String),
     Comment(String),
     Newline,
@@ -253,6 +254,7 @@ impl FmtTok {
             FmtTokKind::LBrace => LayoutTokRole::LBrace,
             FmtTokKind::RBrace => LayoutTokRole::RBrace,
             FmtTokKind::Comma => LayoutTokRole::Comma,
+            FmtTokKind::At => LayoutTokRole::At,
             _ => LayoutTokRole::Other,
         }
     }
@@ -280,6 +282,7 @@ fn from_lossless_tok(kind: LosslessTokKind, span: ByteRange) -> FmtTok {
         LosslessTokKind::Comma => FmtTokKind::Comma,
         LosslessTokKind::Semi => FmtTokKind::Semi,
         LosslessTokKind::Dot => FmtTokKind::Dot,
+        LosslessTokKind::At => FmtTokKind::At,
         LosslessTokKind::Other(s) => FmtTokKind::Other(s),
     };
     FmtTok { kind: mapped, span }
@@ -446,7 +449,9 @@ fn classify_colon_colon(tokens: &mut [FmtTok]) {
         let is_nl = tokens[idx].kind == FmtTokKind::Newline;
         if is_nl {
             let next_role = next_code_idx(tokens, idx + 1).map(|i| tokens[i].layout_role());
-            if classifier.step_newline(next_role) == NewlineKind::SepNl {
+            if classifier.step_newline(next_role) == NewlineKind::SepNl
+                || classifier.is_after_annotation()
+            {
                 at_item_start = true;
                 item_ident_seen = false;
                 in_import = false;
@@ -603,6 +608,12 @@ fn classify_colon_colon(tokens: &mut [FmtTok]) {
                 record_is_data_stack.pop();
             }
             _ => {}
+        }
+        if classifier.is_after_annotation() {
+            at_item_start = true;
+            at_record_field_start = false;
+            item_ident_seen = false;
+            after_pub_kw = false;
         }
     }
 }
@@ -871,6 +882,24 @@ fn insert_structural_newlines(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
                     }
                 }
 
+                // Insert structural newline after an inline annotation before the following annotation/decl.
+                if classifier.is_after_annotation()
+                    && !matches!(
+                        tokens.get(i + 1).map(|t| &t.kind),
+                        Some(FmtTokKind::Newline | FmtTokKind::Comment(_) | FmtTokKind::LParen)
+                            | None
+                    )
+                    && !matches!(
+                        tokens.get(i + 1).map(|t| &t.kind),
+                        Some(FmtTokKind::Word(w)) if w == "()"
+                    )
+                {
+                    out.push(FmtTok {
+                        kind: FmtTokKind::Newline,
+                        span: ByteRange::new(tok.span.end, tok.span.end),
+                    });
+                }
+
                 i += 1;
             }
         }
@@ -966,11 +995,12 @@ fn layout_and_render(tokens: Vec<FmtTok>) -> String {
                 } else {
                     0
                 };
-                cur_line_indent = if nl_kind == NewlineKind::SepNl {
-                    base_indent
-                } else {
-                    base_indent + 2
-                };
+                cur_line_indent =
+                    if nl_kind == NewlineKind::SepNl || classifier.is_after_annotation() {
+                        base_indent
+                    } else {
+                        base_indent + 2
+                    };
             }
             FmtTokKind::Comment(c) => {
                 cur_line.push(FmtTokKind::Comment(c.clone()));
@@ -1068,6 +1098,7 @@ fn render_line_tokens_with_angle(tokens: &[FmtTokKind], initial_angle_depth: usi
             FmtTokKind::Comma => out.push(','),
             FmtTokKind::Semi => out.push(';'),
             FmtTokKind::Dot => out.push('.'),
+            FmtTokKind::At => out.push('@'),
             FmtTokKind::Comment(c) => out.push_str(c),
             FmtTokKind::Newline => {}
         }
@@ -1138,6 +1169,17 @@ fn needs_space(
         {
             return false;
         }
+    }
+
+    // Annotation syntax `@ident(...)` stays tight around `@` and `(`.
+    if matches!(prev, FmtTokKind::At) {
+        return false;
+    }
+    if matches!(prev2, Some(FmtTokKind::At))
+        && matches!(prev, FmtTokKind::Word(_))
+        && (matches!(cur, FmtTokKind::LParen) || matches!(cur, FmtTokKind::Word(w) if w == "()"))
+    {
+        return false;
     }
 
     // Visibility modifier `pub(...)` stays tight (`pub(package)`, `pub(in a::b)`).
@@ -1238,18 +1280,28 @@ fn canonicalize_module(module: &Module) -> Module {
 
 fn canonicalize_decl(decl: &Decl) -> Decl {
     match decl {
-        Decl::Import { vis, target, empty } => Decl::Import {
+        Decl::Import {
+            annotations,
+            vis,
+            target,
+            items,
+            empty,
+        } => Decl::Import {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             target: target.clone(),
+            items: items.clone(),
             empty: *empty,
         },
         Decl::Data {
+            annotations,
             vis,
             name,
             params,
             ctors,
             deriving,
         } => Decl::Data {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             name: name.clone(),
             params: params.iter().map(canonicalize_type_param).collect(),
@@ -1260,17 +1312,20 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
             deriving: deriving.clone(),
         },
         Decl::TypeAlias {
+            annotations,
             vis,
             name,
             params,
             ty,
         } => Decl::TypeAlias {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             name: name.clone(),
             params: params.iter().map(canonicalize_type_param).collect(),
             ty: canonicalize_spanned_type(ty),
         },
         Decl::Class {
+            annotations,
             vis,
             supers,
             name,
@@ -1278,6 +1333,7 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
             methods,
             defaults,
         } => Decl::Class {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             supers: supers.iter().map(canonicalize_spanned_constraint).collect(),
             name: name.clone(),
@@ -1296,11 +1352,13 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
                 .collect(),
         },
         Decl::Effect {
+            annotations,
             vis,
             name,
             params,
             ops,
         } => Decl::Effect {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             name: name.clone(),
             params: params.iter().map(canonicalize_type_param).collect(),
@@ -1314,11 +1372,13 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
                 .collect(),
         },
         Decl::Instance {
+            annotations,
             constraints,
             class_name,
             args,
             methods,
         } => Decl::Instance {
+            annotations: annotations.clone(),
             constraints: constraints
                 .iter()
                 .map(canonicalize_spanned_constraint)
@@ -1330,15 +1390,18 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
                 .map(|f| Spanned::new(canonicalize_fun_eq(&f.node), f.span))
                 .collect(),
         },
-        Decl::Default { types } => Decl::Default {
+        Decl::Default { annotations, types } => Decl::Default {
+            annotations: annotations.clone(),
             types: types.iter().map(canonicalize_spanned_type).collect(),
         },
         Decl::TypeSig {
+            annotations,
             vis,
             name,
             is_lazy,
             ty,
         } => Decl::TypeSig {
+            annotations: annotations.clone(),
             vis: vis.clone(),
             name: name.clone(),
             is_lazy: *is_lazy,
@@ -1517,6 +1580,7 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
 
 fn canonicalize_fun_eq(eq: &FunEq) -> FunEq {
     FunEq {
+        annotations: eq.annotations.clone(),
         name: eq.name.clone(),
         is_lazy: eq.is_lazy,
         params: eq.params.iter().map(canonicalize_spanned_pat).collect(),
