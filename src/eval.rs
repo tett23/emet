@@ -20,6 +20,7 @@ use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effec
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
     BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
     HandleReturnClause, ImportTarget, Module, Pattern, TypeExpr, WhereItem, parse_module,
@@ -52,6 +53,7 @@ pub struct EvalConfig {
     pub max_return_spread: Option<u64>,
     pub allowed_effects: Option<BTreeSet<String>>,
     pub closure_only: bool,
+    pub enable_profiling: bool,
 }
 
 impl Default for EvalConfig {
@@ -65,6 +67,7 @@ impl Default for EvalConfig {
             max_return_spread: None,
             allowed_effects: None,
             closure_only: false,
+            enable_profiling: false,
         }
     }
 }
@@ -76,6 +79,7 @@ pub struct EvalStats {
     pub tail_calls: u64,
     pub max_non_tail_depth: usize,
     pub trace: Vec<String>,
+    pub profile: Option<EvalProfile>,
 }
 
 /// Forced public runtime value returned by evaluation.
@@ -124,6 +128,7 @@ pub struct EvalOutcome {
 pub struct ReplEvalResult {
     pub rendered: String,
     pub exit_code: Option<i64>,
+    pub stats: EvalStats,
 }
 
 /// Resolved `import` entry attached to an [`ImportedEvalModule`] (ADR 0035).
@@ -2271,6 +2276,262 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+struct ShadowFrame {
+    fn_name: String,
+    entered_at_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingInvokeMode {
+    Initial,
+    NonTail,
+    Tail,
+}
+
+struct EvalProfilerState {
+    base_timer: ProfileTimer,
+    last_tick_us: u64,
+    frames: Vec<ShadowFrame>,
+    active_depth: BTreeMap<String, usize>,
+    pending_mode: PendingInvokeMode,
+    subcall_root_pending: bool,
+    thunk_force_starts: Vec<(usize, u64)>,
+    captured_cont_names: Vec<Vec<String>>,
+    cont_frames_by_ptr: BTreeMap<usize, Vec<String>>,
+    profile: EvalProfile,
+}
+
+impl EvalProfilerState {
+    fn start() -> Self {
+        Self {
+            base_timer: ProfileTimer::start(),
+            last_tick_us: 0,
+            frames: Vec::new(),
+            active_depth: BTreeMap::new(),
+            pending_mode: PendingInvokeMode::Initial,
+            subcall_root_pending: false,
+            thunk_force_starts: Vec::new(),
+            captured_cont_names: Vec::new(),
+            cont_frames_by_ptr: BTreeMap::new(),
+            profile: EvalProfile::default(),
+        }
+    }
+
+    #[inline]
+    fn now_us(&self) -> u64 {
+        self.base_timer.elapsed_us().max(self.last_tick_us)
+    }
+
+    #[inline]
+    fn charge_current(&mut self) -> u64 {
+        let now = self.now_us();
+        let delta = now - self.last_tick_us;
+        self.last_tick_us = now;
+        if delta > 0
+            && let Some(top) = self.frames.last()
+        {
+            let entry = self
+                .profile
+                .functions
+                .entry(top.fn_name.clone())
+                .or_default();
+            entry.self_us = entry.self_us.saturating_add(delta);
+        }
+        now
+    }
+
+    #[inline]
+    fn advance_clock_without_self_charge(&mut self) -> u64 {
+        let now = self.now_us();
+        self.last_tick_us = now;
+        now
+    }
+
+    fn push_frame(&mut self, fn_name: String, now: u64) {
+        let depth = self.active_depth.entry(fn_name.clone()).or_insert(0);
+        let entered_at_us = if *depth == 0 { Some(now) } else { None };
+        *depth += 1;
+        self.frames.push(ShadowFrame {
+            fn_name,
+            entered_at_us,
+        });
+    }
+
+    fn pop_frame(&mut self, now: u64) -> Option<String> {
+        let frame = self.frames.pop()?;
+        if let Some(depth) = self.active_depth.get_mut(&frame.fn_name) {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                self.active_depth.remove(&frame.fn_name);
+                if let Some(enter_us) = frame.entered_at_us {
+                    let entry = self
+                        .profile
+                        .functions
+                        .entry(frame.fn_name.clone())
+                        .or_default();
+                    entry.total_us = entry.total_us.saturating_add(now.saturating_sub(enter_us));
+                }
+            }
+        }
+        Some(frame.fn_name)
+    }
+
+    fn prepare_tail_call(&mut self) {
+        if self.subcall_root_pending {
+            self.subcall_root_pending = false;
+            self.pending_mode = PendingInvokeMode::NonTail;
+        } else if !self.frames.is_empty() {
+            self.pending_mode = PendingInvokeMode::Tail;
+        }
+    }
+
+    fn prepare_non_tail_call(&mut self) {
+        self.subcall_root_pending = false;
+        self.pending_mode = PendingInvokeMode::NonTail;
+    }
+
+    fn on_invoke_fn(&mut self, fn_name: &str) {
+        let now = self.charge_current();
+        let mode = std::mem::replace(&mut self.pending_mode, PendingInvokeMode::Initial);
+        match mode {
+            PendingInvokeMode::Initial | PendingInvokeMode::NonTail => {
+                let entry = self
+                    .profile
+                    .functions
+                    .entry(fn_name.to_owned())
+                    .or_default();
+                entry.calls = entry.calls.saturating_add(1);
+                self.push_frame(fn_name.to_owned(), now);
+            }
+            PendingInvokeMode::Tail => {
+                let entry = self
+                    .profile
+                    .functions
+                    .entry(fn_name.to_owned())
+                    .or_default();
+                entry.calls = entry.calls.saturating_add(1);
+                entry.tail_calls = entry.tail_calls.saturating_add(1);
+                if let Some(top) = self.frames.last()
+                    && top.fn_name == fn_name
+                {
+                    return;
+                }
+                let _ = self.pop_frame(now);
+                self.push_frame(fn_name.to_owned(), now);
+            }
+        }
+    }
+
+    fn on_call_return(&mut self) {
+        let now = self.charge_current();
+        let _ = self.pop_frame(now);
+    }
+
+    fn on_dispatch_perform_capture(&mut self, call_return_count: usize) {
+        let now = self.charge_current();
+        let mut popped = Vec::with_capacity(call_return_count);
+        for _ in 0..call_return_count {
+            if let Some(name) = self.pop_frame(now) {
+                popped.push(name);
+            }
+        }
+        popped.reverse();
+        self.captured_cont_names.push(popped);
+    }
+
+    fn register_captured_cont(&mut self, cont_ptr: usize) {
+        if let Some(names) = self.captured_cont_names.pop() {
+            self.cont_frames_by_ptr.insert(cont_ptr, names);
+        }
+    }
+
+    fn discard_captured_cont(&mut self) {
+        let _ = self.captured_cont_names.pop();
+    }
+
+    fn on_resume_cont(&mut self, cont_ptr: Option<usize>, extra_non_tail: bool) {
+        let now = self.charge_current();
+        if extra_non_tail {
+            let name = self
+                .frames
+                .last()
+                .map_or_else(|| "<continuation>".to_owned(), |f| f.fn_name.clone());
+            self.push_frame(name, now);
+        }
+        if let Some(ptr) = cont_ptr {
+            if let Some(names) = self.cont_frames_by_ptr.get(&ptr).cloned() {
+                for name in names {
+                    self.push_frame(name, now);
+                }
+            }
+        } else if let Some(names) = self.captured_cont_names.pop() {
+            for name in names {
+                self.push_frame(name, now);
+            }
+        }
+    }
+
+    fn pop_frames_down_to(&mut self, target_len: usize) {
+        if self.frames.len() > target_len {
+            let now = self.charge_current();
+            while self.frames.len() > target_len {
+                let _ = self.pop_frame(now);
+            }
+        }
+    }
+
+    #[inline]
+    fn on_thunk_created(&mut self) {
+        self.profile.thunks.created = self.profile.thunks.created.saturating_add(1);
+    }
+
+    #[inline]
+    fn on_thunk_memo_hit(&mut self) {
+        self.profile.thunks.memo_hits = self.profile.thunks.memo_hits.saturating_add(1);
+    }
+
+    fn on_thunk_force_start(&mut self, cell_ptr: usize) {
+        let now = self.charge_current();
+        self.profile.thunks.forced = self.profile.thunks.forced.saturating_add(1);
+        self.thunk_force_starts.push((cell_ptr, now));
+    }
+
+    fn on_thunk_force_done(&mut self, cell_ptr: usize) {
+        let now = self.charge_current();
+        if let Some(pos) = self
+            .thunk_force_starts
+            .iter()
+            .rposition(|(p, _)| *p == cell_ptr)
+        {
+            let (_, start_us) = self.thunk_force_starts.remove(pos);
+            self.profile.thunks.force_us = self
+                .profile
+                .thunks
+                .force_us
+                .saturating_add(now.saturating_sub(start_us));
+        }
+    }
+
+    fn record_effect(&mut self, key: &str, elapsed_us: u64) {
+        let entry = self.profile.effects.entry(key.to_owned()).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.total_us = entry.total_us.saturating_add(elapsed_us);
+    }
+
+    fn record_builtin(&mut self, key: &str, elapsed_us: u64) {
+        let entry = self.profile.builtins.entry(key.to_owned()).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.total_us = entry.total_us.saturating_add(elapsed_us);
+    }
+
+    fn finish(mut self) -> EvalProfile {
+        let now = self.charge_current();
+        while self.pop_frame(now).is_some() {}
+        self.profile.total_eval_us = now;
+        self.profile
+    }
+}
+
 struct Machine<'a> {
     program: &'a Program,
     config: &'a EvalConfig,
@@ -2278,6 +2539,7 @@ struct Machine<'a> {
     host_handler: Option<&'a dyn HostEffectHandler>,
     rng: TestRng,
     stats: EvalStats,
+    profiler: Option<EvalProfilerState>,
     steps_cell: Option<Rc<Cell<u64>>>,
     _reentrant_guard: Option<ReentrantChildGuard>,
     non_tail_depth: usize,
@@ -2298,6 +2560,9 @@ impl<'a> Machine<'a> {
         let reentrant_guard = steps_cell.as_ref().map(|c| ReentrantChildGuard {
             steps_cell: Rc::clone(c),
         });
+        let profiler = effective_config
+            .enable_profiling
+            .then(EvalProfilerState::start);
         Self {
             program,
             config,
@@ -2305,6 +2570,7 @@ impl<'a> Machine<'a> {
             host_handler,
             rng: TestRng::new(config.seed),
             stats: EvalStats::default(),
+            profiler,
             steps_cell,
             _reentrant_guard: reentrant_guard,
             non_tail_depth: 0,
@@ -2322,6 +2588,7 @@ impl<'a> Machine<'a> {
             host_handler,
             rng: TestRng::new(self.config.seed),
             stats: EvalStats::default(),
+            profiler: None,
             steps_cell: None,
             _reentrant_guard: None,
             non_tail_depth: 0,
@@ -2329,6 +2596,44 @@ impl<'a> Machine<'a> {
             target_type_hints: Vec::new(),
             exit_code: None,
         }
+    }
+
+    fn finalize_profiler(&mut self) {
+        if let Some(p) = self.profiler.take() {
+            self.stats.profile = Some(p.finish());
+        }
+    }
+
+    fn finish_result(&mut self, value: Value) -> EvalResult {
+        self.finalize_profiler();
+        EvalResult {
+            value,
+            stats: self.stats.clone(),
+        }
+    }
+
+    fn invoke_fn_control(
+        &mut self,
+        fn_def: Rc<FnDef>,
+        args: Vec<RuntimeVal>,
+        caller_tail: bool,
+    ) -> EvalRes<Control> {
+        if caller_tail {
+            self.stats.tail_calls += 1;
+            if let Some(ref mut p) = self.profiler {
+                p.prepare_tail_call();
+            }
+        } else {
+            self.push_non_tail_call()?;
+            if let Some(ref mut p) = self.profiler {
+                p.prepare_non_tail_call();
+            }
+        }
+        Ok(Control::InvokeFn {
+            fn_def,
+            args,
+            tail: true,
+        })
     }
 
     fn err(code: &'static str, msg: impl Into<String>) -> Box<Diagnostic> {
@@ -2373,10 +2678,7 @@ impl<'a> Machine<'a> {
         if args.len() < fn_def.arity {
             let val = RuntimeVal::PartialFn { fn_def, args };
             check_runtime_spread(&val, self.effective_config.max_return_spread)?;
-            return Ok(EvalResult {
-                value: runtime_to_value(&val),
-                stats: self.stats.clone(),
-            });
+            return Ok(self.finish_result(runtime_to_value(&val)));
         }
 
         self.non_tail_depth = 1;
@@ -2391,19 +2693,13 @@ impl<'a> Machine<'a> {
 
         loop {
             if self.exit_code.is_some() {
-                return Ok(EvalResult {
-                    value: Value::Unit,
-                    stats: self.stats.clone(),
-                });
+                return Ok(self.finish_result(Value::Unit));
             }
             self.tick()?;
             control = match control {
                 Control::Exit(code) => {
                     self.exit_code = Some(code);
-                    return Ok(EvalResult {
-                        value: Value::Unit,
-                        stats: self.stats.clone(),
-                    });
+                    return Ok(self.finish_result(Value::Unit));
                 }
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
                 Control::InvokeFn { fn_def, args, tail } => {
@@ -2425,18 +2721,14 @@ impl<'a> Machine<'a> {
                 } => self.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
                 Control::ApplyVal { val, tail } => match self.kont.pop() {
                     None => {
-                        return Ok(EvalResult {
-                            value: runtime_to_value(&val),
-                            stats: self.stats.clone(),
-                        });
+                        let out_val = runtime_to_value(&val);
+                        return Ok(self.finish_result(out_val));
                     }
                     Some(frame) => match self.step_frame(frame, val, tail)? {
                         StepResult::Next(next) => next,
                         StepResult::Done(final_val) => {
-                            return Ok(EvalResult {
-                                value: runtime_to_value(&final_val),
-                                stats: self.stats.clone(),
-                            });
+                            let out_val = runtime_to_value(&final_val);
+                            return Ok(self.finish_result(out_val));
                         }
                     },
                 },
@@ -2448,7 +2740,12 @@ impl<'a> Machine<'a> {
         if let RuntimeVal::Thunk(cell) = &val {
             let state = cell.borrow().clone();
             match state {
-                ThunkState::Done(v) => return self.force_or_continue(v, tail),
+                ThunkState::Done(v) => {
+                    if let Some(ref mut p) = self.profiler {
+                        p.on_thunk_memo_hit();
+                    }
+                    return self.force_or_continue(v, tail);
+                }
                 ThunkState::Busy => {
                     return Err(Self::err(
                         "E04102",
@@ -2462,6 +2759,9 @@ impl<'a> Machine<'a> {
                     type_hint,
                 } => {
                     *cell.borrow_mut() = ThunkState::Busy;
+                    if let Some(ref mut p) = self.profiler {
+                        p.on_thunk_force_start(Rc::as_ptr(cell) as usize);
+                    }
                     if self.config.record_trace
                         && let Some(tname) = trace_name
                     {
@@ -2514,6 +2814,9 @@ impl<'a> Machine<'a> {
                 tail,
             }),
             Expr::Lazy(inner) => {
+                if let Some(ref mut p) = self.profiler {
+                    p.on_thunk_created();
+                }
                 let thunk = Rc::new(RefCell::new(ThunkState::Pending {
                     trace_name: None,
                     expr: inner.node,
@@ -2531,16 +2834,7 @@ impl<'a> Machine<'a> {
                         && fn_def.arity == 0
                         && args.is_empty()
                     {
-                        if tail {
-                            self.stats.tail_calls += 1;
-                        } else {
-                            self.push_non_tail_call()?;
-                        }
-                        return Ok(Control::InvokeFn {
-                            fn_def: Rc::clone(fn_def),
-                            args: Vec::new(),
-                            tail: true,
-                        });
+                        return self.invoke_fn_control(Rc::clone(fn_def), Vec::new(), tail);
                     }
                     if let RuntimeVal::BuiltinFn {
                         name: bname,
@@ -2559,16 +2853,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val, tail })
                 } else if let Some(fn_def) = self.program.functions.get(&name).cloned() {
                     if fn_def.arity == 0 {
-                        if tail {
-                            self.stats.tail_calls += 1;
-                        } else {
-                            self.push_non_tail_call()?;
-                        }
-                        Ok(Control::InvokeFn {
-                            fn_def,
-                            args: Vec::new(),
-                            tail: true,
-                        })
+                        self.invoke_fn_control(fn_def, Vec::new(), tail)
                     } else {
                         Ok(Control::ApplyVal {
                             val: RuntimeVal::PartialFn {
@@ -3030,16 +3315,7 @@ impl<'a> Machine<'a> {
 
     fn invoke_or_partial_fn(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
         if fn_def.arity == 0 {
-            if tail {
-                self.stats.tail_calls += 1;
-            } else {
-                self.push_non_tail_call()?;
-            }
-            Ok(Control::InvokeFn {
-                fn_def,
-                args: Vec::new(),
-                tail: true,
-            })
+            self.invoke_fn_control(fn_def, Vec::new(), tail)
         } else {
             Ok(Control::ApplyVal {
                 val: RuntimeVal::PartialFn {
@@ -3124,11 +3400,17 @@ impl<'a> Machine<'a> {
             self.effective_config.allowed_effects.clone(),
             self.effective_config.max_return_spread,
         );
+        let eff_start_us = self.profiler.as_mut().map(|p| p.charge_current());
         let call_res = catch_unwind(AssertUnwindSafe(|| {
             host.handle_host_effect(effect, op, &host_args)
                 .map_err(Box::new)
         }));
         let spent = guard.finish();
+        if let (Some(start_us), Some(p)) = (eff_start_us, self.profiler.as_mut()) {
+            let end_us = p.advance_clock_without_self_charge();
+            let eff_key = format!("{effect}.{op}");
+            p.record_effect(&eff_key, end_us.saturating_sub(start_us));
+        }
         self.stats.steps = self.stats.steps.saturating_add(spent);
         if let Some(cell) = &self.steps_cell {
             cell.set(self.stats.steps);
@@ -3240,7 +3522,22 @@ impl<'a> Machine<'a> {
             .cloned()
             .collect();
 
-        self.step_match_op_clauses(
+        let eff_start_us = if let Some(ref mut p) = self.profiler {
+            p.on_dispatch_perform_capture(call_return_count);
+            Some(p.now_us())
+        } else {
+            None
+        };
+        let eff_key = if eff_start_us.is_some() {
+            match &resolved_effect {
+                Some(e) => format!("{e}.{op}"),
+                None => op.clone(),
+            }
+        } else {
+            String::new()
+        };
+
+        let res = self.step_match_op_clauses(
             handler,
             saved_hint_len,
             handle_tail,
@@ -3252,7 +3549,12 @@ impl<'a> Machine<'a> {
             args,
             0,
             BTreeMap::new(),
-        )
+        );
+        if let (Some(start_us), Some(p)) = (eff_start_us, self.profiler.as_mut()) {
+            let now = p.charge_current();
+            p.record_effect(&eff_key, now.saturating_sub(start_us));
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3338,7 +3640,12 @@ impl<'a> Machine<'a> {
                         call_return_count,
                         hints: captured_hints,
                     });
+                    if let Some(ref mut p) = self.profiler {
+                        p.register_captured_cont(Rc::as_ptr(&cont) as usize);
+                    }
                     acc_bindings.insert("__resume".to_owned(), RuntimeVal::Continuation(cont));
+                } else if let Some(ref mut p) = self.profiler {
+                    p.discard_captured_cont();
                 }
                 let clause_env = Env::scope(acc_bindings, Some(handler.env.clone()));
                 return Ok(Control::Eval {
@@ -3402,19 +3709,25 @@ impl<'a> Machine<'a> {
         tail: bool,
         extra_args: Vec<RuntimeVal>,
     ) -> EvalRes<Control> {
+        let mut extra_non_tail = false;
         let handle_tail = if !extra_args.is_empty() {
             self.kont.push(Frame::ApplyExcess {
                 extra: extra_args,
                 tail,
             });
             self.push_non_tail_call()?;
+            extra_non_tail = true;
             true
         } else if tail {
             cont.handle_tail
         } else {
             self.push_non_tail_call()?;
+            extra_non_tail = true;
             true
         };
+        if let Some(ref mut p) = self.profiler {
+            p.on_resume_cont(Some(std::ptr::from_ref(cont) as usize), extra_non_tail);
+        }
         self.kont.push(Frame::Handle {
             handler: cont.handler.clone(),
             saved_hint_len: self.target_type_hints.len(),
@@ -3440,6 +3753,9 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
+        if let Some(ref mut p) = self.profiler {
+            p.on_invoke_fn(&fn_def.name);
+        }
         if self.config.record_trace {
             self.stats.trace.push(format!("call:{}", fn_def.name));
         }
@@ -3462,7 +3778,7 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn build_where_env(&self, fn_def: &FnDef, base_env: Env) -> Env {
+    fn build_where_env(&mut self, fn_def: &FnDef, base_env: Env) -> Env {
         let Some(last_eq) = fn_def.equations.last() else {
             return base_env;
         };
@@ -3498,6 +3814,9 @@ impl<'a> Machine<'a> {
                 && weqs.len() == 1
                 && let EqBody::Simple(body_expr) = &weqs[0].body
             {
+                if let Some(ref mut p) = self.profiler {
+                    p.on_thunk_created();
+                }
                 let thunk = Rc::new(RefCell::new(ThunkState::Pending {
                     trace_name: Some(format!("thunk:{wname}")),
                     expr: body_expr.node.clone(),
@@ -3714,6 +4033,9 @@ impl<'a> Machine<'a> {
             Frame::CallReturn { saved_hint_len } => {
                 self.non_tail_depth = self.non_tail_depth.saturating_sub(1);
                 self.target_type_hints.truncate(saved_hint_len);
+                if let Some(ref mut p) = self.profiler {
+                    p.on_call_return();
+                }
                 Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::ForceThunk {
@@ -3730,6 +4052,9 @@ impl<'a> Machine<'a> {
                     return Ok(StepResult::Next(self.force_or_continue(val, true)?));
                 }
                 self.target_type_hints.truncate(saved_hint_len);
+                if let Some(ref mut p) = self.profiler {
+                    p.on_thunk_force_done(Rc::as_ptr(&cell) as usize);
+                }
                 *cell.borrow_mut() = ThunkState::Done(val.clone());
                 Ok(StepResult::Next(Control::ApplyVal {
                     val,
@@ -4301,6 +4626,9 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<StepResult> {
         while let Some((arg_expr, is_lazy)) = remaining.pop_front() {
             if is_lazy {
+                if let Some(ref mut p) = self.profiler {
+                    p.on_thunk_created();
+                }
                 let thunk = Rc::new(RefCell::new(ThunkState::Pending {
                     trace_name: None,
                     expr: arg_expr,
@@ -4342,25 +4670,15 @@ impl<'a> Machine<'a> {
                         tail,
                     }))
                 } else if args.len() == fn_def.arity {
-                    if tail {
-                        self.stats.tail_calls += 1;
-                    } else {
-                        self.push_non_tail_call()?;
-                    }
-                    Ok(StepResult::Next(Control::InvokeFn {
-                        fn_def,
-                        args,
-                        tail: true,
-                    }))
+                    Ok(StepResult::Next(
+                        self.invoke_fn_control(fn_def, args, tail)?,
+                    ))
                 } else {
                     let rest = args.split_off(fn_def.arity);
                     self.kont.push(Frame::ApplyExcess { extra: rest, tail });
-                    self.push_non_tail_call()?;
-                    Ok(StepResult::Next(Control::InvokeFn {
-                        fn_def,
-                        args,
-                        tail: true,
-                    }))
+                    Ok(StepResult::Next(
+                        self.invoke_fn_control(fn_def, args, false)?,
+                    ))
                 }
             }
             RuntimeVal::PartialCtor {
@@ -4485,16 +4803,7 @@ impl<'a> Machine<'a> {
         tail: bool,
     ) -> EvalRes<Control> {
         if let Some(fn_def) = self.try_resolve_class_method_fn(disp, &args) {
-            if tail {
-                self.stats.tail_calls += 1;
-            } else {
-                self.push_non_tail_call()?;
-            }
-            return Ok(Control::InvokeFn {
-                fn_def,
-                args,
-                tail: true,
-            });
+            return self.invoke_fn_control(fn_def, args, tail);
         }
         if let Some(canonical) = disp.builtin_canonical {
             return self.eval_builtin_fn_control(canonical, args, tail);
@@ -4553,7 +4862,8 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
-        match (effect, op, args.as_slice()) {
+        let start_us = self.profiler.as_mut().map(|p| p.charge_current());
+        let res = match (effect, op, args.as_slice()) {
             ("Fail", "fail", [RuntimeVal::String(msg)]) => Err(Self::err("E08001", msg.clone())),
             ("Rand", "nextInt", [lo_v, hi_v]) => {
                 let lo = runtime_to_i64(lo_v)?;
@@ -4587,7 +4897,13 @@ impl<'a> Machine<'a> {
                 "E04001",
                 format!("unhandled test effect `{effect}.{op}`"),
             )),
+        };
+        if let (Some(s_us), Some(p)) = (start_us, self.profiler.as_mut()) {
+            let now = p.charge_current();
+            let eff_key = format!("{effect}.{op}");
+            p.record_effect(&eff_key, now.saturating_sub(s_us));
         }
+        res
     }
 
     fn eval_pure_subcall(
@@ -4609,7 +4925,25 @@ impl<'a> Machine<'a> {
         sub.stats.steps = self.stats.steps;
         sub.non_tail_depth = self.non_tail_depth + 1;
         sub.kont.push(Frame::SubcallStop);
-        let mut control = sub.apply_saturated_ctrl(fn_val, args, true)?;
+        let saved_frame_len = if let Some(mut p) = self.profiler.take() {
+            let _ = p.charge_current();
+            let len = p.frames.len();
+            p.subcall_root_pending = true;
+            sub.profiler = Some(p);
+            Some(len)
+        } else {
+            None
+        };
+        let mut control = match sub.apply_saturated_ctrl(fn_val, args, true) {
+            Ok(c) => c,
+            Err(e) => {
+                if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
+                    p.pop_frames_down_to(len);
+                    self.profiler = Some(p);
+                }
+                return Err(e);
+            }
+        };
         let res: EvalRes<RuntimeVal> = loop {
             if sub.exit_code.is_some() {
                 break Ok(RuntimeVal::Unit);
@@ -4662,6 +4996,11 @@ impl<'a> Machine<'a> {
                 },
             };
         };
+        if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
+            p.pop_frames_down_to(len);
+            p.subcall_root_pending = false;
+            self.profiler = Some(p);
+        }
         self.stats.steps = sub.stats.steps;
         if let Some(cell) = &self.steps_cell {
             cell.set(self.stats.steps);
@@ -4681,7 +5020,24 @@ impl<'a> Machine<'a> {
         sub.stats.steps = self.stats.steps;
         sub.non_tail_depth = self.non_tail_depth + 1;
         sub.kont.push(Frame::SubcallStop);
-        let mut control = sub.force_or_continue(val, true)?;
+        let saved_frame_len = if let Some(mut p) = self.profiler.take() {
+            let _ = p.charge_current();
+            let len = p.frames.len();
+            sub.profiler = Some(p);
+            Some(len)
+        } else {
+            None
+        };
+        let mut control = match sub.force_or_continue(val, true) {
+            Ok(c) => c,
+            Err(e) => {
+                if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
+                    p.pop_frames_down_to(len);
+                    self.profiler = Some(p);
+                }
+                return Err(e);
+            }
+        };
         let res: EvalRes<RuntimeVal> = loop {
             if sub.exit_code.is_some() {
                 break Ok(RuntimeVal::Unit);
@@ -4734,6 +5090,10 @@ impl<'a> Machine<'a> {
                 },
             };
         };
+        if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
+            p.pop_frames_down_to(len);
+            self.profiler = Some(p);
+        }
         self.stats.steps = sub.stats.steps;
         if let Some(cell) = &self.steps_cell {
             cell.set(self.stats.steps);
@@ -4850,6 +5210,8 @@ impl<'a> Machine<'a> {
             self.effective_config.allowed_effects.clone(),
             self.effective_config.max_return_spread,
         );
+        let host_start_us = self.profiler.as_mut().map(|p| p.charge_current());
+        let mut child_profiles: Vec<EvalProfile> = Vec::new();
         let program = self.program;
         let eff_cfg = &self.effective_config;
         let host_handler = self.host_handler;
@@ -4872,6 +5234,9 @@ impl<'a> Machine<'a> {
             if m.exit_code.is_none() {
                 res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
             }
+            if let Some(cp) = res.stats.profile.clone() {
+                child_profiles.push(cp);
+            }
             Ok(res)
         };
 
@@ -4880,6 +5245,16 @@ impl<'a> Machine<'a> {
             (binding.callback)(&mut ctx, &host_args)
         }));
         let spent = guard.finish();
+        if let (Some(start_us), Some(p)) = (host_start_us, self.profiler.as_mut()) {
+            let end_us = p.advance_clock_without_self_charge();
+            let host_elapsed = end_us.saturating_sub(start_us);
+            p.record_effect(&binding.canonical_key, host_elapsed);
+            for cp in child_profiles {
+                p.profile.merge_from(&cp);
+                // Re-anchor total_eval_us and clamp child self/total to preserve parent monotonic ceiling.
+                p.profile.total_eval_us = end_us;
+            }
+        }
         self.stats.steps = self.stats.steps.saturating_add(spent);
         if let Some(cell) = &self.steps_cell {
             cell.set(self.stats.steps);
@@ -4907,7 +5282,7 @@ impl<'a> Machine<'a> {
     fn eval_builtin_fn_control(
         &mut self,
         name: &str,
-        mut args: Vec<RuntimeVal>,
+        args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
         if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
@@ -4931,6 +5306,21 @@ impl<'a> Machine<'a> {
             return self.dispatch_perform(Some(eff.to_owned()), op.to_owned(), args, tail);
         }
 
+        let b_start_us = self.profiler.as_mut().map(|p| p.charge_current());
+        let res = self.eval_builtin_fn_control_inner(name, args, tail);
+        if let (Some(start_us), Some(p)) = (b_start_us, self.profiler.as_mut()) {
+            let end_us = p.charge_current();
+            p.record_builtin(name, end_us.saturating_sub(start_us));
+        }
+        res
+    }
+
+    fn eval_builtin_fn_control_inner(
+        &mut self,
+        name: &str,
+        mut args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
         match (name, args.as_slice()) {
             ("Maybe.bind", [_, _]) => {
                 let f = args.pop().unwrap();
@@ -10576,6 +10966,15 @@ pub fn eval_module_binding_frozen(
     fn_name: &str,
     config: &EvalConfig,
 ) -> Result<FrozenVal, Diagnostic> {
+    eval_module_binding_frozen_with_stats(module, fn_name, config).map(|(v, _)| v)
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn eval_module_binding_frozen_with_stats(
+    module: &Module,
+    fn_name: &str,
+    config: &EvalConfig,
+) -> Result<(FrozenVal, EvalStats), Diagnostic> {
     let program = Program::from_module(module);
     let Some(fn_def) = program.functions.get(fn_name).cloned() else {
         return Err(Diagnostic::error(
@@ -10588,7 +10987,11 @@ pub fn eval_module_binding_frozen(
     let res = machine
         .run_function_raw(fn_def, Vec::new())
         .map_err(|b| *b)?;
-    Ok(freeze_runtime_val(&res, &mut BTreeSet::new()))
+    machine.finalize_profiler();
+    Ok((
+        freeze_runtime_val(&res, &mut BTreeSet::new()),
+        machine.stats,
+    ))
 }
 
 /// Invokes a [`FrozenVal`] callable against `module` with `args` under `host`.
@@ -10608,6 +11011,7 @@ pub fn invoke_frozen_callable(
         .eval_pure_subcall(rt_callee, rt_args)
         .map_err(|b| *b)?;
     let forced = machine.deep_force_runtime(out).map_err(|b| *b)?;
+    machine.finalize_profiler();
     Ok((
         freeze_runtime_val(&forced, &mut BTreeSet::new()),
         machine.stats,
@@ -10622,6 +11026,14 @@ pub fn eval_doctest_expr(
     config: &EvalConfig,
 ) -> Result<String, DiagnosticBag> {
     eval_repl_expr_with_imports(module, &[], expr_src, config, None).map(|r| r.rendered)
+}
+
+pub(crate) fn eval_doctest_expr_with_stats(
+    module: &Module,
+    expr_src: &str,
+    config: &EvalConfig,
+) -> Result<(String, EvalStats), DiagnosticBag> {
+    eval_repl_expr_with_imports(module, &[], expr_src, config, None).map(|r| (r.rendered, r.stats))
 }
 
 /// Parses and evaluates a REPL expression against `module` and `imported` modules,
@@ -10671,17 +11083,21 @@ pub fn eval_repl_expr_with_imports(
         .run_function_raw(fn_def, Vec::new())
         .map_err(|d| DiagnosticBag::new().with(*d))?;
     if let Some(code) = machine.exit_code {
+        machine.finalize_profiler();
         return Ok(ReplEvalResult {
             rendered: "()".to_owned(),
             exit_code: Some(code),
+            stats: machine.stats,
         });
     }
     let forced = machine
         .deep_force_and_check_spread(res, machine.effective_config.max_return_spread)
         .map_err(|d| DiagnosticBag::new().with(*d))?;
+    machine.finalize_profiler();
     Ok(ReplEvalResult {
         rendered: show_runtime_val(&forced),
         exit_code: None,
+        stats: machine.stats,
     })
 }
 

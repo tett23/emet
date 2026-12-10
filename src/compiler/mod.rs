@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::check::check_module;
+use crate::check::{check_module, check_module_profiled};
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
     format_diagnostics,
@@ -23,8 +23,15 @@ use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::module::{
     ImportItems, ModuleId, PackageOrigin, ProjectResolution, resolve_project_with_provider,
 };
+use crate::profiler::{
+    CompilePipelineProfile, ProfileMode, ProfileTimer, measure_opt_us, parse_profile_flag,
+    write_profile_stderr,
+};
 use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
-use crate::typesys::check_project_with_provider;
+use crate::typesys::{
+    check_project_modules_with_provider_overlay_host_options_and_profile,
+    check_project_with_provider,
+};
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
@@ -58,6 +65,8 @@ Options:
       --dump-mcore       Print mCore IR to stderr
       --dump-mssa        Print mSSA IR to stderr
       --stats            Print optimization statistics to stderr
+      --profile          Print compile pipeline profile table to stderr
+      --profile-json     Print compile pipeline profile as single-line JSON to stderr
       --format <FMT>     Diagnostic output format: human or json
   -h, --help             Print help information
 ";
@@ -269,6 +278,7 @@ fn mimoid_options_from_build_config(cfg: &BuildConfig) -> mimoid::CompileOptions
         target: cfg.target.to_mimoid(),
         emit: cfg.emit.to_mimoid(),
         emit_ir_dumps: cfg.dump_mcore || cfg.dump_mssa,
+        enable_profiling: cfg.profile || cfg.profile_json,
         ..mimoid::CompileOptions::default()
     }
 }
@@ -288,6 +298,8 @@ pub struct BuildConfig {
     pub dump_mcore: bool,
     pub dump_mssa: bool,
     pub stats: bool,
+    pub profile: bool,
+    pub profile_json: bool,
     pub format: OutputFormat,
     pub assume_mode: AssumeMode,
 }
@@ -307,6 +319,8 @@ impl Default for BuildConfig {
             dump_mcore: false,
             dump_mssa: false,
             stats: false,
+            profile: false,
+            profile_json: false,
             format: OutputFormat::Human,
             assume_mode: AssumeMode::Check,
         }
@@ -535,6 +549,10 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 1;
                     continue;
                 }
+                opt if parse_profile_flag(opt, &mut cfg.profile, &mut cfg.profile_json) => {
+                    idx += 1;
+                    continue;
+                }
                 "--format" => {
                     let Some(val) = args.get(idx + 1) else {
                         let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
@@ -642,15 +660,22 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 2;
     }
 
+    let profile_mode = ProfileMode::from_flags(cfg.profile, cfg.profile_json);
+    let total_timer = profile_mode.is_enabled().then(ProfileTimer::start);
+    let mut pipe_prof = profile_mode
+        .is_enabled()
+        .then(CompilePipelineProfile::default);
+
     let ir_art = if only_link_mcors {
         None
     } else if let Some(root) = &project_root {
-        match build_package_mcore_ir(root, &cfg, stderr) {
+        match build_package_mcore_ir_profiled(root, &cfg, stderr, pipe_prof.as_mut()) {
             Ok(a) => Some(a),
             Err(code) => return code,
         }
     } else {
-        match build_single_file_mcore_ir(&resolved_input, &cfg, stderr) {
+        match build_single_file_mcore_ir_profiled(&resolved_input, &cfg, stderr, pipe_prof.as_mut())
+        {
             Ok(a) => Some(a),
             Err(code) => return code,
         }
@@ -678,7 +703,7 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                 }
             }
         };
-        return invoke_mimoid_mcore_ir(
+        let code = invoke_mimoid_mcore_ir(
             &driver,
             &driver_input,
             &resolved_output,
@@ -686,6 +711,13 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             stdout,
             stderr,
         );
+        if code == 0
+            && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
+        {
+            prof.frontend_timings_us.total_us = t.elapsed_us();
+            write_profile_stderr(profile_mode, &prof, stderr);
+        }
+        return code;
     }
 
     if cfg.emit == EmitKind::McoreIr {
@@ -717,7 +749,15 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             if cfg.stats {
                 let _ = stderr.write_all(format_stats(&art.stats).as_bytes());
             }
-            return write_build_output(&resolved_output, write_stdout, &art.binary, stdout, stderr);
+            let code =
+                write_build_output(&resolved_output, write_stdout, &art.binary, stdout, stderr);
+            if code == 0
+                && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
+            {
+                prof.frontend_timings_us.total_us = t.elapsed_us();
+                write_profile_stderr(profile_mode, &prof, stderr);
+            }
+            return code;
         }
 
         let merged = match mimoid::link_mcore_binaries(&all_mcor_slices).map_err(map_mimoid_error) {
@@ -729,17 +769,35 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                 return 1;
             }
         };
-        return write_build_output(&resolved_output, write_stdout, &merged, stdout, stderr);
+        let code = write_build_output(&resolved_output, write_stdout, &merged, stdout, stderr);
+        if code == 0
+            && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
+        {
+            prof.frontend_ir.mcor_bytes = merged.len();
+            prof.frontend_timings_us.total_us = t.elapsed_us();
+            write_profile_stderr(profile_mode, &prof, stderr);
+        }
+        return code;
     }
 
-    let mimoid_res = if extra_mcor_bytes.is_empty() {
-        compile_mcore_bytes_with_mimoid(
-            &ir_art.as_ref().expect("ir_art present").binary,
-            &mimoid_options_from_build_config(&cfg),
-        )
-    } else {
-        link_mcore_binaries_with_mimoid(&all_mcor_slices, &mimoid_options_from_build_config(&cfg))
-    };
+    let mimoid_res = measure_opt_us(
+        pipe_prof
+            .as_mut()
+            .map(|p| &mut p.frontend_timings_us.backend_total_us),
+        || {
+            if extra_mcor_bytes.is_empty() {
+                compile_mcore_bytes_with_mimoid(
+                    &ir_art.as_ref().expect("ir_art present").binary,
+                    &mimoid_options_from_build_config(&cfg),
+                )
+            } else {
+                link_mcore_binaries_with_mimoid(
+                    &all_mcor_slices,
+                    &mimoid_options_from_build_config(&cfg),
+                )
+            }
+        },
+    );
 
     let mimoid_out = match mimoid_res {
         Ok(out) => out,
@@ -767,13 +825,24 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         let _ = stderr.write_all(format_mimoid_stats(&mimoid_out.stats).as_bytes());
     }
 
-    write_build_output(
+    let code = write_build_output(
         &resolved_output,
         write_stdout,
         &mimoid_out.artifact,
         stdout,
         stderr,
-    )
+    );
+    if code == 0
+        && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
+    {
+        if ir_art.is_none() {
+            prof.frontend_ir.mcor_bytes = all_mcor_slices.iter().map(|s| s.len()).sum();
+        }
+        prof.mimoid = mimoid_out.profile;
+        prof.frontend_timings_us.total_us = t.elapsed_us();
+        write_profile_stderr(profile_mode, &prof, stderr);
+    }
+    code
 }
 
 fn format_mimoid_stats(stats: &mimoid::OptimizationStats) -> String {
@@ -837,46 +906,133 @@ fn write_build_output(
     0
 }
 
-fn parse_single_build_file(
+fn parse_single_build_file_profiled(
     resolved_input: &Path,
     cfg: &BuildConfig,
     stderr: &mut dyn Write,
+    mut profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<(String, String, SourceMap, Module), i32> {
-    let bytes = fs::read(resolved_input).map_err(|err| {
-        let _ = writeln!(
-            stderr,
-            "error: failed to read `{}`: {err}",
-            resolved_input.display()
-        );
-        2
-    })?;
     let file_label = resolved_input.to_string_lossy().into_owned();
     let mut bag = DiagnosticBag::new();
-    let Some(source) = validate_source_bytes(&file_label, &bytes, &mut bag) else {
-        let sm = SourceMap::new();
-        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return Err(1);
+    let source = {
+        let timer = profile.as_ref().map(|_| ProfileTimer::start());
+        let bytes = fs::read(resolved_input).map_err(|err| {
+            let _ = writeln!(
+                stderr,
+                "error: failed to read `{}`: {err}",
+                resolved_input.display()
+            );
+            2
+        })?;
+        let Some(source) = validate_source_bytes(&file_label, &bytes, &mut bag) else {
+            let sm = SourceMap::new();
+            let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            return Err(1);
+        };
+        if let (Some(t), Some(p)) = (timer, profile.as_deref_mut()) {
+            p.frontend_timings_us.read_and_validate_us = p
+                .frontend_timings_us
+                .read_and_validate_us
+                .saturating_add(t.elapsed_us());
+        }
+        source
     };
     let sm = SourceMap::new().with(&file_label, &source);
-    let Some(module) = parse_module(&file_label, &source, &mut bag) else {
-        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        return Err(1);
+    let module = {
+        let timer = profile.as_ref().map(|_| ProfileTimer::start());
+        let Some(module) = parse_module(&file_label, &source, &mut bag) else {
+            let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            return Err(1);
+        };
+        if let (Some(t), Some(p)) = (timer, profile) {
+            p.frontend_timings_us.parse_us = p
+                .frontend_timings_us
+                .parse_us
+                .saturating_add(t.elapsed_us());
+        }
+        module
     };
     Ok((file_label, source, sm, module))
 }
 
-fn build_single_file_mcore_ir(
+fn build_single_file_mcore_ir_profiled(
     resolved_input: &Path,
     cfg: &BuildConfig,
     stderr: &mut dyn Write,
+    mut profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<McoreIrArtifacts, i32> {
-    let (file_label, source, sm, module) = parse_single_build_file(resolved_input, cfg, stderr)?;
-    emit_mcore_ir_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
+    let (file_label, source, sm, module) =
+        parse_single_build_file_profiled(resolved_input, cfg, stderr, profile.as_deref_mut())?;
+    let Some(prof) = profile else {
+        return emit_mcore_ir_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
+            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            1
+        });
+    };
+
+    let mut bag = DiagnosticBag::new();
+    let tc_timer = ProfileTimer::start();
+    check_module_profiled(
+        &file_label,
+        &source,
+        &module,
+        &mut bag,
+        Some(&mut prof.frontend_timings_us.typecheck),
+    );
+    prof.frontend_timings_us.typecheck_us = tc_timer.elapsed_us();
+    if bag.has_errors(false) {
+        let rendered = format_diagnostics(&bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let decls_count = module.decls.len();
+    let lower_timer = ProfileTimer::start();
+    let mut lowered = lower_module_to_mcore_with_meta(&module).map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
         1
+    })?;
+    let stats = if cfg.optimize {
+        optimize_mcore(&mut lowered.program)
+    } else {
+        OptimizationStats::default()
+    };
+    prof.frontend_timings_us.mcore_lower_and_opt_us = lower_timer.elapsed_us();
+
+    let encode_timer = ProfileTimer::start();
+    let frontend = mcore_ir::lower_core_to_mcore_ir_with_options(
+        &lowered.program,
+        &lowered.func_constraints,
+        &[],
+    )
+    .map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    let binary = frontend.to_binary_bytes().map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    prof.frontend_timings_us.mcore_ir_encode_us = encode_timer.elapsed_us();
+
+    prof.frontend_ir.modules_count = 1;
+    prof.frontend_ir.decls_count = decls_count;
+    prof.frontend_ir.mcore_funcs = lowered.program.funcs.len();
+    prof.frontend_ir.mcore_ctors = lowered.program.ctors.len();
+    prof.frontend_ir.mcor_bytes = binary.len();
+    prof.frontend_ir.optimization_stats = stats;
+
+    Ok(McoreIrArtifacts {
+        core: lowered.program,
+        stats,
+        frontend,
+        binary,
     })
 }
 
@@ -996,21 +1152,109 @@ pub(crate) fn emit_package_mcore_ir_with_provider(
     emit_mcore_ir_from_lowered_with_host(lowered, &cfg, host_modules).map(|a| a.binary)
 }
 
-fn build_package_mcore_ir(
+fn build_package_mcore_ir_profiled(
     project_root: &Path,
     cfg: &BuildConfig,
     stderr: &mut dyn Write,
+    profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<McoreIrArtifacts, i32> {
-    let (lowered, sources) =
-        lower_package_to_mcore_with_sources(project_root).map_err(|(err_bag, sources)| {
+    let Some(prof) = profile else {
+        let (lowered, sources) =
+            lower_package_to_mcore_with_sources(project_root).map_err(|(err_bag, sources)| {
+                let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
+                let _ = stderr.write_all(rendered.as_bytes());
+                1
+            })?;
+        return emit_mcore_ir_from_lowered(lowered, cfg).map_err(|err_bag| {
             let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
             let _ = stderr.write_all(rendered.as_bytes());
             1
+        });
+    };
+
+    let provider = OsSourceProvider::new();
+    let res_timer = ProfileTimer::start();
+    let res = resolve_project_with_provider(project_root, &provider);
+    prof.frontend_timings_us.module_resolve_us = res_timer.elapsed_us();
+    if res.diagnostics.has_errors(false) || res.topological_order.is_none() {
+        let rendered = format_diagnostics(&res.diagnostics, &res.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let tc_timer = ProfileTimer::start();
+    let checked = check_project_modules_with_provider_overlay_host_options_and_profile(
+        project_root,
+        &BTreeMap::new(),
+        &provider,
+        &[],
+        false,
+        None,
+        Some(&mut prof.frontend_timings_us.typecheck),
+    );
+    prof.frontend_timings_us.typecheck_us = tc_timer.elapsed_us();
+    if checked.bag.has_errors(false) {
+        let rendered =
+            format_diagnostics(&checked.bag, &checked.resolution.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        return Err(1);
+    }
+
+    let mut parsed_modules: BTreeMap<ModuleId, Module> = BTreeMap::new();
+    let mut decls_count = 0usize;
+    for (mod_id, (_, _, m)) in checked.parsed {
+        if !matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host) {
+            decls_count += m.decls.len();
+            parsed_modules.insert(mod_id, m);
+        }
+    }
+    let modules_count = parsed_modules.len();
+
+    let lower_timer = ProfileTimer::start();
+    let mut lowered =
+        lower_parsed_modules_with_res(&checked.resolution, &parsed_modules).map_err(|err_bag| {
+            let rendered =
+                format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            1
         })?;
-    emit_mcore_ir_from_lowered(lowered, cfg).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
+    let stats = if cfg.optimize {
+        optimize_mcore(&mut lowered.program)
+    } else {
+        OptimizationStats::default()
+    };
+    prof.frontend_timings_us.mcore_lower_and_opt_us = lower_timer.elapsed_us();
+
+    let encode_timer = ProfileTimer::start();
+    let frontend = mcore_ir::lower_core_to_mcore_ir_with_options(
+        &lowered.program,
+        &lowered.func_constraints,
+        &[],
+    )
+    .map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
         let _ = stderr.write_all(rendered.as_bytes());
         1
+    })?;
+    let binary = frontend.to_binary_bytes().map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    prof.frontend_timings_us.mcore_ir_encode_us = encode_timer.elapsed_us();
+
+    prof.frontend_ir.modules_count = modules_count;
+    prof.frontend_ir.decls_count = decls_count;
+    prof.frontend_ir.mcore_funcs = lowered.program.funcs.len();
+    prof.frontend_ir.mcore_ctors = lowered.program.ctors.len();
+    prof.frontend_ir.mcor_bytes = binary.len();
+    prof.frontend_ir.optimization_stats = stats;
+
+    Ok(McoreIrArtifacts {
+        core: lowered.program,
+        stats,
+        frontend,
+        binary,
     })
 }
 

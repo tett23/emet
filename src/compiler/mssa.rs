@@ -995,6 +995,7 @@ pub fn exec_ssa_program(
             tail_calls: vm.tail_calls,
             max_non_tail_depth: vm.max_depth,
             trace: Vec::new(),
+            profile: None,
         },
     })
 }

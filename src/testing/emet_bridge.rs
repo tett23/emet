@@ -4,19 +4,23 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::check::check_module;
+use crate::check::check_module_profiled;
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
     format_diagnostics, should_use_color_for_stderr,
 };
 use crate::eval::{
-    EvalConfig, FrozenVal, Value, eval_doctest_expr, eval_module_binding_frozen,
-    invoke_frozen_callable, show_frozen_val,
+    EvalConfig, FrozenVal, Value, eval_doctest_expr_with_stats,
+    eval_module_binding_frozen_with_stats, invoke_frozen_callable, show_frozen_val,
 };
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::numeric::{BigInt, BigNat};
+use crate::profiler::{
+    EvalProfile, ProfileMode, ProfileTimer, TestCaseProfileEntry, TestRunProfile, measure_opt_us,
+    write_profile_stderr,
+};
 use crate::runtime::RuntimeHostHandler;
 use crate::syntax::{Module, parse_module};
 use crate::testing::doc::{extract_doctests_from_cst, format_doctest_failure, source_to_cst};
@@ -41,6 +45,16 @@ pub struct EmetTestRunOutcome {
 /// runs them via [`run_test_tree`].
 #[must_use]
 pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutcome {
+    let profile_mode = ProfileMode::from_flags(config.profile, config.profile_json);
+    let total_timer = profile_mode.is_enabled().then(ProfileTimer::start);
+    let mut test_prof = profile_mode.is_enabled().then(|| TestRunProfile {
+        list_only: config.list_only,
+        ..TestRunProfile::default()
+    });
+    let eval_acc: Option<Arc<Mutex<EvalProfile>>> = profile_mode
+        .is_enabled()
+        .then(|| Arc::new(Mutex::new(EvalProfile::default())));
+
     let mut effective_cfg = config.clone();
     let mut doctests_enabled = true;
     let mut sources = SourceMap::new();
@@ -56,7 +70,9 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         }
     }
 
-    let files = match collect_emet_files(paths) {
+    let files = match measure_opt_us(test_prof.as_mut().map(|p| &mut p.discovery_us), || {
+        collect_emet_files(paths)
+    }) {
         Ok(f) => f,
         Err(err_diag) => {
             compile_bag.push(*err_diag);
@@ -75,6 +91,10 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         }
     };
 
+    if let Some(p) = test_prof.as_mut() {
+        p.files_count = files.len();
+    }
+
     if files.is_empty() {
         let report = TestReport {
             seed: effective_cfg.seed,
@@ -86,10 +106,16 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         } else {
             "No tests found.\n".to_owned()
         };
+        let mut stderr_buf = Vec::new();
+        if let (Some(t), Some(mut p)) = (total_timer, test_prof) {
+            p.total_us = t.elapsed_us();
+            p.eval = eval_acc.and_then(|m| m.lock().ok().map(|g| g.clone()));
+            write_profile_stderr(profile_mode, &p, &mut stderr_buf);
+        }
         return EmetTestRunOutcome {
             report: Some(report),
             stdout,
-            stderr: String::new(),
+            stderr: String::from_utf8(stderr_buf).unwrap_or_default(),
             exit_code: 0,
         };
     }
@@ -110,10 +136,19 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         };
         sources.insert(&display_path, &src);
 
-        let Some(module) = parse_module(&display_path, &src, &mut compile_bag) else {
+        let parsed = measure_opt_us(test_prof.as_mut().map(|p| &mut p.parse_us), || {
+            parse_module(&display_path, &src, &mut compile_bag)
+        });
+        let Some(module) = parsed else {
             continue;
         };
-        check_module(&display_path, &src, &module, &mut compile_bag);
+        check_module_profiled(
+            &display_path,
+            &src,
+            &module,
+            &mut compile_bag,
+            test_prof.as_mut().map(|p| &mut p.typecheck),
+        );
         if compile_bag.has_errors(false) {
             continue;
         }
@@ -122,14 +157,26 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         let arc_src = Arc::new(src);
         let mut children = Vec::new();
 
+        let tree_timer = test_prof.as_ref().map(|_| ProfileTimer::start());
         let eval_cfg = EvalConfig {
             seed: effective_cfg.seed,
+            enable_profiling: profile_mode.is_enabled(),
             ..EvalConfig::default()
         };
         for binding in test_tree_binding_names(&arc_mod) {
-            match eval_module_binding_frozen(&arc_mod, &binding, &eval_cfg) {
-                Ok(frozen) => {
-                    match lower_frozen_tree(Arc::clone(&arc_mod), &frozen, &effective_cfg.golden) {
+            match eval_module_binding_frozen_with_stats(&arc_mod, &binding, &eval_cfg) {
+                Ok((frozen, stats)) => {
+                    if let (Some(acc), Some(ep)) = (&eval_acc, &stats.profile)
+                        && let Ok(mut g) = acc.lock()
+                    {
+                        g.merge_from(ep);
+                    }
+                    match lower_frozen_tree(
+                        Arc::clone(&arc_mod),
+                        &frozen,
+                        &effective_cfg.golden,
+                        eval_acc.as_ref(),
+                    ) {
                         Ok(t) => children.push(t),
                         Err(msg) => {
                             compile_bag.push(Diagnostic::error(
@@ -153,6 +200,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                     .map(|case| {
                         let m = Arc::clone(&arc_mod);
                         let s = Arc::clone(&arc_src);
+                        let doc_eval_acc = eval_acc.clone();
                         let label = format!("line_{}", case.line);
                         TestTree::single_test(
                             label,
@@ -160,10 +208,23 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                             move |ctx| {
                                 let cfg = EvalConfig {
                                     seed: ctx.seed,
+                                    enable_profiling: doc_eval_acc.is_some(),
                                     ..EvalConfig::default()
                                 };
-                                let actual = match eval_doctest_expr(&m, &case.input_expr, &cfg) {
-                                    Ok(out) => out,
+                                let actual = match eval_doctest_expr_with_stats(
+                                    &m,
+                                    &case.input_expr,
+                                    &cfg,
+                                ) {
+                                    Ok((out, stats)) => {
+                                        if let (Some(acc), Some(ep)) =
+                                            (&doc_eval_acc, &stats.profile)
+                                            && let Ok(mut g) = acc.lock()
+                                        {
+                                            g.merge_from(ep);
+                                        }
+                                        out
+                                    }
                                     Err(bag) => {
                                         let diag_txt = format_diagnostics(
                                             &bag,
@@ -191,6 +252,9 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                     .collect();
                 children.push(TestTree::group("doctest", doc_trees));
             }
+        }
+        if let (Some(t), Some(p)) = (tree_timer, test_prof.as_mut()) {
+            p.tree_build_us = p.tree_build_us.saturating_add(t.elapsed_us());
         }
 
         if !children.is_empty() {
@@ -232,7 +296,10 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         TestTree::group("", file_trees)
     };
 
-    match run_test_tree(&root_tree, &effective_cfg) {
+    let exec_res = measure_opt_us(test_prof.as_mut().map(|p| &mut p.execution_us), || {
+        run_test_tree(&root_tree, &effective_cfg)
+    });
+    match exec_res {
         Ok(report) => {
             let stdout = if effective_cfg.list_only {
                 let mut out = String::new();
@@ -249,10 +316,29 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
             } else {
                 report.exit_code()
             };
+            let mut stderr_buf = Vec::new();
+            if let (Some(t), Some(mut p)) = (total_timer, test_prof) {
+                p.cases_count = report.results.len();
+                p.passed_count = report.passed_count();
+                p.failed_count = report.failed_count();
+                p.skipped_count = report.skipped_count();
+                p.case_timings = report
+                    .results
+                    .iter()
+                    .map(|r| TestCaseProfileEntry {
+                        test_id: r.test_id.clone(),
+                        outcome: r.outcome.as_str().to_owned(),
+                        duration_us: r.duration_us,
+                    })
+                    .collect();
+                p.total_us = t.elapsed_us();
+                p.eval = eval_acc.and_then(|m| m.lock().ok().map(|g| g.clone()));
+                write_profile_stderr(profile_mode, &p, &mut stderr_buf);
+            }
             EmetTestRunOutcome {
                 report: Some(report),
                 stdout,
-                stderr: String::new(),
+                stderr: String::from_utf8(stderr_buf).unwrap_or_default(),
                 exit_code,
             }
         }
@@ -327,10 +413,19 @@ fn walk_emet_dir(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), Box<Diag
     Ok(())
 }
 
+fn merge_eval_stats(acc: Option<&Arc<Mutex<EvalProfile>>>, stats: &crate::eval::EvalStats) {
+    if let (Some(acc), Some(ep)) = (acc, &stats.profile)
+        && let Ok(mut g) = acc.lock()
+    {
+        g.merge_from(ep);
+    }
+}
+
 fn lower_frozen_tree(
     module: Arc<Module>,
     val: &FrozenVal,
     golden_opts: &GoldenOptions,
+    eval_acc: Option<&Arc<Mutex<EvalProfile>>>,
 ) -> Result<TestTree, String> {
     let FrozenVal::Data {
         type_name,
@@ -349,7 +444,12 @@ fn lower_frozen_tree(
         ("Group", [FrozenVal::String(name), FrozenVal::List(children)]) => {
             let mut lowered = Vec::with_capacity(children.len());
             for child in children {
-                lowered.push(lower_frozen_tree(Arc::clone(&module), child, golden_opts)?);
+                lowered.push(lower_frozen_tree(
+                    Arc::clone(&module),
+                    child,
+                    golden_opts,
+                    eval_acc,
+                )?);
             }
             Ok(TestTree::group(name.clone(), lowered))
         }
@@ -361,12 +461,14 @@ fn lower_frozen_tree(
             };
             let body = body_fn.clone();
             let m = Arc::clone(&module);
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 effect_class,
                 move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
                     let host_owned = (ctx.effect_class == TestEffectClass::HostEffects)
@@ -374,9 +476,11 @@ fn lower_frozen_tree(
                     let host_ref = host_owned
                         .as_ref()
                         .map(|h| h as &dyn crate::eval::HostEffectHandler);
-                    invoke_frozen_callable(&m, &body, vec![FrozenVal::Unit], &cfg, host_ref)
-                        .map(|_| ())
-                        .map_err(|d| d.message().to_owned())
+                    let (_, stats) =
+                        invoke_frozen_callable(&m, &body, vec![FrozenVal::Unit], &cfg, host_ref)
+                            .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc.as_ref(), &stats);
+                    Ok(())
                 },
             ))
         }
@@ -386,38 +490,44 @@ fn lower_frozen_tree(
             let setup = setup_fn.clone();
             let tree_builder = tree_fn.clone();
             let gopts = golden_opts.clone();
+            let acc_acq = eval_acc.cloned();
+            let acc_build = eval_acc.cloned();
             let spec = ResourceSpec::try_new(
                 move || {
-                    let (val, _) = invoke_frozen_callable(
-                        &m_acq,
-                        &setup,
-                        vec![FrozenVal::Unit],
-                        &EvalConfig::default(),
-                        None,
-                    )
-                    .map_err(|d| d.message().to_owned())?;
+                    let cfg = EvalConfig {
+                        enable_profiling: acc_acq.is_some(),
+                        ..EvalConfig::default()
+                    };
+                    let (val, stats) =
+                        invoke_frozen_callable(&m_acq, &setup, vec![FrozenVal::Unit], &cfg, None)
+                            .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc_acq.as_ref(), &stats);
                     Ok(val)
                 },
                 |_| {},
             );
-            Ok(TestTree::with_resource(
-                spec,
-                move |res: &FrozenVal| match invoke_frozen_callable(
-                    &m_build,
-                    &tree_builder,
-                    vec![res.clone()],
-                    &EvalConfig::default(),
-                    None,
-                ) {
-                    Ok((sub_tree_val, _)) => {
-                        lower_frozen_tree(Arc::clone(&m_build), &sub_tree_val, &gopts)
-                            .unwrap_or_else(|e| {
-                                TestTree::single_test(
-                                    "before_error",
-                                    TestEffectClass::PureDeterministic,
-                                    move |_| Err(e.clone()),
-                                )
-                            })
+            Ok(TestTree::with_resource(spec, move |res: &FrozenVal| {
+                let cfg = EvalConfig {
+                    enable_profiling: acc_build.is_some(),
+                    ..EvalConfig::default()
+                };
+                match invoke_frozen_callable(&m_build, &tree_builder, vec![res.clone()], &cfg, None)
+                {
+                    Ok((sub_tree_val, stats)) => {
+                        merge_eval_stats(acc_build.as_ref(), &stats);
+                        lower_frozen_tree(
+                            Arc::clone(&m_build),
+                            &sub_tree_val,
+                            &gopts,
+                            acc_build.as_ref(),
+                        )
+                        .unwrap_or_else(|e| {
+                            TestTree::single_test(
+                                "before_error",
+                                TestEffectClass::PureDeterministic,
+                                move |_| Err(e.clone()),
+                            )
+                        })
                     }
                     Err(d) => {
                         let msg = d.message().to_owned();
@@ -427,24 +537,28 @@ fn lower_frozen_tree(
                             move |_| Err(msg.clone()),
                         )
                     }
-                },
-            ))
+                }
+            }))
         }
         ("Around", [wrap_fn, body_fn]) => {
             let m = Arc::clone(&module);
             let wrap = wrap_fn.clone();
             let body = body_fn.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 "around",
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
-                    invoke_frozen_callable(&m, &wrap, vec![body.clone()], &cfg, None)
-                        .map(|_| ())
-                        .map_err(|d| d.message().to_owned())
+                    let (_, stats) =
+                        invoke_frozen_callable(&m, &wrap, vec![body.clone()], &cfg, None)
+                            .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc.as_ref(), &stats);
+                    Ok(())
                 },
             ))
         }
@@ -456,45 +570,50 @@ fn lower_frozen_tree(
             let rel = rel_fn.clone();
             let tb = tree_fn.clone();
             let gopts = golden_opts.clone();
+            let acc_acq = eval_acc.cloned();
+            let acc_rel = eval_acc.cloned();
+            let acc_build = eval_acc.cloned();
             let spec = ResourceSpec::try_new(
                 move || {
-                    invoke_frozen_callable(
-                        &m_acq,
-                        &acq,
-                        vec![FrozenVal::Unit],
-                        &EvalConfig::default(),
-                        None,
-                    )
-                    .map(|(v, _)| v)
-                    .map_err(|d| d.message().to_owned())
+                    let cfg = EvalConfig {
+                        enable_profiling: acc_acq.is_some(),
+                        ..EvalConfig::default()
+                    };
+                    let (v, stats) =
+                        invoke_frozen_callable(&m_acq, &acq, vec![FrozenVal::Unit], &cfg, None)
+                            .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc_acq.as_ref(), &stats);
+                    Ok(v)
                 },
                 move |res: &FrozenVal| {
-                    let _ = invoke_frozen_callable(
-                        &m_rel,
-                        &rel,
-                        vec![res.clone()],
-                        &EvalConfig::default(),
-                        None,
-                    );
+                    let cfg = EvalConfig {
+                        enable_profiling: acc_rel.is_some(),
+                        ..EvalConfig::default()
+                    };
+                    if let Ok((_, stats)) =
+                        invoke_frozen_callable(&m_rel, &rel, vec![res.clone()], &cfg, None)
+                    {
+                        merge_eval_stats(acc_rel.as_ref(), &stats);
+                    }
                 },
             );
-            Ok(TestTree::with_resource(
-                spec,
-                move |res: &FrozenVal| match invoke_frozen_callable(
-                    &m_build,
-                    &tb,
-                    vec![res.clone()],
-                    &EvalConfig::default(),
-                    None,
-                ) {
-                    Ok((sub, _)) => lower_frozen_tree(Arc::clone(&m_build), &sub, &gopts)
-                        .unwrap_or_else(|e| {
-                            TestTree::single_test(
-                                "resource_error",
-                                TestEffectClass::PureDeterministic,
-                                move |_| Err(e.clone()),
-                            )
-                        }),
+            Ok(TestTree::with_resource(spec, move |res: &FrozenVal| {
+                let cfg = EvalConfig {
+                    enable_profiling: acc_build.is_some(),
+                    ..EvalConfig::default()
+                };
+                match invoke_frozen_callable(&m_build, &tb, vec![res.clone()], &cfg, None) {
+                    Ok((sub, stats)) => {
+                        merge_eval_stats(acc_build.as_ref(), &stats);
+                        lower_frozen_tree(Arc::clone(&m_build), &sub, &gopts, acc_build.as_ref())
+                            .unwrap_or_else(|e| {
+                                TestTree::single_test(
+                                    "resource_error",
+                                    TestEffectClass::PureDeterministic,
+                                    move |_| Err(e.clone()),
+                                )
+                            })
+                    }
                     Err(d) => {
                         let msg = d.message().to_owned();
                         TestTree::single_test(
@@ -503,8 +622,8 @@ fn lower_frozen_tree(
                             move |_| Err(msg.clone()),
                         )
                     }
-                },
-            ))
+                }
+            }))
         }
         (
             "After",
@@ -519,7 +638,7 @@ fn lower_frozen_tree(
             } else {
                 DependencyType::AllFinish
             };
-            let sub = lower_frozen_tree(module, inner, golden_opts)?;
+            let sub = lower_frozen_tree(module, inner, golden_opts, eval_acc)?;
             Ok(TestTree::after(
                 dep_type,
                 AfterScope::Pattern(pat.clone()),
@@ -531,18 +650,22 @@ fn lower_frozen_tree(
             let generator = frozen_to_gen(Arc::clone(&module), gen_val)?;
             let m = Arc::clone(&module);
             let prop = prop_fn.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
                     let outcome = check_prop(count, ctx.seed, &generator, |sample| {
-                        invoke_frozen_callable(&m, &prop, vec![sample.clone()], &cfg, None)
-                            .map(|_| ())
-                            .map_err(|d| d.message().to_owned())
+                        let (_, stats) =
+                            invoke_frozen_callable(&m, &prop, vec![sample.clone()], &cfg, None)
+                                .map_err(|d| d.message().to_owned())?;
+                        merge_eval_stats(acc.as_ref(), &stats);
+                        Ok(())
                     });
                     match outcome {
                         PropOutcome::Passed { .. } => Ok(()),
@@ -574,12 +697,14 @@ fn lower_frozen_tree(
             let m = Arc::clone(&module);
             let tiers_owned = tiers.clone();
             let prop = prop_fn.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
                     for tier in tiers_owned.iter().take(depth.saturating_add(1)) {
@@ -587,14 +712,16 @@ fn lower_frozen_tree(
                             return Err("malformed tier in exhaustive test".to_owned());
                         };
                         for item in items {
-                            if let Err(diag) =
-                                invoke_frozen_callable(&m, &prop, vec![item.clone()], &cfg, None)
+                            match invoke_frozen_callable(&m, &prop, vec![item.clone()], &cfg, None)
                             {
-                                return Err(format!(
-                                    "exhaustive counterexample `{}`: {}",
-                                    show_frozen_val(item),
-                                    diag.message()
-                                ));
+                                Ok((_, stats)) => merge_eval_stats(acc.as_ref(), &stats),
+                                Err(diag) => {
+                                    return Err(format!(
+                                        "exhaustive counterexample `{}`: {}",
+                                        show_frozen_val(item),
+                                        diag.message()
+                                    ));
+                                }
                             }
                         }
                     }
@@ -617,17 +744,21 @@ fn lower_frozen_tree(
             let out_path = PathBuf::from(out_p);
             let gopts = golden_opts.clone();
             let gname = name.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::HostEffects,
                 move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
                     let host = RuntimeHostHandler::new();
-                    invoke_frozen_callable(&m, &act, vec![FrozenVal::Unit], &cfg, Some(&host))
-                        .map_err(|d| d.message().to_owned())?;
+                    let (_, stats) =
+                        invoke_frozen_callable(&m, &act, vec![FrozenVal::Unit], &cfg, Some(&host))
+                            .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc.as_ref(), &stats);
                     let actual_bytes = fs::read(&out_path).map_err(|e| {
                         format!("failed to read golden output `{}`: {e}", out_path.display())
                     })?;
@@ -640,6 +771,7 @@ fn lower_frozen_tree(
             let act = action.clone();
             let ref_path_str = ref_p.clone();
             let gname = name.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
@@ -647,11 +779,13 @@ fn lower_frozen_tree(
                     use crate::eval::HostEffectHandler as _;
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
-                    let (val, _) =
+                    let (val, stats) =
                         invoke_frozen_callable(&m, &act, vec![FrozenVal::Unit], &cfg, None)
                             .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc.as_ref(), &stats);
                     let FrozenVal::String(actual_str) = val else {
                         return Err("goldenVsString action must return String".to_owned());
                     };
@@ -694,6 +828,7 @@ fn lower_frozen_tree(
             let df = diff_fn.clone();
             let ref_path_str = ref_p.clone();
             let gname = name.clone();
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
@@ -701,11 +836,13 @@ fn lower_frozen_tree(
                     use crate::eval::HostEffectHandler as _;
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
-                    let (val, _) =
+                    let (val, stats) =
                         invoke_frozen_callable(&m, &act, vec![FrozenVal::Unit], &cfg, None)
                             .map_err(|d| d.message().to_owned())?;
+                    merge_eval_stats(acc.as_ref(), &stats);
                     let FrozenVal::String(actual_str) = val else {
                         return Err("goldenVsStringDiff action must return String".to_owned());
                     };
@@ -749,6 +886,7 @@ fn lower_frozen_tree(
         ("DocFile", [FrozenVal::String(path)]) => {
             let path_owned = path.clone();
             let fallback_mod = Arc::clone(&module);
+            let acc = eval_acc.cloned();
             Ok(TestTree::single_test(
                 format!("doctest:{path_owned}"),
                 TestEffectClass::PureDeterministic,
@@ -773,13 +911,18 @@ fn lower_frozen_tree(
                         .unwrap_or_else(|| Arc::clone(&fallback_mod));
                     let cfg = EvalConfig {
                         seed: ctx.seed,
+                        enable_profiling: acc.is_some(),
                         ..EvalConfig::default()
                     };
                     for case in cases {
-                        match eval_doctest_expr(&parsed_mod, &case.input_expr, &cfg) {
-                            Ok(actual) if actual == case.expected_lines.join("\n") => {}
-                            Ok(actual) => {
-                                return Err(format_doctest_failure(&case, &src, &actual, false));
+                        match eval_doctest_expr_with_stats(&parsed_mod, &case.input_expr, &cfg) {
+                            Ok((actual, stats)) => {
+                                merge_eval_stats(acc.as_ref(), &stats);
+                                if actual != case.expected_lines.join("\n") {
+                                    return Err(format_doctest_failure(
+                                        &case, &src, &actual, false,
+                                    ));
+                                }
                             }
                             Err(bag) => {
                                 let txt = format_diagnostics(

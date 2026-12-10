@@ -58,6 +58,8 @@ Options:
       --size-cutoff <N>       Maximum bytes printed in golden diff (default: 8192)
       --delete-output <MODE>  Delete golden output file: never, onpass, always
       --list                  List matching test_ids without running tests
+      --profile               Print test run profile table to stderr
+      --profile-json          Print test run profile as single-line JSON to stderr
       --format <FMT>          Output format: human or json
   -h, --help                  Print help information
 ";
@@ -203,6 +205,15 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                 }
                 "--list" => {
                     cfg.list_only = true;
+                    idx += 1;
+                    continue;
+                }
+                opt if crate::profiler::parse_profile_flag(
+                    opt,
+                    &mut cfg.profile,
+                    &mut cfg.profile_json,
+                ) =>
+                {
                     idx += 1;
                     continue;
                 }
