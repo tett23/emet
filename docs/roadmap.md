@@ -25,7 +25,6 @@
 ### 言語基盤、標準ライブラリ、およびホスト組込
 
 - **`wasm32-wasip1` 静的ライブラリ対応（未実装）**：外部クレートを追加せず `target_os = "wasi"` のプラットフォーム分岐を実装し、`cargo build --target wasm32-wasip1` で `libemet.a` を生成する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
-- **Golem 連携向け `List` および `String` 標準ライブラリ関数の追加（未実装）**：既存の `List.foldl` に加え、`List` および `String` の残り 10 関数（`List.at`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat`）を実装する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
 - **汎用宣言注釈と構造化 IDE 問い合わせ（未実装）**：[ADR 0032](adr/0032-host-command-exports-and-keyword-args.md) を置換し、汎用宣言注釈 `@ident(...)`、AST 上の `ImportItems` 保持、ならびに `"annotations"`、`"exports"`、および `"imports"` の CBOR 問い合わせを実装する（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
 - **C ABI ホストモジュール登録、`$data` 定義元付与、および `explain` 公開（未実装）**：[include/emet.h](../include/emet.h) からのホストモジュール登録および関数呼び戻し、`$data.module` 出力、ならびに `emet_explain_cbor` を実装する（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
 - **取り込み解決、網羅性検査、およびロード時 `allowed_effects` 検査（未実装）**：外部 `data` 網羅性、別モジュール内取り込み解決、明示 `import` とローカル定義の衝突診断、閉包検査設定 `closure_only`、ならびにロード時 `E04010` 拒否を実装する（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。

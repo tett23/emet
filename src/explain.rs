@@ -593,6 +593,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "Reduce the output size or slice the returned list before returning to the host.",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E04108"),
+        title: "Rational decimal formatting limit exceeded",
+        cause: "String.fromRat fractional output exceeded 1000 decimal places",
+        explanation: "Evaluation halted because `String.fromRat` requires more than 1000 decimal places after the decimal point.",
+        example: "Scale or round the rational value before formatting with `String.fromRat`.",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E07100"),
         title: "Unreachable pattern branch",
         cause: "A case branch or equation can never match because earlier branches subsume it or GADT constraints conflict",

@@ -1834,6 +1834,12 @@ enum StdHoState {
         acc: Vec<RuntimeVal>,
         tail: bool,
     },
+    StringMap {
+        f: RuntimeVal,
+        rem: VecDeque<char>,
+        acc: String,
+        tail: bool,
+    },
     Foldl {
         f: RuntimeVal,
         rem: VecDeque<RuntimeVal>,
@@ -5385,6 +5391,27 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
+            ("String.map", [_, RuntimeVal::String(_)]) => {
+                let Some(RuntimeVal::String(s)) = args.pop() else {
+                    unreachable!();
+                };
+                let f = args.pop().unwrap();
+                let mut rem: VecDeque<char> = s.chars().collect();
+                if let Some(first) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::StringMap {
+                        f: f.clone(),
+                        rem,
+                        acc: String::with_capacity(s.len()),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f, vec![RuntimeVal::Char(first)], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::String(String::new()),
+                        tail,
+                    })
+                }
+            }
             ("List.foldl'", [_, _, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let init = args.pop().unwrap();
@@ -5964,6 +5991,35 @@ impl<'a> Machine<'a> {
                     }))
                 }
             }
+            StdHoState::StringMap {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                let RuntimeVal::Char(ch) = val else {
+                    return Err(Self::err("E02101", "String.map callback must return Char"));
+                };
+                acc.push(ch);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::StringMap {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![RuntimeVal::Char(next)],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::String(acc),
+                        tail,
+                    }))
+                }
+            }
             StdHoState::Foldl { f, mut rem, tail } => {
                 if let Some(next) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::Foldl {
@@ -6436,7 +6492,72 @@ impl<'a> Machine<'a> {
                 let len = list_cell_to_vec(c).len() as i64;
                 Ok(RuntimeVal::Int(BigInt::from_i64(len)))
             }
-            ("List.null", [RuntimeVal::List(c)]) => Ok(RuntimeVal::Bool(list_uncons(c).is_none())),
+            ("List.null" | "List.isEmpty", [RuntimeVal::List(c)]) => {
+                Ok(RuntimeVal::Bool(list_uncons(c).is_none()))
+            }
+            ("List.at", [idx, RuntimeVal::List(c)]) => {
+                let nat_idx = match idx {
+                    RuntimeVal::Nat(n) => Some(n.clone()),
+                    RuntimeVal::Int(i) if !i.is_neg() => Some(i.magnitude().clone()),
+                    RuntimeVal::Int(_) => return Ok(make_nothing()),
+                    _ => return Err(Self::err("E02101", "List.at expects Nat index")),
+                };
+                let Some(idx_usize) = nat_idx
+                    .as_ref()
+                    .and_then(BigNat::to_u64)
+                    .and_then(|u| usize::try_from(u).ok())
+                else {
+                    return Ok(make_nothing());
+                };
+                let mut cur = Rc::clone(c);
+                for _ in 0..idx_usize {
+                    let Some((_, t)) = list_uncons(&cur) else {
+                        return Ok(make_nothing());
+                    };
+                    cur = t;
+                }
+                Ok(match list_uncons(&cur) {
+                    None => make_nothing(),
+                    Some((h, _)) => make_just(h),
+                })
+            }
+            ("List.range", [start_v, end_v]) => {
+                let start = expect_int(start_v)?;
+                let end = expect_int(end_v)?;
+                if start > end {
+                    return Ok(vec_to_list_val(Vec::new()));
+                }
+                let count_nat = end.add(&start.negate()).abs().add(&BigNat::one());
+                let remaining = self
+                    .effective_config
+                    .step_limit
+                    .saturating_sub(self.stats.steps);
+                let Some(count_u64) = count_nat.to_u64() else {
+                    return Err(Self::err(
+                        "E04100",
+                        "List.range length exceeds evaluation step limit",
+                    ));
+                };
+                if count_u64 > remaining {
+                    return Err(Self::err(
+                        "E04100",
+                        "List.range length exceeds evaluation step limit",
+                    ));
+                }
+                let Ok(count) = usize::try_from(count_u64) else {
+                    return Err(Self::err(
+                        "E04100",
+                        "List.range length exceeds evaluation step limit",
+                    ));
+                };
+                let mut out = Vec::with_capacity(count);
+                let mut cur = start;
+                for _ in 0..count {
+                    out.push(RuntimeVal::Int(cur.clone()));
+                    cur = cur.add(&BigInt::one());
+                }
+                Ok(vec_to_list_val(out))
+            }
             ("List.head", [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((h, _)) => Ok(make_just(h)),
@@ -6830,6 +6951,40 @@ impl<'a> Machine<'a> {
             }
             ("String.append", [RuntimeVal::String(a), RuntimeVal::String(b)]) => {
                 Ok(RuntimeVal::String(format!("{a}{b}")))
+            }
+            ("String.fromChar", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::String(c.to_string())),
+            ("String.fromInt", [v]) => Ok(RuntimeVal::String(expect_int(v)?.to_string())),
+            ("String.fromNat", [v]) => match v {
+                RuntimeVal::Nat(n) => Ok(RuntimeVal::String(n.to_string())),
+                RuntimeVal::Int(i) if !i.is_neg() => {
+                    Ok(RuntimeVal::String(i.magnitude().to_string()))
+                }
+                _ => Err(Self::err("E02101", "String.fromNat expects Nat")),
+            },
+            ("String.fromRat", [v]) => {
+                let r = expect_rat(v)?;
+                Ok(RuntimeVal::String(format_rat_golem(&r)?))
+            }
+            ("String.join", [RuntimeVal::String(sep), RuntimeVal::List(c)]) => {
+                let mut parts = Vec::new();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::String(s) = item else {
+                        return Err(Self::err("E02101", "String.join expects List String"));
+                    };
+                    parts.push(s);
+                }
+                Ok(RuntimeVal::String(parts.join(sep)))
+            }
+            ("String.toNat", [RuntimeVal::String(s)]) => {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    Ok(make_nothing())
+                } else {
+                    match BigNat::from_decimal(s) {
+                        Ok(n) => Ok(make_just(RuntimeVal::Nat(n))),
+                        Err(NumericError::InvalidLiteral(_)) => Ok(make_nothing()),
+                        Err(e) => Err(map_num_err(e)),
+                    }
+                }
             }
             ("Symbol.name", [RuntimeVal::Symbol(s)]) => Ok(RuntimeVal::String(s.clone())),
             ("Symbol.fromString", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Symbol(s.clone())),
@@ -8512,6 +8667,136 @@ fn expect_rat(val: &RuntimeVal) -> EvalRes<BigRat> {
     to_numeric(val)
         .map(|n| n.widen_to_rat())
         .ok_or_else(|| Machine::err("E02101", "expected rational value"))
+}
+
+fn pow_bignat_unbounded(base: &BigNat, mut exp: usize) -> BigNat {
+    let mut acc = BigNat::one();
+    let mut b = base.clone();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.mul(&b);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            b = b.mul(&b);
+        }
+    }
+    acc
+}
+
+fn format_rat_golem(rat: &BigRat) -> EvalRes<String> {
+    const MAX_FRAC_DIGITS: usize = 1000;
+    if rat.is_zero() {
+        return Ok("0".to_owned());
+    }
+    let num = rat.numerator();
+    let den = rat.denominator();
+    if den.is_one() {
+        return Ok(num.to_string());
+    }
+    let neg = num.is_neg();
+    let abs_num = num.abs();
+    let two = BigNat::from_u64(2);
+    let five = BigNat::from_u64(5);
+    let ten = BigNat::from_u64(10);
+
+    let mut d = den.clone();
+    let mut pow2 = 0usize;
+    loop {
+        let (q, r) = d.div_rem(&two).map_err(map_num_err)?;
+        if !r.is_zero() {
+            break;
+        }
+        d = q;
+        pow2 += 1;
+    }
+    let mut pow5 = 0usize;
+    loop {
+        let (q, r) = d.div_rem(&five).map_err(map_num_err)?;
+        if !r.is_zero() {
+            break;
+        }
+        d = q;
+        pow5 += 1;
+    }
+
+    let (scaled_digits, frac_digits_len) = if d.is_one() {
+        let k = pow2.max(pow5);
+        if k > MAX_FRAC_DIGITS {
+            return Err(Machine::err(
+                "E04108",
+                format!("String.fromRat decimal places ({k}) exceed {MAX_FRAC_DIGITS}-digit limit"),
+            ));
+        }
+        let scale2 = pow_bignat_unbounded(&two, k - pow2);
+        let scale5 = pow_bignat_unbounded(&five, k - pow5);
+        let scaled = abs_num.mul(&scale2).mul(&scale5);
+        (scaled.to_string(), k)
+    } else {
+        let k: usize = if abs_num >= *den {
+            let mut p: usize = 0;
+            let mut scaled_den = den.clone();
+            loop {
+                let next = scaled_den.mul(&ten);
+                if next > abs_num {
+                    break;
+                }
+                scaled_den = next;
+                p += 1;
+            }
+            16usize.saturating_sub(p)
+        } else {
+            let mut neg_p: usize = 1;
+            let mut scaled_num = abs_num.mul(&ten);
+            while scaled_num < *den {
+                scaled_num = scaled_num.mul(&ten);
+                neg_p += 1;
+                if 16 + neg_p > MAX_FRAC_DIGITS {
+                    return Err(Machine::err(
+                        "E04108",
+                        format!(
+                            "String.fromRat rounded decimal places exceed {MAX_FRAC_DIGITS}-digit limit"
+                        ),
+                    ));
+                }
+            }
+            16 + neg_p
+        };
+        let ten_k = pow_bignat_unbounded(&ten, k);
+        let scaled = abs_num.mul(&ten_k);
+        let (q, rem) = scaled.div_rem(den).map_err(map_num_err)?;
+        let twice_rem = rem.mul(&two);
+        let rounded = if twice_rem >= *den {
+            q.add(&BigNat::one())
+        } else {
+            q
+        };
+        (rounded.to_string(), k)
+    };
+
+    let mut out = if neg {
+        String::from("-")
+    } else {
+        String::new()
+    };
+    if frac_digits_len == 0 {
+        out.push_str(&scaled_digits);
+        return Ok(out);
+    }
+    let (int_part, frac_part_raw) = if scaled_digits.len() <= frac_digits_len {
+        let zeros = "0".repeat(frac_digits_len - scaled_digits.len());
+        ("0", format!("{zeros}{scaled_digits}"))
+    } else {
+        let split = scaled_digits.len() - frac_digits_len;
+        (&scaled_digits[..split], scaled_digits[split..].to_owned())
+    };
+    let frac_trimmed = frac_part_raw.trim_end_matches('0');
+    out.push_str(int_part);
+    if !frac_trimmed.is_empty() {
+        out.push('.');
+        out.push_str(frac_trimmed);
+    }
+    Ok(out)
 }
 
 fn pack_bytes(bytes: &[u8]) -> RuntimeVal {
