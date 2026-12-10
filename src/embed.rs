@@ -21,11 +21,14 @@ use crate::lint::lint_project_with_provider as lint_project_provider_impl;
 use crate::lsp::LspServer;
 use crate::manifest::EmetManifest;
 use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
-use crate::syntax::{Decl, Module, TypeExpr, VisibilitySpec};
+use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::syntax::{Annotation, Decl, Module, TypeExpr, VisibilitySpec, parse_module_recover};
 use crate::typesys::{
-    check_project_modules_with_provider_overlay_and_host, format_scheme_for_hover,
+    EffRow, RowTail, Ty, TypeCheckArtifacts, check_project_modules_with_provider_overlay_and_host,
+    format_scheme_for_hover,
 };
 
+pub use crate::syntax::{AnnotationArg, AnnotationValue};
 pub use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
 pub use mimoid::{
     AbiCtorSig, AbiFuncSig, AbiManifest, HostDispatchMode, MeteringMode, ResourceLimits, TrapMode,
@@ -184,12 +187,69 @@ pub struct CompiledProgramArtifact {
     pub abi: AbiManifest,
 }
 
-/// Public export metadata reported by [`LoadedProgram::exports`].
+/// Structured annotation metadata attached to a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationInfo {
+    pub name: String,
+    pub args: Vec<AnnotationArg>,
+}
+
+impl From<&Annotation> for AnnotationInfo {
+    fn from(ann: &Annotation) -> Self {
+        Self {
+            name: ann.name.clone(),
+            args: ann.args.clone(),
+        }
+    }
+}
+
+/// Recursive structured representation of an Emet type for IDE / C ABI queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeStruct {
+    Unit,
+    Con {
+        name: String,
+        args: Vec<TypeStruct>,
+    },
+    QualCon {
+        module: Vec<String>,
+        name: String,
+        args: Vec<TypeStruct>,
+    },
+    Var {
+        name: String,
+    },
+    List {
+        elem: Box<TypeStruct>,
+    },
+    Tuple {
+        elems: Vec<TypeStruct>,
+    },
+    Arrow {
+        param: Box<TypeStruct>,
+        ret: Box<TypeStruct>,
+        effects: Vec<String>,
+        open_row: Option<String>,
+    },
+    App {
+        head: Box<TypeStruct>,
+        args: Vec<TypeStruct>,
+    },
+}
+
+/// Public export metadata reported by [`LoadedProgram::exports`] and IDE queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportInfo {
     pub name: String,
     pub signature: String,
     pub arity: usize,
+    pub visibility: String,
+    pub annotations: Vec<AnnotationInfo>,
+    pub params: Vec<TypeStruct>,
+    pub return_type: TypeStruct,
+    pub effects: Vec<String>,
+    pub open_row: Option<String>,
+    pub declaration_line: usize,
 }
 
 /// Configured in-process embedding engine for loading, checking, evaluating,
@@ -402,35 +462,16 @@ impl EmbedEngine {
             .cloned()
             .collect();
 
-        let mut exports = Vec::new();
+        let entry_file = checked
+            .parsed
+            .get(&entry_id)
+            .map_or("src/main.emet", |(f, _, _)| f.as_str());
+        let entry_src = checked
+            .parsed
+            .get(&entry_id)
+            .map_or("", |(_, s, _)| s.as_str());
         let entry_art = checked.artifacts.get(&entry_id);
-        let mut arity_map: BTreeMap<String, usize> = BTreeMap::new();
-        for decl in &entry_module.decls {
-            if let Decl::FunEq(eq) = &decl.node {
-                arity_map.entry(eq.name.clone()).or_insert(eq.params.len());
-            }
-        }
-        for decl in &entry_module.decls {
-            if let Decl::TypeSig { vis, name, ty, .. } = &decl.node
-                && *vis != VisibilitySpec::Private
-            {
-                let signature = entry_art
-                    .and_then(|a| a.top_level_schemes.get(name))
-                    .map_or_else(
-                        || format_type_expr_fallback(&ty.node),
-                        format_scheme_for_hover,
-                    );
-                let arity = arity_map
-                    .get(name)
-                    .copied()
-                    .unwrap_or_else(|| count_type_arrows(&ty.node));
-                exports.push(ExportInfo {
-                    name: name.clone(),
-                    signature,
-                    arity,
-                });
-            }
-        }
+        let exports = extract_exports_from_module(entry_file, entry_src, &entry_module, entry_art);
 
         Ok(LoadedProgram {
             manifest: res.manifest.clone(),
@@ -478,6 +519,64 @@ impl EmbedEngine {
         opts: &EmbedCompileOptions,
     ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
         self.load_project(root_dir, provider)?.compile(opts)
+    }
+
+    /// Queries public exports of `file` within an in-memory project, using registered
+    /// `host_modules` during typechecking and falling back to [`Decl::TypeSig`] syntax
+    /// when a signature cannot be resolved.
+    #[must_use]
+    pub fn query_exports(
+        &self,
+        files: &BTreeMap<String, String>,
+        file: &str,
+    ) -> (Vec<ExportInfo>, DiagnosticBag) {
+        let Ok(mem) = MemorySourceProvider::from_files(files.clone()) else {
+            return (
+                Vec::new(),
+                DiagnosticBag::new().with(Diagnostic::error(
+                    DiagnosticCode::from_static("E03005"),
+                    Span::new(file, 1, 1, ByteRange::new(0, 0)),
+                    "invalid virtual project file path",
+                )),
+            );
+        };
+        let checked = check_project_modules_with_provider_overlay_and_host(
+            Path::new(""),
+            &BTreeMap::new(),
+            &mem,
+            &self.host_modules,
+        );
+        let clean = file.trim_start_matches("./").trim_start_matches('/');
+        for (mod_id, (label, src, module)) in &checked.parsed {
+            let clean_label = label.trim_start_matches("./").trim_start_matches('/');
+            if clean_label == clean || label == file {
+                let art = checked.artifacts.get(mod_id);
+                let exports = extract_exports_from_module(label, src, module, art);
+                return (exports, checked.bag);
+            }
+        }
+        if let Some(src) = files.get(file).or_else(|| files.get(clean)) {
+            let mut bag = checked.bag;
+            let exports = parse_module_recover(file, src, &mut bag)
+                .map(|m| extract_exports_from_module(file, src, &m, None))
+                .unwrap_or_default();
+            return (exports, bag);
+        }
+        (Vec::new(), checked.bag)
+    }
+
+    /// Queries public exports from a standalone source buffer using [`Decl::TypeSig`] syntax.
+    #[must_use]
+    pub fn query_exports_source(
+        &self,
+        file: &str,
+        source: &str,
+    ) -> (Vec<ExportInfo>, DiagnosticBag) {
+        let mut bag = DiagnosticBag::new();
+        let exports = parse_module_recover(file, source, &mut bag)
+            .map(|m| extract_exports_from_module(file, source, &m, None))
+            .unwrap_or_default();
+        (exports, bag)
     }
 
     /// Loads and AOT-compiles an in-memory project map using `mimoid`.
@@ -659,6 +758,368 @@ impl LoadedProgram {
     }
 }
 
+fn extract_exports_from_module(
+    file: &str,
+    src: &str,
+    module: &Module,
+    artifacts: Option<&TypeCheckArtifacts>,
+) -> Vec<ExportInfo> {
+    let mut arity_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut eq_anns: BTreeMap<String, Vec<AnnotationInfo>> = BTreeMap::new();
+    for decl in &module.decls {
+        if let Decl::FunEq(eq) = &decl.node {
+            arity_map.entry(eq.name.clone()).or_insert(eq.params.len());
+            if !eq.annotations.is_empty() {
+                eq_anns
+                    .entry(eq.name.clone())
+                    .or_default()
+                    .extend(eq.annotations.iter().map(AnnotationInfo::from));
+            }
+        }
+    }
+
+    let mut exports = Vec::new();
+    for decl in &module.decls {
+        if let Decl::TypeSig {
+            annotations,
+            vis,
+            name,
+            ty,
+            ..
+        } = &decl.node
+            && *vis != VisibilitySpec::Private
+        {
+            let mut combined_anns: Vec<AnnotationInfo> =
+                annotations.iter().map(AnnotationInfo::from).collect();
+            if let Some(extra) = eq_anns.get(name) {
+                combined_anns.extend(extra.iter().cloned());
+            }
+            let (signature, params, return_type, effects, open_row) =
+                if let Some(scheme) = artifacts.and_then(|a| a.top_level_schemes.get(name)) {
+                    let (params, ret, effs, open) = extract_export_parts_from_ty(&scheme.ty);
+                    (format_scheme_for_hover(scheme), params, ret, effs, open)
+                } else {
+                    let (params, ret, effs, open) = extract_export_parts_from_type_expr(&ty.node);
+                    (format_type_expr_fallback(&ty.node), params, ret, effs, open)
+                };
+            let arity = arity_map
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| count_type_arrows(&ty.node));
+            let declaration_line = if src.is_empty() {
+                1
+            } else {
+                Span::from_source(file, src, decl.span.start, decl.span.end).line
+            };
+            exports.push(ExportInfo {
+                name: name.clone(),
+                signature,
+                arity,
+                visibility: vis.to_string(),
+                annotations: combined_anns,
+                params,
+                return_type,
+                effects,
+                open_row,
+                declaration_line,
+            });
+        }
+    }
+    exports
+}
+
+fn collect_eff_row_parts(row: &EffRow, effects: &mut Vec<String>, open_row: &mut Option<String>) {
+    for eff in &row.effects {
+        let name = eff.to_string();
+        if !effects.contains(&name) {
+            effects.push(name);
+        }
+    }
+    match &row.tail {
+        RowTail::Closed | RowTail::Meta(_) => {}
+        RowTail::Var(v) | RowTail::Skolem(_, v) => {
+            *open_row = Some(v.clone());
+        }
+    }
+}
+
+fn collect_eff_row_expr_parts(
+    row: &crate::syntax::EffectRowExpr,
+    effects: &mut Vec<String>,
+    open_row: &mut Option<String>,
+) {
+    for eff in &row.effects {
+        let name = format_type_expr_fallback(&eff.node);
+        if !effects.contains(&name) {
+            effects.push(name);
+        }
+    }
+    if let Some(tail) = &row.tail {
+        *open_row = Some(tail.node.clone());
+    }
+}
+
+fn extract_export_parts_from_ty(
+    mut ty: &Ty,
+) -> (Vec<TypeStruct>, TypeStruct, Vec<String>, Option<String>) {
+    let mut params = Vec::new();
+    let mut effects = Vec::new();
+    let mut open_row = None;
+    loop {
+        match ty {
+            Ty::Lazy(inner) | Ty::Refined { base: inner, .. } => ty = inner,
+            Ty::Eff(row, inner) => {
+                collect_eff_row_parts(row, &mut effects, &mut open_row);
+                ty = inner;
+            }
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
+                params.push(ty_to_type_struct(param));
+                collect_eff_row_parts(effect, &mut effects, &mut open_row);
+                ty = ret;
+            }
+            other => return (params, ty_to_type_struct(other), effects, open_row),
+        }
+    }
+}
+
+fn extract_export_parts_from_type_expr(
+    mut ty: &TypeExpr,
+) -> (Vec<TypeStruct>, TypeStruct, Vec<String>, Option<String>) {
+    let mut params = Vec::new();
+    let mut effects = Vec::new();
+    let mut open_row = None;
+    loop {
+        match ty {
+            TypeExpr::Constrained { ty: inner, .. }
+            | TypeExpr::Lazy(inner)
+            | TypeExpr::Refined { base: inner, .. } => ty = &inner.node,
+            TypeExpr::EffectAnnotated { effect, ty: inner } => {
+                collect_eff_row_expr_parts(effect, &mut effects, &mut open_row);
+                ty = &inner.node;
+            }
+            TypeExpr::Fun { param, effect, ret }
+            | TypeExpr::DepFun {
+                param, effect, ret, ..
+            } => {
+                params.push(type_expr_to_type_struct(&param.node));
+                if let Some(row) = effect {
+                    collect_eff_row_expr_parts(row, &mut effects, &mut open_row);
+                }
+                ty = &ret.node;
+            }
+            other => return (params, type_expr_to_type_struct(other), effects, open_row),
+        }
+    }
+}
+
+fn split_dotted_con(raw: &str, args: Vec<TypeStruct>) -> TypeStruct {
+    if let Some((prefix, last)) = raw.rsplit_once('.') {
+        TypeStruct::QualCon {
+            module: prefix.split('.').map(str::to_owned).collect(),
+            name: last.to_owned(),
+            args,
+        }
+    } else {
+        TypeStruct::Con {
+            name: raw.to_owned(),
+            args,
+        }
+    }
+}
+
+fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
+    match ty {
+        Ty::Unit => TypeStruct::Unit,
+        Ty::Nat => TypeStruct::Con {
+            name: "Nat".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::Int => TypeStruct::Con {
+            name: "Int".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::Rat => TypeStruct::Con {
+            name: "Rat".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::Bool => TypeStruct::Con {
+            name: "Bool".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::Char => TypeStruct::Con {
+            name: "Char".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::String => TypeStruct::Con {
+            name: "String".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::Symbol => TypeStruct::Con {
+            name: "Symbol".to_owned(),
+            args: Vec::new(),
+        },
+        Ty::List(elem) => TypeStruct::List {
+            elem: Box::new(ty_to_type_struct(elem)),
+        },
+        Ty::Maybe(elem) => TypeStruct::Con {
+            name: "Maybe".to_owned(),
+            args: vec![ty_to_type_struct(elem)],
+        },
+        Ty::Tuple(elems) => TypeStruct::Tuple {
+            elems: elems.iter().map(ty_to_type_struct).collect(),
+        },
+        Ty::Con(name) => split_dotted_con(name, Vec::new()),
+        Ty::Var(v) | Ty::Skolem(_, v) => TypeStruct::Var { name: v.clone() },
+        Ty::Meta(id) => TypeStruct::Var {
+            name: format!("?t{id}"),
+        },
+        Ty::Lazy(inner) | Ty::Refined { base: inner, .. } | Ty::Eff(_, inner) => {
+            ty_to_type_struct(inner)
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            let mut effects = Vec::new();
+            let mut open_row = None;
+            collect_eff_row_parts(effect, &mut effects, &mut open_row);
+            TypeStruct::Arrow {
+                param: Box::new(ty_to_type_struct(param)),
+                ret: Box::new(ty_to_type_struct(ret)),
+                effects,
+                open_row,
+            }
+        }
+        Ty::App(f, a) => {
+            let mut args = vec![ty_to_type_struct(a)];
+            let mut head = f.as_ref();
+            while let Ty::App(inf, ina) = head {
+                args.push(ty_to_type_struct(ina));
+                head = inf.as_ref();
+            }
+            args.reverse();
+            match head {
+                Ty::Con(name) if name == "List" && args.len() == 1 => TypeStruct::List {
+                    elem: Box::new(args.remove(0)),
+                },
+                Ty::Con(name) => split_dotted_con(name, args),
+                other => TypeStruct::App {
+                    head: Box::new(ty_to_type_struct(other)),
+                    args,
+                },
+            }
+        }
+        Ty::IntLit(n) => TypeStruct::Con {
+            name: n.to_string(),
+            args: Vec::new(),
+        },
+        Ty::Arith(..) => TypeStruct::Con {
+            name: ty.to_string(),
+            args: Vec::new(),
+        },
+    }
+}
+
+fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
+    match ty {
+        TypeExpr::Unit => TypeStruct::Unit,
+        TypeExpr::Con(name) => TypeStruct::Con {
+            name: name.clone(),
+            args: Vec::new(),
+        },
+        TypeExpr::QualifiedCon(segs) => {
+            if let Some((last, prefix)) = segs.split_last() {
+                if prefix.is_empty() {
+                    TypeStruct::Con {
+                        name: last.clone(),
+                        args: Vec::new(),
+                    }
+                } else {
+                    TypeStruct::QualCon {
+                        module: prefix.to_vec(),
+                        name: last.clone(),
+                        args: Vec::new(),
+                    }
+                }
+            } else {
+                TypeStruct::Unit
+            }
+        }
+        TypeExpr::Var(v) => TypeStruct::Var { name: v.clone() },
+        TypeExpr::Tuple(elems) => TypeStruct::Tuple {
+            elems: elems
+                .iter()
+                .map(|e| type_expr_to_type_struct(&e.node))
+                .collect(),
+        },
+        TypeExpr::Fun { param, effect, ret }
+        | TypeExpr::DepFun {
+            param, effect, ret, ..
+        } => {
+            let mut effects = Vec::new();
+            let mut open_row = None;
+            if let Some(row) = effect {
+                collect_eff_row_expr_parts(row, &mut effects, &mut open_row);
+            }
+            TypeStruct::Arrow {
+                param: Box::new(type_expr_to_type_struct(&param.node)),
+                ret: Box::new(type_expr_to_type_struct(&ret.node)),
+                effects,
+                open_row,
+            }
+        }
+        TypeExpr::App(f, a) => {
+            let mut args = vec![type_expr_to_type_struct(&a.node)];
+            let mut head = &f.node;
+            while let TypeExpr::App(inf, ina) = head {
+                args.push(type_expr_to_type_struct(&ina.node));
+                head = &inf.node;
+            }
+            args.reverse();
+            match head {
+                TypeExpr::Con(name) if name == "List" && args.len() == 1 => TypeStruct::List {
+                    elem: Box::new(args.remove(0)),
+                },
+                TypeExpr::Con(name) => TypeStruct::Con {
+                    name: name.clone(),
+                    args,
+                },
+                TypeExpr::QualifiedCon(segs) => {
+                    if let Some((last, prefix)) = segs.split_last() {
+                        TypeStruct::QualCon {
+                            module: prefix.to_vec(),
+                            name: last.clone(),
+                            args,
+                        }
+                    } else {
+                        TypeStruct::App {
+                            head: Box::new(type_expr_to_type_struct(head)),
+                            args,
+                        }
+                    }
+                }
+                other => TypeStruct::App {
+                    head: Box::new(type_expr_to_type_struct(other)),
+                    args,
+                },
+            }
+        }
+        TypeExpr::Constrained { ty: inner, .. }
+        | TypeExpr::EffectAnnotated { ty: inner, .. }
+        | TypeExpr::Lazy(inner)
+        | TypeExpr::Refined { base: inner, .. } => type_expr_to_type_struct(&inner.node),
+        TypeExpr::IntLit(n) => TypeStruct::Con {
+            name: n.to_string(),
+            args: Vec::new(),
+        },
+        TypeExpr::Arith { .. } => TypeStruct::Con {
+            name: format_type_expr_fallback(ty),
+            args: Vec::new(),
+        },
+    }
+}
+
 fn count_type_arrows(mut ty: &TypeExpr) -> usize {
     loop {
         match ty {
@@ -763,6 +1224,7 @@ pub struct IdeDocumentSymbol {
     pub range: IdeRange,
     pub selection_range: IdeRange,
     pub children: Vec<IdeDocumentSymbol>,
+    pub annotations: Vec<AnnotationInfo>,
 }
 
 /// Formats an Emet source buffer losslessly without touching disk or stdio.
@@ -1018,6 +1480,88 @@ fn parse_location(val: &JsonValue) -> Option<IdeLocation> {
     })
 }
 
+fn parse_annotation_value_json(val: &JsonValue) -> Option<AnnotationValue> {
+    match val {
+        JsonValue::Null => Some(AnnotationValue::Unit),
+        JsonValue::Bool(b) => Some(AnnotationValue::Bool(*b)),
+        JsonValue::Number(raw) => BigInt::from_decimal(raw).ok().map(AnnotationValue::Int),
+        JsonValue::String(s) => Some(AnnotationValue::String(s.clone())),
+        JsonValue::Array(xs) => xs
+            .iter()
+            .map(parse_annotation_value_json)
+            .collect::<Option<Vec<_>>>()
+            .map(AnnotationValue::List),
+        JsonValue::Object(_) => {
+            if let Some(s) = val.get("$int").and_then(JsonValue::as_str) {
+                return BigInt::from_decimal(s).ok().map(AnnotationValue::Int);
+            }
+            if let Some(s) = val.get("$rat").and_then(JsonValue::as_str) {
+                if let Some((num_s, den_s)) = s.split_once('/') {
+                    let num = BigInt::from_decimal(num_s.trim()).ok()?;
+                    let den = BigNat::from_decimal(den_s.trim()).ok()?;
+                    return BigRat::new(num, den).ok().map(AnnotationValue::Rat);
+                }
+                if let Some(rest) = s.strip_prefix('-') {
+                    return BigRat::from_literal(rest)
+                        .ok()
+                        .map(|r| AnnotationValue::Rat(r.negate()));
+                }
+                return BigRat::from_literal(s).ok().map(AnnotationValue::Rat);
+            }
+            if let Some(s) = val.get("$char").and_then(JsonValue::as_str) {
+                let mut chars = s.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    return Some(AnnotationValue::Char(c));
+                }
+                return None;
+            }
+            if let Some(s) = val.get("$symbol").and_then(JsonValue::as_str) {
+                return Some(AnnotationValue::Symbol(s.to_owned()));
+            }
+            if let Some(s) = val.get("$ident").and_then(JsonValue::as_str) {
+                return Some(AnnotationValue::Ident(s.to_owned()));
+            }
+            if let Some(arr) = val.get("$tuple").and_then(JsonValue::as_array) {
+                return arr
+                    .iter()
+                    .map(parse_annotation_value_json)
+                    .collect::<Option<Vec<_>>>()
+                    .map(AnnotationValue::Tuple);
+            }
+            None
+        }
+    }
+}
+
+fn parse_annotation_info(val: &JsonValue) -> Option<AnnotationInfo> {
+    let name = val.get("name").and_then(JsonValue::as_str)?.to_owned();
+    let args = val
+        .get("args")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let key = match a.get("key") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(v) => Some(v.as_str()?.to_owned()),
+                    };
+                    let key_quoted = a
+                        .get("key_quoted")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let value = parse_annotation_value_json(a.get("value")?)?;
+                    Some(AnnotationArg {
+                        key,
+                        key_quoted,
+                        value,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(AnnotationInfo { name, args })
+}
+
 fn parse_doc_symbol(val: &JsonValue) -> Option<IdeDocumentSymbol> {
     let name = val.get("name").and_then(JsonValue::as_str)?.to_owned();
     let detail = val
@@ -1036,6 +1580,11 @@ fn parse_doc_symbol(val: &JsonValue) -> Option<IdeDocumentSymbol> {
         .and_then(JsonValue::as_array)
         .map(|arr| arr.iter().filter_map(parse_doc_symbol).collect())
         .unwrap_or_default();
+    let annotations = val
+        .get("annotations")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(parse_annotation_info).collect())
+        .unwrap_or_default();
     Some(IdeDocumentSymbol {
         name,
         detail,
@@ -1043,6 +1592,7 @@ fn parse_doc_symbol(val: &JsonValue) -> Option<IdeDocumentSymbol> {
         range,
         selection_range,
         children,
+        annotations,
     })
 }
 

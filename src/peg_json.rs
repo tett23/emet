@@ -13,10 +13,11 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
-    BinOp, CaseBranch, ClassMethodSig, CtorKind, DataCtor, Decl, EffectOpSig, EffectRowExpr,
-    EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause, HandleReturnClause, ImportTarget,
-    KindExpr, Module, Pattern, RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr,
-    TypeParam, VisibilitySpec, WhereItem,
+    Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
+    DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
+    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Pattern,
+    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
+    WhereItem,
 };
 
 /// Source coordinate in `peg-hs` JSON (`offset` 0-based UTF-8 bytes, 1-based line/column).
@@ -1720,6 +1721,226 @@ fn convert_vis(v: Option<&AstValue>) -> VisibilitySpec {
     }
 }
 
+fn convert_annotations(v: Option<&AstValue>) -> Result<Vec<Annotation>, String> {
+    let Some(val) = v else {
+        return Ok(Vec::new());
+    };
+    if matches!(val, AstValue::Null) {
+        return Ok(Vec::new());
+    }
+    ast_list(val)?.iter().map(convert_annotation).collect()
+}
+
+fn convert_annotation(v: &AstValue) -> Result<Annotation, String> {
+    let AstValue::Node {
+        constructor,
+        fields,
+        ..
+    } = v
+    else {
+        return Err(format!("expected Annotation node, found {v:?}"));
+    };
+    if constructor != "Annotation" {
+        return Err(format!(
+            "expected Annotation constructor, found `{constructor}`"
+        ));
+    }
+    let name = ast_text(fields.first().ok_or("Annotation missing name")?)?.to_owned();
+    let args = match fields.get(1) {
+        None | Some(AstValue::Null) => Vec::new(),
+        Some(args_val) => ast_list(args_val)?
+            .iter()
+            .map(convert_annotation_arg)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(Annotation {
+        name,
+        args,
+        span: zero_span(),
+    })
+}
+
+fn convert_annotation_arg(v: &AstValue) -> Result<AnnotationArg, String> {
+    match v {
+        AstValue::Node {
+            constructor,
+            fields,
+            ..
+        } if constructor == "PositionalArg" => Ok(AnnotationArg {
+            key: None,
+            key_quoted: false,
+            value: convert_annotation_value(fields.first().ok_or("PositionalArg missing value")?)?,
+        }),
+        AstValue::Node {
+            constructor,
+            fields,
+            ..
+        } if constructor == "NamedArg" => {
+            let key = ast_text(fields.first().ok_or("NamedArg missing key")?)?.to_owned();
+            let value = convert_annotation_value(fields.get(1).ok_or("NamedArg missing value")?)?;
+            let key_quoted = matches!(
+                fields.get(2),
+                Some(AstValue::Text(s)) if s == "quoted" || s == "true"
+            ) || matches!(
+                fields.get(2),
+                Some(AstValue::Node { constructor, .. }) if constructor == "True"
+            );
+            Ok(AnnotationArg {
+                key: Some(key),
+                key_quoted,
+                value,
+            })
+        }
+        AstValue::Node {
+            constructor,
+            fields,
+            ..
+        } if constructor == "AnnotationArg" => {
+            let key = match fields.first() {
+                None | Some(AstValue::Null) => None,
+                Some(k) => Some(ast_text(k)?.to_owned()),
+            };
+            if fields.len() >= 3 {
+                let key_quoted = matches!(
+                    fields.get(1),
+                    Some(AstValue::Text(s)) if s == "quoted" || s == "true"
+                ) || matches!(
+                    fields.get(1),
+                    Some(AstValue::Node { constructor, .. }) if constructor == "True"
+                );
+                let value = convert_annotation_value(&fields[2])?;
+                Ok(AnnotationArg {
+                    key,
+                    key_quoted,
+                    value,
+                })
+            } else {
+                let value =
+                    convert_annotation_value(fields.get(1).ok_or("AnnotationArg missing value")?)?;
+                Ok(AnnotationArg {
+                    key,
+                    key_quoted: false,
+                    value,
+                })
+            }
+        }
+        other => Ok(AnnotationArg {
+            key: None,
+            key_quoted: false,
+            value: convert_annotation_value(other)?,
+        }),
+    }
+}
+
+fn convert_annotation_value(v: &AstValue) -> Result<AnnotationValue, String> {
+    match v {
+        AstValue::Null => Ok(AnnotationValue::Unit),
+        AstValue::Text(s) => match s.as_str() {
+            "True" => Ok(AnnotationValue::Bool(true)),
+            "False" => Ok(AnnotationValue::Bool(false)),
+            "()" => Ok(AnnotationValue::Unit),
+            _ => Ok(AnnotationValue::Ident(s.clone())),
+        },
+        AstValue::List(xs) => Ok(AnnotationValue::List(
+            xs.iter()
+                .map(convert_annotation_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        AstValue::Node {
+            constructor,
+            fields,
+            ..
+        } => match constructor.as_str() {
+            "AnnUnit" | "Unit" | "UnitLit" | "ExprUnit" => Ok(AnnotationValue::Unit),
+            "AnnBool" | "Bool" | "BoolLit" => {
+                match ast_text(fields.first().ok_or("Bool missing val")?)? {
+                    "True" | "true" => Ok(AnnotationValue::Bool(true)),
+                    "False" | "false" => Ok(AnnotationValue::Bool(false)),
+                    other => Err(format!("invalid boolean `{other}`")),
+                }
+            }
+            "True" => Ok(AnnotationValue::Bool(true)),
+            "False" => Ok(AnnotationValue::Bool(false)),
+            "AnnInt" | "Int" | "IntLit" | "ExprNat" => {
+                let raw = ast_text(fields.first().ok_or("Int missing digits")?)?;
+                BigInt::from_decimal(raw)
+                    .map(AnnotationValue::Int)
+                    .map_err(|e| e.to_string())
+            }
+            "AnnRat" | "Rat" | "RatLit" | "ExprRat" => {
+                let raw = ast_text(fields.first().ok_or("Rat missing literal")?)?;
+                BigRat::from_literal(raw)
+                    .map(AnnotationValue::Rat)
+                    .map_err(|e| e.to_string())
+            }
+            "AnnString" | "String" | "StringLit" | "ExprString" => Ok(AnnotationValue::String(
+                ast_text(fields.first().ok_or("String missing text")?)?.to_owned(),
+            )),
+            "AnnChar" | "Char" | "CharLit" => {
+                let raw = ast_text(fields.first().ok_or("Char missing text")?)?;
+                let mut chars = raw.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Ok(AnnotationValue::Char(c)),
+                    _ => Err(format!("invalid char literal `{raw}`")),
+                }
+            }
+            "AnnSymbol" | "Symbol" | "SymbolLit" | "ExprSymbol" => Ok(AnnotationValue::Symbol(
+                ast_text(fields.first().ok_or("Symbol missing name")?)?.to_owned(),
+            )),
+            "AnnIdent" | "Ident" | "ExprVar" => Ok(AnnotationValue::Ident(
+                ast_text(fields.first().ok_or("Ident missing name")?)?.to_owned(),
+            )),
+            "AnnList" | "List" | "ListLit" => {
+                let elems = ast_list(fields.first().ok_or("List missing elems")?)?
+                    .iter()
+                    .map(convert_annotation_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(AnnotationValue::List(elems))
+            }
+            "AnnTuple" | "Tuple" | "TupleLit" => {
+                let elems = ast_list(fields.first().ok_or("Tuple missing elems")?)?
+                    .iter()
+                    .map(convert_annotation_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(AnnotationValue::Tuple(elems))
+            }
+            "AnnNeg" | "Neg" | "ExprNeg" => {
+                let inner = convert_annotation_value(fields.first().ok_or("Neg missing inner")?)?;
+                match inner {
+                    AnnotationValue::Int(n) => Ok(AnnotationValue::Int(n.negate())),
+                    AnnotationValue::Rat(r) => Ok(AnnotationValue::Rat(r.negate())),
+                    other => Err(format!("cannot negate annotation value {other:?}")),
+                }
+            }
+            other => Err(format!("unknown annotation value constructor `{other}`")),
+        },
+    }
+}
+
+fn prepend_annotations(mut decl: Decl, mut extra: Vec<Annotation>) -> Decl {
+    if extra.is_empty() {
+        return decl;
+    }
+    match &mut decl {
+        Decl::Import { annotations, .. }
+        | Decl::Data { annotations, .. }
+        | Decl::TypeAlias { annotations, .. }
+        | Decl::Class { annotations, .. }
+        | Decl::Effect { annotations, .. }
+        | Decl::Instance { annotations, .. }
+        | Decl::Default { annotations, .. }
+        | Decl::TypeSig { annotations, .. } => {
+            extra.append(annotations);
+            *annotations = extra;
+        }
+        Decl::FunEq(eq) => {
+            extra.append(&mut eq.annotations);
+            eq.annotations = extra;
+        }
+    }
+    decl
+}
+
 fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Decl, String> {
     let AstValue::Node {
         constructor,
@@ -1731,18 +1952,54 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
     };
 
     match constructor.as_str() {
+        "AnnotatedDecl" => {
+            let anns = convert_annotations(fields.first())?;
+            let inner = convert_decl(
+                fields.get(1).ok_or("AnnotatedDecl missing inner decl")?,
+                bag,
+                file,
+            )?;
+            Ok(prepend_annotations(inner, anns))
+        }
         "ImportDecl" => {
             let path = ast_text(fields.first().ok_or("ImportDecl missing path")?)?;
-            let empty = match fields.get(2) {
-                Some(AstValue::Text(s)) => s == "empty",
-                Some(AstValue::Node { constructor, .. }) => {
-                    constructor == "Empty" || constructor == "True"
+            let (items, empty) = match fields.get(2) {
+                None | Some(AstValue::Null) => (ImportItems::Module, false),
+                Some(AstValue::Text(s)) => match s.as_str() {
+                    "empty" => (ImportItems::Empty, true),
+                    "all" => (ImportItems::All, false),
+                    _ => (ImportItems::Module, false),
+                },
+                Some(AstValue::List(xs)) => {
+                    let names = xs
+                        .iter()
+                        .map(|x| ast_text(x).map(str::to_owned))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (ImportItems::Named(names), false)
                 }
-                _ => false,
+                Some(AstValue::Node {
+                    constructor,
+                    fields: ifields,
+                    ..
+                }) => match constructor.as_str() {
+                    "Empty" | "True" => (ImportItems::Empty, true),
+                    "All" => (ImportItems::All, false),
+                    "Named" => {
+                        let names = ast_list(ifields.first().ok_or("Named import missing list")?)?
+                            .iter()
+                            .map(|x| ast_text(x).map(str::to_owned))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (ImportItems::Named(names), false)
+                    }
+                    _ => (ImportItems::Module, false),
+                },
             };
+            let annotations = convert_annotations(fields.get(3))?;
             Ok(Decl::Import {
+                annotations,
                 vis: convert_vis(fields.get(1)),
                 target: ImportTarget::RelativePath(path.to_owned()),
+                items,
                 empty,
             })
         }
@@ -1754,7 +2011,9 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 .map(convert_type_param)
                 .collect::<Result<Vec<_>, _>>()?;
             let ty = convert_type(fields.get(2).ok_or("TypeAliasDecl missing ty")?)?;
+            let annotations = convert_annotations(fields.get(4))?;
             Ok(Decl::TypeAlias {
+                annotations,
                 vis: convert_vis(fields.get(3)),
                 name,
                 params,
@@ -1774,13 +2033,15 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 ctors.push(Spanned::new(convert_data_ctor(c, bag, file)?, zero_span()));
             }
             let deriving = match fields.get(4) {
-                Some(v) => ast_list(v)?
+                Some(v) if !matches!(v, AstValue::Null) => ast_list(v)?
                     .iter()
                     .map(|d| ast_text(d).map(str::to_owned))
                     .collect::<Result<Vec<_>, _>>()?,
-                None => Vec::new(),
+                _ => Vec::new(),
             };
+            let annotations = convert_annotations(fields.get(5))?;
             Ok(Decl::Data {
+                annotations,
                 vis: convert_vis(fields.get(3)),
                 name,
                 params,
@@ -1814,7 +2075,9 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let vis = convert_vis(fields.get(4));
+            let annotations = convert_annotations(fields.get(5))?;
             Ok(Decl::Class {
+                annotations,
                 vis,
                 supers,
                 name,
@@ -1846,7 +2109,9 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let vis = convert_vis(fields.get(3));
+            let annotations = convert_annotations(fields.get(4))?;
             Ok(Decl::Effect {
+                annotations,
                 vis,
                 name,
                 params,
@@ -1878,7 +2143,9 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                     zero_span(),
                 ));
             }
+            let annotations = convert_annotations(fields.get(4))?;
             Ok(Decl::Instance {
+                annotations,
                 constraints,
                 class_name,
                 args,
@@ -1890,13 +2157,16 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 .iter()
                 .map(|t| convert_type(t).map(|ty| Spanned::new(ty, zero_span())))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Decl::Default { types })
+            let annotations = convert_annotations(fields.get(1))?;
+            Ok(Decl::Default { annotations, types })
         }
         "TypeSigDecl" => {
             let name = ast_text(fields.first().ok_or("TypeSigDecl missing name")?)?.to_owned();
             let ty = convert_type(fields.get(1).ok_or("TypeSigDecl missing ty")?)?;
             let vis = convert_vis(fields.get(2));
+            let annotations = convert_annotations(fields.get(3))?;
             Ok(Decl::TypeSig {
+                annotations,
                 vis,
                 name,
                 is_lazy: false,
@@ -1998,7 +2268,9 @@ fn convert_fun_eq(
         }
         where_clauses.push(Spanned::new(items, zero_span()));
     }
+    let annotations = convert_annotations(fields.get(4))?;
     Ok(FunEq {
+        annotations,
         name,
         is_lazy: false,
         params,
@@ -2078,6 +2350,7 @@ fn convert_where_item(
                 ));
             }
             Ok(WhereItem::Eq(FunEq {
+                annotations: Vec::new(),
                 name,
                 is_lazy: constructor == "WhereLazyEq",
                 params,

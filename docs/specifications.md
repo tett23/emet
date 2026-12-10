@@ -81,7 +81,11 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 
 ### 最上位宣言、局所束縛、および網羅性
 
-- **最上位宣言**：取り込み（`import`）、代数的データ型（`data`、レコード構文、および GADTs を含む）、型別名（`type`）、型クラス（`class`）、インスタンス（`instance`）、エフェクト（`effect`）、最上位型シグネチャ（必須、欠落はエラー）、および等式の八種類からなる。
+- **最上位宣言**：取り込み（`import`、構文 AST 上で `ImportItems` により `Module`、`All`、`Named`、および `Empty` を区別）、代数的データ型（`data`、レコード構文、および GADTs を含む）、型別名（`type`）、型クラス（`class`）、インスタンス（`instance`）、エフェクト（`effect`）、最上位型シグネチャ（必須、欠落はエラー）、および等式の八種類からなる。
+- **宣言注釈（`@ident` と `@ident(...)`）**：任意の最上位宣言（`TypeSig`、`FunEq`、`Data`、`TypeAlias`、`Class`、`Instance`、`Effect`、`Import`、および `Default`）の直前に 0 個以上の宣言注釈 `@ident` または `@ident(<arg>, ...)` を縦に積んで前置できる（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
+  注釈名には `@` の直後に空白なしで続く小文字識別子 `TokKind::Lower` のみを受理し、`@123`、`@Upper`、`@data`、空白挟み `@ f`、括弧欠落、後続宣言欠落、および式や型式の内部への `@` 配置は `E01009` で拒否する。
+  引数は位置引数 `<val>` または `key = <val>`（`key` は小文字識別子または文字列リテラル）で記述し、`AnnotationValue`（識別子、整数、単項負数、有理数、文字列、文字、真偽値 `True` と `False`、シンボル、ユニット `()`、リスト `[...]`、およびタプル `(...)`）として解析する。
+  型検査器および評価器は注釈の名前や引数を解釈せず、同一関数の `TypeSig` と `FunEq` 群の双方に注釈がある場合は `TypeSig` 側の後ろへ `FunEq` 側の注釈を出現順に結合してメタデータへ渡し、`fmt` は `@` と識別子と `(` の間に空白を入れず各注釈を宣言直前の独立行としてロスレスかつ冪等に整形する。
 - **`where` 局所束縛**：関数の最後の等式の末尾にのみ `where { ... }` を配置でき、同じ関数の全等式から可視である一方、等式引数のパターン変数は `where` スコープから不可視とする。
 0 引数束縛のうち全等式で未参照のものは情報診断の対象とする。
 - **分岐と網羅性**：`if` と無名ラムダ式を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
@@ -222,8 +226,9 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **組み込みエンジンとサンドボックス（`EmbedEngine` / `LoadedProgram`）**：`EmbedEngine` は `HostModuleSpec`（不透明型、ホスト関数、カスタムホストエフェクト）および `HostEffectHandler` を登録し、複数モジュールプロジェクトを一度検証およびロードして `LoadedProgram::call_function` を繰り返し実行できる。
   `Value::HostOpaque { type_tag, handle }` はパターン分解を通過しつつホストコールバック間を往復し、`EvalConfig::max_return_spread` は共有展開木のノード数と文字列長の和を `O(limit)` で検査して超過時に `E04107` で停止し、`EvalConfig::allowed_effects` と再入 `step_limit` 継承および `catch_unwind` がホスト境界を保護する。
   また、`EmbedEngine::emit_mcore_ir` および `LoadedProgram::emit_mcore_ir` / `emit_mcore_ir_v2` は外部プロセスを起動せずインメモリ `Vec<u8>` として `MCOR` v1/v2 を返し、`EmbedEngine::compile_project`、`EmbedEngine::compile_memory_project`、`EmbedEngine::link_and_compile_mcore_binaries`、および `LoadedProgram::compile` は `EmbedCompileOptions`（`target`、`emit`、`ResourceLimits`、`HostDispatchMode`）と `HostModuleSpec`（`opaque_types` と `effects`）を統合して `mimoid` による AOT コンパイル済みバイト列と `AbiManifest`（Wasm 時はカスタムセクション `mimoid.abi.v1`、`Float64` は `"float64"` へ写像）を返す（[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）。
-- **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開する。
+- **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`（`IdeDocumentSymbol::annotations` 付き）、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開し、`ExportInfo` に `visibility`、`annotations`（`AnnotationInfo` と `AnnotationArg`）、`params` と `return_type`（`TypeStruct`）、`effects`、`open_row`、および `declaration_line` を保持する（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は依存ゼロの `mimoid` のみ）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する。
+  `emet_ide_query_cbor` は既存の 11 種の問い合わせに加えて `"annotations"`、`"exports"`（登録済み `host_modules` を反映した型解決および未解決時 `Decl::TypeSig` 構文フォールバックと `"diagnostics"` 返却）、および `"imports"`（`target_kind`、`module_path`、`relative_path`、`raw_target`、`items`、`empty`、`visibility`、および `line` 返却）を受け付け、`"document_symbols"` の各要素にも `"annotations"` 配列を出力する（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
   また `cargo build --target wasm32-wasip1 --lib --locked`（および `--release`）により、外部 WASI クレートおよび `wasi-libc` への依存なしで `wasm32-wasip1` 向け静的ライブラリ `libemet.a` を生成する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
 
 ## 非信頼入力ファジング基盤
@@ -276,5 +281,8 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
 - [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
 - [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`accepted`）
+- [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
+- [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
+- [ADR 0033: 汎用宣言注釈構文 `@name(...)`、公開シグネチャ構造、および取り込み一覧の IDE 問い合わせ拡張](adr/0033-declaration-annotations-and-structured-ide-queries.md)（`accepted`）
 - [ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備](adr/0036-golem-stdlib-list-and-string-functions.md)（`accepted`）
 - [ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応](adr/0037-wasm32-wasip1-staticlib-support.md)（`accepted`）

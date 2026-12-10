@@ -33,7 +33,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 初期の Emet 仕様から引き継ぐ主な特徴は、次のとおりである。
 
-- **字下げに依存しない構文**：オフサイドルールやセミコロンを持たず、改行によって宣言、`where` の束縛、および `case` の分岐を区切る。
+- **字下げに依存しない構文と宣言注釈**：オフサイドルールやセミコロンを持たず改行によって宣言、`where` の束縛、および `case` の分岐を区切り、ホスト固有修飾語を予約せずに最上位宣言の前に積載可能な汎用宣言注釈 `@ident` および `@ident(...)` を備える。
 - **静的型検査、Hindley-Milner 型推論、高階カインド、GADTs、および依存精製型**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、全 19 の標準型クラス（`Eq` から `Traversable`）、高階カインド多相（HKT）、および GADTs を採用するとともに、依存型、精製型、および `assume` を最初から導入する。
 - **埋め込み `.emet` 標準ライブラリと固定幅数値演算**：全 55 モジュールの `.emet` 標準ライブラリ実体（`stdlib/`）を `OnceLock` 解析済みキャッシュ付きでバイナリへ埋め込み、外部ファイル非依存の `MemorySourceProvider` 解決、評価器と `mcore-ir` 降下、`Int8`..`Int64` と `Word8`..`Word64` と `Ratio` の固定幅演算、Golem 連携向けの `List` および `String` 関数群（`List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、`String.toNat`）、および `Inline` や `Block` などのホスト固有型を予約しない汎用名前空間を提供する。
 - **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
@@ -57,7 +57,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 ## 組み込みライブラリと C ABI
 
-`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`）を提供する。
+`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、ならびに `annotations`、`exports`、`imports`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築できる。
 
 ## 開発

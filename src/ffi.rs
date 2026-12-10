@@ -12,15 +12,17 @@ use crate::cbor::{encode_cbor, parse_cbor};
 use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
-    AbiManifest, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, HostDispatchMode, IdeCodeAction,
-    IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation, IdePosition, IdeRange,
-    IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode, code_actions_at,
-    completions_at, definition_at, document_symbols, format_text, hover_at, lint_project,
-    references_at, rename_at, semantic_tokens, type_definition_at,
+    AbiManifest, AnnotationInfo, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, ExportInfo,
+    HostDispatchMode, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol, IdeHover, IdeLocation,
+    IdePosition, IdeRange, IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode,
+    TypeStruct, code_actions_at, completions_at, definition_at, document_symbols, format_text,
+    hover_at, lint_project, references_at, rename_at, semantic_tokens, type_definition_at,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
 use crate::json::JsonValue;
+use crate::lsp::{annotation_to_json, annotation_value_to_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::syntax::{Annotation, Decl, ImportItems, ImportTarget, parse_module_recover};
 
 /// Heap-allocated byte buffer transferred across the C ABI boundary.
 ///
@@ -509,7 +511,7 @@ pub unsafe extern "C" fn emet_compile_cbor(
 
 /// Executes a pure IDE query (`format`, `lint`, `semantic_tokens`, `document_symbols`,
 /// `hover`, `definition`, `type_definition`, `references`, `completions`, `rename`,
-/// `code_actions`) over CBOR.
+/// `code_actions`, `annotations`, `exports`, `imports`) over CBOR.
 ///
 /// # Safety
 ///
@@ -549,7 +551,8 @@ pub unsafe extern "C" fn emet_ide_query_cbor(
             return 2;
         };
 
-        match dispatch_ide_query(kind, &req) {
+        let eng = unsafe { &*engine };
+        match dispatch_ide_query(&eng.inner, kind, &req) {
             Ok(result) => {
                 let resp = JsonValue::Object(vec![
                     ("ok".into(), JsonValue::Bool(true)),
@@ -601,6 +604,7 @@ unsafe fn read_cbor_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
 }
 
 fn dispatch_ide_query(
+    engine: &EmbedEngine,
     kind: &str,
     req: &JsonValue,
 ) -> Result<JsonValue, (i32, String, Option<DiagnosticBag>)> {
@@ -702,6 +706,59 @@ fn dispatch_ide_query(
             Ok(JsonValue::Array(
                 actions.iter().map(code_action_to_json).collect(),
             ))
+        }
+        "annotations" => {
+            let clean = file.trim_start_matches("./").trim_start_matches('/');
+            let src = req
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .or_else(|| {
+                    files
+                        .get(file)
+                        .or_else(|| files.get(clean))
+                        .map(String::as_str)
+                })
+                .ok_or_else(|| (2, "missing `source` or matching file".to_owned(), None))?;
+            Ok(query_annotations_json(file, src))
+        }
+        "exports" => {
+            let clean = file.trim_start_matches("./").trim_start_matches('/');
+            let (exports, bag) = if !files.is_empty() {
+                if let Some(src_override) = req.get("source").and_then(JsonValue::as_str) {
+                    let mut merged = files;
+                    merged.insert(clean.to_owned(), src_override.to_owned());
+                    engine.query_exports(&merged, clean)
+                } else if files.contains_key(file) || files.contains_key(clean) {
+                    engine.query_exports(&files, file)
+                } else {
+                    return Err((2, "missing `source` or matching file".to_owned(), None));
+                }
+            } else if let Some(src) = req.get("source").and_then(JsonValue::as_str) {
+                engine.query_exports_source(file, src)
+            } else {
+                return Err((2, "missing `source` or matching file".to_owned(), None));
+            };
+            Ok(JsonValue::Object(vec![
+                (
+                    "exports".into(),
+                    JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
+                ),
+                ("diagnostics".into(), diagnostics_to_json(&bag)),
+            ]))
+        }
+        "imports" => {
+            let clean = file.trim_start_matches("./").trim_start_matches('/');
+            let src = req
+                .get("source")
+                .and_then(JsonValue::as_str)
+                .or_else(|| {
+                    files
+                        .get(file)
+                        .or_else(|| files.get(clean))
+                        .map(String::as_str)
+                })
+                .ok_or_else(|| (2, "missing `source` or matching file".to_owned(), None))?;
+            Ok(query_imports_json(file, src))
         }
         other => Err((2, format!("unknown IDE query kind `{other}`"), None)),
     }
@@ -1087,11 +1144,368 @@ fn doc_symbol_to_json(s: &IdeDocumentSymbol) -> JsonValue {
             "children".into(),
             JsonValue::Array(s.children.iter().map(doc_symbol_to_json).collect()),
         ),
+        (
+            "annotations".into(),
+            JsonValue::Array(s.annotations.iter().map(annotation_info_to_json).collect()),
+        ),
     ];
     if let Some(d) = &s.detail {
         entries.push(("detail".into(), JsonValue::String(d.clone())));
     }
     JsonValue::Object(entries)
+}
+
+fn annotation_info_to_json(ann: &AnnotationInfo) -> JsonValue {
+    annotation_to_json(&ann.name, &ann.args)
+}
+
+fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
+    match ts {
+        TypeStruct::Unit => {
+            JsonValue::Object(vec![("kind".into(), JsonValue::String("unit".into()))])
+        }
+        TypeStruct::Con { name, args } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("con".into())),
+            ("name".into(), JsonValue::String(name.clone())),
+            (
+                "args".into(),
+                JsonValue::Array(args.iter().map(type_struct_to_json).collect()),
+            ),
+        ]),
+        TypeStruct::QualCon { module, name, args } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("qual_con".into())),
+            (
+                "module".into(),
+                JsonValue::Array(
+                    module
+                        .iter()
+                        .map(|m| JsonValue::String(m.clone()))
+                        .collect(),
+                ),
+            ),
+            ("name".into(), JsonValue::String(name.clone())),
+            (
+                "args".into(),
+                JsonValue::Array(args.iter().map(type_struct_to_json).collect()),
+            ),
+        ]),
+        TypeStruct::Var { name } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("var".into())),
+            ("name".into(), JsonValue::String(name.clone())),
+        ]),
+        TypeStruct::List { elem } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("list".into())),
+            ("elem".into(), type_struct_to_json(elem)),
+        ]),
+        TypeStruct::Tuple { elems } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("tuple".into())),
+            (
+                "elems".into(),
+                JsonValue::Array(elems.iter().map(type_struct_to_json).collect()),
+            ),
+        ]),
+        TypeStruct::Arrow {
+            param,
+            ret,
+            effects,
+            open_row,
+        } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("arrow".into())),
+            ("param".into(), type_struct_to_json(param)),
+            ("ret".into(), type_struct_to_json(ret)),
+            (
+                "effects".into(),
+                JsonValue::Array(
+                    effects
+                        .iter()
+                        .map(|e| JsonValue::String(e.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "open_row".into(),
+                open_row
+                    .as_ref()
+                    .map_or(JsonValue::Null, |r| JsonValue::String(r.clone())),
+            ),
+        ]),
+        TypeStruct::App { head, args } => JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("app".into())),
+            ("head".into(), type_struct_to_json(head)),
+            (
+                "args".into(),
+                JsonValue::Array(args.iter().map(type_struct_to_json).collect()),
+            ),
+        ]),
+    }
+}
+
+fn export_info_to_json(exp: &ExportInfo) -> JsonValue {
+    JsonValue::Object(vec![
+        ("name".into(), JsonValue::String(exp.name.clone())),
+        ("signature".into(), JsonValue::String(exp.signature.clone())),
+        ("arity".into(), JsonValue::Number(exp.arity.to_string())),
+        (
+            "visibility".into(),
+            JsonValue::String(exp.visibility.clone()),
+        ),
+        (
+            "annotations".into(),
+            JsonValue::Array(
+                exp.annotations
+                    .iter()
+                    .map(annotation_info_to_json)
+                    .collect(),
+            ),
+        ),
+        (
+            "params".into(),
+            JsonValue::Array(exp.params.iter().map(type_struct_to_json).collect()),
+        ),
+        ("return_type".into(), type_struct_to_json(&exp.return_type)),
+        (
+            "effects".into(),
+            JsonValue::Array(
+                exp.effects
+                    .iter()
+                    .map(|e| JsonValue::String(e.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "open_row".into(),
+            exp.open_row
+                .as_ref()
+                .map_or(JsonValue::Null, |r| JsonValue::String(r.clone())),
+        ),
+        (
+            "declaration_line".into(),
+            JsonValue::Number(exp.declaration_line.to_string()),
+        ),
+    ])
+}
+
+fn query_annotations_json(file: &str, src: &str) -> JsonValue {
+    let mut bag = DiagnosticBag::new();
+    let Some(module) = parse_module_recover(file, src, &mut bag) else {
+        return JsonValue::Array(Vec::new());
+    };
+    let mut sig_info: BTreeMap<&str, (usize, String, &[Annotation])> = BTreeMap::new();
+    let mut eq_anns: BTreeMap<&str, Vec<&Annotation>> = BTreeMap::new();
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeSig {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                let line = Span::from_source(file, src, decl.span.start, decl.span.end).line;
+                sig_info.entry(name.as_str()).or_insert((
+                    line,
+                    vis.to_string(),
+                    annotations.as_slice(),
+                ));
+            }
+            Decl::FunEq(eq) if !eq.annotations.is_empty() => {
+                eq_anns
+                    .entry(eq.name.as_str())
+                    .or_default()
+                    .extend(eq.annotations.iter());
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_fns: BTreeSet<&str> = BTreeSet::new();
+    let push_entry = |out: &mut Vec<JsonValue>,
+                      kind: &str,
+                      name: &str,
+                      visibility: &str,
+                      line: usize,
+                      anns: &[&Annotation]| {
+        if anns.is_empty() {
+            return;
+        }
+        out.push(JsonValue::Object(vec![
+            (
+                "declaration_kind".into(),
+                JsonValue::String(kind.to_owned()),
+            ),
+            (
+                "declaration_name".into(),
+                JsonValue::String(name.to_owned()),
+            ),
+            (
+                "visibility".into(),
+                JsonValue::String(visibility.to_owned()),
+            ),
+            ("line".into(), JsonValue::Number(line.to_string())),
+            (
+                "annotations".into(),
+                JsonValue::Array(
+                    anns.iter()
+                        .map(|a| annotation_to_json(&a.name, &a.args))
+                        .collect(),
+                ),
+            ),
+        ]));
+    };
+
+    for decl in &module.decls {
+        let line = Span::from_source(file, src, decl.span.start, decl.span.end).line;
+        match &decl.node {
+            Decl::Import {
+                annotations,
+                vis,
+                target,
+                ..
+            } => {
+                let name = match target {
+                    ImportTarget::ModulePath(segs) => segs.join("::"),
+                    ImportTarget::RelativePath(p) => p.clone(),
+                };
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "import", &name, &vis.to_string(), line, &refs);
+            }
+            Decl::Data {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "data", name, &vis.to_string(), line, &refs);
+            }
+            Decl::TypeAlias {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "type", name, &vis.to_string(), line, &refs);
+            }
+            Decl::Class {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "class", name, &vis.to_string(), line, &refs);
+            }
+            Decl::Effect {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "effect", name, &vis.to_string(), line, &refs);
+            }
+            Decl::Instance {
+                annotations,
+                class_name,
+                ..
+            } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "instance", class_name, "private", line, &refs);
+            }
+            Decl::Default { annotations, .. } => {
+                let refs: Vec<&Annotation> = annotations.iter().collect();
+                push_entry(&mut out, "default", "default", "private", line, &refs);
+            }
+            Decl::TypeSig {
+                annotations,
+                vis,
+                name,
+                ..
+            } => {
+                if seen_fns.insert(name.as_str()) {
+                    let mut refs: Vec<&Annotation> = annotations.iter().collect();
+                    if let Some(extra) = eq_anns.get(name.as_str()) {
+                        refs.extend(extra.iter().copied());
+                    }
+                    push_entry(&mut out, "function", name, &vis.to_string(), line, &refs);
+                }
+            }
+            Decl::FunEq(eq) => {
+                if seen_fns.insert(eq.name.as_str()) {
+                    let (eff_line, vis_str, sig_refs) = sig_info
+                        .get(eq.name.as_str())
+                        .map_or((line, "private".to_owned(), &[][..]), |(l, v, s)| {
+                            (*l, v.clone(), *s)
+                        });
+                    let mut refs: Vec<&Annotation> = sig_refs.iter().collect();
+                    if let Some(extra) = eq_anns.get(eq.name.as_str()) {
+                        refs.extend(extra.iter().copied());
+                    }
+                    push_entry(&mut out, "function", &eq.name, &vis_str, eff_line, &refs);
+                }
+            }
+        }
+    }
+    let _ = annotation_value_to_json;
+    JsonValue::Array(out)
+}
+
+fn query_imports_json(file: &str, src: &str) -> JsonValue {
+    let mut bag = DiagnosticBag::new();
+    let Some(module) = parse_module_recover(file, src, &mut bag) else {
+        return JsonValue::Array(Vec::new());
+    };
+    let mut out = Vec::new();
+    for decl in &module.decls {
+        if let Decl::Import {
+            vis,
+            target,
+            items,
+            empty,
+            ..
+        } = &decl.node
+        {
+            let line = Span::from_source(file, src, decl.span.start, decl.span.end).line;
+            let (target_kind, module_path, relative_path, raw_target) = match target {
+                ImportTarget::ModulePath(segs) => (
+                    "module",
+                    JsonValue::Array(segs.iter().map(|s| JsonValue::String(s.clone())).collect()),
+                    JsonValue::Null,
+                    segs.join("::"),
+                ),
+                ImportTarget::RelativePath(p) => (
+                    "relative",
+                    JsonValue::Null,
+                    JsonValue::String(p.clone()),
+                    p.clone(),
+                ),
+            };
+            let items_json = match items {
+                ImportItems::All => JsonValue::String("all".into()),
+                ImportItems::Module => JsonValue::String("module".into()),
+                ImportItems::Empty => JsonValue::String("empty".into()),
+                ImportItems::Named(names) => JsonValue::Object(vec![(
+                    "named".into(),
+                    JsonValue::Array(names.iter().map(|n| JsonValue::String(n.clone())).collect()),
+                )]),
+            };
+            out.push(JsonValue::Object(vec![
+                (
+                    "target_kind".into(),
+                    JsonValue::String(target_kind.to_owned()),
+                ),
+                ("module_path".into(), module_path),
+                ("relative_path".into(), relative_path),
+                ("raw_target".into(), JsonValue::String(raw_target)),
+                ("items".into(), items_json),
+                ("empty".into(), JsonValue::Bool(*empty)),
+                ("visibility".into(), JsonValue::String(vis.to_string())),
+                ("line".into(), JsonValue::Number(line.to_string())),
+            ]));
+        }
+    }
+    JsonValue::Array(out)
 }
 
 fn parse_compile_options(req: &JsonValue) -> Result<EmbedCompileOptions, String> {

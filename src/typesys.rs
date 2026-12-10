@@ -7197,7 +7197,7 @@ fn check_module_with_env_repl(
 
     // 3. Collect `default` declarations
     for decl in &module.decls {
-        if let Decl::Default { types } = &decl.node {
+        if let Decl::Default { types, .. } = &decl.node {
             let mut valid = Vec::new();
             for t in types {
                 let lowered = lower_type_expr(&t.node, env);
@@ -7227,6 +7227,7 @@ fn check_module_with_env_repl(
             class_name,
             args,
             methods,
+            ..
         } = &decl.node
         {
             let Some(cinfo) = env.classes.get(class_name).cloned() else {

@@ -49,6 +49,73 @@ pub enum VisibilitySpec {
     PubIn(Vec<String>),
 }
 
+impl fmt::Display for VisibilitySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Private => f.write_str("private"),
+            Self::Pub => f.write_str("pub"),
+            Self::PubPackage => f.write_str("pub(package)"),
+            Self::PubSuper => f.write_str("pub(super)"),
+            Self::PubIn(segs) => write!(f, "pub(in {})", segs.join("::")),
+        }
+    }
+}
+
+/// Items selected by an `import` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImportItems {
+    Module,
+    All,
+    Named(Vec<String>),
+    Empty,
+}
+
+/// Value inside a declaration annotation `@name(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AnnotationValue {
+    Ident(String),
+    Int(BigInt),
+    Rat(BigRat),
+    String(String),
+    Char(char),
+    Bool(bool),
+    Symbol(String),
+    Unit,
+    List(Vec<AnnotationValue>),
+    Tuple(Vec<AnnotationValue>),
+}
+
+/// Argument inside a declaration annotation (`val`, `key = val`, or `"key" = val`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AnnotationArg {
+    pub key: Option<String>,
+    pub key_quoted: bool,
+    pub value: AnnotationValue,
+}
+
+/// Declaration annotation `@ident` or `@ident(args...)`.
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub name: String,
+    pub args: Vec<AnnotationArg>,
+    pub span: ByteRange,
+}
+
+impl PartialEq for Annotation {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.args == other.args
+    }
+}
+
+impl Eq for Annotation {}
+
+impl Hash for Annotation {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.args.hash(state);
+    }
+}
+
 /// Target of an `import` declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImportTarget {
@@ -153,11 +220,14 @@ pub enum TypeArithOp {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decl {
     Import {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         target: ImportTarget,
+        items: ImportItems,
         empty: bool,
     },
     Data {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         name: String,
         params: Vec<TypeParam>,
@@ -165,12 +235,14 @@ pub enum Decl {
         deriving: Vec<String>,
     },
     TypeAlias {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         name: String,
         params: Vec<TypeParam>,
         ty: Spanned<TypeExpr>,
     },
     Class {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         supers: Vec<Spanned<TypeConstraint>>,
         name: String,
@@ -179,27 +251,49 @@ pub enum Decl {
         defaults: Vec<Spanned<FunEq>>,
     },
     Effect {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         name: String,
         params: Vec<TypeParam>,
         ops: Vec<Spanned<EffectOpSig>>,
     },
     Instance {
+        annotations: Vec<Annotation>,
         constraints: Vec<Spanned<TypeConstraint>>,
         class_name: String,
         args: Vec<Spanned<TypeExpr>>,
         methods: Vec<Spanned<FunEq>>,
     },
     Default {
+        annotations: Vec<Annotation>,
         types: Vec<Spanned<TypeExpr>>,
     },
     TypeSig {
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         name: String,
         is_lazy: bool,
         ty: Spanned<TypeExpr>,
     },
     FunEq(FunEq),
+}
+
+impl Decl {
+    /// Returns the declaration annotations attached to this top-level declaration.
+    #[must_use]
+    pub fn annotations(&self) -> &[Annotation] {
+        match self {
+            Self::Import { annotations, .. }
+            | Self::Data { annotations, .. }
+            | Self::TypeAlias { annotations, .. }
+            | Self::Class { annotations, .. }
+            | Self::Effect { annotations, .. }
+            | Self::Instance { annotations, .. }
+            | Self::Default { annotations, .. }
+            | Self::TypeSig { annotations, .. } => annotations,
+            Self::FunEq(eq) => &eq.annotations,
+        }
+    }
 }
 
 /// Data constructor declaration inside `data`.
@@ -228,6 +322,7 @@ pub struct RecordField {
 /// A function or constant equation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FunEq {
+    pub annotations: Vec<Annotation>,
     pub name: String,
     pub is_lazy: bool,
     pub params: Vec<Spanned<Pattern>>,
@@ -590,6 +685,7 @@ enum TokKind {
     Semi,
     Question,
     Dot,
+    At,
 }
 
 #[derive(Debug, Clone)]
@@ -896,6 +992,7 @@ fn lex(file: &str, src: &str, bag: &mut DiagnosticBag) -> Vec<Token> {
             b';' => Some(TokKind::Semi),
             b'?' => Some(TokKind::Question),
             b'.' => Some(TokKind::Dot),
+            b'@' => Some(TokKind::At),
             _ => None,
         };
         if let Some(kind) = single {
@@ -1137,6 +1234,9 @@ pub(crate) enum LayoutTokRole {
     Minus,
     Star,
     PreAndPostContOp,
+    At,
+    LowerIdent,
+    UnitLit,
     Other,
 }
 
@@ -1163,6 +1263,9 @@ impl LayoutTokRole {
             TokKind::Comma => Self::Comma,
             TokKind::Minus => Self::Minus,
             TokKind::Star => Self::Star,
+            TokKind::At => Self::At,
+            TokKind::Lower(_) => Self::LowerIdent,
+            TokKind::UnitLit => Self::UnitLit,
             TokKind::Pow
             | TokKind::Slash
             | TokKind::Percent
@@ -1187,6 +1290,16 @@ impl LayoutTokRole {
                 "where" => Self::Where,
                 "of" => Self::Of,
                 "with" => Self::With,
+                "()" => Self::UnitLit,
+                _ if !CORE_KEYWORDS.contains(&w)
+                    && !DISALLOWED_KEYWORDS.contains(&w)
+                    && w != "_"
+                    && w.as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_') =>
+                {
+                    Self::LowerIdent
+                }
                 _ => Self::Other,
             };
         }
@@ -1252,6 +1365,10 @@ pub(crate) struct NewlineClassifier {
     stack: Vec<Delim>,
     last_code: Option<LayoutTokRole>,
     pending_block_header: bool,
+    in_annotation_head: bool,
+    after_annotation_name: bool,
+    annotation_paren_depth: usize,
+    annotation_completed: bool,
 }
 
 impl NewlineClassifier {
@@ -1267,12 +1384,18 @@ impl NewlineClassifier {
         self.stack.is_empty()
     }
 
+    pub(crate) const fn is_after_annotation(&self) -> bool {
+        self.stack.is_empty() && self.annotation_completed
+    }
+
     pub(crate) fn step_newline(&mut self, next_code: Option<LayoutTokRole>) -> NewlineKind {
+        self.after_annotation_name = false;
         let suppressed_by_delim = matches!(
             self.stack.last(),
             Some(Delim::Paren | Delim::Bracket | Delim::BraceRecord | Delim::AngleType)
         );
         let is_nl = suppressed_by_delim
+            || (self.stack.is_empty() && self.annotation_completed)
             || self
                 .last_code
                 .is_some_and(LayoutTokRole::is_post_continuation)
@@ -1288,6 +1411,51 @@ impl NewlineClassifier {
 
     pub(crate) fn step_token(&mut self, role: LayoutTokRole) -> Option<Delim> {
         let mut delim_event = None;
+        if self.annotation_paren_depth > 0 {
+            match role {
+                LayoutTokRole::LParen => self.annotation_paren_depth += 1,
+                LayoutTokRole::RParen => {
+                    self.annotation_paren_depth -= 1;
+                    if self.annotation_paren_depth == 0 {
+                        self.annotation_completed = true;
+                    }
+                }
+                _ => {}
+            }
+        } else if self.in_annotation_head {
+            self.in_annotation_head = false;
+            if role == LayoutTokRole::LowerIdent {
+                self.after_annotation_name = true;
+                self.annotation_completed = true;
+            } else {
+                self.after_annotation_name = false;
+                self.annotation_completed = false;
+            }
+        } else if self.after_annotation_name {
+            self.after_annotation_name = false;
+            match role {
+                LayoutTokRole::LParen => {
+                    self.annotation_paren_depth = 1;
+                    self.annotation_completed = false;
+                }
+                LayoutTokRole::UnitLit => {
+                    self.annotation_completed = true;
+                }
+                LayoutTokRole::At if self.stack.is_empty() => {
+                    self.in_annotation_head = true;
+                    self.annotation_completed = false;
+                }
+                _ => {
+                    self.annotation_completed = false;
+                }
+            }
+        } else if role == LayoutTokRole::At && self.stack.is_empty() {
+            self.in_annotation_head = true;
+            self.annotation_completed = false;
+        } else {
+            self.annotation_completed = false;
+        }
+
         match role {
             LayoutTokRole::ClassOrInstanceOrEffect if self.stack.is_empty() => {
                 self.pending_block_header = true;
@@ -1369,6 +1537,7 @@ pub(crate) enum LosslessTokKind {
     Comma,
     Semi,
     Dot,
+    At,
     Other(String),
 }
 
@@ -1568,6 +1737,7 @@ pub(crate) fn scan_lossless_tokens(src: &str) -> Vec<LosslessToken> {
             b',' => Some(LosslessTokKind::Comma),
             b';' => Some(LosslessTokKind::Semi),
             b'.' => Some(LosslessTokKind::Dot),
+            b'@' => Some(LosslessTokKind::At),
             b'+' | b'-' | b'*' | b'/' | b'%' | b':' | b'<' | b'>' | b'=' | b'|' | b'?' => {
                 Some(LosslessTokKind::Op((b as char).to_string()))
             }
@@ -1906,9 +2076,290 @@ impl<'a> Parser<'a> {
         spec
     }
 
+    fn parse_annotations(&mut self) -> Option<Vec<Annotation>> {
+        let mut anns = Vec::new();
+        while self.peek_kind() == Some(&TokKind::At) {
+            anns.push(self.parse_annotation()?);
+        }
+        Some(anns)
+    }
+
+    fn parse_annotation(&mut self) -> Option<Annotation> {
+        let at_tok = self.bump()?;
+        let start = at_tok.span.start;
+        let Some(name_tok) = self.peek().cloned() else {
+            self.err_span(
+                "E01009",
+                at_tok.span,
+                "expected annotation identifier after `@`",
+            );
+            return None;
+        };
+        let TokKind::Lower(name) = name_tok.kind else {
+            self.err_span(
+                "E01009",
+                ByteRange::new(start, name_tok.span.end),
+                "expected lowercase identifier immediately after `@`",
+            );
+            return None;
+        };
+        if name_tok.span.start != at_tok.span.end {
+            self.err_span(
+                "E01009",
+                ByteRange::new(start, name_tok.span.end),
+                "whitespace is not allowed between `@` and annotation identifier",
+            );
+            return None;
+        }
+        self.pos += 1;
+
+        let mut args = Vec::new();
+        if self.peek_kind() == Some(&TokKind::UnitLit) {
+            self.pos += 1;
+        } else if self.peek_kind() == Some(&TokKind::LParen) {
+            self.pos += 1;
+            if self.peek_kind() != Some(&TokKind::RParen) {
+                loop {
+                    args.push(self.parse_annotation_arg()?);
+                    if self.peek_kind() == Some(&TokKind::Comma) {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !self.expect_kind(&TokKind::RParen, "`)` in annotation") {
+                return None;
+            }
+        }
+        Some(Annotation {
+            name,
+            args,
+            span: ByteRange::new(start, self.prev_span().end),
+        })
+    }
+
+    fn parse_annotation_arg(&mut self) -> Option<AnnotationArg> {
+        match (self.peek_kind().cloned(), self.peek_n(1).cloned()) {
+            (Some(TokKind::Lower(k)), Some(TokKind::Eq)) => {
+                self.pos += 2;
+                let value = self.parse_annotation_value()?;
+                Some(AnnotationArg {
+                    key: Some(k),
+                    key_quoted: false,
+                    value,
+                })
+            }
+            (Some(TokKind::StringLit(k)), Some(TokKind::Eq)) => {
+                self.pos += 2;
+                let value = self.parse_annotation_value()?;
+                Some(AnnotationArg {
+                    key: Some(k),
+                    key_quoted: true,
+                    value,
+                })
+            }
+            _ => {
+                let value = self.parse_annotation_value()?;
+                Some(AnnotationArg {
+                    key: None,
+                    key_quoted: false,
+                    value,
+                })
+            }
+        }
+    }
+
+    fn parse_annotation_value(&mut self) -> Option<AnnotationValue> {
+        let Some(tok) = self.peek().cloned() else {
+            self.err_span(
+                "E01009",
+                self.eof_span(),
+                "unexpected end of input; expected annotation value",
+            );
+            return None;
+        };
+        match tok.kind {
+            TokKind::Lower(s) => {
+                self.pos += 1;
+                Some(AnnotationValue::Ident(s))
+            }
+            TokKind::Upper(s) => {
+                self.pos += 1;
+                match s.as_str() {
+                    "True" => Some(AnnotationValue::Bool(true)),
+                    "False" => Some(AnnotationValue::Bool(false)),
+                    _ => Some(AnnotationValue::Ident(s)),
+                }
+            }
+            TokKind::NatLit(raw) => {
+                self.pos += 1;
+                match BigInt::from_decimal(&raw) {
+                    Ok(n) => Some(AnnotationValue::Int(n)),
+                    Err(e) => {
+                        self.err_span("E01009", tok.span, format!("invalid integer `{raw}`: {e}"));
+                        None
+                    }
+                }
+            }
+            TokKind::RatLit(raw) => {
+                self.pos += 1;
+                match BigRat::from_literal(&raw) {
+                    Ok(r) => Some(AnnotationValue::Rat(r)),
+                    Err(e) => {
+                        self.err_span("E01009", tok.span, format!("invalid rational `{raw}`: {e}"));
+                        None
+                    }
+                }
+            }
+            TokKind::Minus => {
+                self.pos += 1;
+                match self.peek().cloned() {
+                    Some(Token {
+                        kind: TokKind::NatLit(raw),
+                        span,
+                    }) => {
+                        self.pos += 1;
+                        match BigInt::from_decimal(&raw) {
+                            Ok(n) => Some(AnnotationValue::Int(n.negate())),
+                            Err(e) => {
+                                self.err_span(
+                                    "E01009",
+                                    span,
+                                    format!("invalid integer `-{raw}`: {e}"),
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Some(Token {
+                        kind: TokKind::RatLit(raw),
+                        span,
+                    }) => {
+                        self.pos += 1;
+                        match BigRat::from_literal(&raw) {
+                            Ok(r) => Some(AnnotationValue::Rat(r.negate())),
+                            Err(e) => {
+                                self.err_span(
+                                    "E01009",
+                                    span,
+                                    format!("invalid rational `-{raw}`: {e}"),
+                                );
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        self.err_span(
+                            "E01009",
+                            tok.span,
+                            "expected numeric literal after `-` in annotation",
+                        );
+                        None
+                    }
+                }
+            }
+            TokKind::StringLit(s) => {
+                self.pos += 1;
+                Some(AnnotationValue::String(s))
+            }
+            TokKind::CharLit(c) => {
+                self.pos += 1;
+                Some(AnnotationValue::Char(c))
+            }
+            TokKind::SymbolLit(s) => {
+                self.pos += 1;
+                Some(AnnotationValue::Symbol(s))
+            }
+            TokKind::UnitLit => {
+                self.pos += 1;
+                Some(AnnotationValue::Unit)
+            }
+            TokKind::LBracket => {
+                self.pos += 1;
+                let mut elems = Vec::new();
+                if self.peek_kind() != Some(&TokKind::RBracket) {
+                    loop {
+                        let elem = self.with_depth(Self::parse_annotation_value)?;
+                        elems.push(elem);
+                        if self.peek_kind() == Some(&TokKind::Comma) {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !self.expect_kind(&TokKind::RBracket, "`]` in annotation list") {
+                    return None;
+                }
+                Some(AnnotationValue::List(elems))
+            }
+            TokKind::LParen => {
+                self.pos += 1;
+                if self.peek_kind() == Some(&TokKind::RParen) {
+                    self.pos += 1;
+                    return Some(AnnotationValue::Unit);
+                }
+                let first = self.with_depth(Self::parse_annotation_value)?;
+                if self.peek_kind() == Some(&TokKind::Comma) {
+                    let mut elems = vec![first];
+                    while self.peek_kind() == Some(&TokKind::Comma) {
+                        self.pos += 1;
+                        let next = self.with_depth(Self::parse_annotation_value)?;
+                        elems.push(next);
+                    }
+                    if !self.expect_kind(&TokKind::RParen, "`)` in annotation tuple") {
+                        return None;
+                    }
+                    Some(AnnotationValue::Tuple(elems))
+                } else {
+                    if !self.expect_kind(&TokKind::RParen, "`)` in annotation value") {
+                        return None;
+                    }
+                    Some(first)
+                }
+            }
+            _ => {
+                self.err_span("E01009", tok.span, "expected annotation value");
+                None
+            }
+        }
+    }
+
+    fn parse_import_named_items(&mut self) -> Option<ImportItems> {
+        self.pos += 1; // `{`
+        let mut names = Vec::new();
+        while let Some(k) = self.peek_kind().cloned() {
+            match k {
+                TokKind::RBrace => {
+                    self.pos += 1;
+                    return Some(ImportItems::Named(names));
+                }
+                TokKind::Lower(n) | TokKind::Upper(n) => {
+                    names.push(n);
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.err_span("E01009", self.cur_span(), "unclosed `{` in import list");
+        None
+    }
+
     fn parse_top_decl(&mut self) -> Option<Spanned<Decl>> {
         let start = self.cur_span().start;
-        if let Some(TokKind::DisallowedKeyword(kw)) = self.peek_kind().cloned() {
+        let annotations = match self.parse_annotations() {
+            Some(anns) => anns,
+            None => {
+                self.skip_to_next_sep_or_rbrace();
+                return None;
+            }
+        };
+        if annotations.is_empty()
+            && let Some(TokKind::DisallowedKeyword(kw)) = self.peek_kind().cloned()
+        {
             self.err_span(
                 "E01004",
                 self.cur_span(),
@@ -1923,6 +2374,7 @@ impl<'a> Parser<'a> {
             Some(TokKind::Keyword("import")) => {
                 self.pos += 1;
                 let mut has_item_suffix = false;
+                let mut items = ImportItems::Module;
                 let target = match self.peek_kind().cloned() {
                     Some(TokKind::StringLit(p)) => {
                         self.pos += 1;
@@ -1939,19 +2391,15 @@ impl<'a> Parser<'a> {
                                 self.pos += 1;
                                 if self.peek_kind() == Some(&TokKind::LBrace) {
                                     has_item_suffix = true;
-                                    self.pos += 1;
-                                    while let Some(k) = self.peek_kind() {
-                                        if matches!(k, TokKind::RBrace) {
-                                            break;
-                                        }
-                                        self.pos += 1;
-                                    }
-                                    if self.peek_kind() == Some(&TokKind::RBrace) {
-                                        self.pos += 1;
-                                    }
+                                    let Some(parsed_items) = self.parse_import_named_items() else {
+                                        self.skip_to_next_sep_or_rbrace();
+                                        return None;
+                                    };
+                                    items = parsed_items;
                                     break;
                                 } else if self.peek_kind() == Some(&TokKind::Star) {
                                     has_item_suffix = true;
+                                    items = ImportItems::All;
                                     self.pos += 1;
                                     break;
                                 }
@@ -1973,12 +2421,14 @@ impl<'a> Parser<'a> {
                         Some(TokKind::UnitLit) => {
                             self.pos += 1;
                             empty = true;
+                            items = ImportItems::Empty;
                         }
                         Some(TokKind::LParen) => {
                             self.pos += 1;
                             if self.peek_kind() == Some(&TokKind::RParen) {
                                 self.pos += 1;
                                 empty = true;
+                                items = ImportItems::Empty;
                             } else {
                                 let msg = if self.peek().is_none()
                                     || self.peek_kind() == Some(&TokKind::SepNl)
@@ -2015,14 +2465,20 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Some(Spanned::new(
-                    Decl::Import { vis, target, empty },
+                    Decl::Import {
+                        annotations,
+                        vis,
+                        target,
+                        items,
+                        empty,
+                    },
                     ByteRange::new(start, self.prev_span().end),
                 ))
             }
-            Some(TokKind::Keyword("data")) => self.parse_data_decl(start, vis),
-            Some(TokKind::Keyword("type")) => self.parse_type_alias(start, vis),
-            Some(TokKind::Keyword("class")) => self.parse_class_decl(start, vis),
-            Some(TokKind::Keyword("effect")) => self.parse_effect_decl(start, vis),
+            Some(TokKind::Keyword("data")) => self.parse_data_decl(start, annotations, vis),
+            Some(TokKind::Keyword("type")) => self.parse_type_alias(start, annotations, vis),
+            Some(TokKind::Keyword("class")) => self.parse_class_decl(start, annotations, vis),
+            Some(TokKind::Keyword("effect")) => self.parse_effect_decl(start, annotations, vis),
             Some(TokKind::Keyword("instance")) => {
                 if vis != VisibilitySpec::Private {
                     self.err_span(
@@ -2031,7 +2487,7 @@ impl<'a> Parser<'a> {
                         "visibility modifier is not allowed on `instance` declaration",
                     );
                 }
-                self.parse_instance_decl(start)
+                self.parse_instance_decl(start, annotations)
             }
             Some(TokKind::Keyword("default")) => {
                 if vis != VisibilitySpec::Private {
@@ -2041,13 +2497,13 @@ impl<'a> Parser<'a> {
                         "visibility modifier is not allowed on `default` declaration",
                     );
                 }
-                self.parse_default_decl(start)
+                self.parse_default_decl(start, annotations)
             }
             Some(TokKind::Keyword("lazy")) => {
                 self.pos += 1;
-                self.parse_sig_or_eq(start, vis, true)
+                self.parse_sig_or_eq(start, annotations, vis, true)
             }
-            Some(TokKind::Lower(_)) => self.parse_sig_or_eq(start, vis, false),
+            Some(TokKind::Lower(_)) => self.parse_sig_or_eq(start, annotations, vis, false),
             Some(TokKind::DisallowedKeyword(kw)) => {
                 self.err_span(
                     "E01004",
@@ -2062,7 +2518,16 @@ impl<'a> Parser<'a> {
                 self.skip_to_next_sep_or_rbrace();
                 None
             }
-            None => None,
+            None => {
+                if !annotations.is_empty() || vis != VisibilitySpec::Private {
+                    self.err_span(
+                        "E01009",
+                        self.eof_span(),
+                        "expected top-level declaration after annotation or visibility modifier",
+                    );
+                }
+                None
+            }
         }
     }
 
@@ -2135,7 +2600,12 @@ impl<'a> Parser<'a> {
         params
     }
 
-    fn parse_data_decl(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
+    fn parse_data_decl(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+        vis: VisibilitySpec,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1;
         let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
             self.err_span("E01009", self.cur_span(), "expected type name after `data`");
@@ -2231,6 +2701,7 @@ impl<'a> Parser<'a> {
 
         Some(Spanned::new(
             Decl::Data {
+                annotations,
                 vis,
                 name,
                 params,
@@ -2330,7 +2801,12 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_type_alias(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
+    fn parse_type_alias(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+        vis: VisibilitySpec,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1;
         let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
             self.err_span("E01009", self.cur_span(), "expected type name after `type`");
@@ -2374,6 +2850,7 @@ impl<'a> Parser<'a> {
         };
         Some(Spanned::new(
             Decl::TypeAlias {
+                annotations,
                 vis,
                 name,
                 params,
@@ -2452,7 +2929,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_class_decl(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
+    fn parse_class_decl(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+        vis: VisibilitySpec,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1; // consume `class`
         let supers = self.parse_constraints_prefix()?;
         let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
@@ -2507,6 +2989,7 @@ impl<'a> Parser<'a> {
         }
         Some(Spanned::new(
             Decl::Class {
+                annotations,
                 vis,
                 supers,
                 name,
@@ -2518,7 +3001,12 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_effect_decl(&mut self, start: usize, vis: VisibilitySpec) -> Option<Spanned<Decl>> {
+    fn parse_effect_decl(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+        vis: VisibilitySpec,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1; // consume `effect`
         let Some(TokKind::Upper(name)) = self.peek_kind().cloned() else {
             self.err_span(
@@ -2580,6 +3068,7 @@ impl<'a> Parser<'a> {
         }
         Some(Spanned::new(
             Decl::Effect {
+                annotations,
                 vis,
                 name,
                 params,
@@ -2589,7 +3078,11 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_instance_decl(&mut self, start: usize) -> Option<Spanned<Decl>> {
+    fn parse_instance_decl(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1; // consume `instance`
         let constraints = self.parse_constraints_prefix()?;
         let Some(TokKind::Upper(class_name)) = self.peek_kind().cloned() else {
@@ -2648,6 +3141,7 @@ impl<'a> Parser<'a> {
         }
         Some(Spanned::new(
             Decl::Instance {
+                annotations,
                 constraints,
                 class_name,
                 args,
@@ -2657,7 +3151,11 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_default_decl(&mut self, start: usize) -> Option<Spanned<Decl>> {
+    fn parse_default_decl(
+        &mut self,
+        start: usize,
+        annotations: Vec<Annotation>,
+    ) -> Option<Spanned<Decl>> {
         self.pos += 1; // consume `default`
         let mut types = Vec::new();
         if self.peek_kind() == Some(&TokKind::LParen) {
@@ -2677,7 +3175,7 @@ impl<'a> Parser<'a> {
             types.push(self.parse_type_expr()?);
         }
         Some(Spanned::new(
-            Decl::Default { types },
+            Decl::Default { annotations, types },
             ByteRange::new(start, self.prev_span().end),
         ))
     }
@@ -2685,6 +3183,7 @@ impl<'a> Parser<'a> {
     fn parse_sig_or_eq(
         &mut self,
         start: usize,
+        annotations: Vec<Annotation>,
         vis: VisibilitySpec,
         is_lazy: bool,
     ) -> Option<Spanned<Decl>> {
@@ -2698,6 +3197,7 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type_expr()?;
             return Some(Spanned::new(
                 Decl::TypeSig {
+                    annotations,
                     vis,
                     name,
                     is_lazy,
@@ -2714,7 +3214,8 @@ impl<'a> Parser<'a> {
                 "visibility modifier belongs on type signature, not equation",
             );
         }
-        let eq = self.parse_fun_eq_after_name(name, is_lazy)?;
+        let mut eq = self.parse_fun_eq_after_name(name, is_lazy)?;
+        eq.annotations = annotations;
         Some(Spanned::new(
             Decl::FunEq(eq),
             ByteRange::new(start, self.prev_span().end),
@@ -2751,6 +3252,7 @@ impl<'a> Parser<'a> {
         }
 
         Some(FunEq {
+            annotations: Vec::new(),
             name,
             is_lazy,
             params,

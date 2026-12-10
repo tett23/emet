@@ -26,9 +26,9 @@ use crate::stdlib::{
     all_module_names, lookup_qualified_segs, module_exports, normalize_module_name, prelude_exports,
 };
 use crate::syntax::{
-    CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl, EqBody, Expr, FunEq, GuardCond,
-    ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern, TypeExpr, WhereItem,
-    parse_module, scan_lossless_tokens,
+    Annotation, AnnotationArg, AnnotationValue, CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl,
+    EqBody, Expr, FunEq, GuardCond, ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern,
+    TypeExpr, WhereItem, parse_module, scan_lossless_tokens,
 };
 use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts, format_scheme_for_hover,
@@ -1356,7 +1356,7 @@ fn collect_semantic_tokens_cached(
                     mods: 0,
                 });
             }
-            LosslessTokKind::Op(_) => {
+            LosslessTokKind::Op(_) | LosslessTokKind::At => {
                 out.push(RawSemToken {
                     start: tok.span.start,
                     end: tok.span.end,
@@ -1366,6 +1366,18 @@ fn collect_semantic_tokens_cached(
             }
             LosslessTokKind::Word(w) => {
                 if w == "()" {
+                    continue;
+                }
+                if idx > 0
+                    && matches!(lex_toks[idx - 1].kind, LosslessTokKind::At)
+                    && lex_toks[idx - 1].span.end == tok.span.start
+                {
+                    out.push(RawSemToken {
+                        start: tok.span.start,
+                        end: tok.span.end,
+                        kind: TOK_MACRO,
+                        mods: 0,
+                    });
                     continue;
                 }
                 if CORE_KEYWORDS.contains(&w.as_str()) || DISALLOWED_KEYWORDS.contains(&w.as_str())
@@ -1437,13 +1449,17 @@ fn collect_semantic_tokens_cached(
 }
 
 fn is_type_sig_colon_at(toks: &[LosslessToken], word_idx: usize) -> bool {
+    let after_inline_annotation = word_idx >= 2
+        && matches!(toks[word_idx - 2].kind, LosslessTokKind::At)
+        && matches!(toks[word_idx - 1].kind, LosslessTokKind::Word(_));
     let at_line_start = word_idx == 0
         || matches!(
             toks[word_idx - 1].kind,
             LosslessTokKind::Newline | LosslessTokKind::LBrace | LosslessTokKind::Semi
         )
         || matches!(&toks[word_idx - 1].kind, LosslessTokKind::Word(w) if w == "pub" || w == "lazy")
-        || matches!(toks[word_idx - 1].kind, LosslessTokKind::RParen);
+        || matches!(toks[word_idx - 1].kind, LosslessTokKind::RParen)
+        || after_inline_annotation;
     let tight_left =
         word_idx + 1 < toks.len() && toks[word_idx].span.end == toks[word_idx + 1].span.start;
     at_line_start && !tight_left
@@ -1496,9 +1512,13 @@ fn collect_decl_ident_spans_cached(
         match &decl.node {
             Decl::Import { .. } => {
                 let start_idx = lex_toks.partition_point(|t| t.span.start < decl.span.start);
+                let mut skip = PrefixSkipState::default();
                 for tok in &lex_toks[start_idx..] {
                     if tok.span.start >= decl.span.end {
                         break;
+                    }
+                    if skip.step(&tok.kind) {
+                        continue;
                     }
                     if let LosslessTokKind::Word(w) = &tok.kind
                         && w != "import"
@@ -1658,12 +1678,21 @@ impl LspServer {
 fn document_symbols_json(doc: &DocumentState) -> JsonValue {
     let text = &doc.text;
     let decls = &doc.prefix.module.decls;
-    let mut sig_by_fn: BTreeMap<&str, (&TypeExpr, ByteRange)> = BTreeMap::new();
+    let mut sig_by_fn: BTreeMap<&str, (&TypeExpr, ByteRange, &[Annotation])> = BTreeMap::new();
     let mut fn_has_eq: BTreeSet<&str> = BTreeSet::new();
     for d in decls {
         match &d.node {
-            Decl::TypeSig { name, ty, .. } => {
-                sig_by_fn.entry(name.as_str()).or_insert((&ty.node, d.span));
+            Decl::TypeSig {
+                annotations,
+                name,
+                ty,
+                ..
+            } => {
+                sig_by_fn.entry(name.as_str()).or_insert((
+                    &ty.node,
+                    d.span,
+                    annotations.as_slice(),
+                ));
             }
             Decl::FunEq(eq) => {
                 fn_has_eq.insert(eq.name.as_str());
@@ -1678,7 +1707,12 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
     while idx < decls.len() {
         let decl = &decls[idx];
         match &decl.node {
-            Decl::Import { target, empty, .. } => {
+            Decl::Import {
+                annotations,
+                target,
+                empty,
+                ..
+            } => {
                 let name = match target {
                     ImportTarget::ModulePath(segs) => segs.join("::"),
                     ImportTarget::RelativePath(p) => p.clone(),
@@ -1692,10 +1726,16 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                     decl.span,
                     sel,
                     Vec::new(),
+                    annotations,
                 ));
                 idx += 1;
             }
-            Decl::Data { name, ctors, .. } => {
+            Decl::Data {
+                annotations,
+                name,
+                ctors,
+                ..
+            } => {
                 let is_single_record =
                     ctors.len() == 1 && matches!(ctors[0].node.kind, CtorKind::Record(_));
                 let kind = if is_single_record { 23 } else { 10 }; // Struct vs Enum
@@ -1712,6 +1752,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                                 f.span,
                                 fsel,
                                 Vec::new(),
+                                &[],
                             ));
                         }
                     }
@@ -1731,6 +1772,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                                         f.span,
                                         fsel,
                                         Vec::new(),
+                                        &[],
                                     )
                                 })
                                 .collect(),
@@ -1744,16 +1786,29 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                             c.span,
                             csel,
                             c_children,
+                            &[],
                         ));
                     }
                 }
                 let sel = find_ident_span_in(text, decl.span, name);
                 items.push(make_doc_symbol(
-                    text, name, None, kind, decl.span, sel, children,
+                    text,
+                    name,
+                    None,
+                    kind,
+                    decl.span,
+                    sel,
+                    children,
+                    annotations,
                 ));
                 idx += 1;
             }
-            Decl::TypeAlias { name, ty, .. } => {
+            Decl::TypeAlias {
+                annotations,
+                name,
+                ty,
+                ..
+            } => {
                 let sel = find_ident_span_in(text, decl.span, name);
                 items.push(make_doc_symbol(
                     text,
@@ -1763,10 +1818,12 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                     decl.span,
                     sel,
                     Vec::new(),
+                    annotations,
                 ));
                 idx += 1;
             }
             Decl::Class {
+                annotations,
                 name,
                 methods,
                 defaults,
@@ -1783,6 +1840,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                         m.span,
                         msel,
                         Vec::new(),
+                        &[],
                     ));
                 }
                 for d in defaults {
@@ -1796,17 +1854,29 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                             d.span,
                             dsel,
                             Vec::new(),
+                            &[],
                         ));
                     }
                 }
                 let sel = find_ident_span_in(text, decl.span, name);
                 items.push(make_doc_symbol(
-                    text, name, None, 11, // Interface
-                    decl.span, sel, children,
+                    text,
+                    name,
+                    None,
+                    11, // Interface
+                    decl.span,
+                    sel,
+                    children,
+                    annotations,
                 ));
                 idx += 1;
             }
-            Decl::Effect { name, ops, .. } => {
+            Decl::Effect {
+                annotations,
+                name,
+                ops,
+                ..
+            } => {
                 let children = ops
                     .iter()
                     .map(|op| {
@@ -1819,17 +1889,25 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                             op.span,
                             osel,
                             Vec::new(),
+                            &[],
                         )
                     })
                     .collect();
                 let sel = find_ident_span_in(text, decl.span, name);
                 items.push(make_doc_symbol(
-                    text, name, None, 11, // Interface
-                    decl.span, sel, children,
+                    text,
+                    name,
+                    None,
+                    11, // Interface
+                    decl.span,
+                    sel,
+                    children,
+                    annotations,
                 ));
                 idx += 1;
             }
             Decl::Instance {
+                annotations,
                 class_name,
                 args,
                 methods,
@@ -1845,17 +1923,28 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                     .iter()
                     .map(|m| {
                         let msel = find_ident_span_in(text, m.span, &m.node.name);
-                        make_doc_symbol(text, &m.node.name, None, 6, m.span, msel, Vec::new())
+                        make_doc_symbol(text, &m.node.name, None, 6, m.span, msel, Vec::new(), &[])
                     })
                     .collect();
                 let sel = find_ident_span_in(text, decl.span, class_name);
                 items.push(make_doc_symbol(
-                    text, &label, None, 5, // Class
-                    decl.span, sel, children,
+                    text,
+                    &label,
+                    None,
+                    5, // Class
+                    decl.span,
+                    sel,
+                    children,
+                    annotations,
                 ));
                 idx += 1;
             }
-            Decl::TypeSig { name, ty, .. } => {
+            Decl::TypeSig {
+                annotations,
+                name,
+                ty,
+                ..
+            } => {
                 if !fn_has_eq.contains(name.as_str()) {
                     let sel = find_ident_span_in(text, decl.span, name);
                     items.push(make_doc_symbol(
@@ -1866,6 +1955,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                         decl.span,
                         sel,
                         Vec::new(),
+                        annotations,
                     ));
                 }
                 idx += 1;
@@ -1880,12 +1970,14 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                 let mut end_byte = decl.span.end;
                 let mut sel_span = find_ident_span_in(text, decl.span, &fn_name);
                 let mut detail = None;
+                let mut combined_anns = Vec::new();
 
-                if let Some((sig_ty, sig_span)) = sig_by_fn.get(fn_name.as_str()) {
+                if let Some((sig_ty, sig_span, sig_anns)) = sig_by_fn.get(fn_name.as_str()) {
                     start_byte = start_byte.min(sig_span.start);
                     end_byte = end_byte.max(sig_span.end);
                     sel_span = find_ident_span_in(text, *sig_span, &fn_name);
                     detail = Some(render_type_expr(sig_ty));
+                    combined_anns.extend_from_slice(sig_anns);
                 } else if doc.has_fresh_snapshot()
                     && let Some(art) = &doc.last_checked_artifacts
                     && let Some(sc) = art.top_level_schemes.get(&fn_name)
@@ -1900,6 +1992,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                     {
                         start_byte = start_byte.min(d.span.start);
                         end_byte = end_byte.max(d.span.end);
+                        combined_anns.extend_from_slice(&eq.annotations);
                         collect_where_symbols(text, eq, &mut where_children);
                     }
                 }
@@ -1912,6 +2005,7 @@ fn document_symbols_json(doc: &DocumentState) -> JsonValue {
                     ByteRange::new(start_byte, end_byte),
                     sel_span,
                     where_children,
+                    &combined_anns,
                 ));
                 idx += 1;
             }
@@ -1964,12 +2058,74 @@ fn collect_where_symbols(text: &str, eq: &FunEq, out: &mut Vec<JsonValue>) {
                     ByteRange::new(full_start, item.span.end),
                     sel_span,
                     Vec::new(),
+                    &[],
                 ));
             }
         }
     }
 }
 
+pub(crate) fn annotation_value_to_json(val: &AnnotationValue) -> JsonValue {
+    match val {
+        AnnotationValue::Unit => JsonValue::Null,
+        AnnotationValue::Bool(b) => JsonValue::Bool(*b),
+        AnnotationValue::String(s) => JsonValue::String(s.clone()),
+        AnnotationValue::Int(i) => {
+            let s = i.to_string();
+            if s.parse::<u64>().is_ok() {
+                JsonValue::Number(s)
+            } else {
+                JsonValue::Object(vec![("$int".into(), JsonValue::String(s))])
+            }
+        }
+        AnnotationValue::Rat(r) => {
+            JsonValue::Object(vec![("$rat".into(), JsonValue::String(r.to_string()))])
+        }
+        AnnotationValue::Char(c) => {
+            JsonValue::Object(vec![("$char".into(), JsonValue::String(c.to_string()))])
+        }
+        AnnotationValue::Symbol(s) => {
+            JsonValue::Object(vec![("$symbol".into(), JsonValue::String(s.clone()))])
+        }
+        AnnotationValue::Ident(s) => {
+            JsonValue::Object(vec![("$ident".into(), JsonValue::String(s.clone()))])
+        }
+        AnnotationValue::List(xs) => {
+            JsonValue::Array(xs.iter().map(annotation_value_to_json).collect())
+        }
+        AnnotationValue::Tuple(xs) => JsonValue::Object(vec![(
+            "$tuple".into(),
+            JsonValue::Array(xs.iter().map(annotation_value_to_json).collect()),
+        )]),
+    }
+}
+
+pub(crate) fn annotation_to_json(name: &str, args: &[AnnotationArg]) -> JsonValue {
+    JsonValue::Object(vec![
+        ("name".into(), JsonValue::String(name.to_owned())),
+        (
+            "args".into(),
+            JsonValue::Array(
+                args.iter()
+                    .map(|a| {
+                        JsonValue::Object(vec![
+                            (
+                                "key".into(),
+                                a.key
+                                    .as_ref()
+                                    .map_or(JsonValue::Null, |k| JsonValue::String(k.clone())),
+                            ),
+                            ("key_quoted".into(), JsonValue::Bool(a.key_quoted)),
+                            ("value".into(), annotation_value_to_json(&a.value)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_doc_symbol(
     text: &str,
     name: &str,
@@ -1978,6 +2134,7 @@ fn make_doc_symbol(
     range: ByteRange,
     selection_range: ByteRange,
     children: Vec<JsonValue>,
+    annotations: &[Annotation],
 ) -> JsonValue {
     let clamped_sel = ByteRange::new(
         selection_range.start.clamp(range.start, range.end),
@@ -1994,6 +2151,15 @@ fn make_doc_symbol(
             "selectionRange".into(),
             byte_range_to_lsp_range(text, clamped_sel.start, clamped_sel.end),
         ),
+        (
+            "annotations".into(),
+            JsonValue::Array(
+                annotations
+                    .iter()
+                    .map(|a| annotation_to_json(&a.name, &a.args))
+                    .collect(),
+            ),
+        ),
     ];
     if let Some(d) = detail {
         fields.push(("detail".into(), JsonValue::String(d)));
@@ -2007,9 +2173,13 @@ fn make_doc_symbol(
 fn find_import_target_span(source: &str, span: ByteRange) -> ByteRange {
     let slice = source.get(span.start..span.end).unwrap_or("");
     let toks = scan_lossless_tokens(slice);
+    let mut skip = PrefixSkipState::default();
     let mut first_start = None;
     let mut last_end = None;
     for tok in toks {
+        if skip.step(&tok.kind) {
+            continue;
+        }
         match &tok.kind {
             LosslessTokKind::Word(w) if w == "pub" || w == "import" => {}
             LosslessTokKind::LParen | LosslessTokKind::RParen => {}
@@ -5290,48 +5460,99 @@ fn token_at_offset_cached(
     None
 }
 
+#[derive(Default)]
+struct PrefixSkipState {
+    in_ann_head: bool,
+    after_ann_name: bool,
+    skip_ann_parens: usize,
+    skip_pub_parens: usize,
+    after_pub: bool,
+}
+
+impl PrefixSkipState {
+    fn step(&mut self, kind: &LosslessTokKind) -> bool {
+        if self.skip_ann_parens > 0 {
+            match kind {
+                LosslessTokKind::LParen => self.skip_ann_parens += 1,
+                LosslessTokKind::RParen => self.skip_ann_parens -= 1,
+                _ => {}
+            }
+            return true;
+        }
+        if self.in_ann_head {
+            self.in_ann_head = false;
+            if matches!(kind, LosslessTokKind::Word(_)) {
+                self.after_ann_name = true;
+            }
+            return true;
+        }
+        if self.after_ann_name {
+            self.after_ann_name = false;
+            match kind {
+                LosslessTokKind::LParen => {
+                    self.skip_ann_parens = 1;
+                    return true;
+                }
+                LosslessTokKind::Word(w) if w == "()" => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if matches!(kind, LosslessTokKind::At) && self.skip_pub_parens == 0 {
+            self.in_ann_head = true;
+            return true;
+        }
+        match kind {
+            LosslessTokKind::Word(w) if w == "pub" && self.skip_pub_parens == 0 => {
+                self.after_pub = true;
+                true
+            }
+            LosslessTokKind::LParen if self.after_pub => {
+                self.skip_pub_parens += 1;
+                true
+            }
+            LosslessTokKind::RParen if self.skip_pub_parens > 0 => {
+                self.skip_pub_parens -= 1;
+                if self.skip_pub_parens == 0 {
+                    self.after_pub = false;
+                }
+                true
+            }
+            _ if self.skip_pub_parens > 0 => true,
+            _ => {
+                self.after_pub = false;
+                false
+            }
+        }
+    }
+}
+
 fn find_ident_span_in_tokens(
     tokens: &[LosslessToken],
     container: ByteRange,
     ident: &str,
 ) -> Option<ByteRange> {
     let start_idx = tokens.partition_point(|t| t.span.start < container.start);
-    let mut skip_pub_parens = 0usize;
-    let mut after_pub = false;
+    let mut skip = PrefixSkipState::default();
     for tok in &tokens[start_idx..] {
         if tok.span.start >= container.end {
             break;
         }
-        match &tok.kind {
-            LosslessTokKind::Word(w) if w == "pub" => {
-                after_pub = true;
+        if skip.step(&tok.kind) {
+            continue;
+        }
+        if let LosslessTokKind::Word(w) = &tok.kind {
+            if matches!(
+                w.as_str(),
+                "data" | "type" | "class" | "effect" | "instance" | "lazy"
+            ) && w != ident
+            {
+                continue;
             }
-            LosslessTokKind::LParen if after_pub => {
-                skip_pub_parens += 1;
+            if w == ident {
+                return Some(tok.span);
             }
-            LosslessTokKind::RParen if skip_pub_parens > 0 => {
-                skip_pub_parens -= 1;
-                if skip_pub_parens == 0 {
-                    after_pub = false;
-                }
-            }
-            LosslessTokKind::Word(w) if skip_pub_parens == 0 => {
-                after_pub = false;
-                if matches!(
-                    w.as_str(),
-                    "data" | "type" | "class" | "effect" | "instance" | "lazy"
-                ) && w != ident
-                {
-                    continue;
-                }
-                if w == ident {
-                    return Some(tok.span);
-                }
-            }
-            _ if skip_pub_parens == 0 => {
-                after_pub = false;
-            }
-            _ => {}
         }
     }
     None
@@ -5340,45 +5561,10 @@ fn find_ident_span_in_tokens(
 fn find_ident_span_in(source: &str, container: ByteRange, ident: &str) -> ByteRange {
     let slice = source.get(container.start..container.end).unwrap_or("");
     let toks = scan_lossless_tokens(slice);
-    let mut skip_pub_parens = 0usize;
-    let mut after_pub = false;
-    for tok in toks {
-        match &tok.kind {
-            LosslessTokKind::Word(w) if w == "pub" => {
-                after_pub = true;
-            }
-            LosslessTokKind::LParen if after_pub => {
-                skip_pub_parens += 1;
-            }
-            LosslessTokKind::RParen if skip_pub_parens > 0 => {
-                skip_pub_parens -= 1;
-                if skip_pub_parens == 0 {
-                    after_pub = false;
-                }
-            }
-            LosslessTokKind::Word(w) if skip_pub_parens == 0 => {
-                after_pub = false;
-                if matches!(
-                    w.as_str(),
-                    "data" | "type" | "class" | "effect" | "instance" | "lazy"
-                ) && w != ident
-                {
-                    continue;
-                }
-                if w == ident {
-                    return ByteRange::new(
-                        container.start + tok.span.start,
-                        container.start + tok.span.end,
-                    );
-                }
-            }
-            _ if skip_pub_parens == 0 => {
-                after_pub = false;
-            }
-            _ => {}
-        }
-    }
-    container
+    find_ident_span_in_tokens(&toks, ByteRange::new(0, slice.len()), ident)
+        .map_or(container, |rel| {
+            ByteRange::new(container.start + rel.start, container.start + rel.end)
+        })
 }
 
 fn is_any_builtin_ident(name: &str) -> bool {
