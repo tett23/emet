@@ -942,14 +942,28 @@ struct EffectInfo {
     ops: BTreeMap<String, EffectOpInfo>,
 }
 
+/// Immutable process-wide base environment shared across all [`TypeEnv`] instances (`ADR 0040`).
+#[derive(Debug)]
+struct BaseTypeEnv {
+    types: BTreeMap<String, DataInfo>,
+    ctors: BTreeMap<String, CtorDef>,
+    classes: BTreeMap<String, ClassInfo>,
+    instances: BTreeMap<String, Vec<InstanceInfo>>,
+    effects: BTreeMap<String, EffectInfo>,
+    builtin_sigs: BTreeMap<String, Scheme>,
+}
+
+/// Per-module type environment backed by `&'static BaseTypeEnv` and module-local overlays.
 #[derive(Debug, Clone)]
 struct TypeEnv {
+    base: &'static BaseTypeEnv,
     current_module: Option<String>,
     types: BTreeMap<String, DataInfo>,
     type_aliases: BTreeMap<String, (Vec<String>, Ty)>,
     ctors: BTreeMap<String, CtorDef>,
     classes: BTreeMap<String, ClassInfo>,
     instances: BTreeMap<String, Vec<InstanceInfo>>,
+    cleared_base_instances: BTreeSet<String>,
     effects: BTreeMap<String, EffectInfo>,
     builtin_sigs: BTreeMap<String, Scheme>,
     top_sigs: BTreeMap<String, Scheme>,
@@ -960,26 +974,115 @@ struct TypeEnv {
 
 impl TypeEnv {
     fn new(current_module: Option<ModuleId>) -> Self {
-        static BASE_ENV: std::sync::OnceLock<TypeEnv> = std::sync::OnceLock::new();
-        let mut env = BASE_ENV.get_or_init(Self::build_base).clone();
-        env.current_module = current_module.map(|m| m.to_string());
-        env
-    }
-
-    fn build_base() -> Self {
-        let mut env = Self {
-            current_module: None,
+        static BASE_ENV: std::sync::OnceLock<BaseTypeEnv> = std::sync::OnceLock::new();
+        let base = BASE_ENV.get_or_init(BaseTypeEnv::build);
+        Self {
+            base,
+            current_module: current_module.map(|m| m.to_string()),
             types: BTreeMap::new(),
             type_aliases: BTreeMap::new(),
             ctors: BTreeMap::new(),
             classes: BTreeMap::new(),
             instances: BTreeMap::new(),
+            cleared_base_instances: BTreeSet::new(),
             effects: BTreeMap::new(),
             builtin_sigs: BTreeMap::new(),
             top_sigs: BTreeMap::new(),
             qualified_sigs: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
+        }
+    }
+
+    fn get_type(&self, name: &str) -> Option<&DataInfo> {
+        self.types.get(name).or_else(|| self.base.types.get(name))
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        self.types.contains_key(name) || self.base.types.contains_key(name)
+    }
+
+    fn get_type_mut(&mut self, name: &str) -> Option<&mut DataInfo> {
+        if !self.types.contains_key(name)
+            && let Some(base_info) = self.base.types.get(name)
+        {
+            self.types.insert(name.to_owned(), base_info.clone());
+        }
+        self.types.get_mut(name)
+    }
+
+    fn get_ctor(&self, name: &str) -> Option<&CtorDef> {
+        self.ctors.get(name).or_else(|| self.base.ctors.get(name))
+    }
+
+    fn contains_ctor(&self, name: &str) -> bool {
+        self.ctors.contains_key(name) || self.base.ctors.contains_key(name)
+    }
+
+    fn iter_ctors(&self) -> impl Iterator<Item = (&String, &CtorDef)> {
+        self.ctors.iter().chain(
+            self.base
+                .ctors
+                .iter()
+                .filter(|(k, _)| !self.ctors.contains_key(*k)),
+        )
+    }
+
+    fn get_class(&self, name: &str) -> Option<&ClassInfo> {
+        self.classes
+            .get(name)
+            .or_else(|| self.base.classes.get(name))
+    }
+
+    fn clear_instances(&mut self, cls_name: &str) {
+        self.instances.remove(cls_name);
+        if self.base.instances.contains_key(cls_name) {
+            self.cleared_base_instances.insert(cls_name.to_owned());
+        }
+    }
+
+    fn iter_instances(&self, cls_name: &str) -> impl Iterator<Item = &InstanceInfo> {
+        let base_slice = if self.cleared_base_instances.contains(cls_name) {
+            &[]
+        } else {
+            self.base
+                .instances
+                .get(cls_name)
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let overlay_slice = self.instances.get(cls_name).map_or(&[][..], Vec::as_slice);
+        base_slice.iter().chain(overlay_slice.iter())
+    }
+
+    fn get_effect(&self, name: &str) -> Option<&EffectInfo> {
+        self.effects
+            .get(name)
+            .or_else(|| self.base.effects.get(name))
+    }
+
+    fn iter_effects(&self) -> impl Iterator<Item = (&String, &EffectInfo)> {
+        self.effects.iter().chain(
+            self.base
+                .effects
+                .iter()
+                .filter(|(k, _)| !self.effects.contains_key(*k)),
+        )
+    }
+
+    fn contains_builtin_sig(&self, name: &str) -> bool {
+        self.builtin_sigs.contains_key(name) || self.base.builtin_sigs.contains_key(name)
+    }
+}
+
+impl BaseTypeEnv {
+    fn build() -> Self {
+        let mut env = Self {
+            types: BTreeMap::new(),
+            ctors: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            builtin_sigs: BTreeMap::new(),
         };
         for prim in [
             "Nat",
@@ -1190,19 +1293,24 @@ impl TypeEnv {
     }
 
     fn register_stdlib_prelude(&mut self) {
+        let empty_aliases = BTreeMap::new();
         for sig in crate::stdlib::prelude_exports() {
             if !self.builtin_sigs.contains_key(sig.name) {
-                self.builtin_sigs
-                    .insert(sig.name.to_owned(), stdlib_scheme(sig.signature, self));
+                self.builtin_sigs.insert(
+                    sig.name.to_owned(),
+                    stdlib_scheme_aliases(sig.signature, &empty_aliases),
+                );
             }
         }
     }
+}
 
+impl TypeEnv {
     fn load_std_module_imports(&mut self, module_name: &str) {
         for sig in crate::stdlib::module_exports(module_name) {
-            if !self.builtin_sigs.contains_key(sig.name) {
-                self.builtin_sigs
-                    .insert(sig.name.to_owned(), stdlib_scheme(sig.signature, self));
+            if !self.contains_builtin_sig(sig.name) {
+                let scheme = stdlib_scheme_aliases(sig.signature, &self.type_aliases);
+                self.builtin_sigs.insert(sig.name.to_owned(), scheme);
             }
         }
     }
@@ -1221,11 +1329,16 @@ impl TypeEnv {
                 .iter()
                 .map(|p| (p.clone(), Kind::Star))
                 .collect();
-            self.types.entry(opaque.name.clone()).or_insert(DataInfo {
-                kind,
-                params,
-                nonneg_indices: BTreeSet::new(),
-            });
+            if !self.has_type(&opaque.name) {
+                self.types.insert(
+                    opaque.name.clone(),
+                    DataInfo {
+                        kind,
+                        params,
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
         }
 
         for eff in &spec.effects {
@@ -1234,9 +1347,9 @@ impl TypeEnv {
                 let arg_tys: Vec<Ty> = op_spec
                     .args
                     .iter()
-                    .map(|a| stdlib_scheme(a, self).ty)
+                    .map(|a| stdlib_scheme_aliases(a, &self.type_aliases).ty)
                     .collect();
-                let ret_ty = stdlib_scheme(&op_spec.ret, self).ty;
+                let ret_ty = stdlib_scheme_aliases(&op_spec.ret, &self.type_aliases).ty;
                 let mut extra_vars = BTreeSet::new();
                 for at in &arg_tys {
                     collect_free_vars(at, &mut extra_vars);
@@ -1253,6 +1366,11 @@ impl TypeEnv {
                     },
                 );
             }
+            if !self.effects.contains_key(&eff.name)
+                && let Some(base_eff) = self.base.effects.get(&eff.name)
+            {
+                self.effects.insert(eff.name.clone(), base_eff.clone());
+            }
             let entry = self
                 .effects
                 .entry(eff.name.clone())
@@ -1268,7 +1386,7 @@ impl TypeEnv {
 
         let mut mod_sigs = BTreeMap::new();
         for func in &spec.functions {
-            let mut scheme = stdlib_scheme(&func.signature, self);
+            let mut scheme = stdlib_scheme_aliases(&func.signature, &self.type_aliases);
             if let Some(req_eff) = &func.required_effect {
                 scheme.ty = attach_required_effect(scheme.ty, func.arity, req_eff);
             }
@@ -1278,7 +1396,7 @@ impl TypeEnv {
                 ImportItems::All => true,
                 ImportItems::Named(list) => list.iter().any(|(n, _)| n == &func.name),
             };
-            if expose_unqualified && !self.builtin_sigs.contains_key(&func.name) {
+            if expose_unqualified && !self.contains_builtin_sig(&func.name) {
                 self.builtin_sigs.insert(func.name.clone(), scheme);
             }
         }
@@ -1293,7 +1411,9 @@ impl TypeEnv {
                 .extend(mod_sigs);
         }
     }
+}
 
+impl BaseTypeEnv {
     fn register_builtin_host_effects(&mut self) {
         let host_ty = |s: &str| match s {
             "String" => Ty::String,
@@ -1373,7 +1493,7 @@ impl TypeEnv {
         let star_to_star = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
 
         type MethodSpec = (&'static str, Vec<ClassConstraint>, Ty);
-        let register_cls = |env: &mut TypeEnv,
+        let register_cls = |env: &mut BaseTypeEnv,
                             cls_name: &str,
                             supers: Vec<ClassConstraint>,
                             params: Vec<(&str, Kind)>,
@@ -1816,7 +1936,7 @@ impl TypeEnv {
             Ty::Con("Word32".to_owned()),
             Ty::Con("Word64".to_owned()),
         ];
-        let add_inst = |env: &mut TypeEnv, cls: &str, cs: Vec<ClassConstraint>, arg: Ty| {
+        let add_inst = |env: &mut BaseTypeEnv, cls: &str, cs: Vec<ClassConstraint>, arg: Ty| {
             env.instances
                 .entry(cls.to_owned())
                 .or_default()
@@ -2117,7 +2237,9 @@ impl TypeEnv {
         }
         add_inst(self, "Foldable", Vec::new(), unary_set);
     }
+}
 
+impl TypeEnv {
     fn export_public_into(&self, target: &mut TypeEnv, module: &Module) {
         let mut pub_types = BTreeSet::new();
         let mut pub_classes = BTreeSet::new();
@@ -2146,7 +2268,7 @@ impl TypeEnv {
         }
 
         for tname in &pub_types {
-            if let Some(info) = self.types.get(tname) {
+            if let Some(info) = self.get_type(tname) {
                 target.types.insert(tname.clone(), info.clone());
             }
             if let Some(alias) = self.type_aliases.get(tname) {
@@ -2159,7 +2281,7 @@ impl TypeEnv {
             }
         }
         for cls_name in &pub_classes {
-            if let Some(cinfo) = self.classes.get(cls_name) {
+            if let Some(cinfo) = self.get_class(cls_name) {
                 target.classes.insert(cls_name.clone(), cinfo.clone());
                 for mname in cinfo.methods.keys() {
                     if let Some(sig) = self.top_sigs.get(mname) {
@@ -2167,9 +2289,12 @@ impl TypeEnv {
                     }
                 }
             }
+            if self.cleared_base_instances.contains(cls_name) {
+                target.clear_instances(cls_name);
+            }
         }
         for eff_name in &pub_effects {
-            if let Some(einfo) = self.effects.get(eff_name) {
+            if let Some(einfo) = self.get_effect(eff_name) {
                 target.effects.insert(eff_name.clone(), einfo.clone());
             }
         }
@@ -2180,16 +2305,19 @@ impl TypeEnv {
         }
         for (cls_name, insts) in &self.instances {
             if pub_classes.contains(cls_name) {
-                target.instances.remove(cls_name);
+                target.clear_instances(cls_name);
             }
-            let entry = target.instances.entry(cls_name.clone()).or_default();
             for inst in insts {
                 if inst.span != ByteRange::new(0, 0)
-                    && !entry
-                        .iter()
+                    && !target
+                        .iter_instances(cls_name)
                         .any(|e| e.class_name == inst.class_name && e.args == inst.args)
                 {
-                    entry.push(inst.clone());
+                    target
+                        .instances
+                        .entry(cls_name.clone())
+                        .or_default()
+                        .push(inst.clone());
                 }
             }
         }
@@ -2330,7 +2458,7 @@ impl KindChecker {
                     .clone(),
             ),
             TypeExpr::Con(name) => {
-                if let Some(info) = env.types.get(name) {
+                if let Some(info) = env.get_type(name) {
                     Some(info.kind.clone())
                 } else if let Some((params, _)) = env.type_aliases.get(name) {
                     let mut k = Kind::Star;
@@ -2503,7 +2631,7 @@ impl KindChecker {
         var_kinds: &mut BTreeMap<String, Kind>,
         bag: &mut DiagnosticBag,
     ) {
-        let Some(cls) = env.classes.get(&c.node.class_name) else {
+        let Some(cls) = env.get_class(&c.node.class_name) else {
             bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E02102"),
                 span_for(file, source, c.span),
@@ -2565,7 +2693,7 @@ impl KindChecker {
         for eff_expr in &row.effects {
             let (head_name, args) = split_type_expr_head_args(&eff_expr.node);
             if let Some(eff_name) = head_name {
-                if let Some(einfo) = env.effects.get(eff_name) {
+                if let Some(einfo) = env.get_effect(eff_name) {
                     if args.len() != einfo.params.len() {
                         bag.push(Diagnostic::error(
                             DiagnosticCode::from_static("E02110"),
@@ -2736,11 +2864,14 @@ fn expr_to_pred(expr: &Expr) -> Pred {
     }
 }
 
-fn lower_effect_row(row: &EffectRowExpr, env: &TypeEnv) -> EffRow {
+fn lower_effect_row_aliases(
+    row: &EffectRowExpr,
+    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
+) -> EffRow {
     let effects = row
         .effects
         .iter()
-        .map(|e| lower_type_expr(&e.node, env))
+        .map(|e| lower_type_expr_aliases(&e.node, type_aliases))
         .collect();
     let tail = match &row.tail {
         Some(v) => RowTail::Var(v.node.clone()),
@@ -2750,16 +2881,27 @@ fn lower_effect_row(row: &EffectRowExpr, env: &TypeEnv) -> EffRow {
 }
 
 fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
+    lower_type_expr_aliases(ty, &env.type_aliases)
+}
+
+fn lower_type_expr_aliases(
+    ty: &TypeExpr,
+    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
+) -> Ty {
     match ty {
         TypeExpr::Unit => Ty::Unit,
         TypeExpr::Var(v) => Ty::Var(v.clone()),
-        TypeExpr::Lazy(inner) => Ty::Lazy(Box::new(lower_type_expr(&inner.node, env))),
-        TypeExpr::Tuple(xs) => {
-            Ty::Tuple(xs.iter().map(|x| lower_type_expr(&x.node, env)).collect())
+        TypeExpr::Lazy(inner) => {
+            Ty::Lazy(Box::new(lower_type_expr_aliases(&inner.node, type_aliases)))
         }
+        TypeExpr::Tuple(xs) => Ty::Tuple(
+            xs.iter()
+                .map(|x| lower_type_expr_aliases(&x.node, type_aliases))
+                .collect(),
+        ),
         TypeExpr::EffectAnnotated { effect, ty } => {
-            let eff = lower_effect_row(effect, env);
-            let inner = lower_type_expr(&ty.node, env);
+            let eff = lower_effect_row_aliases(effect, type_aliases);
+            let inner = lower_type_expr_aliases(&ty.node, type_aliases);
             if eff.is_pure() {
                 inner
             } else {
@@ -2767,7 +2909,7 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
             }
         }
         TypeExpr::Fun { param, effect, ret } => {
-            let p_ty = lower_type_expr(&param.node, env);
+            let p_ty = lower_type_expr_aliases(&param.node, type_aliases);
             let p_name = match &p_ty {
                 Ty::Refined { var, .. } => Some(var.clone()),
                 _ => None,
@@ -2777,8 +2919,8 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
                 param: Box::new(p_ty),
                 effect: effect
                     .as_ref()
-                    .map_or_else(EffRow::pure, |r| lower_effect_row(r, env)),
-                ret: Box::new(lower_type_expr(&ret.node, env)),
+                    .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_aliases)),
+                ret: Box::new(lower_type_expr_aliases(&ret.node, type_aliases)),
             }
         }
         TypeExpr::DepFun {
@@ -2788,23 +2930,23 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
             ret,
         } => Ty::Fun {
             param_name: Some(param_name.clone()),
-            param: Box::new(lower_type_expr(&param.node, env)),
+            param: Box::new(lower_type_expr_aliases(&param.node, type_aliases)),
             effect: effect
                 .as_ref()
-                .map_or_else(EffRow::pure, |r| lower_effect_row(r, env)),
-            ret: Box::new(lower_type_expr(&ret.node, env)),
+                .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_aliases)),
+            ret: Box::new(lower_type_expr_aliases(&ret.node, type_aliases)),
         },
-        TypeExpr::Constrained { ty, .. } => lower_type_expr(&ty.node, env),
+        TypeExpr::Constrained { ty, .. } => lower_type_expr_aliases(&ty.node, type_aliases),
         TypeExpr::Refined { var, base, pred } => Ty::Refined {
             var: var.clone(),
-            base: Box::new(lower_type_expr(&base.node, env)),
+            base: Box::new(lower_type_expr_aliases(&base.node, type_aliases)),
             pred: Box::new(expr_to_pred(&pred.node)),
         },
         TypeExpr::IntLit(n) => Ty::IntLit(bigint_to_i128(n).unwrap_or(0)),
         TypeExpr::Arith { op, lhs, rhs } => Ty::Arith(
             *op,
-            Box::new(lower_type_expr(&lhs.node, env)),
-            Box::new(lower_type_expr(&rhs.node, env)),
+            Box::new(lower_type_expr_aliases(&lhs.node, type_aliases)),
+            Box::new(lower_type_expr_aliases(&rhs.node, type_aliases)),
         ),
         TypeExpr::QualifiedCon(segs) => Ty::Con(segs.join(".")),
         TypeExpr::Con(name) => match name.as_str() {
@@ -2817,7 +2959,7 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
             "String" => Ty::String,
             "Symbol" => Ty::Symbol,
             _ => {
-                if let Some((params, target)) = env.type_aliases.get(name)
+                if let Some((params, target)) = type_aliases.get(name)
                     && params.is_empty()
                 {
                     return target.clone();
@@ -2826,10 +2968,10 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
             }
         },
         TypeExpr::App(f, a) => {
-            let mut args = vec![lower_type_expr(&a.node, env)];
+            let mut args = vec![lower_type_expr_aliases(&a.node, type_aliases)];
             let mut head = &f.node;
             while let TypeExpr::App(inf, ina) = head {
-                args.push(lower_type_expr(&ina.node, env));
+                args.push(lower_type_expr_aliases(&ina.node, type_aliases));
                 head = &inf.node;
             }
             args.reverse();
@@ -2841,7 +2983,7 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
                     Ty::Maybe(Box::new(args.remove(0)))
                 }
                 TypeExpr::Con(name) => {
-                    if let Some((params, target)) = env.type_aliases.get(name)
+                    if let Some((params, target)) = type_aliases.get(name)
                         && params.len() == args.len()
                     {
                         let map: BTreeMap<String, Ty> = params.iter().cloned().zip(args).collect();
@@ -2854,7 +2996,7 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
                     acc
                 }
                 _ => {
-                    let mut acc = lower_type_expr(head, env);
+                    let mut acc = lower_type_expr_aliases(head, type_aliases);
                     for arg in args {
                         acc = Ty::App(Box::new(acc), Box::new(arg));
                     }
@@ -2866,6 +3008,13 @@ fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
 }
 
 fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
+    lower_scheme_aliases(ty, &env.type_aliases)
+}
+
+fn lower_scheme_aliases(
+    ty: &TypeExpr,
+    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
+) -> Scheme {
     let mut constraints = Vec::new();
     let mut cur = ty;
     while let TypeExpr::Constrained {
@@ -2880,7 +3029,7 @@ fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
                     .node
                     .args
                     .iter()
-                    .map(|a| lower_type_expr(&a.node, env))
+                    .map(|a| lower_type_expr_aliases(&a.node, type_aliases))
                     .collect(),
             });
         }
@@ -2888,11 +3037,18 @@ fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
     }
     Scheme {
         constraints,
-        ty: lower_type_expr(cur, env),
+        ty: lower_type_expr_aliases(cur, type_aliases),
     }
 }
 
 fn stdlib_scheme(sig_str: &str, env: &TypeEnv) -> Scheme {
+    stdlib_scheme_aliases(sig_str, &env.type_aliases)
+}
+
+fn stdlib_scheme_aliases(
+    sig_str: &str,
+    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
+) -> Scheme {
     use std::sync::OnceLock;
     static PARSED_CACHE: OnceLock<BTreeMap<String, TypeExpr>> = OnceLock::new();
     let cache = PARSED_CACHE.get_or_init(|| {
@@ -2911,14 +3067,14 @@ fn stdlib_scheme(sig_str: &str, env: &TypeEnv) -> Scheme {
         map
     });
     if let Some(ty_expr) = cache.get(sig_str) {
-        return lower_scheme(ty_expr, env);
+        return lower_scheme_aliases(ty_expr, type_aliases);
     }
     let src = format!("_std :: {sig_str}\n");
     let mut bag = DiagnosticBag::new();
     if let Some(m) = parse_module("<stdlib>", &src, &mut bag)
         && let Some(Decl::TypeSig { ty, .. }) = m.decls.first().map(|d| &d.node)
     {
-        return lower_scheme(&ty.node, env);
+        return lower_scheme_aliases(&ty.node, type_aliases);
     }
     Scheme {
         constraints: Vec::new(),
@@ -3154,14 +3310,20 @@ struct PendingIndexObligation {
 
 #[derive(Clone)]
 struct ScopeEnv<'a> {
+    base_builtins: &'a BTreeMap<String, Scheme>,
     builtins: &'a BTreeMap<String, Scheme>,
     tops: &'a BTreeMap<String, Scheme>,
     locals: BTreeMap<String, Scheme>,
 }
 
 impl<'a> ScopeEnv<'a> {
-    fn new(builtins: &'a BTreeMap<String, Scheme>, tops: &'a BTreeMap<String, Scheme>) -> Self {
+    fn new(
+        base_builtins: &'a BTreeMap<String, Scheme>,
+        builtins: &'a BTreeMap<String, Scheme>,
+        tops: &'a BTreeMap<String, Scheme>,
+    ) -> Self {
         Self {
+            base_builtins,
             builtins,
             tops,
             locals: BTreeMap::new(),
@@ -3173,12 +3335,14 @@ impl<'a> ScopeEnv<'a> {
             .get(name)
             .or_else(|| self.tops.get(name))
             .or_else(|| self.builtins.get(name))
+            .or_else(|| self.base_builtins.get(name))
     }
 
     fn contains_key(&self, name: &str) -> bool {
         self.locals.contains_key(name)
             || self.tops.contains_key(name)
             || self.builtins.contains_key(name)
+            || self.base_builtins.contains_key(name)
     }
 
     fn insert(&mut self, name: String, scheme: Scheme) -> Option<Scheme> {
@@ -4343,7 +4507,7 @@ impl<'a> TypeEngine<'a> {
                 self.fresh_meta()
             }
             Expr::Con(name) => {
-                if let Some(cdef) = self.env.ctors.get(name) {
+                if let Some(cdef) = self.env.get_ctor(name) {
                     self.instantiate_ctor_type(cdef)
                 } else {
                     self.bag.push(Diagnostic::error(
@@ -4401,7 +4565,7 @@ impl<'a> TypeEngine<'a> {
                 Ty::List(Box::new(elem_ty.unwrap_or_else(|| self.fresh_meta())))
             }
             Expr::Record { name, fields } => {
-                let Some(cdef) = self.env.ctors.get(name) else {
+                let Some(cdef) = self.env.get_ctor(name) else {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
                         span_for(self.file, self.source, span),
@@ -4540,7 +4704,7 @@ impl<'a> TypeEngine<'a> {
                 );
                 let resolved = self.resolve(&target_ty);
                 if let Some(tname) = head_con_name(&resolved) {
-                    for cdef in self.env.ctors.values() {
+                    for (_, cdef) in self.env.iter_ctors() {
                         if cdef.type_name == tname
                             && let Some(fnames) = &cdef.field_names
                             && let Some(idx) = fnames.iter().position(|f| f == field)
@@ -4889,7 +5053,7 @@ impl<'a> TypeEngine<'a> {
         span: ByteRange,
     ) -> Option<(String, EffectOpInfo)> {
         if let Some(eff_name) = effect {
-            let Some(einfo) = self.env.effects.get(eff_name) else {
+            let Some(einfo) = self.env.get_effect(eff_name) else {
                 self.bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04002"),
                     span_for(self.file, self.source, span),
@@ -4908,7 +5072,7 @@ impl<'a> TypeEngine<'a> {
             Some((eff_name.to_owned(), op_info.clone()))
         } else {
             let mut matches = Vec::new();
-            for (eff_name, einfo) in &self.env.effects {
+            for (eff_name, einfo) in self.env.iter_effects() {
                 if let Some(op_info) = einfo.ops.get(op) {
                     matches.push((eff_name.clone(), op_info.clone()));
                 }
@@ -5060,7 +5224,7 @@ impl<'a> TypeEngine<'a> {
             let resolved = self.resolve_effect_op(oc.node.effect.as_deref(), &oc.node.op, oc.span);
             if let Some((ref eff_name, ref op_info)) = resolved {
                 if is_protected_host_effect(eff_name)
-                    || self.env.effects.get(eff_name).is_some_and(|e| e.is_host)
+                    || self.env.get_effect(eff_name).is_some_and(|e| e.is_host)
                 {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E04006"),
@@ -5095,7 +5259,7 @@ impl<'a> TypeEngine<'a> {
         let saved_handled = self.locally_handled_effects.clone();
         for eff_name in handled_params.keys() {
             if !is_protected_host_effect(eff_name)
-                && !self.env.effects.get(eff_name).is_some_and(|e| e.is_host)
+                && !self.env.get_effect(eff_name).is_some_and(|e| e.is_host)
             {
                 self.locally_handled_effects.insert(eff_name.clone());
                 self.all_handled_effects.insert(eff_name.clone());
@@ -5657,7 +5821,7 @@ impl<'a> TypeEngine<'a> {
                 true
             }
             Pattern::Con { name, args } => {
-                let Some(cdef) = self.env.ctors.get(name).cloned() else {
+                let Some(cdef) = self.env.get_ctor(name).cloned() else {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
                         span_for(self.file, self.source, span),
@@ -5696,7 +5860,7 @@ impl<'a> TypeEngine<'a> {
                 true
             }
             Pattern::Record { name, fields } => {
-                let Some(cdef) = self.env.ctors.get(name).cloned() else {
+                let Some(cdef) = self.env.get_ctor(name).cloned() else {
                     self.bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
                         span_for(self.file, self.source, span),
@@ -5774,7 +5938,7 @@ impl<'a> TypeEngine<'a> {
 
         // Inductive non-negative index invariant (e.g. Vec n a => n >= 0)
         if let Some(dname) = head_con_name(&resolved)
-            && let Some(dinfo) = self.env.types.get(&dname)
+            && let Some(dinfo) = self.env.get_type(&dname)
             && !dinfo.nonneg_indices.is_empty()
         {
             let args = collect_ty_args(&resolved);
@@ -5971,10 +6135,7 @@ impl<'a> TypeEngine<'a> {
             }
         }
         // 2. Match against instances in scope
-        let Some(insts) = self.env.instances.get(&goal.class_name) else {
-            return false;
-        };
-        for inst in insts {
+        for inst in self.env.iter_instances(&goal.class_name) {
             if inst.args.len() != goal.args.len() {
                 continue;
             }
@@ -6010,7 +6171,7 @@ impl<'a> TypeEngine<'a> {
         if depth > 8 {
             return false;
         }
-        let Some(cls) = self.env.classes.get(&sub.class_name) else {
+        let Some(cls) = self.env.get_class(&sub.class_name) else {
             return false;
         };
         if cls.params.len() != sub.args.len() {
@@ -7047,7 +7208,7 @@ fn check_module_with_env_repl_allowed_and_profile(
         } = &decl.node
         {
             let mut param_map = BTreeMap::new();
-            if let Some(dinfo) = env.types.get(name) {
+            if let Some(dinfo) = env.get_type(name) {
                 for (pn, pk) in &dinfo.params {
                     param_map.insert(pn.clone(), pk.clone());
                 }
@@ -7165,7 +7326,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                         (None, ftys, ret, qv)
                     }
                 };
-                if env.ctors.contains_key(&c.node.name) {
+                if env.contains_ctor(&c.node.name) {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02104"),
                         span_for(file, source, c.span),
@@ -7187,7 +7348,7 @@ fn check_module_with_env_repl_allowed_and_profile(
 
             // Finalize DataInfo kind & inductive non-negative index invariants
             let nonneg = infer_nonneg_indices(name, params.len(), &ctor_defs_for_type);
-            if let Some(dinfo) = env.types.get_mut(name) {
+            if let Some(dinfo) = env.get_type_mut(name) {
                 let resolved_params: Vec<(String, Kind)> = dinfo
                     .params
                     .iter()
@@ -7213,7 +7374,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             name, params, ops, ..
         } = &decl.node
         {
-            if is_protected_host_effect(name) || env.effects.get(name).is_some_and(|e| e.is_host) {
+            if is_protected_host_effect(name) || env.get_effect(name).is_some_and(|e| e.is_host) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04006"),
                     span_for(file, source, decl.span),
@@ -7409,7 +7570,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             }
 
             let _ = temp_kind;
-            env.instances.remove(name);
+            env.clear_instances(name);
             env.classes.insert(
                 name.clone(),
                 ClassInfo {
@@ -7464,7 +7625,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             ..
         } = &decl.node
         {
-            let Some(cinfo) = env.classes.get(class_name).cloned() else {
+            let Some(cinfo) = env.get_class(class_name).cloned() else {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02102"),
                     span_for(file, source, decl.span),
@@ -7553,9 +7714,8 @@ fn check_module_with_env_repl_allowed_and_profile(
             }
 
             // Duplicate / overlapping instance check
-            let existing = env.instances.entry(class_name.clone()).or_default();
-            if existing
-                .iter()
+            if env
+                .iter_instances(class_name)
                 .any(|e| instance_heads_overlap(&e.args, &lowered_args))
             {
                 let head_str = lowered_args
@@ -7569,12 +7729,15 @@ fn check_module_with_env_repl_allowed_and_profile(
                     format!("duplicate or overlapping instance `{class_name} {head_str}`"),
                 ));
             } else {
-                existing.push(InstanceInfo {
-                    constraints: lowered_constraints.clone(),
-                    class_name: class_name.clone(),
-                    args: lowered_args.clone(),
-                    span: decl.span,
-                });
+                env.instances
+                    .entry(class_name.clone())
+                    .or_default()
+                    .push(InstanceInfo {
+                        constraints: lowered_constraints.clone(),
+                        class_name: class_name.clone(),
+                        args: lowered_args.clone(),
+                        span: decl.span,
+                    });
             }
 
             // Check superclasses are satisfied
@@ -7888,7 +8051,7 @@ fn check_module_with_env_repl_allowed_and_profile(
         }
         for eff in &main_eff.effects {
             let is_host = head_con_name(eff).is_some_and(|n| {
-                is_protected_host_effect(&n) || env.effects.get(&n).is_some_and(|e| e.is_host)
+                is_protected_host_effect(&n) || env.get_effect(&n).is_some_and(|e| e.is_host)
             });
             if !is_host {
                 bag.push(Diagnostic::error(
@@ -7975,7 +8138,7 @@ fn check_fun_group_with_ambient_and_allowed(
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
-    let mut base_scope = ScopeEnv::new(&env.builtin_sigs, &env.top_sigs);
+    let mut base_scope = ScopeEnv::new(&env.base.builtin_sigs, &env.builtin_sigs, &env.top_sigs);
 
     let (assumed_classes, rigid_sig_ty, _sk_map) = match sig {
         Some(s) => engine.rigidify_scheme(s),
@@ -8495,7 +8658,7 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
     let mut grouped: BTreeMap<String, Vec<ExternalCtorSpec>> = BTreeMap::new();
     let mut gadt_flags: BTreeMap<String, bool> = BTreeMap::new();
 
-    for (cname, cdef) in &env.ctors {
+    for (cname, cdef) in env.iter_ctors() {
         if local_data.contains(&cdef.type_name)
             || builtin_registered.contains(&cdef.type_name.as_str())
         {
@@ -8507,7 +8670,7 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
             .map(|t| ty_to_type_expr(t).unwrap_or_else(|| TypeExpr::Var("_".to_owned())))
             .collect();
         let ret_type = ty_to_type_expr(&cdef.ret_type);
-        let dinfo_opt = env.types.get(&cdef.type_name);
+        let dinfo_opt = env.get_type(&cdef.type_name);
         let is_non_trivial_ret = if let Some(dinfo) = dinfo_opt {
             let mut expected_ret = Ty::Con(cdef.type_name.clone());
             for (pn, _) in &dinfo.params {
@@ -8534,7 +8697,7 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
     grouped
         .into_iter()
         .map(|(type_name, ctors)| {
-            let dinfo = env.types.get(&type_name);
+            let dinfo = env.get_type(&type_name);
             let type_param_count = dinfo.map_or(0, |d| d.params.len());
             let nonneg_indices = dinfo.map(|d| d.nonneg_indices.clone()).unwrap_or_default();
             let is_gadt = gadt_flags.get(&type_name).copied().unwrap_or(false);
@@ -8813,10 +8976,9 @@ fn register_deriving(
     }
     if derived_set.contains("Ord") && !derived_set.contains("Eq") {
         // Check if Eq already exists for `type_name`, else report E02114
-        let has_eq = env.instances.get("Eq").is_some_and(|list| {
-            list.iter()
-                .any(|i| i.args.first().and_then(head_con_name).as_deref() == Some(type_name))
-        });
+        let has_eq = env
+            .iter_instances("Eq")
+            .any(|i| i.args.first().and_then(head_con_name).as_deref() == Some(type_name));
         if !has_eq {
             bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E02114"),
@@ -8839,9 +9001,8 @@ fn register_deriving(
                 args: vec![Ty::Var(p.name.clone())],
             })
             .collect();
-        let entry = env.instances.entry(cls.clone()).or_default();
-        if entry
-            .iter()
+        if env
+            .iter_instances(cls)
             .any(|e| instance_heads_overlap(&e.args, std::slice::from_ref(&head)))
         {
             bag.push(Diagnostic::error(
@@ -8850,12 +9011,15 @@ fn register_deriving(
                 format!("duplicate derived instance `{cls} {type_name}`"),
             ));
         } else {
-            entry.push(InstanceInfo {
-                constraints,
-                class_name: cls.clone(),
-                args: vec![head.clone()],
-                span,
-            });
+            env.instances
+                .entry(cls.clone())
+                .or_default()
+                .push(InstanceInfo {
+                    constraints,
+                    class_name: cls.clone(),
+                    args: vec![head.clone()],
+                    span,
+                });
         }
     }
 }

@@ -79,14 +79,16 @@ fn format_source_profiled(
     }
     let fmt_timer = profile.as_ref().map(|_| ProfileTimer::start());
     let raw_tokens = from_lossless_tokens(scan_lossless_tokens(&normalized));
-    let formatted = format_token_stream(raw_tokens);
+    let (formatted, sorted_orig_tokens) = format_token_stream_with_sorted(raw_tokens);
     if let (Some(t), Some(p)) = (fmt_timer, profile.as_deref_mut()) {
         p.format_us = p.format_us.saturating_add(t.elapsed_us());
     }
-    let verify_timer = profile.as_ref().map(|_| ProfileTimer::start());
-    verify_formatted_output(file, &normalized, &orig_module, &formatted)?;
-    if let (Some(t), Some(p)) = (verify_timer, profile) {
-        p.verify_us = p.verify_us.saturating_add(t.elapsed_us());
+    if formatted != normalized {
+        let verify_timer = profile.as_ref().map(|_| ProfileTimer::start());
+        verify_formatted_output(file, &sorted_orig_tokens, &orig_module, &formatted)?;
+        if let (Some(t), Some(p)) = (verify_timer, profile) {
+            p.verify_us = p.verify_us.saturating_add(t.elapsed_us());
+        }
     }
     Ok(formatted)
 }
@@ -130,8 +132,10 @@ fn format_and_verify(
     orig_module: &Module,
     raw_tokens: Vec<FmtTok>,
 ) -> Result<String, DiagnosticBag> {
-    let formatted = format_token_stream(raw_tokens);
-    verify_formatted_output(file, normalized, orig_module, &formatted)?;
+    let (formatted, sorted_orig_tokens) = format_token_stream_with_sorted(raw_tokens);
+    if formatted != normalized {
+        verify_formatted_output(file, &sorted_orig_tokens, orig_module, &formatted)?;
+    }
     Ok(formatted)
 }
 
@@ -325,11 +329,11 @@ fn from_lossless_tokens(tokens: Vec<LosslessToken>) -> Vec<FmtTok> {
         .collect()
 }
 
-fn format_token_stream(mut raw_tokens: Vec<FmtTok>) -> String {
+fn format_token_stream_with_sorted(mut raw_tokens: Vec<FmtTok>) -> (String, Vec<FmtTok>) {
     classify_colon_colon(&mut raw_tokens);
     let sorted = sort_effect_rows(raw_tokens);
-    let structured = insert_structural_newlines(sorted);
-    layout_and_render(structured)
+    let structured = insert_structural_newlines(&sorted);
+    (layout_and_render(structured), sorted)
 }
 
 fn next_code_idx(tokens: &[FmtTok], start: usize) -> Option<usize> {
@@ -821,7 +825,7 @@ fn is_empty_block_ahead(tokens: &[FmtTok], lbrace_idx: usize) -> bool {
     matches!(tokens[next_idx].kind, FmtTokKind::RBrace)
 }
 
-fn insert_structural_newlines(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
+fn insert_structural_newlines(tokens: &[FmtTok]) -> Vec<FmtTok> {
     let mut out: Vec<FmtTok> = Vec::with_capacity(tokens.len() + 16);
     let mut classifier = NewlineClassifier::new();
     let mut in_data_eq = false;
@@ -836,7 +840,7 @@ fn insert_structural_newlines(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
                     i += 1;
                     continue;
                 }
-                let next_role = next_code_idx(&tokens, i + 1).map(|k| tokens[k].layout_role());
+                let next_role = next_code_idx(tokens, i + 1).map(|k| tokens[k].layout_role());
                 if classifier.step_newline(next_role) == NewlineKind::SepNl
                     && classifier.is_stack_empty()
                 {
@@ -897,7 +901,7 @@ fn insert_structural_newlines(tokens: Vec<FmtTok>) -> Vec<FmtTok> {
 
                 // Insert structural newline after non-empty block `{`.
                 if matches!(tok.kind, FmtTokKind::LBrace) && event == Some(Delim::BraceBlock) {
-                    let is_empty = is_empty_block_ahead(&tokens, i);
+                    let is_empty = is_empty_block_ahead(tokens, i);
                     brace_block_empty_stack.push(is_empty);
                     if !is_empty
                         && !matches!(
@@ -1238,7 +1242,7 @@ fn needs_space(
 
 fn verify_formatted_output(
     file: &str,
-    normalized_orig: &str,
+    orig_sorted_tokens: &[FmtTok],
     orig_module: &Module,
     formatted: &str,
 ) -> Result<(), DiagnosticBag> {
@@ -1252,7 +1256,7 @@ fn verify_formatted_output(
         return Err(fmt_bag);
     };
 
-    let orig_non_trivia = normalized_non_trivia_tokens(normalized_orig);
+    let orig_non_trivia = extract_normalized_non_trivia_tokens(orig_sorted_tokens);
     let fmt_non_trivia = normalized_non_trivia_tokens(formatted);
     if orig_non_trivia != fmt_non_trivia {
         let mut bag = DiagnosticBag::new();
@@ -1283,17 +1287,21 @@ fn normalized_non_trivia_tokens(src: &str) -> Vec<FmtTokKind> {
     let mut toks = from_lossless_tokens(scan_lossless_tokens(src));
     classify_colon_colon(&mut toks);
     let sorted = sort_effect_rows(toks);
+    extract_normalized_non_trivia_tokens(&sorted)
+}
+
+fn extract_normalized_non_trivia_tokens(sorted: &[FmtTok]) -> Vec<FmtTokKind> {
     sorted
-        .into_iter()
+        .iter()
         .filter(|t| !t.is_trivia())
-        .flat_map(|t| match t.kind {
+        .flat_map(|t| match &t.kind {
             FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => {
                 vec![FmtTokKind::Op("::".to_owned())]
             }
-            FmtTokKind::Word(ref w) if w == "()" => {
+            FmtTokKind::Word(w) if w == "()" => {
                 vec![FmtTokKind::LParen, FmtTokKind::RParen]
             }
-            other => vec![other],
+            other => vec![other.clone()],
         })
         .collect()
 }

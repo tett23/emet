@@ -194,3 +194,36 @@ LSP `65` リクエストのフェーズ別時間では、`utf16_index`（`62 us`
 ### 補足：バックエンド側（`tett23/mimoid`）への切り分け
 
 `lsp_bench_202.emet` の Wasm コンパイルでは `mimoid` 側の `simplify_core` がバックエンド総時間 `2320 us` 中 `1267 us`（`54.6%`）を占めた。これは [tests/fixtures/lsp_bench_202.emet](../../tests/fixtures/lsp_bench_202.emet) のような `100` 関数モジュールの単純簡約における外部クレート `mimoid` 側の特性を示しており、`emet` 本体側のリファクタリングとは対象リポジトリが分かれる。
+
+## 最適化後の比較計測（[ADR 0040](../adr/0040-frontend-formatter-eval-and-lsp-optimizations.md) 実装後）
+
+[ADR 0040](../adr/0040-frontend-formatter-eval-and-lsp-optimizations.md) の 5 本柱を実装したリリースバイナリ（`./target/release/emet`）について、同一条件で事後計測を行い、基準値と比較した。
+全経路で意味論、診断、出力 `MCOR` バイト列（`3397 B`）、最適化統計（`passes=1, dead_lets=0, promoted_thunks=0, folded=0, tail_calls=0`）、および Wasm 成果物サイズ（`2394 B`）は完全に一致し、対象の全指標が改善した。
+
+### 比較サマリ（基準値 vs 最適化後）
+
+| 計測対象 | 指標 | 基準値 | 最適化後 | 変化 |
+| --- | --- | --- | --- | --- |
+| `emet build lsp_bench_202.emet --profile`（定常実行） | `Frontend Timings total` | `6559 us` | `5402 us` | `-17.6%` |
+| `emet build lsp_bench_202.emet --profile`（定常実行） | `typecheck` | `1554 us` | `1429 us` | `-8.0%` |
+| `emet build lsp_bench_202.emet --profile`（定常実行） | `mcore_lower_and_opt` | `1741 us` | `1672 us` | `-4.0%` |
+| `emet lint stdlib --profile`（`55` ファイル） | `total` | `14278 us` | `9968 us` | `-30.2%` |
+| `emet lint stdlib --profile`（`55` ファイル） | `typecheck_total` | `6558 us` | `4271 us` | `-34.9%` |
+| `emet fmt --check stdlib --profile`（`55` ファイル、`changed=5`） | `total` | `8245 us` | `5741 us` | `-30.4%` |
+| `emet fmt --check stdlib --profile`（`55` ファイル、`changed=5`） | `verify` | `3794 us` | `1188 us` | `-68.7%` |
+| `emet lsp --stdio --profile`（`65` 件、編集および各 `15` 回） | `textDocument/didChange` 合計（平均） | `12153 us`（`810 us`） | `10644 us`（`709 us`） | `-12.4%` |
+| `emet lsp --stdio --profile`（`65` 件、編集および各 `15` 回） | `textDocument/semanticTokens/full` 合計（平均） | `2263 us`（`150 us`） | `2025 us`（`135 us`） | `-10.5%` |
+| `emet lsp --stdio --profile`（未編集 `15` 回連続キャッシュヒット） | `textDocument/semanticTokens/full` 合計（平均） | `2263 us`（`150 us`） | `973 us`（`64 us`） | `-57.0%` |
+| `emet test --no-history --profile`（`fib` `calls=11554`） | `fib` `self`（`1` 回あたり） | `28397 us`（`2.46 us`） | `23497 us`（`2.03 us`） | `-17.3%` |
+| `emet test --no-history --profile`（木構造および相互末尾再帰） | `sumTree` `self`（`254` 回と `255` 回） | `1284 us` | `844 us` | `-34.3%` |
+| `emet test --no-history --profile`（木構造および相互末尾再帰） | `mkTree` `self`（`254` 回と `255` 回） | `808 us` | `558 us` | `-30.9%` |
+
+### 予算検証結果（`scripts/ci/validate-budgets.sh`）
+
+[docs/budgets.md](../budgets.md) に定める 5 予算すべてを通過した。
+
+- LSP `didChange` 応答時間：`0.755` ms（`<= 16` ms）
+- LSP `semanticTokens/full` 応答時間：`0.141` ms（`<= 16` ms）
+- LSP `hover` 応答時間：`0.018` ms（`<= 16` ms）
+- LSP `completion` 応答時間：`0.087` ms（`<= 16` ms）
+- プルリクエスト CI 所要時間（模擬入力 `p95`）：`300` s（`<= 300` s）
