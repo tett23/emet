@@ -1,6 +1,6 @@
 # ADR 0039: Emet 組み込みプロファイラ（コンパイルパイプライン、LSP 解析、および CEK 評価器）
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
