@@ -809,6 +809,7 @@ classify x = case x of {
             "classify",
             vec![Value::Data {
                 type_name: "Inline".to_owned(),
+                type_module: None,
                 ctor_name: "Strong".to_owned(),
                 fields: vec![Value::String("hi".to_owned())],
                 field_names: None,
