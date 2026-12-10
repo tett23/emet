@@ -1,6 +1,6 @@
 # ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入
 
-Status: accepted-pending
+Status: superseded-pending [{"part":null,"by":["docs/adr/0033-declaration-annotations-and-structured-ide-queries.md"],"kind":"replace","note":"Golem固有修飾語と専用コマンド構文を取りやめ、汎用宣言注釈@ident(...)と構造化IDE問い合わせへ置換"}]
 
 ## 文脈
 
