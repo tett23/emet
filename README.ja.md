@@ -58,6 +58,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 ## 組み込みライブラリと C ABI
 
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`）を提供する。
+さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築できる。
 
 ## 開発
 
@@ -74,7 +75,7 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked --all-targets`、静的 `musl` 検査、および `scripts/ci/validate-budgets.sh` を並列キャッシュ実行する `rust-test`、`rust-musl`、および 12 ターゲットのスモーク `fuzz` ジョブ）、[Budget CI ワークフロー](.github/workflows/budget-ci.yml)（[docs/budgets.md](docs/budgets.md) の 16 ms LSP 中央値予算および 300 s PR CI 第 95 百分位予算を `collect`、`measure`、および `report` の 3 段で検証する）、[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)（文書限定でないプルリクエストと夜間スケジュールでの Lean 4 証明検査および TLC モデル検査）、および [Scheduled fuzzing ワークフロー](.github/workflows/fuzz-scheduled.yml)（隔離された `fuzz/` ワークスペースでの週 2 回 600 秒のファジング）を実行する。
+CI は [CI ワークフロー](.github/workflows/ci.yml)（`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked --all-targets`、静的 `musl` 検査、`wasm32-wasip1` の `libemet.a` ビルド検査、および `scripts/ci/validate-budgets.sh` を並列キャッシュ実行する `rust-test`、`rust-musl`、および 12 ターゲットのスモーク `fuzz` ジョブ）、[Budget CI ワークフロー](.github/workflows/budget-ci.yml)（[docs/budgets.md](docs/budgets.md) の 16 ms LSP 中央値予算および 300 s PR CI 第 95 百分位予算を `collect`、`measure`、および `report` の 3 段で検証する）、[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)（文書限定でないプルリクエストと夜間スケジュールでの Lean 4 証明検査および TLC モデル検査）、および [Scheduled fuzzing ワークフロー](.github/workflows/fuzz-scheduled.yml)（隔離された `fuzz/` ワークスペースでの週 2 回 600 秒のファジング）を実行する。
 変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルド、ファズスモーク実行、およびテストを省略する構成としている。
 
 全テストスイートは次のコマンドで実行できる。
