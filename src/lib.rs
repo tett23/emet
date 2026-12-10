@@ -18,6 +18,7 @@ pub mod module;
 pub mod numeric;
 pub mod pattern;
 pub mod peg_json;
+pub mod profiler;
 pub mod repl;
 pub mod runtime;
 pub mod scope;

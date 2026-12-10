@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::compiler::mcore_ir::compile_source_to_mcore_ir;
+use crate::compiler::mcore::{OptimizationStats, optimize_mcore};
+use crate::compiler::mcore_ir::{compile_source_to_mcore_ir, lower_core_to_mcore_ir_with_options};
 use crate::compiler::{
     BuildConfig as IrBuildConfig, TargetTriple, compile_mcore_bytes_with_mimoid,
-    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider, map_mimoid_error,
+    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider,
+    lower_parsed_modules_with_res, map_mimoid_error,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{
@@ -22,6 +24,7 @@ use crate::lsp::LspServer;
 use crate::manifest::EmetManifest;
 use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
 use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::profiler::{CompilePipelineProfile, ProfileTimer};
 use crate::syntax::{
     Annotation, Decl, ImportItems as SyntaxImportItems, Module, TypeExpr, VisibilitySpec,
     parse_module_recover,
@@ -204,6 +207,7 @@ pub struct EmbedCompileOptions {
     pub host_import_module: String,
     pub host_dispatch: HostDispatchMode,
     pub symbol_prefix: Option<String>,
+    pub enable_profiling: bool,
 }
 
 impl Default for EmbedCompileOptions {
@@ -217,6 +221,7 @@ impl Default for EmbedCompileOptions {
             host_import_module: "golem_host".to_owned(),
             host_dispatch: HostDispatchMode::ContextTable,
             symbol_prefix: None,
+            enable_profiling: false,
         }
     }
 }
@@ -229,6 +234,7 @@ pub struct CompiledProgramArtifact {
     pub wasm: Vec<u8>,
     pub mcore_ir: Vec<u8>,
     pub abi: AbiManifest,
+    pub profile: Option<CompilePipelineProfile>,
 }
 
 /// Structured annotation metadata attached to a declaration.
@@ -725,6 +731,7 @@ impl EmbedEngine {
         binaries: &[&[u8]],
         opts: &EmbedCompileOptions,
     ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
+        let total_timer = opts.enable_profiling.then(ProfileTimer::start);
         let linked_mcor = mimoid::link_mcore_binaries(binaries).map_err(map_mimoid_error)?;
         let mimoid_opts = mimoid::CompileOptions {
             tail_call_mode: if opts.tail_call {
@@ -739,16 +746,26 @@ impl EmbedEngine {
             host_import_module: opts.host_import_module.clone(),
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
-            emit_ir_dumps: false,
+            enable_profiling: opts.enable_profiling,
             ..mimoid::CompileOptions::default()
         };
+        let backend_timer = opts.enable_profiling.then(ProfileTimer::start);
         let out = compile_mcore_bytes_with_mimoid(&linked_mcor, &mimoid_opts)?;
+        let profile = total_timer.map(|tt| {
+            let mut p = CompilePipelineProfile::default();
+            p.frontend_timings_us.backend_total_us = backend_timer.map_or(0, |t| t.elapsed_us());
+            p.frontend_timings_us.total_us = tt.elapsed_us();
+            p.frontend_ir.mcor_bytes = linked_mcor.len();
+            p.mimoid = out.profile.clone();
+            p
+        });
         Ok(CompiledProgramArtifact {
             target: opts.target,
             artifact: out.artifact,
             wasm: out.wasm,
             mcore_ir: linked_mcor,
             abi: out.abi,
+            profile,
         })
     }
 }
@@ -850,7 +867,6 @@ impl LoadedProgram {
         &self,
         opts: &EmbedCompileOptions,
     ) -> Result<CompiledProgramArtifact, DiagnosticBag> {
-        let mcor_bytes = self.emit_mcore_ir_v2(opts.optimize)?;
         let mimoid_opts = mimoid::CompileOptions {
             tail_call_mode: if opts.tail_call {
                 mimoid::TailCallMode::ReturnCall
@@ -864,16 +880,65 @@ impl LoadedProgram {
             host_import_module: opts.host_import_module.clone(),
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
-            emit_ir_dumps: false,
+            enable_profiling: opts.enable_profiling,
             ..mimoid::CompileOptions::default()
         };
+        if !opts.enable_profiling {
+            let mcor_bytes = self.emit_mcore_ir_v2(opts.optimize)?;
+            let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
+            return Ok(CompiledProgramArtifact {
+                target: opts.target,
+                artifact: out.artifact,
+                wasm: out.wasm,
+                mcore_ir: mcor_bytes,
+                abi: out.abi,
+                profile: None,
+            });
+        }
+
+        let total_timer = ProfileTimer::start();
+        let lower_timer = ProfileTimer::start();
+        let mut lowered = lower_parsed_modules_with_res(&self.resolution, &self.parsed_modules)?;
+        let opt_stats = if opts.optimize {
+            optimize_mcore(&mut lowered.program)
+        } else {
+            OptimizationStats::default()
+        };
+        let mcore_lower_and_opt_us = lower_timer.elapsed_us();
+
+        let encode_timer = ProfileTimer::start();
+        let frontend = lower_core_to_mcore_ir_with_options(
+            &lowered.program,
+            &lowered.func_constraints,
+            &self.host_modules,
+        )?;
+        let mcor_bytes = frontend.to_binary_bytes()?;
+        let mcore_ir_encode_us = encode_timer.elapsed_us();
+
+        let backend_timer = ProfileTimer::start();
         let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
+        let backend_total_us = backend_timer.elapsed_us();
+
+        let mut prof = CompilePipelineProfile::default();
+        prof.frontend_timings_us.mcore_lower_and_opt_us = mcore_lower_and_opt_us;
+        prof.frontend_timings_us.mcore_ir_encode_us = mcore_ir_encode_us;
+        prof.frontend_timings_us.backend_total_us = backend_total_us;
+        prof.frontend_timings_us.total_us = total_timer.elapsed_us();
+        prof.frontend_ir.modules_count = self.parsed_modules.len();
+        prof.frontend_ir.decls_count = self.parsed_modules.values().map(|m| m.decls.len()).sum();
+        prof.frontend_ir.mcore_funcs = lowered.program.funcs.len();
+        prof.frontend_ir.mcore_ctors = lowered.program.ctors.len();
+        prof.frontend_ir.mcor_bytes = mcor_bytes.len();
+        prof.frontend_ir.optimization_stats = opt_stats;
+        prof.mimoid = out.profile.clone();
+
         Ok(CompiledProgramArtifact {
             target: opts.target,
             artifact: out.artifact,
             wasm: out.wasm,
             mcore_ir: mcor_bytes,
             abi: out.abi,
+            profile: Some(prof),
         })
     }
 }

@@ -16,6 +16,9 @@ use crate::diagnostic::{
     format_diagnostics,
 };
 use crate::peg_json::{CstElementType, CstNode};
+use crate::profiler::{
+    FmtProfile, ProfileMode, ProfileTimer, measure_opt_us, parse_profile_flag, write_profile_stderr,
+};
 use crate::syntax::{
     CaseBranch, CtorKind, DataCtor, Decl, Delim, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch,
     GuardCond, HandleOpClause, HandleReturnClause, KindExpr, LayoutTokRole, LosslessTokKind,
@@ -33,13 +36,17 @@ Arguments:
   <PATH>...    Files, directories, or `-` for stdin (defaults to current directory)
 
 Options:
-      --check  Check whether files are already formatted without modifying them
-  -h, --help   Print help information
+      --check          Check whether files are already formatted without modifying them
+      --profile        Print formatter phase profile table to stderr
+      --profile-json   Print formatter phase profile as single-line JSON to stderr
+  -h, --help           Print help information
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FmtConfig {
     pub check: bool,
+    pub profile: bool,
+    pub profile_json: bool,
 }
 
 /// Formats an Emet source string losslessly.
@@ -49,16 +56,39 @@ pub struct FmtConfig {
 /// `SepNl`/`Nl` formatting while preserving comments and single blank lines,
 /// and verifies normalized token and canonical AST invariance before returning.
 pub fn format_source(file: &str, source: &str) -> Result<String, DiagnosticBag> {
+    format_source_profiled(file, source, None)
+}
+
+fn format_source_profiled(
+    file: &str,
+    source: &str,
+    mut profile: Option<&mut FmtProfile>,
+) -> Result<String, DiagnosticBag> {
     let normalized = normalize_source(source);
     let mut bag = DiagnosticBag::new();
-    let Some(orig_module) = parse_module(file, &normalized, &mut bag) else {
+    let parse_timer = profile.as_ref().map(|_| ProfileTimer::start());
+    let parsed = parse_module(file, &normalized, &mut bag);
+    if let (Some(t), Some(p)) = (parse_timer, profile.as_deref_mut()) {
+        p.parse_us = p.parse_us.saturating_add(t.elapsed_us());
+    }
+    let Some(orig_module) = parsed else {
         return Err(bag);
     };
     if normalized.trim().is_empty() {
         return Ok(String::new());
     }
+    let fmt_timer = profile.as_ref().map(|_| ProfileTimer::start());
     let raw_tokens = from_lossless_tokens(scan_lossless_tokens(&normalized));
-    format_and_verify(file, &normalized, &orig_module, raw_tokens)
+    let formatted = format_token_stream(raw_tokens);
+    if let (Some(t), Some(p)) = (fmt_timer, profile.as_deref_mut()) {
+        p.format_us = p.format_us.saturating_add(t.elapsed_us());
+    }
+    let verify_timer = profile.as_ref().map(|_| ProfileTimer::start());
+    verify_formatted_output(file, &normalized, &orig_module, &formatted)?;
+    if let (Some(t), Some(p)) = (verify_timer, profile) {
+        p.verify_us = p.verify_us.saturating_add(t.elapsed_us());
+    }
+    Ok(formatted)
 }
 
 /// Formats an Emet source string using a decoded `peg-hs` [`CstNode`] when provided.
@@ -1813,6 +1843,10 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
                     idx += 1;
                     continue;
                 }
+                opt if parse_profile_flag(opt, &mut cfg.profile, &mut cfg.profile_json) => {
+                    idx += 1;
+                    continue;
+                }
                 opt if opt != "-" && opt.starts_with('-') => {
                     let _ = writeln!(stderr, "error: unknown option `{opt}` for `fmt`");
                     return 2;
@@ -1824,14 +1858,33 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
         idx += 1;
     }
 
+    let profile_mode = ProfileMode::from_flags(cfg.profile, cfg.profile_json);
+    let total_timer = profile_mode.is_enabled().then(ProfileTimer::start);
+    let mut fmt_prof = profile_mode.is_enabled().then(|| FmtProfile {
+        check_mode: cfg.check,
+        ..FmtProfile::default()
+    });
+
     if paths.len() == 1 && paths[0] == "-" {
         let mut buf = String::new();
-        if let Err(err) = stdin.read_to_string(&mut buf) {
+        let read_res = measure_opt_us(fmt_prof.as_mut().map(|p| &mut p.read_us), || {
+            stdin.read_to_string(&mut buf)
+        });
+        if let Err(err) = read_res {
             let _ = writeln!(stderr, "error: failed to read stdin: {err}");
             return 1;
         }
-        return match format_source("<stdin>", &buf) {
+        if let Some(p) = fmt_prof.as_mut() {
+            p.stdin_mode = true;
+            p.files_count = 1;
+        }
+        let code = match format_source_profiled("<stdin>", &buf, fmt_prof.as_mut()) {
             Ok(formatted) => {
+                if formatted != buf
+                    && let Some(p) = fmt_prof.as_mut()
+                {
+                    p.changed_count = 1;
+                }
                 if cfg.check {
                     if formatted == buf {
                         0
@@ -1840,8 +1893,12 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
                         1
                     }
                 } else {
+                    let write_timer = fmt_prof.as_ref().map(|_| ProfileTimer::start());
                     let _ = stdout.write_all(formatted.as_bytes());
                     let _ = stdout.flush();
+                    if let (Some(t), Some(p)) = (write_timer, fmt_prof.as_mut()) {
+                        p.write_us = p.write_us.saturating_add(t.elapsed_us());
+                    }
                     0
                 }
             }
@@ -1852,8 +1909,14 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
                 1
             }
         };
+        if let (Some(t), Some(mut p)) = (total_timer, fmt_prof) {
+            p.total_us = t.elapsed_us();
+            write_profile_stderr(profile_mode, &p, stderr);
+        }
+        return code;
     }
 
+    let disc_timer = fmt_prof.as_ref().map(|_| ProfileTimer::start());
     let targets = if paths.is_empty() {
         match discover_emet_files(Path::new(".")) {
             Ok(list) => list,
@@ -1886,13 +1949,19 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
         collected.dedup();
         collected
     };
+    if let (Some(t), Some(p)) = (disc_timer, fmt_prof.as_mut()) {
+        p.discovery_us = t.elapsed_us();
+        p.files_count = targets.len();
+    }
 
     let mut any_unformatted = false;
     let mut any_error = false;
 
     for path in targets {
         let label = path.to_string_lossy().into_owned();
-        let raw = match fs::read_to_string(&path) {
+        let raw = match measure_opt_us(fmt_prof.as_mut().map(|p| &mut p.read_us), || {
+            fs::read_to_string(&path)
+        }) {
             Ok(s) => s,
             Err(err) => {
                 let _ = writeln!(stderr, "error: failed to read `{label}`: {err}");
@@ -1900,15 +1969,24 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
                 continue;
             }
         };
-        match format_source(&label, &raw) {
+        match format_source_profiled(&label, &raw, fmt_prof.as_mut()) {
             Ok(formatted) => {
                 if formatted != raw {
+                    if let Some(p) = fmt_prof.as_mut() {
+                        p.changed_count += 1;
+                    }
                     if cfg.check {
                         let _ = writeln!(stderr, "would reformat {label}");
                         any_unformatted = true;
-                    } else if let Err(err) = fs::write(&path, formatted.as_bytes()) {
-                        let _ = writeln!(stderr, "error: failed to write `{label}`: {err}");
-                        any_error = true;
+                    } else {
+                        let wr_res =
+                            measure_opt_us(fmt_prof.as_mut().map(|p| &mut p.write_us), || {
+                                fs::write(&path, formatted.as_bytes())
+                            });
+                        if let Err(err) = wr_res {
+                            let _ = writeln!(stderr, "error: failed to write `{label}`: {err}");
+                            any_error = true;
+                        }
                     }
                 }
             }
@@ -1919,6 +1997,11 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
                 any_error = true;
             }
         }
+    }
+
+    if let (Some(t), Some(mut p)) = (total_timer, fmt_prof) {
+        p.total_us = t.elapsed_us();
+        write_profile_stderr(profile_mode, &p, stderr);
     }
 
     if any_error || any_unformatted { 1 } else { 0 }

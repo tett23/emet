@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::check::check_module;
+use crate::check::{check_module, check_module_profiled};
 use crate::diagnostic::{
     Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, Severity, SourceLineIndex, SourceMap,
     format_diagnostics,
@@ -20,14 +20,18 @@ use crate::diagnostic::{
 use crate::fmt::discover_emet_files;
 use crate::manifest::find_manifest_root;
 use crate::module::{ModuleId, PackageOrigin, ProjectResolution};
+use crate::profiler::{
+    LintProfile, ProfileMode, ProfileTimer, TypeCheckProfile, measure_opt_us, parse_profile_flag,
+    write_profile_stderr,
+};
 use crate::scope::{
     ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, resolve_module_scope,
     resolve_module_scope_with_deps_and_rel,
 };
 use crate::syntax::{Module, parse_module};
 use crate::typesys::{
-    TypeCheckArtifacts, check_module_with_artifacts,
-    check_project_modules_with_provider_and_overlay, test_tree_binding_names,
+    TypeCheckArtifacts, check_module_with_artifacts_profiled,
+    check_project_modules_with_provider_overlay_host_options_and_profile, test_tree_binding_names,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
@@ -43,6 +47,8 @@ Arguments:
 Options:
       --deny warnings    Treat lint warnings as errors (exit code 1)
       --no-notices       Suppress notice and info diagnostics
+      --profile          Print lint phase profile table to stderr
+      --profile-json     Print lint phase profile as single-line JSON to stderr
       --format <FMT>     Diagnostic output format: human or json
   -h, --help             Print help information
 ";
@@ -55,6 +61,8 @@ const CODE_UNUSED_PRIVATE_DECL: DiagnosticCode = DiagnosticCode::from_static("E0
 pub struct LintConfig {
     pub deny_warnings: bool,
     pub no_notices: bool,
+    pub profile: bool,
+    pub profile_json: bool,
     pub format: OutputFormat,
 }
 
@@ -63,6 +71,8 @@ impl Default for LintConfig {
         Self {
             deny_warnings: false,
             no_notices: false,
+            profile: false,
+            profile_json: false,
             format: OutputFormat::Human,
         }
     }
@@ -120,7 +130,26 @@ pub(crate) fn lint_project_with_provider_and_overlay(
     overlay: &BTreeMap<PathBuf, String>,
     provider: &dyn SourceProvider,
 ) -> WorkspaceLintAnalysis {
-    let checked = check_project_modules_with_provider_and_overlay(dir, overlay, provider);
+    lint_project_with_provider_and_overlay_profiled(dir, overlay, provider, None, None, None)
+}
+
+pub(crate) fn lint_project_with_provider_and_overlay_profiled(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    mut typecheck_profile: Option<&mut TypeCheckProfile>,
+    scope_resolve_us: Option<&mut u64>,
+    scope_lint_us: Option<&mut u64>,
+) -> WorkspaceLintAnalysis {
+    let checked = check_project_modules_with_provider_overlay_host_options_and_profile(
+        dir,
+        overlay,
+        provider,
+        &[],
+        false,
+        None,
+        typecheck_profile.as_deref_mut(),
+    );
     let mut bag = checked.bag;
     let res = checked.resolution;
     let mut parsed = checked.parsed;
@@ -143,7 +172,13 @@ pub(crate) fn lint_project_with_provider_and_overlay(
             let parsed_mod = parse_module(file_label, src, &mut parse_bag);
             bag.extend_bag(parse_bag);
             if let Some(m) = parsed_mod {
-                let art = check_module_with_artifacts(file_label, src, &m, &mut bag);
+                let art = check_module_with_artifacts_profiled(
+                    file_label,
+                    src,
+                    &m,
+                    &mut bag,
+                    typecheck_profile.as_deref_mut(),
+                );
                 artifacts.insert(mod_id.clone(), art);
                 parsed.insert(mod_id.clone(), (file_label.clone(), src.to_owned(), m));
             }
@@ -160,49 +195,51 @@ pub(crate) fn lint_project_with_provider_and_overlay(
         );
     }
 
-    for (mod_id, (file_label, src, module)) in &parsed {
-        if mod_id.package != PackageOrigin::Current {
-            continue;
-        }
-        let mut external_exports = BTreeMap::new();
-        for (dep_id, (_, _, dep_mod)) in &parsed {
-            if dep_id != mod_id {
-                external_exports.insert(
-                    dep_id.clone(),
-                    ExportedModuleSymbols::from_module_for_caller(
-                        dep_id,
-                        mod_id,
-                        dep_mod,
-                        &declared_deps,
-                    ),
-                );
+    measure_opt_us(scope_resolve_us, || {
+        for (mod_id, (file_label, src, module)) in &parsed {
+            if mod_id.package != PackageOrigin::Current {
+                continue;
             }
-        }
-        let mut relative_targets = BTreeMap::new();
-        if let Some(imports) = res.module_imports.get(mod_id) {
-            for imp in imports {
-                if let (Some(rel), Some(tid)) = (&imp.relative_path, &imp.resolved_module) {
-                    relative_targets.insert(rel.clone(), tid.clone());
+            let mut external_exports = BTreeMap::new();
+            for (dep_id, (_, _, dep_mod)) in &parsed {
+                if dep_id != mod_id {
+                    external_exports.insert(
+                        dep_id.clone(),
+                        ExportedModuleSymbols::from_module_for_caller(
+                            dep_id,
+                            mod_id,
+                            dep_mod,
+                            &declared_deps,
+                        ),
+                    );
                 }
             }
+            let mut relative_targets = BTreeMap::new();
+            if let Some(imports) = res.module_imports.get(mod_id) {
+                for imp in imports {
+                    if let (Some(rel), Some(tid)) = (&imp.relative_path, &imp.resolved_module) {
+                        relative_targets.insert(rel.clone(), tid.clone());
+                    }
+                }
+            }
+            let scope = resolve_module_scope_with_deps_and_rel(
+                mod_id,
+                Some(src.as_str()),
+                module,
+                &external_exports,
+                &declared_deps,
+                &relative_targets,
+            );
+            scopes_map.insert(mod_id.clone(), scope.clone());
+            resolved_scopes.push((
+                mod_id.clone(),
+                file_label.clone(),
+                src.clone(),
+                module.clone(),
+                scope,
+            ));
         }
-        let scope = resolve_module_scope_with_deps_and_rel(
-            mod_id,
-            Some(src.as_str()),
-            module,
-            &external_exports,
-            &declared_deps,
-            &relative_targets,
-        );
-        scopes_map.insert(mod_id.clone(), scope.clone());
-        resolved_scopes.push((
-            mod_id.clone(),
-            file_label.clone(),
-            src.clone(),
-            module.clone(),
-            scope,
-        ));
-    }
+    });
 
     // Aggregate cross-module references to private declarations visible to descendants.
     let mut cross_refs: BTreeMap<ModuleId, BTreeSet<(Namespace, String)>> = BTreeMap::new();
@@ -219,16 +256,18 @@ pub(crate) fn lint_project_with_provider_and_overlay(
         }
     }
 
-    for (mod_id, file_label, src, module, scope) in &resolved_scopes {
-        emit_scope_lints(
-            file_label,
-            src,
-            module,
-            scope,
-            cross_refs.get(mod_id),
-            &mut bag,
-        );
-    }
+    measure_opt_us(scope_lint_us, || {
+        for (mod_id, file_label, src, module, scope) in &resolved_scopes {
+            emit_scope_lints(
+                file_label,
+                src,
+                module,
+                scope,
+                cross_refs.get(mod_id),
+                &mut bag,
+            );
+        }
+    });
 
     WorkspaceLintAnalysis {
         resolution: res,
@@ -342,6 +381,10 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                     idx += 1;
                     continue;
                 }
+                opt if parse_profile_flag(opt, &mut cfg.profile, &mut cfg.profile_json) => {
+                    idx += 1;
+                    continue;
+                }
                 "--format" => {
                     let Some(val) = args.get(idx + 1) else {
                         let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
@@ -369,9 +412,14 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         idx += 1;
     }
 
+    let profile_mode = ProfileMode::from_flags(cfg.profile, cfg.profile_json);
+    let total_timer = profile_mode.is_enabled().then(ProfileTimer::start);
+    let mut lint_prof = profile_mode.is_enabled().then(LintProfile::default);
+
     let mut project_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut standalone_files: Vec<PathBuf> = Vec::new();
 
+    let disc_timer = lint_prof.as_ref().map(|_| ProfileTimer::start());
     if paths.is_empty() {
         let dot = Path::new(".");
         if let Ok(root) = find_manifest_root(dot) {
@@ -410,12 +458,29 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         standalone_files.sort();
         standalone_files.dedup();
     }
+    if let (Some(t), Some(p)) = (disc_timer, lint_prof.as_mut()) {
+        p.discovery_us = t.elapsed_us();
+    }
 
     let mut all_bag = DiagnosticBag::new();
     let mut source_map = SourceMap::new();
 
     for root in project_roots {
-        let (proj_bag, proj_sources) = lint_project_with_sources(&root);
+        let (proj_bag, proj_sources) = if let Some(p) = lint_prof.as_mut() {
+            p.project_roots_count += 1;
+            let analysis = lint_project_with_provider_and_overlay_profiled(
+                &root,
+                &BTreeMap::new(),
+                &OsSourceProvider::new(),
+                Some(&mut p.typecheck),
+                Some(&mut p.scope_resolve_us),
+                Some(&mut p.scope_lint_us),
+            );
+            p.files_count += analysis.parsed.len();
+            (analysis.bag, analysis.resolution.sources)
+        } else {
+            lint_project_with_sources(&root)
+        };
         for d in proj_bag.resolve() {
             if cfg.no_notices && matches!(d.severity(), Severity::Notice | Severity::Info) {
                 continue;
@@ -439,7 +504,12 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                 return 2;
             }
         };
-        let file_bag = lint_source(&label, &raw);
+        let file_bag = if let Some(p) = lint_prof.as_mut() {
+            p.files_count += 1;
+            lint_source_profiled(&label, &raw, p)
+        } else {
+            lint_source(&label, &raw)
+        };
         for d in file_bag.resolve() {
             if cfg.no_notices && matches!(d.severity(), Severity::Notice | Severity::Info) {
                 continue;
@@ -449,10 +519,19 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         source_map = source_map.with(label, raw);
     }
 
-    let rendered = format_diagnostics(&all_bag, &source_map, cfg.format, false);
+    let rendered = measure_opt_us(
+        lint_prof.as_mut().map(|p| &mut p.format_diagnostics_us),
+        || format_diagnostics(&all_bag, &source_map, cfg.format, false),
+    );
     if !rendered.is_empty() {
         let _ = stderr.write_all(rendered.as_bytes());
         let _ = stderr.flush();
+    }
+
+    if let (Some(t), Some(mut p)) = (total_timer, lint_prof) {
+        p.diagnostics_count = all_bag.resolve().len();
+        p.total_us = t.elapsed_us();
+        write_profile_stderr(profile_mode, &p, stderr);
     }
 
     if all_bag.has_errors(cfg.deny_warnings) {
@@ -460,4 +539,25 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
     } else {
         0
     }
+}
+
+fn lint_source_profiled(file: &str, source: &str, prof: &mut LintProfile) -> DiagnosticBag {
+    let mut bag = DiagnosticBag::new();
+    let parse_timer = ProfileTimer::start();
+    let parsed = parse_module(file, source, &mut bag);
+    prof.parse_us = prof.parse_us.saturating_add(parse_timer.elapsed_us());
+    let Some(module) = parsed else {
+        return bag;
+    };
+    check_module_profiled(file, source, &module, &mut bag, Some(&mut prof.typecheck));
+    let mod_id = ModuleId::root(PackageOrigin::Current);
+    let scope_timer = ProfileTimer::start();
+    let scope = resolve_module_scope(&mod_id, Some(source), &module, &BTreeMap::new());
+    prof.scope_resolve_us = prof
+        .scope_resolve_us
+        .saturating_add(scope_timer.elapsed_us());
+    let lint_timer = ProfileTimer::start();
+    emit_scope_lints(file, source, &module, &scope, None, &mut bag);
+    prof.scope_lint_us = prof.scope_lint_us.saturating_add(lint_timer.elapsed_us());
+    bag
 }

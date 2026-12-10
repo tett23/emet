@@ -55,6 +55,8 @@ pub struct TestConfig {
     pub format: TestOutputFormat,
     pub golden: GoldenOptions,
     pub timeout_ms: Option<u64>,
+    pub profile: bool,
+    pub profile_json: bool,
 }
 
 impl Default for TestConfig {
@@ -73,6 +75,8 @@ impl Default for TestConfig {
             format: TestOutputFormat::Human,
             golden: GoldenOptions::default(),
             timeout_ms: None,
+            profile: false,
+            profile_json: false,
         }
     }
 }

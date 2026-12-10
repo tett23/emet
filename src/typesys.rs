@@ -14,6 +14,7 @@ use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
 use crate::pattern::{
     ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
 };
+use crate::profiler::TypeCheckProfile;
 use crate::syntax::{
     BinOp, CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr,
     Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
@@ -6602,9 +6603,20 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
 
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
+    check_module_full_profiled(file, source, module, bag, None);
+}
+
+/// Runs full static checking on a single module with optional phase profiling (`ADR 0039`).
+pub(crate) fn check_module_full_profiled(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+    profile: Option<&mut TypeCheckProfile>,
+) {
     crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
     crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
-    let _ = check_module_with_artifacts(file, source, module, bag);
+    let _ = check_module_with_artifacts_profiled(file, source, module, bag, profile);
 }
 
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module and returns collected
@@ -6615,14 +6627,45 @@ pub fn check_module_with_artifacts(
     module: &Module,
     bag: &mut DiagnosticBag,
 ) -> TypeCheckArtifacts {
+    check_module_with_artifacts_profiled(file, source, module, bag, None)
+}
+
+/// Runs full static checking on a single module with optional phase profiling (`ADR 0039`).
+pub(crate) fn check_module_with_artifacts_profiled(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+    mut profile: Option<&mut TypeCheckProfile>,
+) -> TypeCheckArtifacts {
+    let total_timer = profile
+        .as_ref()
+        .map(|_| crate::profiler::ProfileTimer::start());
     let mut env = TypeEnv::new(None);
-    let artifacts = check_module_with_env(file, source, module, &mut env, bag);
+    let artifacts = check_module_with_env_repl_allowed_and_profile(
+        file,
+        source,
+        module,
+        &mut env,
+        bag,
+        None,
+        None,
+        profile.as_deref_mut(),
+    );
     let ctx = PatternCheckContext {
         case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
         fn_param_refinements: artifacts.fn_param_refinements.clone(),
         external_data: build_external_data_specs(&env, module),
     };
-    check_all_patterns_with_context(file, source, module, &ctx, bag);
+    crate::profiler::measure_opt_us(
+        profile
+            .as_deref_mut()
+            .map(|p| &mut p.pattern_exhaustiveness_us),
+        || check_all_patterns_with_context(file, source, module, &ctx, bag),
+    );
+    if let (Some(t), Some(p)) = (total_timer, profile) {
+        p.total_us = p.total_us.saturating_add(t.elapsed_us());
+    }
     artifacts
 }
 
@@ -6684,6 +6727,31 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_and_options(
     closure_only: bool,
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> ProjectCheckOutput {
+    check_project_modules_with_provider_overlay_host_options_and_profile(
+        dir,
+        overlay,
+        provider,
+        host_modules,
+        closure_only,
+        allowed_effects,
+        None,
+    )
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project with optional
+/// phase profiling (`ADR 0039`).
+pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profile(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+    closure_only: bool,
+    allowed_effects: Option<&BTreeSet<String>>,
+    mut profile: Option<&mut TypeCheckProfile>,
+) -> ProjectCheckOutput {
+    let total_timer = profile
+        .as_ref()
+        .map(|_| crate::profiler::ProfileTimer::start());
     let host_names: BTreeSet<String> = host_modules.iter().map(|h| h.module_name.clone()).collect();
     let host_by_name: BTreeMap<&str, &HostModuleSpec> = host_modules
         .iter()
@@ -6765,7 +6833,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_and_options(
                 }
             }
         }
-        let artifacts = check_module_with_env_repl_and_allowed(
+        let artifacts = check_module_with_env_repl_allowed_and_profile(
             file_label,
             src,
             module,
@@ -6773,15 +6841,25 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_and_options(
             &mut bag,
             None,
             allowed_effects,
+            profile.as_deref_mut(),
         );
         let ctx = PatternCheckContext {
             case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
             fn_param_refinements: artifacts.fn_param_refinements.clone(),
             external_data: build_external_data_specs(&env, module),
         };
-        check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag);
+        crate::profiler::measure_opt_us(
+            profile
+                .as_deref_mut()
+                .map(|p| &mut p.pattern_exhaustiveness_us),
+            || check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag),
+        );
         artifacts_map.insert(mod_id.clone(), artifacts);
         mod_envs.insert(mod_id.clone(), env);
+    }
+
+    if let (Some(t), Some(p)) = (total_timer, profile) {
+        p.total_us = p.total_us.saturating_add(t.elapsed_us());
     }
 
     ProjectCheckOutput {
@@ -6821,6 +6899,27 @@ fn check_module_with_env_repl(
     check_module_with_env_repl_and_allowed(file, source, module, env, bag, repl_expr, None)
 }
 
+struct TcPhaseTimer {
+    timer: crate::profiler::ProfileTimer,
+    last_us: u64,
+}
+
+impl TcPhaseTimer {
+    fn start() -> Self {
+        Self {
+            timer: crate::profiler::ProfileTimer::start(),
+            last_us: 0,
+        }
+    }
+
+    fn record(&mut self, slot: &mut u64) {
+        let now = self.timer.elapsed_us().max(self.last_us);
+        let delta = now - self.last_us;
+        self.last_us = now;
+        *slot = slot.saturating_add(delta);
+    }
+}
+
 fn check_module_with_env_repl_and_allowed(
     file: &str,
     source: &str,
@@ -6830,6 +6929,34 @@ fn check_module_with_env_repl_and_allowed(
     repl_expr: Option<(&str, &[String])>,
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> TypeCheckArtifacts {
+    check_module_with_env_repl_allowed_and_profile(
+        file,
+        source,
+        module,
+        env,
+        bag,
+        repl_expr,
+        allowed_effects,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_module_with_env_repl_allowed_and_profile(
+    file: &str,
+    source: &str,
+    module: &Module,
+    env: &mut TypeEnv,
+    bag: &mut DiagnosticBag,
+    repl_expr: Option<(&str, &[String])>,
+    allowed_effects: Option<&BTreeSet<String>>,
+    mut profile: Option<&mut TypeCheckProfile>,
+) -> TypeCheckArtifacts {
+    let mut phase_timer = profile.as_ref().map(|_| TcPhaseTimer::start());
+    if let Some(p) = profile.as_deref_mut() {
+        p.checked_modules = p.checked_modules.saturating_add(1);
+        p.checked_decls = p.checked_decls.saturating_add(module.decls.len());
+    }
     let mut kc = KindChecker::new();
     let mut defined_types_here = BTreeSet::new();
     let mut defined_classes_here = BTreeSet::new();
@@ -6852,6 +6979,9 @@ fn check_module_with_env_repl_and_allowed(
                 env.load_std_module_imports(&segs[1..].join("."));
             }
         }
+    }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.std_imports_us);
     }
 
     // Pre-register `data` and `type` names + kinds so recursive/mutually recursive types resolve cleanly
@@ -7072,6 +7202,9 @@ fn check_module_with_env_repl_and_allowed(
             register_deriving(file, source, decl.span, name, params, deriving, env, bag);
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.type_and_data_kinds_us);
+    }
 
     // 2. Collect `effect` declarations (before `class` and `TypeSig` so signatures can reference them)
     let mut seen_local_effects = BTreeSet::new();
@@ -7289,6 +7422,9 @@ fn check_module_with_env_repl_and_allowed(
             defined_classes_here.insert(name.clone());
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.effect_and_class_collect_us);
+    }
 
     // 3. Collect `default` declarations
     for decl in &module.decls {
@@ -7312,6 +7448,9 @@ fn check_module_with_env_repl_and_allowed(
                 env.default_types = valid;
             }
         }
+    }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.defaults_collect_us);
     }
 
     // 4. Collect and validate `instance` declarations (kinds, orphan, duplicate, superclasses, methods)
@@ -7498,6 +7637,9 @@ fn check_module_with_env_repl_and_allowed(
             instance_items.push((cinfo, param_map, lowered_constraints, methods.as_slice()));
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.instances_resolve_us);
+    }
 
     // 5. Collect top-level `TypeSig`s and check their kinds
     let mut top_sig_exprs: BTreeMap<String, (TypeExpr, ByteRange)> = BTreeMap::new();
@@ -7551,6 +7693,9 @@ fn check_module_with_env_repl_and_allowed(
             top_level_schemes.insert(name.clone(), sc.clone());
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.top_sigs_collect_us);
+    }
 
     // 6. Type-check instance method implementations
     for (cinfo, param_map, inst_constraints, methods) in instance_items {
@@ -7586,6 +7731,9 @@ fn check_module_with_env_repl_and_allowed(
             }
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.instance_methods_check_us);
+    }
 
     // 7. Check top-level equation contiguity, missing sigs, arity, `where`, and types
     let mut fn_eq_arities: BTreeMap<String, usize> = BTreeMap::new();
@@ -7596,6 +7744,9 @@ fn check_module_with_env_repl_and_allowed(
         let decl = &module.decls[idx];
         match &decl.node {
             Decl::FunEq(first_eq) => {
+                if let Some(p) = profile.as_deref_mut() {
+                    p.checked_fun_groups = p.checked_fun_groups.saturating_add(1);
+                }
                 let fn_name = first_eq.name.clone();
                 if finished_fns.contains(&fn_name) {
                     bag.push(Diagnostic::error(
@@ -7715,6 +7866,9 @@ fn check_module_with_env_repl_and_allowed(
             }
         }
     }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
+        pt.record(&mut p.fun_groups_infer_us);
+    }
 
     // 8. Verify entry point `main` does not retain unhandled non-host effects (ADR 0004 I2)
     if let (Some(main_scheme), Some((_, main_sig_span))) =
@@ -7764,6 +7918,9 @@ fn check_module_with_env_repl_and_allowed(
                 }
             }
         }
+    }
+    if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile) {
+        pt.record(&mut p.main_and_allowed_effects_us);
     }
 
     TypeCheckArtifacts {

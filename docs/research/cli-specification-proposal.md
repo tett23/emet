@@ -54,7 +54,7 @@ emet [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS] [ARGS]
 `emet build` は、`tett23/mimoid` の未コミット作業ツリー（`scripts/build-compiler.sh`）で生成が試みられているコンパイラドライバ `emetc` を呼び出して Emet ソースをコンパイルする。
 
 ```text
-emet build <INPUT.emet> [-o <OUTPUT>] [--target <TRIPLE>] [--release | --no-opt] [--no-tail-call] [--wasm-compiler] [--emetc <PATH>] [--dump-mcore] [--dump-mssa] [--stats] [--format human|json]
+emet build <INPUT.emet> [-o <OUTPUT>] [--target <TRIPLE>] [--release | --no-opt] [--no-tail-call] [--wasm-compiler] [--emetc <PATH>] [--dump-mcore] [--dump-mssa] [--stats] [--profile | --profile-json] [--format human|json]
 ```
 
 - **入力と出力**: Rust のモジュールおよびパッケージ構成に合わせ、`emet.toml` を起点としてパッケージ単位のモジュール解決を行う。
@@ -76,7 +76,7 @@ emet build <INPUT.emet> [-o <OUTPUT>] [--target <TRIPLE>] [--release | --no-opt]
 `emet repl` は、Golem の `golem repl emet`（`tett23/golem` `docs/specifications.md:11531-11566`）を基盤とした対話的評価環境である。
 
 ```text
-emet repl [--import-root <DIR>]
+emet repl [--import-root <DIR>] [--allow-effect <EFFECT>] [--profile | --profile-json]
 ```
 
 - **端末とパイプの振る舞い**: 標準入力と標準エラー出力がともに端末（TTY）のときのみ対話モードとして振る舞う。
@@ -91,7 +91,7 @@ emet repl [--import-root <DIR>]
 `emet lint` は、`cargo clippy` や `golem lint` に相当する静的解析コマンドである。
 
 ```text
-emet lint [<PATH>...] [--deny warnings] [--no-notices] [--format human|json]
+emet lint [<PATH>...] [--deny warnings] [--no-notices] [--profile | --profile-json] [--format human|json]
 ```
 
 - **検査対象**: 引数を省略した場合はカレントディレクトリ配下の `.emet` ファイルを探索対象とし、ファイルまたはディレクトリを指定した場合は対象を再帰的または直接検査する。
@@ -103,7 +103,7 @@ emet lint [<PATH>...] [--deny warnings] [--no-notices] [--format human|json]
 `emet fmt` は、`rustfmt` / `cargo fmt` および `golem fmt` に相当するコードフォーマッタである。
 
 ```text
-emet fmt [--check] [<PATH>...]
+emet fmt [--check] [--profile | --profile-json] [<PATH>...]
 ```
 
 - **整形規則**: `tett23/golem` の `docs/golem-emet/specifications.md:423-444` に従い、ロスレス構文木の上でコメントと作者の意図した改行を保持しながら、`SepNl`（項目の区切り）と `Nl`（継続行）の区別に基づいて 2 スペース字下げを行う。エフェクト行内の要求順の整列と行末空白の除去、CRLF から LF への正規化、および BOM の除去を行う。
@@ -118,7 +118,7 @@ emet fmt [--check] [<PATH>...]
 `emet lsp` は、`rust-analyzer` や `golem lsp` に相当する Language Server Protocol サーバーを起動する。
 
 ```text
-emet lsp [--stdio]
+emet lsp [--stdio] [--profile | --profile-json]
 ```
 
 - **通信方式**: 既定（および `--stdio`）で標準入出力を介した JSON-RPC 2.0 通信を行う。将来ソケット通信等が必要になった場合のみ別フラグを足す。
@@ -135,7 +135,7 @@ emet lsp [--stdio]
 詳細な設計方針は [標準テストライブラリの仕様調査](testing-library-specification.md) にまとめる。
 
 ```text
-emet test [<PATH>...] [-p|--pattern <PATTERN>] [-j|--jobs <N>] [--seed <SEED>] [--timings-file <PATH>] [--no-history] [--timings-read-only] [--accept] [--no-create] [--list] [--format human|json]
+emet test [<PATH>...] [-p|--pattern <PATTERN>] [-j|--jobs <N>] [--seed <SEED>] [--timings-file <PATH>] [--no-history] [--timings-read-only] [--accept] [--no-create] [--list] [--profile | --profile-json] [--format human|json]
 emet test timings [--timings-file <PATH>] [--format human|json]
 ```
 

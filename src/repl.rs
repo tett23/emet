@@ -22,6 +22,7 @@ use crate::eval::{
     EvalConfig, HostEffectHandler, ImportedEvalModule, Value, eval_repl_expr_with_imports,
 };
 use crate::manifest::{EmetManifest, find_manifest_root};
+use crate::profiler::{EvalProfile, ProfileMode, parse_profile_flag, write_profile_stderr};
 use crate::runtime::RuntimeHostHandler;
 use crate::stdlib::{all_exported_signatures, all_module_names, is_std_module, module_exports};
 use crate::syntax::{Decl, ImportTarget, Module, VisibilitySpec, parse_module};
@@ -36,6 +37,8 @@ Usage:
 Options:
       --import-root <DIR>       Root directory for module imports
       --allow-effect <EFFECT>   Allow a host or test effect in this session (repeatable)
+      --profile                 Print accumulated evaluation profile table to stderr on exit
+      --profile-json            Print accumulated evaluation profile as single-line JSON to stderr on exit
   -h, --help                    Print help information
 ";
 
@@ -98,6 +101,7 @@ pub struct ReplSession {
     pub eval_config: EvalConfig,
     pub import_root: Option<PathBuf>,
     pub allowed_effects: BTreeSet<String>,
+    profile: Option<EvalProfile>,
 }
 
 impl Default for ReplSession {
@@ -115,6 +119,34 @@ impl ReplSession {
             eval_config: EvalConfig::default(),
             import_root,
             allowed_effects: BTreeSet::new(),
+            profile: None,
+        }
+    }
+
+    /// Enables or disables cumulative evaluation profiling for this REPL session (`ADR 0039`).
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.eval_config.enable_profiling = enabled;
+        if enabled {
+            if self.profile.is_none() {
+                self.profile = Some(EvalProfile::default());
+            }
+        } else {
+            self.profile = None;
+        }
+    }
+
+    /// Returns the accumulated [`EvalProfile`] for this REPL session when profiling is enabled.
+    #[must_use]
+    pub fn profile_report(&self) -> Option<&EvalProfile> {
+        self.profile.as_ref()
+    }
+
+    /// Resets accumulated [`EvalProfile`] counters while preserving the enabled state.
+    pub fn reset_profile(&mut self) {
+        if self.eval_config.enable_profiling {
+            self.profile = Some(EvalProfile::default());
+        } else {
+            self.profile = None;
         }
     }
 
@@ -233,6 +265,13 @@ impl ReplSession {
             host_ref,
         ) {
             Ok(res) => {
+                if self.eval_config.enable_profiling
+                    && let Some(ref ep) = res.stats.profile
+                {
+                    self.profile
+                        .get_or_insert_with(EvalProfile::default)
+                        .merge_from(ep);
+                }
                 if let Some(code) = res.exit_code {
                     ReplLineOutcome::Exit(code)
                 } else {
@@ -1580,11 +1619,15 @@ struct ReplCliConfig {
     help: bool,
     import_root: Option<PathBuf>,
     allowed_effects: BTreeSet<String>,
+    profile: bool,
+    profile_json: bool,
 }
 
 fn parse_repl_cli_args(args: &[String], stderr: &mut dyn Write) -> Result<ReplCliConfig, i32> {
     let mut import_root: Option<PathBuf> = None;
     let mut allowed_effects = BTreeSet::new();
+    let mut profile = false;
+    let mut profile_json = false;
     let mut idx = 0usize;
     while idx < args.len() {
         let arg = args[idx].as_str();
@@ -1594,6 +1637,8 @@ fn parse_repl_cli_args(args: &[String], stderr: &mut dyn Write) -> Result<ReplCl
                     help: true,
                     import_root,
                     allowed_effects,
+                    profile,
+                    profile_json,
                 });
             }
             "--import-root" => {
@@ -1628,6 +1673,9 @@ fn parse_repl_cli_args(args: &[String], stderr: &mut dyn Write) -> Result<ReplCl
                 allowed_effects.insert(val.clone());
                 idx += 2;
             }
+            opt if parse_profile_flag(opt, &mut profile, &mut profile_json) => {
+                idx += 1;
+            }
             opt if opt.starts_with('-') => {
                 let _ = writeln!(stderr, "error: unknown option `{opt}` for `repl`");
                 return Err(2);
@@ -1642,6 +1690,8 @@ fn parse_repl_cli_args(args: &[String], stderr: &mut dyn Write) -> Result<ReplCl
         help: false,
         import_root,
         allowed_effects,
+        profile,
+        profile_json,
     })
 }
 
@@ -1681,7 +1731,11 @@ pub fn run_repl_with_io<R: BufRead>(
         return 0;
     }
 
+    let profile_mode = ProfileMode::from_flags(cfg.profile, cfg.profile_json);
     let mut session = ReplSession::new(cfg.import_root).with_allowed_effects(cfg.allowed_effects);
+    if profile_mode.is_enabled() {
+        session.set_profiling(true);
+    }
     let mut buffer = String::new();
     let mut line = String::new();
     let mut exit_code = 0i32;
@@ -1717,6 +1771,10 @@ pub fn run_repl_with_io<R: BufRead>(
         }
     }
 
+    if let Some(prof) = session.profile_report() {
+        write_profile_stderr(profile_mode, prof, stderr);
+    }
+
     let _ = stdout.flush();
     let _ = stderr.flush();
     exit_code
@@ -1739,7 +1797,11 @@ pub fn run_repl_raw_with_io<R: Read>(
         return 0;
     }
 
+    let profile_mode = ProfileMode::from_flags(cfg.profile, cfg.profile_json);
     let mut session = ReplSession::new(cfg.import_root).with_allowed_effects(cfg.allowed_effects);
+    if profile_mode.is_enabled() {
+        session.set_profiling(true);
+    }
     let mut buffer = String::new();
     let mut exit_code = 0i32;
 
@@ -1771,6 +1833,10 @@ pub fn run_repl_raw_with_io<R: Read>(
                 return 1;
             }
         }
+    }
+
+    if let Some(prof) = session.profile_report() {
+        write_profile_stderr(profile_mode, prof, stderr);
     }
 
     let _ = stdout.flush();

@@ -13,10 +13,15 @@ use crate::fmt::format_source;
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::lint::{
     WorkspaceLintAnalysis, emit_scope_lints, lint_project_with_provider_and_overlay,
+    lint_project_with_provider_and_overlay_profiled,
 };
 use crate::manifest::find_manifest_root_with_provider;
 use crate::module::{
     ModuleId, PackageOrigin, ProjectResolution, normalize_overlay_path_with_provider,
+};
+use crate::profiler::{
+    LspProfile, ProfileMode, ProfileTimer, TypeCheckProfile, measure_opt_us, parse_profile_flag,
+    write_profile_stderr,
 };
 use crate::scope::{
     BinderId, BinderKind, ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey,
@@ -31,7 +36,7 @@ use crate::syntax::{
     TypeExpr, WhereItem, parse_module, scan_lossless_tokens,
 };
 use crate::typesys::{
-    Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts, format_scheme_for_hover,
+    Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts_profiled, format_scheme_for_hover,
     format_ty_for_hover,
 };
 use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
@@ -43,8 +48,10 @@ Usage:
   emet lsp [OPTIONS]
 
 Options:
-      --stdio  Communicate over stdin/stdout using JSON-RPC 2.0 (default)
-  -h, --help   Print help information
+      --stdio          Communicate over stdin/stdout using JSON-RPC 2.0 (default)
+      --profile        Print cumulative LSP session profile table to stderr on exit
+      --profile-json   Print cumulative LSP session profile as single-line JSON to stderr on exit
+  -h, --help           Print help information
 ";
 
 /// Maximum accepted LSP JSON-RPC payload frame size (16 MiB).
@@ -427,6 +434,8 @@ pub struct LspServer {
     shutdown_requested: bool,
     pub exited: bool,
     pub exit_code: i32,
+    enable_profiling: bool,
+    profile: Option<LspProfile>,
 }
 
 impl Default for LspServer {
@@ -440,6 +449,8 @@ impl Default for LspServer {
             shutdown_requested: false,
             exited: false,
             exit_code: 0,
+            enable_profiling: false,
+            profile: None,
         }
     }
 }
@@ -452,6 +463,7 @@ impl std::fmt::Debug for LspServer {
             .field("shutdown_requested", &self.shutdown_requested)
             .field("exited", &self.exited)
             .field("exit_code", &self.exit_code)
+            .field("enable_profiling", &self.enable_profiling)
             .finish()
     }
 }
@@ -460,6 +472,33 @@ impl LspServer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables cumulative LSP request and phase profiling (`ADR 0039`).
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.enable_profiling = enabled;
+        if enabled {
+            if self.profile.is_none() {
+                self.profile = Some(LspProfile::default());
+            }
+        } else {
+            self.profile = None;
+        }
+    }
+
+    /// Returns the accumulated [`LspProfile`] when profiling is enabled.
+    #[must_use]
+    pub fn profile_report(&self) -> Option<&LspProfile> {
+        self.profile.as_ref()
+    }
+
+    /// Resets accumulated [`LspProfile`] counters while preserving the enabled state.
+    pub fn reset_profile(&mut self) {
+        if self.enable_profiling {
+            self.profile = Some(LspProfile::default());
+        } else {
+            self.profile = None;
+        }
     }
 
     #[must_use]
@@ -473,6 +512,8 @@ impl LspServer {
             shutdown_requested: false,
             exited: false,
             exit_code: 0,
+            enable_profiling: false,
+            profile: None,
         }
     }
 
@@ -694,7 +735,9 @@ impl LspServer {
             return Vec::new();
         };
 
-        match method {
+        let msg_timer = self.enable_profiling.then(ProfileTimer::start);
+
+        let outgoing = match method {
             "initialize" => vec![json_response(id, initialize_result())],
             "initialized" => Vec::new(),
             "shutdown" => {
@@ -715,7 +758,12 @@ impl LspServer {
                 vec![json_response(id, result)]
             }
             "textDocument/semanticTokens/full" => {
+                let q_timer = self.enable_profiling.then(ProfileTimer::start);
                 let result = self.handle_semantic_tokens_full(params);
+                if let (Some(qt), Some(prof)) = (q_timer, self.profile.as_mut()) {
+                    prof.semantic_tokens_us =
+                        prof.semantic_tokens_us.saturating_add(qt.elapsed_us());
+                }
                 vec![json_response(id, result)]
             }
             "textDocument/formatting" => {
@@ -723,11 +771,19 @@ impl LspServer {
                 vec![json_response(id, result)]
             }
             "textDocument/completion" => {
+                let q_timer = self.enable_profiling.then(ProfileTimer::start);
                 let result = self.handle_completion(params);
+                if let (Some(qt), Some(prof)) = (q_timer, self.profile.as_mut()) {
+                    prof.completion_us = prof.completion_us.saturating_add(qt.elapsed_us());
+                }
                 vec![json_response(id, result)]
             }
             "textDocument/hover" => {
+                let q_timer = self.enable_profiling.then(ProfileTimer::start);
                 let result = self.handle_hover(params);
+                if let (Some(qt), Some(prof)) = (q_timer, self.profile.as_mut()) {
+                    prof.hover_us = prof.hover_us.saturating_add(qt.elapsed_us());
+                }
                 vec![json_response(id, result)]
             }
             "textDocument/definition" => {
@@ -767,7 +823,19 @@ impl LspServer {
                     Vec::new()
                 }
             }
+        };
+
+        if let Some(t) = msg_timer {
+            let elapsed = t.elapsed_us();
+            let prof = self.profile.get_or_insert_with(LspProfile::default);
+            prof.total_requests = prof.total_requests.saturating_add(1);
+            let entry = prof.methods.entry(method.to_owned()).or_default();
+            entry.count = entry.count.saturating_add(1);
+            entry.total_us = entry.total_us.saturating_add(elapsed);
+            entry.max_us = entry.max_us.max(elapsed);
         }
+
+        outgoing
     }
 
     fn handle_did_open(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
@@ -856,9 +924,23 @@ impl LspServer {
     }
 
     fn update_document(&mut self, uri: &str, text: &str, version: i64) -> Vec<JsonValue> {
-        let line_index = Utf16LineIndex::new(text);
-        let tokens = scan_lossless_tokens(text);
-        let prefix = recover_parsed_prefix(uri, text);
+        let mut utf16_us = 0u64;
+        let mut scan_us = 0u64;
+        let mut prefix_us = 0u64;
+        let line_index = measure_opt_us(self.enable_profiling.then_some(&mut utf16_us), || {
+            Utf16LineIndex::new(text)
+        });
+        let tokens = measure_opt_us(self.enable_profiling.then_some(&mut scan_us), || {
+            scan_lossless_tokens(text)
+        });
+        let prefix = measure_opt_us(self.enable_profiling.then_some(&mut prefix_us), || {
+            recover_parsed_prefix(uri, text)
+        });
+        if let Some(prof) = self.profile.as_mut() {
+            prof.utf16_index_us = prof.utf16_index_us.saturating_add(utf16_us);
+            prof.scan_tokens_us = prof.scan_tokens_us.saturating_add(scan_us);
+            prof.recover_prefix_us = prof.recover_prefix_us.saturating_add(prefix_us);
+        }
         let manifest_root = self.resolve_manifest_root_cached(uri);
 
         let prev_doc = self.docs.get(uri);
@@ -895,6 +977,11 @@ impl LspServer {
     }
 
     fn refresh_standalone(&mut self, uri: &str) -> Vec<JsonValue> {
+        let enable_prof = self.enable_profiling;
+        let mut tc_prof = enable_prof.then(TypeCheckProfile::default);
+        let mut scope_us = 0u64;
+        let mut diag_us = 0u64;
+
         let Some(doc) = self.docs.get_mut(uri) else {
             return Vec::new();
         };
@@ -907,15 +994,22 @@ impl LspServer {
                     &doc.prefix.module,
                     &mut bag,
                 );
-                let artifacts =
-                    check_module_with_artifacts(uri, &doc.text, &doc.prefix.module, &mut bag);
-                let mod_id = ModuleId::root(PackageOrigin::Current);
-                let scope = resolve_module_scope(
-                    &mod_id,
-                    Some(&doc.text),
+                let artifacts = check_module_with_artifacts_profiled(
+                    uri,
+                    &doc.text,
                     &doc.prefix.module,
-                    &BTreeMap::new(),
+                    &mut bag,
+                    tc_prof.as_mut(),
                 );
+                let mod_id = ModuleId::root(PackageOrigin::Current);
+                let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
+                    resolve_module_scope(
+                        &mod_id,
+                        Some(&doc.text),
+                        &doc.prefix.module,
+                        &BTreeMap::new(),
+                    )
+                });
                 emit_scope_lints(uri, &doc.text, &doc.prefix.module, &scope, None, &mut bag);
                 doc.scope = scope.clone();
                 doc.module_id = Some(mod_id);
@@ -923,31 +1017,48 @@ impl LspServer {
                 doc.last_checked_artifacts = Some(artifacts);
                 doc.last_checked_scope = Some(scope);
             } else {
-                let _ = check_module_with_artifacts(
+                let _ = check_module_with_artifacts_profiled(
                     uri,
                     &doc.prefix.prefix_source,
                     &doc.prefix.module,
                     &mut bag,
+                    tc_prof.as_mut(),
                 );
                 let mod_id = ModuleId::root(PackageOrigin::Current);
-                let scope = resolve_module_scope(
-                    &mod_id,
-                    Some(&doc.prefix.prefix_source),
-                    &doc.prefix.module,
-                    &BTreeMap::new(),
-                );
+                let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
+                    resolve_module_scope(
+                        &mod_id,
+                        Some(&doc.prefix.prefix_source),
+                        &doc.prefix.module,
+                        &BTreeMap::new(),
+                    )
+                });
                 doc.scope = scope;
                 doc.module_id = Some(mod_id);
             }
         }
         let diagnostics = bag.resolve();
-        let notif =
-            publish_diagnostics_notif_indexed(uri, &diagnostics, &doc.text, &doc.line_index);
+        let notif = measure_opt_us(enable_prof.then_some(&mut diag_us), || {
+            publish_diagnostics_notif_indexed(uri, &diagnostics, &doc.text, &doc.line_index)
+        });
         doc.diagnostics = diagnostics;
+        if let Some(prof) = self.profile.as_mut() {
+            if let Some(tc) = tc_prof {
+                prof.typecheck.merge_from(&tc);
+            }
+            prof.scope_resolve_us = prof.scope_resolve_us.saturating_add(scope_us);
+            prof.diagnostics_format_us = prof.diagnostics_format_us.saturating_add(diag_us);
+        }
         vec![notif]
     }
 
     fn refresh_workspace(&mut self, root: &Path, primary_uri: Option<&str>) -> Vec<JsonValue> {
+        let enable_prof = self.enable_profiling;
+        let ws_timer = enable_prof.then(ProfileTimer::start);
+        let mut tc_prof = enable_prof.then(TypeCheckProfile::default);
+        let mut scope_us = 0u64;
+        let mut diag_us = 0u64;
+
         let mut overlay: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut path_to_open_uri: BTreeMap<PathBuf, String> = BTreeMap::new();
         for (open_uri, doc) in &self.docs {
@@ -967,8 +1078,18 @@ impl LspServer {
             }
         }
 
-        let analysis: WorkspaceLintAnalysis =
-            lint_project_with_provider_and_overlay(root, &overlay, self.provider.as_ref());
+        let analysis: WorkspaceLintAnalysis = if enable_prof {
+            lint_project_with_provider_and_overlay_profiled(
+                root,
+                &overlay,
+                self.provider.as_ref(),
+                tc_prof.as_mut(),
+                Some(&mut scope_us),
+                None,
+            )
+        } else {
+            lint_project_with_provider_and_overlay(root, &overlay, self.provider.as_ref())
+        };
         let all_diags = analysis.bag.resolve();
 
         let mut mod_by_uri: BTreeMap<String, ModuleId> = BTreeMap::new();
@@ -1031,27 +1152,28 @@ impl LspServer {
                     }
                 }
                 if !doc.prefix.prefix_source.is_empty() {
-                    let _ = check_module_with_artifacts(
+                    let _ = check_module_with_artifacts_profiled(
                         &open_uri,
                         &doc.prefix.prefix_source,
                         &doc.prefix.module,
                         &mut bag,
+                        tc_prof.as_mut(),
                     );
                 }
-                doc.scope = crate::scope::resolve_module_scope_with_deps(
-                    &mod_id,
-                    Some(&doc.prefix.prefix_source),
-                    &doc.prefix.module,
-                    &ext,
-                    &declared_deps,
-                );
+                doc.scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
+                    crate::scope::resolve_module_scope_with_deps(
+                        &mod_id,
+                        Some(&doc.prefix.prefix_source),
+                        &doc.prefix.module,
+                        &ext,
+                        &declared_deps,
+                    )
+                });
                 let diags = bag.resolve();
-                notifs.push(publish_diagnostics_notif_indexed(
-                    &open_uri,
-                    &diags,
-                    &doc.text,
-                    &doc.line_index,
-                ));
+                let notif = measure_opt_us(enable_prof.then_some(&mut diag_us), || {
+                    publish_diagnostics_notif_indexed(&open_uri, &diags, &doc.text, &doc.line_index)
+                });
+                notifs.push(notif);
                 doc.diagnostics = diags;
             } else {
                 if let Some(ws_scope) = analysis.scopes.get(&mod_id) {
@@ -1060,24 +1182,29 @@ impl LspServer {
                     doc.last_checked_artifacts = analysis.artifacts.get(&mod_id).cloned();
                     doc.last_checked_scope = Some(ws_scope.clone());
                 } else {
-                    doc.scope = resolve_module_scope(
-                        &mod_id,
-                        Some(&doc.prefix.prefix_source),
-                        &doc.prefix.module,
-                        &BTreeMap::new(),
-                    );
+                    doc.scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
+                        resolve_module_scope(
+                            &mod_id,
+                            Some(&doc.prefix.prefix_source),
+                            &doc.prefix.module,
+                            &BTreeMap::new(),
+                        )
+                    });
                 }
                 let file_diags: Vec<Diagnostic> = all_diags
                     .iter()
                     .filter(|d| label.as_deref() == Some(d.span().file.as_str()))
                     .cloned()
                     .collect();
-                notifs.push(publish_diagnostics_notif_indexed(
-                    &open_uri,
-                    &file_diags,
-                    &doc.text,
-                    &doc.line_index,
-                ));
+                let notif = measure_opt_us(enable_prof.then_some(&mut diag_us), || {
+                    publish_diagnostics_notif_indexed(
+                        &open_uri,
+                        &file_diags,
+                        &doc.text,
+                        &doc.line_index,
+                    )
+                });
+                notifs.push(notif);
                 doc.diagnostics = file_diags;
             }
         }
@@ -1093,6 +1220,18 @@ impl LspServer {
                 exports: analysis.exports,
             },
         );
+
+        if let Some(prof) = self.profile.as_mut() {
+            if let Some(wt) = ws_timer {
+                prof.workspace_analysis_us =
+                    prof.workspace_analysis_us.saturating_add(wt.elapsed_us());
+            }
+            if let Some(tc) = tc_prof {
+                prof.typecheck.merge_from(&tc);
+            }
+            prof.scope_resolve_us = prof.scope_resolve_us.saturating_add(scope_us);
+            prof.diagnostics_format_us = prof.diagnostics_format_us.saturating_add(diag_us);
+        }
 
         notifs
     }
@@ -5769,6 +5908,8 @@ pub fn run_lsp_with_io<R: BufRead>(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    let mut profile = false;
+    let mut profile_json = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -5777,6 +5918,7 @@ pub fn run_lsp_with_io<R: BufRead>(
                 return 0;
             }
             "--stdio" => {}
+            opt if parse_profile_flag(opt, &mut profile, &mut profile_json) => {}
             opt if opt.starts_with('-') => {
                 let _ = writeln!(stderr, "error: unknown option `{opt}` for `lsp`");
                 return 2;
@@ -5788,7 +5930,11 @@ pub fn run_lsp_with_io<R: BufRead>(
         }
     }
 
+    let profile_mode = ProfileMode::from_flags(profile, profile_json);
     let mut server = LspServer::new();
+    if profile_mode.is_enabled() {
+        server.set_profiling(true);
+    }
     while !server.exited {
         let payload = match read_lsp_frame(&mut input) {
             FrameReadResult::Eof => break,
@@ -5809,8 +5955,24 @@ pub fn run_lsp_with_io<R: BufRead>(
             }
         };
         for resp in server.handle_message(&msg) {
-            send_lsp_message(stdout, &resp);
+            if profile_mode.is_enabled() {
+                let ser_timer = ProfileTimer::start();
+                let encoded = render_json(&resp);
+                let _ = write!(stdout, "Content-Length: {}\r\n\r\n{encoded}", encoded.len());
+                let _ = stdout.flush();
+                if let Some(prof) = server.profile.as_mut() {
+                    prof.json_serialize_us = prof
+                        .json_serialize_us
+                        .saturating_add(ser_timer.elapsed_us());
+                }
+            } else {
+                send_lsp_message(stdout, &resp);
+            }
         }
+    }
+
+    if let Some(prof) = server.profile_report() {
+        write_profile_stderr(profile_mode, prof, stderr);
     }
 
     server.exit_code
