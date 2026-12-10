@@ -22,10 +22,6 @@
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
 - **TLA+ または Lean 4 によるマルチスレッド動作保証の完全証明**：並列テストスケジューラの TLA+ 仕様（`formal/TestScheduler.tla`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)、[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)）をもとに、生成コードと並列ランタイム全体のデータ競合および決定性をモデル検査と証明で検証する。
 
-### 言語基盤、標準ライブラリ、およびホスト組込
-
-- **取り込み解決、網羅性検査、およびロード時 `allowed_effects` 検査（未実装）**：外部 `data` 網羅性、別モジュール内取り込み解決、明示 `import` とローカル定義の衝突診断、閉包検査設定 `closure_only`、ならびにロード時 `E04010` 拒否を実装する（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
-
 ## v2 で扱う事項（時期は未定）
 
 - **FFI（Foreign Function Interface、他言語関数インタフェース）への対応**：v1 では libc 非依存および OpenSSL 非依存の自己完結ランタイムを維持して一般 FFI を持たず、v2 で外部言語（C ABI 等）との相互運用を行う FFI 機構を導入する。

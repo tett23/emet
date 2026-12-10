@@ -33,6 +33,9 @@
   末尾に空の括弧 `()`（間の空白と `--` 行コメントを許容）を付けた `import M ()` と `import "<path>" ()` は対象モジュールやファイルの存在、依存循環、および型診断を検査しつつ、公開定義、修飾別名、`std::` 記号、`HostModuleSpec`、および REPL 記号を一切導入せず他モジュールへも推移させない。
   括弧内に識別子や記号を記述する形式（`import M (a)`）、閉じ括弧欠落、ならびに `::{...}` または `::*` との併用は `E01009` で拒否する。
   同一ファイル内で同一対象を同じ形で 2 回以上取り込んだ場合は 2 行目以降に重複取り込み `E03009` を報告し、通常取り込みと空の取り込みを混在させた場合は対象ごとに後出形の先頭行へ矛盾取り込み `E03010` を報告する。
+- **明示取り込み衝突、別モジュール親環境解決、および閉包検査（`closure_only`）**：非修飾名を持ち込む明示取り込み（`import M::*` および `import M::{...}`）について、異なる元モジュール間の同名前空間衝突を `E03011`、同一モジュール内のローカル宣言との衝突を `E03012` で診断し、暗黙 `Prelude`、修飾専用 `import M`、空の取り込み `import M ()`、およびレコードフィールド名は対象外とする（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
+  評価器の `Program::from_modules_and_host` は読み込んだ各モジュール自身の解決済み `ModuleImports` に基づき別モジュール内の関数、クラス既定実装、`instance` メソッド、およびクロージャの親環境を解決する。
+  `EvalConfig::closure_only` が `true` の場合は依存パッケージ配下の `.emet` ファイルを全走査せず、エントリファイル起点の探索閉包へ到達するモジュールのみを読み込みおよび検査の対象とする。
 
 ## 字句、レイアウト、および構文規則
 
@@ -90,6 +93,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 0 引数束縛のうち全等式で未参照のものは情報診断の対象とする。
 - **分岐と網羅性**：`if` と無名ラムダ式を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
 パターン網羅性と到達不能分岐は Maranget のベクトル有用性アルゴリズムで検査し、ガード列の末尾は後続無条件等式がない限り `otherwise` を必須とする。
+取り込んだ外部モジュールの `data` 型およびホストモジュール由来のデータ構成子定義も `PatternCheckContext` 経由で網羅性検査へ登録し、全網羅 `case` に対する誤診を防ぐ（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
 
 ## 型システム
 
@@ -226,6 +230,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **組み込みエンジンとサンドボックス（`EmbedEngine` / `LoadedProgram`）**：`EmbedEngine` は `HostModuleSpec`（不透明型、ホスト関数、カスタムホストエフェクト）および `HostEffectHandler` を登録し、複数モジュールプロジェクトを一度検証およびロードして `LoadedProgram::call_function` を繰り返し実行できる。
   `HostModuleSpec::validate` および `EmbedEngine::try_register_host_module` は、`PROTECTED_HOST_EFFECTS`（11 種の組込保護エフェクト）および `BUILTIN_TEST_EFFECTS`（`Fail`、`Rand`、`Trace`）と重複するホストエフェクト登録や空モジュール名を静的診断（`E04006` または `E03006`）で拒否し、`unregister_host_module`、`clear_host_modules`、および `clear_host_handler` により登録状態を差し替えられる（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   `Value::HostOpaque { type_tag, handle }` はパターン分解を通過しつつホストコールバック間を往復し、`EvalConfig::max_return_spread` は共有展開木のノード数と文字列長の和を `O(limit)` で検査して超過時に `E04107` で停止し、`EvalConfig::allowed_effects` と再入 `step_limit` 継承および `catch_unwind` がホスト境界を保護する。
+  `EvalConfig::allowed_effects` が指定されている場合、`EmbedEngine::load_project`（および `load_memory_project`、`emet_load_memory_project`）は `HostFunctionSpec::required_effect` を型スキームのエフェクト行へ反映したうえで、未使用分岐および高階エフェクト多相呼び出しを含むすべての到達関数についてローカル `handle ... with` で処理されていない許可外具象エフェクトをロード時に `E04010` で拒否し、C ABI の `parse_files_and_config` はエンジン側の `allowed_effects` 設定を保持したまま `"closure_only"` を読み取る（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
   また、`EmbedEngine::emit_mcore_ir` および `LoadedProgram::emit_mcore_ir` / `emit_mcore_ir_v2` は外部プロセスを起動せずインメモリ `Vec<u8>` として `MCOR` v1/v2 を返し、`EmbedEngine::compile_project`、`EmbedEngine::compile_memory_project`、`EmbedEngine::link_and_compile_mcore_binaries`、および `LoadedProgram::compile` は `EmbedCompileOptions`（`target`、`emit`、`ResourceLimits`、`HostDispatchMode`）と `HostModuleSpec`（`opaque_types` と `effects`）を統合して `mimoid` による AOT コンパイル済みバイト列と `AbiManifest`（Wasm 時はカスタムセクション `mimoid.abi.v1`、`Float64` は `"float64"` へ写像）を返す（[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）。
 - **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`（`IdeDocumentSymbol::annotations` 付き）、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、および `code_actions_at` を JSON-RPC なしで公開し、`ExportInfo` に `visibility`、`annotations`（`AnnotationInfo` と `AnnotationArg`）、`params` と `return_type`（`TypeStruct`）、`effects`、`open_row`、および `declaration_line` を保持する（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は依存ゼロの `mimoid` のみ）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_bytes_new`、`emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`（`NULL` で解除）、`emet_engine_register_host_module_cbor`（`EmetHostFnCallback` による呼び戻しおよび `try_register_host_module` 検証付き）、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`、`emet_explain_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
@@ -287,5 +292,6 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
 - [ADR 0033: 汎用宣言注釈構文 `@name(...)`、公開シグネチャ構造、および取り込み一覧の IDE 問い合わせ拡張](adr/0033-declaration-annotations-and-structured-ide-queries.md)（`accepted`）
 - [ADR 0034: C ABI ホストモジュール登録および関数呼び戻し、`$data` 定義モジュール修飾、および `explain` C ABI の導入](adr/0034-c-abi-host-module-data-origin-and-explain.md)（`accepted`）
+- [ADR 0035: 取り込み解決、網羅性検査、および名前衝突診断の修正と閉包検査およびロード時エフェクト検証](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)（`accepted`）
 - [ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備](adr/0036-golem-stdlib-list-and-string-functions.md)（`accepted`）
 - [ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応](adr/0037-wasm32-wasip1-staticlib-support.md)（`accepted`）

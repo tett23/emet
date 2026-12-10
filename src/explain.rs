@@ -474,6 +474,20 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "import package::helper ()",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E03011"),
+        title: "Ambiguous unqualified import collision",
+        cause: "Two or more explicit unqualified imports (`::*` or `::{...}`) introduce the same identifier in the same namespace from different modules",
+        explanation: "Explicit `import M::*` and `import M::{...}` statements must not introduce conflicting unqualified value or type names from different source modules. Use qualified `import M` or narrow `import M::{...}` selections instead.",
+        example: "import package::a::{fa}\nimport package::b::{fb}",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E03012"),
+        title: "Local declaration shadows explicit import",
+        cause: "A top-level declaration defines an identifier in the same namespace as an identifier introduced by an explicit `::*` or `::{...}` import",
+        explanation: "Rename the local top-level declaration or replace the unqualified `::*` / `::{...}` import with a qualified `import M` so the imported identifier is not silently shadowed.",
+        example: "import package::a\n\nf :: Int -> Int\nf x = a.f x + 1",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E04001"),
         title: "Unhandled algebraic effect",
         cause: "Algebraic effect remains unhandled at a closed effect boundary or entry point",
@@ -535,6 +549,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         cause: "Lowercase effect row variable in <...> is written without a leading `|`",
         explanation: "Open effect rows require an explicit leading vertical bar (`<|e>` or `<E1 | e>`) to distinguish row polymorphism from HKT type application `f a`.",
         example: "mapEff :: (a -> <|e> b) -> List a -> <|e> List b",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E04010"),
+        title: "Effect disallowed by allowed_effects policy",
+        cause: "A loaded module declaration or expression (including unreachable branches or effect-polymorphic calls) uses an effect outside `EvalConfig::allowed_effects` without a local `handle`",
+        explanation: "When `EvalConfig::allowed_effects` is configured, every concrete effect in any reachable function signature or expression (unless caught by an enclosing `handle ... with`) must be listed in `allowed_effects` at load time.",
+        example: "Handle user effects locally with `handle expr with { ... }` or allow the host effect in `EvalConfig::allowed_effects`.",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E04100"),

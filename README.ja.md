@@ -36,7 +36,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 - **字下げに依存しない構文と宣言注釈**：オフサイドルールやセミコロンを持たず改行によって宣言、`where` の束縛、および `case` の分岐を区切り、ホスト固有修飾語を予約せずに最上位宣言の前に積載可能な汎用宣言注釈 `@ident` および `@ident(...)` を備える。
 - **静的型検査、Hindley-Milner 型推論、高階カインド、GADTs、および依存精製型**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、全 19 の標準型クラス（`Eq` から `Traversable`）、高階カインド多相（HKT）、および GADTs を採用するとともに、依存型、精製型、および `assume` を最初から導入する。
 - **埋め込み `.emet` 標準ライブラリと固定幅数値演算**：全 55 モジュールの `.emet` 標準ライブラリ実体（`stdlib/`）を `OnceLock` 解析済みキャッシュ付きでバイナリへ埋め込み、外部ファイル非依存の `MemorySourceProvider` 解決、評価器と `mcore-ir` 降下、`Int8`..`Int64` と `Word8`..`Word64` と `Ratio` の固定幅演算、Golem 連携向けの `List` および `String` 関数群（`List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、`String.toNat`）、および `Inline` や `Block` などのホスト固有型を予約しない汎用名前空間を提供する。
-- **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
+- **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、明示的非修飾取り込みの衝突診断（`E03011`, `E03012`）、閉包限定解決 `closure_only`、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。
 - **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印上の明示的エフェクト行（`<|e>` や `<E1 | e>`）で表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
@@ -57,7 +57,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 ## 組み込みライブラリと C ABI
 
-`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
+`emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築できる。
 
 ## 開発

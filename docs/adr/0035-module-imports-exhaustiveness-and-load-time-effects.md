@@ -1,6 +1,6 @@
 # ADR 0035: 取り込み解決、網羅性検査、および名前衝突診断の修正と閉包検査およびロード時エフェクト検証
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

@@ -10,11 +10,12 @@ use std::path::Path;
 
 use crate::diagnostic::ByteRange;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS};
+use crate::embed::HostModuleSpec;
 use crate::module::{ModuleId, PackageOrigin};
 use crate::stdlib::{is_std_module, module_exports, normalize_module_name, prelude_exports};
 use crate::syntax::{
-    CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
-    Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
+    CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportItems, ImportTarget,
+    Module, Pattern, Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
 };
 
 /// Unique identifier for a local lexical binder within a module.
@@ -294,6 +295,25 @@ impl ExportedModuleSymbols {
             }
             _ => {}
         }
+    }
+
+    /// Builds exported symbols for a host-registered module specification (ADR 0035).
+    #[must_use]
+    pub fn from_host_module(spec: &HostModuleSpec) -> Self {
+        let mut out = Self::default();
+        for opaque in &spec.opaque_types {
+            out.types.insert(opaque.name.clone());
+        }
+        for eff in &spec.effects {
+            out.effects.insert(eff.name.clone());
+            for op in &eff.ops {
+                out.effect_ops.insert(op.op.clone());
+            }
+        }
+        for func in &spec.functions {
+            out.values.insert(func.name.clone());
+        }
+        out
     }
 
     /// Builds exported symbols for a built-in `std::*` module path.
@@ -845,13 +865,21 @@ impl ScopeResolver {
         relative_targets: &BTreeMap<String, ModuleId>,
     ) {
         for decl in &module.decls {
-            let Decl::Import { target, empty, .. } = &decl.node else {
+            let Decl::Import {
+                target,
+                items,
+                empty,
+                ..
+            } = &decl.node
+            else {
                 continue;
             };
-            let is_empty = *empty;
+            let is_empty = *empty || matches!(items, ImportItems::Empty);
             let import_index = self.imports.len();
             let named_items = if is_empty {
                 None
+            } else if let ImportItems::Named(names) = items {
+                Some(names.iter().cloned().collect())
             } else {
                 source.and_then(|src| parse_import_named_items(src, decl.span))
             };

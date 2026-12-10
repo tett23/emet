@@ -398,9 +398,6 @@ spin n = spin (n - 1)
 pub callSpinViaHost :: <Setting> Int
 callSpinViaHost = perform Setting.reenterSpin
 
-pub callDeniedFile :: <File> String
-callDeniedFile = perform File.read \"/etc/passwd\"
-
 pub callPanic :: Int -> Int
 callPanic x = Golem.panicBoom x
 "
@@ -429,10 +426,35 @@ callPanic x = Golem.panicBoom x
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-    // Allowed-effect sandbox blocks File.read even though it is a built-in host effect.
-    let denied = prog
-        .call_function("callDeniedFile", vec![])
-        .expect_err("File must be blocked by allowed_effects");
+    // Load-time allowed_effects rejects `<File>` when loading with restricted engine (ADR 0035).
+    let mut denied_files = BTreeMap::new();
+    denied_files.insert(
+        "emet.toml".to_owned(),
+        "[package]\nname = \"golem_host_denied\"\nversion = \"0.1.0\"\n".to_owned(),
+    );
+    denied_files.insert(
+        "src/main.emet".to_owned(),
+        "\
+pub callDeniedFile :: <File> String
+callDeniedFile = perform File.read \"/etc/passwd\"
+"
+        .to_owned(),
+    );
+    let load_denied = engine
+        .load_memory_project(&denied_files)
+        .expect_err("File must be rejected at load time by allowed_effects");
+    assert_eq!(
+        load_denied.resolve()[0].code(),
+        DiagnosticCode::from_static("E04010")
+    );
+
+    // Allowed-effect sandbox also blocks File.read at runtime when loaded without load-time restriction.
+    let denied_prog = EmbedEngine::new()
+        .load_memory_project(&denied_files)
+        .expect("load unrestricted project");
+    let denied = denied_prog
+        .call_function_with_config("callDeniedFile", vec![], engine.eval_config())
+        .expect_err("File must be blocked at runtime by allowed_effects");
     assert_eq!(
         denied.resolve()[0].code(),
         DiagnosticCode::from_static("E04001")
