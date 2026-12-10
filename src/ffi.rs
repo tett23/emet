@@ -267,7 +267,9 @@ pub unsafe extern "C" fn emet_load_memory_project(
             }
         };
 
-        let (files, cfg_override) = match parse_files_and_config(&decoded) {
+        let eng = unsafe { &*engine };
+        let (files, cfg_override) = match parse_files_and_config(&decoded, eng.inner.eval_config())
+        {
             Ok(pair) => pair,
             Err(msg) => {
                 write_err_cbor(out_diag_cbor, &msg, None);
@@ -275,7 +277,6 @@ pub unsafe extern "C" fn emet_load_memory_project(
             }
         };
 
-        let eng = unsafe { &*engine };
         let res = if let Some(cfg) = cfg_override {
             let mut cloned = eng.inner.clone();
             cloned.set_eval_config(cfg);
@@ -780,14 +781,13 @@ fn extract_files_map(val: Option<&JsonValue>) -> Result<BTreeMap<String, String>
 
 fn parse_files_and_config(
     val: &JsonValue,
+    base_config: &EvalConfig,
 ) -> Result<(BTreeMap<String, String>, Option<EvalConfig>), String> {
     if let Some(files_val) = val.get("files")
         && matches!(files_val, JsonValue::Object(_))
     {
         let files = extract_files_map(Some(files_val))?;
-        let cfg = val
-            .get("config")
-            .map(|c| parse_eval_config(c, &EvalConfig::default()));
+        let cfg = val.get("config").map(|c| parse_eval_config(c, base_config));
         return Ok((files, cfg));
     }
     let files = extract_files_map(Some(val))?;
@@ -817,6 +817,9 @@ fn parse_eval_config(val: &JsonValue, base: &EvalConfig) -> EvalConfig {
             }
         }
         cfg.allowed_effects = Some(set);
+    }
+    if let Some(closure_only) = val.get("closure_only").and_then(JsonValue::as_bool) {
+        cfg.closure_only = closure_only;
     }
     cfg
 }
@@ -1743,5 +1746,29 @@ mod tests {
             exports[0].get("ret").and_then(JsonValue::as_str),
             Some("float64")
         );
+    }
+
+    #[test]
+    fn parse_files_and_config_preserves_base_allowed_effects() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("GolemEnv".to_owned());
+        let base = EvalConfig {
+            allowed_effects: Some(allowed.clone()),
+            ..EvalConfig::default()
+        };
+        let payload = JsonValue::Object(vec![
+            (
+                "files".into(),
+                JsonValue::Object(vec![("src/main.emet".into(), JsonValue::String("".into()))]),
+            ),
+            (
+                "config".into(),
+                JsonValue::Object(vec![("closure_only".into(), JsonValue::Bool(true))]),
+            ),
+        ]);
+        let (_files, cfg_opt) = parse_files_and_config(&payload, &base).expect("parse ok");
+        let cfg = cfg_opt.expect("config present");
+        assert!(cfg.closure_only);
+        assert_eq!(cfg.allowed_effects, Some(allowed));
     }
 }

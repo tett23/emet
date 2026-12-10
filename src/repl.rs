@@ -649,6 +649,7 @@ impl ResolvedReplImports {
                 import_all: m.import_all,
                 import_named: m.import_named.clone(),
                 export_unqualified: false,
+                resolved_imports: Vec::new(),
             })
             .collect()
     }

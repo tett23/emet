@@ -51,6 +51,7 @@ pub struct EvalConfig {
     pub seed: u64,
     pub max_return_spread: Option<u64>,
     pub allowed_effects: Option<BTreeSet<String>>,
+    pub closure_only: bool,
 }
 
 impl Default for EvalConfig {
@@ -63,6 +64,7 @@ impl Default for EvalConfig {
             seed: 1,
             max_return_spread: None,
             allowed_effects: None,
+            closure_only: false,
         }
     }
 }
@@ -123,6 +125,13 @@ pub struct ReplEvalResult {
     pub exit_code: Option<i64>,
 }
 
+/// Resolved `import` entry attached to an [`ImportedEvalModule`] (ADR 0035).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEvalImport {
+    pub target_key: String,
+    pub items: crate::syntax::ImportItems,
+}
+
 /// Prepared imported module unit for multi-module evaluation (ADR 0022).
 #[derive(Debug, Clone)]
 pub struct ImportedEvalModule {
@@ -132,6 +141,7 @@ pub struct ImportedEvalModule {
     pub import_all: bool,
     pub import_named: Option<Vec<String>>,
     pub export_unqualified: bool,
+    pub resolved_imports: Vec<ResolvedEvalImport>,
 }
 
 #[derive(Debug, Clone)]
@@ -632,6 +642,8 @@ impl Program {
         }
 
         let mut functions = BTreeMap::new();
+        let mut qualified_functions_by_key: BTreeMap<String, BTreeMap<String, Rc<FnDef>>> =
+            BTreeMap::new();
 
         for imp_mod in imported {
             let is_empty_only = imp_mod.aliases.is_empty()
@@ -658,37 +670,101 @@ impl Program {
                 );
             }
 
-            for decl in &imp_mod.module.decls {
-                match &decl.node {
-                    Decl::Import {
-                        target: ImportTarget::ModulePath(segs),
+            if !imp_mod.resolved_imports.is_empty() {
+                for rimp in &imp_mod.resolved_imports {
+                    bind_resolved_eval_import(
+                        &rimp.target_key,
+                        &rimp.items,
+                        &qualified_functions_by_key,
+                        &qualified_host_functions,
+                        &mut dep_parent_bindings,
+                    );
+                }
+            } else {
+                for decl in &imp_mod.module.decls {
+                    if let Decl::Import {
+                        target,
+                        items,
                         empty: false,
                         ..
-                    } => {
-                        if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
-                            let mod_name = segs[1..].join(".");
-                            for exp in crate::stdlib::module_exports(&mod_name) {
-                                dep_parent_bindings
-                                    .entry(exp.name.to_owned())
-                                    .or_insert_with(|| RuntimeVal::BuiltinFn {
-                                        name: exp.canonical.to_owned(),
-                                        arity: exp.arity,
-                                        args: Vec::new(),
-                                    });
-                            }
-                        } else if let Some(last) = segs.last()
-                            && let Some(prev_fns) = qualified_functions.get(last)
-                        {
-                            for (fname, fdef) in prev_fns {
-                                dep_parent_bindings.entry(fname.clone()).or_insert_with(|| {
-                                    RuntimeVal::PartialFn {
-                                        fn_def: Rc::clone(fdef),
-                                        args: Vec::new(),
+                    } = &decl.node
+                    {
+                        match target {
+                            ImportTarget::RelativePath(rel) => {
+                                let stem = std::path::Path::new(rel)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(rel);
+                                if let Some(prev_fns) = qualified_functions.get(stem) {
+                                    for (fname, fdef) in prev_fns {
+                                        dep_parent_bindings.insert(
+                                            fname.clone(),
+                                            RuntimeVal::PartialFn {
+                                                fn_def: Rc::clone(fdef),
+                                                args: Vec::new(),
+                                            },
+                                        );
                                     }
-                                });
+                                }
+                            }
+                            ImportTarget::ModulePath(segs) => {
+                                if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
+                                    let key = segs.join("::");
+                                    bind_resolved_eval_import(
+                                        &key,
+                                        items,
+                                        &qualified_functions_by_key,
+                                        &qualified_host_functions,
+                                        &mut dep_parent_bindings,
+                                    );
+                                } else {
+                                    let joined = segs.join("::");
+                                    let last = segs.last().map(String::as_str).unwrap_or("");
+                                    if let Some(h_fns) = qualified_host_functions
+                                        .get(&joined)
+                                        .or_else(|| qualified_host_functions.get(last))
+                                    {
+                                        for (fname, binding) in h_fns {
+                                            if import_items_allows(items, fname) {
+                                                dep_parent_bindings.insert(
+                                                    fname.clone(),
+                                                    RuntimeVal::BuiltinFn {
+                                                        name: binding.canonical_key.clone(),
+                                                        arity: binding.arity,
+                                                        args: Vec::new(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    } else if let Some(prev_fns) = qualified_functions
+                                        .get(&joined)
+                                        .or_else(|| qualified_functions.get(last))
+                                    {
+                                        for (fname, fdef) in prev_fns {
+                                            if import_items_allows(items, fname) {
+                                                dep_parent_bindings.insert(
+                                                    fname.clone(),
+                                                    RuntimeVal::PartialFn {
+                                                        fn_def: Rc::clone(fdef),
+                                                        args: Vec::new(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+
+            let dep_map = Rc::new(RefCell::new(BTreeMap::new()));
+            let dep_parent = Env::scope(dep_parent_bindings, None);
+            let dep_env = Env::where_frame(Rc::clone(&dep_map), Some(dep_parent));
+
+            for decl in &imp_mod.module.decls {
+                match &decl.node {
                     Decl::TypeSig { vis, name, ty, .. } => {
                         if *vis != crate::syntax::VisibilitySpec::Private {
                             dep_pub_names.insert(name.clone());
@@ -762,7 +838,7 @@ impl Program {
                                     lazy_params: vec![false; arity],
                                     return_type: None,
                                     equations: eqs,
-                                    captured_env: None,
+                                    captured_env: Some(dep_env.clone()),
                                 })
                             });
                             class_methods.insert(
@@ -797,7 +873,7 @@ impl Program {
                                 lazy_params: vec![false; arity],
                                 return_type: None,
                                 equations: eqs,
-                                captured_env: None,
+                                captured_env: Some(dep_env.clone()),
                             });
                             if let Some(disp) = class_methods.get_mut(&mname) {
                                 disp.instances.insert(head_name.clone(), fn_def);
@@ -824,9 +900,6 @@ impl Program {
                 }
             }
 
-            let dep_map = Rc::new(RefCell::new(BTreeMap::new()));
-            let dep_parent = Env::scope(dep_parent_bindings, None);
-            let dep_env = Env::where_frame(Rc::clone(&dep_map), Some(dep_parent));
             let mut dep_fns: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
             for (name, eqs) in dep_eq_groups {
                 let arity = eqs.first().map_or(0, |e| e.params.len());
@@ -860,6 +933,10 @@ impl Program {
 
             for pub_name in dep_pub_names {
                 if let Some(fn_def) = dep_fns.get(&pub_name) {
+                    qualified_functions_by_key
+                        .entry(imp_mod.module_key.clone())
+                        .or_default()
+                        .insert(pub_name.clone(), Rc::clone(fn_def));
                     for alias in &imp_mod.aliases {
                         qualified_functions
                             .entry(alias.clone())
@@ -1076,6 +1153,69 @@ impl Program {
             }
         }
         Env::scope(bindings, None)
+    }
+}
+
+fn import_items_allows(items: &crate::syntax::ImportItems, name: &str) -> bool {
+    match items {
+        crate::syntax::ImportItems::All => true,
+        crate::syntax::ImportItems::Named(list) => list.iter().any(|n| n == name),
+        crate::syntax::ImportItems::Module | crate::syntax::ImportItems::Empty => false,
+    }
+}
+
+fn bind_resolved_eval_import(
+    target_key: &str,
+    items: &crate::syntax::ImportItems,
+    qualified_functions_by_key: &BTreeMap<String, BTreeMap<String, Rc<FnDef>>>,
+    qualified_host_functions: &BTreeMap<String, BTreeMap<String, HostFnBinding>>,
+    dep_parent_bindings: &mut BTreeMap<String, RuntimeVal>,
+) {
+    if matches!(
+        items,
+        crate::syntax::ImportItems::Module | crate::syntax::ImportItems::Empty
+    ) {
+        return;
+    }
+    if let Some(rest) = target_key.strip_prefix("std::") {
+        let mod_name = rest.replace("::", ".");
+        for exp in crate::stdlib::module_exports(&mod_name) {
+            if import_items_allows(items, exp.name) {
+                dep_parent_bindings.insert(
+                    exp.name.to_owned(),
+                    RuntimeVal::BuiltinFn {
+                        name: exp.canonical.to_owned(),
+                        arity: exp.arity,
+                        args: Vec::new(),
+                    },
+                );
+            }
+        }
+    } else if let Some(h_fns) = qualified_host_functions.get(target_key) {
+        for (fname, binding) in h_fns {
+            if import_items_allows(items, fname) {
+                dep_parent_bindings.insert(
+                    fname.clone(),
+                    RuntimeVal::BuiltinFn {
+                        name: binding.canonical_key.clone(),
+                        arity: binding.arity,
+                        args: Vec::new(),
+                    },
+                );
+            }
+        }
+    } else if let Some(prev_fns) = qualified_functions_by_key.get(target_key) {
+        for (fname, fdef) in prev_fns {
+            if import_items_allows(items, fname) {
+                dep_parent_bindings.insert(
+                    fname.clone(),
+                    RuntimeVal::PartialFn {
+                        fn_def: Rc::clone(fdef),
+                        args: Vec::new(),
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -2293,6 +2433,20 @@ impl<'a> Machine<'a> {
                             tail: true,
                         });
                     }
+                    if let RuntimeVal::BuiltinFn {
+                        name: bname,
+                        arity: 0,
+                        args,
+                    } = &val
+                        && args.is_empty()
+                    {
+                        if let Some(binding) =
+                            self.program.host_functions_by_key.get(bname).cloned()
+                        {
+                            return self.eval_host_fn_control(&binding, Vec::new(), tail);
+                        }
+                        return self.eval_builtin_fn_control(bname, Vec::new(), tail);
+                    }
                     Ok(Control::ApplyVal { val, tail })
                 } else if let Some(fn_def) = self.program.functions.get(&name).cloned() {
                     if fn_def.arity == 0 {
@@ -2722,6 +2876,7 @@ impl<'a> Machine<'a> {
                         .program
                         .qualified_functions
                         .get(&segs[..segs.len() - 1].join("::"))
+                        .or_else(|| self.program.qualified_functions.get(&segs[segs.len() - 2]))
                         .or_else(|| self.program.qualified_functions.get(&segs[0]))
                     && let Some(fn_def) = mod_fns.get(sym).cloned()
                 {
@@ -2732,6 +2887,11 @@ impl<'a> Machine<'a> {
                         .program
                         .qualified_host_functions
                         .get(&segs[..segs.len() - 1].join("::"))
+                        .or_else(|| {
+                            self.program
+                                .qualified_host_functions
+                                .get(&segs[segs.len() - 2])
+                        })
                         .or_else(|| self.program.qualified_host_functions.get(&segs[0]))
                     && let Some(binding) = mod_fns.get(sym).cloned()
                 {
@@ -4247,13 +4407,16 @@ impl<'a> Machine<'a> {
         {
             return Some(Rc::clone(fn_def));
         }
+        if let Some(default_fn) = &disp.default_fn {
+            return Some(Rc::clone(default_fn));
+        }
         if disp.builtin_canonical.is_none()
             && disp.instances.len() == 1
             && let Some(fn_def) = disp.instances.values().next()
         {
             return Some(Rc::clone(fn_def));
         }
-        disp.default_fn.as_ref().map(Rc::clone)
+        None
     }
 
     fn apply_saturated_ctrl(

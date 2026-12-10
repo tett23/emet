@@ -15,7 +15,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
 };
+use crate::embed::HostModuleSpec;
 use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+use crate::scope::ExportedModuleSymbols;
 use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
@@ -26,6 +28,8 @@ const CODE_INVALID_VISIBILITY: DiagnosticCode = DiagnosticCode::from_static("E03
 const CODE_PRIVATE_IN_PUBLIC: DiagnosticCode = DiagnosticCode::from_static("E03008");
 const CODE_DUPLICATE_IMPORT: DiagnosticCode = DiagnosticCode::from_static("E03009");
 const CODE_CONFLICTING_IMPORT: DiagnosticCode = DiagnosticCode::from_static("E03010");
+const CODE_IMPORT_COLLISION: DiagnosticCode = DiagnosticCode::from_static("E03011");
+const CODE_LOCAL_IMPORT_COLLISION: DiagnosticCode = DiagnosticCode::from_static("E03012");
 
 /// Origin package of a module.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -392,6 +396,7 @@ pub struct ModuleUnit {
     pub imports: Vec<ImportDecl>,
     pub decls: Vec<ModuleDecl>,
     pub accesses: Vec<SymbolAccess>,
+    pub(crate) ast: Option<Module>,
 }
 
 /// Directed module dependency graph with deterministic sorted edges.
@@ -721,6 +726,44 @@ pub fn resolve_project_with_provider_overlay_and_host(
     provider: &dyn SourceProvider,
     host_modules: &BTreeSet<String>,
 ) -> ProjectResolution {
+    resolve_project_with_provider_overlay_host_and_opts(
+        start_dir,
+        overlay,
+        provider,
+        host_modules,
+        &[],
+        false,
+    )
+}
+
+/// Resolves an Emet package with full [`HostModuleSpec`] metadata and `closure_only` control (ADR 0035).
+#[must_use]
+pub(crate) fn resolve_project_with_options(
+    start_dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_specs: &[HostModuleSpec],
+    closure_only: bool,
+) -> ProjectResolution {
+    let host_names: BTreeSet<String> = host_specs.iter().map(|h| h.module_name.clone()).collect();
+    resolve_project_with_provider_overlay_host_and_opts(
+        start_dir,
+        overlay,
+        provider,
+        &host_names,
+        host_specs,
+        closure_only,
+    )
+}
+
+fn resolve_project_with_provider_overlay_host_and_opts(
+    start_dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &BTreeSet<String>,
+    host_specs: &[HostModuleSpec],
+    closure_only: bool,
+) -> ProjectResolution {
     let mut res = ProjectResolution::default();
 
     let manifest_root = match find_manifest_root_with_provider(start_dir, provider) {
@@ -741,7 +784,15 @@ pub fn resolve_project_with_provider_overlay_and_host(
     };
     res.manifest = manifest.clone();
 
-    let mut loader = ProjectLoader::new(manifest_root, manifest, overlay, provider, host_modules);
+    let mut loader = ProjectLoader::new(
+        manifest_root,
+        manifest,
+        overlay,
+        provider,
+        host_modules,
+        host_specs,
+        closure_only,
+    );
     loader.resolve(&mut res);
     res
 }
@@ -775,6 +826,8 @@ struct ResolvedCtor {
 struct ProjectLoader<'a> {
     provider: &'a dyn SourceProvider,
     host_modules: &'a BTreeSet<String>,
+    host_specs: BTreeMap<String, &'a HostModuleSpec>,
+    closure_only: bool,
     packages: BTreeMap<PackageOrigin, PackageData>,
     overlay: BTreeMap<PathBuf, String>,
     bag: DiagnosticBag,
@@ -793,6 +846,8 @@ impl<'a> ProjectLoader<'a> {
         raw_overlay: &BTreeMap<PathBuf, String>,
         provider: &'a dyn SourceProvider,
         host_modules: &'a BTreeSet<String>,
+        host_specs_slice: &'a [HostModuleSpec],
+        closure_only: bool,
     ) -> Self {
         let mut packages = BTreeMap::new();
         let mut bag = DiagnosticBag::new();
@@ -831,9 +886,16 @@ impl<'a> ProjectLoader<'a> {
             );
         }
 
+        let host_specs = host_specs_slice
+            .iter()
+            .map(|h| (h.module_name.clone(), h))
+            .collect();
+
         Self {
             provider,
             host_modules,
+            host_specs,
+            closure_only,
             packages,
             overlay,
             bag,
@@ -858,6 +920,7 @@ impl<'a> ProjectLoader<'a> {
         };
         self.check_duplicate_and_conflicting_imports();
         self.resolve_visibilities();
+        self.check_explicit_import_and_local_collisions();
         self.check_cross_module_accesses();
         self.check_private_in_public();
 
@@ -924,6 +987,10 @@ impl<'a> ProjectLoader<'a> {
     }
 
     fn discover_and_parse_packages(&mut self) {
+        if self.closure_only {
+            self.discover_package_modules(&PackageOrigin::Current);
+            return;
+        }
         let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
         for origin in origins {
             self.discover_package_modules(&origin);
@@ -953,6 +1020,10 @@ impl<'a> ProjectLoader<'a> {
 
         let root_id = ModuleId::root(origin.clone());
         self.load_module_file(origin, root_id, &entry_file);
+
+        if self.closure_only {
+            return;
+        }
 
         // Scan submodules inside `src_dir` when `src_dir` is a dedicated source directory
         // (e.g. `src/`) rather than the package root itself.
@@ -1061,11 +1132,40 @@ impl<'a> ProjectLoader<'a> {
             if !processed.insert(mod_id.clone()) {
                 continue;
             }
-            let (imports, accesses) = self
+            let (imports, accesses, decl_type_refs) = self
                 .packages
                 .get(&origin)
                 .and_then(|p| p.modules.get(&mod_id))
-                .map(|u| (u.imports.clone(), u.accesses.clone()))
+                .map(|u| {
+                    let mut trefs: Vec<(ModulePath, Span)> = Vec::new();
+                    for d in &u.decls {
+                        match &d.kind {
+                            DeclKind::Function { type_refs }
+                            | DeclKind::TypeAlias { type_refs } => {
+                                for tr in type_refs {
+                                    if let Some(mp) = &tr.module {
+                                        trefs.push((mp.clone(), tr.span.clone()));
+                                    }
+                                }
+                            }
+                            DeclKind::Data { constructors } => {
+                                for c in constructors {
+                                    for tr in c
+                                        .payload_type_refs
+                                        .iter()
+                                        .chain(c.fields.iter().flat_map(|f| f.type_refs.iter()))
+                                    {
+                                        if let Some(mp) = &tr.module {
+                                            trefs.push((mp.clone(), tr.span.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            DeclKind::Class | DeclKind::Effect => {}
+                        }
+                    }
+                    (u.imports.clone(), u.accesses.clone(), trefs)
+                })
                 .unwrap_or_default();
 
             for (imp_idx, imp) in imports.into_iter().enumerate() {
@@ -1096,17 +1196,30 @@ impl<'a> ProjectLoader<'a> {
                 }
             }
 
-            for access in accesses {
-                if let Some(mod_path) = access.target_module
-                    && matches!(
-                        mod_path.segments.first().map(String::as_str),
-                        Some("package" | "self" | "super" | "std")
-                    )
+            let is_reachable_prefix = |loader: &ProjectLoader<'_>, mp: &ModulePath| -> bool {
+                mp.segments.first().is_some_and(|first| {
+                    matches!(first.as_str(), "package" | "self" | "super" | "std")
+                        || loader
+                            .packages
+                            .get(&origin)
+                            .is_some_and(|p| p.manifest.dependencies.contains_key(first))
+                        || loader.host_modules.contains(&mp.segments.join("::"))
+                })
+            };
+
+            let qualified_candidates: Vec<(ModulePath, Span)> = accesses
+                .into_iter()
+                .filter_map(|a| a.target_module.map(|mp| (mp, a.span)))
+                .chain(decl_type_refs)
+                .collect();
+
+            for (mod_path, access_span) in qualified_candidates {
+                if is_reachable_prefix(self, &mod_path)
                     && let Ok(target_id) =
-                        self.resolve_module_path(&origin, &mod_id, &mod_path, &access.span)
+                        self.resolve_module_path(&origin, &mod_id, &mod_path, &access_span)
                 {
                     self.graph
-                        .add_edge(mod_id.clone(), target_id.clone(), access.span);
+                        .add_edge(mod_id.clone(), target_id.clone(), access_span);
                     if matches!(
                         target_id.package,
                         PackageOrigin::Current | PackageOrigin::Dependency(_)
@@ -1589,6 +1702,110 @@ impl<'a> ProjectLoader<'a> {
                             format!("invalid `pub(in {path})` visibility scope"),
                         ));
                         ResolvedVisibility::Private(owner_mod.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_explicit_import_and_local_collisions(&mut self) {
+        let origins: Vec<PackageOrigin> = self.packages.keys().cloned().collect();
+        for origin in origins {
+            let declared_deps: BTreeSet<String> = self
+                .packages
+                .get(&origin)
+                .map(|p| p.manifest.dependencies.keys().cloned().collect())
+                .unwrap_or_default();
+            let units: Vec<ModuleUnit> = self
+                .packages
+                .get(&origin)
+                .map(|p| p.modules.values().cloned().collect())
+                .unwrap_or_default();
+
+            for unit in units {
+                let mut seen_imported: BTreeMap<(CollisionNs, String), (ModuleId, Span)> =
+                    BTreeMap::new();
+
+                for imp in &unit.imports {
+                    if !matches!(imp.items, ImportItems::All | ImportItems::Named(_)) {
+                        continue;
+                    }
+                    let target_mod = if let Some(resolved) = &imp.resolved_module {
+                        resolved.clone()
+                    } else if imp.relative_path.is_none()
+                        && let Some(resolved) = unit.id.resolve_import_with_host(
+                            &imp.path.segments,
+                            &declared_deps,
+                            self.host_modules,
+                        )
+                    {
+                        resolved
+                    } else {
+                        continue;
+                    };
+
+                    let exported = match target_mod.package {
+                        PackageOrigin::Std => {
+                            ExportedModuleSymbols::from_std_module(&imp.path.segments)
+                                .unwrap_or_default()
+                        }
+                        PackageOrigin::Host => {
+                            let key = target_mod.segments.join("::");
+                            self.host_specs
+                                .get(&key)
+                                .map(|spec| ExportedModuleSymbols::from_host_module(spec))
+                                .unwrap_or_default()
+                        }
+                        PackageOrigin::Current | PackageOrigin::Dependency(_) => {
+                            let target_unit = self
+                                .packages
+                                .get(&target_mod.package)
+                                .and_then(|p| p.modules.get(&target_mod));
+                            match target_unit.and_then(|tu| tu.ast.as_ref()) {
+                                Some(ast) => ExportedModuleSymbols::from_module_for_caller(
+                                    &target_mod,
+                                    &unit.id,
+                                    ast,
+                                    &declared_deps,
+                                ),
+                                None => ExportedModuleSymbols::default(),
+                            }
+                        }
+                    };
+
+                    record_import_symbols_and_check_collisions(
+                        &target_mod,
+                        &imp.items,
+                        &imp.span,
+                        &exported,
+                        &mut seen_imported,
+                        &mut self.bag,
+                    );
+                }
+
+                let local_decls = if let Some(ast) = &unit.ast {
+                    let src = self.sources.get(&unit.file_path).unwrap_or("");
+                    collect_local_top_decls(&unit.file_path, src, ast)
+                } else {
+                    collect_local_top_decls_fallback(&unit.decls)
+                };
+
+                for (ns, name, local_span) in local_decls {
+                    if let Some((imp_mod, imp_span)) = seen_imported.get(&(ns, name.clone())) {
+                        let ns_label = ns.label();
+                        self.bag.push(
+                            Diagnostic::error(
+                                CODE_LOCAL_IMPORT_COLLISION,
+                                local_span,
+                                format!(
+                                    "local {ns_label} declaration `{name}` conflicts with explicit import from `{imp_mod}`"
+                                ),
+                            )
+                            .with_related(RelatedSpan::new(
+                                imp_span.clone(),
+                                format!("`{name}` explicitly imported from `{imp_mod}` here"),
+                            )),
+                        );
                     }
                 }
             }
@@ -2170,7 +2387,8 @@ fn parse_module_unit(
 ) -> ModuleUnit {
     let mut imports = Vec::new();
     let mut syn_bag = DiagnosticBag::new();
-    if let Some(parsed_mod) = parse_module_recover(file_path, source, &mut syn_bag) {
+    let ast = parse_module_recover(file_path, source, &mut syn_bag);
+    if let Some(ref parsed_mod) = ast {
         for diag in syn_bag.resolve() {
             if diag.code().as_str() == "E01009" && diag.message().contains("import") {
                 bag.push(diag);
@@ -2228,6 +2446,240 @@ fn parse_module_unit(
         imports,
         decls,
         accesses,
+        ast,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CollisionNs {
+    Value,
+    Type,
+}
+
+impl CollisionNs {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Value => "value",
+            Self::Type => "type",
+        }
+    }
+}
+
+fn record_import_symbols_and_check_collisions(
+    target_mod: &ModuleId,
+    items: &ImportItems,
+    imp_span: &Span,
+    exported: &ExportedModuleSymbols,
+    seen_imported: &mut BTreeMap<(CollisionNs, String), (ModuleId, Span)>,
+    bag: &mut DiagnosticBag,
+) {
+    let mut introduced: BTreeSet<(CollisionNs, String)> = BTreeSet::new();
+    match items {
+        ImportItems::Module | ImportItems::Empty => return,
+        ImportItems::All => {
+            for name in exported
+                .values
+                .iter()
+                .chain(exported.constructors.iter())
+                .chain(exported.effect_ops.iter())
+            {
+                introduced.insert((CollisionNs::Value, name.clone()));
+            }
+            for name in exported
+                .types
+                .iter()
+                .chain(exported.classes.iter())
+                .chain(exported.effects.iter())
+            {
+                introduced.insert((CollisionNs::Type, name.clone()));
+            }
+        }
+        ImportItems::Named(list) => {
+            for (name, _) in list {
+                if exported.values.contains(name)
+                    || exported.constructors.contains(name)
+                    || exported.effect_ops.contains(name)
+                {
+                    introduced.insert((CollisionNs::Value, name.clone()));
+                }
+                if exported.types.contains(name)
+                    || exported.classes.contains(name)
+                    || exported.effects.contains(name)
+                {
+                    introduced.insert((CollisionNs::Type, name.clone()));
+                }
+            }
+        }
+    }
+
+    for (ns, name) in introduced {
+        if let Some((prev_mod, prev_span)) = seen_imported.get(&(ns, name.clone())) {
+            if prev_mod != target_mod {
+                let ns_label = ns.label();
+                bag.push(
+                    Diagnostic::error(
+                        CODE_IMPORT_COLLISION,
+                        imp_span.clone(),
+                        format!(
+                            "ambiguous {ns_label} import `{name}`: explicitly imported from both `{prev_mod}` and `{target_mod}`"
+                        ),
+                    )
+                    .with_related(RelatedSpan::new(
+                        prev_span.clone(),
+                        format!("previous explicit import of `{name}` from `{prev_mod}`"),
+                    )),
+                );
+            }
+        } else {
+            seen_imported.insert((ns, name), (target_mod.clone(), imp_span.clone()));
+        }
+    }
+}
+
+fn collect_local_top_decls(
+    file: &str,
+    source: &str,
+    module: &Module,
+) -> Vec<(CollisionNs, String, Span)> {
+    let mut seen: BTreeSet<(CollisionNs, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_unique = |ns: CollisionNs, name: &str, range: ByteRange| {
+        if seen.insert((ns, name.to_owned())) {
+            let sp = if source.is_empty() {
+                Span::new(file, 1, 1, range)
+            } else {
+                Span::from_source(file, source, range.start, range.end)
+            };
+            out.push((ns, name.to_owned(), sp));
+        }
+    };
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::TypeSig { name, .. } => push_unique(CollisionNs::Value, name, decl.span),
+            Decl::FunEq(eq) => push_unique(CollisionNs::Value, &eq.name, decl.span),
+            Decl::Data { name, ctors, .. } => {
+                push_unique(CollisionNs::Type, name, decl.span);
+                for ctor in ctors {
+                    push_unique(CollisionNs::Value, &ctor.node.name, ctor.span);
+                }
+            }
+            Decl::TypeAlias { name, .. } => push_unique(CollisionNs::Type, name, decl.span),
+            Decl::Class { name, methods, .. } => {
+                push_unique(CollisionNs::Type, name, decl.span);
+                for m in methods {
+                    push_unique(CollisionNs::Value, &m.node.name, m.span);
+                }
+            }
+            Decl::Effect { name, ops, .. } => {
+                push_unique(CollisionNs::Type, name, decl.span);
+                for op in ops {
+                    push_unique(CollisionNs::Value, &op.node.name, op.span);
+                }
+            }
+            Decl::Import { .. } | Decl::Instance { .. } | Decl::Default { .. } => {}
+        }
+    }
+    out
+}
+
+fn collect_local_top_decls_fallback(decls: &[ModuleDecl]) -> Vec<(CollisionNs, String, Span)> {
+    let mut seen: BTreeSet<(CollisionNs, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_unique = |ns: CollisionNs, name: &str, span: &Span| {
+        if seen.insert((ns, name.to_owned())) {
+            out.push((ns, name.to_owned(), span.clone()));
+        }
+    };
+    for decl in decls {
+        match &decl.kind {
+            DeclKind::Function { .. } => push_unique(CollisionNs::Value, &decl.name, &decl.span),
+            DeclKind::TypeAlias { .. } | DeclKind::Class | DeclKind::Effect => {
+                push_unique(CollisionNs::Type, &decl.name, &decl.span);
+            }
+            DeclKind::Data { constructors } => {
+                push_unique(CollisionNs::Type, &decl.name, &decl.span);
+                for c in constructors {
+                    push_unique(CollisionNs::Value, &c.name, &c.span);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks standalone single-file explicit `std::*` import collisions (`E03011` and `E03012`).
+pub(crate) fn check_standalone_explicit_import_collisions(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+) {
+    let mut seen_imported: BTreeMap<(CollisionNs, String), (ModuleId, Span)> = BTreeMap::new();
+    for decl in &module.decls {
+        let Decl::Import {
+            target: ImportTarget::ModulePath(segs),
+            items,
+            empty,
+            ..
+        } = &decl.node
+        else {
+            continue;
+        };
+        if *empty || !segs.first().is_some_and(|s| s == "std") {
+            continue;
+        }
+        let mod_items = match items {
+            crate::syntax::ImportItems::Module => continue,
+            crate::syntax::ImportItems::Empty => continue,
+            crate::syntax::ImportItems::All => ImportItems::All,
+            crate::syntax::ImportItems::Named(names) => ImportItems::Named(
+                names
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.clone(),
+                            Span::from_source(file, source, decl.span.start, decl.span.end),
+                        )
+                    })
+                    .collect(),
+            ),
+        };
+        let Some(exported) = ExportedModuleSymbols::from_std_module(segs) else {
+            continue;
+        };
+        let target_mod = ModuleId::new(PackageOrigin::Std, segs[1..].to_vec());
+        let imp_span = Span::from_source(file, source, decl.span.start, decl.span.end);
+        record_import_symbols_and_check_collisions(
+            &target_mod,
+            &mod_items,
+            &imp_span,
+            &exported,
+            &mut seen_imported,
+            bag,
+        );
+    }
+
+    if seen_imported.is_empty() {
+        return;
+    }
+
+    for (ns, name, local_span) in collect_local_top_decls(file, source, module) {
+        if let Some((imp_mod, imp_span)) = seen_imported.get(&(ns, name.clone())) {
+            let ns_label = ns.label();
+            bag.push(
+                Diagnostic::error(
+                    CODE_LOCAL_IMPORT_COLLISION,
+                    local_span,
+                    format!(
+                        "local {ns_label} declaration `{name}` conflicts with explicit import from `{imp_mod}`"
+                    ),
+                )
+                .with_related(RelatedSpan::new(
+                    imp_span.clone(),
+                    format!("`{name}` explicitly imported from `{imp_mod}` here"),
+                )),
+            );
+        }
     }
 }
 

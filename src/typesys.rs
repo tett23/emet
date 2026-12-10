@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
-use crate::module::{
-    ImportItems, ModuleId, ProjectResolution, resolve_project_with_provider_overlay_and_host,
-};
+use crate::module::{ImportItems, ModuleId, ProjectResolution, resolve_project_with_options};
 use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
-use crate::pattern::{PatternCheckContext, check_all_patterns_with_context};
+use crate::pattern::{
+    ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
+};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr,
     Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
@@ -1251,7 +1251,10 @@ impl TypeEnv {
 
         let mut mod_sigs = BTreeMap::new();
         for func in &spec.functions {
-            let scheme = stdlib_scheme(&func.signature, self);
+            let mut scheme = stdlib_scheme(&func.signature, self);
+            if let Some(req_eff) = &func.required_effect {
+                scheme.ty = attach_required_effect(scheme.ty, func.arity, req_eff);
+            }
             mod_sigs.insert(func.name.clone(), scheme.clone());
             let expose_unqualified = match items {
                 ImportItems::Module | ImportItems::Empty => false,
@@ -3203,6 +3206,9 @@ struct TypeEngine<'a> {
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
     recorded_local_tys: Vec<(ByteRange, String, Ty)>,
     resume_ty: Option<Ty>,
+    locally_handled_effects: BTreeSet<String>,
+    effect_sites: Vec<(ByteRange, EffRow, BTreeSet<String>)>,
+    all_handled_effects: BTreeSet<String>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -3221,7 +3227,15 @@ impl<'a> TypeEngine<'a> {
             case_scrutinees: BTreeMap::new(),
             recorded_local_tys: Vec::new(),
             resume_ty: None,
+            locally_handled_effects: BTreeSet::new(),
+            effect_sites: Vec::new(),
+            all_handled_effects: BTreeSet::new(),
         }
+    }
+
+    fn record_effect_site(&mut self, span: ByteRange, row: &EffRow) {
+        self.effect_sites
+            .push((span, row.clone(), self.locally_handled_effects.clone()));
     }
 
     fn fresh_meta(&mut self) -> Ty {
@@ -4252,6 +4266,7 @@ impl<'a> TypeEngine<'a> {
                 if let Some(scheme) = scope.get(name) {
                     let inst = self.instantiate_scheme(scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
+                        self.record_effect_site(span, &eff);
                         if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
@@ -4274,6 +4289,7 @@ impl<'a> TypeEngine<'a> {
                     let scheme = stdlib_scheme(spec.signature, self.env);
                     let inst = self.instantiate_scheme(&scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
+                        self.record_effect_site(span, &eff);
                         if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
@@ -4293,6 +4309,7 @@ impl<'a> TypeEngine<'a> {
                 {
                     let inst = self.instantiate_scheme(scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
+                        self.record_effect_site(span, &eff);
                         if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
@@ -4463,6 +4480,7 @@ impl<'a> TypeEngine<'a> {
                         if let Some(scheme) = mod_map.get(field) {
                             let inst = self.instantiate_scheme(scheme, span);
                             if let Ty::Eff(eff, inner) = inst {
+                                self.record_effect_site(span, &eff);
                                 if let Err(err) =
                                     self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
                                 {
@@ -4604,6 +4622,7 @@ impl<'a> TypeEngine<'a> {
                             refs,
                             ambient,
                         );
+                        self.record_effect_site(span, effect);
                         if let Err(err) =
                             self.unify_row_sub(effect, ambient, assumptions, local_eqs)
                         {
@@ -4642,6 +4661,7 @@ impl<'a> TypeEngine<'a> {
                         {
                             self.emit_type_err(fun_e.span, err);
                         }
+                        self.record_effect_site(span, &eff_meta);
                         if let Err(err) =
                             self.unify_row_sub(&eff_meta, ambient, assumptions, local_eqs)
                         {
@@ -4984,6 +5004,7 @@ impl<'a> TypeEngine<'a> {
             effects: vec![eff_ty],
             tail: RowTail::Closed,
         };
+        self.record_effect_site(span, &needed);
         if let Err(err) = self.unify_row_sub(&needed, ambient, assumptions, local_eqs) {
             self.emit_type_err(span, err);
         }
@@ -5054,6 +5075,16 @@ impl<'a> TypeEngine<'a> {
             tail: resolved_ambient.tail.clone(),
         };
 
+        let saved_handled = self.locally_handled_effects.clone();
+        for eff_name in handled_params.keys() {
+            if !is_protected_host_effect(eff_name)
+                && !self.env.effects.get(eff_name).is_some_and(|e| e.is_host)
+            {
+                self.locally_handled_effects.insert(eff_name.clone());
+                self.all_handled_effects.insert(eff_name.clone());
+            }
+        }
+
         let body_ty = self.infer_expr(
             &body.node,
             body.span,
@@ -5063,6 +5094,7 @@ impl<'a> TypeEngine<'a> {
             refs,
             &inner_ambient,
         );
+        self.locally_handled_effects = saved_handled;
 
         let result_ty = expected.cloned().unwrap_or_else(|| self.fresh_meta());
         let saved_resume = self.resume_ty.take();
@@ -6380,6 +6412,7 @@ pub fn check_repl_decls(
     let ctx = PatternCheckContext {
         case_scrutinee_types: artifacts.case_scrutinee_types,
         fn_param_refinements: artifacts.fn_param_refinements,
+        external_data: build_external_data_specs(&env, module),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
 }
@@ -6407,6 +6440,7 @@ pub fn check_repl_expr(
     let ctx = PatternCheckContext {
         case_scrutinee_types: artifacts.case_scrutinee_types,
         fn_param_refinements: artifacts.fn_param_refinements,
+        external_data: build_external_data_specs(&env, module),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
     artifacts.repl_expr_type
@@ -6461,6 +6495,7 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
         let ctx = PatternCheckContext {
             case_scrutinee_types: artifacts.case_scrutinee_types,
             fn_param_refinements: artifacts.fn_param_refinements,
+            external_data: build_external_data_specs(&dep_env, imp.module),
         };
         check_all_patterns_with_context(imp.file, imp.source, imp.module, &ctx, bag);
         mod_envs.insert(imp.module_key.to_owned(), (dep_env, imp.module));
@@ -6552,6 +6587,7 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
 /// Runs full ADR 0001 + ADR 0003 static checking on a single module.
 pub fn check_module_full(file: &str, source: &str, module: &Module, bag: &mut DiagnosticBag) {
     crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
+    crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
     let _ = check_module_with_artifacts(file, source, module, bag);
 }
 
@@ -6568,6 +6604,7 @@ pub fn check_module_with_artifacts(
     let ctx = PatternCheckContext {
         case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
         fn_param_refinements: artifacts.fn_param_refinements.clone(),
+        external_data: build_external_data_specs(&env, module),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
     artifacts
@@ -6611,12 +6648,32 @@ pub(crate) fn check_project_modules_with_provider_overlay_and_host(
     provider: &dyn SourceProvider,
     host_modules: &[HostModuleSpec],
 ) -> ProjectCheckOutput {
+    check_project_modules_with_provider_overlay_host_and_options(
+        dir,
+        overlay,
+        provider,
+        host_modules,
+        false,
+        None,
+    )
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project with `closure_only` and
+/// load-time `allowed_effects` enforcement (ADR 0035).
+pub(crate) fn check_project_modules_with_provider_overlay_host_and_options(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+    closure_only: bool,
+    allowed_effects: Option<&BTreeSet<String>>,
+) -> ProjectCheckOutput {
     let host_names: BTreeSet<String> = host_modules.iter().map(|h| h.module_name.clone()).collect();
     let host_by_name: BTreeMap<&str, &HostModuleSpec> = host_modules
         .iter()
         .map(|h| (h.module_name.as_str(), h))
         .collect();
-    let res = resolve_project_with_provider_overlay_and_host(dir, overlay, provider, &host_names);
+    let res = resolve_project_with_options(dir, overlay, provider, host_modules, closure_only);
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
     let mut artifacts_map: BTreeMap<ModuleId, TypeCheckArtifacts> = BTreeMap::new();
@@ -6692,10 +6749,19 @@ pub(crate) fn check_project_modules_with_provider_overlay_and_host(
                 }
             }
         }
-        let artifacts = check_module_with_env(file_label, src, module, &mut env, &mut bag);
+        let artifacts = check_module_with_env_repl_and_allowed(
+            file_label,
+            src,
+            module,
+            &mut env,
+            &mut bag,
+            None,
+            allowed_effects,
+        );
         let ctx = PatternCheckContext {
             case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
             fn_param_refinements: artifacts.fn_param_refinements.clone(),
+            external_data: build_external_data_specs(&env, module),
         };
         check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag);
         artifacts_map.insert(mod_id.clone(), artifacts);
@@ -6735,6 +6801,18 @@ fn check_module_with_env_repl(
     env: &mut TypeEnv,
     bag: &mut DiagnosticBag,
     repl_expr: Option<(&str, &[String])>,
+) -> TypeCheckArtifacts {
+    check_module_with_env_repl_and_allowed(file, source, module, env, bag, repl_expr, None)
+}
+
+fn check_module_with_env_repl_and_allowed(
+    file: &str,
+    source: &str,
+    module: &Module,
+    env: &mut TypeEnv,
+    bag: &mut DiagnosticBag,
+    repl_expr: Option<(&str, &[String])>,
+    allowed_effects: Option<&BTreeSet<String>>,
 ) -> TypeCheckArtifacts {
     let mut kc = KindChecker::new();
     let mut defined_types_here = BTreeSet::new();
@@ -7472,7 +7550,20 @@ fn check_module_with_env_repl(
                     constraints: inst_constraints.clone(),
                     ty: subst_ty(mty, &param_map),
                 };
-                let fun_out = check_fun_group(file, source, &group, Some(&inst_scheme), env, bag);
+                if let Some(allowed) = allowed_effects {
+                    let sp = group[0].1;
+                    check_ty_allowed_effects(file, source, sp, &inst_scheme.ty, allowed, bag);
+                }
+                let fun_out = check_fun_group_with_ambient_and_allowed(
+                    file,
+                    source,
+                    &group,
+                    Some(&inst_scheme),
+                    env,
+                    bag,
+                    None,
+                    allowed_effects,
+                );
                 all_case_scrutinees.extend(fun_out.case_scrutinees);
                 local_types.extend(fun_out.local_types);
             }
@@ -7574,7 +7665,7 @@ fn check_module_with_env_repl(
                     None
                 };
 
-                let fun_out = check_fun_group_with_ambient(
+                let fun_out = check_fun_group_with_ambient_and_allowed(
                     file,
                     source,
                     &group,
@@ -7582,6 +7673,7 @@ fn check_module_with_env_repl(
                     env,
                     bag,
                     ambient_override,
+                    allowed_effects,
                 );
                 if is_repl_wrapper {
                     repl_expr_type = fun_out.inferred_ret;
@@ -7639,6 +7731,24 @@ fn check_module_with_env_repl(
         }
     }
 
+    // 9. Enforce load-time `allowed_effects` across all declarations in the module (ADR 0035 P9)
+    if let Some(allowed) = allowed_effects {
+        for (name, (_, sig_span)) in &top_sig_exprs {
+            if let Some(sc) = env.top_sigs.get(name) {
+                check_ty_allowed_effects(file, source, *sig_span, &sc.ty, allowed, bag);
+            }
+        }
+        for decl in &module.decls {
+            if let Decl::Class { methods, .. } = &decl.node {
+                for m in methods {
+                    if let Some(sc) = env.top_sigs.get(&m.node.name) {
+                        check_ty_allowed_effects(file, source, m.span, &sc.ty, allowed, bag);
+                    }
+                }
+            }
+        }
+    }
+
     TypeCheckArtifacts {
         case_scrutinee_types: all_case_scrutinees,
         fn_param_refinements,
@@ -7679,18 +7789,8 @@ fn normalize_display_ty(engine: &TypeEngine<'_>, ty: &Ty) -> Ty {
     replace_metas_with_vars_and_rows(&resolved, &map, &row_map)
 }
 
-fn check_fun_group(
-    file: &str,
-    source: &str,
-    group: &[(&FunEq, ByteRange)],
-    sig: Option<&Scheme>,
-    env: &TypeEnv,
-    bag: &mut DiagnosticBag,
-) -> FunGroupCheckOutput {
-    check_fun_group_with_ambient(file, source, group, sig, env, bag, None)
-}
-
-fn check_fun_group_with_ambient(
+#[allow(clippy::too_many_arguments)]
+fn check_fun_group_with_ambient_and_allowed(
     file: &str,
     source: &str,
     group: &[(&FunEq, ByteRange)],
@@ -7698,6 +7798,7 @@ fn check_fun_group_with_ambient(
     env: &TypeEnv,
     bag: &mut DiagnosticBag,
     ambient_override: Option<EffRow>,
+    allowed_effects: Option<&BTreeSet<String>>,
 ) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
     let mut base_scope = ScopeEnv::new(&env.builtin_sigs, &env.top_sigs);
@@ -7995,6 +8096,46 @@ fn check_fun_group_with_ambient(
     engine.resolve_pending_indices();
     engine.resolve_class_constraints(&assumed_classes);
 
+    if let Some(allowed) = allowed_effects {
+        let mut emitted: BTreeSet<(usize, usize, String)> = BTreeSet::new();
+        for (site_span, row, locally_handled) in &engine.effect_sites {
+            let resolved_row = engine.resolve_row(row);
+            for eff_ty in &resolved_row.effects {
+                if let Some(eff_name) = head_con_name(eff_ty)
+                    && !allowed.contains(&eff_name)
+                    && !locally_handled.contains(&eff_name)
+                    && emitted.insert((site_span.start, site_span.end, eff_name.clone()))
+                {
+                    engine.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04010"),
+                        span_for(file, source, *site_span),
+                        format!("effect `{eff_name}` is not permitted by `allowed_effects` policy"),
+                    ));
+                }
+            }
+        }
+        if sig.is_none()
+            && let Some(ref raw_fn) = inferred_top_fn_ty
+        {
+            let resolved_fn = engine.resolve(raw_fn);
+            let fallback_span = group.first().map_or(ByteRange::new(0, 0), |(_, s)| *s);
+            let mut found = BTreeSet::new();
+            collect_concrete_effects_in_ty(&resolved_fn, &mut found);
+            for eff_name in found {
+                if !allowed.contains(&eff_name)
+                    && !engine.all_handled_effects.contains(&eff_name)
+                    && emitted.insert((fallback_span.start, fallback_span.end, eff_name.clone()))
+                {
+                    engine.bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04010"),
+                        span_for(file, source, fallback_span),
+                        format!("effect `{eff_name}` is not permitted by `allowed_effects` policy"),
+                    ));
+                }
+            }
+        }
+    }
+
     let recorded = std::mem::take(&mut engine.recorded_local_tys);
     let mut local_types = BTreeMap::new();
     for (span, name, raw_ty) in recorded {
@@ -8052,6 +8193,186 @@ fn extract_field_chain_ty<'a>(
     } else {
         None
     }
+}
+
+fn attach_required_effect(ty: Ty, arity: usize, req_eff: &str) -> Ty {
+    fn add_eff_to_row(mut row: EffRow, req_eff: &str) -> EffRow {
+        let already = row
+            .effects
+            .iter()
+            .any(|e| head_con_name(e).as_deref() == Some(req_eff));
+        if !already {
+            row.effects.push(Ty::Con(req_eff.to_owned()));
+        }
+        row
+    }
+
+    fn walk_arrow(ty: Ty, remaining: usize, req_eff: &str) -> Ty {
+        match ty {
+            Ty::Fun {
+                param_name,
+                param,
+                effect,
+                ret,
+            } => {
+                if remaining <= 1 || !matches!(ret.as_ref(), Ty::Fun { .. }) {
+                    Ty::Fun {
+                        param_name,
+                        param,
+                        effect: add_eff_to_row(effect, req_eff),
+                        ret,
+                    }
+                } else {
+                    Ty::Fun {
+                        param_name,
+                        param,
+                        effect,
+                        ret: Box::new(walk_arrow(*ret, remaining - 1, req_eff)),
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    if arity == 0 {
+        match ty {
+            Ty::Eff(row, inner) => Ty::Eff(add_eff_to_row(row, req_eff), inner),
+            other => Ty::Eff(
+                EffRow {
+                    effects: vec![Ty::Con(req_eff.to_owned())],
+                    tail: RowTail::Closed,
+                },
+                Box::new(other),
+            ),
+        }
+    } else {
+        walk_arrow(ty, arity, req_eff)
+    }
+}
+
+fn collect_concrete_effects_in_ty(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => collect_concrete_effects_in_ty(a, out),
+        Ty::Tuple(xs) => {
+            for x in xs {
+                collect_concrete_effects_in_ty(x, out);
+            }
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            collect_concrete_effects_in_ty(param, out);
+            for e in &effect.effects {
+                if let Some(name) = head_con_name(e) {
+                    out.insert(name);
+                }
+            }
+            collect_concrete_effects_in_ty(ret, out);
+        }
+        Ty::Eff(row, inner) => {
+            for e in &row.effects {
+                if let Some(name) = head_con_name(e) {
+                    out.insert(name);
+                }
+            }
+            collect_concrete_effects_in_ty(inner, out);
+        }
+        Ty::App(f, a) => {
+            collect_concrete_effects_in_ty(f, out);
+            collect_concrete_effects_in_ty(a, out);
+        }
+        Ty::Refined { base, .. } => collect_concrete_effects_in_ty(base, out),
+        _ => {}
+    }
+}
+
+fn check_ty_allowed_effects(
+    file: &str,
+    source: &str,
+    span: ByteRange,
+    ty: &Ty,
+    allowed: &BTreeSet<String>,
+    bag: &mut DiagnosticBag,
+) {
+    let mut found = BTreeSet::new();
+    collect_concrete_effects_in_ty(ty, &mut found);
+    for eff_name in found {
+        if !allowed.contains(&eff_name) {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E04010"),
+                span_for(file, source, span),
+                format!("effect `{eff_name}` is not permitted by `allowed_effects` policy"),
+            ));
+        }
+    }
+}
+
+fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalDataSpec> {
+    let mut local_data: BTreeSet<String> = BTreeSet::new();
+    for decl in &module.decls {
+        if let Decl::Data { name, .. } = &decl.node {
+            local_data.insert(name.clone());
+        }
+    }
+    let builtin_registered = [
+        "Unit", "Bool", "Maybe", "List", "Nat", "Int", "Rat", "Char", "String", "Symbol",
+    ];
+    let mut grouped: BTreeMap<String, Vec<ExternalCtorSpec>> = BTreeMap::new();
+    let mut gadt_flags: BTreeMap<String, bool> = BTreeMap::new();
+
+    for (cname, cdef) in &env.ctors {
+        if local_data.contains(&cdef.type_name)
+            || builtin_registered.contains(&cdef.type_name.as_str())
+        {
+            continue;
+        }
+        let arg_types: Vec<TypeExpr> = cdef
+            .field_types
+            .iter()
+            .map(|t| ty_to_type_expr(t).unwrap_or_else(|| TypeExpr::Var("_".to_owned())))
+            .collect();
+        let ret_type = ty_to_type_expr(&cdef.ret_type);
+        let dinfo_opt = env.types.get(&cdef.type_name);
+        let is_non_trivial_ret = if let Some(dinfo) = dinfo_opt {
+            let mut expected_ret = Ty::Con(cdef.type_name.clone());
+            for (pn, _) in &dinfo.params {
+                expected_ret = Ty::App(Box::new(expected_ret), Box::new(Ty::Var(pn.clone())));
+            }
+            cdef.ret_type != expected_ret || !dinfo.nonneg_indices.is_empty()
+        } else {
+            false
+        };
+        if is_non_trivial_ret {
+            gadt_flags.insert(cdef.type_name.clone(), true);
+        }
+        grouped
+            .entry(cdef.type_name.clone())
+            .or_default()
+            .push(ExternalCtorSpec {
+                name: cname.clone(),
+                field_names: cdef.field_names.clone(),
+                arg_types,
+                ret_type,
+            });
+    }
+
+    grouped
+        .into_iter()
+        .map(|(type_name, ctors)| {
+            let dinfo = env.types.get(&type_name);
+            let type_param_count = dinfo.map_or(0, |d| d.params.len());
+            let nonneg_indices = dinfo.map(|d| d.nonneg_indices.clone()).unwrap_or_default();
+            let is_gadt = gadt_flags.get(&type_name).copied().unwrap_or(false);
+            ExternalDataSpec {
+                type_name,
+                type_param_count,
+                ctors,
+                nonneg_indices,
+                is_gadt,
+            }
+        })
+        .collect()
 }
 
 fn build_arrow_kind(params: &[(String, Kind)]) -> Kind {

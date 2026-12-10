@@ -12,8 +12,8 @@ use crate::compiler::{
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{
-    EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule, Value,
-    eval_modules_with_host,
+    EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule, ResolvedEvalImport,
+    Value, eval_modules_with_host,
 };
 use crate::fmt::format_source;
 use crate::json::JsonValue;
@@ -22,10 +22,13 @@ use crate::lsp::LspServer;
 use crate::manifest::EmetManifest;
 use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
 use crate::numeric::{BigInt, BigNat, BigRat};
-use crate::syntax::{Annotation, Decl, Module, TypeExpr, VisibilitySpec, parse_module_recover};
+use crate::syntax::{
+    Annotation, Decl, ImportItems as SyntaxImportItems, Module, TypeExpr, VisibilitySpec,
+    parse_module_recover,
+};
 use crate::typesys::{
     EffRow, RowTail, Ty, TypeCheckArtifacts, check_project_modules_with_provider_overlay_and_host,
-    format_scheme_for_hover,
+    check_project_modules_with_provider_overlay_host_and_options, format_scheme_for_hover,
 };
 
 pub use crate::syntax::{AnnotationArg, AnnotationValue};
@@ -334,11 +337,13 @@ impl EmbedEngine {
         root_dir: &Path,
         provider: &dyn SourceProvider,
     ) -> Result<LoadedProgram, DiagnosticBag> {
-        let checked = check_project_modules_with_provider_overlay_and_host(
+        let checked = check_project_modules_with_provider_overlay_host_and_options(
             root_dir,
             &BTreeMap::new(),
             provider,
             &self.host_modules,
+            self.eval_config.closure_only,
+            self.eval_config.allowed_effects.as_ref(),
         );
         if checked.bag.has_errors(false) || checked.resolution.topological_order.is_none() {
             return Err(checked.bag);
@@ -392,13 +397,15 @@ impl EmbedEngine {
             }
         }
 
-        // Compute modules reachable from `entry_id` through non-empty imports only,
-        // ensuring empty imports (`import M ()`) neither expose symbols nor leak transitively.
+        // Compute modules reachable from `entry_id` through non-empty imports or qualified
+        // accesses only, ensuring empty imports (`import M ()`) neither expose symbols nor leak transitively.
         let mut reachable_non_empty: BTreeSet<ModuleId> = BTreeSet::new();
         let mut active_host_names: BTreeSet<String> = BTreeSet::new();
         let mut seen_empty_host_names: BTreeSet<String> = BTreeSet::new();
         let mut work: Vec<ModuleId> = vec![entry_id.clone()];
         while let Some(cur) = work.pop() {
+            let mut empty_targets: BTreeSet<ModuleId> = BTreeSet::new();
+            let mut non_empty_targets: BTreeSet<ModuleId> = BTreeSet::new();
             if let Some(imports) = res.module_imports.get(&cur) {
                 for imp in imports {
                     if let Some(target_id) = res.resolve_import_target(&cur, imp, &host_names) {
@@ -406,14 +413,28 @@ impl EmbedEngine {
                             if target_id.package == PackageOrigin::Host {
                                 seen_empty_host_names.insert(target_id.segments.join("::"));
                             }
+                            empty_targets.insert(target_id);
                             continue;
                         }
+                        non_empty_targets.insert(target_id.clone());
                         if target_id.package == PackageOrigin::Host {
                             active_host_names.insert(target_id.segments.join("::"));
                         } else if reachable_non_empty.insert(target_id.clone()) {
                             work.push(target_id);
                         }
                     }
+                }
+            }
+            for dep_id in res.graph.dependencies_of(&cur) {
+                if empty_targets.contains(dep_id) && !non_empty_targets.contains(dep_id) {
+                    continue;
+                }
+                if dep_id.package == PackageOrigin::Host {
+                    active_host_names.insert(dep_id.segments.join("::"));
+                } else if !matches!(dep_id.package, PackageOrigin::Std)
+                    && reachable_non_empty.insert(dep_id.clone())
+                {
+                    work.push(dep_id.clone());
                 }
             }
         }
@@ -442,6 +463,28 @@ impl EmbedEngine {
             }
             aliases.sort();
             aliases.dedup();
+            let mut resolved_imports = Vec::new();
+            if let Some(imports) = res.module_imports.get(mod_id) {
+                for imp in imports {
+                    if matches!(imp.items, ImportItems::Empty) {
+                        continue;
+                    }
+                    if let Some(target_id) = res.resolve_import_target(mod_id, imp, &host_names) {
+                        let syn_items = match &imp.items {
+                            ImportItems::Module => SyntaxImportItems::Module,
+                            ImportItems::All => SyntaxImportItems::All,
+                            ImportItems::Named(list) => SyntaxImportItems::Named(
+                                list.iter().map(|(n, _)| n.clone()).collect(),
+                            ),
+                            ImportItems::Empty => SyntaxImportItems::Empty,
+                        };
+                        resolved_imports.push(ResolvedEvalImport {
+                            target_key: target_id.to_string(),
+                            items: syn_items,
+                        });
+                    }
+                }
+            }
             imported.push(ImportedEvalModule {
                 module_key: mod_id.to_string(),
                 aliases,
@@ -449,6 +492,7 @@ impl EmbedEngine {
                 import_all: entry_import_all.contains(mod_id),
                 import_named: entry_import_named.get(mod_id).cloned(),
                 export_unqualified: false,
+                resolved_imports,
             });
         }
 

@@ -11,11 +11,31 @@ use crate::syntax::{
 };
 use crate::typesys::{Pred, infer_data_nonneg_indices, is_gadt_ctor_reachable};
 
-/// Additional type-checker context passed into pattern exhaustiveness checking (ADR 0003).
+/// Constructor specification for an external (imported/host) `data` type (ADR 0035).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCtorSpec {
+    pub name: String,
+    pub field_names: Option<Vec<String>>,
+    pub arg_types: Vec<TypeExpr>,
+    pub ret_type: Option<TypeExpr>,
+}
+
+/// External (imported/host) `data` type definition passed into pattern checking (ADR 0035).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDataSpec {
+    pub type_name: String,
+    pub type_param_count: usize,
+    pub ctors: Vec<ExternalCtorSpec>,
+    pub nonneg_indices: BTreeSet<usize>,
+    pub is_gadt: bool,
+}
+
+/// Additional type-checker context passed into pattern exhaustiveness checking (ADR 0003, ADR 0035).
 #[derive(Debug, Clone, Default)]
 pub struct PatternCheckContext {
     pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
     pub fn_param_refinements: BTreeMap<String, Vec<Pred>>,
+    pub external_data: Vec<ExternalDataSpec>,
 }
 
 /// Constructor signature for a type in Maranget's algorithm.
@@ -39,6 +59,13 @@ impl PatternEnv {
     /// Builds a [`PatternEnv`] populated with built-in types and module `data` declarations.
     #[must_use]
     pub fn from_module(module: &Module) -> Self {
+        Self::from_module_with_context(module, &PatternCheckContext::default())
+    }
+
+    /// Builds a [`PatternEnv`] populated with built-in types, external `data` definitions
+    /// from [`PatternCheckContext`], and local module `data` declarations (ADR 0035).
+    #[must_use]
+    pub fn from_module_with_context(module: &Module, ctx: &PatternCheckContext) -> Self {
         let mut env = Self::default();
         env.register_type("Unit", vec![("()".to_owned(), 0)]);
         env.register_type(
@@ -53,6 +80,31 @@ impl PatternEnv {
         for inf in ["Nat", "Int", "Rat", "Char", "String", "Symbol"] {
             env.type_domains
                 .insert(inf.to_owned(), TypeDomain::Infinite);
+        }
+
+        for ext in &ctx.external_data {
+            if env.type_domains.contains_key(&ext.type_name) || ext.ctors.is_empty() {
+                continue;
+            }
+            let mut ctor_specs = Vec::with_capacity(ext.ctors.len());
+            let mut gadt_list = Vec::new();
+            for c in &ext.ctors {
+                if let Some(fnames) = &c.field_names {
+                    env.ctor_fields.insert(c.name.clone(), fnames.clone());
+                }
+                if ext.is_gadt
+                    && let Some(ret_ty) = &c.ret_type
+                {
+                    gadt_list.push((c.name.clone(), c.arg_types.clone(), ret_ty.clone()));
+                }
+                ctor_specs.push((c.name.clone(), c.arg_types.len()));
+            }
+            if ext.is_gadt && !gadt_list.is_empty() {
+                env.nonneg_indices
+                    .insert(ext.type_name.clone(), ext.nonneg_indices.clone());
+                env.gadt_ctors.insert(ext.type_name.clone(), gadt_list);
+            }
+            env.register_type(&ext.type_name, ctor_specs);
         }
 
         for decl in &module.decls {
@@ -1076,7 +1128,7 @@ pub fn check_all_patterns_with_context(
     ctx: &PatternCheckContext,
     bag: &mut DiagnosticBag,
 ) {
-    let env = PatternEnv::from_module(module);
+    let env = PatternEnv::from_module_with_context(module, ctx);
     let mut sigs: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
