@@ -160,3 +160,11 @@ replicate n x = x : replicate (n - 1) x
 
 pub append :: List a -> List a -> List a
 append xs ys = xs ++ ys
+
+pub at :: Nat -> List a -> Maybe a
+
+pub isEmpty :: List a -> Bool
+isEmpty [] = True
+isEmpty (_ : _) = False
+
+pub range :: Int -> Int -> List Int

@@ -42,3 +42,17 @@ pub reverse :: String -> String
 
 pub append :: String -> String -> String
 append a b = a ++ b
+
+pub fromChar :: Char -> String
+
+pub fromInt :: Int -> String
+
+pub fromNat :: Nat -> String
+
+pub fromRat :: Rat -> String
+
+pub join :: String -> List String -> String
+
+pub map :: (Char -> <|e> Char) -> String -> <|e> String
+
+pub toNat :: String -> Maybe Nat
