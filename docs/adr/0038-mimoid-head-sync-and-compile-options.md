@@ -1,6 +1,6 @@
 # ADR 0038: `mimoid` HEAD（`ADR 0026`–`ADR 0032`）への追従および `CompileOptions` 構築更新
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

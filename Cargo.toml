@@ -11,7 +11,7 @@ name = "emet"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-mimoid = { git = "https://github.com/tett23/mimoid.git", rev = "30a6d1ce8483a292af57dcb5aee35ff46f3b9d65", default-features = false }
+mimoid = { git = "https://github.com/tett23/mimoid.git", rev = "840acc992e32eb277ff0b87a64a1049c68bde672", default-features = false }
 
 [features]
 default = []

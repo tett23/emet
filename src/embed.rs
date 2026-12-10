@@ -740,6 +740,7 @@ impl EmbedEngine {
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
             emit_ir_dumps: false,
+            ..mimoid::CompileOptions::default()
         };
         let out = compile_mcore_bytes_with_mimoid(&linked_mcor, &mimoid_opts)?;
         Ok(CompiledProgramArtifact {
@@ -864,6 +865,7 @@ impl LoadedProgram {
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
             emit_ir_dumps: false,
+            ..mimoid::CompileOptions::default()
         };
         let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
         Ok(CompiledProgramArtifact {
