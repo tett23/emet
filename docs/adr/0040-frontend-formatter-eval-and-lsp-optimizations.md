@@ -1,6 +1,6 @@
 # ADR 0040: 型検査、フォーマッタ、`mCore`、LSP、および CEK 評価器の非破壊高速化
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
