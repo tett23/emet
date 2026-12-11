@@ -22,8 +22,8 @@ use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
-    BinOp, CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardBranch, GuardCond, HandleOpClause,
-    HandleReturnClause, ImportTarget, Module, Pattern, TypeExpr, WhereItem, parse_module,
+    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern, TypeExpr,
+    WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 
@@ -200,29 +200,249 @@ enum RuntimeVal {
 }
 
 #[derive(Debug, Clone)]
-struct HandlerOpFrame {
-    effect: Option<String>,
-    op: String,
-    params: Vec<Pattern>,
-    body: Expr,
+struct EvalExprRef(Rc<EvalExpr>);
+
+impl std::ops::Deref for EvalExprRef {
+    type Target = EvalExpr;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl EvalExprRef {
+    #[inline]
+    fn new(expr: EvalExpr) -> Self {
+        Self(Rc::new(expr))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum EvalGlobalTarget {
+    Unresolved,
+    FnIdx(usize),
+    ClassMethod { name: Rc<str>, idx: usize },
+    Builtin { canonical: Rc<str>, arity: usize },
+    HostFnIdx(usize),
+}
+
+#[derive(Debug, Clone)]
+enum EvalQualifiedTarget {
+    Builtin {
+        canonical: Rc<str>,
+        arity: usize,
+    },
+    Fallback {
+        mod_full: Rc<str>,
+        mod_prev: Option<Rc<str>>,
+        mod_first: Rc<str>,
+        sym: Rc<str>,
+        joined_dot: Rc<str>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum EvalExpr {
+    Unit,
+    Bool(bool),
+    Nat(BigNat),
+    Rat(BigRat),
+    Char(char),
+    String(String),
+    Symbol(String),
+    Var {
+        name: Rc<str>,
+        is_local: bool,
+        in_captured_module: bool,
+        global_target: EvalGlobalTarget,
+    },
+    Qualified(EvalQualifiedTarget),
+    Con(Rc<str>),
+    Tuple(Rc<[EvalExprRef]>),
+    List(Rc<[EvalExprRef]>),
+    Record {
+        name: Rc<str>,
+        fields: Rc<[(Rc<str>, EvalExprRef)]>,
+    },
+    FieldAccess {
+        target: EvalExprRef,
+        field: Rc<str>,
+    },
+    FieldChain {
+        root_var: Rc<str>,
+        root_is_local: bool,
+        in_captured_module: bool,
+        target: EvalExprRef,
+        field: Rc<str>,
+        mod_key: Rc<str>,
+        fallback_mod_key: Option<Rc<str>>,
+        sym: Rc<str>,
+    },
+    Neg(EvalExprRef),
+    Lazy(EvalExprRef),
+    App {
+        head: EvalExprRef,
+        args: Rc<[EvalExprRef]>,
+    },
+    BinOp {
+        op: BinOp,
+        lhs: EvalExprRef,
+        rhs: EvalExprRef,
+    },
+    ShortCircuit {
+        is_or: bool,
+        lhs: EvalExprRef,
+        rhs: EvalExprRef,
+    },
+    Ternary {
+        cond: EvalExprRef,
+        then_br: EvalExprRef,
+        else_br: EvalExprRef,
+    },
+    Case {
+        scrutinee: EvalExprRef,
+        branches: Rc<[EvalCaseBranch]>,
+    },
+    Assume {
+        cond: EvalExprRef,
+        body: EvalExprRef,
+    },
+    Perform {
+        effect: Option<Rc<str>>,
+        op: Rc<str>,
+        args: Rc<[EvalExprRef]>,
+    },
+    Handle {
+        body: EvalExprRef,
+        return_clause: Option<Rc<EvalReturnClause>>,
+        op_clauses: Rc<[EvalHandlerOp]>,
+        too_many_returns: bool,
+    },
+    Resume,
+}
+
+#[derive(Debug, Clone)]
+enum EvalPattern {
+    Wildcard,
+    Var(Rc<str>),
+    Lazy(Box<EvalPattern>),
+    Unit,
+    Bool(bool),
+    Nat {
+        nat: BigNat,
+        as_int: BigInt,
+    },
+    NegNat(BigInt),
+    Rat(BigRat),
+    NegRat(BigRat),
+    Char(char),
+    String(String),
+    Symbol(String),
+    Tuple(Box<[EvalPattern]>),
+    List(Box<[EvalPattern]>),
+    Cons(Box<EvalPattern>, Box<EvalPattern>),
+    Con {
+        name: Rc<str>,
+        args: Box<[EvalPattern]>,
+    },
+    Record {
+        name: Rc<str>,
+        fields: Box<[(Rc<str>, EvalPattern)]>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum EvalGuardCond {
+    Otherwise,
+    Expr(EvalExprRef),
+}
+
+#[derive(Debug, Clone)]
+struct EvalGuardBranch {
+    cond: EvalGuardCond,
+    body: EvalExprRef,
+}
+
+#[derive(Debug, Clone)]
+enum EvalEqBody {
+    Simple(EvalExprRef),
+    Guarded(Rc<[EvalGuardBranch]>),
+}
+
+#[derive(Debug, Clone)]
+struct EvalCaseBranch {
+    pat: EvalPattern,
+    binding_hint: usize,
+    body: EvalEqBody,
+}
+
+#[derive(Debug, Clone)]
+struct EvalReturnClause {
+    pat: EvalPattern,
+    binding_hint: usize,
+    body: EvalExprRef,
+}
+
+#[derive(Debug, Clone)]
+struct EvalHandlerOp {
+    effect: Option<Rc<str>>,
+    is_host_effect: bool,
+    op: Rc<str>,
+    params: Rc<[EvalPattern]>,
+    kind: HandlerKind,
+    body: EvalExprRef,
+    tail_resume_arg: Option<EvalExprRef>,
+}
+
+impl EvalHandlerOp {
+    fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
+        self.op.as_ref() == op
+            && match (effect, self.effect.as_deref()) {
+                (Some(e1), Some(e2)) => e1 == e2,
+                (None, _) | (_, None) => true,
+            }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EvalWhereThunkSpec {
+    name: String,
+    trace_name: Rc<str>,
+    expr: EvalExprRef,
+    type_hint: Option<TypeHint>,
+}
+
+#[derive(Debug, Clone)]
+struct EvalWhereFnSpec {
+    name: String,
+    fn_def_template: FnDef,
+}
+
+#[derive(Debug, Clone)]
+struct EvalWhereTemplate {
+    thunks: Vec<EvalWhereThunkSpec>,
+    fns: Vec<EvalWhereFnSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct EvalFunEq {
+    params: Rc<[EvalPattern]>,
+    binding_hint: usize,
+    body: EvalEqBody,
+    where_template: Option<Rc<EvalWhereTemplate>>,
 }
 
 #[derive(Debug, Clone)]
 struct HandlerFrame {
-    return_clause: Option<HandleReturnClause>,
-    op_clauses: Vec<HandlerOpFrame>,
+    return_clause: Option<Rc<EvalReturnClause>>,
+    op_clauses: Rc<[EvalHandlerOp]>,
     env: Env,
 }
 
 impl HandlerFrame {
     fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
-        self.op_clauses.iter().any(|oc| {
-            oc.op == op
-                && match (effect, oc.effect.as_deref()) {
-                    (Some(e1), Some(e2)) => e1 == e2,
-                    (None, _) | (_, None) => true,
-                }
-        })
+        self.op_clauses.iter().any(|oc| oc.matches_op(effect, op))
     }
 }
 
@@ -251,8 +471,8 @@ enum ListCell {
 #[derive(Debug, Clone)]
 enum ThunkState {
     Pending {
-        trace_name: Option<String>,
-        expr: Expr,
+        trace_name: Option<Rc<str>>,
+        expr: EvalExprRef,
         env: Env,
         type_hint: Option<TypeHint>,
     },
@@ -270,10 +490,11 @@ enum EnvNode {
         parent: Option<Env>,
     },
     SmallScope {
-        bindings: Vec<(String, RuntimeVal)>,
+        bindings: Vec<(Rc<str>, RuntimeVal)>,
         parent: Option<Env>,
     },
     WhereFrame {
+        is_module_env: bool,
         bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
         parent: Option<Env>,
     },
@@ -291,7 +512,7 @@ impl Env {
         }))
     }
 
-    fn extend_from_vec(parent: Env, bindings: Vec<(String, RuntimeVal)>) -> Self {
+    fn extend_from_vec(parent: Env, bindings: Vec<(Rc<str>, RuntimeVal)>) -> Self {
         if bindings.is_empty() {
             return parent;
         }
@@ -301,7 +522,10 @@ impl Env {
                 parent: Some(parent),
             }));
         }
-        let map: BTreeMap<String, RuntimeVal> = bindings.into_iter().collect();
+        let map: BTreeMap<String, RuntimeVal> = bindings
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), v))
+            .collect();
         Self::scope(map, Some(parent))
     }
 
@@ -317,7 +541,22 @@ impl Env {
         bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
         parent: Option<Env>,
     ) -> Self {
-        Self(Rc::new(EnvNode::WhereFrame { bindings, parent }))
+        Self(Rc::new(EnvNode::WhereFrame {
+            is_module_env: false,
+            bindings,
+            parent,
+        }))
+    }
+
+    fn module_where_frame(
+        bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
+        parent: Option<Env>,
+    ) -> Self {
+        Self(Rc::new(EnvNode::WhereFrame {
+            is_module_env: true,
+            bindings,
+            parent,
+        }))
     }
 
     fn defining_module(&self) -> Option<&str> {
@@ -353,15 +592,52 @@ impl Env {
                     cur = parent.as_ref();
                 }
                 EnvNode::SmallScope { bindings, parent } => {
-                    if let Some((_, v)) = bindings.iter().rev().find(|(k, _)| k == name) {
+                    if let Some((_, v)) = bindings.iter().rev().find(|(k, _)| k.as_ref() == name) {
                         return Some(v.clone());
                     }
                     cur = parent.as_ref();
                 }
-                EnvNode::WhereFrame { bindings, parent } => {
+                EnvNode::WhereFrame {
+                    bindings, parent, ..
+                } => {
                     if let Some(v) = bindings.borrow().get(name) {
                         return Some(v.clone());
                     }
+                    cur = parent.as_ref();
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_module_env(&self, name: &str) -> Option<RuntimeVal> {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            match &*node.0 {
+                EnvNode::Scope {
+                    module_key: Some(_),
+                    bindings,
+                    parent,
+                } => {
+                    if let Some(v) = bindings.get(name) {
+                        return Some(v.clone());
+                    }
+                    cur = parent.as_ref();
+                }
+                EnvNode::Scope { parent, .. } | EnvNode::SmallScope { parent, .. } => {
+                    cur = parent.as_ref();
+                }
+                EnvNode::WhereFrame {
+                    is_module_env: true,
+                    bindings,
+                    parent,
+                } => {
+                    if let Some(v) = bindings.borrow().get(name) {
+                        return Some(v.clone());
+                    }
+                    cur = parent.as_ref();
+                }
+                EnvNode::WhereFrame { parent, .. } => {
                     cur = parent.as_ref();
                 }
             }
@@ -374,9 +650,11 @@ impl Env {
 struct FnDef {
     name: String,
     arity: usize,
-    lazy_params: Vec<bool>,
+    lazy_params: Rc<[bool]>,
     return_type: Option<TypeExpr>,
-    equations: Vec<FunEq>,
+    return_type_hint: Option<TypeHint>,
+    equations: Rc<[EvalFunEq]>,
+    raw_equations: Rc<[FunEq]>,
     captured_env: Option<Env>,
 }
 
@@ -418,20 +696,33 @@ impl std::fmt::Debug for HostFnBinding {
     }
 }
 
+struct PendingClassDecl {
+    name: String,
+    arity: usize,
+    dispatch_arg_pos: Option<usize>,
+    default_eqs: Option<Vec<FunEq>>,
+}
+
 struct Program {
-    entry_module_key: String,
     functions: BTreeMap<String, Rc<FnDef>>,
+    fn_table: Vec<Rc<FnDef>>,
+    fn_indices: BTreeMap<String, usize>,
     qualified_functions: BTreeMap<String, BTreeMap<String, Rc<FnDef>>>,
     ctors: BTreeMap<String, CtorDef>,
     module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>>,
     ctor_order: BTreeMap<String, usize>,
     class_methods: BTreeMap<String, ClassMethodDispatch>,
+    class_method_table: Vec<(Rc<str>, ClassMethodDispatch)>,
+    class_method_indices: BTreeMap<String, usize>,
     op_to_effect: BTreeMap<String, Vec<String>>,
     std_unqualified: BTreeMap<String, (&'static str, usize)>,
     host_functions: BTreeMap<String, HostFnBinding>,
+    host_fn_table: Vec<HostFnBinding>,
+    host_fn_indices: BTreeMap<String, usize>,
     host_functions_by_key: BTreeMap<String, HostFnBinding>,
     qualified_host_functions: BTreeMap<String, BTreeMap<String, HostFnBinding>>,
     custom_host_effects: BTreeSet<String>,
+    cached_top_env: Env,
 }
 
 impl Program {
@@ -733,9 +1024,13 @@ impl Program {
             std_unqualified.insert(exp.name.to_owned(), (exp.canonical, exp.arity));
         }
 
-        let mut functions = BTreeMap::new();
+        let mut functions: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
         let mut qualified_functions_by_key: BTreeMap<String, BTreeMap<String, Rc<FnDef>>> =
             BTreeMap::new();
+        let empty_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let empty_dep_builtins: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut dep_fn_table: Vec<Rc<FnDef>> = Vec::new();
+        let mut fn_ptr_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
 
         for imp_mod in imported {
             let is_empty_only = imp_mod.aliases.is_empty()
@@ -749,6 +1044,8 @@ impl Program {
             let mut dep_sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
             let mut dep_pub_names = BTreeSet::new();
             let mut dep_eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+            let mut dep_pending_classes: Vec<PendingClassDecl> = Vec::new();
+            let mut dep_pending_instances: Vec<(String, BTreeMap<String, Vec<FunEq>>)> = Vec::new();
             let mut dep_parent_bindings: BTreeMap<String, RuntimeVal> = BTreeMap::new();
 
             for exp in crate::stdlib::prelude_exports() {
@@ -851,9 +1148,25 @@ impl Program {
                 }
             }
 
+            let mut dep_fn_indices: BTreeMap<String, usize> = BTreeMap::new();
+            let mut dep_builtins: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            for (bname, bval) in &dep_parent_bindings {
+                match bval {
+                    RuntimeVal::PartialFn { fn_def, args } if args.is_empty() => {
+                        if let Some(&idx) = fn_ptr_to_idx.get(&(Rc::as_ptr(fn_def) as usize)) {
+                            dep_fn_indices.insert(bname.clone(), idx);
+                        }
+                    }
+                    RuntimeVal::BuiltinFn { name, arity, args } if args.is_empty() => {
+                        dep_builtins.insert(bname.clone(), (name.clone(), *arity));
+                    }
+                    _ => {}
+                }
+            }
+
             let dep_map = Rc::new(RefCell::new(BTreeMap::new()));
             let dep_parent = Env::module_scope(dep_parent_bindings, imp_mod.module_key.clone());
-            let dep_env = Env::where_frame(Rc::clone(&dep_map), Some(dep_parent));
+            let dep_env = Env::module_where_frame(Rc::clone(&dep_map), Some(dep_parent));
 
             for decl in &imp_mod.module.decls {
                 match &decl.node {
@@ -926,26 +1239,12 @@ impl Program {
                             let arity = count_type_arrows(&m.node.ty.node);
                             let dispatch_arg_pos =
                                 find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
-                            let default_fn = def_groups.remove(&m.node.name).map(|eqs| {
-                                Rc::new(FnDef {
-                                    name: m.node.name.clone(),
-                                    arity,
-                                    lazy_params: vec![false; arity],
-                                    return_type: None,
-                                    equations: eqs,
-                                    captured_env: Some(dep_env.clone()),
-                                })
+                            dep_pending_classes.push(PendingClassDecl {
+                                name: m.node.name.clone(),
+                                arity,
+                                dispatch_arg_pos,
+                                default_eqs: def_groups.remove(&m.node.name),
                             });
-                            class_methods.insert(
-                                m.node.name.clone(),
-                                ClassMethodDispatch {
-                                    arity,
-                                    dispatch_arg_pos,
-                                    instances: BTreeMap::new(),
-                                    default_fn,
-                                    builtin_canonical: None,
-                                },
-                            );
                         }
                     }
                     Decl::Instance { args, methods, .. } => {
@@ -960,20 +1259,7 @@ impl Program {
                                 .or_default()
                                 .push(m.node.clone());
                         }
-                        for (mname, eqs) in inst_groups {
-                            let arity = eqs.first().map_or(0, |e| e.params.len());
-                            let fn_def = Rc::new(FnDef {
-                                name: format!("{mname}@{head_name}"),
-                                arity,
-                                lazy_params: vec![false; arity],
-                                return_type: None,
-                                equations: eqs,
-                                captured_env: Some(dep_env.clone()),
-                            });
-                            if let Some(disp) = class_methods.get_mut(&mname) {
-                                disp.instances.insert(head_name.clone(), fn_def);
-                            }
-                        }
+                        dep_pending_instances.push((head_name, inst_groups));
                     }
                     Decl::Effect { vis, name, ops, .. }
                         if *vis != crate::syntax::VisibilitySpec::Private =>
@@ -995,6 +1281,76 @@ impl Program {
                 }
             }
 
+            for (next_dep_idx, name) in (dep_fn_table.len()..).zip(dep_eq_groups.keys()) {
+                dep_fn_indices.insert(name.clone(), next_dep_idx);
+            }
+
+            let dep_ctx = LowerCtx {
+                in_captured_module: true,
+                fn_indices: &dep_fn_indices,
+                dep_builtins: &dep_builtins,
+                class_method_indices: &empty_indices,
+                std_unqualified: &std_unqualified,
+                host_fn_indices: &empty_indices,
+                op_to_effect: &op_to_effect,
+                custom_host_effects: &custom_host_effects,
+            };
+            let empty_locals = BTreeSet::new();
+
+            for pcls in dep_pending_classes {
+                let PendingClassDecl {
+                    name: mname,
+                    arity,
+                    dispatch_arg_pos,
+                    default_eqs: opt_eqs,
+                } = pcls;
+                let default_fn = opt_eqs.map(|eqs| {
+                    let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
+                    let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
+                    Rc::new(FnDef {
+                        name: mname.clone(),
+                        arity,
+                        lazy_params,
+                        return_type: None,
+                        return_type_hint: None,
+                        equations: lowered_eqs,
+                        raw_equations: Rc::from(eqs),
+                        captured_env: Some(dep_env.clone()),
+                    })
+                });
+                class_methods.insert(
+                    mname,
+                    ClassMethodDispatch {
+                        arity,
+                        dispatch_arg_pos,
+                        instances: BTreeMap::new(),
+                        default_fn,
+                        builtin_canonical: None,
+                    },
+                );
+            }
+
+            for (head_name, inst_groups) in dep_pending_instances {
+                for (mname, eqs) in inst_groups {
+                    let arity = eqs.first().map_or(0, |e| e.params.len());
+                    let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
+                    let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
+                    let fn_def = Rc::new(FnDef {
+                        name: format!("{mname}@{head_name}"),
+                        arity,
+                        lazy_params,
+                        return_type: None,
+                        return_type_hint: None,
+                        equations: lowered_eqs,
+                        raw_equations: Rc::from(eqs),
+                        captured_env: Some(dep_env.clone()),
+                    });
+                    if let Some(disp) = class_methods.get_mut(&mname) {
+                        disp.instances.insert(head_name.clone(), fn_def);
+                    }
+                }
+            }
+
             let mut dep_fns: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
             for (name, eqs) in dep_eq_groups {
                 let arity = eqs.first().map_or(0, |e| e.params.len());
@@ -1008,14 +1364,21 @@ impl Program {
                     }
                 }
                 let return_type = dep_sig_ret.get(&name).map(|t| extract_ret_type(t, arity));
+                let return_type_hint = return_type.as_ref().and_then(type_expr_hint_from);
+                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
                 let fn_def = Rc::new(FnDef {
                     name: name.clone(),
                     arity,
-                    lazy_params,
+                    lazy_params: Rc::from(lazy_params),
                     return_type,
-                    equations: eqs,
+                    return_type_hint,
+                    equations: lowered_eqs,
+                    raw_equations: Rc::from(eqs),
                     captured_env: Some(dep_env.clone()),
                 });
+                let idx = dep_fn_table.len();
+                fn_ptr_to_idx.insert(Rc::as_ptr(&fn_def) as usize, idx);
+                dep_fn_table.push(Rc::clone(&fn_def));
                 dep_map.borrow_mut().insert(
                     name.clone(),
                     RuntimeVal::PartialFn {
@@ -1052,6 +1415,8 @@ impl Program {
         }
 
         let mut eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+        let mut main_pending_classes: Vec<(String, usize, Option<Vec<FunEq>>)> = Vec::new();
+        let mut main_pending_instances: Vec<(String, BTreeMap<String, Vec<FunEq>>)> = Vec::new();
         for decl in &main_module.decls {
             match &decl.node {
                 Decl::Import {
@@ -1130,23 +1495,18 @@ impl Program {
                         let arity = count_type_arrows(&m.node.ty.node);
                         let dispatch_arg_pos =
                             find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
-                        let default_fn = def_groups.remove(&m.node.name).map(|eqs| {
-                            Rc::new(FnDef {
-                                name: m.node.name.clone(),
-                                arity,
-                                lazy_params: vec![false; arity],
-                                return_type: None,
-                                equations: eqs,
-                                captured_env: None,
-                            })
-                        });
+                        main_pending_classes.push((
+                            m.node.name.clone(),
+                            arity,
+                            def_groups.remove(&m.node.name),
+                        ));
                         class_methods.insert(
                             m.node.name.clone(),
                             ClassMethodDispatch {
                                 arity,
                                 dispatch_arg_pos,
                                 instances: BTreeMap::new(),
-                                default_fn,
+                                default_fn: None,
                                 builtin_canonical: None,
                             },
                         );
@@ -1164,20 +1524,7 @@ impl Program {
                             .or_default()
                             .push(m.node.clone());
                     }
-                    for (mname, eqs) in inst_groups {
-                        let arity = eqs.first().map_or(0, |e| e.params.len());
-                        let fn_def = Rc::new(FnDef {
-                            name: format!("{mname}@{head_name}"),
-                            arity,
-                            lazy_params: vec![false; arity],
-                            return_type: None,
-                            equations: eqs,
-                            captured_env: None,
-                        });
-                        if let Some(disp) = class_methods.get_mut(&mname) {
-                            disp.instances.insert(head_name.clone(), fn_def);
-                        }
-                    }
+                    main_pending_instances.push((head_name, inst_groups));
                 }
                 Decl::FunEq(eq) => {
                     eq_groups
@@ -1197,6 +1544,85 @@ impl Program {
             }
         }
 
+        let mut fn_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ordered_fn_names: Vec<String> = Vec::new();
+        let main_fn_base = dep_fn_table.len();
+        for name in functions.keys().chain(eq_groups.keys()) {
+            if !fn_indices.contains_key(name) {
+                let idx = main_fn_base + ordered_fn_names.len();
+                fn_indices.insert(name.clone(), idx);
+                ordered_fn_names.push(name.clone());
+            }
+        }
+
+        let mut class_method_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ordered_cm_names: Vec<String> = Vec::new();
+        for name in class_methods.keys() {
+            let idx = ordered_cm_names.len();
+            class_method_indices.insert(name.clone(), idx);
+            ordered_cm_names.push(name.clone());
+        }
+
+        let mut host_fn_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut host_fn_table: Vec<HostFnBinding> = Vec::new();
+        for (name, binding) in &host_functions {
+            let idx = host_fn_table.len();
+            host_fn_indices.insert(name.clone(), idx);
+            host_fn_table.push(binding.clone());
+        }
+
+        let main_ctx = LowerCtx {
+            in_captured_module: false,
+            fn_indices: &fn_indices,
+            dep_builtins: &empty_dep_builtins,
+            class_method_indices: &class_method_indices,
+            std_unqualified: &std_unqualified,
+            host_fn_indices: &host_fn_indices,
+            op_to_effect: &op_to_effect,
+            custom_host_effects: &custom_host_effects,
+        };
+        let empty_locals = BTreeSet::new();
+
+        for (mname, arity, opt_eqs) in main_pending_classes {
+            if let Some(eqs) = opt_eqs
+                && let Some(disp) = class_methods.get_mut(&mname)
+            {
+                let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
+                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
+                disp.default_fn = Some(Rc::new(FnDef {
+                    name: mname,
+                    arity,
+                    lazy_params,
+                    return_type: None,
+                    return_type_hint: None,
+                    equations: lowered_eqs,
+                    raw_equations: Rc::from(eqs),
+                    captured_env: None,
+                }));
+            }
+        }
+
+        for (head_name, inst_groups) in main_pending_instances {
+            for (mname, eqs) in inst_groups {
+                let arity = eqs.first().map_or(0, |e| e.params.len());
+                let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
+                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
+                let fn_def = Rc::new(FnDef {
+                    name: format!("{mname}@{head_name}"),
+                    arity,
+                    lazy_params,
+                    return_type: None,
+                    return_type_hint: None,
+                    equations: lowered_eqs,
+                    raw_equations: Rc::from(eqs),
+                    captured_env: None,
+                });
+                if let Some(disp) = class_methods.get_mut(&mname) {
+                    disp.instances.insert(head_name.clone(), fn_def);
+                }
+            }
+        }
+
         for (name, eqs) in eq_groups {
             let arity = eqs.first().map_or(0, |e| e.params.len());
             let mut lazy_params = sig_lazy.get(&name).cloned().unwrap_or_default();
@@ -1209,33 +1635,51 @@ impl Program {
                 }
             }
             let return_type = sig_ret.get(&name).map(|t| extract_ret_type(t, arity));
+            let return_type_hint = return_type.as_ref().and_then(type_expr_hint_from);
+            let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
             functions.insert(
                 name.clone(),
                 Rc::new(FnDef {
                     name,
                     arity,
-                    lazy_params,
+                    lazy_params: Rc::from(lazy_params),
                     return_type,
-                    equations: eqs,
+                    return_type_hint,
+                    equations: lowered_eqs,
+                    raw_equations: Rc::from(eqs),
                     captured_env: None,
                 }),
             );
         }
 
+        let mut fn_table = dep_fn_table;
+        fn_table.extend(ordered_fn_names.iter().map(|n| Rc::clone(&functions[n])));
+        let class_method_table: Vec<(Rc<str>, ClassMethodDispatch)> = ordered_cm_names
+            .iter()
+            .map(|n| (Rc::from(n.as_str()), class_methods[n].clone()))
+            .collect();
+        let cached_top_env = build_top_env(&functions, entry_module_key);
+
         Self {
-            entry_module_key: entry_module_key.to_owned(),
             functions,
+            fn_table,
+            fn_indices,
             qualified_functions,
             ctors,
             module_ctors,
             ctor_order,
             class_methods,
+            class_method_table,
+            class_method_indices,
             op_to_effect,
             std_unqualified,
             host_functions,
+            host_fn_table,
+            host_fn_indices,
             host_functions_by_key,
             qualified_host_functions,
             custom_host_effects,
+            cached_top_env,
         }
     }
 
@@ -1246,20 +1690,606 @@ impl Program {
     }
 
     fn top_env(&self) -> Env {
-        let mut bindings = BTreeMap::new();
-        for (name, fn_def) in &self.functions {
-            if fn_def.arity > 0 {
-                bindings.insert(
-                    name.clone(),
-                    RuntimeVal::PartialFn {
-                        fn_def: Rc::clone(fn_def),
-                        args: Vec::new(),
-                    },
-                );
+        self.cached_top_env.clone()
+    }
+}
+
+fn build_top_env(functions: &BTreeMap<String, Rc<FnDef>>, entry_module_key: &str) -> Env {
+    let mut bindings = BTreeMap::new();
+    for (name, fn_def) in functions {
+        if fn_def.arity > 0 {
+            bindings.insert(
+                name.clone(),
+                RuntimeVal::PartialFn {
+                    fn_def: Rc::clone(fn_def),
+                    args: Vec::new(),
+                },
+            );
+        }
+    }
+    Env::module_scope(bindings, entry_module_key.to_owned())
+}
+
+struct LowerCtx<'a> {
+    in_captured_module: bool,
+    fn_indices: &'a BTreeMap<String, usize>,
+    dep_builtins: &'a BTreeMap<String, (String, usize)>,
+    class_method_indices: &'a BTreeMap<String, usize>,
+    std_unqualified: &'a BTreeMap<String, (&'static str, usize)>,
+    host_fn_indices: &'a BTreeMap<String, usize>,
+    op_to_effect: &'a BTreeMap<String, Vec<String>>,
+    custom_host_effects: &'a BTreeSet<String>,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn from_program(program: &'a Program) -> Self {
+        static EMPTY_DEP_BUILTINS: std::sync::OnceLock<BTreeMap<String, (String, usize)>> =
+            std::sync::OnceLock::new();
+        Self {
+            in_captured_module: false,
+            fn_indices: &program.fn_indices,
+            dep_builtins: EMPTY_DEP_BUILTINS.get_or_init(BTreeMap::new),
+            class_method_indices: &program.class_method_indices,
+            std_unqualified: &program.std_unqualified,
+            host_fn_indices: &program.host_fn_indices,
+            op_to_effect: &program.op_to_effect,
+            custom_host_effects: &program.custom_host_effects,
+        }
+    }
+
+    fn resolve_global_target(&self, name: &str) -> EvalGlobalTarget {
+        if self.in_captured_module {
+            if let Some(&idx) = self.fn_indices.get(name) {
+                return EvalGlobalTarget::FnIdx(idx);
+            }
+            if let Some((canonical, arity)) = self.dep_builtins.get(name) {
+                return EvalGlobalTarget::Builtin {
+                    canonical: Rc::from(canonical.as_str()),
+                    arity: *arity,
+                };
+            }
+            return EvalGlobalTarget::Unresolved;
+        }
+        if let Some(&idx) = self.fn_indices.get(name) {
+            return EvalGlobalTarget::FnIdx(idx);
+        }
+        if let Some(&idx) = self.class_method_indices.get(name) {
+            return EvalGlobalTarget::ClassMethod {
+                name: Rc::from(name),
+                idx,
+            };
+        }
+        if matches!(name, "show" | "eq" | "compare" | "not") {
+            let arity = if name == "show" || name == "not" {
+                1
+            } else {
+                2
+            };
+            return EvalGlobalTarget::Builtin {
+                canonical: Rc::from(name),
+                arity,
+            };
+        }
+        if let Some(&(canonical, arity)) = self.std_unqualified.get(name) {
+            return EvalGlobalTarget::Builtin {
+                canonical: Rc::from(canonical),
+                arity,
+            };
+        }
+        if let Some(&idx) = self.host_fn_indices.get(name) {
+            return EvalGlobalTarget::HostFnIdx(idx);
+        }
+        EvalGlobalTarget::Unresolved
+    }
+
+    fn resolve_effect_name(&self, explicit: Option<&str>, op: &str) -> Option<Rc<str>> {
+        if let Some(e) = explicit {
+            return Some(Rc::from(e));
+        }
+        let candidates = self.op_to_effect.get(op)?;
+        if candidates.len() == 1 {
+            Some(Rc::from(candidates[0].as_str()))
+        } else {
+            None
+        }
+    }
+
+    fn is_host_effect(&self, eff_name: &str) -> bool {
+        is_protected_host_effect(eff_name) || self.custom_host_effects.contains(eff_name)
+    }
+}
+
+fn lower_pattern(
+    pat: &Pattern,
+    locals: &mut BTreeSet<String>,
+    binding_count: &mut usize,
+) -> EvalPattern {
+    match pat {
+        Pattern::Wildcard => EvalPattern::Wildcard,
+        Pattern::Var(name) => {
+            locals.insert(name.clone());
+            *binding_count += 1;
+            EvalPattern::Var(Rc::from(name.as_str()))
+        }
+        Pattern::Lazy(inner) => {
+            EvalPattern::Lazy(Box::new(lower_pattern(&inner.node, locals, binding_count)))
+        }
+        Pattern::Unit => EvalPattern::Unit,
+        Pattern::Bool(b) => EvalPattern::Bool(*b),
+        Pattern::Nat(n) => EvalPattern::Nat {
+            nat: n.clone(),
+            as_int: BigInt::from_nat(n.clone()),
+        },
+        Pattern::NegNat(n) => EvalPattern::NegNat(BigInt::from_nat(n.clone()).negate()),
+        Pattern::Rat(r) => EvalPattern::Rat(r.clone()),
+        Pattern::NegRat(r) => EvalPattern::NegRat(r.negate()),
+        Pattern::Char(c) => EvalPattern::Char(*c),
+        Pattern::String(s) => EvalPattern::String(s.clone()),
+        Pattern::Symbol(s) => EvalPattern::Symbol(s.clone()),
+        Pattern::Tuple(ps) => {
+            let lowered: Vec<EvalPattern> = ps
+                .iter()
+                .map(|p| lower_pattern(&p.node, locals, binding_count))
+                .collect();
+            EvalPattern::Tuple(lowered.into_boxed_slice())
+        }
+        Pattern::List(ps) => {
+            let lowered: Vec<EvalPattern> = ps
+                .iter()
+                .map(|p| lower_pattern(&p.node, locals, binding_count))
+                .collect();
+            EvalPattern::List(lowered.into_boxed_slice())
+        }
+        Pattern::Cons(h, t) => EvalPattern::Cons(
+            Box::new(lower_pattern(&h.node, locals, binding_count)),
+            Box::new(lower_pattern(&t.node, locals, binding_count)),
+        ),
+        Pattern::Con { name, args } => {
+            let lowered: Vec<EvalPattern> = args
+                .iter()
+                .map(|p| lower_pattern(&p.node, locals, binding_count))
+                .collect();
+            EvalPattern::Con {
+                name: Rc::from(name.as_str()),
+                args: lowered.into_boxed_slice(),
             }
         }
-        Env::module_scope(bindings, self.entry_module_key.clone())
+        Pattern::Record { name, fields } => {
+            let lowered: Vec<(Rc<str>, EvalPattern)> = fields
+                .iter()
+                .map(|(fname, fpat)| {
+                    (
+                        Rc::from(fname.as_str()),
+                        lower_pattern(&fpat.node, locals, binding_count),
+                    )
+                })
+                .collect();
+            EvalPattern::Record {
+                name: Rc::from(name.as_str()),
+                fields: lowered.into_boxed_slice(),
+            }
+        }
     }
+}
+
+fn lower_eq_body(body: &EqBody, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalEqBody {
+    match body {
+        EqBody::Simple(e) => EvalEqBody::Simple(lower_expr(&e.node, locals, ctx)),
+        EqBody::Guarded(guards) => {
+            let lowered: Vec<EvalGuardBranch> = guards
+                .iter()
+                .map(|g| {
+                    let cond = match &g.node.cond.node {
+                        GuardCond::Otherwise => EvalGuardCond::Otherwise,
+                        GuardCond::Expr(e) => EvalGuardCond::Expr(lower_expr(&e.node, locals, ctx)),
+                    };
+                    EvalGuardBranch {
+                        cond,
+                        body: lower_expr(&g.node.body.node, locals, ctx),
+                    }
+                })
+                .collect();
+            EvalEqBody::Guarded(Rc::from(lowered))
+        }
+    }
+}
+
+fn lower_where_template(
+    last_eq: &FunEq,
+    outer_locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> (Option<Rc<EvalWhereTemplate>>, BTreeSet<String>) {
+    if last_eq.where_clauses.is_empty() {
+        return (None, outer_locals.clone());
+    }
+    let mut where_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+    let mut where_sigs: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    for wc in &last_eq.where_clauses {
+        for item in &wc.node {
+            match &item.node {
+                WhereItem::Eq(weq) => {
+                    where_eqs
+                        .entry(weq.name.clone())
+                        .or_default()
+                        .push(weq.clone());
+                }
+                WhereItem::Sig { name, ty, .. } => {
+                    where_sigs.insert(name.clone(), ty.node.clone());
+                }
+            }
+        }
+    }
+    if where_eqs.is_empty() {
+        return (None, outer_locals.clone());
+    }
+
+    let mut where_locals = outer_locals.clone();
+    for wname in where_eqs.keys() {
+        where_locals.insert(wname.clone());
+    }
+
+    let mut thunks = Vec::new();
+    let mut fns = Vec::new();
+    for (wname, weqs) in where_eqs {
+        let arity = weqs.first().map_or(0, |e| e.params.len());
+        let sig_ty = where_sigs.get(&wname);
+        if arity == 0
+            && weqs.len() == 1
+            && let EqBody::Simple(body_expr) = &weqs[0].body
+        {
+            thunks.push(EvalWhereThunkSpec {
+                trace_name: Rc::from(format!("thunk:{wname}")),
+                name: wname,
+                expr: lower_expr(&body_expr.node, &where_locals, ctx),
+                type_hint: sig_ty.and_then(type_expr_hint_from),
+            });
+        } else {
+            let mut lazy_params = vec![false; arity];
+            for eq in &weqs {
+                for (i, p) in eq.params.iter().enumerate() {
+                    if matches!(p.node, Pattern::Lazy(_)) {
+                        lazy_params[i] = true;
+                    }
+                }
+            }
+            let return_type = sig_ty.map(|t| extract_ret_type(t, arity));
+            let return_type_hint = return_type.as_ref().and_then(type_expr_hint_from);
+            let lowered_weqs = lower_fun_eqs(&weqs, &where_locals, ctx);
+            fns.push(EvalWhereFnSpec {
+                name: wname.clone(),
+                fn_def_template: FnDef {
+                    name: wname,
+                    arity,
+                    lazy_params: Rc::from(lazy_params),
+                    return_type,
+                    return_type_hint,
+                    equations: lowered_weqs,
+                    raw_equations: Rc::from(weqs),
+                    captured_env: None,
+                },
+            });
+        }
+    }
+
+    (
+        Some(Rc::new(EvalWhereTemplate { thunks, fns })),
+        where_locals,
+    )
+}
+
+fn lower_fun_eqs(
+    eqs: &[FunEq],
+    outer_locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> Rc<[EvalFunEq]> {
+    if eqs.is_empty() {
+        return Rc::from([]);
+    }
+    let (where_template, fn_locals) = match eqs.last() {
+        Some(last_eq) => lower_where_template(last_eq, outer_locals, ctx),
+        None => (None, outer_locals.clone()),
+    };
+    let last_idx = eqs.len() - 1;
+    let mut lowered = Vec::with_capacity(eqs.len());
+    for (idx, eq) in eqs.iter().enumerate() {
+        let mut eq_locals = fn_locals.clone();
+        let mut binding_hint = 0usize;
+        let params: Vec<EvalPattern> = eq
+            .params
+            .iter()
+            .map(|p| lower_pattern(&p.node, &mut eq_locals, &mut binding_hint))
+            .collect();
+        let body = lower_eq_body(&eq.body, &eq_locals, ctx);
+        lowered.push(EvalFunEq {
+            params: Rc::from(params),
+            binding_hint,
+            body,
+            where_template: if idx == last_idx {
+                where_template.clone()
+            } else {
+                None
+            },
+        });
+    }
+    Rc::from(lowered)
+}
+
+fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
+    let lowered = match expr {
+        Expr::Unit => EvalExpr::Unit,
+        Expr::Nat(n) => EvalExpr::Nat(n.clone()),
+        Expr::Rat(r) => EvalExpr::Rat(r.clone()),
+        Expr::Char(c) => EvalExpr::Char(*c),
+        Expr::String(s) => EvalExpr::String(s.clone()),
+        Expr::Symbol(s) => EvalExpr::Symbol(s.clone()),
+        Expr::Con(name) => {
+            if name == "True" {
+                EvalExpr::Bool(true)
+            } else if name == "False" {
+                EvalExpr::Bool(false)
+            } else {
+                EvalExpr::Con(Rc::from(name.as_str()))
+            }
+        }
+        Expr::Var(name) => {
+            let is_local = locals.contains(name);
+            let global_target = if is_local {
+                EvalGlobalTarget::Unresolved
+            } else {
+                ctx.resolve_global_target(name)
+            };
+            EvalExpr::Var {
+                name: Rc::from(name.as_str()),
+                is_local,
+                in_captured_module: ctx.in_captured_module,
+                global_target,
+            }
+        }
+        Expr::Qualified(segs) => {
+            if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
+                EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
+                    canonical: Rc::from(spec.canonical),
+                    arity: spec.arity,
+                })
+            } else {
+                let len = segs.len();
+                let mod_full: Rc<str> = if len >= 2 {
+                    Rc::from(segs[..len - 1].join("::").as_str())
+                } else {
+                    Rc::from("")
+                };
+                let mod_prev: Option<Rc<str>> = if len >= 2 {
+                    Some(Rc::from(segs[len - 2].as_str()))
+                } else {
+                    None
+                };
+                let mod_first: Rc<str> = segs
+                    .first()
+                    .map_or_else(|| Rc::from(""), |s| Rc::from(s.as_str()));
+                let sym: Rc<str> = segs
+                    .last()
+                    .map_or_else(|| Rc::from(""), |s| Rc::from(s.as_str()));
+                let joined_dot: Rc<str> = Rc::from(segs.join(".").as_str());
+                EvalExpr::Qualified(EvalQualifiedTarget::Fallback {
+                    mod_full,
+                    mod_prev,
+                    mod_first,
+                    sym,
+                    joined_dot,
+                })
+            }
+        }
+        Expr::Tuple(elems) => {
+            if elems.is_empty() {
+                EvalExpr::Unit
+            } else {
+                let lowered_elems: Vec<EvalExprRef> = elems
+                    .iter()
+                    .map(|e| lower_expr(&e.node, locals, ctx))
+                    .collect();
+                EvalExpr::Tuple(Rc::from(lowered_elems))
+            }
+        }
+        Expr::List(elems) => {
+            let lowered_elems: Vec<EvalExprRef> = elems
+                .iter()
+                .map(|e| lower_expr(&e.node, locals, ctx))
+                .collect();
+            EvalExpr::List(Rc::from(lowered_elems))
+        }
+        Expr::Record { name, fields } => {
+            let lowered_fields: Vec<(Rc<str>, EvalExprRef)> = fields
+                .iter()
+                .map(|(k, v)| (Rc::from(k.as_str()), lower_expr(&v.node, locals, ctx)))
+                .collect();
+            EvalExpr::Record {
+                name: Rc::from(name.as_str()),
+                fields: Rc::from(lowered_fields),
+            }
+        }
+        Expr::FieldAccess { target, field } => {
+            let lowered_target = lower_expr(&target.node, locals, ctx);
+            if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, field) {
+                let root_is_local = locals.contains(root_var);
+                let (mod_key, sym) = match rest_segs.split_last() {
+                    Some((last, prefix)) => {
+                        let key = if prefix.is_empty() {
+                            root_var.to_owned()
+                        } else {
+                            format!("{root_var}::{}", prefix.join("::"))
+                        };
+                        (key, *last)
+                    }
+                    None => (root_var.to_owned(), field.as_str()),
+                };
+                let fallback_mod_key = rest_segs
+                    .len()
+                    .checked_sub(2)
+                    .map(|idx| Rc::from(rest_segs[idx]));
+                EvalExpr::FieldChain {
+                    root_var: Rc::from(root_var),
+                    root_is_local,
+                    in_captured_module: ctx.in_captured_module,
+                    target: lowered_target,
+                    field: Rc::from(field.as_str()),
+                    mod_key: Rc::from(mod_key.as_str()),
+                    fallback_mod_key,
+                    sym: Rc::from(sym),
+                }
+            } else {
+                EvalExpr::FieldAccess {
+                    target: lowered_target,
+                    field: Rc::from(field.as_str()),
+                }
+            }
+        }
+        Expr::Neg(inner) => EvalExpr::Neg(lower_expr(&inner.node, locals, ctx)),
+        Expr::Lazy(inner) => EvalExpr::Lazy(lower_expr(&inner.node, locals, ctx)),
+        Expr::App(_, _) => {
+            let mut spine = Vec::new();
+            let mut cur = expr;
+            while let Expr::App(f, a) = cur {
+                spine.push(lower_expr(&a.node, locals, ctx));
+                cur = &f.node;
+            }
+            spine.reverse();
+            EvalExpr::App {
+                head: lower_expr(cur, locals, ctx),
+                args: Rc::from(spine),
+            }
+        }
+        Expr::BinOp { op, lhs, rhs } => {
+            let l = lower_expr(&lhs.node, locals, ctx);
+            let r = lower_expr(&rhs.node, locals, ctx);
+            match op {
+                BinOp::And => EvalExpr::ShortCircuit {
+                    is_or: false,
+                    lhs: l,
+                    rhs: r,
+                },
+                BinOp::Or => EvalExpr::ShortCircuit {
+                    is_or: true,
+                    lhs: l,
+                    rhs: r,
+                },
+                other => EvalExpr::BinOp {
+                    op: *other,
+                    lhs: l,
+                    rhs: r,
+                },
+            }
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => EvalExpr::Ternary {
+            cond: lower_expr(&cond.node, locals, ctx),
+            then_br: lower_expr(&then_br.node, locals, ctx),
+            else_br: lower_expr(&else_br.node, locals, ctx),
+        },
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            let lowered_branches: Vec<EvalCaseBranch> = branches
+                .iter()
+                .map(|b| {
+                    let mut br_locals = locals.clone();
+                    let mut binding_hint = 0usize;
+                    let pat = lower_pattern(&b.node.pat.node, &mut br_locals, &mut binding_hint);
+                    let body = lower_eq_body(&b.node.body, &br_locals, ctx);
+                    EvalCaseBranch {
+                        pat,
+                        binding_hint,
+                        body,
+                    }
+                })
+                .collect();
+            EvalExpr::Case {
+                scrutinee: lower_expr(&scrutinee.node, locals, ctx),
+                branches: Rc::from(lowered_branches),
+            }
+        }
+        Expr::Assume { cond, body } => EvalExpr::Assume {
+            cond: lower_expr(&cond.node, locals, ctx),
+            body: lower_expr(&body.node, locals, ctx),
+        },
+        Expr::Perform { effect, op, args } => {
+            let lowered_args: Vec<EvalExprRef> = args
+                .iter()
+                .map(|a| lower_expr(&a.node, locals, ctx))
+                .collect();
+            EvalExpr::Perform {
+                effect: effect.as_deref().map(Rc::from),
+                op: Rc::from(op.as_str()),
+                args: Rc::from(lowered_args),
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            let too_many_returns = return_clauses.len() > 1;
+            let return_clause = return_clauses.first().map(|rc| {
+                let mut ret_locals = locals.clone();
+                let mut binding_hint = 0usize;
+                let pat = lower_pattern(&rc.node.pat.node, &mut ret_locals, &mut binding_hint);
+                let rbody = lower_expr(&rc.node.body.node, &ret_locals, ctx);
+                Rc::new(EvalReturnClause {
+                    pat,
+                    binding_hint,
+                    body: rbody,
+                })
+            });
+            let lowered_ops: Vec<EvalHandlerOp> = op_clauses
+                .iter()
+                .map(|oc| {
+                    let mut op_locals = locals.clone();
+                    op_locals.insert("__resume".to_owned());
+                    let mut _hint = 0usize;
+                    let params: Vec<EvalPattern> = oc
+                        .node
+                        .params
+                        .iter()
+                        .map(|p| lower_pattern(&p.node, &mut op_locals, &mut _hint))
+                        .collect();
+                    let kind = classify_handler_clause(&oc.node.body.node);
+                    let tail_resume_arg = if matches!(kind, HandlerKind::TailResumptive)
+                        && let Expr::App(callee, resume_arg) = &oc.node.body.node
+                        && matches!(callee.node, Expr::Resume)
+                    {
+                        Some(lower_expr(&resume_arg.node, &op_locals, ctx))
+                    } else {
+                        None
+                    };
+                    let resolved_eff =
+                        ctx.resolve_effect_name(oc.node.effect.as_deref(), &oc.node.op);
+                    let is_host_effect = resolved_eff
+                        .as_deref()
+                        .is_some_and(|e| ctx.is_host_effect(e));
+                    EvalHandlerOp {
+                        effect: resolved_eff,
+                        is_host_effect,
+                        op: Rc::from(oc.node.op.as_str()),
+                        params: Rc::from(params),
+                        kind,
+                        body: lower_expr(&oc.node.body.node, &op_locals, ctx),
+                        tail_resume_arg,
+                    }
+                })
+                .collect();
+            EvalExpr::Handle {
+                body: lower_expr(&body.node, locals, ctx),
+                return_clause,
+                op_clauses: Rc::from(lowered_ops),
+                too_many_returns,
+            }
+        }
+        Expr::Resume => EvalExpr::Resume,
+    };
+    EvalExprRef::new(lowered)
 }
 
 fn import_items_allows(items: &crate::syntax::ImportItems, name: &str) -> bool {
@@ -1835,7 +2865,7 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
 
 enum Control {
     Eval {
-        expr: Expr,
+        expr: EvalExprRef,
         env: Env,
         tail: bool,
     },
@@ -1857,12 +2887,28 @@ enum Control {
     },
     MatchCase {
         scrutinee: RuntimeVal,
-        branches: Vec<CaseBranch>,
+        branches: Rc<[EvalCaseBranch]>,
         branch_idx: usize,
         env: Env,
         tail: bool,
     },
     Exit(i64),
+}
+
+#[derive(Debug, Clone)]
+struct GuardFallbackEq {
+    fn_def: Rc<FnDef>,
+    eq_idx: usize,
+    args: Vec<RuntimeVal>,
+    fn_env: Env,
+}
+
+#[derive(Debug, Clone)]
+struct GuardFallbackCase {
+    scrutinee: RuntimeVal,
+    branches: Rc<[EvalCaseBranch]>,
+    branch_idx: usize,
+    env: Env,
 }
 
 #[derive(Debug, Clone)]
@@ -1878,7 +2924,7 @@ enum Frame {
     UnaryNeg,
     BinOpLhs {
         op: BinOp,
-        rhs: Expr,
+        rhs: EvalExprRef,
         env: Env,
     },
     BinOpRhs {
@@ -1887,25 +2933,27 @@ enum Frame {
     },
     ShortCircuit {
         is_or: bool,
-        rhs: Expr,
+        rhs: EvalExprRef,
         env: Env,
         tail: bool,
     },
     TernaryCond {
-        then_br: Expr,
-        else_br: Expr,
+        then_br: EvalExprRef,
+        else_br: EvalExprRef,
         env: Env,
         tail: bool,
     },
     AppHead {
-        args: Vec<Expr>,
+        args: Rc<[EvalExprRef]>,
         env: Env,
         tail: bool,
     },
     AppArg {
         callee: RuntimeVal,
         evaluated: Vec<RuntimeVal>,
-        remaining: VecDeque<(Expr, bool)>,
+        args: Rc<[EvalExprRef]>,
+        idx: usize,
+        prev_len: usize,
         env: Env,
         tail: bool,
     },
@@ -1915,39 +2963,42 @@ enum Frame {
     },
     MakeTuple {
         done: Vec<RuntimeVal>,
-        remaining: VecDeque<Expr>,
+        elems: Rc<[EvalExprRef]>,
+        idx: usize,
         env: Env,
     },
     MakeList {
         done: Vec<RuntimeVal>,
-        remaining: VecDeque<Expr>,
+        elems: Rc<[EvalExprRef]>,
+        idx: usize,
         env: Env,
     },
     MakeRecord {
-        ctor_name: String,
-        current_field: String,
-        done: Vec<(String, RuntimeVal)>,
-        remaining: VecDeque<(String, Expr)>,
+        ctor_name: Rc<str>,
+        current_field: Rc<str>,
+        done: Vec<(Rc<str>, RuntimeVal)>,
+        fields: Rc<[(Rc<str>, EvalExprRef)]>,
+        idx: usize,
         env: Env,
     },
     FieldAccess {
-        field: String,
+        field: Rc<str>,
     },
     CaseScrutinee {
-        branches: Vec<CaseBranch>,
+        branches: Rc<[EvalCaseBranch]>,
         env: Env,
         tail: bool,
     },
     GuardCond {
-        guards: Vec<GuardBranch>,
+        guards: Rc<[EvalGuardBranch]>,
         guard_idx: usize,
         pat_env: Env,
-        fallback_eq: Option<(Rc<FnDef>, usize, Vec<RuntimeVal>, Env)>,
-        fallback_case: Option<(RuntimeVal, Vec<CaseBranch>, usize, Env)>,
+        fallback_eq: Option<Box<GuardFallbackEq>>,
+        fallback_case: Option<Box<GuardFallbackCase>>,
         tail: bool,
     },
     AssumeCond {
-        body: Expr,
+        body: EvalExprRef,
         env: Env,
         tail: bool,
     },
@@ -1960,7 +3011,7 @@ enum Frame {
         tail: bool,
     },
     ResumeCaseMatch {
-        branches: Vec<CaseBranch>,
+        branches: Rc<[EvalCaseBranch]>,
         branch_idx: usize,
         env: Env,
         tail: bool,
@@ -1976,10 +3027,11 @@ enum Frame {
         tail: bool,
     },
     PerformArgs {
-        effect: Option<String>,
-        op: String,
+        effect: Option<Rc<str>>,
+        op: Rc<str>,
         evaluated: Vec<RuntimeVal>,
-        remaining: VecDeque<Expr>,
+        args: Rc<[EvalExprRef]>,
+        idx: usize,
         env: Env,
         tail: bool,
     },
@@ -1997,11 +3049,13 @@ enum Frame {
         captured_frames: Vec<Frame>,
         call_return_count: usize,
         captured_hints: Vec<TypeHint>,
-        clauses: Vec<HandlerOpFrame>,
+        resolved_effect: Option<Rc<str>>,
+        op: Rc<str>,
+        clauses: Rc<[EvalHandlerOp]>,
         clause_idx: usize,
         args: Vec<RuntimeVal>,
         arg_idx: usize,
-        acc_bindings: BTreeMap<String, RuntimeVal>,
+        acc_bindings: Vec<(Rc<str>, RuntimeVal)>,
     },
     TailResumptiveResume {
         handler: HandlerFrame,
@@ -2186,12 +3240,6 @@ enum StdHoState {
         acc: Vec<(RuntimeVal, RuntimeVal)>,
         tail: bool,
     },
-}
-
-enum MatchStep {
-    Matched(BTreeMap<String, RuntimeVal>),
-    Mismatch,
-    NeedForce(Rc<RefCell<ThunkState>>),
 }
 
 enum MatchIntoStep {
@@ -2797,7 +3845,7 @@ impl<'a> Machine<'a> {
                     if self.config.record_trace
                         && let Some(tname) = trace_name
                     {
-                        self.stats.trace.push(tname);
+                        self.stats.trace.push(tname.as_ref().to_owned());
                     }
                     let saved_hint_len = self.target_type_hints.len();
                     if let Some(hint) = type_hint {
@@ -2819,39 +3867,201 @@ impl<'a> Machine<'a> {
         Ok(Control::ApplyVal { val, tail })
     }
 
-    fn step_eval(&mut self, expr: Expr, env: Env, tail: bool) -> EvalRes<Control> {
-        match expr {
-            Expr::Unit => Ok(Control::ApplyVal {
+    fn resolve_var_from_env_val(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
+        if let RuntimeVal::PartialFn { fn_def, args } = &val
+            && fn_def.arity == 0
+            && args.is_empty()
+        {
+            return self.invoke_fn_control(Rc::clone(fn_def), Vec::new(), tail);
+        }
+        if let RuntimeVal::BuiltinFn {
+            name: bname,
+            arity: 0,
+            args,
+        } = &val
+            && args.is_empty()
+        {
+            if let Some(binding) = self.program.host_functions_by_key.get(bname).cloned() {
+                return self.eval_host_fn_control(&binding, Vec::new(), tail);
+            }
+            return self.eval_builtin_fn_control(bname, Vec::new(), tail);
+        }
+        Ok(Control::ApplyVal { val, tail })
+    }
+
+    fn resolve_global_by_name(&mut self, name: &str, tail: bool) -> EvalRes<Control> {
+        if let Some(fn_def) = self.program.functions.get(name).cloned() {
+            if fn_def.arity == 0 {
+                self.invoke_fn_control(fn_def, Vec::new(), tail)
+            } else {
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::PartialFn {
+                        fn_def,
+                        args: Vec::new(),
+                    },
+                    tail,
+                })
+            }
+        } else if let Some(disp) = self.program.class_methods.get(name).cloned() {
+            if disp.arity == 0 {
+                self.dispatch_class_method_saturated(name, &disp, Vec::new(), tail)
+            } else {
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::PartialClassMethod {
+                        name: name.to_owned(),
+                        arity: disp.arity,
+                        args: Vec::new(),
+                    },
+                    tail,
+                })
+            }
+        } else if name == "show" || name == "eq" || name == "compare" || name == "not" {
+            let arity = if name == "show" || name == "not" {
+                1
+            } else {
+                2
+            };
+            Ok(Control::ApplyVal {
+                val: RuntimeVal::BuiltinFn {
+                    name: name.to_owned(),
+                    arity,
+                    args: Vec::new(),
+                },
+                tail,
+            })
+        } else if let Some(&(canonical, arity)) = self.program.std_unqualified.get(name) {
+            if arity == 0 {
+                self.eval_builtin_fn_control(canonical, Vec::new(), tail)
+            } else {
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::BuiltinFn {
+                        name: canonical.to_owned(),
+                        arity,
+                        args: Vec::new(),
+                    },
+                    tail,
+                })
+            }
+        } else if let Some(binding) = self.program.host_functions.get(name).cloned() {
+            if binding.arity == 0 {
+                self.eval_host_fn_control(&binding, Vec::new(), tail)
+            } else {
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::BuiltinFn {
+                        name: binding.canonical_key,
+                        arity: binding.arity,
+                        args: Vec::new(),
+                    },
+                    tail,
+                })
+            }
+        } else {
+            Err(Self::err("E02102", format!("unbound identifier `{name}`")))
+        }
+    }
+
+    fn resolve_global_target(
+        &mut self,
+        name: &str,
+        target: &EvalGlobalTarget,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        match target {
+            EvalGlobalTarget::FnIdx(idx) => {
+                let fn_def = Rc::clone(&self.program.fn_table[*idx]);
+                self.invoke_or_partial_fn(fn_def, tail)
+            }
+            EvalGlobalTarget::ClassMethod { name: mname, idx } => {
+                let (_, disp) = &self.program.class_method_table[*idx];
+                if disp.arity == 0 {
+                    let disp_clone = disp.clone();
+                    self.dispatch_class_method_saturated(
+                        mname.as_ref(),
+                        &disp_clone,
+                        Vec::new(),
+                        tail,
+                    )
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::PartialClassMethod {
+                            name: mname.as_ref().to_owned(),
+                            arity: disp.arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
+                }
+            }
+            EvalGlobalTarget::Builtin { canonical, arity } => {
+                if *arity == 0 {
+                    self.eval_builtin_fn_control(canonical.as_ref(), Vec::new(), tail)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::BuiltinFn {
+                            name: canonical.as_ref().to_owned(),
+                            arity: *arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
+                }
+            }
+            EvalGlobalTarget::HostFnIdx(idx) => {
+                let binding = self.program.host_fn_table[*idx].clone();
+                if binding.arity == 0 {
+                    self.eval_host_fn_control(&binding, Vec::new(), tail)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::BuiltinFn {
+                            name: binding.canonical_key,
+                            arity: binding.arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
+                }
+            }
+            EvalGlobalTarget::Unresolved => self.resolve_global_by_name(name, tail),
+        }
+    }
+
+    fn step_eval(&mut self, expr: EvalExprRef, env: Env, tail: bool) -> EvalRes<Control> {
+        match &*expr {
+            EvalExpr::Unit => Ok(Control::ApplyVal {
                 val: RuntimeVal::Unit,
                 tail,
             }),
-            Expr::Nat(n) => Ok(Control::ApplyVal {
-                val: RuntimeVal::Nat(n),
+            EvalExpr::Bool(b) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Bool(*b),
                 tail,
             }),
-            Expr::Rat(r) => Ok(Control::ApplyVal {
-                val: RuntimeVal::Rat(r),
+            EvalExpr::Nat(n) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Nat(n.clone()),
                 tail,
             }),
-            Expr::Char(c) => Ok(Control::ApplyVal {
-                val: RuntimeVal::Char(c),
+            EvalExpr::Rat(r) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Rat(r.clone()),
                 tail,
             }),
-            Expr::String(s) => Ok(Control::ApplyVal {
-                val: RuntimeVal::String(s),
+            EvalExpr::Char(c) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Char(*c),
                 tail,
             }),
-            Expr::Symbol(s) => Ok(Control::ApplyVal {
-                val: RuntimeVal::Symbol(s),
+            EvalExpr::String(s) => Ok(Control::ApplyVal {
+                val: RuntimeVal::String(s.clone()),
                 tail,
             }),
-            Expr::Lazy(inner) => {
+            EvalExpr::Symbol(s) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Symbol(s.clone()),
+                tail,
+            }),
+            EvalExpr::Lazy(inner) => {
                 if let Some(ref mut p) = self.profiler {
                     p.on_thunk_created();
                 }
                 let thunk = Rc::new(RefCell::new(ThunkState::Pending {
                     trace_name: None,
-                    expr: inner.node,
+                    expr: inner.clone(),
                     env,
                     type_hint: None,
                 }));
@@ -2860,112 +4070,26 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
-            Expr::Var(name) => {
-                if let Some(val) = env.lookup(&name) {
-                    if let RuntimeVal::PartialFn { fn_def, args } = &val
-                        && fn_def.arity == 0
-                        && args.is_empty()
-                    {
-                        return self.invoke_fn_control(Rc::clone(fn_def), Vec::new(), tail);
+            EvalExpr::Var {
+                name,
+                is_local,
+                in_captured_module,
+                global_target,
+            } => {
+                if *is_local {
+                    if let Some(val) = env.lookup(name) {
+                        return self.resolve_var_from_env_val(val, tail);
                     }
-                    if let RuntimeVal::BuiltinFn {
-                        name: bname,
-                        arity: 0,
-                        args,
-                    } = &val
-                        && args.is_empty()
-                    {
-                        if let Some(binding) =
-                            self.program.host_functions_by_key.get(bname).cloned()
-                        {
-                            return self.eval_host_fn_control(&binding, Vec::new(), tail);
-                        }
-                        return self.eval_builtin_fn_control(bname, Vec::new(), tail);
-                    }
-                    Ok(Control::ApplyVal { val, tail })
-                } else if let Some(fn_def) = self.program.functions.get(&name).cloned() {
-                    if fn_def.arity == 0 {
-                        self.invoke_fn_control(fn_def, Vec::new(), tail)
-                    } else {
-                        Ok(Control::ApplyVal {
-                            val: RuntimeVal::PartialFn {
-                                fn_def,
-                                args: Vec::new(),
-                            },
-                            tail,
-                        })
-                    }
-                } else if let Some(disp) = self.program.class_methods.get(&name).cloned() {
-                    if disp.arity == 0 {
-                        self.dispatch_class_method_saturated(&name, &disp, Vec::new(), tail)
-                    } else {
-                        Ok(Control::ApplyVal {
-                            val: RuntimeVal::PartialClassMethod {
-                                name,
-                                arity: disp.arity,
-                                args: Vec::new(),
-                            },
-                            tail,
-                        })
-                    }
-                } else if name == "show" || name == "eq" || name == "compare" || name == "not" {
-                    let arity = if name == "show" || name == "not" {
-                        1
-                    } else {
-                        2
-                    };
-                    Ok(Control::ApplyVal {
-                        val: RuntimeVal::BuiltinFn {
-                            name,
-                            arity,
-                            args: Vec::new(),
-                        },
-                        tail,
-                    })
-                } else if let Some(&(canonical, arity)) = self.program.std_unqualified.get(&name) {
-                    if arity == 0 {
-                        self.eval_builtin_fn_control(canonical, Vec::new(), tail)
-                    } else {
-                        Ok(Control::ApplyVal {
-                            val: RuntimeVal::BuiltinFn {
-                                name: canonical.to_owned(),
-                                arity,
-                                args: Vec::new(),
-                            },
-                            tail,
-                        })
-                    }
-                } else if let Some(binding) = self.program.host_functions.get(&name).cloned() {
-                    if binding.arity == 0 {
-                        self.eval_host_fn_control(&binding, Vec::new(), tail)
-                    } else {
-                        Ok(Control::ApplyVal {
-                            val: RuntimeVal::BuiltinFn {
-                                name: binding.canonical_key,
-                                arity: binding.arity,
-                                args: Vec::new(),
-                            },
-                            tail,
-                        })
-                    }
-                } else {
-                    Err(Self::err("E02102", format!("unbound identifier `{name}`")))
+                } else if *in_captured_module
+                    && matches!(global_target, EvalGlobalTarget::Unresolved)
+                    && let Some(val) = env.lookup_module_env(name)
+                {
+                    return self.resolve_var_from_env_val(val, tail);
                 }
+                self.resolve_global_target(name, global_target, tail)
             }
-            Expr::Con(name) => {
-                if name == "True" {
-                    return Ok(Control::ApplyVal {
-                        val: RuntimeVal::Bool(true),
-                        tail,
-                    });
-                }
-                if name == "False" {
-                    return Ok(Control::ApplyVal {
-                        val: RuntimeVal::Bool(false),
-                        tail,
-                    });
-                }
-                let Some(cdef) = self.program.lookup_ctor(&env, &name) else {
+            EvalExpr::Con(name) => {
+                let Some(cdef) = self.program.lookup_ctor(&env, name) else {
                     return Err(Self::err("E02102", format!("unbound constructor `{name}`")));
                 };
                 let val = if cdef.arity == 0 {
@@ -2988,100 +4112,105 @@ impl<'a> Machine<'a> {
                 };
                 Ok(Control::ApplyVal { val, tail })
             }
-            Expr::Neg(inner) => {
+            EvalExpr::Neg(inner) => {
                 self.kont.push(Frame::UnaryNeg);
                 Ok(Control::Eval {
-                    expr: inner.node,
+                    expr: inner.clone(),
                     env,
                     tail: false,
                 })
             }
-            Expr::BinOp { op, lhs, rhs } => match op {
-                BinOp::And => {
-                    self.kont.push(Frame::ShortCircuit {
-                        is_or: false,
-                        rhs: rhs.node,
-                        env: env.clone(),
-                        tail,
-                    });
-                    Ok(Control::Eval {
-                        expr: lhs.node,
-                        env,
-                        tail: false,
-                    })
-                }
-                BinOp::Or => {
-                    self.kont.push(Frame::ShortCircuit {
-                        is_or: true,
-                        rhs: rhs.node,
-                        env: env.clone(),
-                        tail,
-                    });
-                    Ok(Control::Eval {
-                        expr: lhs.node,
-                        env,
-                        tail: false,
-                    })
-                }
-                _ => {
-                    self.kont.push(Frame::BinOpLhs {
-                        op,
-                        rhs: rhs.node,
-                        env: env.clone(),
-                    });
-                    Ok(Control::Eval {
-                        expr: lhs.node,
-                        env,
-                        tail: false,
-                    })
-                }
-            },
-            Expr::Ternary {
+            EvalExpr::ShortCircuit { is_or, lhs, rhs } => {
+                self.kont.push(Frame::ShortCircuit {
+                    is_or: *is_or,
+                    rhs: rhs.clone(),
+                    env: env.clone(),
+                    tail,
+                });
+                Ok(Control::Eval {
+                    expr: lhs.clone(),
+                    env,
+                    tail: false,
+                })
+            }
+            EvalExpr::BinOp { op, lhs, rhs } => {
+                self.kont.push(Frame::BinOpLhs {
+                    op: *op,
+                    rhs: rhs.clone(),
+                    env: env.clone(),
+                });
+                Ok(Control::Eval {
+                    expr: lhs.clone(),
+                    env,
+                    tail: false,
+                })
+            }
+            EvalExpr::Ternary {
                 cond,
                 then_br,
                 else_br,
             } => {
                 self.kont.push(Frame::TernaryCond {
-                    then_br: then_br.node,
-                    else_br: else_br.node,
+                    then_br: then_br.clone(),
+                    else_br: else_br.clone(),
                     env: env.clone(),
                     tail,
                 });
                 Ok(Control::Eval {
-                    expr: cond.node,
+                    expr: cond.clone(),
                     env,
                     tail: false,
                 })
             }
-            Expr::App(_, _) => {
-                let mut spine = Vec::new();
-                let mut cur = expr;
-                while let Expr::App(f, a) = cur {
-                    spine.push(a.node);
-                    cur = f.node;
+            EvalExpr::App { head, args } => {
+                if let EvalExpr::Var {
+                    is_local: false,
+                    global_target: EvalGlobalTarget::FnIdx(idx),
+                    ..
+                } = &**head
+                {
+                    let fn_def = Rc::clone(&self.program.fn_table[*idx]);
+                    if fn_def.arity > 0 {
+                        let callee = RuntimeVal::PartialFn {
+                            fn_def,
+                            args: Vec::new(),
+                        };
+                        let evaluated = Vec::with_capacity(args.len());
+                        return match self.advance_app_args(
+                            callee,
+                            evaluated,
+                            Rc::clone(args),
+                            0,
+                            0,
+                            env,
+                            tail,
+                        )? {
+                            StepResult::Next(ctrl) => Ok(ctrl),
+                            StepResult::Done(val) => Ok(Control::ApplyVal { val, tail }),
+                        };
+                    }
                 }
-                spine.reverse();
                 self.kont.push(Frame::AppHead {
-                    args: spine,
+                    args: Rc::clone(args),
                     env: env.clone(),
                     tail,
                 });
                 Ok(Control::Eval {
-                    expr: cur,
+                    expr: head.clone(),
                     env,
                     tail: false,
                 })
             }
-            Expr::Tuple(elems) => {
-                let mut q: VecDeque<Expr> = elems.into_iter().map(|e| e.node).collect();
-                if let Some(first) = q.pop_front() {
+            EvalExpr::Tuple(elems) => {
+                if let Some(first) = elems.first() {
                     self.kont.push(Frame::MakeTuple {
-                        done: Vec::new(),
-                        remaining: q,
+                        done: Vec::with_capacity(elems.len()),
+                        elems: Rc::clone(elems),
+                        idx: 1,
                         env: env.clone(),
                     });
                     Ok(Control::Eval {
-                        expr: first,
+                        expr: first.clone(),
                         env,
                         tail: false,
                     })
@@ -3092,16 +4221,16 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            Expr::List(elems) => {
-                let mut q: VecDeque<Expr> = elems.into_iter().map(|e| e.node).collect();
-                if let Some(first) = q.pop_front() {
+            EvalExpr::List(elems) => {
+                if let Some(first) = elems.first() {
                     self.kont.push(Frame::MakeList {
-                        done: Vec::new(),
-                        remaining: q,
+                        done: Vec::with_capacity(elems.len()),
+                        elems: Rc::clone(elems),
+                        idx: 1,
                         env: env.clone(),
                     });
                     Ok(Control::Eval {
-                        expr: first,
+                        expr: first.clone(),
                         env,
                         tail: false,
                     })
@@ -3112,19 +4241,18 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            Expr::Record { name, fields } => {
-                let mut q: VecDeque<(String, Expr)> =
-                    fields.into_iter().map(|(k, v)| (k, v.node)).collect();
-                if let Some((fname, fexpr)) = q.pop_front() {
+            EvalExpr::Record { name, fields } => {
+                if let Some((fname, fexpr)) = fields.first() {
                     self.kont.push(Frame::MakeRecord {
-                        ctor_name: name,
-                        current_field: fname,
-                        done: Vec::new(),
-                        remaining: q,
+                        ctor_name: Rc::clone(name),
+                        current_field: Rc::clone(fname),
+                        done: Vec::with_capacity(fields.len()),
+                        fields: Rc::clone(fields),
+                        idx: 1,
                         env: env.clone(),
                     });
                     Ok(Control::Eval {
-                        expr: fexpr,
+                        expr: fexpr.clone(),
                         env,
                         tail: false,
                     })
@@ -3132,30 +4260,45 @@ impl<'a> Machine<'a> {
                     Err(Self::err("E01011", "empty record literal"))
                 }
             }
-            Expr::FieldAccess { target, field } => {
-                if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, &field)
-                    && env.lookup(root_var).is_none()
-                    && !self.program.functions.contains_key(root_var)
-                {
-                    let (mod_key, sym) = match rest_segs.split_last() {
-                        Some((last, prefix)) => {
-                            let key = if prefix.is_empty() {
-                                root_var.to_owned()
-                            } else {
-                                format!("{root_var}::{}", prefix.join("::"))
-                            };
-                            (key, (*last).to_owned())
-                        }
-                        None => (root_var.to_owned(), field.clone()),
-                    };
-                    if let Some(mod_fns) =
-                        self.program.qualified_functions.get(&mod_key).or_else(|| {
-                            rest_segs.len().checked_sub(2).and_then(|idx| {
-                                self.program.qualified_functions.get(rest_segs[idx])
-                            })
+            EvalExpr::FieldAccess { target, field } => {
+                self.kont.push(Frame::FieldAccess {
+                    field: Rc::clone(field),
+                });
+                Ok(Control::Eval {
+                    expr: target.clone(),
+                    env,
+                    tail: false,
+                })
+            }
+            EvalExpr::FieldChain {
+                root_var,
+                root_is_local,
+                in_captured_module,
+                target,
+                field,
+                mod_key,
+                fallback_mod_key,
+                sym,
+            } => {
+                let shadowed_by_env = if *root_is_local {
+                    env.lookup(root_var).is_some()
+                } else if *in_captured_module {
+                    env.lookup_module_env(root_var).is_some()
+                } else {
+                    false
+                };
+                if !shadowed_by_env && !self.program.functions.contains_key(root_var.as_ref()) {
+                    if let Some(mod_fns) = self
+                        .program
+                        .qualified_functions
+                        .get(mod_key.as_ref())
+                        .or_else(|| {
+                            fallback_mod_key
+                                .as_ref()
+                                .and_then(|fk| self.program.qualified_functions.get(fk.as_ref()))
                         })
                     {
-                        if let Some(fn_def) = mod_fns.get(&sym).cloned() {
+                        if let Some(fn_def) = mod_fns.get(sym.as_ref()).cloned() {
                             return self.invoke_or_partial_fn(fn_def, tail);
                         }
                         return Err(Self::err(
@@ -3165,13 +4308,13 @@ impl<'a> Machine<'a> {
                     } else if let Some(mod_fns) = self
                         .program
                         .qualified_host_functions
-                        .get(&mod_key)
+                        .get(mod_key.as_ref())
                         .or_else(|| {
-                            rest_segs.len().checked_sub(2).and_then(|idx| {
-                                self.program.qualified_host_functions.get(rest_segs[idx])
+                            fallback_mod_key.as_ref().and_then(|fk| {
+                                self.program.qualified_host_functions.get(fk.as_ref())
                             })
                         })
-                        && let Some(binding) = mod_fns.get(&sym).cloned()
+                        && let Some(binding) = mod_fns.get(sym.as_ref()).cloned()
                     {
                         if binding.arity == 0 {
                             return self.eval_host_fn_control(&binding, Vec::new(), tail);
@@ -3186,82 +4329,95 @@ impl<'a> Machine<'a> {
                         });
                     }
                 }
-                self.kont.push(Frame::FieldAccess { field });
+                self.kont.push(Frame::FieldAccess {
+                    field: Rc::clone(field),
+                });
                 Ok(Control::Eval {
-                    expr: target.node,
+                    expr: target.clone(),
                     env,
                     tail: false,
                 })
             }
-            Expr::Case {
+            EvalExpr::Case {
                 scrutinee,
                 branches,
             } => {
                 self.kont.push(Frame::CaseScrutinee {
-                    branches: branches.into_iter().map(|b| b.node).collect(),
+                    branches: Rc::clone(branches),
                     env: env.clone(),
                     tail,
                 });
                 Ok(Control::Eval {
-                    expr: scrutinee.node,
+                    expr: scrutinee.clone(),
                     env,
                     tail: false,
                 })
             }
-            Expr::Assume { cond, body } => match self.config.assume_mode {
+            EvalExpr::Assume { cond, body } => match self.config.assume_mode {
                 AssumeMode::Trust => Ok(Control::Eval {
-                    expr: body.node,
+                    expr: body.clone(),
                     env,
                     tail,
                 }),
                 AssumeMode::Check => {
                     self.kont.push(Frame::AssumeCond {
-                        body: body.node,
+                        body: body.clone(),
                         env: env.clone(),
                         tail,
                     });
                     Ok(Control::Eval {
-                        expr: cond.node,
+                        expr: cond.clone(),
                         env,
                         tail: false,
                     })
                 }
             },
-            Expr::Perform { effect, op, args } => {
-                let mut expr_args: VecDeque<Expr> = args.into_iter().map(|a| a.node).collect();
-                if let Some(first) = expr_args.pop_front() {
+            EvalExpr::Perform { effect, op, args } => {
+                if let Some(first) = args.first() {
                     self.kont.push(Frame::PerformArgs {
-                        effect,
-                        op,
-                        evaluated: Vec::new(),
-                        remaining: expr_args,
+                        effect: effect.clone(),
+                        op: Rc::clone(op),
+                        evaluated: Vec::with_capacity(args.len()),
+                        args: Rc::clone(args),
+                        idx: 1,
                         env: env.clone(),
                         tail,
                     });
                     Ok(Control::Eval {
-                        expr: first,
+                        expr: first.clone(),
                         env,
                         tail: false,
                     })
                 } else {
-                    self.dispatch_perform(effect, op, Vec::new(), tail)
+                    self.dispatch_perform(effect.as_deref(), op, Vec::new(), tail)
                 }
             }
-            Expr::Handle {
+            EvalExpr::Handle {
                 body,
-                return_clauses,
+                return_clause,
                 op_clauses,
+                too_many_returns,
             } => {
-                if return_clauses.len() > 1 {
+                if *too_many_returns {
                     return Err(Self::err(
                         "E04005",
                         "multiple `return` clauses in `handle` block",
                     ));
                 }
-                let op_frames = self.build_handler_op_frames(op_clauses)?;
+                for oc in op_clauses.iter() {
+                    if oc.is_host_effect {
+                        return Err(Self::err(
+                            "E04006",
+                            format!(
+                                "cannot handle protected host effect `{}`",
+                                oc.effect.as_deref().unwrap_or("")
+                            ),
+                        ));
+                    }
+                }
                 let handler = HandlerFrame {
-                    return_clause: return_clauses.into_iter().next().map(|r| r.node),
-                    op_clauses: op_frames,
+                    return_clause: return_clause.clone(),
+                    op_clauses: Rc::clone(op_clauses),
                     env: env.clone(),
                 };
                 self.kont.push(Frame::Handle {
@@ -3270,12 +4426,12 @@ impl<'a> Machine<'a> {
                     tail,
                 });
                 Ok(Control::Eval {
-                    expr: body.node,
+                    expr: body.clone(),
                     env,
                     tail: true,
                 })
             }
-            Expr::Resume => {
+            EvalExpr::Resume => {
                 let Some(val) = env.lookup("__resume") else {
                     return Err(Self::err(
                         "E04007",
@@ -3284,64 +4440,71 @@ impl<'a> Machine<'a> {
                 };
                 Ok(Control::ApplyVal { val, tail })
             }
-            Expr::Qualified(segs) => {
-                if let Some(spec) = crate::stdlib::lookup_qualified_segs(&segs) {
-                    if spec.arity == 0 {
-                        self.eval_builtin_fn_control(spec.canonical, Vec::new(), tail)
+            EvalExpr::Qualified(qtarget) => match qtarget {
+                EvalQualifiedTarget::Builtin { canonical, arity } => {
+                    if *arity == 0 {
+                        self.eval_builtin_fn_control(canonical.as_ref(), Vec::new(), tail)
                     } else {
                         Ok(Control::ApplyVal {
                             val: RuntimeVal::BuiltinFn {
-                                name: spec.canonical.to_owned(),
-                                arity: spec.arity,
+                                name: canonical.as_ref().to_owned(),
+                                arity: *arity,
                                 args: Vec::new(),
                             },
                             tail,
                         })
                     }
-                } else if segs.len() >= 2
-                    && let Some(sym) = segs.last()
-                    && let Some(mod_fns) = self
-                        .program
-                        .qualified_functions
-                        .get(&segs[..segs.len() - 1].join("::"))
-                        .or_else(|| self.program.qualified_functions.get(&segs[segs.len() - 2]))
-                        .or_else(|| self.program.qualified_functions.get(&segs[0]))
-                    && let Some(fn_def) = mod_fns.get(sym).cloned()
-                {
-                    self.invoke_or_partial_fn(fn_def, tail)
-                } else if segs.len() >= 2
-                    && let Some(sym) = segs.last()
-                    && let Some(mod_fns) = self
-                        .program
-                        .qualified_host_functions
-                        .get(&segs[..segs.len() - 1].join("::"))
-                        .or_else(|| {
-                            self.program
-                                .qualified_host_functions
-                                .get(&segs[segs.len() - 2])
-                        })
-                        .or_else(|| self.program.qualified_host_functions.get(&segs[0]))
-                    && let Some(binding) = mod_fns.get(sym).cloned()
-                {
-                    if binding.arity == 0 {
-                        self.eval_host_fn_control(&binding, Vec::new(), tail)
-                    } else {
-                        Ok(Control::ApplyVal {
-                            val: RuntimeVal::BuiltinFn {
-                                name: binding.canonical_key,
-                                arity: binding.arity,
-                                args: Vec::new(),
-                            },
-                            tail,
-                        })
-                    }
-                } else {
-                    Err(Self::err(
-                        "E02101",
-                        format!("unsupported qualified symbol `{}`", segs.join(".")),
-                    ))
                 }
-            }
+                EvalQualifiedTarget::Fallback {
+                    mod_full,
+                    mod_prev,
+                    mod_first,
+                    sym,
+                    joined_dot,
+                } => {
+                    if let Some(mod_prev_s) = mod_prev.as_deref()
+                        && let Some(mod_fns) = self
+                            .program
+                            .qualified_functions
+                            .get(mod_full.as_ref())
+                            .or_else(|| self.program.qualified_functions.get(mod_prev_s))
+                            .or_else(|| self.program.qualified_functions.get(mod_first.as_ref()))
+                        && let Some(fn_def) = mod_fns.get(sym.as_ref()).cloned()
+                    {
+                        self.invoke_or_partial_fn(fn_def, tail)
+                    } else if let Some(mod_prev_s) = mod_prev.as_deref()
+                        && let Some(mod_fns) = self
+                            .program
+                            .qualified_host_functions
+                            .get(mod_full.as_ref())
+                            .or_else(|| self.program.qualified_host_functions.get(mod_prev_s))
+                            .or_else(|| {
+                                self.program
+                                    .qualified_host_functions
+                                    .get(mod_first.as_ref())
+                            })
+                        && let Some(binding) = mod_fns.get(sym.as_ref()).cloned()
+                    {
+                        if binding.arity == 0 {
+                            self.eval_host_fn_control(&binding, Vec::new(), tail)
+                        } else {
+                            Ok(Control::ApplyVal {
+                                val: RuntimeVal::BuiltinFn {
+                                    name: binding.canonical_key,
+                                    arity: binding.arity,
+                                    args: Vec::new(),
+                                },
+                                tail,
+                            })
+                        }
+                    } else {
+                        Err(Self::err(
+                            "E02101",
+                            format!("unsupported qualified symbol `{joined_dot}`"),
+                        ))
+                    }
+                }
+            },
         }
     }
 
@@ -3359,9 +4522,9 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn resolve_effect_name(&self, explicit: Option<String>, op: &str) -> Option<String> {
-        if explicit.is_some() {
-            return explicit;
+    fn resolve_effect_name(&self, explicit: Option<&str>, op: &str) -> Option<String> {
+        if let Some(e) = explicit {
+            return Some(e.to_owned());
         }
         let candidates = self.program.op_to_effect.get(op)?;
         if candidates.len() == 1 {
@@ -3373,32 +4536,6 @@ impl<'a> Machine<'a> {
 
     fn is_host_effect(&self, eff_name: &str) -> bool {
         is_protected_host_effect(eff_name) || self.program.custom_host_effects.contains(eff_name)
-    }
-
-    fn build_handler_op_frames(
-        &self,
-        op_clauses: Vec<crate::syntax::Spanned<HandleOpClause>>,
-    ) -> EvalRes<Vec<HandlerOpFrame>> {
-        let mut out = Vec::with_capacity(op_clauses.len());
-        for oc in op_clauses {
-            let oc = oc.node;
-            let resolved = self.resolve_effect_name(oc.effect, &oc.op);
-            if let Some(ref eff_name) = resolved
-                && self.is_host_effect(eff_name)
-            {
-                return Err(Self::err(
-                    "E04006",
-                    format!("cannot handle protected host effect `{eff_name}`"),
-                ));
-            }
-            out.push(HandlerOpFrame {
-                effect: resolved,
-                op: oc.op,
-                params: oc.params.into_iter().map(|p| p.node).collect(),
-                body: oc.body.node,
-            });
-        }
-        Ok(out)
     }
 
     fn invoke_host_effect(
@@ -3474,12 +4611,12 @@ impl<'a> Machine<'a> {
 
     fn dispatch_perform(
         &mut self,
-        effect: Option<String>,
-        op: String,
+        effect: Option<&str>,
+        op: &str,
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
-        let resolved_effect = self.resolve_effect_name(effect, &op);
+        let resolved_effect = self.resolve_effect_name(effect, op);
         if let Some(ref eff_name) = resolved_effect
             && self.is_host_effect(eff_name)
         {
@@ -3487,18 +4624,18 @@ impl<'a> Machine<'a> {
                 let thunk = args[thunk_idx].clone();
                 self.kont.push(Frame::PerformForceHostArgs {
                     effect: eff_name.clone(),
-                    op,
+                    op: op.to_owned(),
                     args,
                     idx: thunk_idx,
                     tail,
                 });
                 return self.force_or_continue(thunk, false);
             }
-            return self.invoke_host_effect(eff_name, &op, args, tail);
+            return self.invoke_host_effect(eff_name, op, args, tail);
         }
 
         let Some(handler_idx) = self.kont.iter().rposition(|frame| match frame {
-            Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), &op),
+            Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), op),
             _ => false,
         }) else {
             if let Some(ref eff_name) = resolved_effect
@@ -3508,11 +4645,11 @@ impl<'a> Machine<'a> {
                 for a in args {
                     forced_args.push(self.deep_force_runtime(a)?);
                 }
-                return self.invoke_test_effect(eff_name, &op, forced_args, tail);
+                return self.invoke_test_effect(eff_name, op, forced_args, tail);
             }
             let label = match resolved_effect {
                 Some(e) => format!("{e}.{op}"),
-                None => op,
+                None => op.to_owned(),
             };
             return Err(Self::err(
                 "E04001",
@@ -3541,18 +4678,9 @@ impl<'a> Machine<'a> {
             Vec::new()
         };
 
-        let clauses: Vec<HandlerOpFrame> = handler
-            .op_clauses
-            .iter()
-            .filter(|oc| {
-                oc.op == op
-                    && match (resolved_effect.as_deref(), oc.effect.as_deref()) {
-                        (Some(e1), Some(e2)) => e1 == e2,
-                        (None, _) | (_, None) => true,
-                    }
-            })
-            .cloned()
-            .collect();
+        let clauses = Rc::clone(&handler.op_clauses);
+        let resolved_eff_rc = resolved_effect.as_deref().map(Rc::from);
+        let op_rc: Rc<str> = Rc::from(op);
 
         let eff_start_us = if let Some(ref mut p) = self.profiler {
             p.on_dispatch_perform_capture(call_return_count);
@@ -3563,7 +4691,7 @@ impl<'a> Machine<'a> {
         let eff_key = if eff_start_us.is_some() {
             match &resolved_effect {
                 Some(e) => format!("{e}.{op}"),
-                None => op.clone(),
+                None => op.to_owned(),
             }
         } else {
             String::new()
@@ -3576,11 +4704,13 @@ impl<'a> Machine<'a> {
             captured_frames,
             call_return_count,
             captured_hints,
+            resolved_eff_rc,
+            op_rc,
             clauses,
             0,
             args,
             0,
-            BTreeMap::new(),
+            Vec::new(),
         );
         if let (Some(start_us), Some(p)) = (eff_start_us, self.profiler.as_mut()) {
             let now = p.charge_current();
@@ -3598,15 +4728,19 @@ impl<'a> Machine<'a> {
         captured_frames: Vec<Frame>,
         call_return_count: usize,
         captured_hints: Vec<TypeHint>,
-        clauses: Vec<HandlerOpFrame>,
+        resolved_effect: Option<Rc<str>>,
+        op: Rc<str>,
+        clauses: Rc<[EvalHandlerOp]>,
         mut clause_idx: usize,
         args: Vec<RuntimeVal>,
         mut arg_idx: usize,
-        mut acc_bindings: BTreeMap<String, RuntimeVal>,
+        mut acc_bindings: Vec<(Rc<str>, RuntimeVal)>,
     ) -> EvalRes<Control> {
         while clause_idx < clauses.len() {
             let clause = &clauses[clause_idx];
-            if clause.params.len() != args.len() {
+            if !clause.matches_op(resolved_effect.as_deref(), op.as_ref())
+                || clause.params.len() != args.len()
+            {
                 clause_idx += 1;
                 arg_idx = 0;
                 acc_bindings.clear();
@@ -3614,16 +4748,22 @@ impl<'a> Machine<'a> {
             }
             let mut matched = true;
             while arg_idx < args.len() {
-                match try_match_pattern(&clause.params[arg_idx], &args[arg_idx]) {
-                    MatchStep::Matched(b) => {
-                        acc_bindings.extend(b);
+                let saved_len = acc_bindings.len();
+                match try_match_pattern_into(
+                    &clause.params[arg_idx],
+                    &args[arg_idx],
+                    &mut acc_bindings,
+                ) {
+                    MatchIntoStep::Matched => {
                         arg_idx += 1;
                     }
-                    MatchStep::Mismatch => {
+                    MatchIntoStep::Mismatch => {
+                        acc_bindings.truncate(saved_len);
                         matched = false;
                         break;
                     }
-                    MatchStep::NeedForce(cell) => {
+                    MatchIntoStep::NeedForce(cell) => {
+                        acc_bindings.truncate(saved_len);
                         self.kont.push(Frame::ResumeOpMatch {
                             handler,
                             saved_hint_len,
@@ -3631,6 +4771,8 @@ impl<'a> Machine<'a> {
                             captured_frames,
                             call_return_count,
                             captured_hints,
+                            resolved_effect,
+                            op,
                             clauses,
                             clause_idx,
                             args,
@@ -3642,14 +4784,9 @@ impl<'a> Machine<'a> {
                 }
             }
             if matched {
-                let body = clause.body.clone();
-                let kind = classify_handler_clause(&body);
-                if matches!(kind, HandlerKind::TailResumptive)
-                    && let Expr::App(ref callee, ref resume_arg) = body
-                    && matches!(callee.node, Expr::Resume)
-                {
-                    let clause_env = Env::scope(acc_bindings, Some(handler.env.clone()));
-                    let resume_arg_expr = resume_arg.node.clone();
+                if let Some(resume_arg_expr) = &clause.tail_resume_arg {
+                    let clause_env = Env::extend_from_vec(handler.env.clone(), acc_bindings);
+                    let resume_arg_expr = resume_arg_expr.clone();
                     self.kont.push(Frame::TailResumptiveResume {
                         handler,
                         handle_tail,
@@ -3664,7 +4801,8 @@ impl<'a> Machine<'a> {
                     });
                 }
 
-                if !matches!(kind, HandlerKind::Abortive) {
+                let body = clause.body.clone();
+                if !matches!(clause.kind, HandlerKind::Abortive) {
                     let cont = Rc::new(CapturedCont {
                         handler: handler.clone(),
                         handle_tail,
@@ -3675,11 +4813,11 @@ impl<'a> Machine<'a> {
                     if let Some(ref mut p) = self.profiler {
                         p.register_captured_cont(Rc::as_ptr(&cont) as usize);
                     }
-                    acc_bindings.insert("__resume".to_owned(), RuntimeVal::Continuation(cont));
+                    acc_bindings.push((Rc::from("__resume"), RuntimeVal::Continuation(cont)));
                 } else if let Some(ref mut p) = self.profiler {
                     p.discard_captured_cont();
                 }
-                let clause_env = Env::scope(acc_bindings, Some(handler.env.clone()));
+                let clause_env = Env::extend_from_vec(handler.env.clone(), acc_bindings);
                 return Ok(Control::Eval {
                     expr: body,
                     env: clause_env,
@@ -3710,12 +4848,16 @@ impl<'a> Machine<'a> {
                 tail: handle_tail,
             });
         };
-        let mut bindings = Vec::new();
-        match try_match_pattern_into(&ret_clause.pat.node, &val, &mut bindings) {
+        let mut bindings = if ret_clause.binding_hint > 0 {
+            Vec::with_capacity(ret_clause.binding_hint)
+        } else {
+            Vec::new()
+        };
+        match try_match_pattern_into(&ret_clause.pat, &val, &mut bindings) {
             MatchIntoStep::Matched => {
                 let ret_env = Env::extend_from_vec(handler.env, bindings);
                 Ok(Control::Eval {
-                    expr: ret_clause.body.node,
+                    expr: ret_clause.body.clone(),
                     env: ret_env,
                     tail: handle_tail,
                 })
@@ -3792,10 +4934,8 @@ impl<'a> Machine<'a> {
         if self.config.record_trace {
             self.stats.trace.push(format!("call:{}", fn_def.name));
         }
-        if let Some(ref rt) = fn_def.return_type
-            && let Some(hint) = type_expr_hint_from(rt)
-        {
-            self.target_type_hints.push(hint);
+        if let Some(ref hint) = fn_def.return_type_hint {
+            self.target_type_hints.push(hint.clone());
         }
         let base_env = fn_def
             .captured_env
@@ -3812,76 +4952,39 @@ impl<'a> Machine<'a> {
     }
 
     fn build_where_env(&mut self, fn_def: &FnDef, base_env: Env) -> Env {
-        let Some(last_eq) = fn_def.equations.last() else {
+        let Some(tmpl) = fn_def
+            .equations
+            .last()
+            .and_then(|eq| eq.where_template.as_ref())
+        else {
             return base_env;
         };
-        if last_eq.where_clauses.is_empty() {
-            return base_env;
-        }
         let where_map = Rc::new(RefCell::new(BTreeMap::new()));
         let where_env = Env::where_frame(Rc::clone(&where_map), Some(base_env));
 
-        let mut where_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
-        let mut where_sigs: BTreeMap<String, TypeExpr> = BTreeMap::new();
-        for wc in &last_eq.where_clauses {
-            for item in &wc.node {
-                match &item.node {
-                    WhereItem::Eq(weq) => {
-                        where_eqs
-                            .entry(weq.name.clone())
-                            .or_default()
-                            .push(weq.clone());
-                    }
-                    WhereItem::Sig { name, ty, .. } => {
-                        where_sigs.insert(name.clone(), ty.node.clone());
-                    }
-                }
-            }
-        }
-
         let mut map_ref = where_map.borrow_mut();
-        for (wname, weqs) in where_eqs {
-            let arity = weqs.first().map_or(0, |e| e.params.len());
-            let sig_ty = where_sigs.get(&wname);
-            if arity == 0
-                && weqs.len() == 1
-                && let EqBody::Simple(body_expr) = &weqs[0].body
-            {
-                if let Some(ref mut p) = self.profiler {
-                    p.on_thunk_created();
-                }
-                let thunk = Rc::new(RefCell::new(ThunkState::Pending {
-                    trace_name: Some(format!("thunk:{wname}")),
-                    expr: body_expr.node.clone(),
-                    env: where_env.clone(),
-                    type_hint: sig_ty.and_then(type_expr_hint_from),
-                }));
-                map_ref.insert(wname, RuntimeVal::Thunk(thunk));
-            } else {
-                let mut lazy_params = vec![false; arity];
-                for eq in &weqs {
-                    for (i, p) in eq.params.iter().enumerate() {
-                        if matches!(p.node, Pattern::Lazy(_)) {
-                            lazy_params[i] = true;
-                        }
-                    }
-                }
-                let local_def = Rc::new(FnDef {
-                    name: wname.clone(),
-                    arity,
-                    lazy_params,
-                    return_type: sig_ty.map(|t| extract_ret_type(t, arity)),
-                    equations: weqs,
-                    captured_env: Some(where_env.clone()),
-                });
-                map_ref.insert(
-                    wname,
-                    RuntimeVal::PartialFn {
-                        fn_def: local_def,
-                        args: Vec::new(),
-                    },
-                );
+        for thunk_spec in &tmpl.thunks {
+            if let Some(ref mut p) = self.profiler {
+                p.on_thunk_created();
             }
+            let thunk = Rc::new(RefCell::new(ThunkState::Pending {
+                trace_name: Some(Rc::clone(&thunk_spec.trace_name)),
+                expr: thunk_spec.expr.clone(),
+                env: where_env.clone(),
+                type_hint: thunk_spec.type_hint.clone(),
+            }));
+            map_ref.insert(thunk_spec.name.clone(), RuntimeVal::Thunk(thunk));
+        }
+        for fn_spec in &tmpl.fns {
+            let mut local_def = fn_spec.fn_def_template.clone();
+            local_def.captured_env = Some(where_env.clone());
+            map_ref.insert(
+                fn_spec.name.clone(),
+                RuntimeVal::PartialFn {
+                    fn_def: Rc::new(local_def),
+                    args: Vec::new(),
+                },
+            );
         }
         drop(map_ref);
         where_env
@@ -3902,9 +5005,13 @@ impl<'a> Machine<'a> {
             ));
         }
         let eq = &fn_def.equations[eq_idx];
-        let mut combined_bindings = Vec::new();
+        let mut combined_bindings = if eq.binding_hint > 0 {
+            Vec::with_capacity(eq.binding_hint)
+        } else {
+            Vec::new()
+        };
         for (arg_idx, (pat, val)) in eq.params.iter().zip(args.iter()).enumerate() {
-            match try_match_pattern_into(&pat.node, val, &mut combined_bindings) {
+            match try_match_pattern_into(pat, val, &mut combined_bindings) {
                 MatchIntoStep::Matched => {}
                 MatchIntoStep::Mismatch => {
                     return Ok(Control::MatchEqs {
@@ -3931,16 +5038,21 @@ impl<'a> Machine<'a> {
 
         let body_env = Env::extend_from_vec(fn_env.clone(), combined_bindings);
         match &eq.body {
-            EqBody::Simple(e) => Ok(Control::Eval {
-                expr: e.node.clone(),
+            EvalEqBody::Simple(e) => Ok(Control::Eval {
+                expr: e.clone(),
                 env: body_env,
                 tail,
             }),
-            EqBody::Guarded(guards) => self.eval_guard_at(
-                guards.iter().map(|g| g.node.clone()).collect(),
+            EvalEqBody::Guarded(guards) => self.eval_guard_at(
+                Rc::clone(guards),
                 0,
                 body_env,
-                Some((fn_def, eq_idx, args, fn_env)),
+                Some(Box::new(GuardFallbackEq {
+                    fn_def,
+                    eq_idx,
+                    args,
+                    fn_env,
+                })),
                 None,
                 tail,
             ),
@@ -3950,7 +5062,7 @@ impl<'a> Machine<'a> {
     fn step_match_case(
         &mut self,
         scrutinee: RuntimeVal,
-        branches: Vec<CaseBranch>,
+        branches: Rc<[EvalCaseBranch]>,
         branch_idx: usize,
         env: Env,
         tail: bool,
@@ -3961,22 +5073,32 @@ impl<'a> Machine<'a> {
                 "non-exhaustive pattern match in `case` expression",
             ));
         }
-        let mut bindings = Vec::new();
-        match try_match_pattern_into(&branches[branch_idx].pat.node, &scrutinee, &mut bindings) {
+        let branch = &branches[branch_idx];
+        let mut bindings = if branch.binding_hint > 0 {
+            Vec::with_capacity(branch.binding_hint)
+        } else {
+            Vec::new()
+        };
+        match try_match_pattern_into(&branch.pat, &scrutinee, &mut bindings) {
             MatchIntoStep::Matched => {
                 let branch_env = Env::extend_from_vec(env.clone(), bindings);
-                match &branches[branch_idx].body {
-                    EqBody::Simple(e) => Ok(Control::Eval {
-                        expr: e.node.clone(),
+                match &branch.body {
+                    EvalEqBody::Simple(e) => Ok(Control::Eval {
+                        expr: e.clone(),
                         env: branch_env,
                         tail,
                     }),
-                    EqBody::Guarded(guards) => self.eval_guard_at(
-                        guards.iter().map(|g| g.node.clone()).collect(),
+                    EvalEqBody::Guarded(guards) => self.eval_guard_at(
+                        Rc::clone(guards),
                         0,
                         branch_env,
                         None,
-                        Some((scrutinee, branches, branch_idx, env)),
+                        Some(Box::new(GuardFallbackCase {
+                            scrutinee,
+                            branches,
+                            branch_idx,
+                            env,
+                        })),
                         tail,
                     ),
                 }
@@ -4002,29 +5124,29 @@ impl<'a> Machine<'a> {
 
     fn eval_guard_at(
         &mut self,
-        guards: Vec<GuardBranch>,
+        guards: Rc<[EvalGuardBranch]>,
         guard_idx: usize,
         pat_env: Env,
-        fallback_eq: Option<(Rc<FnDef>, usize, Vec<RuntimeVal>, Env)>,
-        fallback_case: Option<(RuntimeVal, Vec<CaseBranch>, usize, Env)>,
+        fallback_eq: Option<Box<GuardFallbackEq>>,
+        fallback_case: Option<Box<GuardFallbackCase>>,
         tail: bool,
     ) -> EvalRes<Control> {
         if guard_idx >= guards.len() {
-            if let Some((fn_def, eq_idx, args, fn_env)) = fallback_eq {
+            if let Some(fb) = fallback_eq {
                 return Ok(Control::MatchEqs {
-                    fn_def,
-                    eq_idx: eq_idx + 1,
-                    args,
-                    fn_env,
+                    fn_def: fb.fn_def,
+                    eq_idx: fb.eq_idx + 1,
+                    args: fb.args,
+                    fn_env: fb.fn_env,
                     tail,
                 });
             }
-            if let Some((scrutinee, branches, branch_idx, env)) = fallback_case {
+            if let Some(fb) = fallback_case {
                 return Ok(Control::MatchCase {
-                    scrutinee,
-                    branches,
-                    branch_idx: branch_idx + 1,
-                    env,
+                    scrutinee: fb.scrutinee,
+                    branches: fb.branches,
+                    branch_idx: fb.branch_idx + 1,
+                    env: fb.env,
                     tail,
                 });
             }
@@ -4032,14 +5154,14 @@ impl<'a> Machine<'a> {
         }
 
         let g = &guards[guard_idx];
-        match &g.cond.node {
-            GuardCond::Otherwise => Ok(Control::Eval {
-                expr: g.body.node.clone(),
+        match &g.cond {
+            EvalGuardCond::Otherwise => Ok(Control::Eval {
+                expr: g.body.clone(),
                 env: pat_env,
                 tail,
             }),
-            GuardCond::Expr(cond_e) => {
-                let cond_expr = cond_e.node.clone();
+            EvalGuardCond::Expr(cond_e) => {
+                let cond_expr = cond_e.clone();
                 self.kont.push(Frame::GuardCond {
                     guards,
                     guard_idx,
@@ -4207,33 +5329,24 @@ impl<'a> Machine<'a> {
                     });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                let mut remaining = VecDeque::with_capacity(args.len());
-                let lazy_flags: Vec<bool> = match &val {
-                    RuntimeVal::PartialFn { fn_def, args: prev } => (0..args.len())
-                        .map(|i| {
-                            fn_def
-                                .lazy_params
-                                .get(prev.len() + i)
-                                .copied()
-                                .unwrap_or(false)
-                        })
-                        .collect(),
-                    _ => vec![false; args.len()],
+                let prev_len = match &val {
+                    RuntimeVal::PartialFn { args: prev, .. } => prev.len(),
+                    _ => 0,
                 };
-                for (expr, is_lazy) in args.into_iter().zip(lazy_flags) {
-                    remaining.push_back((expr, is_lazy));
-                }
-                self.advance_app_args(val, Vec::new(), remaining, env, app_tail)
+                let evaluated = Vec::with_capacity(args.len());
+                self.advance_app_args(val, evaluated, args, 0, prev_len, env, app_tail)
             }
             Frame::AppArg {
                 callee,
                 mut evaluated,
-                remaining,
+                args,
+                idx,
+                prev_len,
                 env,
                 tail: app_tail,
             } => {
                 evaluated.push(val);
-                self.advance_app_args(callee, evaluated, remaining, env, app_tail)
+                self.advance_app_args(callee, evaluated, args, idx, prev_len, env, app_tail)
             }
             Frame::ApplyExcess {
                 extra,
@@ -4241,14 +5354,17 @@ impl<'a> Machine<'a> {
             } => self.apply_saturated(val, extra, ex_tail),
             Frame::MakeTuple {
                 mut done,
-                mut remaining,
+                elems,
+                idx,
                 env,
             } => {
                 done.push(val);
-                if let Some(next_expr) = remaining.pop_front() {
+                if let Some(next_expr) = elems.get(idx) {
+                    let next_expr = next_expr.clone();
                     self.kont.push(Frame::MakeTuple {
                         done,
-                        remaining,
+                        elems,
+                        idx: idx + 1,
                         env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
@@ -4265,14 +5381,17 @@ impl<'a> Machine<'a> {
             }
             Frame::MakeList {
                 mut done,
-                mut remaining,
+                elems,
+                idx,
                 env,
             } => {
                 done.push(val);
-                if let Some(next_expr) = remaining.pop_front() {
+                if let Some(next_expr) = elems.get(idx) {
+                    let next_expr = next_expr.clone();
                     self.kont.push(Frame::MakeList {
                         done,
-                        remaining,
+                        elems,
+                        idx: idx + 1,
                         env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
@@ -4295,16 +5414,20 @@ impl<'a> Machine<'a> {
                 ctor_name,
                 current_field,
                 mut done,
-                mut remaining,
+                fields,
+                idx,
                 env,
             } => {
                 done.push((current_field, val));
-                if let Some((next_field, next_expr)) = remaining.pop_front() {
+                if let Some((next_field, next_expr)) = fields.get(idx) {
+                    let next_field = Rc::clone(next_field);
+                    let next_expr = next_expr.clone();
                     self.kont.push(Frame::MakeRecord {
                         ctor_name,
                         current_field: next_field,
                         done,
-                        remaining,
+                        fields,
+                        idx: idx + 1,
                         env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
@@ -4313,7 +5436,7 @@ impl<'a> Machine<'a> {
                         tail: false,
                     }))
                 } else {
-                    let Some(cdef) = self.program.lookup_ctor(&env, &ctor_name) else {
+                    let Some(cdef) = self.program.lookup_ctor(&env, ctor_name.as_ref()) else {
                         return Err(Self::err(
                             "E02102",
                             format!("unbound record constructor `{ctor_name}`"),
@@ -4327,7 +5450,8 @@ impl<'a> Machine<'a> {
                     };
                     let mut ordered_vals = Vec::with_capacity(ordered_names.len());
                     for req in ordered_names {
-                        let Some((_, v)) = done.iter().find(|(k, _)| k == req) else {
+                        let Some((_, v)) = done.iter().find(|(k, _)| k.as_ref() == req.as_str())
+                        else {
                             return Err(Self::err(
                                 "E02108",
                                 format!("missing field `{req}` in record `{ctor_name}`"),
@@ -4338,7 +5462,7 @@ impl<'a> Machine<'a> {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
                             type_name: cdef.type_name.clone(),
-                            ctor_name,
+                            ctor_name: ctor_name.as_ref().to_owned(),
                             type_module: cdef.type_module.clone(),
                             fields: ordered_vals,
                             field_names: Some(ordered_names.clone()),
@@ -4357,7 +5481,7 @@ impl<'a> Machine<'a> {
                     field_names: Some(names),
                     ..
                 } = val
-                    && let Some(idx) = names.iter().position(|n| n == &field)
+                    && let Some(idx) = names.iter().position(|n| n.as_str() == field.as_ref())
                 {
                     let extracted = fields[idx].clone();
                     return Ok(StepResult::Next(Control::ApplyVal {
@@ -4408,7 +5532,7 @@ impl<'a> Machine<'a> {
                 };
                 if b {
                     Ok(StepResult::Next(Control::Eval {
-                        expr: guards[guard_idx].body.node.clone(),
+                        expr: guards[guard_idx].body.clone(),
                         env: pat_env,
                         tail: guard_tail,
                     }))
@@ -4515,17 +5639,20 @@ impl<'a> Machine<'a> {
                 effect,
                 op,
                 mut evaluated,
-                mut remaining,
+                args,
+                idx,
                 env,
                 tail: perf_tail,
             } => {
                 evaluated.push(val);
-                if let Some(next_expr) = remaining.pop_front() {
+                if let Some(next_expr) = args.get(idx) {
+                    let next_expr = next_expr.clone();
                     self.kont.push(Frame::PerformArgs {
                         effect,
                         op,
                         evaluated,
-                        remaining,
+                        args,
+                        idx: idx + 1,
                         env: env.clone(),
                         tail: perf_tail,
                     });
@@ -4535,9 +5662,12 @@ impl<'a> Machine<'a> {
                         tail: false,
                     }))
                 } else {
-                    Ok(StepResult::Next(
-                        self.dispatch_perform(effect, op, evaluated, perf_tail)?,
-                    ))
+                    Ok(StepResult::Next(self.dispatch_perform(
+                        effect.as_deref(),
+                        &op,
+                        evaluated,
+                        perf_tail,
+                    )?))
                 }
             }
             Frame::PerformForceHostArgs {
@@ -4576,6 +5706,8 @@ impl<'a> Machine<'a> {
                 captured_frames,
                 call_return_count,
                 captured_hints,
+                resolved_effect,
+                op,
                 clauses,
                 clause_idx,
                 mut args,
@@ -4590,6 +5722,8 @@ impl<'a> Machine<'a> {
                     captured_frames,
                     call_return_count,
                     captured_hints,
+                    resolved_effect,
+                    op,
                     clauses,
                     clause_idx,
                     args,
@@ -4650,15 +5784,28 @@ impl<'a> Machine<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_app_args(
         &mut self,
         callee: RuntimeVal,
         mut evaluated: Vec<RuntimeVal>,
-        mut remaining: VecDeque<(Expr, bool)>,
+        args: Rc<[EvalExprRef]>,
+        mut idx: usize,
+        prev_len: usize,
         env: Env,
         tail: bool,
     ) -> EvalRes<StepResult> {
-        while let Some((arg_expr, is_lazy)) = remaining.pop_front() {
+        while idx < args.len() {
+            let is_lazy = match &callee {
+                RuntimeVal::PartialFn { fn_def, .. } => fn_def
+                    .lazy_params
+                    .get(prev_len + idx)
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let arg_expr = args[idx].clone();
+            idx += 1;
             if is_lazy {
                 if let Some(ref mut p) = self.profiler {
                     p.on_thunk_created();
@@ -4674,7 +5821,9 @@ impl<'a> Machine<'a> {
                 self.kont.push(Frame::AppArg {
                     callee,
                     evaluated,
-                    remaining,
+                    args,
+                    idx,
+                    prev_len,
                     env: env.clone(),
                     tail,
                 });
@@ -4697,7 +5846,11 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<StepResult> {
         match callee {
             RuntimeVal::PartialFn { fn_def, mut args } => {
-                args.extend(new_args);
+                if args.is_empty() {
+                    args = new_args;
+                } else {
+                    args.extend(new_args);
+                }
                 if args.len() < fn_def.arity {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::PartialFn { fn_def, args },
@@ -4723,7 +5876,11 @@ impl<'a> Machine<'a> {
                 field_names,
                 mut args,
             } => {
-                args.extend(new_args);
+                if args.is_empty() {
+                    args = new_args;
+                } else {
+                    args.extend(new_args);
+                }
                 if args.len() < arity {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::PartialCtor {
@@ -4759,7 +5916,11 @@ impl<'a> Machine<'a> {
                 arity,
                 mut args,
             } => {
-                args.extend(new_args);
+                if args.is_empty() {
+                    args = new_args;
+                } else {
+                    args.extend(new_args);
+                }
                 if args.len() < arity {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::PartialClassMethod { name, arity, args },
@@ -4794,7 +5955,11 @@ impl<'a> Machine<'a> {
                 arity,
                 mut args,
             } => {
-                args.extend(new_args);
+                if args.is_empty() {
+                    args = new_args;
+                } else {
+                    args.extend(new_args);
+                }
                 if args.len() < arity {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::BuiltinFn { name, arity, args },
@@ -5337,7 +6502,7 @@ impl<'a> Machine<'a> {
         if let Some((eff, op)) = name.split_once('.')
             && self.is_host_effect(eff)
         {
-            return self.dispatch_perform(Some(eff.to_owned()), op.to_owned(), args, tail);
+            return self.dispatch_perform(Some(eff), op, args, tail);
         }
 
         let b_start_us = self.profiler.as_mut().map(|p| p.charge_current());
@@ -9760,66 +10925,57 @@ enum StepResult {
     Done(RuntimeVal),
 }
 
-fn try_match_pattern(pat: &Pattern, val: &RuntimeVal) -> MatchStep {
-    let mut bindings = Vec::new();
-    match try_match_pattern_into(pat, val, &mut bindings) {
-        MatchIntoStep::Matched => MatchStep::Matched(bindings.into_iter().collect()),
-        MatchIntoStep::Mismatch => MatchStep::Mismatch,
-        MatchIntoStep::NeedForce(cell) => MatchStep::NeedForce(cell),
-    }
-}
-
 fn try_match_pattern_into(
-    pat: &Pattern,
+    pat: &EvalPattern,
     val: &RuntimeVal,
-    out: &mut Vec<(String, RuntimeVal)>,
+    out: &mut Vec<(Rc<str>, RuntimeVal)>,
 ) -> MatchIntoStep {
     match pat {
-        Pattern::Wildcard => MatchIntoStep::Matched,
-        Pattern::Var(name) => {
-            out.push((name.clone(), val.clone()));
+        EvalPattern::Wildcard => MatchIntoStep::Matched,
+        EvalPattern::Var(name) => {
+            out.push((Rc::clone(name), val.clone()));
             MatchIntoStep::Matched
         }
-        Pattern::Lazy(inner) => try_match_pattern_into(&inner.node, val, out),
+        EvalPattern::Lazy(inner) => try_match_pattern_into(inner, val, out),
         _ => {
             if let RuntimeVal::Thunk(cell) = val {
                 return MatchIntoStep::NeedForce(Rc::clone(cell));
             }
             match (pat, val) {
-                (Pattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
-                (Pattern::Bool(a), RuntimeVal::Bool(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::Nat(a), RuntimeVal::Nat(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::Nat(a), RuntimeVal::Int(b)) if &BigInt::from_nat(a.clone()) == b => {
+                (EvalPattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
+                (EvalPattern::Bool(a), RuntimeVal::Bool(b)) if a == b => MatchIntoStep::Matched,
+                (EvalPattern::Nat { nat, .. }, RuntimeVal::Nat(b)) if nat == b => {
                     MatchIntoStep::Matched
                 }
-                (Pattern::NegNat(a), RuntimeVal::Int(b))
-                    if &BigInt::from_nat(a.clone()).negate() == b =>
-                {
+                (EvalPattern::Nat { as_int, .. }, RuntimeVal::Int(b)) if as_int == b => {
                     MatchIntoStep::Matched
                 }
-                (Pattern::Rat(a), RuntimeVal::Rat(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::NegRat(a), RuntimeVal::Rat(b)) if &a.negate() == b => {
+                (EvalPattern::NegNat(neg_int), RuntimeVal::Int(b)) if neg_int == b => {
                     MatchIntoStep::Matched
                 }
-                (Pattern::Char(a), RuntimeVal::Char(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::String(a), RuntimeVal::String(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::Symbol(a), RuntimeVal::Symbol(b)) if a == b => MatchIntoStep::Matched,
-                (Pattern::Tuple(ps), RuntimeVal::Tuple(vs)) if ps.len() == vs.len() => {
+                (EvalPattern::Rat(a), RuntimeVal::Rat(b)) if a == b => MatchIntoStep::Matched,
+                (EvalPattern::NegRat(neg_rat), RuntimeVal::Rat(b)) if neg_rat == b => {
+                    MatchIntoStep::Matched
+                }
+                (EvalPattern::Char(a), RuntimeVal::Char(b)) if a == b => MatchIntoStep::Matched,
+                (EvalPattern::String(a), RuntimeVal::String(b)) if a == b => MatchIntoStep::Matched,
+                (EvalPattern::Symbol(a), RuntimeVal::Symbol(b)) if a == b => MatchIntoStep::Matched,
+                (EvalPattern::Tuple(ps), RuntimeVal::Tuple(vs)) if ps.len() == vs.len() => {
                     for (p, v) in ps.iter().zip(vs.iter()) {
-                        match try_match_pattern_into(&p.node, v, out) {
+                        match try_match_pattern_into(p, v, out) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
                     }
                     MatchIntoStep::Matched
                 }
-                (Pattern::List(ps), RuntimeVal::List(cell)) => {
+                (EvalPattern::List(ps), RuntimeVal::List(cell)) => {
                     let mut cur = Rc::clone(cell);
-                    for p in ps {
+                    for p in ps.iter() {
                         let Some((h, t)) = list_uncons(&cur) else {
                             return MatchIntoStep::Mismatch;
                         };
-                        match try_match_pattern_into(&p.node, &h, out) {
+                        match try_match_pattern_into(p, &h, out) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -9831,24 +10987,24 @@ fn try_match_pattern_into(
                         MatchIntoStep::Mismatch
                     }
                 }
-                (Pattern::Cons(hp, tp), RuntimeVal::List(cell)) => match list_uncons(cell) {
+                (EvalPattern::Cons(hp, tp), RuntimeVal::List(cell)) => match list_uncons(cell) {
                     Some((h, t)) => {
-                        match try_match_pattern_into(&hp.node, &h, out) {
+                        match try_match_pattern_into(hp, &h, out) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
-                        try_match_pattern_into(&tp.node, &RuntimeVal::List(t), out)
+                        try_match_pattern_into(tp, &RuntimeVal::List(t), out)
                     }
                     None => MatchIntoStep::Mismatch,
                 },
                 (
-                    Pattern::Con { name, args },
+                    EvalPattern::Con { name, args },
                     RuntimeVal::Data {
                         ctor_name, fields, ..
                     },
-                ) if name == ctor_name && args.len() == fields.len() => {
+                ) if name.as_ref() == ctor_name.as_str() && args.len() == fields.len() => {
                     for (p, v) in args.iter().zip(fields.iter()) {
-                        match try_match_pattern_into(&p.node, v, out) {
+                        match try_match_pattern_into(p, v, out) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -9856,7 +11012,7 @@ fn try_match_pattern_into(
                     MatchIntoStep::Matched
                 }
                 (
-                    Pattern::Record {
+                    EvalPattern::Record {
                         name,
                         fields: pfields,
                     },
@@ -9866,12 +11022,13 @@ fn try_match_pattern_into(
                         field_names: Some(fnames),
                         ..
                     },
-                ) if name == ctor_name => {
-                    for (fname, fpat) in pfields {
-                        let Some(idx) = fnames.iter().position(|n| n == fname) else {
+                ) if name.as_ref() == ctor_name.as_str() => {
+                    for (fname, fpat) in pfields.iter() {
+                        let Some(idx) = fnames.iter().position(|n| n.as_str() == fname.as_ref())
+                        else {
                             return MatchIntoStep::Mismatch;
                         };
-                        match try_match_pattern_into(&fpat.node, &fields[idx], out) {
+                        match try_match_pattern_into(fpat, &fields[idx], out) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -10184,8 +11341,8 @@ impl<'a> Machine<'a> {
                     })
                 } else {
                     self.dispatch_perform(
-                        Some("Fail".to_owned()),
-                        "fail".to_owned(),
+                        Some("Fail"),
+                        "fail",
                         vec![RuntimeVal::String(format!("assertion failed: {msg}"))],
                         tail,
                     )
@@ -10205,8 +11362,8 @@ impl<'a> Machine<'a> {
                         show_runtime_val(actual)
                     );
                     self.dispatch_perform(
-                        Some("Fail".to_owned()),
-                        "fail".to_owned(),
+                        Some("Fail"),
+                        "fail",
                         vec![RuntimeVal::String(err_msg)],
                         tail,
                     )
@@ -10225,16 +11382,16 @@ impl<'a> Machine<'a> {
                         show_runtime_val(unexpected)
                     );
                     self.dispatch_perform(
-                        Some("Fail".to_owned()),
-                        "fail".to_owned(),
+                        Some("Fail"),
+                        "fail",
                         vec![RuntimeVal::String(err_msg)],
                         tail,
                     )
                 }
             }
             ("Test.Assert.assertFailure", [RuntimeVal::String(msg)]) => self.dispatch_perform(
-                Some("Fail".to_owned()),
-                "fail".to_owned(),
+                Some("Fail"),
+                "fail",
                 vec![RuntimeVal::String(msg.clone())],
                 tail,
             ),
@@ -10252,8 +11409,8 @@ impl<'a> Machine<'a> {
                         show_runtime_val(actual)
                     );
                     self.dispatch_perform(
-                        Some("Fail".to_owned()),
-                        "fail".to_owned(),
+                        Some("Fail"),
+                        "fail",
                         vec![RuntimeVal::String(err_msg)],
                         tail,
                     )
@@ -10272,8 +11429,8 @@ impl<'a> Machine<'a> {
                         show_runtime_val(unexpected)
                     );
                     self.dispatch_perform(
-                        Some("Fail".to_owned()),
-                        "fail".to_owned(),
+                        Some("Fail"),
+                        "fail",
                         vec![RuntimeVal::String(err_msg)],
                         tail,
                     )
@@ -11268,8 +12425,8 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
             FrozenVal::PartialFn {
                 name: fn_def.name.clone(),
                 arity: fn_def.arity,
-                lazy_params: fn_def.lazy_params.clone(),
-                equations: fn_def.equations.clone(),
+                lazy_params: fn_def.lazy_params.to_vec(),
+                equations: fn_def.raw_equations.to_vec(),
                 captured_layers,
                 args: args
                     .iter()
@@ -11348,12 +12505,14 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                 }
                 let frozen_map = bindings
                     .iter()
-                    .map(|(k, v)| (k.clone(), freeze_runtime_val(v, seen_envs)))
+                    .map(|(k, v)| (k.as_ref().to_owned(), freeze_runtime_val(v, seen_envs)))
                     .collect();
                 layers.push(frozen_map);
                 cur = parent.as_ref();
             }
-            EnvNode::WhereFrame { bindings, parent } => {
+            EnvNode::WhereFrame {
+                bindings, parent, ..
+            } => {
                 let mut frozen_map = BTreeMap::new();
                 for (k, v) in bindings.borrow().iter() {
                     if let RuntimeVal::PartialFn { fn_def, args } = v
@@ -11416,32 +12575,43 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
         } => {
             let fn_def = if captured_layers.is_empty() {
                 program.functions.get(name).cloned().unwrap_or_else(|| {
+                    let ctx = LowerCtx::from_program(program);
+                    let empty_locals = BTreeSet::new();
+                    let lowered_eqs = lower_fun_eqs(equations, &empty_locals, &ctx);
                     Rc::new(FnDef {
                         name: name.clone(),
                         arity: *arity,
-                        lazy_params: lazy_params.clone(),
+                        lazy_params: Rc::from(lazy_params.as_slice()),
                         return_type: None,
-                        equations: equations.clone(),
+                        return_type_hint: None,
+                        equations: lowered_eqs,
+                        raw_equations: Rc::from(equations.as_slice()),
                         captured_env: None,
                     })
                 })
             } else {
                 let mut env = program.top_env();
+                let mut captured_locals = BTreeSet::new();
                 for layer in captured_layers.iter().rev() {
                     let mut map = BTreeMap::new();
                     for (k, v) in layer {
                         if !matches!(v, FrozenVal::SelfWhereRef(_)) {
+                            captured_locals.insert(k.clone());
                             map.insert(k.clone(), thaw_frozen_val(v, program));
                         }
                     }
                     env = Env::scope(map, Some(env));
                 }
+                let ctx = LowerCtx::from_program(program);
+                let lowered_eqs = lower_fun_eqs(equations, &captured_locals, &ctx);
                 Rc::new(FnDef {
                     name: name.clone(),
                     arity: *arity,
-                    lazy_params: lazy_params.clone(),
+                    lazy_params: Rc::from(lazy_params.as_slice()),
                     return_type: None,
-                    equations: equations.clone(),
+                    return_type_hint: None,
+                    equations: lowered_eqs,
+                    raw_equations: Rc::from(equations.as_slice()),
                     captured_env: Some(env),
                 })
             };

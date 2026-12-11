@@ -56,7 +56,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 - `emet help`: prints command and subcommand help.
 
 The `build`, `test`, `repl`, `lint`, `fmt`, and `lsp` subcommands also accept `--profile` and `--profile-json` (emitting human-readable tables or single-line JSON solely to `stderr` without affecting `stdout`, with zero timing overhead when disabled).
-Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tables with per-module overlays, short-circuits unchanged formatter verification, optimizes `mCore` in place without redundant subtree scans, caches LSP `semanticTokens/full` arrays, and uses parent reuse plus `SmallScope` frames in the CEK evaluator while preserving all language semantics.
+Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tables with per-module overlays, short-circuits unchanged formatter verification, optimizes `mCore` in place without redundant subtree scans, caches LSP `semanticTokens/full` arrays, and evaluates a shared immutable `EvalExpr` IR with slice cursors, `cached_top_env`, `EvalWhereTemplate`, `Rc<str>` `SmallScope` frames, and `is_local` lexical resolution in the CEK evaluator while preserving all language semantics.
 
 ## Embedding Library & C ABI
 
