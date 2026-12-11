@@ -1,6 +1,6 @@
 # ADR 0041: CEK 評価器の非複製共有式 IR、継続スライス化、および環境キャッシュ
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
