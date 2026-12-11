@@ -227,3 +227,23 @@ LSP `65` リクエストのフェーズ別時間では、`utf16_index`（`62 us`
 - LSP `hover` 応答時間：`0.018` ms（`<= 16` ms）
 - LSP `completion` 応答時間：`0.087` ms（`<= 16` ms）
 - プルリクエスト CI 所要時間（模擬入力 `p95`）：`300` s（`<= 300` s）
+
+## 最適化後の比較計測（[ADR 0041](../adr/0041-cek-eval-non-cloning-ir-and-env-cache.md) 実装後）
+
+[ADR 0041](../adr/0041-cek-eval-non-cloning-ir-and-env-cache.md) を実装したリリースバイナリ（`./target/release/emet`）について、同一ワークロード（`sample_test.emet` の `emet test --no-history --profile`、および `workload.emet` を取り込んだ `emet repl --profile` での `main` と `thunkUser 8` 評価）で事後計測を行い、基準値および [ADR 0040](../adr/0040-frontend-formatter-eval-and-lsp-optimizations.md) 時点と比較した。
+その結果、`fib`（`11554` 回呼出）と `workload.emet` の各関数の評価時間がすべて有意に短縮され、かつ IR 変換に伴うフロントエンドおよびテスト木構築（`typecheck_total` と `tree_build`）の遅延増加は生じなかった。
+
+### 比較サマリ（基準値 vs [ADR 0040](../adr/0040-frontend-formatter-eval-and-lsp-optimizations.md) vs [ADR 0041](../adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)）
+
+| 計測対象 | 指標 | 基準値（[ADR 0039](../adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） | [ADR 0040](../adr/0040-frontend-formatter-eval-and-lsp-optimizations.md) 時点 | [ADR 0041](../adr/0041-cek-eval-non-cloning-ir-and-env-cache.md) 実装後 | 基準値比 |
+| --- | --- | --- | --- | --- | --- |
+| `emet test sample_test.emet --no-history --profile`（既定並列、`fib` `calls=11554`） | `fib` `self`（`1` 回あたり） | `28397 us`（`2.46 us`） | `23497 us`（`2.03 us`） / `19080 us`（`1.65 us`） | `12169 us`（`1.05 us`） | `-57.1%` |
+| `emet test sample_test.emet --no-history --jobs 1 --profile`（単一スレッド、`fib` `calls=11554`） | `fib` `self`（`1` 回あたり） | `28397 us` | `19080 us` | `8199 us`（`0.71 us`） | `-71.1%` |
+| `emet test sample_test.emet --no-history --profile`（起動および検査） | `typecheck_total` / `tree_build` | `1198 us` / `9 us` | 未計測 | `1031 us` / `8 us` | `-13.9%` / `-11.1%` |
+| `emet repl --profile`（`workload.emet`、`main` と `thunkUser 8`） | `Eval Profile total` | `4341 us` | 未計測 | `2785 us` | `-35.8%` |
+| `emet repl --profile`（`workload.emet`、`sumTree` `calls=254`） | `sumTree` `self` | `1284 us` | `844 us` | `891 us`（定常 `891` から `982 us`） | `-30.6%` |
+| `emet repl --profile`（`workload.emet`、`mkTree` `calls=254`） | `mkTree` `self` | `808 us` | `558 us` | `338 us` | `-58.2%` |
+| `emet repl --profile`（`workload.emet`、`isEven` `calls=1002`） | `isEven` `self` | `1098 us` | 未計測 | `747 us` | `-32.0%` |
+| `emet repl --profile`（`workload.emet`、`isOdd` `calls=1000`） | `isOdd` `self` | `1101 us` | 未計測 | `686 us` | `-37.7%` |
+
+なお、`emet repl --profile < repl_workload.txt` でも `fib`（`10334` 呼出）の `self` は `7380 us`（`0.71 us` / 呼出）であり、サンク統計は `created=2, forced=2, memo_hits=1` となった。
