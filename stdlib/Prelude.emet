@@ -22,6 +22,7 @@ import std::Tuple
 import std::Maybe
 import std::Either
 import std::List
+import std::String
 import std::Int
 
 pub not :: Bool -> Bool

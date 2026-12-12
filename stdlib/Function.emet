@@ -15,3 +15,7 @@ on op f x y = op (f x) (f y)
 
 pub apply :: (a -> <|e> b) -> a -> <|e> b
 apply f x = f x
+
+pub until :: (a -> <|e> Bool) -> (a -> <|e> a) -> a -> <|e> a
+
+pub asTypeOf :: a -> a -> a

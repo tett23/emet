@@ -168,3 +168,31 @@ isEmpty [] = True
 isEmpty (_ : _) = False
 
 pub range :: Int -> Int -> List Int
+
+pub scanl :: (b -> a -> <|e> b) -> b -> List a -> <|e> List b
+
+pub scanl1 :: (a -> a -> <|e> a) -> List a -> <|e> List a
+
+pub scanr :: (a -> b -> <|e> b) -> b -> List a -> <|e> List b
+
+pub scanr1 :: (a -> a -> <|e> a) -> List a -> <|e> List a
+
+pub splitAt :: Int -> List a -> (List a, List a)
+
+pub span :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+
+pub break :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+
+pub notElem :: Eq a => a -> List a -> Bool
+
+pub lookup :: Eq a => a -> List (a, b) -> Maybe b
+
+pub zip3 :: List a -> List b -> List c -> List (a, b, c)
+
+pub zipWith3 :: (a -> b -> c -> <|e> d) -> List a -> List b -> List c -> <|e> List d
+
+pub unzip3 :: List (a, b, c) -> (List a, List b, List c)
+
+pub minimum :: Ord a => List a -> Maybe a
+
+pub maximum :: Ord a => List a -> Maybe a

@@ -3,3 +3,5 @@ pub class Num a where {
   negate :: a -> a
   signum :: a -> a
 }
+
+pub subtract :: Num a => a -> a -> a

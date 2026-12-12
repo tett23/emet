@@ -6,3 +6,7 @@ pub class Enum a where {
   succ x = toEnum (fromEnum x + 1)
   pred x = toEnum (fromEnum x - 1)
 }
+
+pub enumFromTo :: Enum a => a -> a -> List a
+
+pub enumFromThenTo :: Enum a => a -> a -> a -> List a
