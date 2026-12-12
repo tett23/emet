@@ -12,3 +12,7 @@ pub class (Real a, Enum a) => Integral a where {
 pub gcd :: Integral a => a -> a -> a
 
 pub lcm :: Integral a => a -> a -> a
+
+pub quotRem :: Integral a => a -> a -> (a, a)
+
+pub divMod :: Integral a => a -> a -> (a, a)
