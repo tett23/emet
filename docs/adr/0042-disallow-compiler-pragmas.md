@@ -1,6 +1,6 @@
 # ADR 0042: コンパイラプラグマ構文の禁止と診断コード E01015 の定義
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
