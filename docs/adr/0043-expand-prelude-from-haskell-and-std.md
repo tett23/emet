@@ -1,6 +1,6 @@
 # ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
