@@ -1,6 +1,6 @@
 # ADR 0064: エフェクト行の要素にリテラルの引数を書く
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

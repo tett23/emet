@@ -1,6 +1,6 @@
 # ADR 0063: ソースの構文解析を peg-hs に置き換える
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
