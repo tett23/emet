@@ -602,4 +602,112 @@ theorem cbor_depth_boundary_verified :
     decodeCborFuel maxCborDepth (nestArr 257) = none :=
   ⟨nestArr_accepts 256, nestArr_overflow_rejects 256⟩
 
+/-! ## Recursion-free decoder for peg-hs parse results (Emet ADR 0068)
+
+The decoder keeps the partially decoded containers on an explicit stack and reads one
+token per step. `runFrames` is defined by structural recursion on the token list, without
+`partial` and without fuel, so Lean accepting the definition proves that it terminates on
+every input. -/
+
+/-- A partially decoded container on the explicit stack.
+`remaining` counts the items (or entries) still to be read and is always positive. -/
+inductive Frame where
+  /-- An array waiting for `remaining` more items; `acc` holds the items read so far, reversed. -/
+  | arr (remaining : Nat) (acc : List CborNode)
+  /-- A map waiting for the key of its next entry (keys are scalars, as in `decodeMapFuel`). -/
+  | mapKey (remaining : Nat) (acc : List (CborNode × CborNode))
+  /-- A map whose next key has been read, waiting for the value. -/
+  | mapVal (remaining : Nat) (acc : List (CborNode × CborNode))
+  deriving Repr
+
+/-- Hands a finished node to the top frame. Returns `.inl node` when the stack is empty
+(the root is finished) and `.inr frames` otherwise. Recursion is on the stack. -/
+def deliver : CborNode → List Frame → Option (CborNode ⊕ List Frame)
+  | n, [] => some (.inl n)
+  | n, .arr 1 acc :: fs => deliver (.array (n :: acc).reverse) fs
+  | n, .arr (k + 2) acc :: fs => some (.inr (.arr (k + 1) (n :: acc) :: fs))
+  | n, .mapVal 1 acc :: fs => deliver (.map ((.scalar, n) :: acc).reverse) fs
+  | n, .mapVal (k + 2) acc :: fs => some (.inr (.mapKey (k + 1) ((.scalar, n) :: acc) :: fs))
+  | _, _ => none
+
+/-- One step: reads one token against the current stack. -/
+def step : List Frame → CborToken → Option (CborNode ⊕ List Frame)
+  | .mapKey k acc :: fs, .scalar => some (.inr (.mapVal k acc :: fs))
+  | .mapKey _ _ :: _, _ => none
+  | fs, .scalar => deliver .scalar fs
+  | fs, .arr 0 => deliver (.array []) fs
+  | fs, .arr (k + 1) => some (.inr (.arr (k + 1) [] :: fs))
+  | fs, .map 0 => deliver (.map []) fs
+  | fs, .map (k + 1) => some (.inr (.mapKey (k + 1) [] :: fs))
+
+/-- Runs `step` over the tokens until the root node is finished. -/
+def runFrames : List Frame → List CborToken → Option (CborNode × List CborToken)
+  | _, [] => none
+  | fs, t :: rest =>
+      match step fs t with
+      | none => none
+      | some (.inl n) => some (n, rest)
+      | some (.inr fs') => runFrames fs' rest
+
+/-- The recursion-free decoder: no depth limit, no fuel. -/
+def decodeUnbounded (tokens : List CborToken) : Option (CborNode × List CborToken) :=
+  runFrames [] tokens
+
+/-- The stack after reading a whole prefix without finishing the root (`none` if a step
+rejects or finishes the root). -/
+def stackAfter : List Frame → List CborToken → Option (List Frame)
+  | fs, [] => some fs
+  | fs, t :: rest =>
+      match step fs t with
+      | some (.inr fs') => stackAfter fs' rest
+      | _ => none
+
+/-- ADR 0068 I9 (termination): the decoder either rejects or returns a node together with a
+proper suffix of its input, so every successful call consumes at least one token. -/
+theorem adr0068_i9_decodeUnbounded_consumes (tokens : List CborToken) (node : CborNode)
+    (rem : List CborToken) (h : decodeUnbounded tokens = some (node, rem)) :
+    ∃ k, 0 < k ∧ rem = tokens.drop k := by
+  sorry
+
+/-- A step pushes at most one frame. -/
+theorem adr0068_i9_step_pushes_at_most_one (fs fs' : List Frame) (t : CborToken)
+    (h : step fs t = some (.inr fs')) :
+    fs'.length ≤ fs.length + 1 := by
+  sorry
+
+/-- ADR 0068 I9 (stack length): the stack never holds more frames than tokens read. -/
+theorem adr0068_i9_stack_le_consumed (pre : List CborToken) (fs : List Frame)
+    (h : stackAfter [] pre = some fs) :
+    fs.length ≤ pre.length := by
+  sorry
+
+/-- Fuel-bounded decoding that succeeds is reproduced by the unbounded decoder,
+for any fuel. -/
+theorem adr0068_i9_fuel_success_implies_unbounded (fuel : Nat) (tokens : List CborToken)
+    (node : CborNode) (rem : List CborToken)
+    (h : decodeCborFuel fuel tokens = some (node, rem)) :
+    decodeUnbounded tokens = some (node, rem) := by
+  sorry
+
+/-- Unbounded decoding of a tree whose depth is at most `fuel` is reproduced by the
+fuel-bounded decoder. -/
+theorem adr0068_i9_unbounded_within_depth_implies_fuel (fuel : Nat) (tokens : List CborToken)
+    (node : CborNode) (rem : List CborToken)
+    (h : decodeUnbounded tokens = some (node, rem)) (hd : node.depth ≤ fuel) :
+    decodeCborFuel fuel tokens = some (node, rem) := by
+  sorry
+
+/-- ADR 0068 I9 (agreement): within depth 256 the two decoders return the same result. -/
+theorem adr0068_i9_agrees_with_fuel_within_256 (tokens : List CborToken) (node : CborNode)
+    (rem : List CborToken) (hd : node.depth ≤ maxCborDepth) :
+    decodeCborFuel maxCborDepth tokens = some (node, rem) ↔
+      decodeUnbounded tokens = some (node, rem) :=
+  ⟨adr0068_i9_fuel_success_implies_unbounded maxCborDepth tokens node rem,
+   fun h => adr0068_i9_unbounded_within_depth_implies_fuel maxCborDepth tokens node rem h hd⟩
+
+/-- `decodeUnbounded` accepts 257 nested singleton arrays, which `decodeCborFuel 256` rejects. -/
+theorem adr0068_i9_unbounded_accepts_257 :
+    (decodeUnbounded (nestArr 257)).isSome = true := by
+  sorry
+
 end Emet.Cbor
