@@ -1,6 +1,6 @@
 # ADR 0044: Typeclassopedia 準拠の標準型クラス階層および標準インスタンスの拡充
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
