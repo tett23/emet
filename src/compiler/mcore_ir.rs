@@ -3,16 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::check::check_module;
 use crate::compiler::BuildConfig;
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LoweredPackage, OptimizationStats,
-    PrimOp as CorePrimOp, lower_module_to_mcore_with_meta, optimize_mcore,
+    PrimOp as CorePrimOp, lower_module_to_mcore_for_lowering, optimize_mcore,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::HostModuleSpec;
 use crate::numeric::{BigInt, BigNat};
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
+use crate::typesys::check_module_for_lowering;
 
 pub use crate::compiler::mcore::{CycleMode, Purity};
 pub use crate::effects::HandlerKind;
@@ -42,6 +42,21 @@ const CODE_MALFORMED_PAYLOAD: DiagnosticCode = DiagnosticCode::from_static("E090
 const CODE_INVALID_INDEX_OR_TAG: DiagnosticCode = DiagnosticCode::from_static("E09006");
 const CODE_DEPTH_EXCEEDED: DiagnosticCode = DiagnosticCode::from_static("E09007");
 const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008");
+
+fn builtin_arity(name: &str) -> Option<usize> {
+    match name {
+        "ByteString.__read" | "ByteString.__show" | "Text.__read" | "Text.__show" => Some(1),
+        "ByteString.__compare"
+        | "ByteString.__ordering"
+        | "ByteString.__min"
+        | "ByteString.__max"
+        | "Text.__compare"
+        | "Text.__ordering"
+        | "Text.__min"
+        | "Text.__max" => Some(2),
+        _ => crate::stdlib::lookup_by_canonical(name).map(|builtin| builtin.arity),
+    }
+}
 
 fn mcore_ir_span() -> Span {
     Span::new("<mcore-ir>", 1, 1, ByteRange::new(0, 0))
@@ -1481,12 +1496,12 @@ pub fn emit_mcore_ir_artifacts(
     config: &BuildConfig,
 ) -> Result<McoreIrArtifacts, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
-    check_module(file, source, module, &mut bag);
+    let sites = check_module_for_lowering(file, source, module, &mut bag, None);
     if bag.has_errors(false) {
         return Err(bag);
     }
 
-    let lowered = lower_module_to_mcore_with_meta(module)?;
+    let lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
     emit_mcore_ir_from_lowered(lowered, config)
 }
 
@@ -1747,9 +1762,9 @@ impl<'a> LowerIrCtx<'a> {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
                 if !self.defined_funcs.contains(func)
-                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                    && let Some(arity) = builtin_arity(func)
                 {
-                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
                     FrontendExpr::BuiltinCall {
                         name: func.clone(),
                         args: lowered_args,
@@ -1764,9 +1779,9 @@ impl<'a> LowerIrCtx<'a> {
             }
             CoreExpr::Closure { func, captures } => {
                 if !self.defined_funcs.contains(func)
-                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                    && let Some(arity) = builtin_arity(func)
                 {
-                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
                 }
                 FrontendExpr::Closure {
                     func: func.clone(),

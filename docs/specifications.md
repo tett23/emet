@@ -208,16 +208,26 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 
 標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
 
-- **言語側標準ライブラリ**：`Prelude`、全 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）の全 55 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
-- 直接評価器と mSSA VM は `Bytes` を不変バッファと半開範囲で表す。
-  `Bytes.slice` は元のバッファに対する範囲を作る。
-  直接評価器の値の凍結と復元でもバッファと範囲を共有する。
-  公開 Rust API の `Value::Data` と C ABI の `$data` には、範囲内のバイトを `List Nat` フィールドとして渡す（[ADR 0051](adr/0051-share-bytes-and-bytestring-storage.md)）。
+- **言語側標準ライブラリ**：`Prelude`、全 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `ByteString`, `ByteString.Char8`, `Text`, `Text.Encoding`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）の全 59 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
   また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
   このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。
+- **packed バイト列とテキスト**。バイト列の型 `Bytes` と `ByteString`、UTF-8 テキストの型 `Text`、文字列リテラルの型 `String` はそれぞれ独立して扱う（[ADR 0045](adr/0045-bytestring-and-text-types.md)）。
+  `ByteString` と `Text` は `Eq`、`Ord`、`Show`、`Read`、`Semigroup`、`Monoid` のインスタンスを提供する。
+  要素アクセスや分解で要素が存在しない場合は `Nothing` を返す。
+  `ByteString` の各要素は 0 以上 255 以下で、`ByteString.Char8` の入力文字は Latin-1 の範囲に限る。
+  この範囲を越える入力は `E02101` で拒否する。
+  `Text` の `length` や `index` は Unicode スカラ値を数える。
+  `Text.toCaseFold` は Unicode 17.0.0 のデフォルトの完全ケースフォールドを使う。[Unicode のデータセット](https://www.unicode.org/Public/17.0.0/ucd/CaseFolding.txt)
+  `Text.Encoding.decodeUtf8` は不正 UTF-8 に `Nothing` を返し、`decodeUtf8Lenient` は不正なバイト列を置換文字 U+FFFD で復号する。
+  直接評価器と mSSA VM では、`Bytes.slice` と `ByteString` の部分操作、`ByteString.fromBytes`、`ByteString.toBytes` がバイトバッファを共有する。
+  `Text` の部分操作と値の凍結、復元では、UTF-8 の文字境界にそろえた範囲とバッファを引き継ぐ（[ADR 0051](adr/0051-share-bytes-and-bytestring-storage.md)）。
+  既存の `Bytes` は、公開 Rust API の `Value::Data` と C ABI の `$data` で、範囲内のバイトを `List Nat` フィールドとして渡す。
+  公開 Rust API では `Value::ByteString` と `Value::Text` を使い、C ABI では `$bytestring` と `$text` を使う。
+  `$bytestring` は小文字16進数で符号化する。
+  `Bytes` は従来どおり公開 Rust API の `Value::Data` と C ABI の `$data` に範囲内のバイトを `List Nat` フィールドとして渡す。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
@@ -357,3 +367,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
 - [ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ](adr/0049-break-local-where-reference-cycles.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
+- [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）

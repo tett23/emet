@@ -502,7 +502,7 @@ f x = x + 1
             .any(|d| d.code().as_str() == "E01009")
     );
 
-    // 5. `emet fmt --check stdlib --profile-json` runs cleanly across all 55 stdlib files.
+    // 5. `emet fmt --check stdlib --profile-json` runs cleanly across all catalogued stdlib files.
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_cli(
@@ -521,7 +521,7 @@ f x = x + 1
     let json = parse_json(last_json.trim()).expect("valid fmt profile json");
     assert_eq!(
         json.get("files_count").and_then(JsonValue::as_u64),
-        Some(55)
+        Some(emet::stdlib::all_module_names().len() as u64)
     );
 }
 

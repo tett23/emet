@@ -1,0 +1,5 @@
+pub encodeUtf8 :: Text -> ByteString
+
+pub decodeUtf8 :: ByteString -> Maybe Text
+
+pub decodeUtf8Lenient :: ByteString -> Text

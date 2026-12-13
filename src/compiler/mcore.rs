@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use crate::diagnostic::DiagnosticBag;
+use crate::diagnostic::{ByteRange, DiagnosticBag};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -16,6 +16,7 @@ use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
     TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
 };
+use crate::typesys::ResolvedClassSites;
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -516,6 +517,7 @@ struct FnLowerScope {
 }
 
 struct LowerCtx {
+    class_sites: BTreeMap<String, ResolvedClassSites>,
     base_ctors: &'static BTreeMap<String, CtorMeta>,
     ctors: BTreeMap<String, CtorMeta>,
     module_ctors: BTreeMap<(String, String), CtorMeta>,
@@ -625,6 +627,13 @@ pub fn lower_module_to_mcore(module: &Module) -> Result<CoreProgram, DiagnosticB
 
 /// Lowers a single Emet [`Module`] into `mCore` along with constraint metadata.
 pub fn lower_module_to_mcore_with_meta(module: &Module) -> Result<LoweredPackage, DiagnosticBag> {
+    lower_module_to_mcore_for_lowering(module, None)
+}
+
+pub(crate) fn lower_module_to_mcore_for_lowering(
+    module: &Module,
+    class_sites: Option<ResolvedClassSites>,
+) -> Result<LoweredPackage, DiagnosticBag> {
     let input = PackageModuleInput {
         module_id: String::new(),
         is_entry: true,
@@ -632,7 +641,10 @@ pub fn lower_module_to_mcore_with_meta(module: &Module) -> Result<LoweredPackage
         imported_symbols: BTreeMap::new(),
         qualified_aliases: BTreeMap::new(),
     };
-    lower_modules_to_mcore(&[input])
+    lower_modules_to_mcore_for_lowering(
+        &[input],
+        class_sites.map(|sites| BTreeMap::from([(String::new(), sites)])),
+    )
 }
 
 /// Lowers a topologically ordered slice of Emet modules into a single [`CoreProgram`].
@@ -643,7 +655,15 @@ pub fn lower_module_to_mcore_with_meta(module: &Module) -> Result<LoweredPackage
 pub fn lower_modules_to_mcore(
     modules: &[PackageModuleInput<'_>],
 ) -> Result<LoweredPackage, DiagnosticBag> {
+    lower_modules_to_mcore_for_lowering(modules, None)
+}
+
+pub(crate) fn lower_modules_to_mcore_for_lowering(
+    modules: &[PackageModuleInput<'_>],
+    class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
+) -> Result<LoweredPackage, DiagnosticBag> {
     let mut ctx = LowerCtx {
+        class_sites: class_sites.unwrap_or_default(),
         base_ctors: default_ctors(),
         ctors: BTreeMap::new(),
         module_ctors: BTreeMap::new(),
@@ -1630,17 +1650,17 @@ fn lower_eq_body(
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
     match body {
-        EqBody::Simple(expr) => lower_expr(ctx, &expr.node, scope, tail_pos, bag),
+        EqBody::Simple(expr) => lower_spanned_expr(ctx, expr, scope, tail_pos, bag),
         EqBody::Guarded(branches) => {
             let mut acc = CoreExpr::MatchFail;
             for br in branches.iter().rev() {
-                let rhs = lower_expr(ctx, &br.node.body.node, scope, tail_pos, bag)?;
+                let rhs = lower_spanned_expr(ctx, &br.node.body, scope, tail_pos, bag)?;
                 match &br.node.cond.node {
                     GuardCond::Otherwise => {
                         acc = rhs;
                     }
                     GuardCond::Expr(cond) => {
-                        let c = lower_expr(ctx, &cond.node, scope, false, bag)?;
+                        let c = lower_spanned_expr(ctx, cond, scope, false, bag)?;
                         acc = CoreExpr::If {
                             cond: Box::new(c),
                             then_br: Box::new(rhs),
@@ -2113,13 +2133,33 @@ fn lift_tail_resume_body(expr: &CoreExpr) -> Option<CoreExpr> {
     }
 }
 
-fn lower_expr(
+fn lower_spanned_expr(
     ctx: &mut LowerCtx,
-    expr: &Expr,
+    expr: &crate::syntax::Spanned<Expr>,
     scope: &FnLowerScope,
     tail_pos: bool,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
+    lower_expr(ctx, &expr.node, Some(expr.span), scope, tail_pos, bag)
+}
+
+fn lower_expr(
+    ctx: &mut LowerCtx,
+    expr: &Expr,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+    tail_pos: bool,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
+        if arity == 0 {
+            return Ok(build_saturated_call(func, Vec::new(), 0, tail_pos));
+        }
+        return Ok(CoreExpr::Closure {
+            func,
+            captures: Vec::new(),
+        });
+    }
     match expr {
         Expr::Var(v) => {
             if let Some(wf) = scope.where_fns.get(v) {
@@ -2199,14 +2239,14 @@ fn lower_expr(
         Expr::Tuple(xs) => {
             let mut items = Vec::with_capacity(xs.len());
             for x in xs {
-                items.push(lower_expr(ctx, &x.node, scope, false, bag)?);
+                items.push(lower_spanned_expr(ctx, x, scope, false, bag)?);
             }
             Ok(CoreExpr::MakeTuple(items))
         }
         Expr::List(xs) => {
             let mut items = Vec::with_capacity(xs.len());
             for x in xs {
-                items.push(lower_expr(ctx, &x.node, scope, false, bag)?);
+                items.push(lower_spanned_expr(ctx, x, scope, false, bag)?);
             }
             Ok(CoreExpr::MakeList(items))
         }
@@ -2219,7 +2259,7 @@ fn lower_expr(
             let mut lowered_fields = Vec::with_capacity(ordered_names.len());
             for fname in &ordered_names {
                 if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == fname) {
-                    lowered_fields.push(lower_expr(ctx, &fexpr.node, scope, false, bag)?);
+                    lowered_fields.push(lower_spanned_expr(ctx, fexpr, scope, false, bag)?);
                 }
             }
             Ok(CoreExpr::MakeCon {
@@ -2259,7 +2299,7 @@ fn lower_expr(
                 }
             }
             Ok(CoreExpr::FieldGet {
-                target: Box::new(lower_expr(ctx, &target.node, scope, false, bag)?),
+                target: Box::new(lower_spanned_expr(ctx, target, scope, false, bag)?),
                 field: field.clone(),
             })
         }
@@ -2272,12 +2312,12 @@ fn lower_expr(
                 Expr::Rat(r) => Ok(CoreExpr::Lit(CoreLit::Rat(r.negate()))),
                 _ => Ok(CoreExpr::Prim {
                     op: PrimOp::Neg,
-                    args: vec![lower_expr(ctx, &inner.node, scope, false, bag)?],
+                    args: vec![lower_spanned_expr(ctx, inner, scope, false, bag)?],
                 }),
             }
         }
         Expr::Lazy(inner) => {
-            let val = lower_expr(ctx, &inner.node, scope, false, bag)?;
+            let val = lower_spanned_expr(ctx, inner, scope, false, bag)?;
             let tname = ctx.fresh("lazy");
             Ok(CoreExpr::LetThunk {
                 name: tname.clone(),
@@ -2289,8 +2329,8 @@ fn lower_expr(
         Expr::App(_, _) => lower_app_chain(ctx, expr, scope, tail_pos, bag),
         Expr::BinOp { op, lhs, rhs } => match op {
             BinOp::And => {
-                let l = lower_expr(ctx, &lhs.node, scope, false, bag)?;
-                let r = lower_expr(ctx, &rhs.node, scope, tail_pos, bag)?;
+                let l = lower_spanned_expr(ctx, lhs, scope, false, bag)?;
+                let r = lower_spanned_expr(ctx, rhs, scope, tail_pos, bag)?;
                 Ok(CoreExpr::If {
                     cond: Box::new(l),
                     then_br: Box::new(r),
@@ -2298,8 +2338,8 @@ fn lower_expr(
                 })
             }
             BinOp::Or => {
-                let l = lower_expr(ctx, &lhs.node, scope, false, bag)?;
-                let r = lower_expr(ctx, &rhs.node, scope, tail_pos, bag)?;
+                let l = lower_spanned_expr(ctx, lhs, scope, false, bag)?;
+                let r = lower_spanned_expr(ctx, rhs, scope, tail_pos, bag)?;
                 Ok(CoreExpr::If {
                     cond: Box::new(l),
                     then_br: Box::new(CoreExpr::Lit(CoreLit::Bool(true))),
@@ -2307,8 +2347,8 @@ fn lower_expr(
                 })
             }
             other => {
-                let l = lower_expr(ctx, &lhs.node, scope, false, bag)?;
-                let r = lower_expr(ctx, &rhs.node, scope, false, bag)?;
+                let l = lower_spanned_expr(ctx, lhs, scope, false, bag)?;
+                let r = lower_spanned_expr(ctx, rhs, scope, false, bag)?;
                 Ok(CoreExpr::Prim {
                     op: map_binop(*other),
                     args: vec![l, r],
@@ -2320,9 +2360,9 @@ fn lower_expr(
             then_br,
             else_br,
         } => {
-            let c = lower_expr(ctx, &cond.node, scope, false, bag)?;
-            let t = lower_expr(ctx, &then_br.node, scope, tail_pos, bag)?;
-            let e = lower_expr(ctx, &else_br.node, scope, tail_pos, bag)?;
+            let c = lower_spanned_expr(ctx, cond, scope, false, bag)?;
+            let t = lower_spanned_expr(ctx, then_br, scope, tail_pos, bag)?;
+            let e = lower_spanned_expr(ctx, else_br, scope, tail_pos, bag)?;
             Ok(CoreExpr::If {
                 cond: Box::new(c),
                 then_br: Box::new(t),
@@ -2333,7 +2373,7 @@ fn lower_expr(
             scrutinee,
             branches,
         } => {
-            let scrut = lower_expr(ctx, &scrutinee.node, scope, false, bag)?;
+            let scrut = lower_spanned_expr(ctx, scrutinee, scope, false, bag)?;
             let scrut_ty = infer_expr_type_head(ctx, &scrutinee.node, scope);
             let scrut_var = ctx.fresh("scrut");
             let mut acc = CoreExpr::MatchFail;
@@ -2382,8 +2422,8 @@ fn lower_expr(
             })
         }
         Expr::Assume { cond, body } => {
-            let c = lower_expr(ctx, &cond.node, scope, false, bag)?;
-            let b = lower_expr(ctx, &body.node, scope, tail_pos, bag)?;
+            let c = lower_spanned_expr(ctx, cond, scope, false, bag)?;
+            let b = lower_spanned_expr(ctx, body, scope, tail_pos, bag)?;
             Ok(CoreExpr::Assume {
                 cond: Box::new(c),
                 body: Box::new(b),
@@ -2392,7 +2432,7 @@ fn lower_expr(
         Expr::Perform { effect, op, args } => {
             let mut lowered_args = Vec::with_capacity(args.len());
             for a in args {
-                lowered_args.push(lower_expr(ctx, &a.node, scope, false, bag)?);
+                lowered_args.push(lower_spanned_expr(ctx, a, scope, false, bag)?);
             }
             let resolved_eff = if effect.is_some() {
                 effect.clone()
@@ -2416,14 +2456,15 @@ fn lower_expr(
             return_clauses,
             op_clauses,
         } => {
-            let lowered_body = lower_expr(ctx, &body.node, scope, false, bag)?;
+            let lowered_body = lower_spanned_expr(ctx, body, scope, false, bag)?;
             let ret = if let Some(rc) = return_clauses.first() {
                 let mut ret_scope = scope.clone();
                 let body_ty = infer_expr_type_head(ctx, &body.node, scope);
                 if let Some(ty) = &body_ty {
                     bind_pattern_var_types(&rc.node.pat.node, ty, &mut ret_scope.var_types);
                 }
-                let lowered_ret = lower_expr(ctx, &rc.node.body.node, &ret_scope, tail_pos, bag)?;
+                let lowered_ret =
+                    lower_spanned_expr(ctx, &rc.node.body, &ret_scope, tail_pos, bag)?;
                 match &rc.node.pat.node {
                     Pattern::Var(v) => Some((v.clone(), Box::new(lowered_ret))),
                     Pattern::Wildcard | Pattern::Unit => {
@@ -2463,7 +2504,7 @@ fn lower_expr(
                         }
                     }
                 }
-                let inner_body = lower_expr(ctx, &clause.node.body.node, scope, false, bag)?;
+                let inner_body = lower_spanned_expr(ctx, &clause.node.body, scope, false, bag)?;
                 let compiled_body = if non_trivial.is_empty() {
                     inner_body
                 } else {
@@ -2507,6 +2548,57 @@ fn lower_expr(
     }
 }
 
+fn class_method_target(
+    ctx: &LowerCtx,
+    expr: &Expr,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+) -> Option<(String, usize)> {
+    let sites = ctx.class_sites.get(&scope.module_id)?.get(&span?)?;
+    let name = match expr {
+        Expr::Var(v) if !scope.var_types.contains_key(v) && !scope.where_fns.contains_key(v) => {
+            scope
+                .module_renames
+                .get(v)
+                .cloned()
+                .unwrap_or_else(|| v.clone())
+        }
+        Expr::Qualified(segs) => resolve_qualified_symbol(segs, scope),
+        Expr::FieldAccess { target, field } => {
+            let (root, rest) = extract_field_chain(&target.node, field)?;
+            if scope.var_types.contains_key(root) || scope.where_fns.contains_key(root) {
+                return None;
+            }
+            let segments = std::iter::once(root)
+                .chain(rest)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            crate::stdlib::lookup_qualified_segs(&segments)?
+                .canonical
+                .to_owned()
+        }
+        _ => return None,
+    };
+    // A package function of the same name takes precedence over a builtin.
+    if ctx.fn_ret_types.contains_key(&name) {
+        return None;
+    }
+    let (class, op, arity) = match name.as_str() {
+        "Read.read" => ("Read", "__read", 1),
+        "show" => ("Show", "__show", 1),
+        "Semigroup.append" => ("Semigroup", "append", 2),
+        "Monoid.mempty" => ("Monoid", "empty", 0),
+        "Monoid.mconcat" => ("Monoid", "concat", 1),
+        "compare" => ("Ord", "__compare", 2),
+        "Ord.ordering" => ("Ord", "__ordering", 2),
+        "Ord.min" => ("Ord", "__min", 2),
+        "Ord.max" => ("Ord", "__max", 2),
+        _ => return None,
+    };
+    let ty = sites.get(class)?;
+    Some((format!("{ty}.{op}"), arity))
+}
+
 fn lower_app_chain(
     ctx: &mut LowerCtx,
     expr: &Expr,
@@ -2516,14 +2608,19 @@ fn lower_app_chain(
 ) -> Result<CoreExpr, DiagnosticBag> {
     let mut rev_args = Vec::new();
     let mut head = expr;
+    let mut head_span = None;
     while let Expr::App(f, a) = head {
-        rev_args.push(&a.node);
+        rev_args.push(a.as_ref());
         head = &f.node;
+        head_span = Some(f.span);
     }
     rev_args.reverse();
     let mut args = Vec::with_capacity(rev_args.len());
-    for a in &rev_args {
-        args.push(lower_expr(ctx, a, scope, false, bag)?);
+    for arg in &rev_args {
+        args.push(lower_spanned_expr(ctx, arg, scope, false, bag)?);
+    }
+    if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
+        return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
 
     match head {
@@ -2579,7 +2676,7 @@ fn lower_app_chain(
                     let pos = cm.dispatch_arg_pos.unwrap_or(0);
                     rev_args
                         .get(pos)
-                        .and_then(|arg_e| infer_expr_type_head(ctx, arg_e, scope))
+                        .and_then(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
                 });
                 if let Some(ty_key) = inferred_ty
                     && let Some(inst_fn) = ctx
@@ -2625,7 +2722,7 @@ fn lower_app_chain(
                 let inferred_ty = scope.spec_type_map.values().next().cloned().or_else(|| {
                     rev_args
                         .iter()
-                        .find_map(|arg_e| infer_expr_type_head(ctx, arg_e, scope))
+                        .find_map(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
                 });
                 if let Some(ty_key) = inferred_ty
                     && let Some(spec_fn) = ctx.ensure_monomorphic_spec(&resolved, &ty_key, bag)
@@ -2658,7 +2755,7 @@ fn lower_app_chain(
             })
         }
         other => {
-            let callee = lower_expr(ctx, other, scope, false, bag)?;
+            let callee = lower_expr(ctx, other, None, scope, false, bag)?;
             Ok(CoreExpr::CallClosure {
                 callee: Box::new(callee),
                 args,

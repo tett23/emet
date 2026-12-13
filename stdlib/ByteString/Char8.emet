@@ -1,0 +1,25 @@
+pub empty :: ByteString
+
+pub singleton :: Char -> ByteString
+
+pub pack :: String -> ByteString
+
+pub unpack :: ByteString -> String
+
+pub cons :: Char -> ByteString -> ByteString
+
+pub snoc :: ByteString -> Char -> ByteString
+
+pub head :: ByteString -> Maybe Char
+
+pub index :: ByteString -> Int -> Maybe Char
+
+pub lines :: ByteString -> List ByteString
+
+pub unlines :: List ByteString -> ByteString
+
+pub words :: ByteString -> List ByteString
+
+pub unwords :: List ByteString -> ByteString
+
+pub readInt :: ByteString -> Maybe (Int, ByteString)

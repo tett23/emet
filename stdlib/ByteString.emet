@@ -1,0 +1,91 @@
+pub empty :: ByteString
+
+pub singleton :: Nat -> ByteString
+
+pub pack :: List Nat -> ByteString
+
+pub unpack :: ByteString -> List Nat
+
+pub fromBytes :: Bytes -> ByteString
+
+pub toBytes :: ByteString -> Bytes
+
+pub null :: ByteString -> Bool
+
+pub length :: ByteString -> Int
+
+pub head :: ByteString -> Maybe Nat
+
+pub last :: ByteString -> Maybe Nat
+
+pub tail :: ByteString -> Maybe ByteString
+
+pub init :: ByteString -> Maybe ByteString
+
+pub uncons :: ByteString -> Maybe (Nat, ByteString)
+
+pub unsnoc :: ByteString -> Maybe (ByteString, Nat)
+
+pub index :: ByteString -> Int -> Maybe Nat
+
+pub slice :: Int -> Int -> ByteString -> ByteString
+
+pub cons :: Nat -> ByteString -> ByteString
+
+pub snoc :: ByteString -> Nat -> ByteString
+
+pub append :: ByteString -> ByteString -> ByteString
+
+pub concat :: List ByteString -> ByteString
+
+pub intercalate :: ByteString -> List ByteString -> ByteString
+
+pub reverse :: ByteString -> ByteString
+
+pub map :: (Nat -> Nat) -> ByteString -> ByteString
+
+pub filter :: (Nat -> Bool) -> ByteString -> ByteString
+
+pub foldl' :: (a -> Nat -> a) -> a -> ByteString -> a
+
+pub foldr :: (Nat -> a -> a) -> a -> ByteString -> a
+
+pub any :: (Nat -> Bool) -> ByteString -> Bool
+
+pub all :: (Nat -> Bool) -> ByteString -> Bool
+
+pub elem :: Nat -> ByteString -> Bool
+
+pub notElem :: Nat -> ByteString -> Bool
+
+pub find :: (Nat -> Bool) -> ByteString -> Maybe Nat
+
+pub partition :: (Nat -> Bool) -> ByteString -> (ByteString, ByteString)
+
+pub take :: Int -> ByteString -> ByteString
+
+pub drop :: Int -> ByteString -> ByteString
+
+pub splitAt :: Int -> ByteString -> (ByteString, ByteString)
+
+pub takeWhile :: (Nat -> Bool) -> ByteString -> ByteString
+
+pub dropWhile :: (Nat -> Bool) -> ByteString -> ByteString
+
+pub span :: (Nat -> Bool) -> ByteString -> (ByteString, ByteString)
+
+pub break :: (Nat -> Bool) -> ByteString -> (ByteString, ByteString)
+
+pub split :: Nat -> ByteString -> List ByteString
+
+pub splitWith :: (Nat -> Bool) -> ByteString -> List ByteString
+
+pub isPrefixOf :: ByteString -> ByteString -> Bool
+
+pub isSuffixOf :: ByteString -> ByteString -> Bool
+
+pub isInfixOf :: ByteString -> ByteString -> Bool
+
+pub stripPrefix :: ByteString -> ByteString -> Maybe ByteString
+
+pub stripSuffix :: ByteString -> ByteString -> Maybe ByteString
