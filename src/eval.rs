@@ -11612,7 +11612,7 @@ fn pack_bytes(bytes: impl Into<Arc<[u8]>>) -> RuntimeVal {
     RuntimeVal::Bytes(ByteSlice::new(bytes))
 }
 
-fn bytes_from_public_value(val: &Value) -> Option<ByteSlice> {
+pub(crate) fn bytes_from_public_value(val: &Value) -> Option<ByteSlice> {
     if let Value::Data {
         type_name,
         ctor_name,
