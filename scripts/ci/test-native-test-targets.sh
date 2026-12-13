@@ -1,10 +1,46 @@
 #!/bin/sh
 # Check the dispatch and failure paths without building Rust targets.
+# Pass two Cargo JSONL files to compare executable inventories instead:
+#   cargo test --locked --all-targets --no-run --message-format=json > all.jsonl
+#   cargo test --locked --lib --bins --examples --benches --no-run --message-format=json > unit.jsonl
+#   sh scripts/ci/test-native-test-targets.sh all.jsonl unit.jsonl
 set -eu
 
 script=$(CDPATH= cd -- "$(dirname "$0")" && pwd)/native-test-targets.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/emet-native-tests.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+test_artifacts() {
+  jq -ers '
+    if any(.[]; .reason == "build-finished" and .success == true) then
+      .[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+      | [(.target.kind | join(",")), .target.name] | @tsv
+    else
+      error("expected Cargo JSONL from a successful build")
+    end
+  ' "$1"
+}
+
+if [ "$#" -eq 2 ]; then
+  test_artifacts "$1" > "$work/all"
+  test_artifacts "$2" > "$work/unit"
+  for shard in 0 1 wasi lsp; do
+    targets=$(sh "$script" list "$shard")
+    if [ -n "$targets" ]; then
+      printf '%s\n' "$targets" | awk '{printf "test\t%s\n", $0}'
+    fi
+  done > "$work/integration"
+  LC_ALL=C sort "$work/all" > "$work/expected"
+  LC_ALL=C sort "$work/unit" "$work/integration" > "$work/actual"
+  diff -u "$work/expected" "$work/actual"
+  printf 'native executable inventories agree (%s tests)\n' "$(awk 'END { print NR }' "$work/actual")"
+  exit 0
+fi
+[ "$#" -eq 0 ] || {
+  printf 'usage: %s [all-targets.jsonl unit-targets.jsonl]\n' "$0" >&2
+  exit 2
+}
+
 mkdir "$work/bin"
 export TEST_TARGETS="$work/targets"
 export TEST_ARGS="$work/args"
