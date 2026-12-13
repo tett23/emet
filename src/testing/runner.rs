@@ -15,28 +15,30 @@ use crate::testing::golden::GoldenOptions;
 use crate::testing::sandbox::TestRng;
 use crate::testing::tree::{
     AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter, TestContext,
-    TestTree, flatten_test_tree,
+    TestFailure, TestResult, TestTree, flatten_test_tree,
 };
 use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_epoch_secs};
 
 const CODE_CYCLIC_DEP: DiagnosticCode = DiagnosticCode::from_static("E08002");
 
-/// Output format for `emet test` and `emet test timings`.
+/// Output format for `emet test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TestOutputFormat {
     #[default]
     Human,
     Json,
+    Ai,
 }
 
 impl TestOutputFormat {
-    /// Parses `--format human|json`.
+    /// Parses `--format human|json|ai`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "human" => Ok(Self::Human),
             "json" => Ok(Self::Json),
+            "ai" => Ok(Self::Ai),
             other => Err(format!(
-                "invalid `--format` value `{other}` (expected `human` or `json`)"
+                "invalid `--format` value `{other}` (expected `human`, `json` or `ai`)"
             )),
         }
     }
@@ -112,6 +114,8 @@ pub struct TestCaseResult {
     pub duration_us: u64,
     pub estimated_us: u64,
     pub message: Option<String>,
+    pub(crate) failure: Option<Box<TestFailure>>,
+    pub(crate) location: Option<Span>,
 }
 
 /// Complete deterministic report produced by [`run_test_tree`].
@@ -162,7 +166,91 @@ impl TestReport {
         match format {
             TestOutputFormat::Human => self.render_human(),
             TestOutputFormat::Json => self.render_json(),
+            TestOutputFormat::Ai => self.render_ai(),
         }
+    }
+
+    fn render_ai(&self) -> String {
+        let mut out = String::new();
+        let mut fail = 0;
+        let mut timeout = 0;
+        for result in &self.results {
+            match result.outcome {
+                TestOutcomeKind::Fail => fail += 1,
+                TestOutcomeKind::Timeout => timeout += 1,
+                TestOutcomeKind::Pass | TestOutcomeKind::Skipped => continue,
+            }
+            out.push_str("{\"id\":");
+            push_json_str(&mut out, &result.test_id);
+            out.push_str(",\"status\":");
+            push_json_str(&mut out, result.outcome.as_str());
+
+            let evidence = result
+                .failure
+                .as_deref()
+                .filter(|_| result.outcome == TestOutcomeKind::Fail);
+            if let Some(at) = evidence
+                .and_then(|f| f.location.as_ref())
+                .or(result.location.as_ref())
+            {
+                out.push_str(",\"at\":[");
+                push_json_str(&mut out, &at.file);
+                let _ = write!(out, ",{},{}]", at.line, at.column);
+            }
+            if let Some(code) = evidence.and_then(|f| f.code) {
+                out.push_str(",\"code\":");
+                push_json_str(&mut out, code.as_str());
+            }
+            let mut cut = Vec::new();
+            let expected = evidence.and_then(|f| f.expected.as_deref());
+            let actual = evidence.and_then(|f| f.actual.as_deref());
+            let counterexample = evidence.and_then(|f| f.counterexample.as_deref());
+            let message = if result.outcome == TestOutcomeKind::Fail
+                && expected.is_none()
+                && actual.is_none()
+            {
+                evidence
+                    .and_then(|f| f.cause.as_deref())
+                    .or(result.message.as_deref())
+            } else {
+                None
+            };
+            for (key, value) in [
+                ("expected", expected),
+                ("actual", actual),
+                ("counterexample", counterexample),
+                ("message", message),
+            ] {
+                if let Some(value) = value {
+                    let end = value.floor_char_boundary(256.min(value.len()));
+                    if end < value.len() {
+                        cut.push(key);
+                    }
+                    let _ = write!(out, ",\"{key}\":");
+                    push_json_str(&mut out, &value[..end]);
+                }
+            }
+            if !cut.is_empty() {
+                out.push_str(",\"cut\":[");
+                for (index, key) in cut.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push_json_str(&mut out, key);
+                }
+                out.push(']');
+            }
+            out.push_str("}\n");
+        }
+        let _ = writeln!(
+            out,
+            "{{\"v\":1,\"seed\":\"{}\",\"jobs\":{},\"pass\":{},\"fail\":{fail},\"timeout\":{timeout},\"skip\":{}}}",
+            self.seed,
+            self.jobs,
+            self.passed_count(),
+            self.skipped_count(),
+        );
+        out
     }
 
     #[must_use]
@@ -261,6 +349,8 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
                 duration_us: 0,
                 estimated_us: timings.estimate_duration_us(&t.test_id),
                 message: None,
+                failure: None,
+                location: None,
             })
             .collect();
         return Ok(TestReport {
@@ -459,6 +549,8 @@ fn execute_dag(
                 duration_us: 0,
                 estimated_us: estimates[idx],
                 message: Some("internal scheduler error: missing result slot".to_owned()),
+                failure: None,
+                location: suite.tests[idx].location.clone(),
             })
         })
         .collect()
@@ -507,6 +599,8 @@ fn worker_loop(
                 duration_us: 0,
                 estimated_us: estimates[idx],
                 message: Some(reason),
+                failure: None,
+                location: None,
             }
         } else {
             run_single_test(idx, test, estimates[idx], config)
@@ -602,6 +696,8 @@ fn run_single_test(
             duration_us,
             estimated_us,
             message: None,
+            failure: None,
+            location: None,
         },
         Ok(()) => TestCaseResult {
             tree_index: idx,
@@ -610,8 +706,10 @@ fn run_single_test(
             duration_us,
             estimated_us,
             message: Some("test exceeded configured timeout".to_owned()),
+            failure: None,
+            location: test.location.clone(),
         },
-        Err(msg) => TestCaseResult {
+        Err(mut failure) => TestCaseResult {
             tree_index: idx,
             test_id: test.test_id.clone(),
             outcome: if timed_out {
@@ -621,7 +719,9 @@ fn run_single_test(
             },
             duration_us,
             estimated_us,
-            message: Some(msg),
+            message: Some(std::mem::take(&mut failure.message)),
+            failure: Some(failure),
+            location: test.location.clone(),
         },
     }
 }
@@ -632,8 +732,8 @@ fn run_with_timeout(
     ctx: TestContext,
     cancelled: Arc<AtomicBool>,
     timeout_ms: u64,
-) -> (Result<(), String>, u64, bool) {
-    let (tx, rx) = mpsc::sync_channel::<(Result<(), String>, u64)>(1);
+) -> (TestResult, u64, bool) {
+    let (tx, rx) = mpsc::sync_channel::<(TestResult, u64)>(1);
     let body_fn = Arc::clone(body);
     let start = Instant::now();
     let spawn_res = thread::Builder::new()
@@ -650,7 +750,7 @@ fn run_with_timeout(
                         .copied()
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("test panicked");
-                    Err(format!("test panicked: {msg}"))
+                    Err(format!("test panicked: {msg}").into())
                 }
             };
             let _ = tx.send((res, elapsed_us));
@@ -661,7 +761,7 @@ fn run_with_timeout(
         Err(err) => {
             let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             return (
-                Err(format!("failed to spawn test execution thread: {err}")),
+                Err(format!("failed to spawn test execution thread: {err}").into()),
                 elapsed_us,
                 false,
             );
@@ -680,9 +780,7 @@ fn run_with_timeout(
             // Detach hung worker thread so sibling tests and deterministic reporting proceed.
             drop(child);
             (
-                Err(format!(
-                    "test exceeded configured timeout ({timeout_ms} ms)"
-                )),
+                Err(format!("test exceeded configured timeout ({timeout_ms} ms)").into()),
                 elapsed_us,
                 true,
             )
@@ -691,7 +789,9 @@ fn run_with_timeout(
             let _ = child.join();
             let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             (
-                Err("test execution thread disconnected unexpectedly".to_owned()),
+                Err("test execution thread disconnected unexpectedly"
+                    .to_owned()
+                    .into()),
                 elapsed_us,
                 false,
             )

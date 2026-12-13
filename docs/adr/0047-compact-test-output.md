@@ -1,6 +1,6 @@
 # ADR 0047: emet test で人間向け表示と AI 向けの短い失敗報告を選ぶ
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

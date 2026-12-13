@@ -93,7 +93,28 @@ impl TestContext {
     }
 }
 
-pub(crate) type TestBodyFn = Arc<dyn Fn(&TestContext) -> Result<(), String> + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestFailure {
+    pub(crate) message: String,
+    pub(crate) cause: Option<String>,
+    pub(crate) location: Option<Span>,
+    pub(crate) code: Option<DiagnosticCode>,
+    pub(crate) expected: Option<String>,
+    pub(crate) actual: Option<String>,
+    pub(crate) counterexample: Option<String>,
+}
+
+impl From<String> for Box<TestFailure> {
+    fn from(message: String) -> Self {
+        Box::new(TestFailure {
+            message,
+            ..TestFailure::default()
+        })
+    }
+}
+
+pub(crate) type TestResult = Result<(), Box<TestFailure>>;
+pub(crate) type TestBodyFn = Arc<dyn Fn(&TestContext) -> TestResult + Send + Sync>;
 type ResourceTreeBuilder = Arc<dyn Fn(&Arc<dyn Any + Send + Sync>) -> TestTree + Send + Sync>;
 
 /// Unified intermediate representation across all Emet test paradigms.
@@ -103,6 +124,7 @@ pub enum TestTree {
         name: String,
         effect_class: TestEffectClass,
         body: TestBodyFn,
+        location: Option<Span>,
     },
     Group {
         name: String,
@@ -127,11 +149,29 @@ impl TestTree {
         effect_class: TestEffectClass,
         body: impl Fn(&TestContext) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
+        Self::single_test_with_failure(name, effect_class, move |ctx| {
+            body(ctx).map_err(Box::<TestFailure>::from)
+        })
+    }
+
+    pub(crate) fn single_test_with_failure(
+        name: impl Into<String>,
+        effect_class: TestEffectClass,
+        body: impl Fn(&TestContext) -> TestResult + Send + Sync + 'static,
+    ) -> Self {
         Self::SingleTest {
             name: name.into(),
             effect_class,
             body: Arc::new(body),
+            location: None,
         }
+    }
+
+    pub(crate) fn at_registration(mut self, span: Span) -> Self {
+        if let Self::SingleTest { location, .. } = &mut self {
+            *location = Some(span);
+        }
+        self
     }
 
     /// Groups child trees under a shared path prefix.
@@ -196,6 +236,7 @@ pub struct FlattenedTest {
     pub deps: Vec<AfterRequirement>,
     pub resource_scopes: Vec<usize>,
     pub body: TestBodyFn,
+    pub location: Option<Span>,
 }
 
 /// Flattened `TestTree` plus collected resource specifications.
@@ -339,6 +380,7 @@ fn flatten_rec(
             name,
             effect_class,
             body,
+            location,
         } => {
             path.push(name.clone());
             let base_id = path.join("/");
@@ -359,6 +401,7 @@ fn flatten_rec(
                 deps: deps.clone(),
                 resource_scopes: scopes.clone(),
                 body: Arc::clone(body),
+                location: location.clone(),
             });
         }
         TestTree::Group { name, children } => {
@@ -423,7 +466,8 @@ fn flatten_rec(
                         effect_class: TestEffectClass::HostEffects,
                         deps: deps.clone(),
                         resource_scopes: scopes.clone(),
-                        body: Arc::new(move |_| Err(err_msg.clone())),
+                        body: Arc::new(move |_| Err(err_msg.clone().into())),
+                        location: None,
                     });
                 }
             }

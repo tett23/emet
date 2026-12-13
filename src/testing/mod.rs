@@ -37,6 +37,7 @@ pub use tree::{
     ResourceSpec, TestContext, TestEffectClass, TestTree, flatten_test_tree,
 };
 
+use crate::diagnostic::OutputFormat;
 use crate::timings::{TIMINGS_DEFAULT_PATH, TimingsStore};
 
 pub const TEST_HELP: &str = "\
@@ -60,7 +61,7 @@ Options:
       --list                  List matching test_ids without running tests
       --profile               Print test run profile table to stderr
       --profile-json          Print test run profile as single-line JSON to stderr
-      --format <FMT>          Output format: human or json
+      --format <FMT>  Output format: human (default), json or ai (failures and summary as JSON Lines)
   -h, --help                  Print help information
 ";
 
@@ -219,7 +220,8 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                 }
                 "--format" => {
                     let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
+                        let _ =
+                            writeln!(stderr, "error: `--format` requires `human`, `json` or `ai`");
                         return 2;
                     };
                     match TestOutputFormat::parse(val) {
@@ -243,6 +245,14 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         idx += 1;
     }
 
+    if cfg.list_only && cfg.format == TestOutputFormat::Ai {
+        let _ = writeln!(
+            stderr,
+            "error[E08006]: `--list` cannot be combined with `--format ai`"
+        );
+        return 2;
+    }
+
     let outcome = run_emet_tests(&paths, &cfg);
     if !outcome.stdout.is_empty() {
         let _ = stdout.write_all(outcome.stdout.as_bytes());
@@ -257,7 +267,7 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
 
 fn run_test_timings_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut timings_file = PathBuf::from(TIMINGS_DEFAULT_PATH);
-    let mut format = TestOutputFormat::Human;
+    let mut format = OutputFormat::Human;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -281,10 +291,14 @@ fn run_test_timings_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
                     let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
                     return 2;
                 };
-                match TestOutputFormat::parse(val) {
-                    Ok(fmt) => format = fmt,
-                    Err(msg) => {
-                        let _ = writeln!(stderr, "error[E08006]: {msg}");
+                match val.as_str() {
+                    "human" => format = OutputFormat::Human,
+                    "json" => format = OutputFormat::Json,
+                    _ => {
+                        let _ = writeln!(
+                            stderr,
+                            "error[E08006]: invalid `--format` value `{val}` (expected `human` or `json`)"
+                        );
                         return 2;
                     }
                 }
@@ -307,8 +321,8 @@ fn run_test_timings_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
     match TimingsStore::load(&timings_file) {
         Ok(store) => {
             let rendered = match format {
-                TestOutputFormat::Human => store.format_human(),
-                TestOutputFormat::Json => store.format_json(),
+                OutputFormat::Human => store.format_human(),
+                OutputFormat::Json => store.format_json(),
             };
             let _ = stdout.write_all(rendered.as_bytes());
             let _ = stdout.flush();

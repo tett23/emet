@@ -242,6 +242,14 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 失敗する変更は一時ディレクトリに置いたコピーに加える。
 出版用関数は [Golem root ADR 0669 の目録](https://github.com/tett23/golem/blob/005de763b06c9d48493d597f392a1dc178b55a55/docs/adr/0669-emet-recipes.md#サンプルと再利用する関数の目録)を参照する。
 
+報告形式 `--format ai` は、失敗とタイムアウトを定義順に並べ、最後に集計を加えて、標準出力に JSON Lines で書く（[ADR 0047](adr/0047-compact-test-output.md)）。
+集計には 64 ビットのシード値を十進文字列で記録し、並列度と成功、失敗、タイムアウト、スキップの件数を出力する。
+各報告の `at` が示す位置は、パッケージからの相対パスと 1 始まりの行番号および列番号で表す。
+`expected`、`actual`、`counterexample`、`message` は、先頭から UTF-8 の文字境界を保って 256 バイト以内に収め、切ったフィールド名を `cut` に記録する。
+テスト内の標準出力は報告から除く。
+前処理の診断と指定されたプロファイルは標準エラー出力に送る。
+`--list` と `--format ai` を併用した場合、終了コードは 2 になる。
+
 ## 組み込みライブラリ API と C ABI
 
 外部ホストアプリケーション（`tett23/golem` 等）へ外部クレート依存なしでインプロセス組み込みを行うため、`emet::embed` ファサードおよびゼロ依存 C ABI を提供する（[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)）。
@@ -329,5 +337,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0042: adr-guard を v0.14.0 に更新する](adr/0042-update-adr-guard-to-v0.14.0.md)（`accepted`）
 - [ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充](adr/0043-expand-prelude-from-haskell-and-std.md)（`accepted`）
 - [ADR 0046: 標準ライブラリの使い方を Emet のテストで示す](adr/0046-executable-examples.md)（`accepted`）
+- [ADR 0047: emet test で人間向け表示と AI 向けの短い失敗報告を選ぶ](adr/0047-compact-test-output.md)（`accepted`）
 - [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）

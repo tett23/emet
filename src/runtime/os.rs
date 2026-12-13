@@ -470,6 +470,7 @@ pub mod linux {
         pub const SYS_SETSOCKOPT: usize = 54;
         pub const SYS_GETSOCKOPT: usize = 55;
         pub const SYS_CLONE: usize = 56;
+        pub const SYS_DUP3: usize = 292;
         pub const SYS_EXECVE: usize = 59;
         pub const SYS_WAIT4: usize = 61;
         pub const SYS_FCNTL: usize = 72;
@@ -518,6 +519,7 @@ pub mod linux {
         pub const SYS_SETSOCKOPT: usize = 208;
         pub const SYS_GETSOCKOPT: usize = 209;
         pub const SYS_CLONE: usize = 220;
+        pub const SYS_DUP3: usize = 24;
         pub const SYS_EXECVE: usize = 221;
         pub const SYS_WAIT4: usize = 260;
         pub const SYS_GETRANDOM: usize = 278;
@@ -1718,6 +1720,14 @@ pub mod linux {
 
     /// Spawns and waits for `cmd` with `args` using direct `clone(SIGCHLD)` + `execve` + `wait4`.
     pub fn run_process(cmd: &str, args: &[String]) -> Result<i32, OsError> {
+        run_process_with_stdout(cmd, args, false)
+    }
+
+    pub(crate) fn run_process_with_stdout(
+        cmd: &str,
+        args: &[String],
+        quiet_stdout: bool,
+    ) -> Result<i32, OsError> {
         let prog_cstr = resolve_exec_path(cmd)?;
         let mut arg_cstrs = Vec::with_capacity(args.len() + 1);
         let mut cmd_c = cmd.as_bytes().to_vec();
@@ -1751,7 +1761,10 @@ pub mod linux {
         // Allocate nothing in child after clone!
         let pid = unsafe { syscall6(nr::SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0) }?;
         if pid == 0 {
-            let _ = unsafe { execve(prog_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+            if !quiet_stdout || discard_process_stdout().is_ok() {
+                let _ =
+                    unsafe { execve(prog_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+            }
             let _ = unsafe { syscall6(nr::SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0) };
             unreachable!();
         }
@@ -1764,6 +1777,18 @@ pub mod linux {
         } else {
             Ok(-1)
         }
+    }
+
+    fn discard_process_stdout() -> Result<(), OsError> {
+        const STDOUT: i32 = 1;
+        let sink = openat(AT_FDCWD, b"/dev/null\0", O_WRONLY, 0)?;
+        if sink != STDOUT {
+            let redirected =
+                unsafe { syscall6(nr::SYS_DUP3, sink as usize, STDOUT as usize, 0, 0, 0, 0) };
+            let _ = close_fd(sink);
+            redirected?;
+        }
+        Ok(())
     }
 
     fn set_sock_timeout(fd: i32, opt: usize, timeout: Duration) -> Result<(), OsError> {

@@ -168,6 +168,7 @@ enum RuntimeVal {
         type_module: Option<String>,
         fields: Vec<RuntimeVal>,
         field_names: Option<Vec<String>>,
+        test_registration: Option<Rc<ByteRange>>,
     },
     PartialFn {
         fn_def: Rc<FnDef>,
@@ -284,6 +285,7 @@ enum EvalExpr {
     App {
         head: EvalExprRef,
         args: Rc<[EvalExprRef]>,
+        range: ByteRange,
     },
     BinOp {
         op: BinOp,
@@ -2145,17 +2147,20 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
         }
         Expr::Neg(inner) => EvalExpr::Neg(lower_expr(&inner.node, locals, ctx)),
         Expr::Lazy(inner) => EvalExpr::Lazy(lower_expr(&inner.node, locals, ctx)),
-        Expr::App(_, _) => {
+        Expr::App(first, _) => {
             let mut spine = Vec::new();
             let mut cur = expr;
+            let mut range = first.span;
             while let Expr::App(f, a) = cur {
                 spine.push(lower_expr(&a.node, locals, ctx));
+                range = f.span;
                 cur = &f.node;
             }
             spine.reverse();
             EvalExpr::App {
                 head: lower_expr(cur, locals, ctx),
                 args: Rc::from(spine),
+                range,
             }
         }
         Expr::BinOp { op, lhs, rhs } => {
@@ -2810,6 +2815,7 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
             type_module,
             fields: fields.into_iter().map(value_to_runtime).collect(),
             field_names,
+            test_registration: None,
         },
         Value::Function(name) => RuntimeVal::Symbol(name),
         Value::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque { type_tag, handle },
@@ -2839,6 +2845,7 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
             type_module,
             fields,
             field_names,
+            ..
         } => Value::Data {
             type_name: type_name.clone(),
             ctor_name: ctor_name.clone(),
@@ -2944,11 +2951,13 @@ enum Frame {
         tail: bool,
     },
     AppHead {
+        range: ByteRange,
         args: Rc<[EvalExprRef]>,
         env: Env,
         tail: bool,
     },
     AppArg {
+        range: ByteRange,
         callee: RuntimeVal,
         evaluated: Vec<RuntimeVal>,
         args: Rc<[EvalExprRef]>,
@@ -3065,6 +3074,7 @@ enum Frame {
         captured_hints: Vec<TypeHint>,
     },
     ForceBuiltinArgs {
+        range: Option<ByteRange>,
         name: String,
         args: Vec<RuntimeVal>,
         idx: usize,
@@ -4153,6 +4163,7 @@ impl<'a> Machine<'a> {
                         type_module: cdef.type_module.clone(),
                         fields: Vec::new(),
                         field_names: cdef.field_names.clone(),
+                        test_registration: None,
                     }
                 } else {
                     RuntimeVal::PartialCtor {
@@ -4216,7 +4227,7 @@ impl<'a> Machine<'a> {
                     tail: false,
                 })
             }
-            EvalExpr::App { head, args } => {
+            EvalExpr::App { head, args, range } => {
                 if let EvalExpr::Var {
                     is_local: false,
                     global_target: EvalGlobalTarget::FnIdx(idx),
@@ -4231,6 +4242,7 @@ impl<'a> Machine<'a> {
                         };
                         let evaluated = Vec::with_capacity(args.len());
                         return match self.advance_app_args(
+                            *range,
                             callee,
                             evaluated,
                             Rc::clone(args),
@@ -4245,6 +4257,7 @@ impl<'a> Machine<'a> {
                     }
                 }
                 self.kont.push(Frame::AppHead {
+                    range: *range,
                     args: Rc::clone(args),
                     env: env.clone(),
                     tail,
@@ -5371,12 +5384,14 @@ impl<'a> Machine<'a> {
                 }))
             }
             Frame::AppHead {
+                range,
                 args,
                 env,
                 tail: app_tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::AppHead {
+                        range,
                         args,
                         env,
                         tail: app_tail,
@@ -5388,9 +5403,10 @@ impl<'a> Machine<'a> {
                     _ => 0,
                 };
                 let evaluated = Vec::with_capacity(args.len());
-                self.advance_app_args(val, evaluated, args, 0, prev_len, env, app_tail)
+                self.advance_app_args(range, val, evaluated, args, 0, prev_len, env, app_tail)
             }
             Frame::AppArg {
+                range,
                 callee,
                 mut evaluated,
                 args,
@@ -5400,7 +5416,7 @@ impl<'a> Machine<'a> {
                 tail: app_tail,
             } => {
                 evaluated.push(val);
-                self.advance_app_args(callee, evaluated, args, idx, prev_len, env, app_tail)
+                self.advance_app_args(range, callee, evaluated, args, idx, prev_len, env, app_tail)
             }
             Frame::ApplyExcess {
                 extra,
@@ -5520,6 +5536,7 @@ impl<'a> Machine<'a> {
                             type_module: cdef.type_module.clone(),
                             fields: ordered_vals,
                             field_names: Some(ordered_names.clone()),
+                            test_registration: None,
                         },
                         tail,
                     }))
@@ -5807,6 +5824,7 @@ impl<'a> Machine<'a> {
                 )?))
             }
             Frame::ForceBuiltinArgs {
+                range,
                 name,
                 mut args,
                 idx,
@@ -5821,6 +5839,7 @@ impl<'a> Machine<'a> {
                 {
                     let thunk = args[next_idx].clone();
                     self.kont.push(Frame::ForceBuiltinArgs {
+                        range,
                         name,
                         args,
                         idx: next_idx,
@@ -5829,7 +5848,7 @@ impl<'a> Machine<'a> {
                     Ok(StepResult::Next(self.force_or_continue(thunk, false)?))
                 } else {
                     Ok(StepResult::Next(
-                        self.eval_builtin_fn_control(&name, args, b_tail)?,
+                        self.eval_builtin_fn_control_at(&name, args, b_tail, range)?,
                     ))
                 }
             }
@@ -5841,6 +5860,7 @@ impl<'a> Machine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn advance_app_args(
         &mut self,
+        range: ByteRange,
         callee: RuntimeVal,
         mut evaluated: Vec<RuntimeVal>,
         args: Rc<[EvalExprRef]>,
@@ -5873,6 +5893,7 @@ impl<'a> Machine<'a> {
                 evaluated.push(RuntimeVal::Thunk(thunk));
             } else {
                 self.kont.push(Frame::AppArg {
+                    range,
                     callee,
                     evaluated,
                     args,
@@ -5889,7 +5910,11 @@ impl<'a> Machine<'a> {
             }
         }
 
-        self.apply_saturated(callee, evaluated, tail)
+        self.apply_saturated_at(callee, evaluated, tail, Some(range))
+            .map_err(|mut diagnostic| {
+                diagnostic.add_test_range(range);
+                diagnostic
+            })
     }
 
     fn apply_saturated(
@@ -5897,6 +5922,16 @@ impl<'a> Machine<'a> {
         callee: RuntimeVal,
         new_args: Vec<RuntimeVal>,
         tail: bool,
+    ) -> EvalRes<StepResult> {
+        self.apply_saturated_at(callee, new_args, tail, None)
+    }
+
+    fn apply_saturated_at(
+        &mut self,
+        callee: RuntimeVal,
+        new_args: Vec<RuntimeVal>,
+        tail: bool,
+        range: Option<ByteRange>,
     ) -> EvalRes<StepResult> {
         match callee {
             RuntimeVal::PartialFn { fn_def, mut args } => {
@@ -5955,6 +5990,7 @@ impl<'a> Machine<'a> {
                             type_module,
                             fields: args,
                             field_names,
+                            test_registration: None,
                         },
                         tail,
                     }))
@@ -6021,13 +6057,13 @@ impl<'a> Machine<'a> {
                     }))
                 } else if args.len() == arity {
                     Ok(StepResult::Next(
-                        self.eval_builtin_fn_control(&name, args, tail)?,
+                        self.eval_builtin_fn_control_at(&name, args, tail, range)?,
                     ))
                 } else {
                     let rest = args.split_off(arity);
                     self.kont.push(Frame::ApplyExcess { extra: rest, tail });
                     Ok(StepResult::Next(
-                        self.eval_builtin_fn_control(&name, args, false)?,
+                        self.eval_builtin_fn_control_at(&name, args, false, range)?,
                     ))
                 }
             }
@@ -6538,9 +6574,49 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
+        self.eval_builtin_fn_control_at(name, args, tail, None)
+    }
+
+    fn eval_builtin_fn_control_at(
+        &mut self,
+        name: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+        range: Option<ByteRange>,
+    ) -> EvalRes<Control> {
+        let result = self.eval_builtin_fn_control_impl(name, args, tail, range);
+        let Some(range) = range else { return result };
+        let mut control = result.map_err(|mut diagnostic| {
+            diagnostic.add_test_range(range);
+            diagnostic
+        })?;
+        if let Control::ApplyVal {
+            val:
+                RuntimeVal::Data {
+                    type_name,
+                    test_registration,
+                    ..
+                },
+            ..
+        } = &mut control
+            && type_name == "TestTree"
+        {
+            *test_registration = Some(Rc::new(range));
+        }
+        Ok(control)
+    }
+
+    fn eval_builtin_fn_control_impl(
+        &mut self,
+        name: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+        range: Option<ByteRange>,
+    ) -> EvalRes<Control> {
         if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
             let thunk = args[thunk_idx].clone();
             self.kont.push(Frame::ForceBuiltinArgs {
+                range,
                 name: name.to_owned(),
                 args,
                 idx: thunk_idx,
@@ -6631,6 +6707,7 @@ impl<'a> Machine<'a> {
                             type_module: None,
                             fields,
                             field_names: None,
+                            test_registration: None,
                         },
                         tail,
                     }),
@@ -6962,6 +7039,7 @@ impl<'a> Machine<'a> {
                             type_module: None,
                             fields,
                             field_names: None,
+                            test_registration: None,
                         },
                         tail,
                     }),
@@ -7120,6 +7198,7 @@ impl<'a> Machine<'a> {
                                 type_module: None,
                                 fields,
                                 field_names: None,
+                                test_registration: None,
                             },
                             head,
                         ),
@@ -7167,6 +7246,7 @@ impl<'a> Machine<'a> {
                                 type_module: None,
                                 fields,
                                 field_names: None,
+                                test_registration: None,
                             },
                             head.as_deref(),
                         ),
@@ -7834,6 +7914,7 @@ impl<'a> Machine<'a> {
                     type_module: None,
                     fields: vec![val],
                     field_names: None,
+                    test_registration: None,
                 },
                 tail,
             })),
@@ -7863,6 +7944,7 @@ impl<'a> Machine<'a> {
                             type_module: None,
                             fields: vec![val, vec_to_list_val(Vec::new())],
                             field_names: None,
+                            test_registration: None,
                         },
                         tail,
                     }))
@@ -7897,6 +7979,7 @@ impl<'a> Machine<'a> {
                             type_module: None,
                             fields: vec![head, vec_to_list_val(acc)],
                             field_names: None,
+                            test_registration: None,
                         },
                         tail,
                     }))
@@ -8702,6 +8785,7 @@ impl<'a> Machine<'a> {
                     type_module: None,
                     fields: Vec::new(),
                     field_names: None,
+                    test_registration: None,
                 })
             }
             ("Ord.min", [a, b]) => {
@@ -9209,6 +9293,7 @@ impl<'a> Machine<'a> {
                     type_module: None,
                     fields: vec![h, RuntimeVal::List(t)],
                     field_names: None,
+                    test_registration: None,
                 })),
             },
             (
@@ -10280,6 +10365,7 @@ fn make_nothing() -> RuntimeVal {
         type_module: None,
         fields: Vec::new(),
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -10290,6 +10376,7 @@ fn make_just(v: RuntimeVal) -> RuntimeVal {
         type_module: None,
         fields: vec![v],
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -10300,6 +10387,7 @@ fn make_ordering(ctor: &str) -> RuntimeVal {
         type_module: None,
         fields: Vec::new(),
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -10332,6 +10420,7 @@ fn pack_non_empty(mut elems: Vec<RuntimeVal>) -> EvalRes<RuntimeVal> {
         type_module: None,
         fields: vec![head, vec_to_list_val(elems)],
         field_names: None,
+        test_registration: None,
     })
 }
 
@@ -10350,6 +10439,7 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
             type_module: None,
             fields: vec![a.clone()],
             field_names: None,
+            test_registration: None,
         }),
         RuntimeVal::Data {
             type_name, fields, ..
@@ -10364,6 +10454,7 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
                 type_module: None,
                 fields: vec![a.clone(), vec_to_list_val(vec![a.clone(); tail_len])],
                 field_names: None,
+                test_registration: None,
             })
         }
         RuntimeVal::Data { type_name, .. } if type_name == "Map" => {
@@ -10395,6 +10486,7 @@ fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
             type_module: None,
             fields: vec![x, vec_to_list_val(Vec::new())],
             field_names: None,
+            test_registration: None,
         },
         Some("Either") => RuntimeVal::Data {
             type_name: "Either".to_owned(),
@@ -10402,6 +10494,7 @@ fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
             type_module: None,
             fields: vec![x],
             field_names: None,
+            test_registration: None,
         },
         _ => make_just(x),
     }
@@ -10483,6 +10576,7 @@ fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> Eva
                 type_module: None,
                 fields: vec![v],
                 field_names: None,
+                test_registration: None,
             })
         }
         TraverseKind::Map(keys) => Ok(pack_map_entries(keys.iter().cloned().zip(vals).collect())),
@@ -10539,6 +10633,7 @@ fn combine_traversable(
                 type_module: None,
                 fields: vec![wrap_traversable_container(inner, kind)?],
                 field_names: None,
+                test_registration: None,
             })
         }
         RuntimeVal::List(_) | RuntimeVal::Data { .. } => {
@@ -10692,6 +10787,7 @@ fn finish_foldable_unit(kind: Option<MapMUnitKind>, count: usize) -> EvalRes<Run
             type_module: None,
             fields: vec![RuntimeVal::Unit],
             field_names: None,
+            test_registration: None,
         }),
         Some(MapMUnitKind::List) => Ok(vec_to_list_val(vec![RuntimeVal::Unit; count])),
         Some(MapMUnitKind::NonEmpty) => pack_non_empty(vec![RuntimeVal::Unit; count]),
@@ -11500,6 +11596,7 @@ fn pack_bytes(bytes: &[u8]) -> RuntimeVal {
         type_module: None,
         fields: vec![vec_to_list_val(list)],
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -11534,6 +11631,7 @@ fn pack_map_entries(pairs: Vec<(RuntimeVal, RuntimeVal)>) -> RuntimeVal {
         type_module: None,
         fields: vec![vec_to_list_val(tuples)],
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -11606,6 +11704,7 @@ fn pack_set_items(items: Vec<RuntimeVal>) -> RuntimeVal {
         type_module: None,
         fields: vec![vec_to_list_val(items)],
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -12121,10 +12220,32 @@ fn test_data(type_name: &str, ctor_name: &str, fields: Vec<RuntimeVal>) -> Runti
         type_module: None,
         fields,
         field_names: None,
+        test_registration: None,
     }
 }
 
 impl<'a> Machine<'a> {
+    fn report_test_assertion(
+        &mut self,
+        message: String,
+        expected: String,
+        actual: String,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        self.dispatch_perform(
+            Some("Fail"),
+            "fail",
+            vec![RuntimeVal::String(message)],
+            tail,
+        )
+        .map_err(|mut diagnostic| {
+            if diagnostic.code().as_str() == "E08001" {
+                diagnostic.add_test_assertion(expected, actual);
+            }
+            diagnostic
+        })
+    }
+
     fn eval_test_builtin_control(
         &mut self,
         name: &str,
@@ -12144,10 +12265,10 @@ impl<'a> Machine<'a> {
                         tail,
                     })
                 } else {
-                    self.dispatch_perform(
-                        Some("Fail"),
-                        "fail",
-                        vec![RuntimeVal::String(format!("assertion failed: {msg}"))],
+                    self.report_test_assertion(
+                        format!("assertion failed: {msg}"),
+                        "True".into(),
+                        "False".into(),
                         tail,
                     )
                 }
@@ -12160,15 +12281,12 @@ impl<'a> Machine<'a> {
                         tail,
                     })
                 } else {
-                    let err_msg = format!(
-                        "{msg}: expected {}, got {}",
-                        show_runtime_val(expected),
-                        show_runtime_val(actual)
-                    );
-                    self.dispatch_perform(
-                        Some("Fail"),
-                        "fail",
-                        vec![RuntimeVal::String(err_msg)],
+                    let expected = show_runtime_val(expected);
+                    let actual = show_runtime_val(actual);
+                    self.report_test_assertion(
+                        format!("{msg}: expected {expected}, got {actual}"),
+                        expected,
+                        actual,
                         tail,
                     )
                 }
@@ -12181,14 +12299,12 @@ impl<'a> Machine<'a> {
                         tail,
                     })
                 } else {
-                    let err_msg = format!(
-                        "{msg}: expected value not equal to {}",
-                        show_runtime_val(unexpected)
-                    );
-                    self.dispatch_perform(
-                        Some("Fail"),
-                        "fail",
-                        vec![RuntimeVal::String(err_msg)],
+                    let forbidden = show_runtime_val(unexpected);
+                    let actual = show_runtime_val(actual);
+                    self.report_test_assertion(
+                        format!("{msg}: expected value not equal to {forbidden}"),
+                        format!("not {forbidden}"),
+                        actual,
                         tail,
                     )
                 }
@@ -12207,15 +12323,12 @@ impl<'a> Machine<'a> {
                         tail,
                     })
                 } else {
-                    let err_msg = format!(
-                        "expected {}, but got {}",
-                        show_runtime_val(expected),
-                        show_runtime_val(actual)
-                    );
-                    self.dispatch_perform(
-                        Some("Fail"),
-                        "fail",
-                        vec![RuntimeVal::String(err_msg)],
+                    let expected = show_runtime_val(expected);
+                    let actual = show_runtime_val(actual);
+                    self.report_test_assertion(
+                        format!("expected {expected}, but got {actual}"),
+                        expected,
+                        actual,
                         tail,
                     )
                 }
@@ -12228,14 +12341,12 @@ impl<'a> Machine<'a> {
                         tail,
                     })
                 } else {
-                    let err_msg = format!(
-                        "expected value not equal to {}",
-                        show_runtime_val(unexpected)
-                    );
-                    self.dispatch_perform(
-                        Some("Fail"),
-                        "fail",
-                        vec![RuntimeVal::String(err_msg)],
+                    let forbidden = show_runtime_val(unexpected);
+                    let actual = show_runtime_val(actual);
+                    self.report_test_assertion(
+                        format!("expected value not equal to {forbidden}"),
+                        format!("not {forbidden}"),
+                        actual,
                         tail,
                     )
                 }
@@ -12901,6 +13012,7 @@ pub enum FrozenVal {
         type_module: Option<String>,
         fields: Vec<FrozenVal>,
         field_names: Option<Vec<String>>,
+        test_registration: Option<ByteRange>,
     },
     PartialFn {
         name: String,
@@ -13211,6 +13323,7 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
             type_module,
             fields,
             field_names,
+            test_registration,
         } => FrozenVal::Data {
             type_name: type_name.clone(),
             ctor_name: ctor_name.clone(),
@@ -13220,6 +13333,7 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
                 .map(|f| freeze_runtime_val(f, seen_envs))
                 .collect(),
             field_names: field_names.clone(),
+            test_registration: test_registration.as_deref().copied(),
         },
         RuntimeVal::PartialFn { fn_def, args } => {
             let captured_layers = match &fn_def.captured_env {
@@ -13362,12 +13476,14 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
             type_module,
             fields,
             field_names,
+            test_registration,
         } => RuntimeVal::Data {
             type_name: type_name.clone(),
             ctor_name: ctor_name.clone(),
             type_module: type_module.clone(),
             fields: fields.iter().map(|f| thaw_frozen_val(f, program)).collect(),
             field_names: field_names.clone(),
+            test_registration: test_registration.map(Rc::new),
         },
         FrozenVal::PartialFn {
             name,
