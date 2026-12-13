@@ -1,6 +1,6 @@
 # ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証
 
-Status: accepted
+Status: superseded [{"part":"PR および main プッシュ時の fuzz ジョブの割り当て","by":["docs/adr/0055-share-pr-fuzz-builds.md"],"kind":"replace"}]
 
 ## 文脈
 
