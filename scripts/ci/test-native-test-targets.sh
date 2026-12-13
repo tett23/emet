@@ -111,4 +111,24 @@ printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 > "$TEST_TARGETS"
 run_fails wasi
 grep -F 'missing required target: adr0030' "$work/errors" > /dev/null
 
+adr0059_i1_wasi_target_partition() {
+  printf '%s\n' adr0030 adr0037 adr0038 adr0039 adr0040 adr0041 > "$TEST_TARGETS"
+  test "$(list wasi-core)" = adr0037
+  test "$(list wasi-regressions)" = "$(printf '%s\n' adr0038 adr0039 adr0040 adr0041)"
+  test "$(list wasi)" = "$(printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041)"
+
+  : > "$TEST_ARGS"
+  sh "$script" run wasi-regressions
+  test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --test adr0038 --test adr0039 --test adr0040 --test adr0041)"
+
+  printf '%s\n' adr0037 >> "$TEST_TARGETS"
+  run_fails wasi-core
+  grep -F 'duplicate target: adr0037' "$work/errors" > /dev/null
+  printf '%s\n' adr0030 adr0037 adr0038 adr0039 adr0040 > "$TEST_TARGETS"
+  run_fails wasi-regressions
+  grep -F 'missing required target: adr0041' "$work/errors" > /dev/null
+}
+
+adr0059_i1_wasi_target_partition
+
 printf 'native test partition checks passed\n'

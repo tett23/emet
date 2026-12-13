@@ -98,7 +98,7 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、WASI の結合テスト、および LSP の予算検査を並列に実行する。
+ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
 静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドを検証し、12 のファジングターゲットをスモークテストする。各ファジングジョブではビルドとスモーク実行の時間を別々に記録する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。

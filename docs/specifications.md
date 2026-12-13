@@ -308,11 +308,13 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、`rust-wasi-tests`、`rust-lsp-budget` を `classify` の後で並列実行する。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget` を `classify` の後で並列実行する。
   結合テストのターゲットは Cargo メタデータから取得する。
-  `adr0030` はリリースバイナリを使う `rust-lsp-budget` で、`adr0037` から `adr0041` は `wasm32-wasip1` を用意した `rust-wasi-tests` で実行する。
+  `adr0030` はリリースバイナリを使う `rust-lsp-budget` で実行する。
+  `adr0037` は `rust-wasi-core` で、`adr0038` から `adr0041` は `rust-wasi-regressions` で実行する。
+  WASI の二つのジョブは、それぞれの runner に `wasm32-wasip1` を用意する（[ADR 0059](adr/0059-split-wasi-integration-checks.md)）。
   残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
-  五種類のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
+  lint、テスト、LSP 予算検査のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
   `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査し、`fuzz` は 12 ターゲットをスモークテストする（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。
   `validate-budgets.sh` は模擬 CI 履歴（`count: 20`、`p95: 300`）を使い、`bin/budget-check --measure-to` の全 5 行が検査結果の `R` 行になることを確かめる（[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
