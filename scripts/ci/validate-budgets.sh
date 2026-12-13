@@ -1,6 +1,5 @@
 #!/bin/sh
-# Validate docs/budgets.md and measurement scripts against bin/budget-check
-# using simulated CI records (count: 20, p95: 300) and real release LSP checks.
+# Enforce release LSP budgets and check measurement plumbing with simulated CI data.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -8,6 +7,10 @@ budget_check=${1:-.budget-tools/bin/budget-check}
 
 if [ ! -f "$budget_check" ]; then
     printf 'validate-budgets: budget-check not found at %s\n' "$budget_check" >&2
+    exit 1
+fi
+if [ ! -x "${EMET_BIN-}" ]; then
+    printf 'validate-budgets: EMET_BIN must be a previously built release executable\n' >&2
     exit 1
 fi
 
@@ -18,20 +21,45 @@ jq -n '{count: 20, p95: 300}' > "$tmp/records.json"
 EMET_CI_LATENCY_RECORDS="$tmp/records.json" \
     sh "$budget_check" --measure-to "$tmp/result" docs/budgets.md
 
-awk -F "$(printf '\037')" '
+LC_ALL=C awk -F "$(printf '\037')" '
+    BEGIN {
+        lsp["sh scripts/bench/lsp-budget.sh didChange"]
+        lsp["sh scripts/bench/lsp-budget.sh semanticTokens"]
+        lsp["sh scripts/bench/lsp-budget.sh hover"]
+        lsp["sh scripts/bench/lsp-budget.sh completion"]
+        mock_ci = "sh scripts/ci/ci-latency.sh p95"
+    }
+    function fail(message) {
+        print "validate-budgets: " message > "/dev/stderr"
+        failed = 1
+    }
     NR > 1 {
-        if (NF != 8 || $1 != "R") {
-            print "validate-budgets: invalid row: " $0 > "/dev/stderr"
-            failed = 1
+        if (NF != 8 || $1 != "R" || $4 != "<=" || $8 !~ /^[0-9]+([.][0-9]+)?$/) {
+            fail("invalid measurement: " $0)
         } else {
-            measured++
+            command = $6
+            if (seen[command]++) {
+                fail("duplicate measurement: " command)
+            }
+            if (command in lsp) {
+                if ($5 != "16" || $8 + 0 > 16) {
+                    fail($2 " = " $8 " (expected <= 16 ms)")
+                }
+            } else if (command == mock_ci) {
+                if ($5 != "300" || $8 + 0 != 300) {
+                    fail("invalid simulated CI result: " $8)
+                }
+            } else {
+                fail("unexpected measurement: " command)
+            }
             printf "validate-budgets: %s = %s (%s %s)\n", $2, $8, $4, $5
         }
     }
     END {
-        if (failed || measured != 5) {
-            printf "validate-budgets: expected 5 R rows, got %d\n", measured > "/dev/stderr"
-            exit 1
+        for (command in lsp) {
+            if (seen[command] != 1) fail("expected one measurement: " command)
         }
+        if (seen[mock_ci] != 1) fail("expected one simulated CI measurement")
+        exit failed
     }
 ' "$tmp/result"

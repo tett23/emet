@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -107,22 +107,8 @@ fn did_change_full(uri: &str, version: i64, text: &str) -> JsonValue {
     )
 }
 
-fn resolve_release_bin(root: &Path) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("EMET_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let rel = root.join("target/release/emet");
-    if rel.is_file() {
-        return Some(rel);
-    }
-    None
-}
-
 #[test]
-fn adr0030_i1_lsp_budget_fixture_all_operations_within_16ms() {
+fn adr0060_i2_lsp_budget_fixture_keeps_202_lines_and_100_functions() {
     let root = repo_root();
     let fixture_path = root.join("tests/fixtures/lsp_bench_202.emet");
     let fixture =
@@ -141,39 +127,6 @@ fn adr0030_i1_lsp_budget_fixture_all_operations_within_16ms() {
         fun_eq_count, 100,
         "fixture must contain 100 top-level functions"
     );
-
-    let script = root.join("scripts/bench/lsp-budget.sh");
-    assert!(script.is_file(), "scripts/bench/lsp-budget.sh must exist");
-
-    let bin = resolve_release_bin(&root);
-    for op in ["didChange", "semanticTokens", "hover", "completion"] {
-        let mut cmd = Command::new("sh");
-        cmd.arg(&script).arg(op).current_dir(&root);
-        if let Some(ref b) = bin {
-            cmd.env("EMET_BIN", b);
-        }
-        let out = cmd.output().expect("execute lsp-budget.sh");
-        assert!(
-            out.status.success(),
-            "lsp-budget.sh {op} failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let last_line = stdout
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .expect("non-empty stdout line");
-        let ms: f64 = last_line
-            .trim()
-            .parse()
-            .unwrap_or_else(|e| panic!("expected float ms for {op}, got `{last_line}`: {e}"));
-        assert!(
-            ms <= 16.0,
-            "LSP {op} median {ms:.3} ms exceeds 16.000 ms budget"
-        );
-    }
 }
 
 #[test]
@@ -379,7 +332,7 @@ fn adr0053_i1_test_target_partition() {
     expected.sort_unstable();
 
     let mut actual = Vec::new();
-    for shard in ["0", "1", "wasi-core", "wasi-regressions", "lsp"] {
+    for shard in ["0", "1", "wasi-core", "wasi-regressions"] {
         let output = Command::new("sh")
             .args(["scripts/ci/native-test-targets.sh", "list", shard])
             .current_dir(&root)
@@ -398,6 +351,16 @@ fn adr0053_i1_test_target_partition() {
         actual, expected,
         "every Cargo integration test must be selected exactly once"
     );
+}
+
+#[test]
+fn adr0060_i1_i2_i3_host_build_layout() {
+    let output = Command::new("sh")
+        .arg("scripts/ci/test-host-build-layout.sh")
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
@@ -444,13 +407,11 @@ fn adr0053_i2_i3_job_inputs() {
     let build = lsp
         .find("cargo build --release --locked --bin emet")
         .unwrap();
-    let test = lsp
-        .find("sh scripts/ci/native-test-targets.sh run lsp")
-        .unwrap();
     let validation = lsp
         .find("sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check")
         .unwrap();
-    assert!(build < test && test < validation);
+    assert!(build < validation);
+    assert!(!lsp.contains("native-test-targets.sh"));
     assert!(lsp.contains("ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea"));
 
     let musl = workflow_job(&ci_yml, "rust-musl");
@@ -471,7 +432,7 @@ fn adr0053_i2_i3_job_inputs() {
 }
 
 #[test]
-fn adr0053_i4_docs_only() {
+fn adr0053_i4_adr0060_i4_docs_only() {
     let root = repo_root();
     let fixtures = Command::new("sh")
         .arg("scripts/ci/test-classify-changes.sh")
@@ -715,31 +676,6 @@ fn adr0030_i4_budgets_table_and_measurement_scripts_contract() {
     let rec_val = parse_json(&String::from_utf8_lossy(&out_rec.stdout)).expect("records JSON");
     assert_eq!(rec_val.get("count").and_then(JsonValue::as_u64), Some(20));
     assert_eq!(rec_val.get("p95").and_then(JsonValue::as_u64), Some(280));
-
-    // 6. validate-budgets.sh exists and passes when budget-check is available
-    let validate_script = root.join("scripts/ci/validate-budgets.sh");
-    assert!(
-        validate_script.is_file(),
-        "scripts/ci/validate-budgets.sh must exist"
-    );
-    let local_budget_check = PathBuf::from("/Users/tett23/dotfiles/bin/budget-check");
-    if local_budget_check.is_file()
-        && let Some(bin) = resolve_release_bin(&root)
-    {
-        let out_val = Command::new("sh")
-            .arg(&validate_script)
-            .arg(&local_budget_check)
-            .env("EMET_BIN", bin)
-            .current_dir(&root)
-            .output()
-            .expect("validate-budgets.sh");
-        assert!(
-            out_val.status.success(),
-            "validate-budgets.sh failed: {}\n{}",
-            String::from_utf8_lossy(&out_val.stdout),
-            String::from_utf8_lossy(&out_val.stderr)
-        );
-    }
 }
 
 #[test]
