@@ -22,6 +22,7 @@ pub(super) fn wrapper(type_name: &str, constructor: &str, value: RuntimeVal) -> 
         type_module: None,
         fields: vec![value],
         field_names: None,
+        test_registration: None,
     }
 }
 
@@ -258,6 +259,7 @@ impl Machine<'_> {
                         type_module: None,
                         fields: vec![head, RuntimeVal::List(Rc::clone(&tail))],
                         field_names: None,
+                        test_registration: None,
                     });
                     remaining = tail;
                 }

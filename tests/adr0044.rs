@@ -377,6 +377,42 @@ main = Contravariant.getOp (Semigroupoid.comp (Op inc) (Op twice)) 3
 "#,
         ),
         (
+            "Maybe Alternative",
+            r#"
+import std::Alternative
+pub main :: Maybe Bool
+main = Alternative.alt Nothing (Just True)
+"#,
+        ),
+        (
+            "List MonadPlus",
+            r#"
+import std::MonadPlus
+pub main :: List Bool
+main = MonadPlus.mplus [True] [False]
+"#,
+        ),
+        (
+            "Tuple Bifunctor",
+            r#"
+import std::Data::Bifunctor
+invert :: Bool -> Bool
+invert x = x == False
+pub main :: (Bool, Bool)
+main = Bifunctor.bimap invert invert (False, True)
+"#,
+        ),
+        (
+            "NonEmpty Comonad",
+            r#"
+import std::Control::Comonad
+headOf :: NonEmpty Bool -> Bool
+headOf values = Comonad.extract values
+pub main :: NonEmpty Bool
+main = Comonad.extend headOf (NonEmpty True [False, True])
+"#,
+        ),
+        (
             "Pure Category",
             r#"
 import std::Control::Category

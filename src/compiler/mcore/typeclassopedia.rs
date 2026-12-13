@@ -1,14 +1,29 @@
-use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, LowerCtx, Purity};
+use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, LowerCtx, PrimOp, Purity};
 
 impl LowerCtx {
     pub(super) fn ensure_typeclass_builtin(&mut self, name: &str) {
         if matches!(
             name,
-            "Comonad.extract" | "Contravariant.contramap" | "Semigroupoid.comp"
+            "Alternative.alt"
+                | "MonadPlus.mplus"
+                | "Bifunctor.bimap"
+                | "Bifunctor.first"
+                | "Bifunctor.second"
+                | "Comonad.extract"
+                | "Comonad.duplicate"
+                | "Comonad.extend"
+                | "Contravariant.contramap"
+                | "Semigroupoid.comp"
         ) {
             if self.generated_typeclass_funcs.insert(name.to_owned()) {
                 match name {
+                    "Alternative.alt" | "MonadPlus.mplus" => self.lower_alternative_choice(name),
+                    "Bifunctor.bimap" => self.lower_bifunctor(name, true, true),
+                    "Bifunctor.first" => self.lower_bifunctor(name, true, false),
+                    "Bifunctor.second" => self.lower_bifunctor(name, false, true),
                     "Comonad.extract" => self.lower_extract(),
+                    "Comonad.duplicate" => self.lower_duplicate(),
+                    "Comonad.extend" => self.lower_extend(),
                     "Contravariant.contramap" => self.lower_contramap(),
                     "Semigroupoid.comp" => self.lower_semigroupoid_comp(),
                     _ => unreachable!(),
@@ -93,6 +108,141 @@ impl LowerCtx {
             return_type: None,
             purity: Purity::TotalPure,
         });
+    }
+
+    fn lower_alternative_choice(&mut self, name: &str) {
+        self.typeclass_function(
+            name,
+            &["left", "right"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("left")),
+                alts: vec![
+                    constructor_pattern("Nothing", &[], var("right")),
+                    tagged_pattern("Just", 1, &["value"], var("left")),
+                ],
+                default: Some(Box::new(CoreExpr::Prim {
+                    op: PrimOp::Concat,
+                    args: vec![var("left"), var("right")],
+                })),
+            },
+        );
+    }
+
+    fn lower_bifunctor(&mut self, name: &str, first: bool, second: bool) {
+        let mut params = Vec::new();
+        if first {
+            params.push("first");
+        }
+        if second {
+            params.push("second");
+        }
+        params.push("context");
+        let transform = |mapper: &str, field: &str, enabled: bool| {
+            if enabled {
+                core_call(mapper, vec![var(field)], false)
+            } else {
+                var(field)
+            }
+        };
+        let choose = |wrapper, tag, mapper, enabled| {
+            let body = if enabled {
+                construct(
+                    wrapper,
+                    "Either",
+                    tag,
+                    vec![core_call(mapper, vec![var("field")], false)],
+                )
+            } else {
+                var("context")
+            };
+            tagged_pattern(wrapper, tag, &["field"], body)
+        };
+        self.typeclass_function(
+            name,
+            &params,
+            CoreExpr::Case {
+                scrutinee: Box::new(var("context")),
+                alts: vec![
+                    tuple_pattern(CoreExpr::MakeTuple(vec![
+                        transform("first", "environment", first),
+                        transform("second", "value", second),
+                    ])),
+                    choose("Left", 0, "first", first),
+                    choose("Right", 1, "second", second),
+                ],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
+    }
+
+    fn lower_duplicate(&mut self) {
+        let suffixes = self.fresh("non_empty_suffixes");
+        let non_empty = |head, rest| construct("NonEmpty", "NonEmpty", 0, vec![head, rest]);
+        let suffix_head = non_empty(var("head"), var("tail"));
+        self.typeclass_function(
+            &suffixes,
+            &["xs"],
+            lower_list_map(cons(suffix_head, core_app(&suffixes, vec![var("tail")]))),
+        );
+        self.typeclass_function(
+            "Comonad.duplicate",
+            &["context"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("context")),
+                alts: vec![
+                    tuple_pattern(CoreExpr::MakeTuple(vec![
+                        var("environment"),
+                        var("context"),
+                    ])),
+                    constructor_pattern("Identity", &["value"], wrap("Identity", var("context"))),
+                    constructor_pattern(
+                        "NonEmpty",
+                        &["value", "rest"],
+                        non_empty(var("context"), core_app(&suffixes, vec![var("rest")])),
+                    ),
+                ],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
+    }
+
+    fn lower_extend(&mut self) {
+        self.ensure_typeclass_builtin("Comonad.duplicate");
+        let fmap = self.fresh("comonad_map_list");
+        self.typeclass_function(
+            &fmap,
+            &["function", "xs"],
+            lower_list_map(cons(
+                core_call("function", vec![var("head")], false),
+                core_app(&fmap, vec![var("function"), var("tail")]),
+            )),
+        );
+        let map = |param: &str| core_call("function", vec![var(param)], false);
+        self.typeclass_function(
+            "Comonad.extend",
+            &["function", "context"],
+            CoreExpr::Case {
+                scrutinee: Box::new(core_app("Comonad.duplicate", vec![var("context")])),
+                alts: vec![
+                    tuple_pattern(CoreExpr::MakeTuple(vec![var("environment"), map("value")])),
+                    constructor_pattern("Identity", &["value"], wrap("Identity", map("value"))),
+                    constructor_pattern(
+                        "NonEmpty",
+                        &["value", "rest"],
+                        construct(
+                            "NonEmpty",
+                            "NonEmpty",
+                            0,
+                            vec![
+                                map("value"),
+                                core_app(&fmap, vec![var("function"), var("rest")]),
+                            ],
+                        ),
+                    ),
+                ],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
     }
 
     fn lower_extract(&mut self) {
@@ -202,18 +352,60 @@ fn core_call(name: &str, args: Vec<CoreExpr>, is_tail: bool) -> CoreExpr {
 }
 
 fn core_compose(outer: &str, inner: &str) -> CoreExpr {
+    core_app("Profunctor.lmap", vec![var(inner), var(outer)])
+}
+
+fn core_app(function: &str, args: Vec<CoreExpr>) -> CoreExpr {
     CoreExpr::App {
-        func: "Profunctor.lmap".to_owned(),
-        args: vec![var(inner), var(outer)],
+        func: function.to_owned(),
+        args,
         is_tail: false,
     }
 }
 
+fn tuple_pattern(body: CoreExpr) -> CoreAlt {
+    CoreAlt {
+        pat: CoreAltTag::Tuple { arity: 2 },
+        bindings: vec!["environment".to_owned(), "value".to_owned()],
+        body,
+    }
+}
+
+fn lower_list_map(on_cons: CoreExpr) -> CoreExpr {
+    CoreExpr::Case {
+        scrutinee: Box::new(var("xs")),
+        alts: vec![
+            CoreAlt {
+                pat: CoreAltTag::ListNil,
+                bindings: Vec::new(),
+                body: CoreExpr::MakeList(Vec::new()),
+            },
+            CoreAlt {
+                pat: CoreAltTag::ListCons,
+                bindings: vec!["head".to_owned(), "tail".to_owned()],
+                body: on_cons,
+            },
+        ],
+        default: Some(Box::new(CoreExpr::MatchFail)),
+    }
+}
+
+fn cons(head: CoreExpr, tail: CoreExpr) -> CoreExpr {
+    CoreExpr::Prim {
+        op: PrimOp::Cons,
+        args: vec![head, tail],
+    }
+}
+
 fn constructor_pattern(wrapper: &str, parameters: &[&str], body: CoreExpr) -> CoreAlt {
+    tagged_pattern(wrapper, 0, parameters, body)
+}
+
+fn tagged_pattern(wrapper: &str, tag: u32, parameters: &[&str], body: CoreExpr) -> CoreAlt {
     CoreAlt {
         pat: CoreAltTag::Ctor {
             ctor_name: wrapper.to_owned(),
-            tag: 0,
+            tag,
         },
         bindings: parameters.iter().map(|name| (*name).to_owned()).collect(),
         body,
@@ -221,12 +413,16 @@ fn constructor_pattern(wrapper: &str, parameters: &[&str], body: CoreExpr) -> Co
 }
 
 fn wrap(wrapper: &str, value: CoreExpr) -> CoreExpr {
+    construct(wrapper, wrapper, 0, vec![value])
+}
+
+fn construct(ctor: &str, ty: &str, tag: u32, fields: Vec<CoreExpr>) -> CoreExpr {
     CoreExpr::MakeCon {
-        type_name: wrapper.to_owned(),
+        type_name: ty.to_owned(),
         type_module: None,
-        tag: 0,
-        ctor_name: wrapper.to_owned(),
+        tag,
+        ctor_name: ctor.to_owned(),
         field_names: None,
-        fields: vec![value],
+        fields,
     }
 }
