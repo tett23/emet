@@ -1,6 +1,6 @@
 # ADR 0064: エフェクト行の要素にリテラルの引数を書く
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0069-bare-effects-do-not-satisfy-type-variable-arguments.md"],"kind":"supplement","note":"引数なしの要素は型の変数を引数に持つ要求を満たさない"}]
 
 ## 文脈
 
