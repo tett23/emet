@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use crate::cbor::{CborError, parse_cbor, parse_cbor_reader};
+use crate::cbor::{
+    CborError, DEFAULT_MAX_CBOR_DEPTH, parse_cbor, parse_cbor_reader_with_depth,
+    parse_cbor_with_depth,
+};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -908,11 +911,25 @@ impl LoadedPegGrammar {
         self.parse_bytes(input, PegPayloadFormat::Cbor)
     }
 
+    /// Parses Emet source into CBOR decoded with [`PEG_CST_MAX_CBOR_DEPTH`] (Emet ADR 0063).
+    pub fn parse_cst_cbor(&self, input: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+        self.parse_bytes_with(input, PegPayloadFormat::Cbor, decode_peg_cst_cbor)
+    }
+
     /// Parses UTF-8 input bytes using the requested [`PegPayloadFormat`].
     pub fn parse_bytes(
         &self,
         input: &[u8],
         format: PegPayloadFormat,
+    ) -> Result<PegParseOutput, DiagnosticBag> {
+        self.parse_bytes_with(input, format, |bytes| decode_peg_payload(bytes, format))
+    }
+
+    fn parse_bytes_with(
+        &self,
+        input: &[u8],
+        format: PegPayloadFormat,
+        decode: impl FnOnce(&[u8]) -> Result<PegParseOutput, DiagnosticBag>,
     ) -> Result<PegParseOutput, DiagnosticBag> {
         let c_format = match format {
             PegPayloadFormat::Json => PEGHS_JSON,
@@ -955,7 +972,7 @@ impl LoadedPegGrammar {
                         format!("peghs_parse returned status {rc} with empty or null payload"),
                     ));
                 }
-                decode_peg_payload(out_bytes, format)
+                decode(out_bytes)
             }
             2 => Err(decode_non_utf8_parse_error(out_bytes, format)),
             -1 => Err(cbor_diag_bag(
@@ -1017,6 +1034,17 @@ pub fn detect_peg_payload_format(bytes: &[u8]) -> PegPayloadFormat {
 /// Decodes a `peg-hs` rc8 CBOR payload into [`PegParseOutput`], reporting errors with `E01014`.
 pub fn decode_peg_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
     decode_cbor_root(parse_cbor(bytes))
+}
+
+/// The CBOR nesting limit for the syntax trees of `grammar/Emet.hpeg` (Emet ADR 0063).
+/// Each syntax nesting level of Emet is a chain of grammar rules, and each rule node takes
+/// two CBOR levels, so the 256 levels of `MAX_SYNTAX_DEPTH` need far more than
+/// [`DEFAULT_MAX_CBOR_DEPTH`].
+pub const PEG_CST_MAX_CBOR_DEPTH: usize = 1 << 16;
+
+/// Decodes the CBOR of a parse of Emet source with [`PEG_CST_MAX_CBOR_DEPTH`].
+pub fn decode_peg_cst_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+    decode_cbor_root(parse_cbor_with_depth(bytes, PEG_CST_MAX_CBOR_DEPTH))
 }
 
 fn decode_cbor_root(root: Result<JsonValue, CborError>) -> Result<PegParseOutput, DiagnosticBag> {
@@ -1357,13 +1385,14 @@ pub fn run_peg_hs_cli_on_file(
     input_path: &Path,
     config: &PegHsConfig,
 ) -> Result<PegParseOutput, DiagnosticBag> {
-    run_external_peg_hs_cli(grammar_path, input_path, config)
+    run_external_peg_hs_cli(grammar_path, input_path, config, PEG_CST_MAX_CBOR_DEPTH)
 }
 
 fn run_external_peg_hs_cli(
     grammar_path: &Path,
     input_path: &Path,
     config: &PegHsConfig,
+    max_depth: usize,
 ) -> Result<PegParseOutput, DiagnosticBag> {
     let bin = resolve_peg_hs_bin(config.peg_hs_path.as_deref())?;
     let mut cmd = Command::new(&bin);
@@ -1412,7 +1441,7 @@ fn run_external_peg_hs_cli(
             Ok(prefix) => {
                 break (
                     !prefix.is_empty(),
-                    decode_cbor_root(parse_cbor_reader(&mut stdout)),
+                    decode_cbor_root(parse_cbor_reader_with_depth(&mut stdout, max_depth)),
                 );
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1495,7 +1524,7 @@ pub fn run_peg_hs_parse_cbor(
     }
 
     if config.peg_hs_path.is_some() {
-        return run_external_peg_hs_cli(grammar_path, input_path, config);
+        return run_external_peg_hs_cli(grammar_path, input_path, config, DEFAULT_MAX_CBOR_DEPTH);
     }
 
     match LibPegHs::open(None) {
@@ -1504,7 +1533,7 @@ pub fn run_peg_hs_parse_cbor(
             if env_libpeghs_explicitly_set() {
                 Err(err)
             } else {
-                run_external_peg_hs_cli(grammar_path, input_path, config)
+                run_external_peg_hs_cli(grammar_path, input_path, config, DEFAULT_MAX_CBOR_DEPTH)
             }
         }
     }

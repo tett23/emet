@@ -808,6 +808,48 @@ pub unsafe extern "C" fn emet_buffer_free(buf: EmetBytes) {
     }));
 }
 
+/// Registers the parser callback of the host for the whole process (Emet ADR 0063).
+///
+/// `parse` receives UTF-8 source and returns the `{ cst, ast, errors }` CBOR of peg-hs for
+/// `grammar/Emet.hpeg` (see [`emet_grammar_source`]). Emet calls `free` exactly once for
+/// every non-NULL `out_cbor`, whatever `parse` returned. Returns 0, or 1 when `parse` or
+/// `free` is NULL.
+///
+/// # Safety
+///
+/// `parse` and `free` must be callable from any thread with `user` until the callback is
+/// cleared or replaced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_set_parser_callback(
+    parse: Option<crate::parser_backend::EmetParserCallback>,
+    free: Option<crate::parser_backend::EmetParserFree>,
+    user: *mut c_void,
+) -> i32 {
+    match (parse, free) {
+        (Some(parse), Some(free)) => {
+            crate::parser_backend::set_parser_callback(crate::parser_backend::HostParser::new(
+                parse, free, user,
+            ));
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// Removes the parser callback of the host (Emet ADR 0063). Returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn emet_clear_parser_callback() -> i32 {
+    crate::parser_backend::clear_parser_callback();
+    0
+}
+
+/// Returns the UTF-8 text of `grammar/Emet.hpeg` (Emet ADR 0063).
+/// Release it with [`emet_buffer_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn emet_grammar_source() -> EmetBytes {
+    EmetBytes::from_vec(crate::cst::GRAMMAR_SOURCE.as_bytes().to_vec())
+}
+
 unsafe fn read_cbor_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);

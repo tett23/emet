@@ -54,12 +54,22 @@ pub fn parse_cbor_with_depth(bytes: &[u8], max_depth: usize) -> Result<JsonValue
 }
 
 /// Decodes one CBOR data item from a buffered reader and requires EOF after the item.
+#[cfg(test)]
 pub(crate) fn parse_cbor_reader(reader: &mut impl BufRead) -> Result<JsonValue, CborError> {
+    parse_cbor_reader_with_depth(reader, DEFAULT_MAX_CBOR_DEPTH)
+}
+
+/// Decodes one CBOR data item from a buffered reader with nesting limit `max_depth`
+/// and requires EOF after the item.
+pub(crate) fn parse_cbor_reader_with_depth(
+    reader: &mut impl BufRead,
+    max_depth: usize,
+) -> Result<JsonValue, CborError> {
     CborDecoder {
         reader,
         input_len: None,
         pos: 0,
-        max_depth: DEFAULT_MAX_CBOR_DEPTH,
+        max_depth,
     }
     .decode()
 }

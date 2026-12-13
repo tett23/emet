@@ -31,7 +31,7 @@ pub fn source_hash(source: &str) -> u64 {
 /// lexemes that the hand-written lexer dropped with a diagnostic.
 const TRIVIA: &[&str] = &[
     "Ws", "Comment", "Pragma", "Nl", "SepNl", "BadNum", "BadDot", "BadStr", "BadChar", "BadSym",
-    "BadByte",
+    "BadByte", "Semi",
 ];
 
 /// A syntax tree that does not have the shape of `grammar/Emet.hpeg`.
@@ -83,7 +83,10 @@ impl Cx<'_> {
     fn range(&self, n: &CstNode) -> R<ByteRange> {
         let (s, e) = (n.range.start.offset, n.range.end.offset);
         if s > e || e > self.source.len() {
-            return malformed(format!("range {s}..{e} of `{}` is outside the source", n.kind));
+            return malformed(format!(
+                "range {s}..{e} of `{}` is outside the source",
+                n.kind
+            ));
         }
         if !self.source.is_char_boundary(s) || !self.source.is_char_boundary(e) {
             return malformed(format!("range {s}..{e} of `{}` splits a character", n.kind));
@@ -97,13 +100,17 @@ impl Cx<'_> {
     }
 
     fn first_start(&self, n: &CstNode) -> R<usize> {
-        self.first_tok(n)
-            .map_or_else(|| malformed(format!("`{}` has no token", n.kind)), |t| Ok(self.range(t)?.start))
+        self.first_tok(n).map_or_else(
+            || malformed(format!("`{}` has no token", n.kind)),
+            |t| Ok(self.range(t)?.start),
+        )
     }
 
     fn last_end(&self, n: &CstNode) -> R<usize> {
-        self.last_tok(n)
-            .map_or_else(|| malformed(format!("`{}` has no token", n.kind)), |t| Ok(self.range(t)?.end))
+        self.last_tok(n).map_or_else(
+            || malformed(format!("`{}` has no token", n.kind)),
+            |t| Ok(self.range(t)?.end),
+        )
     }
 
     fn first_tok<'n>(&self, n: &'n CstNode) -> Option<&'n CstNode> {
@@ -137,11 +144,33 @@ pub fn cst_to_module(
     bag: &mut DiagnosticBag,
 ) -> Option<Module> {
     let mut cx = Cx { file, source, bag };
+    if cst.node_type == CstElementType::Error && !errors.is_empty() {
+        // An error that nothing recovered from covers the whole input; the syntax
+        // errors carry the diagnostics.
+        return lexical_diagnostics(&mut cx, cst)
+            .and_then(|()| syntax_errors(&mut cx, errors))
+            .ok()
+            .and(None);
+    }
     let result = lexical_diagnostics(&mut cx, cst)
         .and_then(|()| syntax_errors(&mut cx, errors))
-        .and_then(|()| convert_module(&mut cx, cst));
+        .and_then(|()| nesting_depth(&mut cx, cst))
+        .and_then(|deep| {
+            if deep {
+                malformed_silent()
+            } else if errors.is_empty() {
+                convert_module(&mut cx, cst)
+            } else {
+                // The declarations around a syntax error still report their own
+                // diagnostics; the module is dropped as `parse_module` drops it.
+                recovered_decls(&mut cx, cst);
+                malformed_silent()
+            }
+        });
     match result {
         Ok(module) => Some(module),
+        Err(Malformed(msg)) if msg.is_empty() => None,
+        Err(_) if !errors.is_empty() => None,
         Err(Malformed(msg)) => {
             cx.bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E01014"),
@@ -156,8 +185,22 @@ pub fn cst_to_module(
 /// Parses `source` with the backend of this process and converts the tree, as
 /// `syntax::parse_module_recover` does (Emet ADR 0063).
 pub fn parse_module_peg(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
-    match crate::parser_backend::parse_source(source) {
-        Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, bag),
+    let run = crate::parser_backend::with_parser_stack(|| {
+        let mut local = DiagnosticBag::new();
+        let module = match crate::parser_backend::parse_source(source) {
+            Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, &mut local),
+            Err(errors) => {
+                local.extend_bag(errors);
+                None
+            }
+        };
+        (module, local)
+    });
+    match run {
+        Ok((module, local)) => {
+            bag.extend_bag(local);
+            module
+        }
         Err(errors) => {
             bag.extend_bag(errors);
             None
@@ -226,7 +269,47 @@ fn lexical_diagnostics(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
         }
         return Ok(());
     }
-    n.children.iter().try_for_each(|c| lexical_diagnostics(cx, c))
+    n.children
+        .iter()
+        .try_for_each(|c| lexical_diagnostics(cx, c))
+}
+
+/// The nesting limit of `syntax.rs`: one level for each open bracket.
+const MAX_SYNTAX_DEPTH: usize = crate::syntax::MAX_SYNTAX_DEPTH;
+
+/// Reports `E01009` at the token after the bracket that exceeds [`MAX_SYNTAX_DEPTH`],
+/// as the hand-written parser does, and returns whether it did.
+fn nesting_depth(cx: &mut Cx<'_>, root: &CstNode) -> R<bool> {
+    let mut stack = vec![root];
+    let mut depth = 0usize;
+    let mut exceeded = false;
+    while let Some(n) = stack.pop() {
+        if !is_token(n) {
+            stack.extend(n.children.iter().rev());
+            continue;
+        }
+        if is_trivia(n) {
+            continue;
+        }
+        if exceeded {
+            let r = cx.range(n)?;
+            cx.err(
+                "E01009",
+                r,
+                format!("syntax nesting depth exceeds maximum of {MAX_SYNTAX_DEPTH}"),
+            );
+            return Ok(true);
+        }
+        match n.kind.as_str() {
+            "LParen" | "LBracket" | "LBrace" => {
+                depth += 1;
+                exceeded = depth > MAX_SYNTAX_DEPTH;
+            }
+            "RParen" | "RBracket" | "RBrace" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Diagnostics of the syntax errors of peg-hs. A label names the code; an error without a
@@ -237,21 +320,31 @@ fn syntax_errors(cx: &mut Cx<'_>, errors: &[PegSyntaxError]) -> R<()> {
         if start > cx.source.len() {
             return malformed(format!("syntax error at {start} is outside the source"));
         }
-        let code = e
-            .label
-            .as_deref()
-            .and_then(label_code)
-            .unwrap_or("E01009");
+        let code = e.label.as_deref().and_then(label_code).unwrap_or("E01009");
         let span = error_span(cx.source, start);
-        cx.err(code, span, e.message.clone().unwrap_or_else(|| e.rendered.clone()));
+        let message = e.label.as_deref().map_or_else(
+            || e.message.clone().unwrap_or_else(|| e.rendered.clone()),
+            label_message,
+        );
+        cx.err(code, span, message);
         Ok(())
     })
 }
 
+/// The message of a label. Errors of one label at one position are one diagnostic.
+fn label_message(label: &str) -> String {
+    match label.split_once('_').map_or("", |(_, rest)| rest) {
+        "trailing" => "unexpected trailing tokens on declaration line".to_owned(),
+        "decl" => "expected a declaration".to_owned(),
+        "kw" => "disallowed reserved keyword".to_owned(),
+        _ => "syntax error".to_owned(),
+    }
+}
+
 fn label_code(label: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
-        "E01001", "E01002", "E01003", "E01004", "E01006", "E01007", "E01008", "E01009",
-        "E01010", "E01011", "E01015", "E02101",
+        "E01001", "E01002", "E01003", "E01004", "E01006", "E01007", "E01008", "E01009", "E01010",
+        "E01011", "E01015", "E02101",
     ];
     let head = label.split('_').next().unwrap_or(label);
     CODES.iter().copied().find(|c| c.eq_ignore_ascii_case(head))
@@ -287,12 +380,24 @@ mod lex {
         if b.is_ascii_alphanumeric() || b == b'_' {
             return bytes.iter().take_while(|&&c| is_ident_cont(c)).count();
         }
-        const TWO: &[&str] = &["::", "->", "=>", "**", "++", "==", "/=", "<=", ">=", "&&", "||", "()"];
+        const TWO: &[&str] = &[
+            "::", "->", "=>", "**", "++", "==", "/=", "<=", ">=", "&&", "||", "()",
+        ];
         if TWO.iter().any(|t| rest.starts_with(t)) {
             return 2;
         }
         if b == b'"' {
             return quoted_len(rest);
+        }
+        if b == b':'
+            && bytes
+                .get(1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        {
+            return 1 + bytes[1..].iter().take_while(|&&c| is_ident_cont(c)).count();
+        }
+        if b == b':' && bytes.get(1) == Some(&b'"') {
+            return 1 + quoted_len(&rest[1..]);
         }
         rest.chars().next().map_or(1, char::len_utf8)
     }
@@ -469,7 +574,7 @@ mod lex {
 
 // --- the conversion
 
-fn tok<'a>(n: &'a CstNode, kind: &str) -> bool {
+fn tok(n: &CstNode, kind: &str) -> bool {
     is_token(n) && n.kind == kind
 }
 
@@ -481,6 +586,7 @@ fn convert_module(cx: &mut Cx<'_>, root: &CstNode) -> R<Module> {
     for c in els(root) {
         match c.node_type {
             CstElementType::Error => {}
+            _ if kind_is(c, "DeclEnd") => {}
             _ if kind_is(c, "TopDecl") => {
                 if let Some(d) = top_decl(cx, c)? {
                     decls.push(d);
@@ -490,6 +596,19 @@ fn convert_module(cx: &mut Cx<'_>, root: &CstNode) -> R<Module> {
         }
     }
     Ok(Module { decls })
+}
+
+/// Converts the declarations that parsed, for their diagnostics, around syntax errors.
+fn recovered_decls(cx: &mut Cx<'_>, root: &CstNode) {
+    for c in els(root) {
+        if kind_is(c, "TopDecl") && !has_error(c) {
+            let _ = top_decl(cx, c);
+        }
+    }
+}
+
+fn has_error(n: &CstNode) -> bool {
+    n.node_type == CstElementType::Error || n.children.iter().any(has_error)
 }
 
 fn top_decl(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<Decl>>> {
@@ -582,7 +701,14 @@ fn tok_text(cx: &Cx<'_>, n: &CstNode, kind: &str) -> R<String> {
     Ok(cx.text(n)?.to_owned())
 }
 
+fn is_seg(n: &CstNode) -> bool {
+    tok(n, "Lower") || tok(n, "Upper") || kind_is(n, "ModSeg")
+}
+
 fn seg_text(cx: &Cx<'_>, n: &CstNode) -> R<String> {
+    if kind_is(n, "ModSeg") && !is_token(n) {
+        return seg_text(cx, first_el(n)?);
+    }
     if tok(n, "Lower") || tok(n, "Upper") {
         Ok(cx.text(n)?.to_owned())
     } else {
@@ -595,7 +721,13 @@ fn seg_text(cx: &Cx<'_>, n: &CstNode) -> R<String> {
 fn annotation(cx: &mut Cx<'_>, n: &CstNode) -> R<Annotation> {
     let e = els(n);
     let span = cx.whole(n)?;
-    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("annotation name"), Ok)?, "Lower")?;
+    let name = tok_text(
+        cx,
+        e.get(1)
+            .copied()
+            .map_or_else(|| malformed("annotation name"), Ok)?,
+        "Lower",
+    )?;
     let mut args = Vec::new();
     if let Some(a) = e.get(2) {
         for c in els(a) {
@@ -644,7 +776,9 @@ fn annotation_value(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationValue> {
         "Num" => number_annotation(cx, first, false),
         "Minus" => number_annotation(
             cx,
-            e.get(1).copied().map_or_else(|| malformed("number after `-`"), Ok)?,
+            e.get(1)
+                .copied()
+                .map_or_else(|| malformed("number after `-`"), Ok)?,
             true,
         ),
         "StrLit" => Ok(AnnotationValue::String(string_value(cx, first)?)),
@@ -682,7 +816,11 @@ fn number_annotation(cx: &mut Cx<'_>, n: &CstNode, negative: bool) -> R<Annotati
         match BigRat::from_literal(&raw) {
             Ok(r) => Ok(AnnotationValue::Rat(if negative { r.negate() } else { r })),
             Err(e) => {
-                cx.err("E01009", span, format!("invalid rational `{sign}{raw}`: {e}"));
+                cx.err(
+                    "E01009",
+                    span,
+                    format!("invalid rational `{sign}{raw}`: {e}"),
+                );
                 malformed_silent()
             }
         }
@@ -690,7 +828,11 @@ fn number_annotation(cx: &mut Cx<'_>, n: &CstNode, negative: bool) -> R<Annotati
         match BigInt::from_decimal(&raw) {
             Ok(i) => Ok(AnnotationValue::Int(if negative { i.negate() } else { i })),
             Err(e) => {
-                cx.err("E01009", span, format!("invalid integer `{sign}{raw}`: {e}"));
+                cx.err(
+                    "E01009",
+                    span,
+                    format!("invalid integer `{sign}{raw}`: {e}"),
+                );
                 malformed_silent()
             }
         }
@@ -713,7 +855,7 @@ fn visibility(cx: &mut Cx<'_>, n: &CstNode) -> R<VisibilitySpec> {
         Some("CtxSuper") => Ok(VisibilitySpec::PubSuper),
         Some("KwIn") => Ok(VisibilitySpec::PubIn(
             s.iter()
-                .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                .filter(|c| is_seg(c))
                 .map(|c| seg_text(cx, c))
                 .collect::<R<_>>()?,
         )),
@@ -740,7 +882,7 @@ fn import_decl(
                 let p = els(c);
                 let segs = p
                     .iter()
-                    .filter(|t| tok(t, "Lower") || tok(t, "Upper"))
+                    .filter(|t| is_seg(t))
                     .map(|t| seg_text(cx, t))
                     .collect::<R<_>>()?;
                 if let Some(it) = p.iter().find(|t| kind_is(t, "ImportItems")) {
@@ -750,11 +892,15 @@ fn import_decl(
                     } else {
                         ImportItems::Named(
                             ie.iter()
-                                .filter(|t| tok(t, "Lower") || tok(t, "Upper"))
+                                .filter(|t| is_seg(t))
                                 .map(|t| seg_text(cx, t))
                                 .collect::<R<_>>()?,
                         )
                     };
+                }
+                if find(&p, "ImportEmpty").is_some() {
+                    empty = true;
+                    items = ImportItems::Empty;
                 }
                 target = Some(ImportTarget::ModulePath(segs));
             }
@@ -805,7 +951,10 @@ fn kind_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
             let lhs = kind_atom(cx, atom)?;
             let rhs = kind_expr(cx, rest)?;
             let span = ByteRange::new(lhs.span.start, rhs.span.end);
-            Ok(Spanned::new(KindExpr::Arrow(Box::new(lhs), Box::new(rhs)), span))
+            Ok(Spanned::new(
+                KindExpr::Arrow(Box::new(lhs), Box::new(rhs)),
+                span,
+            ))
         }
         _ => malformed("kind"),
     }
@@ -835,7 +984,13 @@ fn data_decl(
     vis: VisibilitySpec,
 ) -> R<Option<Decl>> {
     let e = els(n);
-    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("data name"), Ok)?, "Upper")?;
+    let name = tok_text(
+        cx,
+        e.get(1)
+            .copied()
+            .map_or_else(|| malformed("data name"), Ok)?,
+        "Upper",
+    )?;
     let params = type_params(cx, find(&e, "TypeParams"))?;
     let mut ctors = Vec::new();
     if let Some(w) = find(&e, "DataWhere") {
@@ -896,7 +1051,13 @@ fn data_ctor(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<DataCtor>>> {
     let b = els(body);
     let kind = match b.first() {
         Some(t) if tok(t, "ColonColon") => {
-            let Some(ty) = type_expr(cx, b.get(1).copied().map_or_else(|| malformed("GADT type"), Ok)?)? else {
+            let Some(ty) = type_expr(
+                cx,
+                b.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("GADT type"), Ok)?,
+            )?
+            else {
                 return Ok(None);
             };
             CtorKind::Gadt(ty)
@@ -957,14 +1118,22 @@ fn type_decl(
     vis: VisibilitySpec,
 ) -> R<Option<Decl>> {
     let e = els(n);
-    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("type name"), Ok)?, "Upper")?;
+    let name = tok_text(
+        cx,
+        e.get(1)
+            .copied()
+            .map_or_else(|| malformed("type name"), Ok)?,
+        "Upper",
+    )?;
     let params = type_params(cx, find(&e, "TypeParams"))?;
     let Some(body) = find(&e, "TypeAliasBody") else {
         return malformed("type alias without a body");
     };
     let be = els(body);
     let ty = match be.as_slice() {
-        [row] if kind_is(row, "EffectRow") => {
+        [row] | [row, _]
+            if kind_is(row, "EffectRow") && be.get(1).is_none_or(|t| kind_is(t, "TypeHole")) =>
+        {
             let span = cx.whole(row)?;
             let effect = effect_row(cx, row)?;
             Spanned::new(
@@ -1101,7 +1270,13 @@ fn effect_decl(
     vis: VisibilitySpec,
 ) -> R<Option<Decl>> {
     let e = els(n);
-    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("effect name"), Ok)?, "Upper")?;
+    let name = tok_text(
+        cx,
+        e.get(1)
+            .copied()
+            .map_or_else(|| malformed("effect name"), Ok)?,
+        "Upper",
+    )?;
     let params = type_params(cx, find(&e, "TypeParams"))?;
     let mut ops = Vec::new();
     if let Some(body) = find(&e, "EffectBody") {
@@ -1122,11 +1297,7 @@ fn effect_decl(
     }))
 }
 
-fn instance_decl(
-    cx: &mut Cx<'_>,
-    n: &CstNode,
-    annotations: Vec<Annotation>,
-) -> R<Option<Decl>> {
+fn instance_decl(cx: &mut Cx<'_>, n: &CstNode, annotations: Vec<Annotation>) -> R<Option<Decl>> {
     let e = els(n);
     let Some(constraints) = constraints(cx, find(&e, "Constraints"))? else {
         return Ok(None);
@@ -1161,11 +1332,7 @@ fn instance_decl(
     }))
 }
 
-fn default_decl(
-    cx: &mut Cx<'_>,
-    n: &CstNode,
-    annotations: Vec<Annotation>,
-) -> R<Option<Decl>> {
+fn default_decl(cx: &mut Cx<'_>, n: &CstNode, annotations: Vec<Annotation>) -> R<Option<Decl>> {
     let e = els(n);
     let Some(body) = find(&e, "DefaultTypes") else {
         return malformed("default without types");
@@ -1336,8 +1503,20 @@ fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
         }
         "DepFun" => {
             let start = cx.first_start(n)?;
-            let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("dependent parameter"), Ok)?, "Lower")?;
-            let Some(param) = type_expr(cx, e.get(3).copied().map_or_else(|| malformed("dependent parameter type"), Ok)?)? else {
+            let name = tok_text(
+                cx,
+                e.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("dependent parameter"), Ok)?,
+                "Lower",
+            )?;
+            let Some(param) = type_expr(
+                cx,
+                e.get(3)
+                    .copied()
+                    .map_or_else(|| malformed("dependent parameter type"), Ok)?,
+            )?
+            else {
                 return Ok(None);
             };
             let (effect, ret) = match &e[6..] {
@@ -1388,6 +1567,7 @@ fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                     let (effect, rhs) = match rest {
                         [row, rhs] => (Some(effect_row(cx, row)?), *rhs),
                         [rhs] => (None, *rhs),
+                        [] => return Ok(None),
                         _ => return malformed("function type"),
                     };
                     let Some(rhs) = type_expr(cx, rhs)? else {
@@ -1528,7 +1708,7 @@ fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
             let span = cx.whole(n)?;
             let segs: Vec<String> = e
                 .iter()
-                .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                .filter(|c| is_seg(c))
                 .map(|c| seg_text(cx, c))
                 .collect::<R<_>>()?;
             match (segs.as_slice(), k) {
@@ -1644,7 +1824,13 @@ fn pattern(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
             }
         }
         "PNeg" => {
-            let raw = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("negative pattern"), Ok)?, "Num")?;
+            let raw = tok_text(
+                cx,
+                e.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("negative pattern"), Ok)?,
+                "Num",
+            )?;
             if is_rat_lexeme(&raw) {
                 Pattern::NegRat(rat(&raw)?)
             } else {
@@ -1869,8 +2055,11 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
         "RecordE" => {
             let span = cx.whole(n)?;
             let name = tok_text(cx, e[0], "Upper")?;
-            let fields_nodes: Vec<&CstNode> =
-                e.iter().copied().filter(|c| kind_is(c, "RecordField")).collect();
+            let fields_nodes: Vec<&CstNode> = e
+                .iter()
+                .copied()
+                .filter(|c| kind_is(c, "RecordField"))
+                .collect();
             if fields_nodes.is_empty() {
                 cx.err(
                     "E01011",
@@ -1891,7 +2080,7 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
         "QualE" => Ok(Spanned::new(
             Expr::Qualified(
                 e.iter()
-                    .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                    .filter(|c| is_seg(c))
                     .map(|c| seg_text(cx, c))
                     .collect::<R<_>>()?,
             ),
@@ -1928,7 +2117,12 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
         }
         "Case" => {
             let span = cx.whole(n)?;
-            let scrutinee = expr(cx, e.get(1).copied().map_or_else(|| malformed("case scrutinee"), Ok)?)?;
+            let scrutinee = expr(
+                cx,
+                e.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("case scrutinee"), Ok)?,
+            )?;
             let Some(body) = find(&e, "CaseBody") else {
                 return malformed("case without branches");
             };
@@ -1947,9 +2141,11 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
         "Perform" => {
             let span = cx.whole(n)?;
             let (effect, op, args_from) = match e.as_slice() {
-                [_, eff, d, op, ..] if tok(eff, "Upper") && tok(d, "Dot") => {
-                    (Some(cx.text(eff)?.to_owned()), tok_text(cx, op, "Lower")?, 4)
-                }
+                [_, eff, d, op, ..] if tok(eff, "Upper") && tok(d, "Dot") => (
+                    Some(cx.text(eff)?.to_owned()),
+                    tok_text(cx, op, "Lower")?,
+                    4,
+                ),
                 [_, op, ..] => (None, tok_text(cx, op, "Lower")?, 2),
                 _ => return malformed("perform"),
             };
@@ -1961,7 +2157,12 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
         }
         "Handle" => {
             let span = cx.whole(n)?;
-            let body = expr(cx, e.get(1).copied().map_or_else(|| malformed("handled expression"), Ok)?)?;
+            let body = expr(
+                cx,
+                e.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("handled expression"), Ok)?,
+            )?;
             let Some(hb) = find(&e, "HandleBody") else {
                 return malformed("handle without clauses");
             };
@@ -1985,9 +2186,11 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
                     }
                     "OpClause" => {
                         let (effect, op, rest) = match ce.as_slice() {
-                            [eff, d, op, rest @ ..] if tok(eff, "Upper") && tok(d, "Dot") => {
-                                (Some(cx.text(eff)?.to_owned()), tok_text(cx, op, "Lower")?, rest)
-                            }
+                            [eff, d, op, rest @ ..] if tok(eff, "Upper") && tok(d, "Dot") => (
+                                Some(cx.text(eff)?.to_owned()),
+                                tok_text(cx, op, "Lower")?,
+                                rest,
+                            ),
                             [op, rest @ ..] => (None, tok_text(cx, op, "Lower")?, rest),
                             [] => return malformed("operation clause"),
                         };
@@ -2257,8 +2460,10 @@ pub(crate) mod record {
         let sources_dir = fixtures.join("sources");
         std::fs::create_dir_all(&sources_dir).expect("create sources dir");
         std::fs::create_dir_all(fixtures.join("records")).expect("create records dir");
-        let known: std::collections::BTreeSet<u64> =
-            corpus().iter().map(|e| super::source_hash(&e.source)).collect();
+        let known: std::collections::BTreeSet<u64> = corpus()
+            .iter()
+            .map(|e| super::source_hash(&e.source))
+            .collect();
         if let Some(dir) = std::env::var_os("EMET_ADR0063_SOURCES") {
             let mut collected = Vec::new();
             walk(Path::new(&dir), &mut collected);
@@ -2294,9 +2499,7 @@ mod adr0063 {
     use super::record::{self, Record};
     use crate::diagnostic::{ByteRange, DiagnosticBag};
     use crate::parser_backend::{self, Discovery, HostParser, ParserBackend};
-    use crate::peg_json::{
-        CstElementType, CstNode, PegHsConfig, PegParseOutput, PegPos, PegRange,
-    };
+    use crate::peg_json::{CstElementType, CstNode, PegHsConfig, PegParseOutput, PegPos, PegRange};
 
     /// Serializes the tests that change the process-wide parser callback.
     static GLOBAL: Mutex<()> = Mutex::new(());
@@ -2339,7 +2542,18 @@ mod adr0063 {
     }
 
     /// The record of the peg-hs path for one source, in the form of the hand-written one.
-    pub(super) fn peg_record(backend: &ParserBackend, source: &str) -> (Record, Option<PegParseOutput>) {
+    pub(super) fn peg_record(
+        backend: &ParserBackend,
+        source: &str,
+    ) -> (Record, Option<PegParseOutput>) {
+        parser_backend::with_parser_stack(|| peg_record_inline(backend, source))
+            .expect("parser thread starts")
+    }
+
+    fn peg_record_inline(
+        backend: &ParserBackend,
+        source: &str,
+    ) -> (Record, Option<PegParseOutput>) {
         let mut bag = DiagnosticBag::new();
         let out = match backend.parse(source) {
             Ok(out) => out,
@@ -2388,6 +2602,22 @@ mod adr0063 {
             return Err(bag);
         }
         crate::fmt::format_source_with_cst("input.emet", &normalized, &out.cst)
+    }
+
+    fn debug_messages(backend: &ParserBackend, source: &str) -> String {
+        parser_backend::with_parser_stack(|| debug_messages_inline(backend, source))
+            .expect("parser thread starts")
+    }
+
+    fn debug_messages_inline(backend: &ParserBackend, source: &str) -> String {
+        let mut bag = DiagnosticBag::new();
+        if let Ok(out) = backend.parse(source) {
+            let _ = super::output_to_module("input.emet", source, &out, &mut bag);
+        }
+        bag.resolve()
+            .iter()
+            .map(|d| format!("msg: {} {}\n", d.code(), d.message()))
+            .collect()
     }
 
     fn token_text(n: &CstNode, out: &mut String) {
@@ -2451,8 +2681,8 @@ mod adr0063 {
                                     lossless,
                                     outcome.format,
                                     record::render(&want),
-                                    record::render(&got)
-                                ),
+                                    record::render(&got),
+                                ) + &debug_messages(&backend, &entry.source),
                             );
                         }
                         outcome
@@ -2507,7 +2737,8 @@ mod adr0063 {
         }
         if let Some(bin) = peg_hs_path() {
             let grammar = parser_backend::grammar_file().expect("grammar file");
-            let input = std::env::temp_dir().join(format!("adr0063-i3-{}.emet", std::process::id()));
+            let input =
+                std::env::temp_dir().join(format!("adr0063-i3-{}.emet", std::process::id()));
             std::fs::write(&input, "f = 1\n").expect("write input");
             let out = std::process::Command::new(bin)
                 .args(["parse", "--interpret", "--format", "cbor"])
@@ -2516,8 +2747,16 @@ mod adr0063 {
                 .output()
                 .expect("run peg-hs");
             let _ = std::fs::remove_file(&input);
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         } else {
             eprintln!("adr0063: no PEG_HS; peg-hs load not checked");
         }
@@ -2534,10 +2773,15 @@ mod adr0063 {
             .iter()
             .filter(|e| e.name.starts_with("stdlib/"))
             .take(5)
-            .chain(corpus.iter().filter(|e| {
-                std::fs::read_to_string(record::record_path(&e.source))
-                    .is_ok_and(|t| t.contains("\ndiag: "))
-            }).take(10));
+            .chain(
+                corpus
+                    .iter()
+                    .filter(|e| {
+                        std::fs::read_to_string(record::record_path(&e.source))
+                            .is_ok_and(|t| t.contains("\ndiag: "))
+                    })
+                    .take(10),
+            );
         for entry in sample {
             let (a, _) = peg_record(&lib, &entry.source);
             let (b, _) = peg_record(&cli, &entry.source);
@@ -2547,17 +2791,27 @@ mod adr0063 {
 
     #[test]
     fn adr0063_i5_no_backend() {
-        let _guard = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = GLOBAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         parser_backend::clear_parser_callback();
         let err = parser_backend::select_backend(&Discovery::none()).expect_err("no backend");
-        assert!(err.resolve().iter().any(|d| d.code().to_string() == "E01014"));
+        assert!(
+            err.resolve()
+                .iter()
+                .any(|d| d.code().to_string() == "E01014")
+        );
         let stdlib = crate::stdlib::parse_stdlib_modules_with(|file, src, bag| {
             let backend = parser_backend::select_backend(&Discovery::none())?;
             let out = backend.parse(src)?;
             Ok(super::output_to_module(file, src, &out, bag))
         });
         let err = stdlib.expect_err("no backend for the standard library");
-        assert!(err.resolve().iter().any(|d| d.code().to_string() == "E01014"));
+        assert!(
+            err.resolve()
+                .iter()
+                .any(|d| d.code().to_string() == "E01014")
+        );
     }
 
     fn pos(offset: usize) -> PegPos {
@@ -2568,7 +2822,14 @@ mod adr0063 {
         }
     }
 
-    fn node(node_type: CstElementType, kind: &str, start: usize, end: usize, children: Vec<CstNode>, text: Option<&str>) -> CstNode {
+    fn node(
+        node_type: CstElementType,
+        kind: &str,
+        start: usize,
+        end: usize,
+        children: Vec<CstNode>,
+        text: Option<&str>,
+    ) -> CstNode {
         CstNode {
             node_type,
             kind: kind.to_owned(),
@@ -2591,7 +2852,14 @@ mod adr0063 {
             "Module",
             0,
             99,
-            vec![node(CstElementType::Token, "Lower", 50, 99, vec![], Some("f"))],
+            vec![node(
+                CstElementType::Token,
+                "Lower",
+                50,
+                99,
+                vec![],
+                Some("f"),
+            )],
             None,
         );
         let missing_child = node(
@@ -2606,7 +2874,12 @@ mod adr0063 {
             let mut bag = DiagnosticBag::new();
             let module = super::cst_to_module("input.emet", source, &cst, &[], &mut bag);
             assert!(module.is_none(), "{cst:?}");
-            assert!(bag.resolve().iter().any(|d| d.code().to_string() == "E01014"), "{cst:?}");
+            assert!(
+                bag.resolve()
+                    .iter()
+                    .any(|d| d.code().to_string() == "E01014"),
+                "{cst:?}"
+            );
         }
     }
 
@@ -2685,14 +2958,18 @@ mod adr0063 {
 
     #[test]
     fn adr0063_i7_callback_errors_reach_caller() {
-        let _guard = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = GLOBAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = Box::new(CallbackState {
             cbor: cbor_with_error(),
             status: 1,
             null: false,
             frees: AtomicUsize::new(0),
         });
-        let user = std::ptr::from_ref(state.as_ref()).cast_mut().cast::<c_void>();
+        let user = std::ptr::from_ref(state.as_ref())
+            .cast_mut()
+            .cast::<c_void>();
         parser_backend::set_parser_callback(HostParser::new(test_parse, test_free, user));
         let mut bag = DiagnosticBag::new();
         let _ = super::parse_module_peg("input.emet", "f = 1", &mut bag);
@@ -2709,7 +2986,13 @@ mod adr0063 {
 
     #[test]
     fn adr0063_i8_callback_buffer_freed_once() {
-        for (status, null, frees) in [(0, false, 1), (1, false, 1), (7, false, 1), (0, true, 0), (7, true, 0)] {
+        for (status, null, frees) in [
+            (0, false, 1),
+            (1, false, 1),
+            (7, false, 1),
+            (0, true, 0),
+            (7, true, 0),
+        ] {
             let state = CallbackState {
                 cbor: cbor_with_error(),
                 status,
@@ -2719,7 +3002,11 @@ mod adr0063 {
             let user = std::ptr::from_ref(&state).cast_mut().cast::<c_void>();
             let host = HostParser::new(test_parse, test_free, user);
             let _ = host.parse("f = 1");
-            assert_eq!(state.frees.load(Ordering::SeqCst), frees, "status {status}, null {null}");
+            assert_eq!(
+                state.frees.load(Ordering::SeqCst),
+                frees,
+                "status {status}, null {null}"
+            );
         }
     }
 }
