@@ -299,7 +299,11 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
 - **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
-- **CI スモーク実行と定期ファジング**：プルリクエストおよび `main` プッシュ時は [CI ワークフロー](../.github/workflows/ci.yml) の `fuzz` ジョブ（`docs_only != 'true'` のみ）が全 12 ターゲットを 30 秒ずつスモーク実行する。各ターゲットのビルドとスモーク実行は、同じ runner の別ステップで計測する（[ADR 0055](adr/0055-share-pr-fuzz-builds.md)）。週 2 回（毎週月曜・木曜 03:23 UTC）の [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) がコーパスをキャッシュ継承しながら `--seeds` 付きで 600 秒ずつ実行する。
+- [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
+  手動実行では選択した ref を検査する。
+  全 12 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
+  プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
 
 ## 性能予算と CI 運用
 
@@ -313,7 +317,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   `adr0030` はリリースバイナリを使う `rust-lsp-budget` で、`adr0037` から `adr0041` は `wasm32-wasip1` を用意した `rust-wasi-tests` で実行する。
   残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
   五種類のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
-  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査し、`fuzz` は 12 ターゲットをスモークテストする（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。
   `validate-budgets.sh` は模擬 CI 履歴（`count: 20`、`p95: 300`）を使い、`bin/budget-check --measure-to` の全 5 行が検査結果の `R` 行になることを確かめる（[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
@@ -350,7 +354,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md) により補足）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
-- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`superseded`、PR と main プッシュ時の fuzz ジョブの割り当てを [ADR 0055](adr/0055-share-pr-fuzz-builds.md) で置換）
+- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`superseded`、PR と main プッシュ時の割り当てを [ADR 0055](adr/0055-share-pr-fuzz-builds.md) で更新し、[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) で夜間に移管）
 - [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`superseded`、ネイティブ CI の割り当てを [ADR 0053](adr/0053-split-pr-ci-rust-jobs.md) で置換）
 - [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）

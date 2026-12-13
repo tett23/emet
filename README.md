@@ -98,15 +98,17 @@ The hooks enforce two repository rules locally:
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
 Native CI runs lint checks, unit tests, two integration test shards, the WASI integration tests, and the LSP budget checks in parallel.
-It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build, and smoke-tests 12 fuzzing targets. Each fuzz job reports build and smoke-test times separately. ([CI workflow](.github/workflows/ci.yml))
+It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 
 The Docs workflow checks documentation and ADRs.
 Formal CI checks Lean 4 proofs and TLC models on non-doc pull requests and nightly runs.
-Scheduled fuzzing runs each target in the isolated `fuzz/` workspace twice a week for 600 seconds. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
+Scheduled fuzzing builds and runs each of the 12 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
+Each target runs for 600 seconds, and the workflow records build and execution times in separate steps.
+Maintainers can also run the workflow manually for a selected ref. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
 
-A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds, fuzz smoke runs, and tests.
+A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds and tests.
 
 Run the full test suite with Cargo:
 
