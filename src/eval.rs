@@ -13012,7 +13012,6 @@ pub enum FrozenVal {
         type_module: Option<String>,
         fields: Vec<FrozenVal>,
         field_names: Option<Vec<String>>,
-        test_registration: Option<ByteRange>,
     },
     PartialFn {
         name: String,
@@ -13056,6 +13055,49 @@ pub fn show_value(val: &Value) -> String {
     show_runtime_val(&value_to_runtime(val.clone()))
 }
 
+#[derive(Default)]
+pub(crate) struct TestTreeSites {
+    pub(crate) registration: Option<ByteRange>,
+    pub(crate) children: Vec<Self>,
+}
+
+impl TestTreeSites {
+    fn from_value(value: &RuntimeVal) -> Self {
+        let RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            fields,
+            test_registration,
+            ..
+        } = value
+        else {
+            return Self::default();
+        };
+        if type_name != "TestTree" {
+            return Self::default();
+        }
+        let children = match (ctor_name.as_str(), fields.as_slice()) {
+            ("Group", [_, RuntimeVal::List(children)]) => list_cell_to_vec(children)
+                .iter()
+                .map(Self::from_value)
+                .collect(),
+            ("After", [_, _, leaf]) => vec![Self::from_value(leaf)],
+            _ => Vec::new(),
+        };
+        Self {
+            registration: test_registration.as_deref().copied(),
+            children,
+        }
+    }
+}
+
+fn freeze_test_tree(value: &RuntimeVal) -> (FrozenVal, TestTreeSites) {
+    (
+        freeze_runtime_val(value, &mut BTreeSet::new()),
+        TestTreeSites::from_value(value),
+    )
+}
+
 /// Evaluates top-level binding `fn_name` in `module` to a [`FrozenVal`]
 /// preserving closures and `TestTree` payloads.
 #[allow(clippy::result_large_err)]
@@ -13064,15 +13106,28 @@ pub fn eval_module_binding_frozen(
     fn_name: &str,
     config: &EvalConfig,
 ) -> Result<FrozenVal, Diagnostic> {
-    eval_module_binding_frozen_with_stats(module, fn_name, config).map(|(v, _)| v)
+    eval_module_binding(module, fn_name, config, |value| {
+        freeze_runtime_val(value, &mut BTreeSet::new())
+    })
+    .map(|(v, _)| v)
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn eval_module_binding_frozen_with_stats(
+pub(crate) fn eval_module_test_tree(
     module: &Module,
     fn_name: &str,
     config: &EvalConfig,
-) -> Result<(FrozenVal, EvalStats), Diagnostic> {
+) -> Result<((FrozenVal, TestTreeSites), EvalStats), Diagnostic> {
+    eval_module_binding(module, fn_name, config, freeze_test_tree)
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_module_binding<R>(
+    module: &Module,
+    fn_name: &str,
+    config: &EvalConfig,
+    freeze: impl FnOnce(&RuntimeVal) -> R,
+) -> Result<(R, EvalStats), Diagnostic> {
     let program = Program::from_module(module);
     let Some(fn_def) = program.functions.get(fn_name).cloned() else {
         return Err(Diagnostic::error(
@@ -13086,10 +13141,7 @@ pub(crate) fn eval_module_binding_frozen_with_stats(
         .run_function_raw(fn_def, Vec::new())
         .map_err(|b| *b)?;
     machine.finalize_profiler();
-    Ok((
-        freeze_runtime_val(&res, &mut BTreeSet::new()),
-        machine.stats,
-    ))
+    Ok((freeze(&res), machine.stats))
 }
 
 /// Invokes a [`FrozenVal`] callable against `module` with `args` under `host`.
@@ -13101,6 +13153,30 @@ pub fn invoke_frozen_callable(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<(FrozenVal, EvalStats), Diagnostic> {
+    invoke_frozen_callable_with(module, callee, args, config, host, |value| {
+        freeze_runtime_val(value, &mut BTreeSet::new())
+    })
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn invoke_frozen_test_tree(
+    module: &Module,
+    callee: &FrozenVal,
+    args: Vec<FrozenVal>,
+    config: &EvalConfig,
+) -> Result<((FrozenVal, TestTreeSites), EvalStats), Diagnostic> {
+    invoke_frozen_callable_with(module, callee, args, config, None, freeze_test_tree)
+}
+
+#[allow(clippy::result_large_err)]
+fn invoke_frozen_callable_with<R>(
+    module: &Module,
+    callee: &FrozenVal,
+    args: Vec<FrozenVal>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+    freeze: impl FnOnce(&RuntimeVal) -> R,
+) -> Result<(R, EvalStats), Diagnostic> {
     let program = Program::from_module(module);
     let mut machine = Machine::new(&program, config, host);
     let rt_callee = thaw_frozen_val(callee, &program);
@@ -13110,10 +13186,7 @@ pub fn invoke_frozen_callable(
         .map_err(|b| *b)?;
     let forced = machine.deep_force_runtime(out).map_err(|b| *b)?;
     machine.finalize_profiler();
-    Ok((
-        freeze_runtime_val(&forced, &mut BTreeSet::new()),
-        machine.stats,
-    ))
+    Ok((freeze(&forced), machine.stats))
 }
 
 /// Parses and evaluates an arbitrary `-- >>>` doctest expression against `module`
@@ -13323,7 +13396,7 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
             type_module,
             fields,
             field_names,
-            test_registration,
+            ..
         } => FrozenVal::Data {
             type_name: type_name.clone(),
             ctor_name: ctor_name.clone(),
@@ -13333,7 +13406,6 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
                 .map(|f| freeze_runtime_val(f, seen_envs))
                 .collect(),
             field_names: field_names.clone(),
-            test_registration: test_registration.as_deref().copied(),
         },
         RuntimeVal::PartialFn { fn_def, args } => {
             let captured_layers = match &fn_def.captured_env {
@@ -13476,14 +13548,13 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
             type_module,
             fields,
             field_names,
-            test_registration,
         } => RuntimeVal::Data {
             type_name: type_name.clone(),
             ctor_name: ctor_name.clone(),
             type_module: type_module.clone(),
             fields: fields.iter().map(|f| thaw_frozen_val(f, program)).collect(),
             field_names: field_names.clone(),
-            test_registration: test_registration.map(Rc::new),
+            test_registration: None,
         },
         FrozenVal::PartialFn {
             name,

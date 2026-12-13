@@ -2,7 +2,7 @@
 //! weighted LPT ordering, work stealing, `StatusMap`-style deterministic
 //! tree-order reporting, and `test-timings.bin` updates (ADR 0008).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,7 +15,7 @@ use crate::testing::golden::GoldenOptions;
 use crate::testing::sandbox::TestRng;
 use crate::testing::tree::{
     AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter, TestContext,
-    TestFailure, TestResult, TestTree, flatten_test_tree,
+    TestFailure, TestMetadata, TestTree, flatten_test_tree,
 };
 use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_epoch_secs};
 
@@ -114,8 +114,6 @@ pub struct TestCaseResult {
     pub duration_us: u64,
     pub estimated_us: u64,
     pub message: Option<String>,
-    pub(crate) failure: Option<Box<TestFailure>>,
-    pub(crate) location: Option<Span>,
 }
 
 /// Complete deterministic report produced by [`run_test_tree`].
@@ -160,17 +158,21 @@ impl TestReport {
         if self.failed_count() == 0 { 0 } else { 1 }
     }
 
-    /// Renders results in exact `TestTree` definition order (`human` or `json`).
+    /// Renders results in exact `TestTree` definition order.
     #[must_use]
     pub fn render(&self, format: TestOutputFormat) -> String {
         match format {
             TestOutputFormat::Human => self.render_human(),
             TestOutputFormat::Json => self.render_json(),
-            TestOutputFormat::Ai => self.render_ai(),
+            TestOutputFormat::Ai => self.render_ai(&BTreeMap::new(), &BTreeMap::new()),
         }
     }
 
-    fn render_ai(&self) -> String {
+    pub(crate) fn render_ai(
+        &self,
+        locations: &BTreeMap<usize, Span>,
+        failures: &BTreeMap<usize, Box<TestFailure>>,
+    ) -> String {
         let mut out = String::new();
         let mut fail = 0;
         let mut timeout = 0;
@@ -185,13 +187,12 @@ impl TestReport {
             out.push_str(",\"status\":");
             push_json_str(&mut out, result.outcome.as_str());
 
-            let evidence = result
-                .failure
-                .as_deref()
+            let evidence = failures
+                .get(&result.tree_index)
                 .filter(|_| result.outcome == TestOutcomeKind::Fail);
             if let Some(at) = evidence
                 .and_then(|f| f.location.as_ref())
-                .or(result.location.as_ref())
+                .or_else(|| locations.get(&result.tree_index))
             {
                 out.push_str(",\"at\":[");
                 push_json_str(&mut out, &at.file);
@@ -323,6 +324,14 @@ impl TestReport {
 /// reporting, LPT scheduling, work-stealing, DAG dependency checks, and full execution
 /// across multiple independent failures (ADR 0008 I2, I3, I4, A1, A3).
 pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport, DiagnosticBag> {
+    run_test_tree_with_metadata(tree, config, None).map(|(report, _)| report)
+}
+
+pub(crate) fn run_test_tree_with_metadata(
+    tree: &TestTree,
+    config: &TestConfig,
+    metadata: Option<&TestMetadata>,
+) -> Result<(TestReport, BTreeMap<usize, Span>), DiagnosticBag> {
     if config.jobs == 0 {
         return Err(DiagnosticBag::new().with(Diagnostic::error(
             DiagnosticCode::from_static("E08006"),
@@ -349,15 +358,16 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
                 duration_us: 0,
                 estimated_us: timings.estimate_duration_us(&t.test_id),
                 message: None,
-                failure: None,
-                location: None,
             })
             .collect();
-        return Ok(TestReport {
-            seed: config.seed,
-            jobs: config.jobs,
-            results,
-        });
+        return Ok((
+            TestReport {
+                seed: config.seed,
+                jobs: config.jobs,
+                results,
+            },
+            BTreeMap::new(),
+        ));
     }
 
     let dag = build_dag(&suite.tests)?;
@@ -367,7 +377,7 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
         .map(|t| timings.estimate_duration_us(&t.test_id))
         .collect();
 
-    let results = execute_dag(&suite, &dag, &estimates, config);
+    let results = execute_dag(&suite, &dag, &estimates, config, metadata);
 
     if !config.no_history && !config.timings_read_only {
         let mut updated = timings;
@@ -386,11 +396,15 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
             .map_err(|d| DiagnosticBag::new().with(*d))?;
     }
 
-    Ok(TestReport {
-        seed: config.seed,
-        jobs: config.jobs,
-        results,
-    })
+    let locations = metadata.map_or_else(BTreeMap::new, |data| data.locations(&suite));
+    Ok((
+        TestReport {
+            seed: config.seed,
+            jobs: config.jobs,
+            results,
+        },
+        locations,
+    ))
 }
 
 struct DagInfo {
@@ -479,6 +493,7 @@ fn execute_dag(
     dag: &DagInfo,
     estimates: &[u64],
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
 ) -> Vec<TestCaseResult> {
     let n = suite.tests.len();
     if n == 0 {
@@ -531,7 +546,15 @@ fn execute_dag(
             let shared_ref = Arc::clone(&shared);
             let worker_id = next_worker.fetch_add(1, Ordering::SeqCst);
             scope.spawn(move || {
-                worker_loop(worker_id, suite, dag, estimates, config, &shared_ref);
+                worker_loop(
+                    worker_id,
+                    suite,
+                    dag,
+                    estimates,
+                    config,
+                    metadata,
+                    &shared_ref,
+                );
             });
         }
     });
@@ -549,8 +572,6 @@ fn execute_dag(
                 duration_us: 0,
                 estimated_us: estimates[idx],
                 message: Some("internal scheduler error: missing result slot".to_owned()),
-                failure: None,
-                location: suite.tests[idx].location.clone(),
             })
         })
         .collect()
@@ -562,6 +583,7 @@ fn worker_loop(
     dag: &DagInfo,
     estimates: &[u64],
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
     shared: &Arc<(Mutex<SchedulerState>, Condvar)>,
 ) {
     let (lock, cvar) = &**shared;
@@ -599,11 +621,9 @@ fn worker_loop(
                 duration_us: 0,
                 estimated_us: estimates[idx],
                 message: Some(reason),
-                failure: None,
-                location: None,
             }
         } else {
-            run_single_test(idx, test, estimates[idx], config)
+            run_single_test(idx, test, estimates[idx], config, metadata)
         };
 
         // Release any `WithResource` scopes whose last test just finished.
@@ -666,6 +686,7 @@ fn run_single_test(
     test: &FlattenedTest,
     estimated_us: u64,
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
 ) -> TestCaseResult {
     let rng = TestRng::for_test(config.seed, &test.test_id);
     let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
@@ -685,8 +706,17 @@ fn run_single_test(
             let dur = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             (res, dur, false)
         }
-        Some(timeout_ms) => run_with_timeout(idx, &test.body, ctx, cancelled, timeout_ms),
+        Some(timeout_ms) => {
+            run_with_timeout(idx, &test.body, ctx, Arc::clone(&cancelled), timeout_ms)
+        }
     };
+
+    if outcome_res.is_err()
+        && !timed_out
+        && let Some(metadata) = metadata
+    {
+        metadata.finish_failure(idx, &cancelled);
+    }
 
     match outcome_res {
         Ok(()) if !timed_out => TestCaseResult {
@@ -696,8 +726,6 @@ fn run_single_test(
             duration_us,
             estimated_us,
             message: None,
-            failure: None,
-            location: None,
         },
         Ok(()) => TestCaseResult {
             tree_index: idx,
@@ -706,10 +734,8 @@ fn run_single_test(
             duration_us,
             estimated_us,
             message: Some("test exceeded configured timeout".to_owned()),
-            failure: None,
-            location: test.location.clone(),
         },
-        Err(mut failure) => TestCaseResult {
+        Err(msg) => TestCaseResult {
             tree_index: idx,
             test_id: test.test_id.clone(),
             outcome: if timed_out {
@@ -719,9 +745,7 @@ fn run_single_test(
             },
             duration_us,
             estimated_us,
-            message: Some(std::mem::take(&mut failure.message)),
-            failure: Some(failure),
-            location: test.location.clone(),
+            message: Some(msg),
         },
     }
 }
@@ -732,8 +756,8 @@ fn run_with_timeout(
     ctx: TestContext,
     cancelled: Arc<AtomicBool>,
     timeout_ms: u64,
-) -> (TestResult, u64, bool) {
-    let (tx, rx) = mpsc::sync_channel::<(TestResult, u64)>(1);
+) -> (Result<(), String>, u64, bool) {
+    let (tx, rx) = mpsc::sync_channel::<(Result<(), String>, u64)>(1);
     let body_fn = Arc::clone(body);
     let start = Instant::now();
     let spawn_res = thread::Builder::new()
@@ -750,7 +774,7 @@ fn run_with_timeout(
                         .copied()
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("test panicked");
-                    Err(format!("test panicked: {msg}").into())
+                    Err(format!("test panicked: {msg}"))
                 }
             };
             let _ = tx.send((res, elapsed_us));
@@ -761,7 +785,7 @@ fn run_with_timeout(
         Err(err) => {
             let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             return (
-                Err(format!("failed to spawn test execution thread: {err}").into()),
+                Err(format!("failed to spawn test execution thread: {err}")),
                 elapsed_us,
                 false,
             );
@@ -780,7 +804,9 @@ fn run_with_timeout(
             // Detach hung worker thread so sibling tests and deterministic reporting proceed.
             drop(child);
             (
-                Err(format!("test exceeded configured timeout ({timeout_ms} ms)").into()),
+                Err(format!(
+                    "test exceeded configured timeout ({timeout_ms} ms)"
+                )),
                 elapsed_us,
                 true,
             )
@@ -789,9 +815,7 @@ fn run_with_timeout(
             let _ = child.join();
             let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             (
-                Err("test execution thread disconnected unexpectedly"
-                    .to_owned()
-                    .into()),
+                Err("test execution thread disconnected unexpectedly".to_owned()),
                 elapsed_us,
                 false,
             )

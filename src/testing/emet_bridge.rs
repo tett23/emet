@@ -12,8 +12,8 @@ use crate::diagnostic::{
     Span, format_diagnostics, should_use_color_for_stderr,
 };
 use crate::eval::{
-    EvalConfig, FrozenVal, Value, eval_doctest_expr_with_stats,
-    eval_module_binding_frozen_with_stats, invoke_frozen_callable, show_frozen_val,
+    EvalConfig, FrozenVal, TestTreeSites, Value, eval_doctest_expr_with_stats,
+    eval_module_test_tree, invoke_frozen_callable, invoke_frozen_test_tree, show_frozen_val,
 };
 use crate::manifest::{EmetManifest, find_manifest_root};
 use crate::numeric::{BigInt, BigNat};
@@ -26,10 +26,12 @@ use crate::syntax::{Decl, Module, parse_module};
 use crate::testing::doc::{extract_doctests_from_cst, format_doctest_failure, source_to_cst};
 use crate::testing::golden::{GoldenOptions, check_golden_bytes};
 use crate::testing::prop::{Gen, PropOutcome, Range, check_prop_with_failure};
-use crate::testing::runner::{TestConfig, TestOutputFormat, TestReport, run_test_tree};
+use crate::testing::runner::{
+    TestConfig, TestOutputFormat, TestReport, run_test_tree_with_metadata,
+};
 use crate::testing::sandbox::DeterministicSandbox;
 use crate::testing::tree::{
-    AfterScope, DependencyType, ResourceSpec, TestEffectClass, TestFailure, TestTree,
+    AfterScope, DependencyType, ResourceSpec, TestEffectClass, TestFailure, TestMetadata, TestTree,
 };
 use crate::typesys::test_tree_binding_names;
 
@@ -47,6 +49,7 @@ struct TestSource {
     text: Arc<String>,
     lines: SourceLineIndex,
     quiet_stdout: bool,
+    metadata: Arc<TestMetadata>,
 }
 
 impl TestSource {
@@ -179,6 +182,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
         };
     }
 
+    let metadata = Arc::new(TestMetadata::default());
     let mut file_trees = Vec::new();
     for file_path in &files {
         let display_path = file_path.display().to_string();
@@ -219,6 +223,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
             text: Arc::clone(&arc_src),
             lines: SourceLineIndex::new(&arc_src),
             quiet_stdout: effective_cfg.format == TestOutputFormat::Ai,
+            metadata: Arc::clone(&metadata),
         });
         let mut children = Vec::new();
 
@@ -229,8 +234,8 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
             ..EvalConfig::default()
         };
         for binding in test_tree_binding_names(&arc_mod) {
-            match eval_module_binding_frozen_with_stats(&arc_mod, &binding, &eval_cfg) {
-                Ok((frozen, stats)) => {
+            match eval_module_test_tree(&arc_mod, &binding, &eval_cfg) {
+                Ok(((frozen, sites), stats)) => {
                     if let (Some(acc), Some(ep)) = (&eval_acc, &stats.profile)
                         && let Ok(mut g) = acc.lock()
                     {
@@ -247,6 +252,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                     match lower_frozen_tree(
                         Arc::clone(&arc_mod),
                         &frozen,
+                        &sites,
                         &effective_cfg.golden,
                         eval_acc.as_ref(),
                         &test_source,
@@ -279,7 +285,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                         let label = format!("line_{}", case.line);
                         let location =
                             Span::new(&test_source.path, case.line, case.column, case.range);
-                        TestTree::single_test_with_failure(
+                        let tree = metadata.single_test(
                             label,
                             TestEffectClass::PureDeterministic,
                             move |ctx| {
@@ -334,8 +340,8 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                                     }))
                                 }
                             },
-                        )
-                        .at_registration(location)
+                        );
+                        metadata.register(tree, location)
                     })
                     .collect();
                 children.push(TestTree::group("doctest", doc_trees));
@@ -385,10 +391,10 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
     };
 
     let exec_res = measure_opt_us(test_prof.as_mut().map(|p| &mut p.execution_us), || {
-        run_test_tree(&root_tree, &effective_cfg)
+        run_test_tree_with_metadata(&root_tree, &effective_cfg, Some(&metadata))
     });
     match exec_res {
-        Ok(report) => {
+        Ok((report, locations)) => {
             let stdout = if effective_cfg.list_only {
                 let mut out = String::new();
                 for res in &report.results {
@@ -396,6 +402,8 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
                     out.push('\n');
                 }
                 out
+            } else if effective_cfg.format == TestOutputFormat::Ai {
+                report.render_ai(&locations, &metadata.take_failures())
             } else {
                 report.render(effective_cfg.format)
             };
@@ -512,6 +520,7 @@ fn merge_eval_stats(acc: Option<&Arc<Mutex<EvalProfile>>>, stats: &crate::eval::
 fn lower_frozen_tree(
     module: Arc<Module>,
     val: &FrozenVal,
+    sites: &TestTreeSites,
     golden_opts: &GoldenOptions,
     eval_acc: Option<&Arc<Mutex<EvalProfile>>>,
     test_source: &Arc<TestSource>,
@@ -521,7 +530,6 @@ fn lower_frozen_tree(
         type_name,
         ctor_name,
         fields,
-        test_registration,
         ..
     } = val
     else {
@@ -531,15 +539,17 @@ fn lower_frozen_tree(
         return Err(format!("expected TestTree, found `{type_name}`"));
     }
 
-    let range = test_registration.unwrap_or(binding_range);
+    let range = sites.registration.unwrap_or(binding_range);
     let registration = test_source.span(range);
     let result = match (ctor_name.as_str(), fields.as_slice()) {
         ("Group", [FrozenVal::String(name), FrozenVal::List(children)]) => {
             let mut lowered = Vec::with_capacity(children.len());
-            for child in children {
+            let fallback = TestTreeSites::default();
+            for (index, child) in children.iter().enumerate() {
                 lowered.push(lower_frozen_tree(
                     Arc::clone(&module),
                     child,
+                    sites.children.get(index).unwrap_or(&fallback),
                     golden_opts,
                     eval_acc,
                     test_source,
@@ -558,10 +568,9 @@ fn lower_frozen_tree(
             let m = Arc::clone(&module);
             let acc = eval_acc.cloned();
             let source = Arc::clone(test_source);
-            Ok(TestTree::single_test_with_failure(
-                name.clone(),
-                effect_class,
-                move |ctx| {
+            Ok(test_source
+                .metadata
+                .single_test(name.clone(), effect_class, move |ctx| {
                     let cfg = EvalConfig {
                         seed: ctx.seed,
                         enable_profiling: acc.is_some(),
@@ -577,8 +586,7 @@ fn lower_frozen_tree(
                             .map_err(|diagnostic| source.failure(diagnostic))?;
                     merge_eval_stats(acc.as_ref(), &stats);
                     Ok(())
-                },
-            ))
+                }))
         }
         ("Before", [setup_fn, tree_fn]) => {
             let m_acq = Arc::clone(&module);
@@ -608,13 +616,13 @@ fn lower_frozen_tree(
                     enable_profiling: acc_build.is_some(),
                     ..EvalConfig::default()
                 };
-                match invoke_frozen_callable(&m_build, &tree_builder, vec![res.clone()], &cfg, None)
-                {
-                    Ok((sub_tree_val, stats)) => {
+                match invoke_frozen_test_tree(&m_build, &tree_builder, vec![res.clone()], &cfg) {
+                    Ok(((sub_tree_val, sites), stats)) => {
                         merge_eval_stats(acc_build.as_ref(), &stats);
                         lower_frozen_tree(
                             Arc::clone(&m_build),
                             &sub_tree_val,
+                            &sites,
                             &gopts,
                             acc_build.as_ref(),
                             &source,
@@ -645,7 +653,7 @@ fn lower_frozen_tree(
             let body = body_fn.clone();
             let acc = eval_acc.cloned();
             let source = Arc::clone(test_source);
-            Ok(TestTree::single_test_with_failure(
+            Ok(test_source.metadata.single_test(
                 "around",
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
@@ -703,12 +711,13 @@ fn lower_frozen_tree(
                     enable_profiling: acc_build.is_some(),
                     ..EvalConfig::default()
                 };
-                match invoke_frozen_callable(&m_build, &tb, vec![res.clone()], &cfg, None) {
-                    Ok((sub, stats)) => {
+                match invoke_frozen_test_tree(&m_build, &tb, vec![res.clone()], &cfg) {
+                    Ok(((sub, sites), stats)) => {
                         merge_eval_stats(acc_build.as_ref(), &stats);
                         lower_frozen_tree(
                             Arc::clone(&m_build),
                             &sub,
+                            &sites,
                             &gopts,
                             acc_build.as_ref(),
                             &source,
@@ -746,7 +755,16 @@ fn lower_frozen_tree(
             } else {
                 DependencyType::AllFinish
             };
-            let sub = lower_frozen_tree(module, inner, golden_opts, eval_acc, test_source, range)?;
+            let fallback = TestTreeSites::default();
+            let sub = lower_frozen_tree(
+                module,
+                inner,
+                sites.children.first().unwrap_or(&fallback),
+                golden_opts,
+                eval_acc,
+                test_source,
+                range,
+            )?;
             Ok(TestTree::after(
                 dep_type,
                 AfterScope::Pattern(pat.clone()),
@@ -760,7 +778,7 @@ fn lower_frozen_tree(
             let prop = prop_fn.clone();
             let acc = eval_acc.cloned();
             let source = Arc::clone(test_source);
-            Ok(TestTree::single_test_with_failure(
+            Ok(test_source.metadata.single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
@@ -819,7 +837,7 @@ fn lower_frozen_tree(
             let prop = prop_fn.clone();
             let acc = eval_acc.cloned();
             let source = Arc::clone(test_source);
-            Ok(TestTree::single_test_with_failure(
+            Ok(test_source.metadata.single_test(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
@@ -1088,7 +1106,7 @@ fn lower_frozen_tree(
         }
         _ => Err(format!("unsupported TestTree constructor `{ctor_name}`")),
     };
-    result.map(|tree| tree.at_registration(registration))
+    result.map(|tree| test_source.metadata.register(tree, registration))
 }
 
 fn run_frozen_state_machine(
@@ -1212,7 +1230,6 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                     type_module: None,
                     fields: vec![v.clone()],
                     field_names: None,
-                    test_registration: None,
                 },
                 None => FrozenVal::Data {
                     type_name: "Maybe".to_owned(),
@@ -1220,7 +1237,6 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                     type_module: None,
                     fields: Vec::new(),
                     field_names: None,
-                    test_registration: None,
                 },
             }))
         }
@@ -1235,7 +1251,6 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                         type_module: None,
                         fields: vec![b.clone()],
                         field_names: None,
-                        test_registration: None,
                     })
                 } else {
                     gen_a.clone().map(|a| FrozenVal::Data {
@@ -1244,7 +1259,6 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                         type_module: None,
                         fields: vec![a.clone()],
                         field_names: None,
-                        test_registration: None,
                     })
                 }
             }))

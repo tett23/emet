@@ -234,6 +234,62 @@ fn adr0047_i2_order() {
         empty.stdout,
         b"{\"v\":1,\"seed\":\"7\",\"jobs\":3,\"pass\":0,\"fail\":0,\"timeout\":0,\"skip\":0}\n"
     );
+
+    let project = Project::new("timeout-site");
+    let source = r#"import std::Test::Spec
+slow :: Unit -> <Time> Unit
+slow () = perform Time.sleepMs 500
+tests :: TestTree
+tests = describe "nested" [itHost "slow" slow]
+"#;
+    project.write("Timeout.emet", source);
+    let config = TestConfig {
+        timeout_ms: Some(20),
+        ..config
+    };
+    let timeout = emet::testing::run_emet_tests(&[project.0.join("Timeout.emet")], &config);
+    assert_eq!(timeout.exit_code, 1, "{}", timeout.stderr);
+    let rows = decoded(&timeout.stdout);
+    assert_eq!(field(&rows[0], "status"), "timeout");
+    assert_eq!(field(&rows[0], "id"), "nested/slow");
+    let line = source.lines().nth(4).unwrap();
+    let site = rows[0].get("at").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(site[0].as_str(), Some("Timeout.emet"));
+    assert_eq!(site[1].as_u64(), Some(5));
+    assert_eq!(
+        site[2].as_u64(),
+        Some(line.find("itHost").unwrap() as u64 + 1)
+    );
+
+    let duplicate_ids = Project::new("duplicate-ids");
+    duplicate_ids.write(
+        "Duplicates.emet",
+        r#"import std::Test::Spec
+import std::Test::Assert
+first :: Unit -> <Fail> Unit
+first () = assertEqual "first" 1 4
+second :: Unit -> <Fail> Unit
+second () = assertEqual "second" 2 4
+third :: Unit -> <Fail> Unit
+third () = assertEqual "third" 3 4
+tests :: TestTree
+tests = describe "group" [it "tag" first, it "tag" second, it "tag#2" third]
+"#,
+    );
+    let duplicate_ids = duplicate_ids.run(&[
+        "Duplicates.emet",
+        "--format",
+        "ai",
+        "--no-history",
+        "-j",
+        "3",
+    ]);
+    assert_eq!(duplicate_ids.status.code(), Some(1));
+    let rows = decoded(std::str::from_utf8(&duplicate_ids.stdout).unwrap());
+    assert_eq!(rows.len(), 4);
+    assert_eq!(field(&rows[1], "id"), field(&rows[2], "id"));
+    assert_eq!(field(&rows[1], "expected"), "2");
+    assert_eq!(field(&rows[2], "expected"), "3");
 }
 
 #[test]
@@ -342,4 +398,70 @@ fn adr0047_a1_replay() {
     assert_eq!(ai.stdout, replay.stdout);
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains(&format!("minimal: {}", field(&rows[0], "counterexample"))));
+}
+
+#[test]
+fn adr0047_i1_public_api_literals() {
+    use std::sync::Arc;
+
+    use emet::eval::FrozenVal;
+    use emet::testing::{FlattenedTest, TestCaseResult, TestOutcomeKind, TestReport};
+
+    let body = Arc::new(|_: &emet::testing::TestContext| Err("legacy body".to_owned()));
+    let tree = TestTree::SingleTest {
+        name: "legacy".to_owned(),
+        effect_class: TestEffectClass::PureDeterministic,
+        body: body.clone(),
+    };
+    let TestTree::SingleTest {
+        name,
+        effect_class,
+        body,
+    } = tree
+    else {
+        unreachable!();
+    };
+    let leaf = FlattenedTest {
+        tree_index: 0,
+        test_id: name,
+        effect_class,
+        deps: Vec::new(),
+        resource_scopes: Vec::new(),
+        body,
+    };
+    let report = TestReport {
+        seed: 1,
+        jobs: 1,
+        results: vec![TestCaseResult {
+            tree_index: leaf.tree_index,
+            test_id: leaf.test_id,
+            outcome: TestOutcomeKind::Fail,
+            duration_us: 0,
+            estimated_us: 0,
+            message: Some("legacy body".to_owned()),
+        }],
+    };
+    assert_eq!(report.exit_code(), 1);
+
+    let frozen = FrozenVal::Data {
+        type_name: "Maybe".to_owned(),
+        ctor_name: "Just".to_owned(),
+        type_module: None,
+        fields: vec![FrozenVal::Unit],
+        field_names: None,
+    };
+    let FrozenVal::Data {
+        type_name,
+        ctor_name,
+        type_module,
+        fields,
+        field_names,
+    } = frozen
+    else {
+        unreachable!();
+    };
+    assert_eq!(type_name, "Maybe");
+    assert_eq!(ctor_name, "Just");
+    assert!(type_module.is_none() && field_names.is_none());
+    assert!(matches!(fields.as_slice(), [FrozenVal::Unit]));
 }
