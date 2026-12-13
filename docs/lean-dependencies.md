@@ -1,8 +1,8 @@
 # Lean の依存関係: 再帰を使わない CBOR 復号器（Emet ADR 0068）
 
-- 調べたコミット: `4ecffe4` に、証明とこの文書の更新を足したもの
+- 調べたコミット: この文書を含むコミット（親は `4ecffe4`）
 - Lean: `Lean (version 4.7.0, aarch64-apple-darwin, commit 6fce8f7d5cd1, Release)`
-- 範囲: `formal/Cbor.lean` のうち、[ADR 0068](https://github.com/tett23/emet/pull/85) で足す宣言
+- 範囲: `formal/Cbor.lean` のうち、[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) で足す宣言
 - 更新した日付: 2026-12-14
 
 この文書は、ADR 0068 の I9 を示す定理と、その証明に使う補題の依存関係をまとめる。
@@ -26,7 +26,7 @@ I9 の定理は、Lean の標準の公理だけに依存する。
 | `adr0068_i9_unbounded_accepts_257` | `propext`, `Classical.choice`, `Quot.sound` |
 
 - `propext`: `simp` が等式や命題を書き換えるときに入る。
-- `Classical.choice` と `Quot.sound`: `omega` が使う補題（`Decidable.byContradiction` など）から入る。
+- `Classical.choice` と `Quot.sound`: `omega` が入れる（`omega` だけで示す定理も、この二つに依存する）。
 
 どの定理も `sorryAx` に依存しない。
 
@@ -82,7 +82,7 @@ private def MapRun (tokens : List CborToken) : Prop
 
 範囲の中のほかの定理から使われない定理は、次の四つである。
 
-- `adr0068_i9_decodeUnbounded_consumes`（1078 行）: 成功したら、残りの列は入力から 1 個以上を除いた後ろの部分である。成功する呼び出しは必ずトークンを読むことを示す（I9 の消費）。停止そのものは、`runFrames` の定義が受理されることで示される。
+- `adr0068_i9_decodeUnbounded_consumes`（1078 行）: 成功したら、残りの列は入力から 1 個以上を除いた後ろの部分である。成功する呼び出しは必ずトークンを読むことを示す（I9 の消費）。
 - `adr0068_i9_stack_le_consumed`（1176 行）: `stackAfter [] pre = some fs` なら `fs.length ≤ pre.length` である（I9 のスタックの長さ）。
 - `adr0068_i9_agrees_with_fuel_within_256`（1207 行）: 結果の木の深さが 256 以下のとき、`decodeCborFuel maxCborDepth tokens = some (node, rem)` と `decodeUnbounded tokens = some (node, rem)` が同値である（I9 の一致の結論）。
 - `adr0068_i9_unbounded_accepts_257`（1215 行）: 257 段の入れ子の配列を受け付ける。深さを制限しないことの確かめである。
@@ -111,9 +111,10 @@ private def MapRun (tokens : List CborToken) : Prop
 ## 依存関係
 
 次の図は、ソースの参照と `#print axioms` に基づく実際の依存関係である。
-実線は参照（定理から定理）を、点線は公理を最初に持ち込む定理への公理依存を示す。
+実線は参照（定理から定理）を、点線は、ほかの補題を経由せずに公理を入れる補題への公理依存を示す。
 実線をたどった先の定理も、同じ公理に依存する。
 定義（`Frame`、`deliver`、`step`、`runFrames`、`decodeUnbounded`、`stackAfter`、既存の `decodeCborFuel` など）への参照は、図を読みやすくするために省いた。
+ADR 0068 より前からある補題は、`nestArr_accepts` のように、使われたものだけを図に出す。
 `sorry` に感染した定理は無い。
 
 ```mermaid
@@ -197,4 +198,4 @@ flowchart TB
 
 ## 未確認の範囲
 
-無い。
+無い。`lean formal/Cbor.lean` と上の `#print axioms` を、Lean 4.7.0 で実行した。
