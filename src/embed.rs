@@ -1024,7 +1024,7 @@ fn extract_exports_from_module(
 
 fn collect_eff_row_parts(row: &EffRow, effects: &mut Vec<String>, open_row: &mut Option<String>) {
     for eff in &row.effects {
-        let name = eff.to_string();
+        let name = crate::typesys::format_effect_element(eff);
         if !effects.contains(&name) {
             effects.push(name);
         }
@@ -1208,7 +1208,7 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
-        Ty::Arith(..) => TypeStruct::Con {
+        Ty::Lit(_) | Ty::Arith(..) => TypeStruct::Con {
             name: ty.to_string(),
             args: Vec::new(),
         },
@@ -1307,6 +1307,10 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
+        TypeExpr::Lit(l) => TypeStruct::Con {
+            name: l.to_string(),
+            args: Vec::new(),
+        },
         TypeExpr::Arith { .. } => TypeStruct::Con {
             name: format_type_expr_fallback(ty),
             args: Vec::new(),
@@ -1350,6 +1354,8 @@ fn format_type_expr_fallback(ty: &TypeExpr) -> String {
             format_type_expr_fallback(&param.node),
             format_type_expr_fallback(&ret.node)
         ),
+        TypeExpr::IntLit(n) => n.to_string(),
+        TypeExpr::Lit(l) => l.to_string(),
         _ => "<type>".to_owned(),
     }
 }

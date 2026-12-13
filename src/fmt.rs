@@ -1511,7 +1511,8 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
         | TypeExpr::Con(_)
         | TypeExpr::QualifiedCon(_)
         | TypeExpr::Var(_)
-        | TypeExpr::IntLit(_) => t.clone(),
+        | TypeExpr::IntLit(_)
+        | TypeExpr::Lit(_) => t.clone(),
         TypeExpr::App(a, b) => TypeExpr::App(
             Box::new(canonicalize_spanned_type(a)),
             Box::new(canonicalize_spanned_type(b)),
@@ -1587,6 +1588,7 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
                 .join(", ")
         ),
         TypeExpr::IntLit(n) => n.to_string(),
+        TypeExpr::Lit(l) => l.to_string(),
         TypeExpr::Lazy(inner) => format!("lazy {}", type_expr_sort_key(&inner.node)),
         TypeExpr::Fun { param, ret, .. } => format!(
             "({} -> {})",

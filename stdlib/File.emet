@@ -7,9 +7,9 @@ pub effect File {
   writeBytes :: String -> Bytes -> Unit
 }
 
-pub read :: String -> <File> String
-pub write :: String -> String -> <File> Unit
-pub exists :: String -> <File> Bool
-pub remove :: String -> <File> Unit
-pub readBytes :: String -> <File> Bytes
-pub writeBytes :: String -> Bytes -> <File> Unit
+pub read :: (path :: String) -> <File path> String
+pub write :: (path :: String) -> String -> <File path> Unit
+pub exists :: (path :: String) -> <File path> Bool
+pub remove :: (path :: String) -> <File path> Unit
+pub readBytes :: (path :: String) -> <File path> Bytes
+pub writeBytes :: (path :: String) -> Bytes -> <File path> Unit
