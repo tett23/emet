@@ -1022,9 +1022,14 @@ fn extract_exports_from_module(
     exports
 }
 
-fn collect_eff_row_parts(row: &EffRow, effects: &mut Vec<String>, open_row: &mut Option<String>) {
+fn collect_eff_row_parts(
+    row: &EffRow,
+    dep_params: &[String],
+    effects: &mut Vec<String>,
+    open_row: &mut Option<String>,
+) {
     for eff in &row.effects {
-        let name = eff.to_string();
+        let name = crate::typesys::format_effect_element(eff, dep_params);
         if !effects.contains(&name) {
             effects.push(name);
         }
@@ -1059,18 +1064,23 @@ fn extract_export_parts_from_ty(
     let mut params = Vec::new();
     let mut effects = Vec::new();
     let mut open_row = None;
+    let mut dep_params: Vec<String> = Vec::new();
     loop {
         match ty {
             Ty::Lazy(inner) | Ty::Refined { base: inner, .. } => ty = inner,
             Ty::Eff(row, inner) => {
-                collect_eff_row_parts(row, &mut effects, &mut open_row);
+                collect_eff_row_parts(row, &dep_params, &mut effects, &mut open_row);
                 ty = inner;
             }
             Ty::Fun {
-                param, effect, ret, ..
+                param_name,
+                param,
+                effect,
+                ret,
             } => {
                 params.push(ty_to_type_struct(param));
-                collect_eff_row_parts(effect, &mut effects, &mut open_row);
+                dep_params.extend(param_name.iter().cloned());
+                collect_eff_row_parts(effect, &dep_params, &mut effects, &mut open_row);
                 ty = ret;
             }
             other => return (params, ty_to_type_struct(other), effects, open_row),
@@ -1173,11 +1183,15 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             ty_to_type_struct(inner)
         }
         Ty::Fun {
-            param, effect, ret, ..
+            param_name,
+            param,
+            effect,
+            ret,
         } => {
             let mut effects = Vec::new();
             let mut open_row = None;
-            collect_eff_row_parts(effect, &mut effects, &mut open_row);
+            let dep_params: Vec<String> = param_name.iter().cloned().collect();
+            collect_eff_row_parts(effect, &dep_params, &mut effects, &mut open_row);
             TypeStruct::Arrow {
                 param: Box::new(ty_to_type_struct(param)),
                 ret: Box::new(ty_to_type_struct(ret)),
@@ -1208,7 +1222,7 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
-        Ty::Arith(..) => TypeStruct::Con {
+        Ty::Lit(_) | Ty::Arith(..) => TypeStruct::Con {
             name: ty.to_string(),
             args: Vec::new(),
         },
@@ -1307,6 +1321,10 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
+        TypeExpr::Lit(l) => TypeStruct::Con {
+            name: l.to_string(),
+            args: Vec::new(),
+        },
         TypeExpr::Arith { .. } => TypeStruct::Con {
             name: format_type_expr_fallback(ty),
             args: Vec::new(),
@@ -1350,6 +1368,8 @@ fn format_type_expr_fallback(ty: &TypeExpr) -> String {
             format_type_expr_fallback(&param.node),
             format_type_expr_fallback(&ret.node)
         ),
+        TypeExpr::IntLit(n) => n.to_string(),
+        TypeExpr::Lit(l) => l.to_string(),
         _ => "<type>".to_owned(),
     }
 }

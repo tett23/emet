@@ -12,15 +12,15 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
 use crate::module::{ImportItems, ModuleId, ProjectResolution, resolve_project_with_options};
-use crate::numeric::{BigInt, NumericTier, join_numeric_tier};
+use crate::numeric::{BigInt, BigRat, NumericTier, join_numeric_tier};
 use crate::pattern::{
     ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
 };
 use crate::profiler::TypeCheckProfile;
 use crate::syntax::{
     BinOp, CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr,
-    Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
-    WhereItem, parse_module,
+    Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
+    VisibilitySpec, WhereItem, is_effect_literal_arg, parse_module,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
@@ -663,6 +663,9 @@ pub enum Ty {
     },
     IntLit(i128),
     Arith(TypeArithOp, Box<Ty>, Box<Ty>),
+    /// Literal argument of an effect row element (ADR 0064). Numbers are
+    /// normalized so that integral values are `IntLit` whenever they fit.
+    Lit(TypeLit),
 }
 
 impl Ty {
@@ -691,6 +694,35 @@ impl Ty {
             _ => None,
         }
     }
+}
+
+/// Formats an effect row element for `ExportInfo` and the C ABI (ADR 0064 I5).
+///
+/// An element with an ADR 0064 argument (a literal, a tuple of literals, or a dependent
+/// parameter named in `dep_params`) prints without outer parentheses (`File "a"`,
+/// `File path`). Every other element prints exactly as `Ty`'s `Display` (`(State Int)`).
+#[must_use]
+pub fn format_effect_element(ty: &Ty, dep_params: &[String]) -> String {
+    let has_arg = match ty {
+        Ty::App(_, a) => match a.as_ref() {
+            Ty::Var(v) => dep_params.contains(v),
+            other => is_effect_label_arg(other),
+        },
+        _ => false,
+    };
+    if !has_arg {
+        return ty.to_string();
+    }
+    let mut args = Vec::new();
+    let mut head = ty;
+    while let Ty::App(f, a) = head {
+        args.push(a.to_string());
+        head = f;
+    }
+    std::iter::once(head.to_string())
+        .chain(args.into_iter().rev())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn head_con_name(ty: &Ty) -> Option<String> {
@@ -816,6 +848,10 @@ impl fmt::Display for Ty {
             Self::Meta(id) => write!(f, "?t{id}"),
             Self::Refined { var, base, .. } => write!(f, "{{{var} :: {base} | ...}}"),
             Self::IntLit(n) => write!(f, "{n}"),
+            Self::Lit(TypeLit::Rat(r)) if r.to_integer().is_some() => {
+                write!(f, "{}", r.to_integer().unwrap_or_else(BigInt::zero))
+            }
+            Self::Lit(l) => write!(f, "{l}"),
             Self::Arith(op, l, r) => {
                 let sym = match op {
                     TypeArithOp::Add => "+",
@@ -2633,6 +2669,15 @@ impl KindChecker {
         match ty {
             TypeExpr::Unit => Some(Kind::Star),
             TypeExpr::IntLit(_) => Some(Kind::Value("Int".to_owned())),
+            TypeExpr::Lit(l) => Some(Kind::Value(
+                match l {
+                    TypeLit::Str(_) => "String",
+                    TypeLit::Char(_) => "Char",
+                    TypeLit::Rat(_) => "Rat",
+                    TypeLit::Symbol(_) => "Symbol",
+                }
+                .to_owned(),
+            )),
             TypeExpr::Arith { lhs, rhs, .. } => {
                 let lk = self
                     .infer_type_expr_kind(file, source, &lhs.node, lhs.span, env, var_kinds, bag)?;
@@ -2748,9 +2793,6 @@ impl KindChecker {
                 effect,
                 ret,
             } => {
-                if let Some(row) = effect {
-                    self.check_effect_row_expr(file, source, row, env, var_kinds, bag);
-                }
                 if let Some(pk) = self.infer_type_expr_kind(
                     file,
                     source,
@@ -2769,6 +2811,9 @@ impl KindChecker {
                 }
                 let val_kind = value_kind_of_type(&param.node).unwrap_or(Kind::Star);
                 let prev = var_kinds.insert(param_name.clone(), val_kind);
+                if let Some(row) = effect {
+                    self.check_effect_row_expr(file, source, row, env, var_kinds, bag);
+                }
                 if let Some(rk) = self
                     .infer_type_expr_kind(file, source, &ret.node, ret.span, env, var_kinds, bag)
                     && let Err((a, b)) = self.unify(&rk, &Kind::Star)
@@ -2895,9 +2940,22 @@ impl KindChecker {
 
         let mut seen = Vec::new();
         for eff_expr in &row.effects {
-            let (head_name, args) = split_type_expr_head_args(&eff_expr.node);
+            let (head_name, all_args) = split_type_expr_head_args(&eff_expr.node);
             if let Some(eff_name) = head_name {
                 if let Some(einfo) = env.get_effect(eff_name) {
+                    // ADR 0064: one value argument may follow the declared type arguments.
+                    let has_label = all_args.len() == einfo.params.len() + 1
+                        && all_args.last().is_some_and(|a| match &a.node {
+                            TypeExpr::Var(v) => {
+                                matches!(var_kinds.get(v), Some(Kind::Value(_)))
+                            }
+                            other => is_effect_literal_arg(other),
+                        });
+                    let args = if has_label {
+                        &all_args[..einfo.params.len()]
+                    } else {
+                        &all_args[..]
+                    };
                     if args.len() != einfo.params.len() {
                         bag.push(Diagnostic::error(
                             DiagnosticCode::from_static("E02110"),
@@ -3084,6 +3142,15 @@ fn lower_effect_row_aliases(
     EffRow { effects, tail }
 }
 
+/// Lowers an integer literal; values outside `i128` keep their exact value as an integral `Rat`
+/// literal so that distinct effect labels never collapse (ADR 0064 I10).
+fn lower_int_lit(n: &BigInt) -> Ty {
+    bigint_to_i128(n).map_or_else(
+        || Ty::Lit(TypeLit::Rat(BigRat::from_int(n.clone()))),
+        Ty::IntLit,
+    )
+}
+
 fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
     lower_type_expr_aliases(ty, &env.type_aliases)
 }
@@ -3146,7 +3213,11 @@ fn lower_type_expr_aliases(
             base: Box::new(lower_type_expr_aliases(&base.node, type_aliases)),
             pred: Box::new(expr_to_pred(&pred.node)),
         },
-        TypeExpr::IntLit(n) => Ty::IntLit(bigint_to_i128(n).unwrap_or(0)),
+        TypeExpr::IntLit(n) => lower_int_lit(n),
+        TypeExpr::Lit(TypeLit::Rat(r)) => r
+            .to_integer()
+            .map_or_else(|| Ty::Lit(TypeLit::Rat(r.clone())), |n| lower_int_lit(&n)),
+        TypeExpr::Lit(l) => Ty::Lit(l.clone()),
         TypeExpr::Arith { op, lhs, rhs } => Ty::Arith(
             *op,
             Box::new(lower_type_expr_aliases(&lhs.node, type_aliases)),
@@ -3437,10 +3508,12 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             ret,
         } => {
             collect_free_vars(param, out);
-            for e in &effect.effects {
-                collect_free_vars(e, out);
-            }
+            // The effect of `(x :: T) -> <E x> U` happens after application, so
+            // `x` is bound there as well as in `U` (ADR 0064).
             let mut inner = BTreeSet::new();
+            for e in &effect.effects {
+                collect_free_vars(e, &mut inner);
+            }
             collect_free_vars(ret, &mut inner);
             if let Some(p) = param_name {
                 inner.remove(p);
@@ -3518,6 +3591,8 @@ struct ScopeEnv<'a> {
     builtins: &'a BTreeMap<String, Scheme>,
     tops: &'a BTreeMap<String, Scheme>,
     locals: BTreeMap<String, Scheme>,
+    /// Local names bound to a dependent parameter that labels effects (ADR 0064).
+    dep_labels: BTreeSet<String>,
 }
 
 impl<'a> ScopeEnv<'a> {
@@ -3531,6 +3606,7 @@ impl<'a> ScopeEnv<'a> {
             builtins,
             tops,
             locals: BTreeMap::new(),
+            dep_labels: BTreeSet::new(),
         }
     }
 
@@ -3550,6 +3626,7 @@ impl<'a> ScopeEnv<'a> {
     }
 
     fn insert(&mut self, name: String, scheme: Scheme) -> Option<Scheme> {
+        self.dep_labels.remove(&name);
         self.locals.insert(name, scheme)
     }
 }
@@ -3813,7 +3890,58 @@ impl<'a> TypeEngine<'a> {
         if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() {
             self.pending_calls.push((span, map.clone()));
         }
-        subst_ty_with_rows(&scheme.ty, &map, &row_map)
+        let inst = subst_ty_with_rows(&scheme.ty, &map, &row_map);
+        self.freshen_dep_effect_labels(&inst)
+    }
+
+    /// Renames dependent parameters that label effects to fresh names, so that a reference
+    /// that is never applied (a function value) only matches the bare effect (ADR 0064 I4).
+    fn freshen_dep_effect_labels(&mut self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Fun {
+                param_name: Some(p),
+                param,
+                effect,
+                ret,
+            } => {
+                let as_fun = Ty::Fun {
+                    param_name: None,
+                    param: Box::new(Ty::Unit),
+                    effect: effect.clone(),
+                    ret: ret.clone(),
+                };
+                let (name, effect, ret) = if has_dep_effect_label(&as_fun, p) {
+                    let fresh = format!("{p}#{}", self.next_skolem);
+                    self.next_skolem += 1;
+                    let map = BTreeMap::from([(p.clone(), Ty::Var(fresh.clone()))]);
+                    (
+                        fresh,
+                        subst_row_ty(effect, &map, &BTreeMap::new()),
+                        subst_ty(ret, &map),
+                    )
+                } else {
+                    (p.clone(), effect.clone(), (**ret).clone())
+                };
+                Ty::Fun {
+                    param_name: Some(name),
+                    param: param.clone(),
+                    effect,
+                    ret: Box::new(self.freshen_dep_effect_labels(&ret)),
+                }
+            }
+            Ty::Fun {
+                param_name: None,
+                param,
+                effect,
+                ret,
+            } => Ty::Fun {
+                param_name: None,
+                param: param.clone(),
+                effect: effect.clone(),
+                ret: Box::new(self.freshen_dep_effect_labels(ret)),
+            },
+            other => other.clone(),
+        }
     }
 
     fn rigidify_scheme(
@@ -4403,6 +4531,13 @@ impl<'a> TypeEngine<'a> {
                     matched = true;
                     break;
                 }
+            }
+            // ADR 0064: the bare `E` satisfies the labelled requirement `E arg`.
+            if !matched
+                && let Some(base) = effect_label_base(ae)
+                && e.effects.iter().any(|ee| ee == base)
+            {
+                matched = true;
             }
             if !matched {
                 missing_from_e.push(ae.clone());
@@ -5082,13 +5217,24 @@ impl<'a> TypeEngine<'a> {
                             refs,
                             ambient,
                         );
+                        let (effect, ret) = match param_name {
+                            Some(pname) => {
+                                let label = effect_label_of_arg(&arg_e.node, scope);
+                                (
+                                    subst_dep_effect_label_row(effect, pname, label.as_ref()),
+                                    subst_dep_effect_label(ret, pname, label.as_ref()),
+                                )
+                            }
+                            None => (effect.clone(), (**ret).clone()),
+                        };
+                        let effect = &effect;
                         self.record_effect_site(span, effect);
                         if let Err(err) =
                             self.unify_row_sub(effect, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
                         }
-                        let mut final_ret = (**ret).clone();
+                        let mut final_ret = ret;
                         if let Some(pname) = param_name
                             && let Some(idx_ty) = expr_to_index_ty(&arg_e.node)
                         {
@@ -5463,6 +5609,13 @@ impl<'a> TypeEngine<'a> {
         }
 
         let eff_ty = build_app_ty(&eff_name, &eff_param_tys);
+        // ADR 0064 I8: `perform E.op x ...` with a dependent parameter `x` requires `E x`.
+        let eff_ty = match args.first().map(|a| &a.node) {
+            Some(Expr::Var(x)) if scope.dep_labels.contains(x) => {
+                Ty::App(Box::new(eff_ty), Box::new(Ty::Var(x.clone())))
+            }
+            _ => eff_ty,
+        };
         let needed = EffRow {
             effects: vec![eff_ty],
             tail: RowTail::Closed,
@@ -6530,6 +6683,134 @@ impl TypeErrKind {
     }
 }
 
+/// Returns `true` for the value argument of an effect row element (ADR 0064): a literal, a
+/// tuple of literals, or a dependent parameter.
+fn is_effect_label_arg(ty: &Ty) -> bool {
+    match ty {
+        Ty::Lit(_) | Ty::IntLit(_) | Ty::Var(_) => true,
+        Ty::Tuple(xs) => xs.iter().all(|x| matches!(x, Ty::Lit(_) | Ty::IntLit(_))),
+        _ => false,
+    }
+}
+
+/// Returns the element without its value argument for `E arg` (ADR 0064).
+fn effect_label_base(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::App(f, a) if is_effect_label_arg(a) => Some(f),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `x` occurs as the value argument `E x` of an effect row element in `ty`.
+fn has_dep_effect_label(ty: &Ty, x: &str) -> bool {
+    let in_row = |row: &EffRow| {
+        row.effects
+            .iter()
+            .any(|e| matches!(e, Ty::App(_, a) if matches!(a.as_ref(), Ty::Var(v) if v == x)))
+    };
+    match ty {
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => {
+            has_dep_effect_label(param, x)
+                || (param_name.as_deref() != Some(x)
+                    && (in_row(effect) || has_dep_effect_label(ret, x)))
+        }
+        Ty::Eff(row, inner) => in_row(row) || has_dep_effect_label(inner, x),
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => has_dep_effect_label(a, x),
+        Ty::Tuple(xs) => xs.iter().any(|t| has_dep_effect_label(t, x)),
+        Ty::App(f, a) => has_dep_effect_label(f, x) || has_dep_effect_label(a, x),
+        _ => false,
+    }
+}
+
+/// Replaces the dependent effect label `E x` with `E label`, or with the bare `E` when `label`
+/// is `None` (ADR 0064 I4).
+fn subst_dep_effect_label(ty: &Ty, x: &str, label: Option<&Ty>) -> Ty {
+    let go = |t: &Ty| subst_dep_effect_label(t, x, label);
+    match ty {
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => {
+            let shadowed = param_name.as_deref() == Some(x);
+            Ty::Fun {
+                param_name: param_name.clone(),
+                param: Box::new(go(param)),
+                effect: if shadowed {
+                    effect.clone()
+                } else {
+                    subst_dep_effect_label_row(effect, x, label)
+                },
+                ret: Box::new(if shadowed { (**ret).clone() } else { go(ret) }),
+            }
+        }
+        Ty::Eff(row, inner) => Ty::Eff(
+            subst_dep_effect_label_row(row, x, label),
+            Box::new(go(inner)),
+        ),
+        Ty::List(a) => Ty::List(Box::new(go(a))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(go(a))),
+        Ty::Lazy(a) => Ty::Lazy(Box::new(go(a))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(go).collect()),
+        Ty::App(f, a) => Ty::App(Box::new(go(f)), Box::new(go(a))),
+        other => other.clone(),
+    }
+}
+
+fn subst_dep_effect_label_row(row: &EffRow, x: &str, label: Option<&Ty>) -> EffRow {
+    let effects = row
+        .effects
+        .iter()
+        .map(|e| match e {
+            Ty::App(f, a) if matches!(a.as_ref(), Ty::Var(v) if v == x) => match label {
+                Some(l) => Ty::App(f.clone(), Box::new(l.clone())),
+                None => (**f).clone(),
+            },
+            other => subst_dep_effect_label(other, x, label),
+        })
+        .fold(Vec::new(), |mut acc, e| {
+            if !acc.contains(&e) {
+                acc.push(e);
+            }
+            acc
+        });
+    EffRow {
+        effects,
+        tail: row.tail.clone(),
+    }
+}
+
+/// Returns the effect label an application argument gives to a dependent parameter (ADR 0064):
+/// a literal, or a dependent parameter of the caller; `None` means the bare effect.
+fn effect_label_of_arg(expr: &Expr, scope: &ScopeEnv<'_>) -> Option<Ty> {
+    let lit = |l: TypeLit| match l {
+        TypeLit::Rat(r) => r
+            .to_integer()
+            .map_or_else(|| Ty::Lit(TypeLit::Rat(r.clone())), |n| lower_int_lit(&n)),
+        other => Ty::Lit(other),
+    };
+    match expr {
+        Expr::String(v) => Some(lit(TypeLit::Str(v.clone()))),
+        Expr::Char(c) => Some(lit(TypeLit::Char(*c))),
+        Expr::Symbol(v) => Some(lit(TypeLit::Symbol(v.clone()))),
+        Expr::Nat(n) => Some(lower_int_lit(&BigInt::from_nat(n.clone()))),
+        Expr::Rat(r) => Some(lit(TypeLit::Rat(r.clone()))),
+        Expr::Neg(inner) => match &inner.node {
+            Expr::Nat(n) => Some(lower_int_lit(&BigInt::from_nat(n.clone()).negate())),
+            Expr::Rat(r) => Some(lit(TypeLit::Rat(r.negate()))),
+            _ => None,
+        },
+        Expr::Var(y) if scope.dep_labels.contains(y) => Some(Ty::Var(y.clone())),
+        _ => None,
+    }
+}
+
 fn build_app_ty(name: &str, args: &[Ty]) -> Ty {
     let mut acc = Ty::Con(name.to_owned());
     for arg in args {
@@ -6850,6 +7131,7 @@ fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
             Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
         )),
         Ty::IntLit(n) => Some(TypeExpr::IntLit(BigInt::from_i64(*n as i64))),
+        Ty::Lit(l) => Some(TypeExpr::Lit(l.clone())),
         Ty::Arith(op, l, r) => Some(TypeExpr::Arith {
             op: *op,
             lhs: Box::new(Spanned::new(ty_to_type_expr(l)?, sp)),
@@ -8616,6 +8898,10 @@ fn check_fun_group_with_ambient_and_allowed(
                     &mut local_eqs,
                 );
             }
+            let w_ambient = match &expected_rigid {
+                Some(t) => bind_dep_effect_labels(t, &weq.params, &w_ambient, &mut local_scope),
+                None => w_ambient,
+            };
             let mut refs = BTreeSet::new();
             let body_ty = engine.check_eq_body(
                 &weq.body,
@@ -8724,6 +9010,12 @@ fn check_fun_group_with_ambient_and_allowed(
             // If dependent parameter `(n :: T)` had a name and pattern is `Var(v)` with different name,
             // alias the index variable `n == v` (or replace `n` with `v` in `ret_ty`!)
         }
+
+        let body_ambient = if sig.is_some() {
+            bind_dep_effect_labels(&rigid_sig_ty, &eq.params, &body_ambient, &mut eq_scope)
+        } else {
+            body_ambient
+        };
 
         // Map dependent parameter names from signature into actual pattern var names when needed
         let adjusted_ret = ret_ty.map(|r| {
@@ -9202,6 +9494,37 @@ fn check_partial_app_effects(
             }
             _ => break,
         }
+    }
+}
+
+/// Marks the pattern variables bound to dependent parameters as effect labels and renames the
+/// signature's names in the body's ambient row to them (ADR 0064 I4, I8).
+fn bind_dep_effect_labels(
+    sig_ty: &Ty,
+    params: &[Spanned<Pattern>],
+    ambient: &EffRow,
+    scope: &mut ScopeEnv<'_>,
+) -> EffRow {
+    let pairs: Vec<(String, String)> = collect_dep_param_names(sig_ty, params.len())
+        .into_iter()
+        .zip(params.iter())
+        .filter_map(|(pname, pat)| match (pname, &pat.node) {
+            (Some(pname), Pattern::Var(v)) => Some((pname, v.clone())),
+            _ => None,
+        })
+        .collect();
+    scope
+        .dep_labels
+        .extend(pairs.iter().map(|(_, v)| v.clone()));
+    let map: BTreeMap<String, Ty> = pairs
+        .into_iter()
+        .filter(|(pname, v)| pname != v)
+        .map(|(pname, v)| (pname, Ty::Var(v)))
+        .collect();
+    if map.is_empty() {
+        ambient.clone()
+    } else {
+        subst_row_ty(ambient, &map, &BTreeMap::new())
     }
 }
 

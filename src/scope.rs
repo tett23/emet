@@ -478,6 +478,7 @@ pub struct ScopeIndex {
     ref_prefix_max_end: Vec<usize>,
     sorted_binders: Vec<usize>,
     binder_prefix_max_end: Vec<usize>,
+    dep_effect_arg_spans: BTreeSet<(usize, usize)>,
 }
 
 impl ScopeIndex {
@@ -496,7 +497,15 @@ impl ScopeIndex {
             ref_prefix_max_end: Vec::new(),
             sorted_binders: Vec::new(),
             binder_prefix_max_end: Vec::new(),
+            dep_effect_arg_spans: BTreeSet::new(),
         }
+    }
+
+    /// Returns `true` when `span` is a dependent parameter written as the argument of an
+    /// effect row element (`<File path>`, ADR 0064).
+    #[must_use]
+    pub fn is_dep_effect_arg(&self, span: ByteRange) -> bool {
+        self.dep_effect_arg_spans.contains(&(span.start, span.end))
     }
 
     /// Returns reference indices sorted by `(span.start, span.end, original_index)`.
@@ -724,6 +733,7 @@ enum TypeContext {
 
 struct ScopeResolver {
     module_id: ModuleId,
+    dep_effect_arg_spans: BTreeSet<(usize, usize)>,
     binders: Vec<BinderInfo>,
     binder_ref_counts: Vec<usize>,
     top_levels: Vec<TopLevelDeclInfo>,
@@ -857,6 +867,7 @@ impl ScopeResolver {
 
         Self {
             module_id,
+            dep_effect_arg_spans: BTreeSet::new(),
             binders: Vec::new(),
             binder_ref_counts: Vec::new(),
             top_levels: Vec::new(),
@@ -1580,11 +1591,30 @@ impl ScopeResolver {
 
     fn resolve_effect_row(&mut self, row: &EffectRowExpr) {
         for eff in &row.effects {
+            // ADR 0064: `E x` with a dependent parameter `x` refers to that parameter.
+            if let TypeExpr::App(f, a) = &eff.node
+                && let TypeExpr::Var(v) = &a.node
+                && self.is_dep_param_in_scope(v)
+            {
+                self.resolve_type_expr(&f.node, f.span, TypeContext::EffectHead);
+                self.dep_effect_arg_spans.insert((a.span.start, a.span.end));
+                self.resolve_value_var(v, a.span);
+                continue;
+            }
             self.resolve_type_expr(&eff.node, eff.span, TypeContext::EffectHead);
         }
         if let Some(tail) = &row.tail {
             self.resolve_type_var(&tail.node, tail.span);
         }
+    }
+
+    fn is_dep_param_in_scope(&self, name: &str) -> bool {
+        self.value_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .and_then(|id| self.binders.get(id.0))
+            .is_some_and(|b| b.kind == BinderKind::RefinementVar)
     }
 
     fn push_type_var_scope(&mut self, names: impl IntoIterator<Item = (String, ByteRange)>) {
@@ -1704,7 +1734,7 @@ impl ScopeResolver {
             TypeExpr::Var(name) => {
                 self.resolve_type_var(name, span);
             }
-            TypeExpr::Unit | TypeExpr::IntLit(_) => {}
+            TypeExpr::Unit | TypeExpr::IntLit(_) | TypeExpr::Lit(_) => {}
         }
     }
 
@@ -2148,6 +2178,7 @@ impl ScopeResolver {
             ref_prefix_max_end,
             sorted_binders,
             binder_prefix_max_end,
+            dep_effect_arg_spans: self.dep_effect_arg_spans,
         }
     }
 }
@@ -2295,6 +2326,10 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
             collect_type_expr_vars(&lhs.node, out);
             collect_type_expr_vars(&rhs.node, out);
         }
-        TypeExpr::Unit | TypeExpr::Con(_) | TypeExpr::QualifiedCon(_) | TypeExpr::IntLit(_) => {}
+        TypeExpr::Unit
+        | TypeExpr::Con(_)
+        | TypeExpr::QualifiedCon(_)
+        | TypeExpr::IntLit(_)
+        | TypeExpr::Lit(_) => {}
     }
 }

@@ -653,6 +653,47 @@ impl BigRat {
         })
     }
 
+    /// Returns the value as a `BigInt` when it is integral (denominator `1`).
+    #[must_use]
+    pub fn to_integer(&self) -> Option<BigInt> {
+        self.den.is_one().then(|| self.num.clone())
+    }
+
+    /// Formats the value as an Emet `Rat` literal (`1.5`, `-0.25`, `2.0`).
+    ///
+    /// Falls back to `num/den` when the denominator has a prime factor other
+    /// than 2 and 5, because no finite decimal literal exists then.
+    #[must_use]
+    pub fn to_decimal_string(&self) -> String {
+        let strip = |mut n: BigNat, p: u64| -> (BigNat, usize) {
+            let pn = BigNat::from_u64(p);
+            let mut count = 0usize;
+            while let Ok((q, r)) = n.div_rem(&pn) {
+                if !r.is_zero() || n.is_zero() {
+                    break;
+                }
+                n = q;
+                count += 1;
+            }
+            (n, count)
+        };
+        let (rest, twos) = strip(self.den.clone(), 2);
+        let (rest, fives) = strip(rest, 5);
+        if !rest.is_one() {
+            return self.to_string();
+        }
+        let digits = twos.max(fives).max(1);
+        let pow10 = (0..digits).fold(BigNat::one(), |acc, _| acc.mul(&BigNat::from_u64(10)));
+        let Ok((factor, _)) = pow10.div_rem(&self.den) else {
+            return self.to_string();
+        };
+        let scaled = self.num.mag.mul(&factor).to_string();
+        let padded = format!("{scaled:0>width$}", width = digits + 1);
+        let (int_part, frac_part) = padded.split_at(padded.len() - digits);
+        let sign = if self.num.neg { "-" } else { "" };
+        format!("{sign}{int_part}.{frac_part}")
+    }
+
     /// Widens a `BigInt` to `BigRat`.
     #[must_use]
     pub fn from_int(num: BigInt) -> Self {

@@ -402,6 +402,69 @@ pub enum TypeExpr {
         rhs: Box<Spanned<TypeExpr>>,
     },
     Lazy(Box<Spanned<TypeExpr>>),
+    /// Non-integer literal argument of an effect row element (ADR 0064).
+    Lit(TypeLit),
+}
+
+/// Literal argument of an effect row element other than an integer (ADR 0064).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeLit {
+    Str(String),
+    Char(char),
+    /// Number written with a decimal point or an exponent.
+    Rat(BigRat),
+    Symbol(String),
+}
+
+impl fmt::Display for TypeLit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Str(s) => write!(f, "\"{}\"", escape_literal_text(s, '"')),
+            Self::Char(c) => write!(f, "'{}'", escape_literal_text(&c.to_string(), '\'')),
+            Self::Rat(r) => f.write_str(&r.to_decimal_string()),
+            Self::Symbol(s) => {
+                let plain =
+                    s.bytes().next().is_some_and(is_ident_start) && s.bytes().all(is_ident_cont);
+                if plain {
+                    write!(f, ":{s}")
+                } else {
+                    write!(f, ":\"{}\"", escape_literal_text(s, '"'))
+                }
+            }
+        }
+    }
+}
+
+/// Escapes `text` for an Emet string or char literal delimited by `quote`.
+#[must_use]
+pub fn escape_literal_text(text: &str, quote: char) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+        out
+    })
+}
+
+/// Returns `true` for a literal argument of an effect row element (ADR 0064):
+/// a literal, or a tuple whose elements are all literals.
+#[must_use]
+pub fn is_effect_literal_arg(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Lit(_) | TypeExpr::IntLit(_) => true,
+        TypeExpr::Tuple(xs) => xs
+            .iter()
+            .all(|x| matches!(x.node, TypeExpr::Lit(_) | TypeExpr::IntLit(_))),
+        _ => false,
+    }
 }
 
 /// Pattern AST.
@@ -3626,11 +3689,25 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Some(TokKind::Upper(_)) => {
-                    if let Some(eff) = self.parse_type_app() {
+                    if let Some(eff) = self.parse_effect_elem() {
                         effects.push(eff);
                     } else {
                         self.pos += 1;
                     }
+                    if self.peek_kind() == Some(&TokKind::Comma) {
+                        self.pos += 1;
+                    }
+                }
+                Some(TokKind::Lower(name)) if self.is_effect_lit_at(1) => {
+                    self.err_span(
+                        "E01009",
+                        self.cur_span(),
+                        format!(
+                            "effect names start with an uppercase letter; `{name}` cannot take a literal argument"
+                        ),
+                    );
+                    self.pos += 1;
+                    let _ = self.parse_effect_lit();
                     if self.peek_kind() == Some(&TokKind::Comma) {
                         self.pos += 1;
                     }
@@ -3672,6 +3749,135 @@ impl<'a> Parser<'a> {
             tail,
             bare_vars,
         }
+    }
+
+    /// Returns `true` when a literal argument (`"s"`, `'c'`, `1`, `1.5`, `-1`, `:s`) starts at `pos + n`.
+    fn is_effect_lit_at(&self, n: usize) -> bool {
+        match self.peek_n(n) {
+            Some(
+                TokKind::StringLit(_)
+                | TokKind::CharLit(_)
+                | TokKind::NatLit(_)
+                | TokKind::RatLit(_)
+                | TokKind::SymbolLit(_),
+            ) => true,
+            Some(TokKind::Minus) => {
+                matches!(
+                    self.peek_n(n + 1),
+                    Some(TokKind::NatLit(_) | TokKind::RatLit(_))
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses one literal argument of an effect row element (ADR 0064).
+    fn parse_effect_lit(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.cur_span().start;
+        let neg = self.peek_kind() == Some(&TokKind::Minus);
+        if neg {
+            self.pos += 1;
+        }
+        let tok = self.bump()?;
+        let span = ByteRange::new(start, tok.span.end);
+        let node = match tok.kind {
+            TokKind::StringLit(v) if !neg => TypeExpr::Lit(TypeLit::Str(v)),
+            TokKind::CharLit(c) if !neg => TypeExpr::Lit(TypeLit::Char(c)),
+            TokKind::SymbolLit(v) if !neg => TypeExpr::Lit(TypeLit::Symbol(v)),
+            TokKind::NatLit(raw) => {
+                let n = BigInt::from_decimal(&raw).ok()?;
+                TypeExpr::IntLit(if neg { n.negate() } else { n })
+            }
+            TokKind::RatLit(raw) => match BigRat::from_literal(&raw) {
+                Ok(r) => TypeExpr::Lit(TypeLit::Rat(if neg { r.negate() } else { r })),
+                Err(e) => {
+                    self.err_span("E01009", span, format!("invalid rational `{raw}`: {e}"));
+                    return None;
+                }
+            },
+            _ => return None,
+        };
+        Some(Spanned::new(node, span))
+    }
+
+    /// Parses an effect row element `E`, `E arg ...`, or `E lit` (ADR 0064).
+    ///
+    /// The element takes at most one literal argument. A tuple argument holds
+    /// only literals, or only types.
+    fn parse_effect_elem(&mut self) -> Option<Spanned<TypeExpr>> {
+        let mut base = self.try_parse_type_atom()?;
+        let mut lit_args = 0usize;
+        let mut non_int_lit = false;
+        loop {
+            let arg = if self.is_effect_lit_at(0) {
+                self.parse_effect_lit()
+            } else if self.peek_kind() == Some(&TokKind::LParen) {
+                self.parse_effect_paren_arg()
+            } else {
+                self.try_parse_type_atom()
+            };
+            let Some(arg) = arg else { break };
+            if is_effect_literal_arg(&arg.node) {
+                lit_args += 1;
+                non_int_lit |= !matches!(arg.node, TypeExpr::IntLit(_));
+            }
+            let span = ByteRange::new(base.span.start, arg.span.end);
+            base = Spanned::new(TypeExpr::App(Box::new(base), Box::new(arg)), span);
+        }
+        if lit_args >= 2 && non_int_lit {
+            self.err_span(
+                "E01009",
+                base.span,
+                "an effect row element takes one literal argument; pass several values as a tuple",
+            );
+        }
+        Some(base)
+    }
+
+    /// Parses a parenthesized argument of an effect row element, which may be a tuple of literals.
+    fn parse_effect_paren_arg(&mut self) -> Option<Spanned<TypeExpr>> {
+        let start = self.bump()?.span.start; // `(`
+        let mut elems = Vec::new();
+        let mut saw_comma = false;
+        loop {
+            let ends_lit = self.is_effect_lit_at(0) && {
+                let skip = usize::from(self.peek_kind() == Some(&TokKind::Minus));
+                matches!(
+                    self.peek_n(skip + 1),
+                    Some(TokKind::Comma | TokKind::RParen)
+                )
+            };
+            let elem = if ends_lit {
+                self.parse_effect_lit()
+            } else {
+                self.with_depth(|p| p.parse_type_expr())
+            };
+            elems.push(elem?);
+            if self.peek_kind() == Some(&TokKind::Comma) {
+                self.pos += 1;
+                saw_comma = true;
+            } else {
+                break;
+            }
+        }
+        let _ = self.expect_kind(&TokKind::RParen, "`)`");
+        let span = ByteRange::new(start, self.prev_span().end);
+        if !saw_comma {
+            return elems.pop().map(|e| Spanned::new(e.node, span));
+        }
+        let lits = elems
+            .iter()
+            .filter(|e| matches!(e.node, TypeExpr::Lit(_) | TypeExpr::IntLit(_)))
+            .count();
+        let has_str_like = elems.iter().any(|e| matches!(e.node, TypeExpr::Lit(_)));
+        if has_str_like && lits != elems.len() {
+            self.err_span(
+                "E01009",
+                span,
+                "a tuple argument of an effect row element must contain only literals",
+            );
+        }
+        Some(Spanned::new(TypeExpr::Tuple(elems), span))
     }
 
     fn parse_type_binop(&mut self, min_prec: u8) -> Option<Spanned<TypeExpr>> {
@@ -3780,6 +3986,18 @@ impl<'a> Parser<'a> {
                 Some(Spanned::new(TypeExpr::IntLit(n), tok.span))
             }
             TokKind::Upper(_) => self.parse_upper_type_atom(),
+            TokKind::StringLit(_)
+            | TokKind::CharLit(_)
+            | TokKind::RatLit(_)
+            | TokKind::SymbolLit(_) => {
+                let lit = self.parse_effect_lit()?;
+                self.err_span(
+                    "E01009",
+                    lit.span,
+                    "a non-integer literal can appear only as the argument of an effect row element",
+                );
+                Some(lit)
+            }
             TokKind::Lower(_) => {
                 let tok = self.bump()?;
                 let TokKind::Lower(name) = tok.kind else {

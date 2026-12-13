@@ -63,6 +63,7 @@ Key characteristics inherited from the initial Emet specification include:
   In the direct evaluator, an unused local `where` definition does not retain its environment.
   A returned local function keeps the bindings it needs for later calls.
 - **Koka-style algebraic effects**: tracks side effects in function arrow signatures using explicit row syntax (`<|e>` and `<E1 | e>`) without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
+- **Effect row elements with literal arguments**: an element may take one literal, a tuple of literals, or a dependent parameter as its argument (`<File "data/words.tsv">`, `<Http ("GET", "example.com", 443)>`, `(path :: String) -> <File path> String`). The bare element `File` satisfies both `File` and `File "s"`, while `File "s"` satisfies only `File "s"`; duplicate labels are `E04003`. `ExportInfo` and the C ABI list such elements as strings like `File "a"`.
 - **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically and guarantees mutual tail-call optimization without loop statements.
 
 The [Typeclassopedia modules](docs/adr/0044-typeclassopedia-hierarchy.md) add standard combinators for choices, comonads, and arrows.

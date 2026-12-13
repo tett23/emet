@@ -1686,6 +1686,7 @@ fn classify_ref_token(
     match &r.target {
         ScopeTarget::Local(id) => match scope.binder(*id).map(|b| b.kind) {
             Some(BinderKind::FunParam) => TOK_PARAMETER,
+            Some(BinderKind::RefinementVar) if scope.is_dep_effect_arg(r.span) => TOK_PARAMETER,
             Some(BinderKind::TypeParam) => TOK_TYPE_PARAM,
             _ => TOK_VARIABLE,
         },
