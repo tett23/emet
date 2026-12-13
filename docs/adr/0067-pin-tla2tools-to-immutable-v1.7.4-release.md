@@ -1,6 +1,6 @@
 # ADR 0067: tla2tools.jar を作り直されない v1.7.4 のリリースに固定する
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
