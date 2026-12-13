@@ -1,0 +1,123 @@
+pub empty :: Text
+
+pub singleton :: Char -> Text
+
+pub pack :: String -> Text
+
+pub unpack :: Text -> String
+
+pub null :: Text -> Bool
+
+pub length :: Text -> Int
+
+pub compareLength :: Text -> Int -> Ordering
+
+pub head :: Text -> Maybe Char
+
+pub last :: Text -> Maybe Char
+
+pub tail :: Text -> Maybe Text
+
+pub init :: Text -> Maybe Text
+
+pub uncons :: Text -> Maybe (Char, Text)
+
+pub unsnoc :: Text -> Maybe (Text, Char)
+
+pub index :: Text -> Int -> Maybe Char
+
+pub cons :: Char -> Text -> Text
+
+pub snoc :: Text -> Char -> Text
+
+pub append :: Text -> Text -> Text
+
+pub concat :: List Text -> Text
+
+pub intercalate :: Text -> List Text -> Text
+
+pub reverse :: Text -> Text
+
+pub map :: (Char -> Char) -> Text -> Text
+
+pub filter :: (Char -> Bool) -> Text -> Text
+
+pub foldl' :: (a -> Char -> a) -> a -> Text -> a
+
+pub foldr :: (Char -> a -> a) -> a -> Text -> a
+
+pub any :: (Char -> Bool) -> Text -> Bool
+
+pub all :: (Char -> Bool) -> Text -> Bool
+
+pub find :: (Char -> Bool) -> Text -> Maybe Char
+
+pub take :: Int -> Text -> Text
+
+pub drop :: Int -> Text -> Text
+
+pub splitAt :: Int -> Text -> (Text, Text)
+
+pub takeEnd :: Int -> Text -> Text
+
+pub dropEnd :: Int -> Text -> Text
+
+pub takeWhile :: (Char -> Bool) -> Text -> Text
+
+pub dropWhile :: (Char -> Bool) -> Text -> Text
+
+pub takeWhileEnd :: (Char -> Bool) -> Text -> Text
+
+pub dropWhileEnd :: (Char -> Bool) -> Text -> Text
+
+pub span :: (Char -> Bool) -> Text -> (Text, Text)
+
+pub break :: (Char -> Bool) -> Text -> (Text, Text)
+
+pub strip :: Text -> Text
+
+pub stripStart :: Text -> Text
+
+pub stripEnd :: Text -> Text
+
+pub toLower :: Text -> Text
+
+pub toUpper :: Text -> Text
+
+pub toCaseFold :: Text -> Text
+
+pub lines :: Text -> List Text
+
+pub unlines :: List Text -> Text
+
+pub words :: Text -> List Text
+
+pub unwords :: List Text -> Text
+
+pub chunksOf :: Int -> Text -> List Text
+
+pub splitOn :: Text -> Text -> List Text
+
+pub breakOn :: Text -> Text -> (Text, Text)
+
+pub breakOnEnd :: Text -> Text -> (Text, Text)
+
+pub replace :: Text -> Text -> Text -> Text
+
+pub count :: Text -> Text -> Int
+
+pub isPrefixOf :: Text -> Text -> Bool
+
+pub isSuffixOf :: Text -> Text -> Bool
+
+pub isInfixOf :: Text -> Text -> Bool
+
+pub stripPrefix :: Text -> Text -> Maybe Text
+
+pub stripSuffix :: Text -> Text -> Maybe Text
+
+pub justifyLeft :: Int -> Char -> Text -> Text
+
+pub justifyRight :: Int -> Char -> Text -> Text
+
+pub center :: Int -> Char -> Text -> Text

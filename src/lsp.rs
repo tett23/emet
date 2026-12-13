@@ -5800,6 +5800,8 @@ fn is_any_builtin_ident(name: &str) -> bool {
                 | "Symbol"
                 | "Ordering"
                 | "Bytes"
+                | "ByteString"
+                | "Text"
                 | "Word"
                 | "List"
                 | "Maybe"

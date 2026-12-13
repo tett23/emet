@@ -1095,6 +1095,8 @@ impl BaseTypeEnv {
             "Symbol",
             "Ordering",
             "Bytes",
+            "ByteString",
+            "Text",
             "Word",
             "Word8",
             "Word16",
@@ -1961,6 +1963,8 @@ impl BaseTypeEnv {
                 Ty::Symbol,
                 Ty::Con("Ordering".to_owned()),
                 Ty::Con("Bytes".to_owned()),
+                Ty::Con("ByteString".to_owned()),
+                Ty::Con("Text".to_owned()),
                 Ty::Con("Ratio".to_owned()),
             ] {
                 add_inst(self, cls, Vec::new(), prim);
@@ -2048,6 +2052,8 @@ impl BaseTypeEnv {
             Ty::Char,
             Ty::String,
             Ty::Con("Ordering".to_owned()),
+            Ty::Con("ByteString".to_owned()),
+            Ty::Con("Text".to_owned()),
         ] {
             add_inst(self, "Read", Vec::new(), prim);
         }
@@ -2145,6 +2151,8 @@ impl BaseTypeEnv {
             Ty::Unit,
             Ty::Con("Ordering".to_owned()),
             Ty::Con("Bytes".to_owned()),
+            Ty::Con("ByteString".to_owned()),
+            Ty::Con("Text".to_owned()),
         ] {
             add_inst(self, "Semigroup", Vec::new(), prim.clone());
             add_inst(self, "Monoid", Vec::new(), prim);
