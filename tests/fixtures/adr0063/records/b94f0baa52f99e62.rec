@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("math_rel.emet"), items: Module, empty: false }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("side_only.emet"), items: Empty, empty: true }, span: ByteRange { start: 23, end: 49 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 63, end: 66 } } }, span: ByteRange { start: 51, end: 66 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("square"), span: ByteRange { start: 74, end: 80 } }, Spanned { node: Nat(BigNat { limbs: [6] }), span: ByteRange { start: 81, end: 82 } }), span: ByteRange { start: 74, end: 82 } }), where_clauses: [] }), span: ByteRange { start: 67, end: 82 } }] })
+format: ok
+import "math_rel.emet"
+import "side_only.emet" ()
+
+pub main :: Int
+main = square 6

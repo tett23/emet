@@ -1,0 +1,20 @@
+type Eff = <File, Console>  
+
+
+type OpenEff e = <Net, File, Console | e>
+
+data Book = Book { title :: String, year :: Nat }
+
+data Expr = Lit Int | Add Expr Expr
+
+abs :: Int -> Int
+abs x | x < 0 = -x | otherwise = x
+
+useWhere :: Int -> Int
+useWhere x = a + 1 where { a = x }
+
+emptyWhere :: Int -> Int
+emptyWhere x = x where {}
+
+mkBook :: String -> Book
+mkBook s = Book { title = s, year = 2026 }

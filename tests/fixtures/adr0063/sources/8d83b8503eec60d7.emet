@@ -1,0 +1,8 @@
+data ListInt = Nil | Cons Int ListInt
+
+sumList :: ListInt -> Int -> Int
+sumList Nil acc = acc
+sumList (Cons x xs) acc = sumList xs (acc + x)
+
+main :: Int
+main = sumList (Cons 10 (Cons 20 (Cons 12 Nil))) 0

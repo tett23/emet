@@ -1,0 +1,14 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Int"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: Class { annotations: [], vis: Pub, supers: [], name: "Bounded", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "minBound", ty: Spanned { node: Var("a"), span: ByteRange { start: 59, end: 60 } } }, span: ByteRange { start: 47, end: 60 } }, Spanned { node: ClassMethodSig { name: "maxBound", ty: Spanned { node: Var("a"), span: ByteRange { start: 75, end: 76 } } }, span: ByteRange { start: 63, end: 76 } }], defaults: [] }, span: ByteRange { start: 17, end: 78 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "minInt64", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 96, end: 99 } } }, span: ByteRange { start: 80, end: 99 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "minInt64", is_lazy: false, params: [], body: Simple(Spanned { node: Qualified(["Int", "minBound64"]), span: ByteRange { start: 111, end: 125 } }), where_clauses: [] }), span: ByteRange { start: 100, end: 125 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "maxInt64", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 143, end: 146 } } }, span: ByteRange { start: 127, end: 146 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "maxInt64", is_lazy: false, params: [], body: Simple(Spanned { node: Qualified(["Int", "maxBound64"]), span: ByteRange { start: 158, end: 172 } }), where_clauses: [] }), span: ByteRange { start: 147, end: 172 } }] })
+format: ok
+import std::Int
+
+pub class Bounded a where {
+  minBound :: a
+  maxBound :: a
+}
+
+pub minInt64 :: Int
+minInt64 = Int.minBound64
+
+pub maxInt64 :: Int
+maxInt64 = Int.maxBound64

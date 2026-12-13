@@ -1,0 +1,1 @@
+_std :: (a -> Char -> a) -> a -> Text -> a

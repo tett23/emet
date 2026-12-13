@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "helper", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 21, end: 24 } } }, span: ByteRange { start: 14, end: 24 } } }, span: ByteRange { start: 0, end: 24 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "helper", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 32, end: 33 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 36, end: 37 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 40, end: 41 } } }, span: ByteRange { start: 36, end: 41 } }), where_clauses: [] }), span: ByteRange { start: 25, end: 41 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "hiddenFn", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 59, end: 62 } } }, span: ByteRange { start: 43, end: 62 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "hiddenFn", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 74, end: 76 } }), where_clauses: [] }), span: ByteRange { start: 63, end: 76 } }] })
+format: ok
+pub helper :: Int -> Int
+helper x = x + 1
+
+pub hiddenFn :: Int
+hiddenFn = 10

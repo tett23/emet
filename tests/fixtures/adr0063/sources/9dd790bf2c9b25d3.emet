@@ -1,0 +1,8 @@
+import std::List
+import std::Monad
+
+step :: Int -> Maybe Int
+step x = x > 0 ? Just (x * 2) : Nothing
+
+pub testStd :: (List Int, Maybe Int, Maybe Int)
+testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMaybe Nothing step)

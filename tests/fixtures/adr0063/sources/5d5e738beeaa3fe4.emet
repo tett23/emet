@@ -1,0 +1,1 @@
+_std :: Arrow k => (a -> b) -> k a b

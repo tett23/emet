@@ -1,0 +1,14 @@
+import std::Test::Spec
+import std::Test::Assert
+
+testOne :: Unit -> <Fail> Unit
+testOne () = assertEqual "one" 2 (1 + 1)
+
+testTwo :: Unit -> <Fail> Unit
+testTwo () = assertBool "two" True
+
+tests :: TestTree
+tests = describe "i3" [
+  it "one" testOne,
+  it "two" testTwo
+]

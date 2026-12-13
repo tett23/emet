@@ -1,0 +1,7 @@
+data Natural = Z | S Natural
+a :: Natural -> Natural
+a Z = Z
+a (S n) = b n
+b :: Natural -> Natural
+b Z = Z
+b (S n) = a n

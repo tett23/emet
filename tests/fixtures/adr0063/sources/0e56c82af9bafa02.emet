@@ -1,0 +1,2 @@
+pub decoy :: Int -> Int
+decoy x = x * 2

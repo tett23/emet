@@ -1,0 +1,5 @@
+import std::Test::Spec
+slow :: Unit -> <Time> Unit
+slow () = perform Time.sleepMs 500
+tests :: TestTree
+tests = describe "nested" [itHost "slow" slow]

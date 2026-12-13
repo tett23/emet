@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["M"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 11 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("a.emet"), items: Empty, empty: true }, span: ByteRange { start: 12, end: 30 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["pkg", "sub"]), items: Empty, empty: true }, span: ByteRange { start: 31, end: 74 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 84, end: 87 } } }, span: ByteRange { start: 76, end: 87 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 95, end: 96 } }), where_clauses: [] }), span: ByteRange { start: 88, end: 96 } }] })
+format: ok
+import M ()
+import "a.emet" ()
+import pkg::sub (
+    -- preserve comment
+)
+
+main :: Int
+main = 1

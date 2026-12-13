@@ -1,0 +1,6 @@
+
+import std::Control::Comonad
+headOf :: NonEmpty Bool -> Bool
+headOf values = Comonad.extract values
+pub main :: NonEmpty Bool
+main = Comonad.extend headOf (NonEmpty True [False, True])

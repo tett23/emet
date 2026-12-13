@@ -1,0 +1,3 @@
+pub leafLabel :: Int -> String
+leafLabel 0 = "0"
+leafLabel _ = "n"

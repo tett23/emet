@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "tag", is_lazy: false, ty: Spanned { node: Con("Symbol"), span: ByteRange { start: 7, end: 13 } } }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "tag", is_lazy: false, params: [], body: Simple(Spanned { node: Symbol("accent"), span: ByteRange { start: 20, end: 27 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 27 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "label", is_lazy: false, ty: Spanned { node: Con("Symbol"), span: ByteRange { start: 38, end: 44 } } }, span: ByteRange { start: 29, end: 44 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "label", is_lazy: false, params: [], body: Simple(Spanned { node: Symbol("heading"), span: ByteRange { start: 53, end: 63 } }), where_clauses: [] }), span: ByteRange { start: 45, end: 63 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "badStr", is_lazy: false, ty: Spanned { node: App(Spanned { node: Con("List"), span: ByteRange { start: 75, end: 79 } }, Spanned { node: Con("Char"), span: ByteRange { start: 80, end: 84 } }), span: ByteRange { start: 75, end: 84 } } }, span: ByteRange { start: 65, end: 84 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badStr", is_lazy: false, params: [], body: Simple(Spanned { node: String("abc"), span: ByteRange { start: 94, end: 99 } }), where_clauses: [] }), span: ByteRange { start: 85, end: 99 } }] })
+format: ok
+tag :: Symbol
+tag = :accent
+
+label :: Symbol
+label = :"heading"
+
+badStr :: List Char
+badStr = "abc"

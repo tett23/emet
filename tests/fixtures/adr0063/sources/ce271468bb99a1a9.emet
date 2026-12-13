@@ -1,0 +1,5 @@
+pub addOne :: Int -> Int
+addOne x = x + 1
+
+pub main :: Int
+main = addOne 41

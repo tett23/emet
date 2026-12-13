@@ -1,0 +1,2 @@
+badTern :: Bool -> Bool -> Int
+badTern c b = c ? b ? 1 : 2 : 3

@@ -1,0 +1,11 @@
+dupWhere :: Int -> Int
+dupWhere x = case x of {
+  _ -> 1
+  0 -> 2
+}
+  where {
+    unusedW = 10
+  }
+
+main :: Int
+main = dupWhere 3

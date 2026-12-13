@@ -1,0 +1,3 @@
+pub data User = MkUser { pub userId :: Int }
+pub shared :: Int
+shared = 1

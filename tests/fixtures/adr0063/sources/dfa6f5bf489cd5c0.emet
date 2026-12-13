@@ -1,0 +1,46 @@
+data Inner = Inner { val :: Int }
+data Outer = Outer { inner :: Inner, tag :: String }
+data PairBox = PairBox Int Int
+
+zeroFn :: Int
+zeroFn = 7
+
+add3 :: Int -> Int -> Int -> Int
+add3 a b c = a * 100 + b * 10 + c
+
+makeAdder :: Int -> (Int -> Int)
+makeAdder x = add2 x
+  where {
+    add2 p q = p + q
+  }
+
+lazyChoose :: Bool -> lazy Int -> lazy Int -> Int
+lazyChoose True t _ = t + t
+lazyChoose False _ f = f
+
+boom :: Int -> Int
+boom n = 1 % n
+
+lazyPatGuard :: lazy (Maybe Int) -> Int
+lazyPatGuard (Just x) | x > 10 = x * 2
+lazyPatGuard (Just x) = x
+lazyPatGuard Nothing = -1
+
+caseThunkGuard :: lazy (PairBox) -> Int
+caseThunkGuard b = case b of {
+  PairBox x y | x > y -> x - y
+  PairBox x y -> x + y
+}
+
+pub main :: Int
+main =
+  zeroFn
+    + (add3 1 2) 3
+    + (makeAdder 10) 5
+    + lazyChoose True 4 (boom 0)
+    + lazyPatGuard (lazy (Just 12))
+    + lazyPatGuard (lazy (Just 3))
+    + lazyPatGuard (lazy Nothing)
+    + caseThunkGuard (lazy (PairBox 9 4))
+    + caseThunkGuard (lazy (PairBox 2 5))
+    + Outer { inner = Inner { val = 11 }, tag = "ok" }.inner.val

@@ -1,0 +1,14 @@
+data Expr = Lit Int | Add Expr Expr | Mul Expr Expr
+
+evalExpr :: Expr -> Int
+evalExpr e = case e of {
+  Lit n -> n
+  Add a b -> evalExpr a + evalExpr b
+  Mul a b -> evalExpr a * evalExpr b
+}
+
+main :: Int
+main = evalExpr (Add (Lit 10) (Mul (Lit 3) (Lit factor)))
+  where {
+    factor = 4
+  }

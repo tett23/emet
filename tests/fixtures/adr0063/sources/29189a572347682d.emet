@@ -1,0 +1,19 @@
+
+import std::Arrow
+inc :: Int -> Maybe Int
+inc n = Just (n + 1)
+alwaysNothing :: Int -> Maybe Int
+alwaysNothing _ = Nothing
+step :: Kleisli Maybe Int Int
+step = Kleisli inc
+absent :: Kleisli Maybe Int Int
+absent = Kleisli alwaysNothing
+number :: Int
+number = (-1) + 4
+inp :: Either Int Int
+inp = Right number
+pub main :: (Maybe (Int, Bool), Maybe (Bool, Int), Maybe (Int, Int), Maybe (Either Int Int))
+main = (Arrow.runKleisli (Arrow.firstA step) (number, False),
+        Arrow.runKleisli (Arrow.secondA step) (False, number),
+        Arrow.runKleisli (Arrow.fanout absent step) number,
+        Arrow.runKleisli (Arrow.splitChoice absent step) inp)

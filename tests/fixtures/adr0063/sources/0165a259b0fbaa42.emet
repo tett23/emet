@@ -1,0 +1,1 @@
+_std :: Range Int -> Gen Char -> Gen String

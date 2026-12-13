@@ -1,0 +1,3 @@
+import "leak.emet" ()
+pub main :: Int
+main = 0

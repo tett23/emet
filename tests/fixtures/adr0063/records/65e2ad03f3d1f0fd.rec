@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "_std", is_lazy: false, ty: Spanned { node: Constrained { constraints: [Spanned { node: TypeConstraint { class_name: "Bounded", args: [Spanned { node: Var("a"), span: ByteRange { start: 16, end: 17 } }] }, span: ByteRange { start: 8, end: 17 } }], ty: Spanned { node: Var("a"), span: ByteRange { start: 21, end: 22 } } }, span: ByteRange { start: 8, end: 22 } } }, span: ByteRange { start: 0, end: 22 } }] })
+format: ok
+_std :: Bounded a => a

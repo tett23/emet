@@ -1,0 +1,1 @@
+_std :: Kleisli m a b -> a -> m b

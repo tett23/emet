@@ -1,0 +1,4 @@
+{-# LANGUAGE GADTs #-}
+#pragma once
+bad :: Int
+bad = "wrong"

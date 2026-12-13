@@ -1,0 +1,2 @@
+pub fc :: Int
+fc = 3

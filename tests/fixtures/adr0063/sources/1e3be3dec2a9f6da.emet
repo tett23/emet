@@ -1,0 +1,2 @@
+pub fr :: Int
+fr = 6

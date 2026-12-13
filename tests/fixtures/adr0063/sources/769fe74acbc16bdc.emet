@@ -1,0 +1,2 @@
+pub unusedMain :: Int
+unusedMain = 0

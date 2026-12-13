@@ -1,0 +1,11 @@
+mathHelper :: Int -> Int
+mathHelper x = x * 2
+
+doublePlus :: Int -> Int
+doublePlus x = mathHelper x + 1
+
+helper :: Int -> Int
+helper x = x + 10
+
+pub main :: Int
+main = doublePlus (helper 5)

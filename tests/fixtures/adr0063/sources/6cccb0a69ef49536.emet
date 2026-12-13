@@ -1,0 +1,5 @@
+import package::a::{Box, val}
+import package::b::{Box, val}
+
+pub main :: Int
+main = val

@@ -1,0 +1,20 @@
+f1 :: Int -> Int
+f1 x = x + 1
+
+f2 :: Int -> <> Int
+f2 x = x + 2
+
+apply1 :: (Int -> <> Int) -> Int -> Int
+apply1 g x = g x
+
+apply2 :: (Int -> Int) -> Int -> <> Int
+apply2 g x = g x
+
+z1 :: <> Int
+z1 = 10
+
+z2 :: Int
+z2 = z1
+
+main :: <> Int
+main = apply1 f1 1 + apply2 f2 2 + z2

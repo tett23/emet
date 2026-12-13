@@ -1,0 +1,8 @@
+import Golem
+import package::libmod::{inc}
+
+pub idDoc :: PdfDoc -> PdfDoc
+idDoc d = d
+
+pub run :: Unit -> <Setting> Int
+run () = inc (perform Setting.getNum "k")

@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 13, end: 16 } } }, span: ByteRange { start: 1, end: 16 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 24, end: 25 } }), where_clauses: [Spanned { node: [Spanned { node: Sig { name: "x", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 45, end: 48 } } }, span: ByteRange { start: 40, end: 48 } }, Spanned { node: Sig { name: "y", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 58, end: 61 } } }, span: ByteRange { start: 53, end: 61 } }, Spanned { node: Eq(FunEq { annotations: [], name: "x", is_lazy: false, params: [], body: Simple(Spanned { node: Var("y"), span: ByteRange { start: 70, end: 71 } }), where_clauses: [] }), span: ByteRange { start: 66, end: 71 } }, Spanned { node: Eq(FunEq { annotations: [], name: "y", is_lazy: false, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 80, end: 81 } }), where_clauses: [] }), span: ByteRange { start: 76, end: 81 } }], span: ByteRange { start: 28, end: 85 } }] }), span: ByteRange { start: 17, end: 85 } }] })
+format: ok
+pub main :: Int
+main = x
+  where {
+    x :: Int
+    y :: Int
+    x = y
+    y = x
+  }

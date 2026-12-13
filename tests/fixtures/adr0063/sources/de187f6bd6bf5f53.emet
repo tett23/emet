@@ -1,0 +1,6 @@
+import package::helper ()
+import "rel.emet" ()
+import std::List ()
+
+pub main :: Int
+main = 0

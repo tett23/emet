@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Effect { annotations: [], vis: Pub, name: "Exit", params: [], ops: [Spanned { node: EffectOpSig { name: "exitWith", ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 32, end: 35 } }, effect: None, ret: Spanned { node: Unit, span: ByteRange { start: 39, end: 43 } } }, span: ByteRange { start: 32, end: 43 } } }, span: ByteRange { start: 20, end: 43 } }] }, span: ByteRange { start: 0, end: 45 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "exitWith", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 63, end: 66 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("Exit"), span: ByteRange { start: 71, end: 75 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Unit, span: ByteRange { start: 77, end: 81 } } }, span: ByteRange { start: 63, end: 81 } } }, span: ByteRange { start: 47, end: 81 } }] })
+format: ok
+pub effect Exit {
+  exitWith :: Int -> Unit
+}
+
+pub exitWith :: Int -> <Exit> Unit

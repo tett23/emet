@@ -1,0 +1,10 @@
+
+import std::Control::Arrow
+lifted :: Int -> Maybe Int
+lifted x = Just (x + 2)
+k :: Kleisli Maybe Int Int
+k = Kleisli lifted
+input :: Int
+input = (-1) + 4
+pub main :: Maybe Int
+main = Arrow.runKleisli Arrow.appA (k, input)

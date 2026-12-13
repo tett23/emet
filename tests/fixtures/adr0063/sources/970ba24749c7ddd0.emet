@@ -1,0 +1,2 @@
+bad :: (a -> <e> b) -> a -> <e> b
+bad f x = f x

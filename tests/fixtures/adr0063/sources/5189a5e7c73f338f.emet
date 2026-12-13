@@ -1,0 +1,16 @@
+effect Log {
+  log :: String -> Unit
+}
+
+effect Trace {
+  trace :: String -> Unit
+}
+
+f :: (Int -> <Log | e> Int) -> Int -> <Log | e> Int
+f g x = g x
+
+h :: Int -> <|e> Int
+h x = x
+
+bad :: Int -> <Trace | e> Int
+bad x = f h x

@@ -1,0 +1,2 @@
+pub x :: Int
+x = "not an int"

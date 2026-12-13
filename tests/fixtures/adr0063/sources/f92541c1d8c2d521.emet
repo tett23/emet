@@ -1,0 +1,15 @@
+
+pub make :: Int -> Int
+make = add 2
+  where {
+    base :: Int
+    base = 8
+    add :: Int -> Int -> Int
+    add a b = a + b + base
+  }
+pub main :: Int
+main = apply make
+  where {
+    base = 100
+    apply f = f 1 + (base - 100)
+  }

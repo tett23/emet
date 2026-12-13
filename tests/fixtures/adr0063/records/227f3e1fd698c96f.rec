@@ -1,0 +1,19 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeAlias { annotations: [], vis: Private, name: "Name", params: [], ty: Spanned { node: Con("String"), span: ByteRange { start: 30, end: 36 } } }, span: ByteRange { start: 18, end: 36 } }, Spanned { node: Class { annotations: [], vis: Private, supers: [], name: "Pretty", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "pp", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 69, end: 70 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 74, end: 80 } } }, span: ByteRange { start: 69, end: 80 } } }, span: ByteRange { start: 63, end: 80 } }], defaults: [] }, span: ByteRange { start: 38, end: 82 } }, Spanned { node: Effect { annotations: [], vis: Private, name: "Log", params: [], ops: [Spanned { node: EffectOpSig { name: "info", ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 107, end: 113 } }, effect: None, ret: Spanned { node: Unit, span: ByteRange { start: 117, end: 121 } } }, span: ByteRange { start: 107, end: 121 } } }, span: ByteRange { start: 99, end: 121 } }] }, span: ByteRange { start: 84, end: 123 } }, Spanned { node: Data { annotations: [], vis: Private, name: "Color", params: [], ctors: [Spanned { node: DataCtor { name: "Red", kind: Positional([]) }, span: ByteRange { start: 138, end: 141 } }, Spanned { node: DataCtor { name: "Rgb", kind: Record([Spanned { node: RecordField { vis: Private, name: "r", ty: Spanned { node: Con("Int"), span: ByteRange { start: 155, end: 158 } } }, span: ByteRange { start: 150, end: 158 } }]) }, span: ByteRange { start: 144, end: 160 } }], deriving: [] }, span: ByteRange { start: 125, end: 160 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Pretty", args: [Spanned { node: Con("Color"), span: ByteRange { start: 178, end: 183 } }], methods: [Spanned { node: FunEq { annotations: [], name: "pp", is_lazy: false, params: [Spanned { node: Var("c"), span: ByteRange { start: 197, end: 198 } }], body: Simple(Spanned { node: String("color"), span: ByteRange { start: 201, end: 208 } }), where_clauses: [] }, span: ByteRange { start: 194, end: 208 } }] }, span: ByteRange { start: 162, end: 210 } }] })
+format: ok
+import std::List
+
+type Name = String
+
+class Pretty a where {
+  pp :: a -> String
+}
+
+effect Log {
+  info :: String -> Unit
+}
+
+data Color = Red | Rgb { r :: Int }
+
+instance Pretty Color where {
+  pp c = "color"
+}

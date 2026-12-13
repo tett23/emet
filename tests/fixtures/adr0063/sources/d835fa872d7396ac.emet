@@ -1,0 +1,3 @@
+import package::util::{greet}
+main :: Int
+main = greet

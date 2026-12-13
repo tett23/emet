@@ -1,0 +1,1 @@
+_std :: (v -> <|e> w) -> Map k v -> <|e> Map k w

@@ -1,0 +1,20 @@
+lt3 :: Int -> Bool
+lt3 x = x < 3
+
+inc :: Int -> Int
+inc x = x + 1
+
+pub main :: (Maybe Int, Maybe (List Int), List Int, List Int, (List Int, List Int), List Int, List String, String, List String, String, Int)
+main = (
+  last [1, 2],
+  init [1, 2],
+  takeWhile lt3 [1, 2, 3],
+  dropWhile lt3 [1, 2, 3],
+  unzip [(1, 2)],
+  replicate 2 9,
+  lines "a\nb",
+  unlines ["a"],
+  words "a b",
+  unwords ["a", "b"],
+  apply inc 1
+)

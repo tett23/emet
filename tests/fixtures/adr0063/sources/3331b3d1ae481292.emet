@@ -1,0 +1,12 @@
+data Expr a where {
+  LitInt :: Int -> Expr Int
+  LitBool :: Bool -> Expr Bool
+}
+
+badEval :: Expr a -> a
+badEval (LitInt n) = True
+badEval (LitBool b) = b
+
+evalBoolWithUnreachable :: Expr Bool -> Bool
+evalBoolWithUnreachable (LitInt n) = True
+evalBoolWithUnreachable (LitBool b) = b

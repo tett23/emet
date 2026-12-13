@@ -1,0 +1,9 @@
+import std::Monad
+import std::Int
+import std::List
+
+step :: Int -> Maybe Int
+step x = Just (x + 1)
+
+pub main :: Maybe Int
+main = Monad.bindMaybe (Just (Int.abs (-5))) step

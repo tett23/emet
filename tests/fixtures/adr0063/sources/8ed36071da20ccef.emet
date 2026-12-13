@@ -1,0 +1,6 @@
+import std::List ()
+import std::Map
+import "extra.emet" ()
+
+pub main :: Int
+main = 1

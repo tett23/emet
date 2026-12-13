@@ -1,0 +1,4 @@
+import std::Test::Doc
+
+tests :: TestTree
+tests = doctestFile "/tmp/claude-501/emet-adr0009-i3_pure_fs-32212-3/host_doc.emet"

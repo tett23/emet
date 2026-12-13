@@ -1,0 +1,1 @@
+_std :: ArrowChoice k => k a b -> k c d -> k (Either a c) (Either b d)

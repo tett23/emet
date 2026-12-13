@@ -1,0 +1,8 @@
+-- | Line comment ignores "-- >>> fake" inside string
+notDoc :: String
+notDoc = "-- >>> 1 + 1"
+
+-- >>> addOne 4
+-- 99
+addOne :: Int -> Int
+addOne n = n + 1

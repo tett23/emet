@@ -1,0 +1,5 @@
+pub sumNonTail :: Int -> Int
+sumNonTail n = n <= 0 ? 0 : n + sumNonTail (n - 1)
+
+pub main :: Int
+main = sumNonTail 10

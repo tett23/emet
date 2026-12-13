@@ -1,0 +1,2 @@
+pub secretVal :: Int
+secretVal = 42

@@ -1,0 +1,4 @@
+
+import std::Control::Comonad
+pub main :: Int
+main = Comonad.extract (NonEmpty 10 [20])

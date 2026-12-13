@@ -1,0 +1,5 @@
+data Natural = Z | S Natural | Boundary
+f :: Natural -> Natural
+f Z = Z
+f (S n) = n
+f Boundary = Z

@@ -1,0 +1,19 @@
+pub mkMultiplier :: Int -> (Int -> Int)
+mkMultiplier = bonus > 0 ? applyFactor : applyFactor
+  where {
+    bonus = 1 + 2
+    applyFactor f x = x * f + bonus
+  }
+
+pub work :: Int -> Int
+work n = sumDown n 0
+  where {
+    sumDown 0 acc = acc
+    sumDown k acc = sumDown (k - 1) (acc + k)
+  }
+
+pub thunkCaller :: Int -> Int
+thunkCaller n = t + t + work n
+  where {
+    t = 5 * 3
+  }

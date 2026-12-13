@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 23, end: 26 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 30, end: 33 } } }, span: ByteRange { start: 23, end: 33 } } }, span: ByteRange { start: 18, end: 33 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("unusedParam"), span: ByteRange { start: 36, end: 47 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 50, end: 51 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "deadLocal", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [99] }), span: ByteRange { start: 78, end: 80 } }), where_clauses: [] }), span: ByteRange { start: 66, end: 80 } }], span: ByteRange { start: 54, end: 84 } }] }), span: ByteRange { start: 34, end: 84 } }] })
+format: ok
+import std::List
+
+f :: Int -> Int
+f unusedParam = 1
+  where {
+    deadLocal = 99
+  }

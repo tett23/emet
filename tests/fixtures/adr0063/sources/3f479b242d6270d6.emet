@@ -1,0 +1,3 @@
+{-# LANGUAGE GADTs #-}
+f :: Int -> Int
+f x = x

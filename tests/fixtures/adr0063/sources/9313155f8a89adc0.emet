@@ -1,0 +1,5 @@
+f :: Int -> Int
+f x = x + 1
+
+g :: Int -> Int
+g y = f y + 2

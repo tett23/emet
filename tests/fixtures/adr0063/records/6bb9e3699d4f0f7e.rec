@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("../../outside.emet"), items: Empty, empty: true }, span: ByteRange { start: 0, end: 30 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("/etc/passwd"), items: Empty, empty: true }, span: ByteRange { start: 31, end: 54 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 68, end: 71 } } }, span: ByteRange { start: 56, end: 71 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 79, end: 80 } }), where_clauses: [] }), span: ByteRange { start: 72, end: 80 } }] })
+format: ok
+import "../../outside.emet" ()
+import "/etc/passwd" ()
+
+pub main :: Int
+main = 0

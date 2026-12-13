@@ -1,0 +1,7 @@
+
+import std::Category
+import std::Contravariant
+number :: Int
+number = (-1) + 4
+pub main :: Int
+main = Contravariant.getOp Category.cid number

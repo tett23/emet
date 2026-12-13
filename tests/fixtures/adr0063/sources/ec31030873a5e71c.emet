@@ -1,0 +1,10 @@
+
+import std::ByteString
+import std::Text
+pub main :: ByteString -> Text -> (ByteString, Text, Bool, Bool)
+main bytes text = (ByteString.map (addByte 1) bytes, Text.map change text, bytes < ByteString.singleton 255, text == Text.pack "aé界")
+addByte :: Nat -> Nat -> Nat
+addByte x y = x + y
+change :: Char -> Char
+change 'a' = 'z'
+change c = c

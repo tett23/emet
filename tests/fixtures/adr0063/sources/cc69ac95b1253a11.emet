@@ -1,0 +1,132 @@
+ge10 :: Int -> Bool
+ge10 x = x >= 10
+
+add3 :: Int -> Int
+add3 x = x + 3
+
+add :: Int -> Int -> Int
+add x y = x + y
+
+lt3 :: Int -> Bool
+lt3 x = x < 3
+
+ge3 :: Int -> Bool
+ge3 x = x >= 3
+
+sum3 :: Int -> Int -> Int -> Int
+sum3 a b c = a + b + c
+
+posJust :: Int -> Maybe Int
+posJust x = x > 0 ? Just (x + 1) : Nothing
+
+dupList :: Int -> List Int
+dupList x = [x, x * 10]
+
+toUnitMaybe :: Int -> Maybe Int
+toUnitMaybe x = x > 0 ? Just x : Nothing
+
+toUnitList :: Int -> List Int
+toUnitList x = [x, x + 1]
+
+pub testBasic :: (
+  Int,
+  Int,
+  Int,
+  Rat,
+  (Int, Int),
+  (Int, Int),
+  Rat,
+  List Int,
+  List Int,
+  List Char,
+  List Bool,
+  List Ordering,
+  List Unit,
+  List Int,
+  List Int,
+  List Int,
+  List Int,
+  List Char
+)
+testBasic = (
+  until ge10 add3 1,
+  asTypeOf 42 0,
+  subtract 3 10,
+  subtract (1 / 4) (3 / 4),
+  quotRem (-7) 3,
+  divMod (-7) 3,
+  realToFrac 3,
+  enumFromTo 1 3,
+  enumFromTo 3 1,
+  enumFromTo 'a' 'c',
+  enumFromTo False True,
+  enumFromTo LT GT,
+  enumFromTo () (),
+  enumFromThenTo 0 2 6,
+  enumFromThenTo 5 3 0,
+  enumFromThenTo 5 6 3,
+  enumFromThenTo 5 5 3,
+  enumFromThenTo 'a' 'c' 'e'
+)
+
+pub testLists :: (
+  List Int,
+  List Int,
+  List Int,
+  List Int,
+  (List Int, List Int),
+  (List Int, List Int),
+  (List Int, List Int),
+  Bool,
+  Bool,
+  Maybe String,
+  List (Int, Char, Bool),
+  List Int,
+  (List Int, List Char, List Bool),
+  Maybe Int,
+  Maybe Int
+)
+testLists = (
+  scanl add 0 [1, 2, 3],
+  scanl1 add [1, 2, 3],
+  scanr add 0 [1, 2, 3],
+  scanr1 add [1, 2, 3],
+  splitAt 2 [1, 2, 3, 4],
+  span lt3 [1, 2, 3, 1],
+  break ge3 [1, 2, 3, 1],
+  notElem 5 [1, 2, 3],
+  notElem 2 [1, 2, 3],
+  lookup 2 [(1, "a"), (2, "b"), (2, "c")],
+  zip3 [1, 2] ['a', 'b', 'c'] [True, False],
+  zipWith3 sum3 [1, 2] [10, 20] [100, 200, 300],
+  unzip3 [(1, 'a', True), (2, 'b', False)],
+  minimum [3, 1, 2],
+  maximum [3, 1, 2]
+)
+
+pub testMonadic :: (
+  Maybe (List Int),
+  Maybe (List Int),
+  List (List Int),
+  Maybe (List Int),
+  Maybe (List Int),
+  Either String (List Int),
+  Maybe Unit,
+  Maybe Unit,
+  List Unit,
+  Either String Unit,
+  Either String Unit
+)
+testMonadic = (
+  mapM posJust [1, 2],
+  mapM posJust [1, 0, 2],
+  mapM dupList [1, 2],
+  sequence [Just 1, Just 2],
+  sequence [Just 1, Nothing],
+  sequence [Right 1, Left "err", Right 2],
+  mapM_ toUnitMaybe [1, 2],
+  mapM_ toUnitMaybe [1, 0],
+  mapM_ toUnitList [1, 2],
+  sequence_ [Right 1, Right 2],
+  sequence_ [Right 1, Left "boom"]
+)

@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 5, end: 8 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 5, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 18, end: 19 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 22, end: 23 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 26, end: 27 } } }, span: ByteRange { start: 22, end: 27 } }), where_clauses: [] }), span: ByteRange { start: 16, end: 27 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 51, end: 52 } }, Spanned { node: Nat(BigNat { limbs: [9] }), span: ByteRange { start: 53, end: 54 } }), span: ByteRange { start: 51, end: 54 } }), where_clauses: [] }), span: ByteRange { start: 28, end: 56 } }] })
+format: ok
+f :: Int -> Int
+f x = x + 1
+__emet_repl_expr__ = (
+    f 9
+)

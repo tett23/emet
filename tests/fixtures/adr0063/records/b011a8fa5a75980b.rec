@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Tuple([Spanned { node: Con("Int"), span: ByteRange { start: 9, end: 12 } }, Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } }]), span: ByteRange { start: 8, end: 18 } } }, span: ByteRange { start: 0, end: 18 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: App(Spanned { node: Var("divMod"), span: ByteRange { start: 26, end: 32 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 33, end: 34 } }), span: ByteRange { start: 26, end: 34 } }, Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 35, end: 36 } }), span: ByteRange { start: 26, end: 36 } }), where_clauses: [] }), span: ByteRange { start: 19, end: 36 } }] })
+format: ok
+main :: (Int, Int)
+main = divMod 1 0

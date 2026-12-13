@@ -1,0 +1,16 @@
+
+import std::Data::Profunctor
+import std::Data::Functor::Contravariant
+
+effect Tick {
+  tick :: Int -> Int
+}
+tickOnce :: Int -> <Tick> Int
+tickOnce n = perform tick n
+identity :: Int -> Int
+identity n = n
+nonzero :: Int -> Bool
+nonzero n = n /= 0
+
+main :: Unit -> <Tick> (Int -> Int)
+main () = Profunctor.dimap identity tickOnce identity

@@ -1,0 +1,6 @@
+
+import std::Category
+applyIdentity :: (Int -> Int) -> Int
+applyIdentity f = f ((-1) + 4)
+pub main :: Int
+main = applyIdentity Category.cid

@@ -1,0 +1,4 @@
+import std::Map
+
+idInt :: Int -> Int
+idInt x = x

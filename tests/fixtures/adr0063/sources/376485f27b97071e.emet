@@ -1,0 +1,6 @@
+import helper
+inc :: Int -> Int
+inc x = x + 1
+__emet_repl_expr__ = (
+inc 5
+)

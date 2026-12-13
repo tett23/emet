@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Module, empty: false }, span: ByteRange { start: 23, end: 45 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Empty, empty: true }, span: ByteRange { start: 46, end: 71 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Empty, empty: true }, span: ByteRange { start: 72, end: 92 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 106, end: 109 } } }, span: ByteRange { start: 94, end: 109 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("addOne"), span: ByteRange { start: 117, end: 123 } }, Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 124, end: 126 } }), span: ByteRange { start: 117, end: 126 } }), where_clauses: [] }), span: ByteRange { start: 110, end: 126 } }] })
+format: ok
+import package::helper
+import package::helper
+import package::helper ()
+import package::a ()
+
+pub main :: Int
+main = addOne 10

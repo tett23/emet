@@ -1,0 +1,5 @@
+posOnly :: Int -> Int
+posOnly x = assume (x > 0) in x
+
+main :: Int
+main = posOnly (-1)

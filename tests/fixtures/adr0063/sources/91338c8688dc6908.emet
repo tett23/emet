@@ -1,0 +1,2 @@
+pub f :: Bool -> <Time> Int
+f b = b ? perform Time.unixSecs () : 0

@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 23, end: 24 } }, Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 25, end: 27 } }), span: ByteRange { start: 23, end: 27 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 44, end: 45 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 48, end: 49 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 52, end: 53 } } }, span: ByteRange { start: 48, end: 53 } }), where_clauses: [] }), span: ByteRange { start: 42, end: 53 } }], span: ByteRange { start: 30, end: 57 } }] }), span: ByteRange { start: 16, end: 57 } }] })
+format: ok
+pub main :: Int
+main = f 10
+  where {
+    f x = x + 1
+  }

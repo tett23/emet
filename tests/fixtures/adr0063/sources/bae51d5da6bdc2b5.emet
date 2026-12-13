@@ -1,0 +1,4 @@
+import package::secret::{hidden}
+
+main :: Int
+main = hidden 1

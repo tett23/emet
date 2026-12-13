@@ -1,0 +1,1 @@
+_std :: Gen a -> Gen b -> Gen (a, b)

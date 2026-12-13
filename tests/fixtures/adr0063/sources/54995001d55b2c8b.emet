@@ -1,0 +1,2 @@
+main :: (Int, Int)
+main = quotRem 1 0

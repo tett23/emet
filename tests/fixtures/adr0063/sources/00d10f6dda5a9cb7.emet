@@ -1,0 +1,7 @@
+import package::a ()
+import package::helper ()
+import package::helper
+import package::helper
+
+pub main :: Int
+main = addOne 10

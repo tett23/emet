@@ -1,0 +1,10 @@
+isEven :: Int -> Bool
+isEven 0 = True
+isEven n = isOdd (n - 1)
+
+isOdd :: Int -> Bool
+isOdd 0 = False
+isOdd n = isEven (n - 1)
+
+main :: Bool
+main = isEven 12000

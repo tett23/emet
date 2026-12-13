@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 7, end: 10 } } }, span: ByteRange { start: 0, end: 10 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad", is_lazy: false, params: [], body: Simple(Spanned { node: String("wrong"), span: ByteRange { start: 17, end: 24 } }), where_clauses: [] }), span: ByteRange { start: 11, end: 24 } }] })
+format: ok
+bad :: Int
+bad = "wrong"

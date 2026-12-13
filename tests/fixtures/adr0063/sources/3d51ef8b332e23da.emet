@@ -1,0 +1,16 @@
+import std::List
+
+data Tree a = Leaf a | Node (Tree a) (Tree a)
+
+sumTree :: Tree Int -> Int
+sumTree (Leaf x) = x
+sumTree (Node l r) = sumTree l + sumTree r
+
+pub greet :: String -> String
+greet name = "😀" ++ name
+
+pub main :: Int
+main = sumTree (Node (Leaf 19) (Leaf 23)) + List.foldl add 0 [1, 2, 3]
+  where {
+    add a b = a + b
+  }

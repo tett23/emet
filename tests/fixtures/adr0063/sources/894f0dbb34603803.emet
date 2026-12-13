@@ -1,0 +1,45 @@
+import std::List
+
+data Box10 = Box10 Int Int Int Int Int Int Int Int Int Int
+data Rec = Rec { helper :: Int }
+
+effect Eff {
+  ping :: Int -> Int
+}
+
+helper :: Int -> Int
+helper x = x + 1000
+
+shadowAll :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+shadowAll helper show eq a b c d e f g =
+  helper + show + eq + a + b + c + d + e + f + g
+
+shadowCase :: Box10 -> Int
+shadowCase box = case box of {
+  Box10 helper show a b c d e f g h -> helper + show + a + b + c + d + e + f + g + h
+}
+
+shadowWhere :: Int -> Int
+shadowWhere x = helper x + inner
+  where {
+    helper :: Int -> Int
+    helper n = n * 2
+    inner = helper 3
+  }
+
+shadowHandle :: Int -> Int
+shadowHandle x = handle (perform Eff.ping x) with {
+  Eff.ping helper -> resume (helper + 10)
+}
+
+recShadow :: Rec -> Int
+recShadow r = r.helper + helper 1
+
+pub main :: Int
+main =
+  shadowAll 1 2 3 4 5 6 7 8 9 10
+    + shadowCase (Box10 1 2 3 4 5 6 7 8 9 10)
+    + shadowWhere 4
+    + shadowHandle 5
+    + recShadow (Rec { helper = 7 })
+    + List.length [1, 2, 3]

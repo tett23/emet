@@ -1,0 +1,9 @@
+
+pub main :: Int
+main = x
+  where {
+    x :: Int
+    y :: Int
+    x = y
+    y = x
+  }

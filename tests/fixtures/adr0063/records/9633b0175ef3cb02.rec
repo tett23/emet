@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Control", "Comonad"]), items: Module, empty: false }, span: ByteRange { start: 1, end: 29 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Data", "Functor", "Identity"]), items: Module, empty: false }, span: ByteRange { start: 30, end: 65 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 78, end: 81 } } }, span: ByteRange { start: 66, end: 81 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Comonad", "extract"]), span: ByteRange { start: 89, end: 104 } }, Spanned { node: App(Spanned { node: Con("Identity"), span: ByteRange { start: 106, end: 114 } }, Spanned { node: Nat(BigNat { limbs: [4] }), span: ByteRange { start: 115, end: 116 } }), span: ByteRange { start: 106, end: 116 } }), span: ByteRange { start: 89, end: 116 } }), where_clauses: [] }), span: ByteRange { start: 82, end: 117 } }] })
+format: ok
+import std::Control::Comonad
+import std::Data::Functor::Identity
+pub main :: Int
+main = Comonad.extract (Identity 4)

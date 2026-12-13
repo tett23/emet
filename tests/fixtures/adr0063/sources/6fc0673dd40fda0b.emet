@@ -1,0 +1,10 @@
+import std::Test::Spec
+import std::Test::Golden
+
+writeActual :: Unit -> <Fail, Rand, Trace, File, Dir, Path> Unit
+writeActual () = perform File.write "/tmp/claude-501/emet-adr0009-a1_compat-32212-0/ok.out" "ok\n"
+
+tests :: TestTree
+tests = describe "host_ok" [
+  goldenVsFile "golden_file" "/tmp/claude-501/emet-adr0009-a1_compat-32212-0/ok.golden" "/tmp/claude-501/emet-adr0009-a1_compat-32212-0/ok.out" writeActual
+]

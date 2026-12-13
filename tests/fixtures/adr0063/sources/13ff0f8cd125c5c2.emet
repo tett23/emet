@@ -1,0 +1,3 @@
+import std::Control::Arrow
+main :: (Int, Int) -> (Int, Int)
+main = Arrow.firstA id

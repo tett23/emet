@@ -1,0 +1,5 @@
+-- 日本語モジュールコメント αβγ
+import std::List
+
+pub(in package::parent) renderItem :: std::List String -> Foo::Bar
+renderItem xs = Foo::bar :sym :"日本語シンボル" "文字列αβ" 'あ'  -- 行末コメント λ

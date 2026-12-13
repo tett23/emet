@@ -1,0 +1,4 @@
+import package::helper::{addOne}
+
+pub main :: Int
+main = addOne 41

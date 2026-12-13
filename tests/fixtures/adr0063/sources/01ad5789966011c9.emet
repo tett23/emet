@@ -1,0 +1,12 @@
+effect State s {
+  get :: Unit -> s
+}
+
+outsideResume :: Int -> Int
+outsideResume x = resume x
+
+inReturnResume :: Int
+inReturnResume = handle (perform get ()) with {
+  return x -> resume x
+  get () -> resume 0
+}

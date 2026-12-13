@@ -1,0 +1,8 @@
+import M ()
+import "a.emet" ()
+import pkg::sub (
+    -- preserve comment
+)
+
+main :: Int
+main = 1

@@ -1,0 +1,3 @@
+import std::Clock
+pub nowPlus :: Int -> <Clock> Int
+nowPlus x = Clock.now () + x

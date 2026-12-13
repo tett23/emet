@@ -1,0 +1,1 @@
+_std :: Monoid a => List a -> a

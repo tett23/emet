@@ -1,0 +1,2 @@
+spoof :: String
+spoof = handle (perform File.read "a") with { return x -> x; File.read _ -> resume "fake" }

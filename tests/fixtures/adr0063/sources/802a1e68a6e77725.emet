@@ -1,0 +1,18 @@
+effect Abort {
+  abort :: String -> a
+}
+
+safeCalc :: Int -> <Abort> Int
+safeCalc x = x == 0 ? perform abort "zero" : x * 5
+
+runAbortZero :: Int
+runAbortZero = handle (1 + safeCalc 0) with {
+  return x -> x
+  abort _ -> -1
+}
+
+runAbortOk :: Int
+runAbortOk = handle (1 + safeCalc 5) with {
+  return x -> x
+  abort _ -> -1
+}

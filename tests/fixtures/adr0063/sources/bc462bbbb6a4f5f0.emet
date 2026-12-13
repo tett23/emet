@@ -1,0 +1,17 @@
+isEven :: Int -> Bool
+isEven 0 = True
+isEven n = isOdd (n - 1)
+
+isOdd :: Int -> Bool
+isOdd 0 = False
+isOdd n = isEven (n - 1)
+
+sumAcc :: Int -> Int -> Int
+sumAcc n acc = n == 0 ? acc : sumAcc (n - 1) (acc + step)
+  where {
+    step = 1
+  }
+
+nonTail :: Int -> Int
+nonTail 0 = 0
+nonTail n = 1 + nonTail (n - 1)

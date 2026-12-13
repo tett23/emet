@@ -1,0 +1,17 @@
+import package::a
+import package::a
+import package::a
+import package::b ()
+import package::b ()
+import package::b ()
+import "rel.emet" ()
+import "rel.emet" ()
+import package::c
+import "c.emet" ()
+import package::d ()
+import package::d::{fd}
+import package::e::*
+import package::e ()
+
+pub main :: Int
+main = fa + fd + fe

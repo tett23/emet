@@ -1,0 +1,4 @@
+class Eq a where { eq :: a -> a -> Bool }
+instance Eq Int where { eq a b = a == b }
+effect State { get :: Int }
+eval x = case x of { 0 -> 0; n | n > 0 -> 1 | otherwise -> -1 }

@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["CustomHost"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 34, end: 37 } } }, span: ByteRange { start: 22, end: 37 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: App(Spanned { node: Qualified(["CustomHost", "hostPing"]), span: ByteRange { start: 45, end: 64 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 65, end: 66 } }), span: ByteRange { start: 45, end: 66 } }, rhs: Spanned { node: App(Spanned { node: Var("hostPing"), span: ByteRange { start: 69, end: 77 } }, Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 78, end: 79 } }), span: ByteRange { start: 69, end: 79 } } }, span: ByteRange { start: 45, end: 79 } }), where_clauses: [] }), span: ByteRange { start: 38, end: 79 } }] })
+format: ok
+import CustomHost ()
+
+pub main :: Int
+main = CustomHost.hostPing 1 + hostPing 2

@@ -1,0 +1,3 @@
+import package::b
+pub fa :: Int
+fa = 1

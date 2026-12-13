@@ -1,0 +1,5 @@
+h :: String -> Int -> <File> String
+h p _ = perform File.read p
+
+k :: Int -> <> Int -> Int
+k x y = x + y

@@ -1,0 +1,54 @@
+import std::Test
+import std::Test::Assert
+import std::Test::Spec
+import std::Test::Prop
+import std::Test::Prop::Exhaustive
+import std::Test::Golden
+
+-- | Adds two integers.
+-- >>> addTwo 2 3
+-- 5
+-- >>> :{
+-- addTwo 10
+--   20
+-- :}
+-- 30
+addTwo :: Int -> Int -> Int
+addTwo x y = x + y
+
+checkAssert :: Unit -> <Fail> Unit
+checkAssert () = assertEqual "addTwo" (addTwo 2 3) 5
+
+checkWithBase :: Int -> Unit -> <Fail, Rand, Trace> Unit
+checkWithBase base () = shouldBe (addTwo base 1) (base + 1)
+
+makeSetup :: Unit -> <Fail, Rand, Trace> Int
+makeSetup () = 10
+
+beforeTree :: Int -> TestTree
+beforeTree base = it "before_hook" (checkWithBase base)
+
+wrapAround :: (Int -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit
+wrapAround body = body 20
+
+aroundBody :: Int -> <Fail, Rand, Trace> Unit
+aroundBody base = shouldBe (addTwo base 1) (base + 1)
+
+checkPropAdd :: Int -> <Fail, Rand, Trace> Unit
+checkPropAdd n = shouldBe (addTwo n 0) n
+
+checkExhBool :: Bool -> <Fail, Rand, Trace> Unit
+checkExhBool b = assertBool "double neg" (not (not b) == b)
+
+checkGoldenFile :: Unit -> <Fail, Rand, Trace, File, Dir, Path> Unit
+checkGoldenFile () = perform File.write "/tmp/claude-501/emet_adr0008_a1_unified_32201_1797192854222590000/greet.actual" "hello emet\n"
+
+tests :: TestTree
+tests = describe "all" [
+  it "assert" checkAssert,
+  before makeSetup beforeTree,
+  around wrapAround aroundBody,
+  prop "prop_id" (int (linear (-10) 10)) checkPropAdd,
+  exhaustive "exh_bool" tiersBool checkExhBool,
+  goldenVsFile "golden_greet" "/tmp/claude-501/emet_adr0008_a1_unified_32201_1797192854222590000/greet.golden" "/tmp/claude-501/emet_adr0008_a1_unified_32201_1797192854222590000/greet.actual" checkGoldenFile
+]

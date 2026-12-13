@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "g", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 22, end: 25 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("State"), span: ByteRange { start: 30, end: 35 } }, Spanned { node: Con("Console"), span: ByteRange { start: 37, end: 44 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("Int"), span: ByteRange { start: 46, end: 49 } } }, span: ByteRange { start: 22, end: 49 } } }, span: ByteRange { start: 13, end: 49 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "g", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 52, end: 53 } }], body: Simple(Spanned { node: Case { scrutinee: Spanned { node: Var("x"), span: ByteRange { start: 61, end: 62 } }, branches: [Spanned { node: CaseBranch { pat: Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 68, end: 69 } }, body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 73, end: 74 } }) }, span: ByteRange { start: 68, end: 74 } }, Spanned { node: CaseBranch { pat: Spanned { node: Wildcard, span: ByteRange { start: 75, end: 76 } }, body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 80, end: 81 } }, rhs: Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 84, end: 85 } } }, span: ByteRange { start: 80, end: 85 } }) }, span: ByteRange { start: 75, end: 85 } }] }, span: ByteRange { start: 56, end: 87 } }), where_clauses: [] }), span: ByteRange { start: 50, end: 87 } }] })
+format: ok
+-- comment
+
+pub g :: Int -> <Console, State> Int
+g x = case x of {
+  0 -> 1
+  _ -> x + 2
+}

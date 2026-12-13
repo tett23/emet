@@ -1,0 +1,1 @@
+_std :: Enum a => Int -> a

@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Pub, name: "Tag", params: [], ctors: [Spanned { node: DataCtor { name: "Tag", kind: Positional([]) }, span: ByteRange { start: 15, end: 18 } }], deriving: [] }, span: ByteRange { start: 0, end: 18 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "secretHelper", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 36, end: 39 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 43, end: 46 } } }, span: ByteRange { start: 36, end: 46 } } }, span: ByteRange { start: 20, end: 46 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "secretHelper", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 60, end: 61 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 64, end: 65 } }), where_clauses: [] }), span: ByteRange { start: 47, end: 65 } }] })
+format: ok
+pub data Tag = Tag
+
+secretHelper :: Int -> Int
+secretHelper x = x

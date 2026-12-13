@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Control", "Arrow"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 26 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Data", "Functor", "Identity"]), items: Module, empty: false }, span: ByteRange { start: 27, end: 62 } }] })
+format: ok
+import std::Control::Arrow
+import std::Data::Functor::Identity

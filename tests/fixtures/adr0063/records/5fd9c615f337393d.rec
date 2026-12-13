@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("doubleIt"), span: ByteRange { start: 26, end: 34 } }, Spanned { node: Nat(BigNat { limbs: [6] }), span: ByteRange { start: 35, end: 36 } }), span: ByteRange { start: 26, end: 36 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 38 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    doubleIt 6
+)

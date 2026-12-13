@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: App(Spanned { node: Var("addTwo"), span: ByteRange { start: 26, end: 32 } }, Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 33, end: 35 } }), span: ByteRange { start: 26, end: 35 } }, Spanned { node: Nat(BigNat { limbs: [20] }), span: ByteRange { start: 38, end: 40 } }), span: ByteRange { start: 26, end: 40 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 42 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    addTwo 10
+    20
+)

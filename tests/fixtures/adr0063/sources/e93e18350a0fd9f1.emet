@@ -1,0 +1,5 @@
+f :: Int -> Int
+f n = a
+  where {
+    a = n + 1
+  }

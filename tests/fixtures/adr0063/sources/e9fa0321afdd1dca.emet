@@ -1,0 +1,13 @@
+import package::cls
+import package::ty::{secretHelper}
+import std::Map
+
+instance MyShow Tag where {
+  myShow Tag = "Tag"
+}
+
+bad :: Int -> Int
+bad unused = secretHelper 1
+
+main :: String
+main = "ok"

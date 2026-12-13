@@ -1,0 +1,4 @@
+data Natural = Z | S Bool
+f :: Natural -> Natural
+f Z = Z
+f (S flag) = S flag

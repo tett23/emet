@@ -1,0 +1,3 @@
+import super::oops
+import crate::foo
+import undeclared_pkg::bar

@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Alternative"]), items: Module, empty: false }, span: ByteRange { start: 1, end: 24 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: App(Spanned { node: Con("List"), span: ByteRange { start: 37, end: 41 } }, Spanned { node: Unit, span: ByteRange { start: 42, end: 46 } }), span: ByteRange { start: 37, end: 46 } } }, span: ByteRange { start: 25, end: 46 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Alternative", "guard"]), span: ByteRange { start: 54, end: 71 } }, Spanned { node: Con("True"), span: ByteRange { start: 72, end: 76 } }), span: ByteRange { start: 54, end: 76 } }), where_clauses: [] }), span: ByteRange { start: 47, end: 76 } }] })
+format: ok
+import std::Alternative
+pub main :: List Unit
+main = Alternative.guard True

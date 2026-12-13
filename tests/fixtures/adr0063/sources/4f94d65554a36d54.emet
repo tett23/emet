@@ -1,0 +1,8 @@
+
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Int, Maybe Int)
+main = (Arrow.arr inc number, Arrow.runKleisli (Arrow.arr inc) number)

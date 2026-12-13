@@ -1,0 +1,14 @@
+class Eq a where {
+  eq :: a -> a -> Bool
+}
+
+class Eq a => Ord a where {
+  lt :: a -> a -> Bool
+}
+
+data Tag = A | B
+
+instance Ord Tag where {
+  lt A B = True
+  lt _ _ = False
+}

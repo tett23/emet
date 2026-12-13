@@ -1,0 +1,4 @@
+import golem::types::{Inline, mkGolemText, mkGolemStrong}
+
+pub buildGolemInline :: String -> Inline
+buildGolemInline s = mkGolemStrong [mkGolemText s]

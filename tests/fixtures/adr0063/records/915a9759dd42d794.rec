@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: PubIn(["package", "parent"]), name: "scoped_fn", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 37, end: 40 } } }, span: ByteRange { start: 0, end: 40 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "scoped_fn", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 53, end: 54 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 54 } }] })
+format: ok
+pub(in package::parent) scoped_fn :: Int
+scoped_fn = 2

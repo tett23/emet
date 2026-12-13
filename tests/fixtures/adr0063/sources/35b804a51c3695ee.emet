@@ -1,0 +1,3 @@
+pub data Boxed = One Int | Two Bool
+
+pub data Rec = MkRec { pub x :: Int, pub y :: Bool }

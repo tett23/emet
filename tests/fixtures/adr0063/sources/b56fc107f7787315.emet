@@ -1,0 +1,7 @@
+import package::mid::{compute, makeAdder}
+
+pub main :: Int -> ((String, Int), Int)
+main n = (compute n, f n)
+  where {
+    f = makeAdder 7
+  }

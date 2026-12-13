@@ -1,0 +1,4 @@
+
+import std::Control::Category
+pub main :: Int
+main = Category.cid 42

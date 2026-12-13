@@ -1,0 +1,15 @@
+import package::types::*
+
+pub evalBoxed :: Boxed -> Int
+evalBoxed b = case b of {
+  One n -> n
+  Two flag -> flag ? 1 : 0
+}
+
+pub evalRec :: Rec -> Int
+evalRec r = case r of {
+  MkRec { x = v } -> v
+}
+
+pub main :: Int
+main = evalBoxed (One 41) + evalBoxed (Two True) + evalRec (MkRec { x = 10, y = False })

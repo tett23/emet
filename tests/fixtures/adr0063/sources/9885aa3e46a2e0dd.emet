@@ -1,0 +1,2 @@
+bad :: Int Bool -> Int
+bad x = 0

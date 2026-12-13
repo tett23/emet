@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("src/rel.emet"), items: Module, empty: false }, span: ByteRange { start: 26, end: 47 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("inc"), span: ByteRange { start: 71, end: 74 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 75, end: 76 } }), span: ByteRange { start: 71, end: 76 } }), where_clauses: [] }), span: ByteRange { start: 48, end: 78 } }] })
+format: ok
+import package::helper ()
+import "src/rel.emet"
+__emet_repl_expr__ = (
+    inc 1
+)

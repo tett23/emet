@@ -1,0 +1,2 @@
+pub golemVersion :: Int
+golemVersion = 1

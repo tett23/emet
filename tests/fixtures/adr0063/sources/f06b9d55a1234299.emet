@@ -1,0 +1,9 @@
+effect Emit {
+  emitVal :: Int -> Int
+}
+
+pub run :: Int -> Int
+run n = handle (perform emitVal n + 2) with {
+  return x -> x
+  emitVal v -> resume (v * 3)
+}

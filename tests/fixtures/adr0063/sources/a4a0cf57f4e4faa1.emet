@@ -1,0 +1,2 @@
+pos :: Int -> Int
+pos x = assume (x > 0) in x

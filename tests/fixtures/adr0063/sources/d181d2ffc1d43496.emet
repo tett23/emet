@@ -1,0 +1,2 @@
+pub greet :: Int
+greet = 42

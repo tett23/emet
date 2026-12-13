@@ -1,0 +1,22 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [Annotation { name: "ann_imp", args: [], span: ByteRange { start: 0, end: 8 } }], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: Data { annotations: [Annotation { name: "ann_data", args: [], span: ByteRange { start: 26, end: 35 } }], vis: Private, name: "Box", params: [TypeParam { name: "a", kind: None }], ctors: [Spanned { node: DataCtor { name: "Box", kind: Positional([Spanned { node: Var("a"), span: ByteRange { start: 53, end: 54 } }]) }, span: ByteRange { start: 49, end: 54 } }], deriving: [] }, span: ByteRange { start: 26, end: 54 } }, Spanned { node: TypeAlias { annotations: [Annotation { name: "ann_type", args: [], span: ByteRange { start: 55, end: 64 } }], vis: Private, name: "Alias", params: [], ty: Spanned { node: Con("Int"), span: ByteRange { start: 78, end: 81 } } }, span: ByteRange { start: 55, end: 81 } }, Spanned { node: Class { annotations: [Annotation { name: "ann_class", args: [], span: ByteRange { start: 82, end: 92 } }], vis: Private, supers: [], name: "C", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "m", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 118, end: 119 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 123, end: 126 } } }, span: ByteRange { start: 118, end: 126 } } }, span: ByteRange { start: 113, end: 126 } }], defaults: [] }, span: ByteRange { start: 82, end: 128 } }, Spanned { node: Effect { annotations: [Annotation { name: "ann_eff", args: [], span: ByteRange { start: 129, end: 137 } }], vis: Private, name: "E", params: [], ops: [Spanned { node: EffectOpSig { name: "op", ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 157, end: 161 } }, effect: None, ret: Spanned { node: Unit, span: ByteRange { start: 165, end: 169 } } }, span: ByteRange { start: 157, end: 169 } } }, span: ByteRange { start: 151, end: 169 } }] }, span: ByteRange { start: 129, end: 171 } }, Spanned { node: Instance { annotations: [Annotation { name: "ann_inst", args: [], span: ByteRange { start: 172, end: 181 } }], constraints: [], class_name: "C", args: [Spanned { node: Con("Int"), span: ByteRange { start: 193, end: 196 } }], methods: [Spanned { node: FunEq { annotations: [], name: "m", is_lazy: false, params: [Spanned { node: Wildcard, span: ByteRange { start: 209, end: 210 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 213, end: 214 } }), where_clauses: [] }, span: ByteRange { start: 207, end: 214 } }] }, span: ByteRange { start: 172, end: 216 } }, Spanned { node: Default { annotations: [Annotation { name: "ann_def", args: [], span: ByteRange { start: 217, end: 225 } }], types: [Spanned { node: Con("Int"), span: ByteRange { start: 235, end: 238 } }] }, span: ByteRange { start: 217, end: 239 } }] })
+format: ok
+@ann_imp
+import std::List
+@ann_data
+data Box a = Box a
+@ann_type
+type Alias = Int
+@ann_class
+class C a where {
+  m :: a -> Int
+}
+@ann_eff
+effect E {
+  op :: Unit -> Unit
+}
+@ann_inst
+instance C Int where {
+  m _ = 0
+}
+@ann_def
+default (Int)

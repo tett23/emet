@@ -1,0 +1,1 @@
+_std :: Functor f => (a -> <|e> b) -> f a -> <|e> f b

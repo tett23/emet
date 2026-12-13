@@ -1,0 +1,22 @@
+data Expr a where {
+  LitInt :: Int -> Expr Int
+  LitBool :: Bool -> Expr Bool
+}
+
+eval :: Expr a -> a
+eval (LitInt n) = n + 1
+eval (LitBool b) = b
+
+evalBool :: Expr Bool -> Bool
+evalBool (LitBool b) = b
+
+evalBoolCase :: Expr Bool -> Bool
+evalBoolCase e = case e of {
+  LitBool b -> b
+}
+
+mainInt :: Int
+mainInt = eval (LitInt 41)
+
+mainBool :: Bool
+mainBool = evalBool (LitBool True)

@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "doubleIt", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 61, end: 64 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 68, end: 71 } } }, span: ByteRange { start: 61, end: 71 } } }, span: ByteRange { start: 49, end: 71 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "doubleIt", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 81, end: 82 } }], body: Simple(Spanned { node: BinOp { op: Mul, lhs: Spanned { node: Var("x"), span: ByteRange { start: 85, end: 86 } }, rhs: Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 89, end: 90 } } }, span: ByteRange { start: 85, end: 90 } }), where_clauses: [] }), span: ByteRange { start: 72, end: 90 } }] })
+format: ok
+-- | Doubles an integer.
+-- >>> doubleIt 6
+-- 12
+doubleIt :: Int -> Int
+doubleIt x = x * 2

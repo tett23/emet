@@ -1,0 +1,7 @@
+data Hidden = Hidden Int
+
+pub leak :: Hidden -> Int
+leak x = 0
+
+pub(in package::b) wrong_ancestor :: Int
+wrong_ancestor = 2

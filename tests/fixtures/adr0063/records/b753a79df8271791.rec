@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "secret", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 10, end: 13 } } }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "secret", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [99] }), span: ByteRange { start: 23, end: 25 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 25 } }, Spanned { node: TypeSig { annotations: [], vis: PubPackage, name: "pkg_helper", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 54, end: 57 } } }, span: ByteRange { start: 27, end: 57 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "pkg_helper", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [7] }), span: ByteRange { start: 71, end: 72 } }), where_clauses: [] }), span: ByteRange { start: 58, end: 72 } }, Spanned { node: Data { annotations: [], vis: Pub, name: "Book", params: [], ctors: [Spanned { node: DataCtor { name: "Book", kind: Record([Spanned { node: RecordField { vis: Pub, name: "title", ty: Spanned { node: Con("String"), span: ByteRange { start: 110, end: 116 } } }, span: ByteRange { start: 97, end: 116 } }, Spanned { node: RecordField { vis: Private, name: "pages", ty: Spanned { node: Con("Int"), span: ByteRange { start: 127, end: 130 } } }, span: ByteRange { start: 118, end: 130 } }]) }, span: ByteRange { start: 90, end: 132 } }], deriving: [] }, span: ByteRange { start: 74, end: 132 } }] })
+format: ok
+secret :: Int
+secret = 99
+
+pub(package) pkg_helper :: Int
+pkg_helper = 7
+
+pub data Book = Book { pub title :: String, pages :: Int }

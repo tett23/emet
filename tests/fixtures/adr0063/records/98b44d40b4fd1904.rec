@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 23, end: 24 } }, rhs: Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 27, end: 28 } } }, span: ByteRange { start: 23, end: 28 } }), where_clauses: [] }), span: ByteRange { start: 16, end: 28 } }] })
+format: ok
+pub main :: Int
+main = 1 + 2

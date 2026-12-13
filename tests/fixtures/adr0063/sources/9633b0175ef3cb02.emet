@@ -1,0 +1,5 @@
+
+import std::Control::Comonad
+import std::Data::Functor::Identity
+pub main :: Int
+main = Comonad.extract (Identity 4)

@@ -1,0 +1,8 @@
+pub data Inline = Text String | Strong String | Em Int
+
+pub renderInline :: Inline -> String
+renderInline i = case i of {
+  Text s -> s
+  Strong s -> s
+  Em _ -> "em"
+}

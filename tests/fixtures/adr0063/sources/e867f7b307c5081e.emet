@@ -1,0 +1,2 @@
+pub main :: Int
+main = 42

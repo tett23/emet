@@ -1,0 +1,2 @@
+pub qualInc :: Int -> Int
+qualInc x = x + 1

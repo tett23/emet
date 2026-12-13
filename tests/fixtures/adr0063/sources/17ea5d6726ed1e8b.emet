@@ -1,0 +1,5 @@
+import ui::*
+import "./leaf.emet"
+
+pub formatPair :: Inline -> Int -> String
+formatPair x n = renderInline x ++ leafLabel n

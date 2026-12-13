@@ -1,0 +1,4 @@
+pub data Boxed = Box Int
+
+pub mkBox :: Int -> Boxed
+mkBox n = Box n

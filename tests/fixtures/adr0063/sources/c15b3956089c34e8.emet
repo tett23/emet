@@ -1,0 +1,1 @@
+_std :: Alternative f => f a -> f a -> f a

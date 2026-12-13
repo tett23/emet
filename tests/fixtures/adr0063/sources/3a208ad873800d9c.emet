@@ -1,0 +1,4 @@
+
+import std::Control::Applicative
+pub main :: Maybe Unit
+main = Applicative.guard False

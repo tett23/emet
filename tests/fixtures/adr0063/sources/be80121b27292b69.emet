@@ -1,0 +1,26 @@
+data Color = Red | Blue
+
+class Tag a where {
+  tagOf :: a -> Int
+}
+
+instance Eq Color where {
+  eq Red Red = True
+  eq Blue Blue = True
+  eq _ _ = False
+}
+
+instance Tag Color where {
+  tagOf Red = 1
+  tagOf Blue = 2
+}
+
+effect LocalEff {
+  ping :: Unit -> Int
+}
+
+id :: Color -> Int
+id c = tagOf c
+
+pub check1 :: Bool
+check1 = eq Red Red && id Blue == 2

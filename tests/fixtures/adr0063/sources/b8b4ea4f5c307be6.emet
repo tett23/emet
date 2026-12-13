@@ -1,0 +1,6 @@
+import golem::types::{Inline}
+import package::helper::{buildGolemInline}
+import host::pdf::{makeDoc, renderDoc}
+
+pub renderGolem :: <GolemDoc> (Inline, String)
+renderGolem = (buildGolemInline "hello", renderDoc (makeDoc ()) "ok")

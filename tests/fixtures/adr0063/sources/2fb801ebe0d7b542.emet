@@ -1,0 +1,23 @@
+import std::List
+import std::String
+
+step :: Int -> Int -> Int
+step a b = a + b
+
+idChar :: Char -> Char
+idChar c = c
+
+pub main :: (Maybe Int, Int, Bool, List Int, String, String, String, String, String, String, Maybe Nat)
+main = (
+  List.at 0 [1],
+  List.foldl step 0 [1],
+  List.isEmpty [],
+  List.range 1 2,
+  String.fromChar 'a',
+  String.fromInt 1,
+  String.fromNat 1,
+  String.fromRat (1 / 2),
+  String.join "," ["a"],
+  String.map idChar "a",
+  String.toNat "1"
+)

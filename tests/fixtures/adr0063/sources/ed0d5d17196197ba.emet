@@ -1,0 +1,14 @@
+import "./rel_helper.emet"
+import package::named_mod::{mulThree}
+import package::glob_mod::*
+import package::qual_mod
+import package::iface::*
+import std::String::*
+import golem::env::*
+import dep::*
+
+pub compute :: Int -> (String, Int)
+compute n = (trim "  ok  ", depScale (hostBonus (qual_mod::qualInc (globDouble (mulThree (relAdd n)))) + hostZero) + score (Item 2) + score Fallback + score DefaultItem)
+
+pub makeAdder :: Int -> Int -> Int
+makeAdder k x = relAdd (k + x)

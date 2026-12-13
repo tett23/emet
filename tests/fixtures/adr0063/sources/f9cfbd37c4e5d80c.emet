@@ -1,0 +1,5 @@
+my_helper :: Unit -> Int
+my_helper () = 42
+__emet_repl_expr__ = (
+my_helper()
+)

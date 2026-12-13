@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: FieldAccess { target: Spanned { node: Var("helper"), span: ByteRange { start: 26, end: 32 } }, field: "offsetDouble" }, span: ByteRange { start: 26, end: 45 } }, Spanned { node: Nat(BigNat { limbs: [5] }), span: ByteRange { start: 46, end: 47 } }), span: ByteRange { start: 26, end: 47 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 49 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    helper.offsetDouble 5
+)

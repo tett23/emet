@@ -1,0 +1,7 @@
+pub data Pair = Pair { pub fstVal :: Int, pub sndVal :: Int }
+
+pub(package) sumPair :: Pair -> Int
+sumPair p = p.fstVal + p.sndVal
+
+unusedInMath :: Int -> Int
+unusedInMath x = x

@@ -1,0 +1,5 @@
+pub api_fn :: Int
+api_fn = 10
+
+pub(package) internal_pkg_fn :: Int
+internal_pkg_fn = 20

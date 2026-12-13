@@ -1,0 +1,8 @@
+privateStep :: Int -> Int
+privateStep n = n + 100
+
+pub double :: Int -> Int
+double x = x * 2
+
+pub offsetDouble :: Int -> Int
+offsetDouble x = privateStep (double x)

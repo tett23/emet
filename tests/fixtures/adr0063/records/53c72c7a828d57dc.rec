@@ -1,0 +1,11 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: All, empty: false }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "x", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 27, end: 30 } } }, span: ByteRange { start: 22, end: 30 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "x", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [20] }), span: ByteRange { start: 35, end: 37 } }), where_clauses: [] }), span: ByteRange { start: 31, end: 37 } }, Spanned { node: Data { annotations: [], vis: Private, name: "Tag", params: [], ctors: [Spanned { node: DataCtor { name: "LocalTag", kind: Positional([]) }, span: ByteRange { start: 50, end: 58 } }], deriving: [] }, span: ByteRange { start: 39, end: 58 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 72, end: 75 } } }, span: ByteRange { start: 60, end: 75 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 83, end: 84 } }), where_clauses: [] }), span: ByteRange { start: 76, end: 84 } }] })
+format: ok
+import package::a::*
+
+x :: Int
+x = 20
+
+data Tag = LocalTag
+
+pub main :: Int
+main = x

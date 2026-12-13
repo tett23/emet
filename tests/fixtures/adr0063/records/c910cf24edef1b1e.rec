@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["Golem", "Inline"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["Golem", "Block"]), items: Module, empty: false }, span: ByteRange { start: 21, end: 40 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "buildDoc", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 58, end: 64 } }, effect: None, ret: Spanned { node: Con("Block"), span: ByteRange { start: 68, end: 73 } } }, span: ByteRange { start: 58, end: 73 } } }, span: ByteRange { start: 42, end: 73 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "buildDoc", is_lazy: false, params: [Spanned { node: Var("s"), span: ByteRange { start: 83, end: 84 } }], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Block", "para"]), span: ByteRange { start: 87, end: 97 } }, Spanned { node: App(Spanned { node: Qualified(["Inline", "text"]), span: ByteRange { start: 99, end: 110 } }, Spanned { node: Var("s"), span: ByteRange { start: 111, end: 112 } }), span: ByteRange { start: 99, end: 112 } }), span: ByteRange { start: 87, end: 112 } }), where_clauses: [] }), span: ByteRange { start: 74, end: 113 } }] })
+format: ok
+import Golem::Inline
+import Golem::Block
+
+pub buildDoc :: String -> Block
+buildDoc s = Block.para (Inline.text s)

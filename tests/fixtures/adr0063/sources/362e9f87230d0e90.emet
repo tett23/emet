@@ -1,0 +1,6 @@
+pub bad :: Int -> Int
+bad _x = a
+  where {
+    a = b + 1
+    b = a + 2
+  }

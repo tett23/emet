@@ -1,0 +1,30 @@
+effect Ask a {
+  ask :: Unit -> a
+}
+
+effect Abort e {
+  failWith :: e -> Int
+}
+
+effect Yield a {
+  emit :: a -> Int
+}
+
+useEffects :: Unit -> <Ask Int, Abort Nat, Yield Nat> Int
+useEffects () = perform ask () + perform emit 10 + perform failWith 99
+
+pub main :: Int
+main = handle (
+  handle (
+    handle (useEffects ()) with {
+      return x -> x
+      ask () -> resume 32
+    }
+  ) with {
+    return x -> x
+    failWith e -> e
+  }
+) with {
+  return x -> x
+  emit v -> 1 + resume v
+}

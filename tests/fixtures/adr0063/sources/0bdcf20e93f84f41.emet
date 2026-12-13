@@ -1,0 +1,4 @@
+
+import std::Control::Applicative
+pub main :: (Maybe (Maybe Int), List (Maybe Bool))
+main = (optional Nothing, optional [True, False])

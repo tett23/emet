@@ -1,0 +1,4 @@
+import CustomHost ()
+
+pub main :: Int
+main = CustomHost.hostPing 1 + hostPing 2

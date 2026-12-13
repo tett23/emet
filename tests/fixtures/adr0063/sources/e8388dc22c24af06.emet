@@ -1,0 +1,7 @@
+f :: Int -> Int -> Int
+f x y = case y of {
+  x -> x
+}
+
+main :: Int
+main = f 1 2

@@ -1,0 +1,4 @@
+
+import std::Bytes
+pub main :: Bytes -> (Bytes, Bytes, List Nat, Maybe String, Maybe Nat, Bool, Int)
+main bytes = (Bytes.concat (Bytes.singleton 0) (Bytes.fromString "a"), Bytes.sha256 (Bytes.concatList [Bytes.empty, bytes]), Bytes.toList (Bytes.fromList [1, 2, 255]), Bytes.toString bytes, Bytes.index bytes 0, Bytes.null bytes, Bytes.length bytes)

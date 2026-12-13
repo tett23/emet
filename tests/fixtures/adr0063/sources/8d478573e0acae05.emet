@@ -1,0 +1,7 @@
+import std::String
+
+keep :: Char -> Char
+keep c = c
+
+pub main :: (String, String, String, Maybe Nat)
+main = (String.map keep "hi", fromRat (1 / 4), join "," ["a", "b"], toNat "007")

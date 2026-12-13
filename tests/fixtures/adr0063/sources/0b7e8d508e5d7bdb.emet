@@ -1,0 +1,10 @@
+
+import std::Clock
+import std::Console
+pub main :: <Clock, Console> Int
+main = now () + after (Console.print "between") + now ()
+  where {
+    bonus = 1 + 2
+    now u = Clock.now u + bonus
+    after () = 0
+  }

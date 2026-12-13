@@ -1,0 +1,1 @@
+_std :: Bifunctor p => (b -> <|e> c) -> p a b -> <|e> p a c

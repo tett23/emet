@@ -1,0 +1,15 @@
+effect Log {
+  log :: String -> Unit
+}
+
+needLog :: (Int -> <|e> Int) -> Int -> <|e> Int
+needLog f x = f x
+
+logOne :: Int -> <Log> Int
+logOne x = doLog (perform Log.log "x") x
+  where {
+    doLog _ v = v
+  }
+
+pureCaller :: Int -> Int
+pureCaller x = needLog logOne x

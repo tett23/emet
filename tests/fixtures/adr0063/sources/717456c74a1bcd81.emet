@@ -1,0 +1,64 @@
+default (Rat)
+
+class Functor f where {
+  fmap :: (a -> b) -> f a -> f b
+}
+
+class Functor f => Applicative f where {
+  pure :: a -> f a
+}
+
+class Applicative m => Monad m where {
+  bind :: m a -> (a -> m b) -> m b
+}
+
+data Color = Red | Green | Blue deriving (Eq, Ord, Show)
+
+data Box a = Box a deriving (Eq, Ord, Show)
+
+instance Functor Maybe where {
+  fmap f Nothing = Nothing
+  fmap f (Just x) = Just (f x)
+}
+
+instance Applicative Maybe where {
+  pure x = Just x
+}
+
+instance Monad Maybe where {
+  bind Nothing f = Nothing
+  bind (Just x) f = f x
+}
+
+instance Functor Box where {
+  fmap f (Box x) = Box (f x)
+}
+
+instance Applicative Box where {
+  pure x = Box x
+}
+
+instance Monad Box where {
+  bind (Box x) f = f x
+}
+
+addOne :: Int -> Int
+addOne x = x + 1
+
+wrapAndInc :: Monad m => Int -> m Int
+wrapAndInc x = bind (pure x) step
+  where {
+    step n = pure (addOne n)
+  }
+
+resMaybe :: Maybe Int
+resMaybe = wrapAndInc 41
+
+resBox :: Box Int
+resBox = fmap addOne (Box 9)
+
+eqCheck :: Bool
+eqCheck = Red == Red && Red < Blue && Box 1 == Box 1
+
+showColor :: String
+showColor = show Green

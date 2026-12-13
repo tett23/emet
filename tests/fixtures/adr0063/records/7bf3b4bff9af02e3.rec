@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Test", "Doc"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 21 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "tests", is_lazy: false, ty: Spanned { node: Con("TestTree"), span: ByteRange { start: 32, end: 40 } } }, span: ByteRange { start: 23, end: 40 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "tests", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("doctestFile"), span: ByteRange { start: 49, end: 60 } }, Spanned { node: String("/tmp/claude-501/emet-adr0009-i3_pure_fs-32212-3/host_doc.emet"), span: ByteRange { start: 61, end: 124 } }), span: ByteRange { start: 49, end: 124 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 124 } }] })
+format: ok
+import std::Test::Doc
+
+tests :: TestTree
+tests = doctestFile "/tmp/claude-501/emet-adr0009-i3_pure_fs-32212-3/host_doc.emet"

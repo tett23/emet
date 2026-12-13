@@ -1,0 +1,11 @@
+import Golem::*
+
+effect LocalEff {
+  ping :: Unit -> Int
+}
+
+pub f :: Int -> <GolemEnv> Int
+f n = handle (perform LocalEff.ping ()) with {
+  return x -> okEnv x
+  ping () -> resume (n + 10)
+}

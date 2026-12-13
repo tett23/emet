@@ -1,0 +1,14 @@
+import package::core
+import package::box
+
+inc :: Int -> Int
+inc x = x + 1
+
+liftInc :: Monad m => Int -> m Int
+liftInc n = bind (pure n) step
+  where {
+    step v = pure (inc v)
+  }
+
+main :: Box Int
+main = liftInc 10

@@ -1,0 +1,2 @@
+main :: Unit -> <File, Console, Clock> Int
+main () = perform Clock.now ()

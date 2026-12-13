@@ -1,0 +1,1 @@
+_std :: Identity a -> a

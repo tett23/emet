@@ -1,0 +1,1 @@
+_std :: Comonad w => (w a -> <|e> b) -> w a -> <|e> w b

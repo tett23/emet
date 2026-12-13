@@ -1,0 +1,3 @@
+pub class MyShow a where {
+  myShow :: a -> String
+}

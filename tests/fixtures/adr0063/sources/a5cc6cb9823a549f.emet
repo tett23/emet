@@ -1,0 +1,6 @@
+@cmd(
+    "block",
+    title = "注意"
+)
+pub g :: Int -> Int
+g x = x

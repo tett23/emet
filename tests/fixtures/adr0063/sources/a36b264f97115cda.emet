@@ -1,0 +1,1 @@
+_std :: Real a => a -> Rat

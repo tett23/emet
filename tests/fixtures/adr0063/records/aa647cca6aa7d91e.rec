@@ -1,0 +1,11 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("rel.emet"), items: Empty, empty: true }, span: ByteRange { start: 26, end: 46 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 47, end: 63 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 73, end: 76 } } }, span: ByteRange { start: 65, end: 76 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 84, end: 85 } }), where_clauses: [] }), span: ByteRange { start: 77, end: 85 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "probe", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 96, end: 99 } } }, span: ByteRange { start: 87, end: 99 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "probe", is_lazy: false, params: [], body: Simple(Spanned { node: Var("hiddenFn"), span: ByteRange { start: 108, end: 116 } }), where_clauses: [] }), span: ByteRange { start: 100, end: 116 } }] })
+format: ok
+import package::helper ()
+import "rel.emet" ()
+import std::List
+
+main :: Int
+main = 1
+
+probe :: Int
+probe = hiddenFn

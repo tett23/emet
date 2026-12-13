@@ -1,0 +1,29 @@
+class MyEq a where {
+  myEq :: a -> a -> Bool
+}
+
+instance MyEq Int where {
+  myEq x y = x == y
+}
+
+same :: MyEq a => a -> a -> Bool
+same x y = myEq x y
+
+add :: Int -> Int -> Int
+add x y = x + y
+
+seven :: Int
+seven = 7
+
+applyTwice :: (Int -> Int) -> Int -> Int
+applyTwice f x = f (f x)
+
+computeWithWhere :: Int -> Int
+computeWithWhere base = applyTwice (add base) (bump 10)
+  where {
+    offset = 1
+    bump n = add offset n
+  }
+
+pub main :: Int
+main = same seven seven ? computeWithWhere 5 : 0

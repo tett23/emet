@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 19 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Map"]), items: Module, empty: false }, span: ByteRange { start: 20, end: 35 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("extra.emet"), items: Empty, empty: true }, span: ByteRange { start: 36, end: 58 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 72, end: 75 } } }, span: ByteRange { start: 60, end: 75 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 83, end: 84 } }), where_clauses: [] }), span: ByteRange { start: 76, end: 84 } }] })
+format: ok
+import std::List ()
+import std::Map
+import "extra.emet" ()
+
+pub main :: Int
+main = 1

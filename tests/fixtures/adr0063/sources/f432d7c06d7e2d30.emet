@@ -1,0 +1,2 @@
+@cmd ( "block" , title="注意" ) @inline pub f::Int->Int
+f x=x

@@ -1,0 +1,7 @@
+@cmd("inline", title = "挨拶")
+pub greet :: String -> String
+@impl_doc("v1")
+greet s = s
+
+main :: String
+main = greet "ok"

@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "loopVal", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 11, end: 14 } } }, span: ByteRange { start: 0, end: 14 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "loopVal", is_lazy: false, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 25, end: 26 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "x", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 45, end: 46 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 49, end: 50 } } }, span: ByteRange { start: 45, end: 50 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 50 } }], span: ByteRange { start: 29, end: 54 } }] }), span: ByteRange { start: 15, end: 54 } }] })
+format: ok
+loopVal :: Int
+loopVal = x
+  where {
+    x = x + 1
+  }

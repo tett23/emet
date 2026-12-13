@@ -1,0 +1,4 @@
+pub data Tag = Tag
+
+secretHelper :: Int -> Int
+secretHelper x = x

@@ -1,0 +1,19 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Module, empty: false }, span: ByteRange { start: 18, end: 35 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Module, empty: false }, span: ByteRange { start: 36, end: 53 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Empty, empty: true }, span: ByteRange { start: 54, end: 74 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Empty, empty: true }, span: ByteRange { start: 75, end: 95 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Empty, empty: true }, span: ByteRange { start: 96, end: 116 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("rel.emet"), items: Empty, empty: true }, span: ByteRange { start: 117, end: 137 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("rel.emet"), items: Empty, empty: true }, span: ByteRange { start: 138, end: 158 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "c"]), items: Module, empty: false }, span: ByteRange { start: 159, end: 176 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("c.emet"), items: Empty, empty: true }, span: ByteRange { start: 177, end: 195 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "d"]), items: Empty, empty: true }, span: ByteRange { start: 196, end: 216 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "d"]), items: Named(["fd"]), empty: false }, span: ByteRange { start: 217, end: 240 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "e"]), items: All, empty: false }, span: ByteRange { start: 241, end: 261 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "e"]), items: Empty, empty: true }, span: ByteRange { start: 262, end: 282 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 296, end: 299 } } }, span: ByteRange { start: 284, end: 299 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("fa"), span: ByteRange { start: 307, end: 309 } }, rhs: Spanned { node: Var("fd"), span: ByteRange { start: 312, end: 314 } } }, span: ByteRange { start: 307, end: 314 } }, rhs: Spanned { node: Var("fe"), span: ByteRange { start: 317, end: 319 } } }, span: ByteRange { start: 307, end: 319 } }), where_clauses: [] }), span: ByteRange { start: 300, end: 319 } }] })
+format: ok
+import package::a
+import package::a
+import package::a
+import package::b ()
+import package::b ()
+import package::b ()
+import "rel.emet" ()
+import "rel.emet" ()
+import package::c
+import "c.emet" ()
+import package::d ()
+import package::d::{ fd }
+import package::e::*
+import package::e ()
+
+pub main :: Int
+main = fa + fd + fe

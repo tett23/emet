@@ -1,0 +1,1 @@
+_std :: Eq a => Show a => a -> a -> <Fail> Unit

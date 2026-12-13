@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "value", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } } }, span: ByteRange { start: 1, end: 17 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "value", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("n"), span: ByteRange { start: 26, end: 27 } }, rhs: Spanned { node: Var("n"), span: ByteRange { start: 30, end: 31 } } }, span: ByteRange { start: 26, end: 31 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "n", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [3] }), span: ByteRange { start: 50, end: 51 } }), where_clauses: [] }), span: ByteRange { start: 46, end: 51 } }], span: ByteRange { start: 34, end: 55 } }] }), span: ByteRange { start: 18, end: 55 } }] })
+format: ok
+pub value :: Int
+value = n + n
+  where {
+    n = 3
+  }

@@ -1,0 +1,1 @@
+_std :: Alternative f => Bool -> f Unit

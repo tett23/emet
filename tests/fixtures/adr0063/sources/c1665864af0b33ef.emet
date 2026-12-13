@@ -1,0 +1,5 @@
+halfOf :: Nat -> Rat
+halfOf n = n / 2
+
+main :: Rat
+main = halfOf 7

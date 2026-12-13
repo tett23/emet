@@ -1,0 +1,5 @@
+secret :: Int -> Int
+secret x = x + 100
+
+pub useSecret :: Int -> Int
+useSecret x = secret x

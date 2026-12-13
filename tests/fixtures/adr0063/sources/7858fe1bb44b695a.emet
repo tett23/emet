@@ -1,0 +1,2 @@
+bad :: String -> String
+bad path = perform File.read path

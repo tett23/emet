@@ -1,0 +1,22 @@
+effect Ask {
+  ask :: Unit -> Int
+}
+
+g :: Int -> Int
+g x = helper 10
+  where {
+    helper :: Int -> Int
+    helper x = x + 1
+  }
+
+h :: Int -> Int -> Int
+h _ignored outer = handle (perform Ask.ask ()) with {
+  return outer -> outer
+  ask () -> resume 0
+}
+
+ok :: Int -> Int
+ok _ = 42
+
+main :: Int
+main = g 1 + h 2 3 + ok 4

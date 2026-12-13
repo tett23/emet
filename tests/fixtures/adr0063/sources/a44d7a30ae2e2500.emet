@@ -1,0 +1,8 @@
+import package::util
+import package::dead
+
+useShadow :: Int -> Int
+useShadow decoy = decoy + 1
+
+main :: Int
+main = helper (useShadow 5)

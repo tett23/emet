@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Class { annotations: [], vis: Pub, supers: [], name: "Show", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "show", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 35, end: 36 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 40, end: 46 } } }, span: ByteRange { start: 35, end: 46 } } }, span: ByteRange { start: 27, end: 46 } }], defaults: [] }, span: ByteRange { start: 0, end: 48 } }] })
+format: ok
+pub class Show a where {
+  show :: a -> String
+}

@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["shapes"]), items: Module, empty: false }, span: ByteRange { start: 14, end: 27 } }] })
+format: ok
+import helper
+import shapes

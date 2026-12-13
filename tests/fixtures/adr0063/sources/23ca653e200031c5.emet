@@ -1,0 +1,15 @@
+
+import std::Control::Arrow
+lifted :: Kleisli Maybe Int Int
+lifted = Kleisli Just
+n :: Int
+n = (-1) + 4
+leftInput :: Either Int String
+leftInput = Left n
+rightInput :: Either Int String
+rightInput = Right "text"
+pub main :: (Maybe (Either Int String), Maybe (Either Int String))
+main = (
+  Arrow.runKleisli (Arrow.leftA lifted) leftInput,
+  Arrow.runKleisli (Arrow.leftA lifted) rightInput
+)

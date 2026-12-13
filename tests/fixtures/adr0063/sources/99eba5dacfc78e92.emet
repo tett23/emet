@@ -1,0 +1,5 @@
+import package::a::*
+import package::b::*
+
+pub main :: Int
+main = f 1

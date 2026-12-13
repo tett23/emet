@@ -1,0 +1,6 @@
+
+import std::Data::Bifunctor
+invert :: Bool -> Bool
+invert x = x == False
+pub main :: (Bool, Bool)
+main = Bifunctor.bimap invert invert (False, True)
