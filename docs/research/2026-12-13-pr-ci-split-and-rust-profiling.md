@@ -153,6 +153,52 @@ CI の直近20件は `sh scripts/ci/ci-latency.sh collect tett23/emet` で再計
 
 試行用 workflow の [冷条件の定義](https://github.com/tett23/emet/blob/63d6f0e41873a81a4f3dbb7cf5ca70dfc3571ad0/.github/workflows/adr-0055-comparison.yml) と [復元条件の定義](https://github.com/tett23/emet/blob/2990f11456aa7104e4cc5e9a4c1a9bcdbdd62b45/.github/workflows/adr-0055-comparison.yml) に各ジョブの割り当てがある。「再現と計測範囲」で示した Actions API で各 run の初回ジョブとステップを取得し、libFuzzer の `Done … runs` をターゲット別に集計した。比較 workflow の run は本番の予算集計から外している。実装 PR を含む本番の直近20件の p95 は527秒だった。最終構成での p95 判定は、同じ構成による非文書変更の初回成功が20件揃った後に行う。
 
+## 夜間 fuzz とネイティブ CI の分割結果
+
+[Emet ADR 0057](../adr/0057-move-fuzz-to-nightly-ci.md) の [実装 PR #71](https://github.com/tett23/emet/pull/71) では、通常の CI から fuzz を移した後のクリティカルパスが245秒だった。
+分類が5秒、最長の `rust-wasi-tests` が240秒だった。
+[手動 fuzz](https://github.com/tett23/emet/actions/runs/49100840363) は実装 PR の SHA `31afc162c92c2cd8fb92598be16141d77ee3e456` を選び、12ターゲットすべてが600秒の設定で成功した。
+初回の定期実行と、最終構成に揃えた非文書 PR 初回成功20件の p95 は引き続き受けいれ条件になる。
+
+### 比較方法
+
+通常の結合テストと WASI の変更は別の workflow で比較した。
+各比較で3組を実行し、候補と対照は同じソースと同じ種類の ubuntu-24.04 runner を使った。
+対象外のジョブの時間は同じ run の値を両構成に使い、分類時間と各構成の最長ジョブを合算した。
+ネイティブの Cargo 依存キャッシュは復元だけに使い、ビルド出力は各ジョブで生成した。
+比較 workflow の結果は本番の予算集計から外した。
+
+### 通常の結合テストの配分
+
+[Linux のタイミング計測](https://github.com/tett23/emet/actions/runs/49100646298) では、結合テスト42件についてコンパイル時間と実行時間の和をターゲットごとに3回測った。
+[Emet ADR 0058](../adr/0058-balance-native-integration-shards.md) の配分にその中央値を重みとして使うと、現行の重みの和102.53秒と143.43秒は122.49秒と123.47秒になった。
+この和は配分の指標であり、並行に動く Cargo 全体の時間は別に測った。
+
+[結合テスト比較](https://github.com/tett23/emet/actions/runs/49101041432) の結果は次のとおりだった。
+
+| 構成 | 遅い方の結合テストジョブ3件 (秒) | 同中央値 (秒) | CI クリティカルパス3件 (秒) |
+| --- | --- | ---: | --- |
+| 名前順の偶奇 | 207、176、174 | 176 | 213、208、208 |
+| Linux 実測重み | 149、186、190 | 186 | 208、208、208 |
+
+重みの差は縮まったが、遅い方のジョブの実測中央値は10秒増えた。
+実運用では名前順の偶奇で配分する。
+
+### WASI の分割
+
+[Emet ADR 0059](../adr/0059-split-wasi-integration-checks.md) の [WASI 比較](https://github.com/tett23/emet/actions/runs/49100907394) では、`adr0037` と残り4ターゲットを二つのジョブに分けた場合を測った。
+分類は6秒で、WASI を除いた最長ジョブは183秒だった。
+
+| 構成 | CI クリティカルパス3件 (秒) | 中央値 (秒) | 最大 (秒) | WASI ジョブ延べ時間の中央値 (秒) |
+| --- | --- | ---: | ---: | ---: |
+| 1ジョブ | 251、202、210 | 210 | 251 | 204 |
+| 2ジョブ | 213、189、200 | 200 | 213 | 360 |
+
+いずれの構成でも内側の Cargo 呼び出しは各試行で12件だった。
+ログで `Compiling emet` を出した呼び出しは1ジョブで各5件、分割後は6〜7件だった。
+分割によって中央値と最大値が短くなったため、延べ時間の増加を確認した上で2ジョブを採用した。
+[実装 PR #73 の通常 CI](https://github.com/tett23/emet/actions/runs/49101521630) は、`rust-wasi-core` が216秒、`rust-wasi-regressions` が151秒で、分類を含むクリティカルパスは226秒だった。
+
 ## 参照
 
 - Emet の [CI ワークフロー](../../.github/workflows/ci.yml)、[計測スクリプト](../../scripts/ci/ci-latency.sh)、[fuzz スモークランナー](../../fuzz/run.sh)
