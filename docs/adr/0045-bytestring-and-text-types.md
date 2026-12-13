@@ -1,6 +1,6 @@
 # ADR 0045: 不変バイト列型 `ByteString` および packed Unicode テキスト型 `Text` の独立新規導入
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"Bytes の内部表現、スライスの所有方法と相互変換","by":["docs/adr/0051-share-bytes-and-bytestring-storage.md"]}]
 
 ## 文脈
 
