@@ -1,6 +1,6 @@
 # ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
