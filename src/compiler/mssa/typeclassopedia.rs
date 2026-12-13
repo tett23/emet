@@ -34,7 +34,133 @@ impl Vm<'_> {
                 Ok(either(left, value))
             }
             (VmIntrinsic::ReaderPure, [value, _]) => Ok(value.clone()),
+            (VmIntrinsic::ArrowSplit, [first, second]) => make_split(first, second),
+            (VmIntrinsic::SplitApply { kleisli }, [first, second, input]) => {
+                self.apply_split(first, second, input, kleisli, depth)
+            }
+            (VmIntrinsic::SplitReader, [first, second, arg, environment]) => {
+                let first_value =
+                    self.apply_intrinsic_callback(first.clone(), vec![environment.clone()], depth)?;
+                let second_action =
+                    self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
+                let second_value =
+                    self.apply_intrinsic_callback(second_action, vec![environment.clone()], depth)?;
+                Ok(VmVal::Tuple(vec![first_value, second_value]))
+            }
             _ => Err(vm_err("E02105", "incorrect standard arrow argument count")),
+        }
+    }
+
+    fn apply_split(
+        &mut self,
+        first: &VmVal,
+        second: &VmVal,
+        inputs: &VmVal,
+        kleisli: bool,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let VmVal::Tuple(items) = inputs else {
+            return Err(vm_err("E02101", "splitA expects a pair"));
+        };
+        let [left, right] = items.as_slice() else {
+            return Err(vm_err("E02101", "splitA expects a pair"));
+        };
+        let left_value = self.apply_intrinsic_callback(first.clone(), vec![left.clone()], depth)?;
+        if kleisli {
+            self.split_kleisli_result(left_value, second, right, depth)
+        } else {
+            let right_value =
+                self.apply_intrinsic_callback(second.clone(), vec![right.clone()], depth)?;
+            Ok(VmVal::Tuple(vec![left_value, right_value]))
+        }
+    }
+
+    fn split_kleisli_result(
+        &mut self,
+        left: VmVal,
+        second: &VmVal,
+        arg: &VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        match left {
+            VmVal::Data {
+                ref type_name,
+                ref ctor_name,
+                ..
+            } if type_name == "Maybe" && ctor_name == "Nothing"
+                || type_name == "Either" && ctor_name == "Left" =>
+            {
+                Ok(left)
+            }
+            VmVal::Data {
+                type_name,
+                ctor_name,
+                fields,
+                ..
+            } if matches!(
+                (type_name.as_str(), ctor_name.as_str()),
+                ("Maybe", "Just") | ("Either", "Right") | ("Identity", "Identity")
+            ) =>
+            {
+                let [value] = fields.as_slice() else {
+                    return Err(vm_err("E02101", "invalid Kleisli monadic payload"));
+                };
+                let right =
+                    self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
+                map_monadic_value(right, |item| VmVal::Tuple(vec![value.clone(), item]))
+            }
+            VmVal::List(items) => {
+                let mut pairs = Vec::new();
+                for item in items {
+                    let result =
+                        self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
+                    let VmVal::List(right_items) = result else {
+                        return Err(vm_err("E02114", "splitA expects matching List actions"));
+                    };
+                    pairs.extend(
+                        right_items
+                            .into_iter()
+                            .map(|right| VmVal::Tuple(vec![item.clone(), right])),
+                    );
+                }
+                Ok(VmVal::List(pairs))
+            }
+            VmVal::Data {
+                type_name, fields, ..
+            } if type_name == "NonEmpty" => {
+                let mut pairs = Vec::new();
+                for item in non_empty_items(fields)? {
+                    let result =
+                        self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
+                    let VmVal::Data {
+                        type_name, fields, ..
+                    } = result
+                    else {
+                        return Err(vm_err("E02114", "splitA expects matching NonEmpty actions"));
+                    };
+                    if type_name != "NonEmpty" {
+                        return Err(vm_err("E02114", "splitA expects matching NonEmpty actions"));
+                    }
+                    pairs.extend(
+                        non_empty_items(fields)?
+                            .into_iter()
+                            .map(|right| VmVal::Tuple(vec![item.clone(), right])),
+                    );
+                }
+                let mut pairs = pairs.into_iter();
+                let head = pairs
+                    .next()
+                    .ok_or_else(|| vm_err("E02101", "empty NonEmpty action"))?;
+                Ok(non_empty(head, pairs.collect()))
+            }
+            reader if resolve_closure_target(reader.clone()).is_ok() => Ok(vm_closure(
+                "__typeclass_split_reader",
+                vec![reader, second.clone(), arg.clone()],
+            )),
+            _ => Err(vm_err(
+                "E02114",
+                "could not resolve monad for Kleisli product",
+            )),
         }
     }
 
@@ -118,6 +244,61 @@ impl Vm<'_> {
     }
 }
 
+fn make_split(first: &VmVal, second: &VmVal) -> Result<VmVal, Box<Diagnostic>> {
+    match (kleisli_field(first), kleisli_field(second)) {
+        (Some(first), Some(second)) => Ok(vm_wrapper(
+            "Kleisli",
+            vm_closure(
+                "__typeclass_split_kleisli",
+                vec![first.clone(), second.clone()],
+            ),
+        )),
+        (None, None) => Ok(vm_closure(
+            "__typeclass_split_pure",
+            vec![first.clone(), second.clone()],
+        )),
+        _ => Err(vm_err(
+            "E02114",
+            "splitA expects two arrows of the same type",
+        )),
+    }
+}
+
+fn kleisli_field(value: &VmVal) -> Option<&VmVal> {
+    if let VmVal::Data {
+        type_name, fields, ..
+    } = value
+        && type_name == "Kleisli"
+        && let [function] = fields.as_slice()
+    {
+        Some(function)
+    } else {
+        None
+    }
+}
+
+fn non_empty_items(mut fields: Vec<VmVal>) -> Result<Vec<VmVal>, Box<Diagnostic>> {
+    if fields.len() == 2
+        && let Some(VmVal::List(mut rest)) = fields.pop()
+    {
+        fields.append(&mut rest);
+        Ok(fields)
+    } else {
+        Err(vm_err("E02101", "invalid NonEmpty payload"))
+    }
+}
+
+fn non_empty(head: VmVal, rest: Vec<VmVal>) -> VmVal {
+    VmVal::Data {
+        type_name: "NonEmpty".to_owned(),
+        type_module: None,
+        tag: 0,
+        ctor_name: "NonEmpty".to_owned(),
+        field_names: None,
+        fields: vec![head, VmVal::List(rest)],
+    }
+}
+
 fn type_head(ty: &TypeExpr) -> Option<String> {
     match ty {
         TypeExpr::Con(name) => Some(name.clone()),
@@ -173,6 +354,20 @@ fn pure_choice(monad: &str, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
 }
 
 fn map_choice(left: bool, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
+    if resolve_closure_target(value.clone()).is_ok() {
+        return Ok(vm_closure(
+            if left {
+                "__typeclass_reader_left"
+            } else {
+                "__typeclass_reader_right"
+            },
+            vec![value],
+        ));
+    }
+    map_monadic_value(value, |item| either(left, item))
+}
+
+fn map_monadic_value(value: VmVal, map: impl Fn(VmVal) -> VmVal) -> Result<VmVal, Box<Diagnostic>> {
     match value {
         VmVal::Data {
             ref type_name,
@@ -192,7 +387,7 @@ fn map_choice(left: bool, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
             let [value] = fields.as_slice() else {
                 return Err(vm_err("E02101", "invalid Kleisli monadic payload"));
             };
-            pure_choice(&type_name, either(left, value.clone()))
+            pure_choice(&type_name, map(value.clone()))
         }
         VmVal::Data {
             type_name,
@@ -212,30 +407,15 @@ fn map_choice(left: bool, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
                 ctor_name,
                 field_names,
                 fields: vec![
-                    either(left, value.clone()),
-                    VmVal::List(
-                        rest.iter()
-                            .cloned()
-                            .map(|item| either(left, item))
-                            .collect(),
-                    ),
+                    map(value.clone()),
+                    VmVal::List(rest.iter().cloned().map(&map).collect()),
                 ],
             })
         }
-        VmVal::List(values) => Ok(VmVal::List(
-            values.into_iter().map(|item| either(left, item)).collect(),
-        )),
-        reader if resolve_closure_target(reader.clone()).is_ok() => Ok(vm_closure(
-            if left {
-                "__typeclass_reader_left"
-            } else {
-                "__typeclass_reader_right"
-            },
-            vec![reader],
-        )),
+        VmVal::List(values) => Ok(VmVal::List(values.into_iter().map(&map).collect())),
         _ => Err(vm_err(
             "E02114",
-            "could not resolve functor for Kleisli choice",
+            "could not resolve functor for Kleisli arrow",
         )),
     }
 }

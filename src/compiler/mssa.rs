@@ -961,6 +961,9 @@ enum VmIntrinsic {
     ChoiceApply { left: bool, kleisli: bool },
     MapReaderChoice { left: bool },
     ReaderPure,
+    ArrowSplit,
+    SplitApply { kleisli: bool },
+    SplitReader,
 }
 
 impl VmIntrinsic {
@@ -993,6 +996,10 @@ impl VmIntrinsic {
             "__typeclass_reader_left" => Self::MapReaderChoice { left: true },
             "__typeclass_reader_right" => Self::MapReaderChoice { left: false },
             "__typeclass_reader_pure" => Self::ReaderPure,
+            "Arrow.splitA" => Self::ArrowSplit,
+            "__typeclass_split_pure" => Self::SplitApply { kleisli: false },
+            "__typeclass_split_kleisli" => Self::SplitApply { kleisli: true },
+            "__typeclass_split_reader" => Self::SplitReader,
             _ => return None,
         })
     }

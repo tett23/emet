@@ -7175,6 +7175,29 @@ impl<'a> Machine<'a> {
                 let ma = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 match (ma, mb) {
+                    (
+                        RuntimeVal::Data {
+                            type_name: a,
+                            fields: mut left,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            type_name: b,
+                            fields: mut right,
+                            ..
+                        },
+                    ) if a == "Identity"
+                        && b == "Identity"
+                        && left.len() == 1
+                        && right.len() == 1 =>
+                    {
+                        self.push_identity_wrapper(tail);
+                        self.apply_saturated_ctrl(
+                            f,
+                            vec![left.pop().unwrap(), right.pop().unwrap()],
+                            false,
+                        )
+                    }
                     (RuntimeVal::Data { ctor_name: c1, .. }, _) if c1 == "Nothing" => {
                         Ok(Control::ApplyVal {
                             val: make_nothing(),

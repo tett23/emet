@@ -413,6 +413,38 @@ main = Comonad.extend headOf (NonEmpty True [False, True])
 "#,
         ),
         (
+            "Pure splitA",
+            r#"
+import std::Control::Arrow
+inc :: Int -> Int
+inc x = x + 1
+dec :: Int -> Int
+dec x = x - 1
+pub main :: (Int, Int)
+main = Arrow.splitA inc dec (1, 5)
+"#,
+        ),
+        (
+            "Kleisli Maybe splitA",
+            r#"
+import std::Control::Arrow
+addOne :: Int -> Maybe Int
+addOne n = Just (n + 1)
+addTwo :: Int -> Maybe Int
+addTwo n = Just (n + 2)
+a :: Kleisli Maybe Int Int
+a = Kleisli addOne
+b :: Kleisli Maybe Int Int
+b = Kleisli addTwo
+first :: Int
+first = (-1) + 2
+second :: Int
+second = (-1) + 6
+pub main :: Maybe (Int, Int)
+main = Arrow.runKleisli (Arrow.splitA a b) (first, second)
+"#,
+        ),
+        (
             "Pure Category",
             r#"
 import std::Control::Category
@@ -443,4 +475,16 @@ main = Category.cid 42
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn adr0044_i2_identity_lift_a2() {
+    let source = r#"
+import std::Data::Functor::Identity
+add :: Int -> Int -> Int
+add x y = x + y
+pub main :: Int
+main = Identity.runIdentity (liftA2 add (Identity 1) (Identity 2))
+"#;
+    assert_eq!(evaluate(source).unwrap(), int(3));
 }
