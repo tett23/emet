@@ -861,6 +861,8 @@ struct InstanceInfo {
     span: ByteRange,
 }
 
+pub(crate) type ResolvedClassSites = BTreeMap<ByteRange, BTreeMap<String, &'static str>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct TypeCheckArtifacts {
     pub case_scrutinee_types: BTreeMap<ByteRange, TypeExpr>,
@@ -956,6 +958,7 @@ struct BaseTypeEnv {
 /// Per-module type environment backed by `&'static BaseTypeEnv` and module-local overlays.
 #[derive(Debug, Clone)]
 struct TypeEnv {
+    resolved_class_sites: Option<ResolvedClassSites>,
     base: &'static BaseTypeEnv,
     current_module: Option<String>,
     types: BTreeMap<String, DataInfo>,
@@ -977,6 +980,7 @@ impl TypeEnv {
         static BASE_ENV: std::sync::OnceLock<BaseTypeEnv> = std::sync::OnceLock::new();
         let base = BASE_ENV.get_or_init(BaseTypeEnv::build);
         Self {
+            resolved_class_sites: None,
             base,
             current_module: current_module.map(|m| m.to_string()),
             types: BTreeMap::new(),
@@ -3390,6 +3394,7 @@ struct TypeEngine<'a> {
     row_metas: Vec<Option<EffRow>>,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
+    resolved_class_sites: ResolvedClassSites,
     pending_indices: Vec<PendingIndexObligation>,
     numeric_metas: BTreeSet<usize>,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
@@ -3411,6 +3416,7 @@ impl<'a> TypeEngine<'a> {
             row_metas: Vec::new(),
             next_skolem: 1,
             pending_classes: Vec::new(),
+            resolved_class_sites: BTreeMap::new(),
             pending_indices: Vec::new(),
             numeric_metas: BTreeSet::new(),
             case_scrutinees: BTreeMap::new(),
@@ -6113,6 +6119,26 @@ impl<'a> TypeEngine<'a> {
             if c.args.iter().any(|a| matches!(a, Ty::Meta(_))) {
                 continue;
             }
+            if self.env.resolved_class_sites.is_some()
+                && matches!(
+                    c.class_name.as_str(),
+                    "Read" | "Show" | "Semigroup" | "Monoid" | "Ord" | "Alternative"
+                )
+                && let [ty] = c.args.as_slice()
+                && let Some(name) = head_con_name(ty)
+                && let Some(concrete) = match (c.class_name.as_str(), name.as_str()) {
+                    ("Alternative", "Maybe") => Some("Maybe"),
+                    ("Alternative", "List") => Some("List"),
+                    (_, "ByteString") => Some("ByteString"),
+                    (_, "Text") => Some("Text"),
+                    _ => None,
+                }
+            {
+                self.resolved_class_sites
+                    .entry(ob.span)
+                    .or_default()
+                    .insert(c.class_name.clone(), concrete);
+            }
             if !self.entails_class(&c, assumed, 0) {
                 let args_str: Vec<String> = c.args.iter().map(ToString::to_string).collect();
                 self.bag.push(Diagnostic::error(
@@ -6805,12 +6831,36 @@ pub(crate) fn check_module_with_artifacts_profiled(
     source: &str,
     module: &Module,
     bag: &mut DiagnosticBag,
-    mut profile: Option<&mut TypeCheckProfile>,
+    profile: Option<&mut TypeCheckProfile>,
 ) -> TypeCheckArtifacts {
+    check_module_artifacts_internal(file, source, module, bag, profile, false).0
+}
+
+pub(crate) fn check_module_for_lowering(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+    profile: Option<&mut TypeCheckProfile>,
+) -> ResolvedClassSites {
+    crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
+    crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
+    check_module_artifacts_internal(file, source, module, bag, profile, true).1
+}
+
+fn check_module_artifacts_internal(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+    mut profile: Option<&mut TypeCheckProfile>,
+    for_lowering: bool,
+) -> (TypeCheckArtifacts, ResolvedClassSites) {
     let total_timer = profile
         .as_ref()
         .map(|_| crate::profiler::ProfileTimer::start());
     let mut env = TypeEnv::new(None);
+    env.resolved_class_sites = for_lowering.then(BTreeMap::new);
     let artifacts = check_module_with_env_repl_allowed_and_profile(
         file,
         source,
@@ -6835,7 +6885,7 @@ pub(crate) fn check_module_with_artifacts_profiled(
     if let (Some(t), Some(p)) = (total_timer, profile) {
         p.total_us = p.total_us.saturating_add(t.elapsed_us());
     }
-    artifacts
+    (artifacts, env.resolved_class_sites.unwrap_or_default())
 }
 
 /// Output of resolving and checking all modules in an `emet.toml` project.
@@ -6843,6 +6893,7 @@ pub(crate) struct ProjectCheckOutput {
     pub resolution: ProjectResolution,
     pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
     pub artifacts: BTreeMap<ModuleId, TypeCheckArtifacts>,
+    pub(crate) resolved_class_sites: BTreeMap<String, ResolvedClassSites>,
     pub bag: DiagnosticBag,
 }
 
@@ -6929,12 +6980,14 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
     let res = resolve_project_with_options(dir, overlay, provider, host_modules, closure_only);
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
+    let mut resolved_class_sites = BTreeMap::new();
     let mut artifacts_map: BTreeMap<ModuleId, TypeCheckArtifacts> = BTreeMap::new();
     let Some(order) = res.topological_order.clone() else {
         return ProjectCheckOutput {
             resolution: res,
             parsed,
             artifacts: artifacts_map,
+            resolved_class_sites,
             bag,
         };
     };
@@ -6963,6 +7016,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
             continue;
         };
         let mut env = TypeEnv::new(Some(mod_id.clone()));
+        env.resolved_class_sites = Some(BTreeMap::new());
         if let Some(imports) = res.module_imports.get(mod_id) {
             for imp in imports {
                 if matches!(imp.items, ImportItems::Empty) {
@@ -7024,6 +7078,11 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
             || check_all_patterns_with_context(file_label, src, module, &ctx, &mut bag),
         );
         artifacts_map.insert(mod_id.clone(), artifacts);
+        if let Some(sites) = env.resolved_class_sites.take()
+            && !sites.is_empty()
+        {
+            resolved_class_sites.insert(mod_id.to_string(), sites);
+        }
         mod_envs.insert(mod_id.clone(), env);
     }
 
@@ -7035,6 +7094,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
         resolution: res,
         parsed,
         artifacts: artifacts_map,
+        resolved_class_sites,
         bag,
     }
 }
@@ -7899,6 +7959,9 @@ fn check_module_with_env_repl_allowed_and_profile(
                 );
                 all_case_scrutinees.extend(fun_out.case_scrutinees);
                 local_types.extend(fun_out.local_types);
+                if let Some(sites) = env.resolved_class_sites.as_mut() {
+                    sites.extend(fun_out.resolved_class_sites);
+                }
             }
         }
     }
@@ -8104,6 +8167,7 @@ fn check_module_with_env_repl_allowed_and_profile(
 }
 
 struct FunGroupCheckOutput {
+    resolved_class_sites: ResolvedClassSites,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
     param_preds: Vec<Pred>,
     local_types: BTreeMap<ByteRange, (String, Ty)>,
@@ -8510,6 +8574,7 @@ fn check_fun_group_with_ambient_and_allowed(
 
     let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
     FunGroupCheckOutput {
+        resolved_class_sites: engine.resolved_class_sites,
         case_scrutinees: engine.case_scrutinees,
         param_preds: sig_param_preds,
         local_types,
