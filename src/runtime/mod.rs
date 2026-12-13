@@ -552,7 +552,7 @@ fn make_maybe(val: Option<Value>) -> Value {
     }
 }
 
-fn value_to_bytes(val: &Value) -> Result<Vec<u8>, Box<Diagnostic>> {
+pub(crate) fn value_to_bytes(val: &Value) -> Result<Vec<u8>, Box<Diagnostic>> {
     let Value::Data {
         type_name, fields, ..
     } = val
@@ -579,7 +579,7 @@ fn value_to_bytes(val: &Value) -> Result<Vec<u8>, Box<Diagnostic>> {
     Ok(out)
 }
 
-fn bytes_to_value(bytes: &[u8]) -> Value {
+pub(crate) fn bytes_to_value(bytes: &[u8]) -> Value {
     Value::Data {
         type_name: "Bytes".to_owned(),
         ctor_name: "Bytes".to_owned(),

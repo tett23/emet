@@ -1467,10 +1467,6 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                     .get("fields")
                     .and_then(JsonValue::as_array)
                     .unwrap_or(&[]);
-                let mut fields = Vec::with_capacity(raw_fields.len());
-                for f in raw_fields {
-                    fields.push(json_to_value(f)?);
-                }
                 let field_names =
                     data.get("field_names")
                         .and_then(JsonValue::as_array)
@@ -1479,6 +1475,24 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                                 .filter_map(|n| n.as_str().map(str::to_owned))
                                 .collect()
                         });
+                // CBOR unsigned integers decode as Int when they fit in i64.
+                // The built-in Bytes schema supplies the Nat field type.
+                if type_name == "Bytes"
+                    && ctor_name == "Bytes"
+                    && type_module.is_none()
+                    && field_names.is_none()
+                    && let [JsonValue::Array(items)] = raw_fields
+                    && let Some(bytes) = items
+                        .iter()
+                        .map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    return Ok(crate::runtime::bytes_to_value(&bytes));
+                }
+                let mut fields = Vec::with_capacity(raw_fields.len());
+                for f in raw_fields {
+                    fields.push(json_to_value(f)?);
+                }
                 return Ok(Value::Data {
                     type_name,
                     ctor_name,
