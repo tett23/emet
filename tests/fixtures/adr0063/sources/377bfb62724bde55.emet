@@ -1,0 +1,2 @@
+f :: (path :: String) -> List String -> <File path> List String
+f path xs = map File.read xs

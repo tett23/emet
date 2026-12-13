@@ -140,6 +140,7 @@
 %inline Type_N
 %inline TAtom
 %inline TAtom_N
+%inline EffArg
 %inline PatAtom
 %inline PatAtom_N
 %inline ClassItem
@@ -386,9 +387,14 @@ TApp_N <- SpN Minus SpN TApp_N
        / SpN KwLazy TApp_N
        / TAtom_N TAtom_N*
 
-TAtom <- TParen / Refinement / TUnit / TNum / TUpper / TLower
+TAtom <- TParen / Refinement / TUnit / TNum / TLit / TUpper / TLower
 
-TAtom_N <- TParen_N / Refinement_N / TUnit_N / TNum_N / TUpper_N / TLower_N
+TAtom_N <- TParen_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
+
+# A literal other than an integer is an error outside an effect row element.
+TLit <- Sp (StrLit / CharLit / SymQ / SymId)
+
+TLit_N <- SpN (StrLit / CharLit / SymQ / SymId)
 
 TUnit <- Sp Unit
 
@@ -422,12 +428,27 @@ Refinement_N <- SpN LBrace SpN Lower SpN ColonColon Type_N SpN Pipe Expr_N SpN R
 
 EffectRow <- SpN RowOpen RowItem* RowTail? SpN RowClose
 
-RowItem <- (RowEffect / RowVar) (SpN Comma)?
+RowItem <- (RowEffect / RowBadLower / RowVar) (SpN Comma)?
 
-RowEffect <- &(SpN Upper) TApp_N
+RowEffect <- &(SpN Upper) EffElem
            / &(SpN Lower SpN ColonColon SpN ModSeg) TApp_N
 
 RowVar <- SpN Lower
+
+# An effect row element with literal arguments (Emet ADR 0064).
+EffElem <- TAtom_N EffArg*
+
+EffArg <- EffLit / EffParen / TAtom_N
+
+EffLit <- SpN (StrLit / CharLit / Num / SymQ / SymId)
+        / SpN Minus SpN Num
+
+EffParen <- SpN LParen EffParenElem (SpN Comma EffParenElem)* (SpN RParen / Err_N)
+
+EffParenElem <- EffLit &(SpN (Comma / RParen))
+              / Type_N
+
+RowBadLower <- SpN Lower &EffLit EffLit
 
 RowTail <- SpN Pipe SpN Lower
 

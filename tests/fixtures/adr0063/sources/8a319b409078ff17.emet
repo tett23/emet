@@ -1,0 +1,9 @@
+pub effect Http {
+  get :: String -> String
+}
+
+pub reading :: String -> <File "b", File "a"> String
+reading _ = File.read "a"
+
+pub fetch :: String -> <Http ("GET", "example.com", 443), File> String
+fetch _ = File.read "x"

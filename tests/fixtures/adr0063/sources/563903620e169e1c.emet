@@ -1,0 +1,4 @@
+f :: (p :: String) -> <File p> String
+f p = case "z" of {
+  p -> File.read p
+}

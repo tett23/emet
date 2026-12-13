@@ -1,0 +1,5 @@
+g :: String -> <File> String
+g p = File.read p
+
+f :: String -> <File "a"> String
+f p = g p
