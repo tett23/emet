@@ -17,8 +17,8 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "840acc992e32eb277ff0b87a64a1049c68bde672";
-const OLD_MIMOID_REV: &str = "30a6d1ce8483a292af57dcb5aee35ff46f3b9d65";
+const EXPECTED_MIMOID_REV: &str = "bc9577af801014052b806afba49510cdae448b06";
+const OLD_MIMOID_REV: &str = "840acc992e32eb277ff0b87a64a1049c68bde672";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
 
@@ -51,7 +51,7 @@ fn assert_no_warnings(output: &Output, context: &str) {
 }
 
 #[test]
-fn adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps() {
+fn adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps() {
     let root = repo_root();
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
@@ -506,8 +506,9 @@ fn adr0038_a3_docs_specs_readme_and_adr0027_superseded_synced() {
     let readme_ja = fs::read_to_string(root.join("README.ja.md")).expect("read README.ja.md");
 
     assert!(
-        adr0038.contains("\nStatus: accepted\n"),
-        "ADR 0038 must have Status: accepted"
+        adr0038.contains("\nStatus: superseded [")
+            && adr0038.contains("docs/adr/0061-sync-mimoid-head.md"),
+        "ADR 0038 must point to ADR 0061 for the superseded mimoid revision"
     );
     assert!(
         adr0027.contains("\nStatus: superseded [")
@@ -515,8 +516,11 @@ fn adr0038_a3_docs_specs_readme_and_adr0027_superseded_synced() {
         "ADR 0027 must be superseded by ADR 0038"
     );
     assert!(
-        specs.contains("0038-mimoid-head-sync-and-compile-options.md)（`accepted`）"),
-        "docs/specifications.md must list ADR 0038 as accepted"
+        specs.lines().any(|line| {
+            line.contains("0038-mimoid-head-sync-and-compile-options.md)（`superseded`")
+                && line.contains("0061-sync-mimoid-head.md")
+        }),
+        "docs/specifications.md must list the partial supersession of ADR 0038 by ADR 0061"
     );
     assert!(
         specs.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`"),

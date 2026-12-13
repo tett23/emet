@@ -1,6 +1,6 @@
 # ADR 0038: `mimoid` HEAD（`ADR 0026`–`ADR 0032`）への追従および `CompileOptions` 構築更新
 
-Status: accepted
+Status: superseded [{"part":"実装すること の 1. Cargo.toml、ルート Cargo.lock、および fuzz/Cargo.lock の mimoid 追従","by":["docs/adr/0061-sync-mimoid-head.md"]},{"part":"不変条件 I1 の固定リビジョン","by":["docs/adr/0061-sync-mimoid-head.md"]}]
 
 ## 文脈
 
