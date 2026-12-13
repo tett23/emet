@@ -1,6 +1,6 @@
 # ADR 0062: peg-hs と mimoid を現在の上流 HEAD にそろえる
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
