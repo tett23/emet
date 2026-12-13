@@ -1,6 +1,6 @@
 # ADR 0054: 多相関数へ標準型クラスのインスタンスを渡す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
