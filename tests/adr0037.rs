@@ -339,8 +339,8 @@ fn adr0037_a3_docs_specs_readme_and_musl_synced() {
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
 
     assert!(
-        adr0037.contains("\nStatus: accepted\n"),
-        "ADR 0037 must have Status: accepted"
+        adr0037.contains("\nStatus: accepted\n") || adr0037.contains("\nStatus: superseded ["),
+        "ADR 0037 must have Status: accepted or superseded (Emet ADR 0065)"
     );
     assert!(
         specs.contains("0037-wasm32-wasip1-staticlib-support.md"),
