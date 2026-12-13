@@ -1,6 +1,6 @@
 # ADR 0065: PR CI のクリティカルパスに並ぶ musl、WASI、結合テストのジョブを短くする
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

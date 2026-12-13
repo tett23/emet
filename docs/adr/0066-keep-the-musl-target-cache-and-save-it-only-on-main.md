@@ -1,6 +1,6 @@
 # ADR 0066: musl ジョブの target のキャッシュを残し、保存を main への push に限る
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
