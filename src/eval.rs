@@ -2222,10 +2222,13 @@ fn typed_standard_target(
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
     classes: &BTreeMap<String, &'static str>,
-) -> Option<&'static str> {
+) -> Option<(&'static str, usize)> {
     let specialize = |canonical: &str| match canonical {
-        "Alternative.guard" => crate::stdlib::alternative_guard_target(classes.get("Alternative")?),
-        "Arrow.arr" => crate::stdlib::arrow_arr_target(classes),
+        "Alternative.guard" => crate::stdlib::alternative_guard_target(classes.get("Alternative")?)
+            .map(|target| (target, 1)),
+        "Arrow.arr" => crate::stdlib::arrow_arr_target(classes).map(|target| (target, 1)),
+        "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
+        "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
         _ => None,
     };
     let canonical = match expr {
@@ -2255,11 +2258,11 @@ fn typed_standard_target(
 
 fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
     if let Some(classes) = ctx.class_sites.and_then(|sites| sites.get(&expr.span))
-        && let Some(canonical) = typed_standard_target(&expr.node, locals, ctx, classes)
+        && let Some((canonical, arity)) = typed_standard_target(&expr.node, locals, ctx, classes)
     {
         return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
             canonical: Rc::from(canonical),
-            arity: 1,
+            arity,
         }));
     }
     let lowered = match &expr.node {

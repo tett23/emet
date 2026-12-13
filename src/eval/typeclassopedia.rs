@@ -379,19 +379,24 @@ impl Machine<'_> {
                 return_value(arrow_closure("__typeclass.fanin", args), tail)
             }
             ("ArrowApply.appA", []) => return_value(self.arrow_apply(), tail),
+            ("__typeclass_app_function", [RuntimeVal::Tuple(items)]) => {
+                self.apply_arrow(items, tail)
+            }
+            (name, []) if let Some(monad) = crate::stdlib::arrow_apply_monad(name) => {
+                return_value(Self::kleisli_apply(monad.to_owned()), tail)
+            }
+            ("__typeclass_arrow_zero_list", []) => {
+                return_value(Self::arrow_zero("List".into()), tail)
+            }
+            ("__typeclass_arrow_zero_maybe", []) => {
+                return_value(Self::arrow_zero("Maybe".into()), tail)
+            }
             ("ArrowLoop.loopA", [_]) => return_value(arrow_closure("__typeclass.loop", args), tail),
             ("ArrowZero.zeroArrow", []) => {
                 let tag = self
                     .kleisli_monad_hint()
                     .unwrap_or_else(|| "Maybe".to_owned());
-                return_value(
-                    wrapper(
-                        "Kleisli",
-                        "Kleisli",
-                        closure("__typeclass.zero", vec![RuntimeVal::String(tag)], 1),
-                    ),
-                    tail,
-                )
+                return_value(Self::arrow_zero(tag), tail)
             }
             ("ArrowPlus.plusArrow", [_, _]) => {
                 return_value(arrow_closure("__typeclass.plus", args), tail)
@@ -777,14 +782,26 @@ impl Machine<'_> {
 
     fn arrow_apply(&self) -> RuntimeVal {
         if let Some(monad) = self.kleisli_monad_hint() {
-            wrapper(
-                "Kleisli",
-                "Kleisli",
-                closure("__typeclass.app", vec![RuntimeVal::String(monad)], 1),
-            )
+            Self::kleisli_apply(monad)
         } else {
             closure("__typeclass.app", vec![RuntimeVal::Unit], 1)
         }
+    }
+
+    fn kleisli_apply(monad: String) -> RuntimeVal {
+        wrapper(
+            "Kleisli",
+            "Kleisli",
+            closure("__typeclass.app", vec![RuntimeVal::String(monad)], 1),
+        )
+    }
+
+    fn arrow_zero(monad: String) -> RuntimeVal {
+        wrapper(
+            "Kleisli",
+            "Kleisli",
+            closure("__typeclass.zero", vec![RuntimeVal::String(monad)], 1),
+        )
     }
 
     fn apply_arrow(&mut self, items: &[RuntimeVal], tail: bool) -> EvalRes<Control> {

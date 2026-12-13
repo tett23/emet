@@ -239,10 +239,19 @@ impl Vm<'_> {
         let (name, captures) = resolve_closure_target(function.clone()).ok()?;
         if matches!(
             name.as_str(),
-            "__typeclass_left_kleisli" | "__typeclass_right_kleisli" | "__typeclass_arr_apply"
+            "__typeclass_left_kleisli"
+                | "__typeclass_right_kleisli"
+                | "__typeclass_arr_apply"
+                | "__typeclass_app_kleisli_payload"
         ) && let Some(VmVal::String(monad)) = captures.first()
         {
             return Some(monad.clone());
+        }
+        match name.as_str() {
+            "__typeclass_arrow_zero_list_apply" => return Some("List".to_owned()),
+            "__typeclass_arrow_zero_maybe_apply" => return Some("Maybe".to_owned()),
+            "__typeclass_arrow_plus_apply" => return self.callback_monad(captures.first()?),
+            _ => {}
         }
         let ty = self.funcs.get(&name)?.return_type.as_ref()?;
         type_head(ty)

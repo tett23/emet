@@ -6235,6 +6235,8 @@ impl<'a> TypeEngine<'a> {
                         | "Alternative"
                         | "Applicative"
                         | "Arrow"
+                        | "ArrowApply"
+                        | "ArrowZero"
                 )
                 && let [ty] = c.args.as_slice()
                 && let Some(name) = head_con_name(ty)
@@ -6245,8 +6247,8 @@ impl<'a> TypeEngine<'a> {
                     ("Show", "Nat") => Some("Nat"),
                     ("Show", "Int") => Some("Int"),
                     ("Show", "Rat") => Some("Rat"),
-                    ("Arrow", "__Fun") => Some("__Fun"),
-                    ("Arrow", "Kleisli") => Some("Kleisli"),
+                    ("Arrow" | "ArrowApply", "__Fun") => Some("__Fun"),
+                    ("Arrow" | "ArrowApply" | "ArrowZero", "Kleisli") => Some("Kleisli"),
                     (_, "ByteString") => Some("ByteString"),
                     (_, "Text") => Some("Text"),
                     _ => None,
@@ -6254,7 +6256,7 @@ impl<'a> TypeEngine<'a> {
             {
                 let site = self.resolved_class_sites.entry(ob.span).or_default();
                 site.insert(c.class_name.clone(), concrete);
-                if c.class_name == "Arrow"
+                if matches!(c.class_name.as_str(), "Arrow" | "ArrowApply" | "ArrowZero")
                     && concrete == "Kleisli"
                     && let Ty::App(_, monad) = ty.strip_refined()
                     && let Some(monad) = head_con_name(monad)

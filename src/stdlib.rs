@@ -5250,3 +5250,43 @@ pub(crate) fn arrow_arr_monad(target: &str) -> Option<&'static str> {
         .iter()
         .find_map(|(name, monad)| (*name == target).then_some(*monad))
 }
+
+const ARROW_APPLY_KLEISLI_TARGETS: &[(&str, &str)] = &[
+    ("__typeclass_app_maybe", "Maybe"),
+    ("__typeclass_app_list", "List"),
+    ("__typeclass_app_either", "Either"),
+    ("__typeclass_app_identity", "Identity"),
+    ("__typeclass_app_nonempty", "NonEmpty"),
+    ("__typeclass_app_reader", "__Fun"),
+];
+
+pub(crate) fn arrow_apply_target(
+    classes: &std::collections::BTreeMap<String, &'static str>,
+) -> Option<(&'static str, usize)> {
+    match classes.get("ArrowApply").copied()? {
+        "__Fun" => Some(("__typeclass_app_function", 1)),
+        "Kleisli" => {
+            let monad = classes.get("Monad")?;
+            ARROW_APPLY_KLEISLI_TARGETS
+                .iter()
+                .find_map(|(target, concrete)| (concrete == monad).then_some((*target, 0)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn arrow_apply_monad(target: &str) -> Option<&'static str> {
+    ARROW_APPLY_KLEISLI_TARGETS
+        .iter()
+        .find_map(|(name, monad)| (*name == target).then_some(*monad))
+}
+
+pub(crate) fn arrow_zero_target(
+    classes: &std::collections::BTreeMap<String, &'static str>,
+) -> Option<(&'static str, usize)> {
+    match classes.get("Monad").copied()? {
+        "Maybe" => Some(("__typeclass_arrow_zero_maybe", 0)),
+        "List" => Some(("__typeclass_arrow_zero_list", 0)),
+        _ => None,
+    }
+}

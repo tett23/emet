@@ -2,6 +2,12 @@ use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, LowerCtx, PrimOp, 
 
 impl LowerCtx {
     pub(super) fn ensure_typeclass_builtin(&mut self, name: &str) {
+        if let Some(monad) = crate::stdlib::arrow_apply_monad(name) {
+            if self.generated_typeclass_funcs.insert(name.to_owned()) {
+                self.lower_kleisli_apply(name, monad);
+            }
+            return;
+        }
         if name == "__typeclass_arr_function" {
             if self.generated_typeclass_funcs.insert(name.to_owned()) {
                 self.typeclass_function(name, &["function"], var("function"));
@@ -27,6 +33,10 @@ impl LowerCtx {
                 | "__typeclass_lift_a2_identity"
                 | "Contravariant.contramap"
                 | "Semigroupoid.comp"
+                | "__typeclass_app_function"
+                | "__typeclass_arrow_zero_maybe"
+                | "__typeclass_arrow_zero_list"
+                | "ArrowPlus.plusArrow"
         ) {
             if self.generated_typeclass_funcs.insert(name.to_owned()) {
                 match name {
@@ -40,6 +50,10 @@ impl LowerCtx {
                     "Comonad.extend" => self.lower_extend(),
                     "Contravariant.contramap" => self.lower_contramap(),
                     "Semigroupoid.comp" => self.lower_semigroupoid_comp(),
+                    "__typeclass_app_function" => self.lower_pure_apply(),
+                    "__typeclass_arrow_zero_maybe" => self.lower_arrow_zero(name, false),
+                    "__typeclass_arrow_zero_list" => self.lower_arrow_zero(name, true),
+                    "ArrowPlus.plusArrow" => self.lower_arrow_plus(),
                     _ => unreachable!(),
                 }
             }
@@ -363,6 +377,120 @@ impl LowerCtx {
             CoreExpr::Case {
                 scrutinee: Box::new(var("context")),
                 alts,
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
+    }
+
+    fn lower_pure_apply(&mut self) {
+        self.typeclass_function(
+            "__typeclass_app_function",
+            &["pair"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("pair")),
+                alts: vec![tuple_pattern(core_call(
+                    "environment",
+                    vec![var("value")],
+                    true,
+                ))],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
+    }
+
+    fn lower_kleisli_apply(&mut self, name: &str, monad: &str) {
+        let callback = "__typeclass_app_kleisli_payload";
+        if self.generated_typeclass_funcs.insert(callback.to_owned()) {
+            let apply = CoreExpr::Case {
+                scrutinee: Box::new(var("environment")),
+                alts: vec![constructor_pattern(
+                    "Kleisli",
+                    &["action"],
+                    core_call("action", vec![var("value")], true),
+                )],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            };
+            self.typeclass_function(
+                callback,
+                &["monad", "pair"],
+                CoreExpr::Case {
+                    scrutinee: Box::new(var("pair")),
+                    alts: vec![tuple_pattern(apply)],
+                    default: Some(Box::new(CoreExpr::MatchFail)),
+                },
+            );
+        }
+        self.typeclass_function(
+            name,
+            &[],
+            wrap(
+                "Kleisli",
+                CoreExpr::Closure {
+                    func: callback.to_owned(),
+                    captures: vec![CoreExpr::Lit(CoreLit::String(monad.to_owned()))],
+                },
+            ),
+        );
+    }
+
+    fn lower_arrow_zero(&mut self, name: &str, list: bool) {
+        let (callback, empty) = if list {
+            (
+                "__typeclass_arrow_zero_list_apply",
+                CoreExpr::MakeList(Vec::new()),
+            )
+        } else {
+            (
+                "__typeclass_arrow_zero_maybe_apply",
+                construct("Nothing", "Maybe", 0, Vec::new()),
+            )
+        };
+        self.typeclass_function(callback, &["input"], empty);
+        self.typeclass_function(
+            name,
+            &[],
+            wrap(
+                "Kleisli",
+                CoreExpr::Closure {
+                    func: callback.to_owned(),
+                    captures: Vec::new(),
+                },
+            ),
+        );
+    }
+
+    fn lower_arrow_plus(&mut self) {
+        self.ensure_typeclass_builtin("MonadPlus.mplus");
+        let callback = "__typeclass_arrow_plus_apply";
+        self.typeclass_function(
+            callback,
+            &["left", "right", "input"],
+            core_app(
+                "MonadPlus.mplus",
+                vec![
+                    core_call("left", vec![var("input")], false),
+                    core_call("right", vec![var("input")], false),
+                ],
+            ),
+        );
+        let wrap_combined = wrap(
+            "Kleisli",
+            CoreExpr::Closure {
+                func: callback.to_owned(),
+                captures: vec![var("left"), var("right")],
+            },
+        );
+        let unwrap_right = CoreExpr::Case {
+            scrutinee: Box::new(var("second")),
+            alts: vec![constructor_pattern("Kleisli", &["right"], wrap_combined)],
+            default: Some(Box::new(CoreExpr::MatchFail)),
+        };
+        self.typeclass_function(
+            "ArrowPlus.plusArrow",
+            &["first", "second"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("first")),
+                alts: vec![constructor_pattern("Kleisli", &["left"], unwrap_right)],
                 default: Some(Box::new(CoreExpr::MatchFail)),
             },
         );

@@ -2693,6 +2693,8 @@ fn class_method_target(
         "Alternative.guard" => crate::stdlib::alternative_guard_target(sites.get("Alternative")?)
             .map(|target| (target, 1)),
         "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
+        "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
+        "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
         "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int" | "Rat")) => {
             Some(("__typeclass_show_number", 1))
         }

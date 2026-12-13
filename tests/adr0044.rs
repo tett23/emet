@@ -588,3 +588,99 @@ main = (requireList (guard True), guard False, asMaybe True, Alternative.guard F
     assert_eq!(evaluate(source).unwrap(), expected);
     assert_eq!(compiled.value, expected);
 }
+
+fn arrow_results(
+    source: &str,
+) -> (
+    Result<Value, Vec<Diagnostic>>,
+    Result<Value, Vec<Diagnostic>>,
+) {
+    let direct = evaluate(source);
+    let compiled = compile_and_run_compiled(
+        "adr0044_arrow_methods.emet",
+        source,
+        "main",
+        Vec::new(),
+        &EvalConfig::default(),
+        &BuildConfig::default(),
+    )
+    .map(|outcome| outcome.value)
+    .map_err(|bag| bag.resolve());
+    (direct, compiled)
+}
+
+#[test]
+fn adr0044_i3_arrow_apply() {
+    let pure = r#"
+import std::Control::Arrow
+inc :: Int -> Int
+inc x = x + 1
+input :: Int
+input = (-1) + 4
+pub main :: Int
+main = Arrow.appA (inc, input)
+"#;
+    let kleisli = r#"
+import std::Control::Arrow
+lifted :: Int -> Maybe Int
+lifted x = Just (x + 2)
+k :: Kleisli Maybe Int Int
+k = Kleisli lifted
+input :: Int
+input = (-1) + 4
+pub main :: Maybe Int
+main = Arrow.runKleisli Arrow.appA (k, input)
+"#;
+    let expected_pure = int(4);
+    let expected_kleisli = just(int(5));
+    assert_eq!(
+        (arrow_results(pure), arrow_results(kleisli)),
+        (
+            (Ok(expected_pure.clone()), Ok(expected_pure)),
+            (Ok(expected_kleisli.clone()), Ok(expected_kleisli)),
+        )
+    );
+}
+
+#[test]
+fn adr0044_i3_kleisli_arrow_zero() {
+    let source = r#"
+import std::Control::Arrow
+emptyList :: Kleisli List Int Int
+emptyList = Arrow.zeroArrow
+pub main :: (List Int, Maybe Int)
+main = (Arrow.runKleisli emptyList 3, Arrow.runKleisli Arrow.zeroArrow 3)
+"#;
+    let expected = Value::Tuple(vec![Value::List(vec![]), nothing()]);
+    assert_eq!(arrow_results(source), (Ok(expected.clone()), Ok(expected)));
+}
+
+#[test]
+fn adr0044_i3_kleisli_arrow_plus() {
+    let source = r#"
+import std::Control::Arrow
+leftValues :: Int -> List Int
+leftValues x = [x, x + 1]
+rightValues :: Int -> List Int
+rightValues x = [x + 2]
+firstMaybe :: Int -> Maybe Int
+firstMaybe x = x > 0 ? Just (x + 1) : Nothing
+secondMaybe :: Int -> Maybe Int
+secondMaybe x = Just (x + 2)
+combine :: Kleisli Maybe Int Int
+combine = Arrow.plusArrow (Kleisli firstMaybe) (Kleisli secondMaybe)
+positive :: Int
+positive = (-1) + 4
+zero :: Int
+zero = (-1) + 1
+pub main :: (List Int, Maybe Int, Maybe Int)
+main = (Arrow.runKleisli (Arrow.plusArrow (Kleisli leftValues) (Kleisli rightValues)) positive,
+  Arrow.runKleisli combine positive, Arrow.runKleisli combine zero)
+"#;
+    let expected = Value::Tuple(vec![
+        Value::List(vec![int(3), int(4), int(5)]),
+        just(int(4)),
+        just(int(2)),
+    ]);
+    assert_eq!(arrow_results(source), (Ok(expected.clone()), Ok(expected)));
+}
