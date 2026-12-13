@@ -26,6 +26,9 @@ README.ja.md はその日本語訳である。
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
 また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
+[帰納的契約の試作](docs/adr/0048-check-inductive-contracts.md)は、自然数上の純粋関数の数学的モデルに対する明示的な証明を検査する。
+Rust のテストから内部 API を使い、結果はモデルに対してのみ有効である。
+
 ## 概要
 
 Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) の内部で純粋関数型の拡張言語として生まれた。

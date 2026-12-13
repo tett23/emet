@@ -26,6 +26,9 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
+The [inductive contract prototype](docs/adr/0048-check-inductive-contracts.md) checks explicit proofs about mathematical models of pure functions over natural numbers.
+Its Rust tests use an internal API, and the results describe the model only.
+
 ## Overview
 
 Emet originated as a pure functional extension language inside [tett23/golem](https://github.com/tett23/golem).

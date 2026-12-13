@@ -10,6 +10,8 @@ pub mod eval;
 pub mod explain;
 pub mod ffi;
 pub mod fmt;
+#[cfg(test)]
+mod inductive;
 pub mod json;
 pub mod lint;
 pub mod lsp;
