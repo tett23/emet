@@ -110,6 +110,49 @@ CI の直近20件は `sh scripts/ci/ci-latency.sh collect tett23/emet` で再計
 
 現地の計測データは `/private/tmp/emet-rust-profile.vQPi9R/profile/` の `rustc.log`、`*.mm_profdata`、各 Cargo の `cargo-timings/` と、`/private/tmp/emet-ci-profile.nwZ5SY/` の Actions JSON にある。工程別の表は `-Ztime-passes` の出力から作成した。`-Zself-profile` の生データも採取した。nightly の計測値にはプロファイラの負荷が含まれる。ubuntu-24.04 の runner でのコンパイル時間は Actions の実測を使う。
 
+## fuzz ビルド共有の比較結果
+
+[Emet ADR 0055](../adr/0055-share-pr-fuzz-builds.md) の12ジョブ構成を [PR #64](https://github.com/tett23/emet/pull/64) で導入した。[実装時の成功 run](https://github.com/tett23/emet/actions/runs/49095854739) は分類が4秒、最長 fuzz ジョブが242秒で、クリティカルパスは246秒だった。ビルドは143〜190秒、スモーク実行は31〜32秒だった。
+
+6ジョブ候補は、各ペアの2件目で共通 crate を再利用した。冷条件で fuzz ジョブの延べ実行時間はおよそ半分になったが、5ターゲットで libFuzzer の実行回数が採用基準を下回った。実運用はビルドとスモーク実行を別々に計測する12ジョブ構成とする。
+
+### 比較方法
+
+[試行用 PR #65](https://github.com/tett23/emet/pull/65) では2構成をそれぞれ3回実行した。runner は ubuntu-24.04、nightly は `nightly-2026-11-01`、cargo-fuzz は0.13.2、各ターゲットのスモーク時間設定は30秒とした。各組の分類と非 fuzz ジョブを共有し、各構成について分類時間にネイティブジョブと当該 fuzz ジョブの最長時間を足した。
+
+[冷条件](https://github.com/tett23/emet/actions/runs/49095664465) は基点 `63d6f0e` の出力ディレクトリを新規作成し、cargo-fuzz のインストールも含めた。各構成の初回ジョブが出力をアーカイブするステップは、次の条件を準備するための処理なので時間集計から除いた。この run では旧ステータスと旧 matrix を検査するネイティブジョブ2件が失敗したため、その2件の時間は [PR #64 の成功 run](https://github.com/tett23/emet/actions/runs/49095854739) の同名ジョブを用いた。補完後のネイティブ最長値209秒は、冷条件で成功したネイティブジョブだけの最長値と同じだった。
+
+[復元条件](https://github.com/tett23/emet/actions/runs/49096861272) は、冷条件の各ジョブが保存した18件のアーカイブ（計2,972,044,200バイト）を実行前に展開した。共有する Actions のキャッシュ枠を消費しないよう、試験用 artifact を利用した。復元のダウンロードと展開は時間に含めた。ソースに同じコメント変更を入れた `2990f11` を両構成で使用した。
+
+### 計測値
+
+| 条件 | 構成 | クリティカルパス3件 (秒) | 中央値 (秒) | 最大 (秒) | fuzz ジョブ延べ実行時間の中央値 (秒) | 実行回数が基準を下回ったターゲット |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 冷 | 12ジョブ | 353、360、354 | 354 | 360 | 3620 | 基準 |
+| 冷 | 6ジョブ | 348、348、352 | 348 | 352 | 1801 | 5 |
+| 復元 | 12ジョブ | 246、250、238 | 246 | 250 | 2547 | 基準 |
+| 復元 | 6ジョブ | 244、257、257 | 257 | 257 | 1324 | 7 |
+
+冷条件で基準を下回った各ターゲットは、12ジョブ構成の最小値と6ジョブ構成の中央値を次に示す。
+
+| ターゲット | 12ジョブ最小 (回) | 6ジョブ中央値 (回) |
+| --- | ---: | ---: |
+| `json_decode` | 1807324 | 1771937 |
+| `tls_record` | 5981 | 5910 |
+| `dns_decode` | 464474 | 312114 |
+| `crypto_and_os` | 502966 | 486382 |
+| `x509_der_pem` | 1276457 | 1210108 |
+
+復元条件の6ジョブ構成は、12ジョブ構成に比べてクリティカルパスの中央値が11秒長く、最大値が7秒長かった。実行回数が基準を下回ったのは `syntax_fmt`、`peg_payload`、`json_decode`、`embed_cabi`、`tls_record`、`mcor_decode`、`x509_der_pem` だった。両条件それぞれ18件のペアジョブすべてで、2件目のビルドログに `Fresh emet` が記録された。
+
+### Linux の Rust コンパイラプロファイル
+
+[独立したプロファイル試行](https://github.com/tett23/emet/actions/runs/49096861388) では、新規ディレクトリに `lsp_protocol` をビルドした。`RUSTC_WRAPPER` は `emet` crate のみに `-Ztime-passes` と `-Zself-profile` を付与した。`rustc` の145.899秒のうち `LLVM_passes` が130.472秒、`codegen_to_LLVM_IR` が4.522秒だった。試行の artifact に工程ログと `.mm_profdata` がある。ログの工程には重なりがあり、上の比較表はプロファイラを有効にしていないジョブから作った。
+
+### 計測範囲
+
+試行用 workflow の [冷条件の定義](https://github.com/tett23/emet/blob/63d6f0e41873a81a4f3dbb7cf5ca70dfc3571ad0/.github/workflows/adr-0055-comparison.yml) と [復元条件の定義](https://github.com/tett23/emet/blob/2990f11456aa7104e4cc5e9a4c1a9bcdbdd62b45/.github/workflows/adr-0055-comparison.yml) に各ジョブの割り当てがある。「再現と計測範囲」で示した Actions API で各 run の初回ジョブとステップを取得し、libFuzzer の `Done … runs` をターゲット別に集計した。比較 workflow の run は本番の予算集計から外している。実装 PR を含む本番の直近20件の p95 は527秒だった。最終構成での p95 判定は、同じ構成による非文書変更の初回成功が20件揃った後に行う。
+
 ## 参照
 
 - Emet の [CI ワークフロー](../../.github/workflows/ci.yml)、[計測スクリプト](../../scripts/ci/ci-latency.sh)、[fuzz スモークランナー](../../fuzz/run.sh)
