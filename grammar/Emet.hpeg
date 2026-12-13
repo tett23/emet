@@ -122,6 +122,8 @@
 %recover e01004_trailing SkipDecl
 %recover e01009_decl SkipDecl
 %recover e01004_kw Recover
+%recover e01010 Recover
+%recover e01007_chain SkipDecl
 %inline Item
 %inline Sp
 %inline SpN
@@ -495,9 +497,20 @@ RecordPatField <- SpN Lower (SpN Eq Pat_N)?
 
 # --- expressions
 
-Expr <- OrC ((SpN Question SpN) OrT (SpN Colon SpN) Expr)?
+Expr <- OrC ((SpN Question SpN) OrT ((SpN Colon SpN) Expr / NestedTern))?
 
-Expr_N <- OrC_N ((SpN Question SpN) OrT_N (SpN Colon SpN) Expr_N)?
+Expr_N <- OrC_N ((SpN Question SpN) OrT_N ((SpN Colon SpN) Expr_N / NestedTern_N))?
+
+# A ternary in the branch of a ternary, and a chain of comparisons, are errors.
+NestedTern <- Sp &Question (Never ^e01010) DeclEnd
+
+NestedTern_N <- SpN &Question (Never ^e01010) DeclEnd
+
+CmpChain <- Sp &CmpTok (Never ^e01007_chain)
+
+CmpChain_N <- SpN &CmpTok (Never ^e01007_chain)
+
+CmpTok <- EqEq / Neq / Le / Ge / Lt / Gt
 
 OrC <- AndC ((SpN OrOr SpN) OrC)?
 
@@ -507,9 +520,9 @@ AndC <- CmpC ((SpN AndAnd SpN) AndC)?
 
 AndC_N <- CmpC_N ((SpN AndAnd SpN) AndC_N)?
 
-CmpC <- CatC (CmpOp CatC)?
+CmpC <- CatC (CmpOp CatC CmpChain?)?
 
-CmpC_N <- CatC_N (CmpOp_N CatC_N)?
+CmpC_N <- CatC_N (CmpOp_N CatC_N CmpChain_N?)?
 
 CatC <- Add (((SpN Concat SpN) / ConsOp) CatC)?
 
@@ -527,9 +540,9 @@ AndT <- CmpT ((SpN AndAnd SpN) AndT)?
 
 AndT_N <- CmpT_N ((SpN AndAnd SpN) AndT_N)?
 
-CmpT <- CatT (CmpOp CatT)?
+CmpT <- CatT (CmpOp CatT CmpChain?)?
 
-CmpT_N <- CatT_N (CmpOp_N CatT_N)?
+CmpT_N <- CatT_N (CmpOp_N CatT_N CmpChain_N?)?
 
 CatT <- Add ((SpN Concat SpN) CatT)?
 
@@ -673,6 +686,7 @@ Bad <- BadDot / BadByte / BadStr
 BadDot <- '.' [0-9]+ IdentCont*
 
 BadByte <- '#' !('pragma' !IdentCont)
+        / ![\t\n\r -~] .
 
 BadStr <- '"' ('\\' !'\n' . / !["\n] .)* &('\n' / !.)
 

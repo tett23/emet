@@ -2292,19 +2292,48 @@ fn rat(raw: &str) -> R<BigRat> {
 }
 
 fn string_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {
-    let start = cx.range(t)?.start;
-    lex::quoted(cx, start).map_or_else(|| malformed("string literal"), Ok)
+    let r = cx.range(t)?;
+    let value = lex::quoted(cx, r.start);
+    value.map_or_else(|| dropped_literal(cx, r.end), Ok)
 }
 
 fn char_value(cx: &mut Cx<'_>, t: &CstNode) -> R<char> {
-    let start = cx.range(t)?.start;
-    lex::char_lit(cx, start).map_or_else(|| malformed("character literal"), Ok)
+    let r = cx.range(t)?;
+    let value = lex::char_lit(cx, r.start);
+    value.map_or_else(|| dropped_literal(cx, r.end), Ok)
+}
+
+/// The hand-written lexer dropped a literal it could not decode, so its parser
+/// reported the token after the literal (or the end of the source) as unexpected.
+fn dropped_literal<T>(cx: &mut Cx<'_>, end: usize) -> R<T> {
+    let next = next_token_start(cx.source, end);
+    cx.err("E01009", error_span(cx.source, next), "expected expression");
+    malformed_silent()
+}
+
+/// The start of the first token at or after `pos`, skipping white space and comments.
+fn next_token_start(source: &str, pos: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut i = pos;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    i
 }
 
 fn symbol_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {
     let r = cx.range(t)?;
     if t.kind == "SymQ" {
-        lex::quoted(cx, r.start + 1).map_or_else(|| malformed("symbol literal"), Ok)
+        let value = lex::quoted(cx, r.start + 1);
+        value.map_or_else(|| dropped_literal(cx, r.end), Ok)
     } else {
         Ok(cx.source[r.start + 1..r.end].to_owned())
     }
