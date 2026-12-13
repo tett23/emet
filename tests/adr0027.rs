@@ -64,10 +64,10 @@ fn empty_module_with_body(name: &str, body: FrontendExpr) -> FrontendCoreModule 
 }
 
 #[test]
-fn adr0038_i1_adr0027_i1_cargo_mimoid_latest_rev_musl_and_float64_c_abi() {
+fn adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoid_latest_rev_musl_and_float64_c_abi() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "840acc992e32eb277ff0b87a64a1049c68bde672";
+    let expected_rev = "bc9577af801014052b806afba49510cdae448b06";
 
     let deps_section = cargo_toml
         .split("[dependencies]")

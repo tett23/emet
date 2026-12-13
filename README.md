@@ -24,6 +24,7 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 - [Formal verification models and traceability boundaries](docs/research/formal-verification-models.md) (in Japanese)
 
 CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
+When using the external `peg-hs` CLI, Emet decodes CBOR while reading standard output from the child process.
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
 The [inductive contract prototype](docs/adr/0048-check-inductive-contracts.md) checks explicit proofs about mathematical models of pure functions over natural numbers.
@@ -86,6 +87,8 @@ Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tab
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `EmbedCompileOptions::enable_profiling` / `CompiledProgramArtifact::profile`, `EvalConfig::enable_profiling` / `EvalStats::profile`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
 It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
+The integrated compiler backend is pinned to mimoid `bc9577af801014052b806afba49510cdae448b06`. [Emet ADR 0061](docs/adr/0061-sync-mimoid-head.md) records the update.
+
 ## Development
 
 Install [adr-guard](https://github.com/tett23/adr-guard) v0.14.0 or later, and enable the git hooks in each clone.
@@ -101,16 +104,19 @@ The hooks enforce two repository rules locally:
 - `.githooks/pre-commit` runs `adr-guard` to ensure committed ADRs are immutable except for status lines and links, and that ADR references have links.
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
-Native CI runs lint checks, unit tests, two integration test shards, the WASI integration tests, and the LSP budget checks in parallel.
-It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build, and smoke-tests 12 fuzzing targets. ([CI workflow](.github/workflows/ci.yml))
+Native CI runs lint checks, unit tests, two integration test shards, the two WASI integration test jobs, and the LSP budget checks in parallel.
+The WASI core checks use a standalone Rust test runner, and the LSP budget checks run against a release binary.
+Native CI also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 
 The Docs workflow checks documentation and ADRs.
 Formal CI checks Lean 4 proofs and TLC models on non-doc pull requests and nightly runs.
-Scheduled fuzzing runs each target in the isolated `fuzz/` workspace twice a week for 600 seconds. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
+Scheduled fuzzing builds and runs each of the 12 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
+Each target runs for 600 seconds, and the workflow records build and execution times in separate steps.
+Maintainers can also run the workflow manually for a selected ref. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
 
-A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds, fuzz smoke runs, and tests.
+A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds and tests.
 
 Run the full test suite with Cargo:
 

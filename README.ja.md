@@ -24,6 +24,7 @@ README.ja.md はその日本語訳である。
 - [形式検証対象モデルの境界と実装対応](docs/research/formal-verification-models.md)
 
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
+外部 `peg-hs` CLI を使うときは、子プロセスの標準出力を読みながら CBOR を復号する。
 また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
 [帰納的契約の試作](docs/adr/0048-check-inductive-contracts.md)は、自然数上の純粋関数の数学的モデルに対する明示的な証明を検査する。
@@ -87,6 +88,8 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
+内蔵コンパイラバックエンドは mimoid の `bc9577af801014052b806afba49510cdae448b06` に固定している。更新の経緯は [Emet ADR 0061](docs/adr/0061-sync-mimoid-head.md) を参照。
+
 ## 開発
 
 [adr-guard](https://github.com/tett23/adr-guard) の v0.14.0 以降をインストールし、クローンごとに Git のフックを有効化する。
@@ -102,16 +105,19 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` は `adr-guard` を使って、確定済みの ADR がステータス行とリンクを除いて書き換えられていないかと、ADR への参照にリンクが付いているかを確かめる。
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
-ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、WASI の結合テスト、および LSP の予算検査を並列に実行する。
-静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドを検証し、12 のファジングターゲットをスモークテストする（[CI ワークフロー](.github/workflows/ci.yml)）。
+ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
+WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
+ネイティブ CI は静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 
 Docs ワークフローは文書と ADR を検査する。
 Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4 の証明と TLC のモデルを検査する。
-定期ファジングは隔離された `fuzz/` ワークスペースで各ターゲットを週 2 回、600 秒ずつ実行する（[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)、[定期ファジングワークフロー](.github/workflows/fuzz-scheduled.yml)）。
+定期ファジングは毎日 03:23 JST に隔離された `fuzz/` ワークスペースの全 12 ターゲットをビルドして実行する。
+各ターゲットを 600 秒ずつ実行し、ビルドと実行の時間を別々のステップで記録する。
+メンテナーは対象の ref を選んで手動でも実行できる（[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)、[定期ファジングワークフロー](.github/workflows/fuzz-scheduled.yml)）。
 
-変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルド、ファズスモーク実行、およびテストを省略する構成としている。
+変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する。
 
 全テストスイートは次のコマンドで実行できる。
 

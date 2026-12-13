@@ -42,7 +42,10 @@
 ソースコードの解析入力として、`tett23/peg-hs` rc8（`tett23/peg-hs ADR 0107` および `tett23/peg-hs ADR 0108`）が `peg-hs parse --format cbor` で出力する CBOR 形式の `{ cst, ast, errors }`、および既存の rc7 互換 `--format json` 出力を使用する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
 CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 Rust 実装とし、RFC 8949 第 4.1 節（Preferred Serialization）に適合する主の型 `0`（`u64`）、`1`（`i64` 範囲の負の整数）、`3`（有効な UTF-8 テキスト文字列）、`4`（定長配列）、`5`（メンバ順を保持する UTF-8 文字列鍵の定長写像）、および単純値 `0xf4`（`false`）、`0xf5`（`true`）、`0xf6`（`null`）のみを受理する。
 非最短の整数または長さ符号化、不定長（`info == 31`）、バイト列（主の型 `2`）、タグ（主の型 `6`）、浮動小数点数（`0xf9`、`0xfa`、`0xfb`）、単純値 `20..=22` 以外の単純値と予約 `info`（`28..=30`）、非文字列の写像鍵、不正 UTF-8、途中切れ EOF、先頭データ項目後の余剰バイト、ネスト深度上限 `DEFAULT_MAX_CBOR_DEPTH = 256` の超過、および `peg-hs` スキーマ違反はパニックせず診断コード `E01014` で拒否する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
-外部 `peg-hs` CLI との連携（`PegHsConfig`、`resolve_peg_hs_bin`、`run_peg_hs_parse_cbor`）は `--peg-hs`、環境変数 `PEG_HS`、および `PATH` の順に実行ファイルを解決し、`peg-hs parse --format cbor`（必要時 `--interpret`、`--entry`、`--ghc-arg` を付与）を起動して `decode_peg_cbor` で復号するとともに、`tett23/peg-hs ADR 0108` に従う開始規則配下の末尾 `ERROR` 子ノードを含む部分エラー CST と `ast: null` についても構造を損なわず `extract_doctests_from_cst` と診断報告へ接続する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
+外部 `peg-hs` CLI との連携（`PegHsConfig`、`resolve_peg_hs_bin`、`run_peg_hs_parse_cbor`）は `--peg-hs`、環境変数 `PEG_HS`、および `PATH` の順に実行ファイルを解決し、`peg-hs parse --format cbor`（必要時 `--interpret`、`--entry`、`--ghc-arg` を付与）を起動する。
+標準出力を固定容量のバッファを通して逐次復号し、標準エラーを並行して読み取る。
+CBOR データ項目を一つ復号した後に EOF と子プロセスの終了状態を確認する（[ADR 0056](adr/0056-read-peg-cbor-as-stream.md)）。
+解析結果は、`tett23/peg-hs ADR 0108` に従う開始規則配下の末尾 `ERROR` 子ノードを含む部分エラー CST と `ast: null` についても構造を損なわず `extract_doctests_from_cst` と診断報告へ接続する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
 さらに `tett23/peg-hs` rc10 の `libpeghs` C ABI（`peghs_grammar_load`、`peghs_grammar_free`、`peghs_parse`、`peghs_free`、`peghs_version`）によるインプロセス解析として、`src/peg_json.rs` に外部クレート非依存の `LibPegHs` と `LoadedPegGrammar`（`Send + Sync` および RAII 解放）、`PegHsConfig::libpeghs_path`、および `--libpeghs` フラグを備える（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md)）。
 既定の Unix 非 `musl` ビルドでは `dlopen`（`RTLD_LAZY | RTLD_LOCAL` かつ GHC RTS 常駐のための `RTLD_NODELETE`）と `dlsym` で実行時に動的ロードし、任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する。
 `run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
@@ -155,6 +158,7 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
   `emet.toml` プロジェクト配下でのビルド時は `resolve_project_from_dir` と `check_project_dir` により循環参照（`E03001`）と可視性違反（`E03002`）を検査したうえで全依存モジュールをトポロジカル順に統合し、エントリモジュールの公開関数名を維持しつつ他モジュールシンボルを `__mod_<id>__<name>` へ修飾して単一 `MCOR` へ出力する（[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
   `emet build` は `--emit mcore-ir` を除き内蔵の `mimoid::compile_mcore_binary` 経路へ一本化されており（[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)）、`--link-mcor <PATH>` の反復指定および `link_mcore_binaries_with_mimoid` による複数 `.mcor` モジュールの静的結合（衝突は `E09008` で拒否）を含めて `wasm32-unknown-unknown`、`wasm32-wasip1`（`main` 存在時 `_start` 出力）、`wasm32-wasip2`（コンポーネント）、およびネイティブ 4 ターゲット（`aarch64-apple-darwin`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`）向けの `--emit <auto|wasm|exe|obj|staticlib|sharedlib>` 出力を生成する（[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）。
   ただし、ネイティブターゲットへの `--emit wasm` 指定および `wasm32-wasip2` への `staticlib` / `sharedlib` 指定は、出力ファイルを生成せず `E09009`（CLI 終了コード `2`）で拒否する（[ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)）。
+  内蔵バックエンドは mimoid の `bc9577af801014052b806afba49510cdae448b06` をルートと fuzz のワークスペースで使う（[Emet ADR 0061](adr/0061-sync-mimoid-head.md)）。
   一方で `mCore` から `mSSA` への VM 経路（`compile_and_run_compiled`）は差動検証と `Rat` 評価用に維持し、`LetRec` などの VM 未対応要素は構造化エラーで明示的に失敗させ、`65` ワード以上（`2^4096` 以上）の整数（`E09001`）、`Rat` リテラル（`E09002`）、未解決レコードフィールド（`E09003`）、不正ヘッダおよび旧 JSON（`E09004`）、途中切れ EOF と余剰バイト（`E09005`）、範囲外文字列索引と未知または v1 不正タグ（`E09006`）、ネスト深度 `4096` 超過（`E09007`）、ならびにモジュール構造不整合や空名・重複 `LetRec` 束縛（`E09008`）は専用診断コードで拒否する。
 - **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、ロスレス CST フォーマッタの連続空行圧縮と 2 スペース字下げと効果行整列の停止性および冪等性モデル（`formal/Fmt.lean`、[ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md)）、LSP の UTF-8 と UTF-16 位置変換の境界と単調性と往復対応モデル（`formal/LspUtf16.lean`、[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md)）、バイナリ `mcore-ir v1/v2` の ZigZag 往復単射と有界 unsigned LEB128 往復と `HandlerKind` 分類の網羅性および一意性と v2 ヘッダフラグ境界（マスク `31`、`0x001F`）および `ValType`/`PrimOp` タグ境界と 64 ワード上限定理と拡張式（タグ `0..=29`、`LetRec` 含む）深さ `4096` 上限停止性モデル（`formal/McoreIr.lean`、[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）、RFC 8949 最短ヘッダ符号化の往復一意性と深度上限 `256` 停止性モデル（`formal/Cbor.lean`、[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、インメモリ ELF64 vDSO 境界と検査付き時刻演算モデル（`formal/VdsoAndSyscall.lean`、[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）、DNS 圧縮名前復号の停止性および上限モデル（`formal/DnsName.lean`、[ADR 0011](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、TLS 1.2/1.3 ハンドシェイクおよび X.509 検証の安全性と停止性モデル（`formal/TlsHandshake.tla`、`formal/X509Verify.lean`、[ADR 0013](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)）、および並列テストスケジューラとタイムアウトおよび状態機械出力照合の安全性仕様（`formal/TestScheduler.tla`、`formal/TestTimeoutAndModel.tla`、[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）、`rust-toolchain.toml`（`1.100.0`、`rustfmt` および `clippy` 固定）、および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg`、`formal/TestTimeoutAndModel.cfg`、`formal/TlsHandshake.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
@@ -317,7 +321,11 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
 - **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
-- **CI スモーク実行と定期ファジング**：プルリクエストおよび `main` プッシュ時は [CI ワークフロー](../.github/workflows/ci.yml) の `fuzz` ジョブ（`docs_only != 'true'` のみ）が全 12 ターゲットを 30 秒ずつスモーク実行し、週 2 回（毎週月曜・木曜 03:23 UTC）の [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) がコーパスをキャッシュ継承しながら `--seeds` 付きで 600 秒ずつ実行する。
+- [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
+  手動実行では選択した ref を検査する。
+  全 12 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
+  プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
 
 ## 性能予算と CI 運用
 
@@ -326,14 +334,18 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、`rust-wasi-tests`、`rust-lsp-budget` を `classify` の後で並列実行する。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget` を `classify` の後で並列実行する。
   結合テストのターゲットは Cargo メタデータから取得する。
-  `adr0030` はリリースバイナリを使う `rust-lsp-budget` で、`adr0037` から `adr0041` は `wasm32-wasip1` を用意した `rust-wasi-tests` で実行する。
+  `adr0030` の LSP 回帰テストと `adr0037_native` のホスト OS 回帰テストは通常の結合テストに含める。
+  `rust-wasi-core` は `rustc --test` で `adr0037` の検査バイナリを作り、WASI のビルドと静的ライブラリの検査を行う（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
+  `adr0038` から `adr0041` は `rust-wasi-regressions` で実行する。
+  WASI の二つのジョブは、それぞれの runner に `wasm32-wasip1` を用意する（[ADR 0059](adr/0059-split-wasi-integration-checks.md)）。
   残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
-  五種類のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
-  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査し、`fuzz` は 12 ターゲットをスモークテストする（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。
-  `validate-budgets.sh` は模擬 CI 履歴（`count: 20`、`p95: 300`）を使い、`bin/budget-check --measure-to` の全 5 行が検査結果の `R` 行になることを確かめる（[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+  lint、テスト、LSP 予算検査のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
+  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+- `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
+  このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
+  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
@@ -368,7 +380,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md) により補足）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
-- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
+- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`superseded`、PR と main プッシュ時の割り当てを [ADR 0055](adr/0055-share-pr-fuzz-builds.md) で更新し、[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) で夜間に移管）
 - [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`superseded`、ネイティブ CI の割り当てを [ADR 0053](adr/0053-split-pr-ci-rust-jobs.md) で置換）
 - [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
@@ -377,7 +389,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0035: 取り込み解決、網羅性検査、および名前衝突診断の修正と閉包検査およびロード時エフェクト検証](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)（`accepted`）
 - [ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備](adr/0036-golem-stdlib-list-and-string-functions.md)（`accepted`）
 - [ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応](adr/0037-wasm32-wasip1-staticlib-support.md)（`accepted`）
-- [ADR 0038: `mimoid` HEAD（`ADR 0026`–`ADR 0032`）への追従および `CompileOptions` 構築更新](adr/0038-mimoid-head-sync-and-compile-options.md)（`accepted`）
+- [ADR 0038: `mimoid` HEAD（`ADR 0026`–`ADR 0032`）への追従および `CompileOptions` 構築更新](adr/0038-mimoid-head-sync-and-compile-options.md)（`superseded`、固定リビジョンは [Emet ADR 0061](adr/0061-sync-mimoid-head.md) により更新）
 - [ADR 0039: Emet 組み込みプロファイラ（コンパイルパイプライン、LSP 解析、および CEK 評価器）](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)（`accepted`）
 - [ADR 0040: 型検査、フォーマッタ、`mCore`、LSP、および CEK 評価器の非破壊高速化](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)（`accepted`）
 - [ADR 0041: CEK 評価器の非複製共有式 IR、継続スライス化、および環境キャッシュ](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)（`accepted`）
