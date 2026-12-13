@@ -1,0 +1,313 @@
+use emet::compiler::mcore_ir::compile_source_to_mcore_ir;
+use emet::compiler::{BuildConfig, compile_and_run_compiled};
+use emet::diagnostic::{Diagnostic, DiagnosticBag};
+use emet::eval::{EvalConfig, Value, compile_and_eval};
+use emet::json::parse_json;
+use emet::lsp::LspServer;
+use emet::numeric::BigInt;
+use emet::stdlib::{lookup_qualified, parsed_stdlib_module, prelude_exports};
+use emet::syntax::parse_module;
+
+fn evaluate(source: &str) -> Result<Value, Vec<Diagnostic>> {
+    compile_and_eval(
+        "adr0044.emet",
+        source,
+        "main",
+        Vec::new(),
+        &EvalConfig::default(),
+    )
+    .map(|outcome| outcome.value)
+    .map_err(|errors| errors.resolve())
+}
+
+fn int(number: i64) -> Value {
+    Value::Int(BigInt::from_i64(number))
+}
+
+fn data(ctor_name: &str, type_name: &str, fields: Vec<Value>) -> Value {
+    Value::Data {
+        type_name: type_name.into(),
+        ctor_name: ctor_name.into(),
+        type_module: None,
+        fields,
+        field_names: None,
+    }
+}
+
+fn just(value: Value) -> Value {
+    data("Just", "Maybe", vec![value])
+}
+
+fn nothing() -> Value {
+    data("Nothing", "Maybe", vec![])
+}
+
+#[test]
+fn adr0044_i1_alternative_monad_plus_and_contravariant() {
+    let source = r#"
+import std::Control::Applicative
+import std::Control::Monad
+import std::Data::Functor::Contravariant
+import std::String
+
+bigger :: Int -> Bool
+bigger n = n > 2
+
+main :: (Maybe Int, List Int, Maybe Unit, Maybe (Maybe Int), Maybe Int, List Int, Bool)
+main = (
+  Applicative.alt Nothing (Just 7),
+  Monad.mplus [1] [2],
+  Applicative.guard False,
+  Applicative.optional Nothing,
+  Applicative.asum [Nothing, Just 9, Just 10],
+  Monad.msum [[1], [], [2]],
+  Contravariant.getPredicate (Contravariant.contramap String.length (Predicate bigger)) "abc"
+)
+"#;
+    assert_eq!(
+        evaluate(source).unwrap(),
+        Value::Tuple(vec![
+            just(int(7)),
+            Value::List(vec![int(1), int(2)]),
+            nothing(),
+            just(nothing()),
+            just(int(9)),
+            Value::List(vec![int(1), int(2)]),
+            Value::Bool(true),
+        ])
+    );
+}
+
+#[test]
+fn adr0044_i2_tuples_pure_functions_and_effect_rejection() {
+    let source = r#"
+import std::Data::Bifunctor
+import std::Data::Profunctor
+import std::Control::Comonad
+import std::Control::Category
+import std::Data::Semigroupoid
+import std::Control::Arrow
+import std::String
+
+inc :: Int -> Int
+inc x = x + 1
+dec :: Int -> Int
+dec x = x - 1
+negateInt :: Int -> Int
+negateInt x = -x
+
+main :: ((Int, String), Int, String, Int, Int, (Int, Int))
+main = (
+  Bifunctor.bimap inc show (1, 2),
+  Comonad.extract (Comonad.extract (Comonad.duplicate (NonEmpty 10 [20]))),
+  Profunctor.dimap String.length show inc "ab",
+  Category.cid 42,
+  Semigroupoid.comp negateInt String.length "abc",
+  Arrow.splitA inc dec (1, 5)
+)
+"#;
+    assert_eq!(
+        evaluate(source).unwrap(),
+        Value::Tuple(vec![
+            Value::Tuple(vec![int(2), Value::String("2".into())]),
+            int(10),
+            Value::String("3".into()),
+            int(42),
+            int(-3),
+            Value::Tuple(vec![int(2), int(4)]),
+        ])
+    );
+    let effectful = r#"
+import std::Data::Semigroupoid
+effect Tick {
+  tick :: Int -> Int
+}
+tickOnce :: Int -> <Tick> Int
+tickOnce x = perform tick x
+main :: Int -> Int
+main = Semigroupoid.comp id tickOnce
+"#;
+    let diagnostics = evaluate(effectful).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.code().as_str() == "E04001" && diag.message().contains("effect")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn adr0044_i3_kleisli_and_lazy_fixed_points() {
+    let source = r#"
+import std::Control::Arrow
+import std::Control::Monad::Fix
+
+factStep :: (Int -> Int) -> Maybe (Int -> Int)
+factStep recur = Just (fact recur)
+fact :: lazy (Int -> Int) -> Int -> Int
+fact recur n = n == 0 ? ((-1) + 2) : n * recur (n - 1)
+leftInput :: Either Int String
+leftInput = Left three
+three :: Int
+three = 3
+
+main :: (Maybe Int, Int, Maybe (Either Int String))
+main = (applyMaybe (MonadFix.mfix factStep) 5, Arrow.loopA feedback 5, Arrow.runKleisli (Arrow.leftA liftMaybe) leftInput) where {
+  applyMaybe :: Maybe (Int -> Int) -> Int -> Maybe Int
+  applyMaybe value n = case value of {
+    Just f -> Just (f n)
+    Nothing -> Nothing
+  }
+  feedback :: (Int, Int) -> (Int, Int)
+  feedback (n, _) = (n + 1, n)
+  liftMaybe :: Kleisli Maybe Int Int
+  liftMaybe = Kleisli Just
+}
+"#;
+    assert_eq!(
+        evaluate(source).unwrap(),
+        Value::Tuple(vec![
+            just(int(120)),
+            int(6),
+            just(data("Left", "Either", vec![int(3)])),
+        ])
+    );
+    let strict_cycle = r#"
+import std::Control::Monad::Fix
+strictCycle :: Int -> Maybe Int
+strictCycle n = Just (n + 1)
+pub main :: Maybe Int
+main = MonadFix.mfix strictCycle
+"#;
+    let compiled_fixed = r#"
+import std::Control::Arrow
+import std::Control::Monad::Fix
+factStep :: (Int -> Int) -> Maybe (Int -> Int)
+factStep recur = Just (fact recur)
+fact :: lazy (Int -> Int) -> Int -> Int
+fact recur n = n == 0 ? ((-1) + 2) : n * recur (n - 1)
+applyMaybe :: Maybe (Int -> Int) -> Int -> Maybe Int
+applyMaybe value n = case value of {
+  Just f -> Just (f n)
+  Nothing -> Nothing
+}
+feedback :: (Int, Int) -> (Int, Int)
+feedback (n, _) = (n + 1, n)
+identityLoop :: Kleisli Maybe (Int, Int) (Int, Int)
+identityLoop = Kleisli Just
+five :: Int
+five = (-1) + 6
+pub main :: (Maybe Int, Int, Maybe Int)
+main = (
+  applyMaybe (MonadFix.mfix factStep) five,
+  Arrow.loopA feedback five,
+  Arrow.runKleisli (Arrow.loopA identityLoop) five
+)
+"#;
+    let compiled = |program| {
+        compile_and_run_compiled(
+            "adr0044_vm.emet",
+            program,
+            "main",
+            Vec::new(),
+            &EvalConfig::default(),
+            &BuildConfig::default(),
+        )
+        .map(|r| r.value)
+        .map_err(|bag| bag.resolve())
+    };
+    let expected = Value::Tuple(vec![just(int(120)), int(6), just(int(5))]);
+    assert_eq!(evaluate(compiled_fixed).unwrap(), expected);
+    assert_eq!(compiled(compiled_fixed).unwrap(), expected);
+    let vm_errors = compiled(strict_cycle).unwrap_err();
+    assert!(
+        vm_errors
+            .iter()
+            .any(|diag| diag.code().as_str() == "E04102"),
+        "{vm_errors:?}"
+    );
+    let diagnostics = evaluate(strict_cycle).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.code().as_str() == "E04102"),
+        "{diagnostics:?}"
+    );
+
+    let lower = r#"
+import std::Control::Category
+pub main :: Int
+main = Category.cid 42
+"#;
+    assert!(
+        !compile_source_to_mcore_ir("adr0044_ir.emet", lower, &BuildConfig::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn adr0044_i4_prelude_is_unchanged_and_lsp_resolves_methods() {
+    let prelude = prelude_exports();
+    assert_eq!(prelude.len(), 124);
+    for name in ["first", "alt", "mfix", "loopA", "appA"] {
+        assert!(!prelude.iter().any(|sig| sig.name == name));
+    }
+    assert_eq!(
+        evaluate("main :: Int\nmain = first where {\nfirst :: Int\nfirst = 1\n}\n").unwrap(),
+        int(1)
+    );
+    let implicit_method = "main :: Maybe Int\nmain = alt Nothing (Just 7)\n";
+    assert!(evaluate(implicit_method).is_err());
+    let implicit_wrapper = "main :: Identity Int\nmain = Identity 1\n";
+    assert!(evaluate(implicit_wrapper).is_err());
+    let imported_wrapper = format!("import std::Data::Functor::Identity\n{implicit_wrapper}");
+    assert_eq!(
+        evaluate(&imported_wrapper).unwrap(),
+        data("Identity", "Identity", vec![int(1)])
+    );
+
+    let mut server = LspServer::new();
+    let mut response = |json: &str| server.handle_message(&parse_json(json).unwrap());
+    let _ = response(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let _ = response(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/adr0044.emet","languageId":"emet","version":1,"text":"import std::Control::Arrow\nmain :: (Int, Int) -> (Int, Int)\nmain = Arrow.firstA id\n"}}}"#,
+    );
+    let hover = response(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/adr0044.emet"},"position":{"line":2,"character":15}}}"#,
+    );
+    assert!(
+        format!("{hover:?}").contains("Arrow.firstA") && format!("{hover:?}").contains("->"),
+        "{hover:?}"
+    );
+}
+
+#[test]
+fn adr0044_a1_embedded_modules_and_hierarchical_aliases() {
+    for (module, alias, method) in [
+        ("Alternative", "Control.Applicative", "alt"),
+        ("MonadPlus", "Control.Monad", "mplus"),
+        ("MonadFix", "Control.Monad.Fix", "mfix"),
+        ("Contravariant", "Data.Functor.Contravariant", "contramap"),
+        ("Bifunctor", "Data.Bifunctor", "bimap"),
+        ("Profunctor", "Data.Profunctor", "dimap"),
+        ("Comonad", "Control.Comonad", "extract"),
+        ("Semigroupoid", "Data.Semigroupoid", "comp"),
+        ("Category", "Control.Category", "cid"),
+        ("Arrow", "Control.Arrow", "arr"),
+        ("Identity", "Data.Functor.Identity", "runIdentity"),
+    ] {
+        assert!(parsed_stdlib_module(module).is_some(), "{module}");
+        assert!(parsed_stdlib_module(alias).is_some(), "{alias}");
+        assert_eq!(
+            lookup_qualified(module, method).unwrap().canonical,
+            lookup_qualified(alias, method).unwrap().canonical,
+            "{module}/{alias}"
+        );
+    }
+    let source = "import std::Control::Arrow\nimport std::Data::Functor::Identity\n";
+    let mut bag = DiagnosticBag::new();
+    let module = parse_module("adr0044_aliases.emet", source, &mut bag).unwrap();
+    emet::check::check_module("adr0044_aliases.emet", source, &module, &mut bag);
+    assert!(!bag.has_errors(false), "{:?}", bag.resolve());
+}

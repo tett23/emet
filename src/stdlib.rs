@@ -42,6 +42,17 @@ const ALL_STD_MODULES: &[&str] = &[
     "Applicative",
     "Monad",
     "MonadFail",
+    "Alternative",
+    "MonadPlus",
+    "MonadFix",
+    "Contravariant",
+    "Bifunctor",
+    "Profunctor",
+    "Comonad",
+    "Semigroupoid",
+    "Category",
+    "Arrow",
+    "Identity",
     "Foldable",
     "Traversable",
     "List",
@@ -85,6 +96,38 @@ const ALL_STD_MODULES: &[&str] = &[
     "Test.Doc",
 ];
 
+pub(crate) const TYPECLASSOPEDIA_MODULES: &[&str] = &[
+    "Alternative",
+    "MonadPlus",
+    "MonadFix",
+    "Contravariant",
+    "Bifunctor",
+    "Profunctor",
+    "Comonad",
+    "Semigroupoid",
+    "Category",
+    "Arrow",
+    "Identity",
+];
+
+pub(crate) const TYPECLASSOPEDIA_CLASS_NAMES: &[&str] = &[
+    "Alternative",
+    "MonadPlus",
+    "MonadFix",
+    "Contravariant",
+    "Bifunctor",
+    "Profunctor",
+    "Comonad",
+    "Semigroupoid",
+    "Category",
+    "Arrow",
+    "ArrowZero",
+    "ArrowPlus",
+    "ArrowChoice",
+    "ArrowApply",
+    "ArrowLoop",
+];
+
 /// Returns all canonical standard library module names.
 #[must_use]
 pub const fn all_module_names() -> &'static [&'static str] {
@@ -95,108 +138,7 @@ pub const fn all_module_names() -> &'static [&'static str] {
 #[must_use]
 pub fn is_std_module(segments: &[String]) -> bool {
     let joined = segments.join("::");
-    matches!(
-        joined.as_str(),
-        "Prelude"
-            | "Eq"
-            | "Ord"
-            | "Show"
-            | "Read"
-            | "Enum"
-            | "Bounded"
-            | "Num"
-            | "Real"
-            | "Integral"
-            | "Fractional"
-            | "RealFrac"
-            | "Semigroup"
-            | "Monoid"
-            | "Functor"
-            | "Applicative"
-            | "Monad"
-            | "MonadFail"
-            | "Foldable"
-            | "Traversable"
-            | "List"
-            | "NonEmpty"
-            | "Char"
-            | "String"
-            | "Symbol"
-            | "Bytes"
-            | "ByteString"
-            | "ByteString::Char8"
-            | "Text"
-            | "Text::Encoding"
-            | "Data::ByteString"
-            | "Data::ByteString::Strict"
-            | "Data::ByteString::Char8"
-            | "Data::Text"
-            | "Data::Text::Encoding"
-            | "Map"
-            | "Set"
-            | "Maybe"
-            | "Either"
-            | "Function"
-            | "Tuple"
-            | "Int"
-            | "Word"
-            | "Bits"
-            | "Ratio"
-            | "File"
-            | "Dir"
-            | "Path"
-            | "Env"
-            | "Exit"
-            | "Timeout"
-            | "Process"
-            | "Time"
-            | "Net"
-            | "Console"
-            | "Clock"
-            | "Test"
-            | "Test::Assert"
-            | "Test::Spec"
-            | "Test::Prop"
-            | "Test::Prop::Exhaustive"
-            | "Test::Prop::StateMachine"
-            | "Test::Golden"
-            | "Test::Doc"
-            | "Data::List"
-            | "Data::List::NonEmpty"
-            | "Data::Maybe"
-            | "Data::Either"
-            | "Data::Tuple"
-            | "Data::Function"
-            | "Data::Char"
-            | "Data::Map"
-            | "Data::Set"
-            | "Data::String"
-            | "Data::Bytes"
-            | "Data::Int"
-            | "Data::Word"
-            | "Data::Bits"
-            | "Data::Ratio"
-            | "Data::Semigroup"
-            | "Data::Monoid"
-            | "Data::Functor"
-            | "Data::Foldable"
-            | "Data::Traversable"
-            | "Control::Monad"
-            | "Control::Monad::Fail"
-            | "Control::Applicative"
-            | "Control::Functor"
-            | "System::File"
-            | "System::Dir"
-            | "System::Path"
-            | "System::Env"
-            | "System::Exit"
-            | "System::Timeout"
-            | "System::Process"
-            | "System::Time"
-            | "System::Net"
-            | "System::Console"
-            | "System::Clock"
-    )
+    ALL_STD_MODULES.contains(&normalize_module_name(&joined))
 }
 
 /// Normalizes hierarchical aliases like `Data.List` or `System.File` to canonical module names.
@@ -253,6 +195,15 @@ pub fn normalize_module_name(module: &str) -> &str {
         "Test::Prop::StateMachine" => "Test.Prop.StateMachine",
         "Test::Golden" => "Test.Golden",
         "Test::Doc" => "Test.Doc",
+        "Control.Monad.Fix" | "Control::Monad::Fix" => "MonadFix",
+        "Data.Functor.Contravariant" | "Data::Functor::Contravariant" => "Contravariant",
+        "Data.Bifunctor" | "Data::Bifunctor" => "Bifunctor",
+        "Data.Profunctor" | "Data::Profunctor" => "Profunctor",
+        "Control.Comonad" | "Control::Comonad" => "Comonad",
+        "Data.Semigroupoid" | "Data::Semigroupoid" => "Semigroupoid",
+        "Control.Category" | "Control::Category" => "Category",
+        "Control.Arrow" | "Control::Arrow" => "Arrow",
+        "Data.Functor.Identity" | "Data::Functor::Identity" => "Identity",
         other => other,
     }
 }
@@ -298,6 +249,334 @@ const fn eff_fn(
 }
 
 const STD_EXPORTS: &[StdExportSig] = &[
+    pure_fn(
+        "Alternative",
+        "empty",
+        "Alternative.empty",
+        "Alternative f => f a",
+        0,
+        false,
+    ),
+    pure_fn(
+        "Alternative",
+        "alt",
+        "Alternative.alt",
+        "Alternative f => f a -> f a -> f a",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Alternative",
+        "guard",
+        "Alternative.guard",
+        "Alternative f => Bool -> f Unit",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Alternative",
+        "optional",
+        "Alternative.optional",
+        "Alternative f => f a -> f (Maybe a)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Alternative",
+        "asum",
+        "Alternative.asum",
+        "(Foldable t, Alternative f) => t (f a) -> f a",
+        1,
+        false,
+    ),
+    pure_fn(
+        "MonadPlus",
+        "mzero",
+        "MonadPlus.mzero",
+        "MonadPlus m => m a",
+        0,
+        false,
+    ),
+    pure_fn(
+        "MonadPlus",
+        "mplus",
+        "MonadPlus.mplus",
+        "MonadPlus m => m a -> m a -> m a",
+        2,
+        false,
+    ),
+    pure_fn(
+        "MonadPlus",
+        "msum",
+        "MonadPlus.msum",
+        "(Foldable t, MonadPlus m) => t (m a) -> m a",
+        1,
+        false,
+    ),
+    pure_fn(
+        "MonadFix",
+        "mfix",
+        "MonadFix.mfix",
+        "MonadFix m => (a -> m a) -> m a",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "contramap",
+        "Contravariant.contramap",
+        "Contravariant f => (a -> b) -> f b -> f a",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "phantom",
+        "Contravariant.phantom",
+        "(Functor f, Contravariant f) => f a -> f b",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "getPredicate",
+        "Contravariant.getPredicate",
+        "Predicate a -> a -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "getComparison",
+        "Contravariant.getComparison",
+        "Comparison a -> a -> a -> Ordering",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "getEquivalence",
+        "Contravariant.getEquivalence",
+        "Equivalence a -> a -> a -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Contravariant",
+        "getOp",
+        "Contravariant.getOp",
+        "Op r a -> a -> r",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Bifunctor",
+        "bimap",
+        "Bifunctor.bimap",
+        "Bifunctor p => (a -> <|e> b) -> (c -> <|e> d) -> p a c -> <|e> p b d",
+        3,
+        false,
+    ),
+    pure_fn(
+        "Bifunctor",
+        "first",
+        "Bifunctor.first",
+        "Bifunctor p => (a -> <|e> b) -> p a c -> <|e> p b c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Bifunctor",
+        "second",
+        "Bifunctor.second",
+        "Bifunctor p => (b -> <|e> c) -> p a b -> <|e> p a c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Profunctor",
+        "dimap",
+        "Profunctor.dimap",
+        "Profunctor p => (a -> b) -> (c -> d) -> p b c -> p a d",
+        3,
+        false,
+    ),
+    pure_fn(
+        "Profunctor",
+        "lmap",
+        "Profunctor.lmap",
+        "Profunctor p => (a -> b) -> p b c -> p a c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Profunctor",
+        "rmap",
+        "Profunctor.rmap",
+        "Profunctor p => (b -> c) -> p a b -> p a c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Comonad",
+        "extract",
+        "Comonad.extract",
+        "Comonad w => w a -> a",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Comonad",
+        "duplicate",
+        "Comonad.duplicate",
+        "Comonad w => w a -> w (w a)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Comonad",
+        "extend",
+        "Comonad.extend",
+        "Comonad w => (w a -> <|e> b) -> w a -> <|e> w b",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Semigroupoid",
+        "comp",
+        "Semigroupoid.comp",
+        "Semigroupoid k => k b c -> k a b -> k a c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Category",
+        "cid",
+        "Category.cid",
+        "Category k => k a a",
+        0,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "arr",
+        "Arrow.arr",
+        "Arrow k => (a -> b) -> k a b",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "firstA",
+        "Arrow.firstA",
+        "Arrow k => k a b -> k (a, c) (b, c)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "secondA",
+        "Arrow.secondA",
+        "Arrow k => k a b -> k (c, a) (c, b)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "splitA",
+        "Arrow.splitA",
+        "Arrow k => k a b -> k c d -> k (a, c) (b, d)",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "fanout",
+        "Arrow.fanout",
+        "Arrow k => k a b -> k a c -> k a (b, c)",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "zeroArrow",
+        "ArrowZero.zeroArrow",
+        "ArrowZero k => k a b",
+        0,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "plusArrow",
+        "ArrowPlus.plusArrow",
+        "ArrowPlus k => k a b -> k a b -> k a b",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "leftA",
+        "ArrowChoice.leftA",
+        "ArrowChoice k => k a b -> k (Either a c) (Either b c)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "rightA",
+        "ArrowChoice.rightA",
+        "ArrowChoice k => k a b -> k (Either c a) (Either c b)",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "splitChoice",
+        "ArrowChoice.splitChoice",
+        "ArrowChoice k => k a b -> k c d -> k (Either a c) (Either b d)",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "fanin",
+        "ArrowChoice.fanin",
+        "ArrowChoice k => k a c -> k b c -> k (Either a b) c",
+        2,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "appA",
+        "ArrowApply.appA",
+        "ArrowApply k => k (k a b, a) b",
+        0,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "loopA",
+        "ArrowLoop.loopA",
+        "ArrowLoop k => k (a, d) (b, d) -> k a b",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Arrow",
+        "runKleisli",
+        "Arrow.runKleisli",
+        "Kleisli m a b -> a -> m b",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Identity",
+        "runIdentity",
+        "Identity.runIdentity",
+        "Identity a -> a",
+        1,
+        false,
+    ),
     // ---- Prelude ----
     pure_fn("Prelude", "id", "Function.id", "a -> a", 1, true),
     pure_fn("Prelude", "const", "Function.const", "a -> b -> a", 2, true),
@@ -4744,6 +5023,14 @@ pub fn all_exported_signatures() -> Vec<StdExportSig> {
     STD_EXPORTS.to_vec()
 }
 
+fn export_belongs_to(export: &StdExportSig, module: &str) -> bool {
+    export.module == module
+        || matches!(
+            (module, export.module),
+            ("Applicative", "Alternative") | ("Monad", "MonadPlus")
+        )
+}
+
 /// Returns all exported function signatures belonging to `module`.
 #[must_use]
 pub fn module_exports(module: &str) -> Vec<StdExportSig> {
@@ -4751,7 +5038,7 @@ pub fn module_exports(module: &str) -> Vec<StdExportSig> {
     STD_EXPORTS
         .iter()
         .copied()
-        .filter(|e| e.module == norm)
+        .filter(|e| export_belongs_to(e, norm))
         .collect()
 }
 
@@ -4772,7 +5059,7 @@ pub fn lookup_qualified(module: &str, name: &str) -> Option<StdExportSig> {
     STD_EXPORTS
         .iter()
         .copied()
-        .find(|e| e.module == norm && e.name == name)
+        .find(|e| export_belongs_to(e, norm) && e.name == name)
 }
 
 /// Resolves `Expr::Qualified(segs)` such as `["List", "foldl'"]` or `["Data", "List", "map"]`.
@@ -4805,6 +5092,20 @@ pub fn lookup_by_canonical(canonical: &str) -> Option<StdExportSig> {
 
 const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
     ("Prelude", include_str!("../stdlib/Prelude.emet")),
+    ("Alternative", include_str!("../stdlib/Alternative.emet")),
+    ("MonadPlus", include_str!("../stdlib/MonadPlus.emet")),
+    ("MonadFix", include_str!("../stdlib/MonadFix.emet")),
+    (
+        "Contravariant",
+        include_str!("../stdlib/Contravariant.emet"),
+    ),
+    ("Bifunctor", include_str!("../stdlib/Bifunctor.emet")),
+    ("Profunctor", include_str!("../stdlib/Profunctor.emet")),
+    ("Comonad", include_str!("../stdlib/Comonad.emet")),
+    ("Semigroupoid", include_str!("../stdlib/Semigroupoid.emet")),
+    ("Category", include_str!("../stdlib/Category.emet")),
+    ("Arrow", include_str!("../stdlib/Arrow.emet")),
+    ("Identity", include_str!("../stdlib/Identity.emet")),
     ("Eq", include_str!("../stdlib/Eq.emet")),
     ("Ord", include_str!("../stdlib/Ord.emet")),
     ("Show", include_str!("../stdlib/Show.emet")),

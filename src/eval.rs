@@ -7,6 +7,8 @@
 //! - Mutual tail-call optimization (constant non-tail frame depth, `I3`)
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
+mod typeclassopedia;
+
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -1113,6 +1115,73 @@ impl Program {
             },
         );
         ctor_order.insert("NonEmpty".to_owned(), 0);
+        for name in crate::stdlib::TYPECLASSOPEDIA_MODULES {
+            let Some(module) = crate::stdlib::parsed_stdlib_module(name) else {
+                continue;
+            };
+            for decl in &module.decls {
+                match &decl.node {
+                    Decl::Data {
+                        name,
+                        params,
+                        ctors: constructors,
+                        ..
+                    } => {
+                        for (index, ctor) in constructors.iter().enumerate() {
+                            let CtorKind::Positional(fields) = &ctor.node.kind else {
+                                continue;
+                            };
+                            ctor_order.insert(ctor.node.name.clone(), index);
+                            ctors.insert(
+                                ctor.node.name.clone(),
+                                CtorDef {
+                                    type_name: name.clone(),
+                                    ctor_name: ctor.node.name.clone(),
+                                    type_module: None,
+                                    arity: fields.len(),
+                                    field_names: None,
+                                    type_params: params
+                                        .iter()
+                                        .map(|param| param.name.clone())
+                                        .collect(),
+                                    field_types: fields
+                                        .iter()
+                                        .map(|field| field.node.clone())
+                                        .collect(),
+                                },
+                            );
+                        }
+                    }
+                    Decl::Class {
+                        params, methods, ..
+                    } => {
+                        let vars: Vec<_> = params.iter().map(|param| param.name.as_str()).collect();
+                        for method in methods {
+                            let Some(export) =
+                                crate::stdlib::lookup_qualified(name, &method.node.name)
+                            else {
+                                continue;
+                            };
+                            class_methods.insert(
+                                method.node.name.clone(),
+                                ClassMethodDispatch {
+                                    arity: export.arity,
+                                    dispatch_arg_pos: find_class_param_arg_pos(
+                                        &method.node.ty.node,
+                                        &vars,
+                                    ),
+                                    instances: BTreeMap::new(),
+                                    default_fn: None,
+                                    builtin_canonical: Some(export.canonical),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         for (idx, dep_ctor) in ["AllSucceed", "AllFinish"].iter().enumerate() {
             ctors.insert(
                 (*dep_ctor).to_owned(),
@@ -2554,7 +2623,9 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
             type_expr_head_name(&ty.node)
         }
         TypeExpr::Unit => Some("Unit".to_owned()),
+        TypeExpr::Tuple(items) if items.len() == 2 => Some("__Tuple2".to_owned()),
         TypeExpr::Tuple(_) => Some("Tuple".to_owned()),
+        TypeExpr::Fun { .. } | TypeExpr::DepFun { .. } => Some("__Fun".to_owned()),
         TypeExpr::Con(n) => Some(n.clone()),
         TypeExpr::App(f, _) => type_expr_head_name(&f.node),
         _ => None,
@@ -3222,6 +3293,7 @@ enum Frame {
 #[derive(Debug, Clone)]
 enum TraverseKind {
     List,
+    Identity,
     Maybe,
     NonEmpty,
     EitherRight,
@@ -3238,6 +3310,10 @@ enum MapMUnitKind {
 
 #[derive(Debug, Clone)]
 enum StdHoState {
+    Typeclassopedia {
+        next: Box<typeclassopedia::Continuation>,
+        tail: bool,
+    },
     ApplyOuter {
         outer: RuntimeVal,
         tail: bool,
@@ -6826,6 +6902,9 @@ impl<'a> Machine<'a> {
             return Ok(Control::ApplyVal { val, tail });
         }
 
+        if let Some(result) = self.eval_typeclassopedia(name, &args, tail) {
+            return result;
+        }
         match (name, args.as_slice()) {
             ("Maybe.bind", [_, _]) => {
                 let f = args.pop().unwrap();
@@ -6911,6 +6990,15 @@ impl<'a> Machine<'a> {
                         }));
                         self.apply_saturated_ctrl(f, vec![h], false)
                     }
+                    RuntimeVal::Data {
+                        type_name, fields, ..
+                    } if type_name == "Identity" => {
+                        self.push_identity_wrapper(tail);
+                        self.apply_saturated_ctrl(f, fields, false)
+                    }
+                    callable if runtime_val_type_name(&callable) == Some("__Fun") => {
+                        self.compose_reader(f, callable, tail)
+                    }
                     RuntimeVal::Tuple(mut elems) if !elems.is_empty() => {
                         let last = elems.pop().unwrap();
                         self.kont.push(Frame::StdHo(StdHoState::WrapTupleLast {
@@ -6942,6 +7030,21 @@ impl<'a> Machine<'a> {
                 let ma = args.pop().unwrap();
                 let mf = args.pop().unwrap();
                 match (mf, ma) {
+                    (
+                        RuntimeVal::Data {
+                            type_name: ftype,
+                            fields: mut functions,
+                            ..
+                        },
+                        RuntimeVal::Data {
+                            type_name: atype,
+                            fields,
+                            ..
+                        },
+                    ) if ftype == "Identity" && atype == "Identity" && functions.len() == 1 => {
+                        self.push_identity_wrapper(tail);
+                        self.apply_saturated_ctrl(functions.pop().unwrap(), fields, false)
+                    }
                     (RuntimeVal::Data { ctor_name: c1, .. }, _) if c1 == "Nothing" => {
                         Ok(Control::ApplyVal {
                             val: make_nothing(),
@@ -7203,6 +7306,12 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let m = args.pop().unwrap();
                 match m {
+                    RuntimeVal::Data {
+                        type_name, fields, ..
+                    } if type_name == "Identity" => self.apply_saturated_ctrl(f, fields, tail),
+                    callable if runtime_val_type_name(&callable) == Some("__Fun") => {
+                        self.bind_reader(callable, f, tail)
+                    }
                     RuntimeVal::Data { ref type_name, .. } if type_name == "Maybe" => {
                         self.eval_builtin_fn_control("Maybe.bind", vec![m, f], tail)
                     }
@@ -7248,6 +7357,9 @@ impl<'a> Machine<'a> {
                 let mb = args.pop().unwrap();
                 let ma = args.pop().unwrap();
                 match ma {
+                    RuntimeVal::Data { type_name, .. } if type_name == "Identity" => {
+                        Ok(Control::ApplyVal { val: mb, tail })
+                    }
                     RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
                         Ok(Control::ApplyVal {
                             val: make_nothing(),
@@ -8060,6 +8172,9 @@ impl<'a> Machine<'a> {
 
     fn step_std_ho(&mut self, state: StdHoState, val: RuntimeVal) -> EvalRes<StepResult> {
         match state {
+            StdHoState::Typeclassopedia { next, tail } => {
+                self.step_typeclassopedia(*next, val, tail)
+            }
             StdHoState::ApplyOuter { outer, tail } => Ok(StepResult::Next(
                 self.apply_saturated_ctrl(outer, vec![val], tail)?,
             )),
@@ -10597,6 +10712,9 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
             let n = list_cell_to_vec(cell).len();
             Ok(vec_to_list_val(vec![a.clone(); n]))
         }
+        RuntimeVal::Data { type_name, .. } if type_name == "Identity" => {
+            Ok(typeclassopedia::wrapper("Identity", "Identity", a.clone()))
+        }
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => Ok(make_nothing()),
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Just" => Ok(make_just(a.clone())),
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Left" => Ok(fb.clone()),
@@ -10646,6 +10764,12 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
 
 fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
     match head {
+        Some("Identity") => typeclassopedia::wrapper("Identity", "Identity", x),
+        Some("__Fun") => RuntimeVal::BuiltinFn {
+            name: "Function.const".to_owned(),
+            arity: 2,
+            args: vec![x],
+        },
         Some("List") => vec_to_list_val(vec![x]),
         Some("NonEmpty") => RuntimeVal::Data {
             type_name: "NonEmpty".to_owned(),
@@ -10670,6 +10794,9 @@ fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
 fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
     match val {
         RuntimeVal::List(cell) => Ok(list_cell_to_vec(cell)),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if type_name == "Identity" => Ok(fields.clone()),
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => Ok(Vec::new()),
         RuntimeVal::Data {
             ctor_name, fields, ..
@@ -10694,6 +10821,9 @@ fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
 fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal>)> {
     match val {
         RuntimeVal::List(cell) => Ok((TraverseKind::List, list_cell_to_vec(cell))),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if type_name == "Identity" => Ok((TraverseKind::Identity, fields.clone())),
         RuntimeVal::Data {
             ctor_name, fields, ..
         } if ctor_name == "Just" && fields.len() == 1 => {
@@ -10727,6 +10857,11 @@ fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal
 fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> EvalRes<RuntimeVal> {
     match kind {
         TraverseKind::List => Ok(vec_to_list_val(vals)),
+        TraverseKind::Identity => vals
+            .into_iter()
+            .next()
+            .map(|value| typeclassopedia::wrapper("Identity", "Identity", value))
+            .ok_or_else(|| Machine::err("E02101", "empty Identity traversal")),
         TraverseKind::Maybe => match vals.into_iter().next() {
             Some(v) => Ok(make_just(v)),
             None => Ok(make_nothing()),
@@ -11993,6 +12128,12 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
         RuntimeVal::String(_) => Some("String"),
         RuntimeVal::Symbol(_) => Some("Symbol"),
         RuntimeVal::List(_) => Some("List"),
+        RuntimeVal::Tuple(items) if items.len() == 2 => Some("__Tuple2"),
+        RuntimeVal::PartialFn { .. }
+        | RuntimeVal::BuiltinFn { .. }
+        | RuntimeVal::PartialCtor { .. }
+        | RuntimeVal::PartialClassMethod { .. }
+        | RuntimeVal::Continuation(_) => Some("__Fun"),
         RuntimeVal::Bytes(_) => Some("Bytes"),
         RuntimeVal::ByteString(_) => Some("ByteString"),
         RuntimeVal::Text(_) => Some("Text"),

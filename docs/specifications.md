@@ -105,9 +105,18 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **数値階層と基本型**：浮動小数点数を除いた任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、および 2 要素以上タプルを基本型とする。
 - **高階カインド（HKT）**：値型カインド `*`、型構築子カインド `* -> *`、および依存型用値種別（`Int -> * -> *` 等）を静的に検査し、`Functor f`、`Applicative f`、`Monad m`、`Foldable t`、`Traversable t` などの高階型多相を表現する。
 - **型クラスと導出**：`class`（スーパークラス制約およびメソッド型内のエフェクト行を含む）、`instance`（重複および非整合検出）、制約矢印 `=>`、`deriving`（`Eq`, `Ord`, `Show` 等）、および算術制約曖昧性解決の `default`（既定 `Rat`）を提供する。
-標準環境には 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）の定義、多相メソッド、標準インスタンス、および固定幅数値型（`Int8`, `Int16`, `Int32`, `Int64`, `Word`, `Word8`, `Word16`, `Word32`, `Word64`, `Ratio`）を `OnceLock<BaseTypeEnv>` として一度だけ構築し、モジュールごとの追加および上書きだけをローカルオーバーレイへ保持する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)、[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)）。
+標準環境には 34 の標準型クラスを登録する。
+基礎となる 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）の定義、多相メソッド、標準インスタンス、および固定幅数値型（`Int8`, `Int16`, `Int32`, `Int64`, `Word`, `Word8`, `Word16`, `Word32`, `Word64`, `Ratio`）を `OnceLock<BaseTypeEnv>` として一度だけ構築し、モジュールごとの追加および上書きだけをローカルオーバーレイへ保持する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)、[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)）。
 - **GADTs、依存型、精製型、および `assume`**：コンストラクタごとに明示的な結果型を定義できる GADTs（パターンマッチ時の局所型等式精製と型不整合による到達不能判定を含む）、値パラメータ `(n :: Int)`、インデックス付きデータ型（`Vec (n :: Int) a` 等）、依存関数型、および精製型（`{k :: Int | k > 0}`）を最初から言語核に組み込む。
 型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
+
+[ADR 0044](adr/0044-typeclassopedia-hierarchy.md) は、標準環境に `Alternative`、`MonadPlus`、`MonadFix`、`Contravariant`、`Bifunctor`、`Profunctor`、`Comonad`、`Semigroupoid`、`Category`、`Arrow`、`ArrowZero`、`ArrowPlus`、`ArrowChoice`、`ArrowApply`、`ArrowLoop` を追加する。
+二要素タプルを内部コンストラクタ `__Tuple2`、純粋関数を `__Fun` として、高階型引数を取る標準インスタンスを解決する。
+具体的な効果を持つ関数を `__Fun` のインスタンスが必要な引数に渡す式は、型検査で効果不一致になる。
+
+`Contravariant.contramap` と `Profunctor.dimap`、`lmap`、`rmap` は、後で呼ぶ純粋なコールバックを受け取る（[ADR 0052](adr/0052-pure-typeclass-adapter-callbacks.md)）。
+`Bifunctor` の `bimap`、`first`、`second` と `Comonad.extend` は、適用中にコールバックを呼び、その効果行をメソッドの効果行に含める。
+`Comonad.extract (Comonad.duplicate x)` は `x` と同じ型を返す。
 
 ## Algebraic Effect システム
 
@@ -208,12 +217,16 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 
 標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
 
-- **言語側標準ライブラリ**：`Prelude`、全 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `ByteString`, `ByteString.Char8`, `Text`, `Text.Encoding`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）の全 59 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
+- **言語側標準ライブラリ**：`Prelude`、基礎となる 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `ByteString`, `ByteString.Char8`, `Text`, `Text.Encoding`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）を含む全 70 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
   また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
   このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。
+- **Typeclassopedia の追加モジュール**：短い名前と Haskell に対応する階層名から参照できる（[ADR 0044](adr/0044-typeclassopedia-hierarchy.md)）。
+  たとえば `std::Arrow` と `std::Control::Arrow` は同じモジュールを参照する。
+  `Identity` と `Kleisli` などのラッパ型、および新しいメソッドは対応するモジュールから公開する。
+  `Prelude` の無修飾公開集合は 124 関数である。
 - **packed バイト列とテキスト**。バイト列の型 `Bytes` と `ByteString`、UTF-8 テキストの型 `Text`、文字列リテラルの型 `String` はそれぞれ独立して扱う（[ADR 0045](adr/0045-bytestring-and-text-types.md)）。
   `ByteString` と `Text` は `Eq`、`Ord`、`Show`、`Read`、`Semigroup`、`Monoid` のインスタンスを提供する。
   要素アクセスや分解で要素が存在しない場合は `Nothing` を返す。

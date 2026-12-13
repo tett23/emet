@@ -1,0 +1,15 @@
+import std::Applicative
+import std::Foldable
+pub class Applicative f => Alternative f where {
+  empty :: f a
+  alt :: f a -> f a -> f a
+}
+
+pub guard :: Alternative f => Bool -> f Unit
+guard condition = condition ? pure () : empty
+
+pub optional :: Alternative f => f a -> f (Maybe a)
+optional value = alt (fmap Just value) (pure Nothing)
+
+pub asum :: (Foldable t, Alternative f) => t (f a) -> f a
+asum values = foldr alt empty values

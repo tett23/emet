@@ -37,8 +37,8 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 初期の Emet 仕様から引き継ぐ主な特徴は、次のとおりである。
 
 - **字下げに依存しない構文と宣言注釈**：オフサイドルールやセミコロンを持たず改行によって宣言、`where` の束縛、および `case` の分岐を区切り、コンパイラプラグマ構文（`{-# ... #-}` および `#pragma`）を禁止して連鎖エラーなしの単一診断コード `E01015` で拒否しつつ、ホスト固有修飾語を予約せずに最上位宣言の前に積載可能な意味論非干渉の宣言注釈 `@ident` および `@ident(...)` を備える。
-- **静的型検査、Hindley-Milner 型推論、高階カインド、GADTs、および依存精製型**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、全 19 の標準型クラス（`Eq` から `Traversable`）、高階カインド多相（HKT）、および GADTs を採用するとともに、依存型、精製型、および `assume` を最初から導入する。
-- **埋め込み `.emet` 標準ライブラリと固定幅数値演算**：全 59 モジュールの `.emet` 標準ライブラリ実体（`stdlib/`）を `OnceLock` 解析済みキャッシュ付きでバイナリへ埋め込み、外部ファイル非依存の `MemorySourceProvider` 解決、124 個の無修飾 `Prelude` 関数（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`、`lines`、`unlines`、`words`、`unwords`、`apply`、`until`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanr`、`splitAt`、`span`、`break`、`lookup`、`zip3`、`unzip3`、全域 `Maybe` 返却の `minimum` と `maximum`、および `mapM`、`sequence`、`mapM_`、`sequence_` を含む）、評価器と `mcore-ir` 降下、`Int8`..`Int64` と `Word8`..`Word64` と `Ratio` の固定幅演算、Golem 連携向けの `List` および `String` 関数群（`List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、`String.toNat`）、および `Inline` や `Block` などのホスト固有型を予約しない汎用名前空間を提供する。
+- **静的型検査、Hindley-Milner 型推論、高階カインド、GADTs、および依存精製型**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、34 の標準型クラス、高階カインド多相（HKT）、および GADTs を採用するとともに、依存型、精製型、および `assume` を最初から導入する。
+- **埋め込み `.emet` 標準ライブラリと固定幅数値演算**：70 モジュールの `.emet` 標準ライブラリ実体（`stdlib/`）を `OnceLock` 解析済みキャッシュ付きでバイナリへ埋め込み、外部ファイル非依存の `MemorySourceProvider` 解決、124 個の無修飾 `Prelude` 関数（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`、`lines`、`unlines`、`words`、`unwords`、`apply`、`until`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanr`、`splitAt`、`span`、`break`、`lookup`、`zip3`、`unzip3`、全域 `Maybe` 返却の `minimum` と `maximum`、および `mapM`、`sequence`、`mapM_`、`sequence_` を含む）、`Int8`..`Int64` と `Word8`..`Word64` と `Ratio` の固定幅演算、Golem 連携向けの `List` および `String` 関数群（`List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、`String.toNat`）、および `Inline` や `Block` などのホスト固有型を予約しない汎用名前空間を提供する。
   `Bytes.slice` は直接評価器と mSSA VM で元のバイトバッファを共有する。
   不変バイト列には `ByteString` を使い、Unicode スカラ値で数える UTF-8 テキストには `Text` を使う。
   文字列リテラルは `Text.pack` で変換し、UTF-8 の符号化と復号には `Text.Encoding` を使う。
@@ -51,6 +51,11 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   戻り値として渡した局所関数は、後の呼び出しに必要な束縛を保持する。
 - **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印上の明示的エフェクト行（`<|e>` や `<E1 | e>`）で表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
 - **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
+
+[Typeclassopedia のモジュール](docs/adr/0044-typeclassopedia-hierarchy.md)は、選択やコモナドやアローの標準コンビネータを提供する。
+コンビネータやラッパ型は、対応するモジュールを取り込んで使う。
+たとえば `import std::Control::Arrow` で `arr`、`loopA`、`Kleisli` を使える。
+`std::Arrow` のように短いモジュール名でも取り込める。
 
 ## CLI
 

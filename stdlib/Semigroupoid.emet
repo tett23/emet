@@ -1,0 +1,4 @@
+import std::Contravariant
+pub class Semigroupoid k where {
+  comp :: k b c -> k a b -> k a c
+}

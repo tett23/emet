@@ -2,6 +2,8 @@
 //! GADT local equality refinement, and decidable linear integer arithmetic (LIA)
 //! solver for refinements, dependent types, and `assume` (ADR 0003).
 
+mod typeclassopedia;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -704,10 +706,17 @@ fn head_con_name(ty: &Ty) -> Option<String> {
         Ty::List(_) => Some("List".to_owned()),
         Ty::Maybe(_) => Some("Maybe".to_owned()),
         Ty::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
+        Ty::Fun { effect, .. } if effect.is_pure() => Some("__Fun".to_owned()),
         Ty::Con(n) => Some(n.clone()),
         Ty::App(f, _) => head_con_name(f),
         _ => None,
     }
+}
+
+fn has_unresolved_type_constructor(ty: &Ty) -> bool {
+    let Ty::App(head, _) = ty else { return false };
+    matches!(head.as_ref(), Ty::Meta(_))
+        || matches!(head.as_ref(), Ty::App(base, _) if matches!(base.as_ref(), Ty::Meta(_)))
 }
 
 fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
@@ -715,6 +724,15 @@ fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
         Ty::App(f, a) => Some(((**f).clone(), (**a).clone())),
         Ty::List(a) => Some((Ty::Con("List".to_owned()), (**a).clone())),
         Ty::Maybe(a) => Some((Ty::Con("Maybe".to_owned()), (**a).clone())),
+        Ty::Tuple(items) if items.len() == 2 => {
+            Some((build_app_ty("__Tuple2", &items[..1]), items[1].clone()))
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } if effect.is_pure() => Some((
+            build_app_ty("__Fun", &[param.as_ref().clone()]),
+            ret.as_ref().clone(),
+        )),
         _ => None,
     }
 }
@@ -953,6 +971,7 @@ struct BaseTypeEnv {
     instances: BTreeMap<String, Vec<InstanceInfo>>,
     effects: BTreeMap<String, EffectInfo>,
     builtin_sigs: BTreeMap<String, Scheme>,
+    typeclassopedia_data: BTreeMap<&'static str, typeclassopedia::ImportedData>,
 }
 
 /// Per-module type environment backed by `&'static BaseTypeEnv` and module-local overlays.
@@ -973,6 +992,7 @@ struct TypeEnv {
     qualified_sigs: BTreeMap<String, BTreeMap<String, Scheme>>,
     qualified_private: BTreeMap<String, BTreeSet<String>>,
     default_types: Vec<Ty>,
+    imported_typeclassopedia_data: BTreeSet<&'static str>,
 }
 
 impl TypeEnv {
@@ -995,6 +1015,7 @@ impl TypeEnv {
             qualified_sigs: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
+            imported_typeclassopedia_data: BTreeSet::new(),
         }
     }
 
@@ -1087,6 +1108,7 @@ impl BaseTypeEnv {
             instances: BTreeMap::new(),
             effects: BTreeMap::new(),
             builtin_sigs: BTreeMap::new(),
+            typeclassopedia_data: BTreeMap::new(),
         };
         for prim in [
             "Nat",
@@ -1292,7 +1314,19 @@ impl BaseTypeEnv {
             },
         );
 
+        for name in ["__Tuple2", "__Fun"] {
+            let params = vec![("a".to_owned(), Kind::Star), ("b".to_owned(), Kind::Star)];
+            env.types.insert(
+                name.to_owned(),
+                DataInfo {
+                    kind: build_arrow_kind(&params),
+                    params,
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+        }
         env.register_builtin_classes();
+        env.register_typeclassopedia();
         env.register_builtin_host_effects();
         env.register_stdlib_prelude();
         env
@@ -1313,6 +1347,7 @@ impl BaseTypeEnv {
 
 impl TypeEnv {
     fn load_std_module_imports(&mut self, module_name: &str) {
+        self.import_typeclassopedia_data(module_name);
         for sig in crate::stdlib::module_exports(module_name) {
             if !self.contains_builtin_sig(sig.name) {
                 let scheme = stdlib_scheme_aliases(sig.signature, &self.type_aliases);
@@ -3537,6 +3572,22 @@ impl<'a> TypeEngine<'a> {
                         return Ty::Maybe(Box::new(ra));
                     }
                 }
+                if let Ty::App(head, first) = &rf {
+                    match head.as_ref() {
+                        Ty::Con(name) if name == "__Fun" => {
+                            return Ty::Fun {
+                                param_name: None,
+                                param: first.clone(),
+                                effect: EffRow::pure(),
+                                ret: Box::new(ra),
+                            };
+                        }
+                        Ty::Con(name) if name == "__Tuple2" => {
+                            return Ty::Tuple(vec![first.as_ref().clone(), ra]);
+                        }
+                        _ => {}
+                    }
+                }
                 Ty::App(Box::new(rf), Box::new(ra))
             }
             Ty::Refined { var, base, pred } => Ty::Refined {
@@ -3859,6 +3910,36 @@ impl<'a> TypeEngine<'a> {
                 }
                 Ok(())
             }
+            (Ty::Tuple(xs), Ty::App(head, second))
+                if xs.len() == 2 && matches!(head.as_ref(), Ty::App(..)) =>
+            {
+                let Ty::App(ctor, first) = head.as_ref() else {
+                    return Err(TypeErrKind::mismatch(a, e));
+                };
+                self.unify_exact(
+                    &Ty::Con("__Tuple2".to_owned()),
+                    ctor,
+                    assumptions,
+                    local_eqs,
+                )?;
+                self.unify_sub(&xs[0], first, assumptions, local_eqs)?;
+                self.unify_sub(&xs[1], second, assumptions, local_eqs)
+            }
+            (Ty::App(head, second), Ty::Tuple(xs))
+                if xs.len() == 2 && matches!(head.as_ref(), Ty::App(..)) =>
+            {
+                let Ty::App(ctor, first) = head.as_ref() else {
+                    return Err(TypeErrKind::mismatch(a, e));
+                };
+                self.unify_exact(
+                    ctor,
+                    &Ty::Con("__Tuple2".to_owned()),
+                    assumptions,
+                    local_eqs,
+                )?;
+                self.unify_sub(first, &xs[0], assumptions, local_eqs)?;
+                self.unify_sub(second, &xs[1], assumptions, local_eqs)
+            }
             (
                 Ty::Fun {
                     param: p1,
@@ -3881,7 +3962,9 @@ impl<'a> TypeEngine<'a> {
             (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
             _ => {
-                if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&a), decompose_app(&e)) {
+                let left_app = self.decompose_app_for_unify(&a, &e, assumptions, local_eqs)?;
+                let right_app = self.decompose_app_for_unify(&e, &a, assumptions, local_eqs)?;
+                if let (Some((f1, a1)), Some((f2, a2))) = (left_app, right_app) {
                     self.unify_exact(&f1, &f2, assumptions, local_eqs)?;
                     self.unify_sub(&a1, &a2, assumptions, local_eqs)
                 } else {
@@ -3978,7 +4061,9 @@ impl<'a> TypeEngine<'a> {
                 self.unify_exact(r1, r2, assumptions, local_eqs)
             }
             _ => {
-                if let (Some((f1, a1)), Some((f2, a2))) = (decompose_app(&a), decompose_app(&b)) {
+                let left_app = self.decompose_app_for_unify(&a, &b, assumptions, local_eqs)?;
+                let right_app = self.decompose_app_for_unify(&b, &a, assumptions, local_eqs)?;
+                if let (Some((f1, a1)), Some((f2, a2))) = (left_app, right_app) {
                     self.unify_exact(&f1, &f2, assumptions, local_eqs)?;
                     self.unify_exact(&a1, &a2, assumptions, local_eqs)
                 } else {
@@ -3986,6 +4071,23 @@ impl<'a> TypeEngine<'a> {
                 }
             }
         }
+    }
+
+    fn decompose_app_for_unify(
+        &mut self,
+        ty: &Ty,
+        other: &Ty,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<Option<(Ty, Ty)>, TypeErrKind> {
+        if let Ty::Fun { effect, .. } = ty
+            && !effect.is_pure()
+            && matches!(other, Ty::App(..))
+        {
+            self.unify_row_exact(effect, &EffRow::pure(), assumptions, local_eqs)?;
+            return Ok(decompose_app(&self.resolve(ty)));
+        }
+        Ok(decompose_app(ty))
     }
 
     fn join_tys(
@@ -4833,7 +4935,10 @@ impl<'a> TypeEngine<'a> {
                         }
                         self.resolve(&final_ret)
                     }
-                    Ty::Meta(_) => {
+                    inferred
+                        if matches!(inferred, Ty::Meta(_))
+                            || has_unresolved_type_constructor(inferred) =>
+                    {
                         let aty = self.infer_expr(
                             &arg_e.node,
                             arg_e.span,

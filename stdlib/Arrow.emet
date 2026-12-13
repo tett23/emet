@@ -1,0 +1,38 @@
+import std::Category
+import std::Monad
+import std::MonadPlus
+import std::MonadFix
+pub data Kleisli m a b = Kleisli (a -> m b)
+pub class Category k => Arrow k where {
+  arr :: (a -> b) -> k a b
+  firstA :: k a b -> k (a, c) (b, c)
+  secondA :: k a b -> k (c, a) (c, b)
+  splitA :: k a b -> k c d -> k (a, c) (b, d)
+  fanout :: k a b -> k a c -> k a (b, c)
+}
+
+pub class Arrow k => ArrowZero k where {
+  zeroArrow :: k a b
+}
+
+pub class ArrowZero k => ArrowPlus k where {
+  plusArrow :: k a b -> k a b -> k a b
+}
+
+pub class Arrow k => ArrowChoice k where {
+  leftA :: k a b -> k (Either a c) (Either b c)
+  rightA :: k a b -> k (Either c a) (Either c b)
+  splitChoice :: k a b -> k c d -> k (Either a c) (Either b d)
+  fanin :: k a c -> k b c -> k (Either a b) c
+}
+
+pub class Arrow k => ArrowApply k where {
+  appA :: k (k a b, a) b
+}
+
+pub class Arrow k => ArrowLoop k where {
+  loopA :: k (a, d) (b, d) -> k a b
+}
+
+pub runKleisli :: Kleisli m a b -> a -> m b
+runKleisli (Kleisli f) = f

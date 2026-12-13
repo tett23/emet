@@ -4235,7 +4235,8 @@ fn collect_builtin_hover(name: &str, hover_lines: &mut Vec<String>) {
             | "Monad"
             | "Foldable"
             | "Traversable"
-    ) {
+    ) || crate::stdlib::TYPECLASSOPEDIA_CLASS_NAMES.contains(&name)
+    {
         hover_lines.push(format!("`class {name}` (built-in)"));
     } else if matches!(
         name,
@@ -5859,6 +5860,7 @@ fn is_any_builtin_ident(name: &str) -> bool {
                 | "show"
                 | "otherwise"
         )
+        || crate::stdlib::TYPECLASSOPEDIA_CLASS_NAMES.contains(&name)
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {

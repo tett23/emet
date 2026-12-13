@@ -936,6 +936,7 @@ enum VmVal {
         fields: Vec<VmVal>,
     },
     Thunk(Rc<RefCell<VmThunkState>>),
+    Feedback(Rc<RefCell<VmThunkState>>),
 }
 
 #[derive(Debug, Clone)]
@@ -946,10 +947,35 @@ enum VmThunkState {
     Done(VmVal),
 }
 
+#[derive(Clone, Copy)]
+enum VmIntrinsic {
+    Mfix,
+    MfixReader,
+    ArrowLoop,
+    PureFeedback,
+    KleisliFeedback,
+    ReaderFeedback,
+}
+
+impl VmIntrinsic {
+    fn from_symbol(name: &str) -> Option<Self> {
+        Some(match name {
+            "MonadFix.mfix" => Self::Mfix,
+            "__typeclass_mfix_reader" => Self::MfixReader,
+            "ArrowLoop.loopA" => Self::ArrowLoop,
+            "__typeclass_loop_pure" => Self::PureFeedback,
+            "__typeclass_loop_kleisli" => Self::KleisliFeedback,
+            "__typeclass_loop_reader" => Self::ReaderFeedback,
+            _ => return None,
+        })
+    }
+}
+
 enum VmCallTarget<'a> {
     Function(&'a SsaFunc),
     BytesBuiltin(&'static str),
     PackedBuiltin(&'static str, usize),
+    Intrinsic(VmIntrinsic),
 }
 
 struct Vm<'a> {
@@ -1022,8 +1048,11 @@ impl<'a> Vm<'a> {
         if let Some((name, arity)) = packed_values::builtin_name(name) {
             return Ok(VmCallTarget::PackedBuiltin(name, arity));
         }
-        bytes::builtin_name(name)
-            .map(VmCallTarget::BytesBuiltin)
+        if let Some(name) = bytes::builtin_name(name) {
+            return Ok(VmCallTarget::BytesBuiltin(name));
+        }
+        VmIntrinsic::from_symbol(name)
+            .map(VmCallTarget::Intrinsic)
             .ok_or_else(|| vm_err("E02102", format!("undefined function `{name}`")))
     }
 
@@ -1051,6 +1080,7 @@ impl<'a> Vm<'a> {
             VmCallTarget::Function(function) => self.call_func(function, args, depth),
             VmCallTarget::BytesBuiltin(name) => bytes::eval_builtin(name, &args),
             VmCallTarget::PackedBuiltin(name, _) => self.call_packed_builtin(name, &args, depth),
+            VmCallTarget::Intrinsic(intrinsic) => self.call_intrinsic(intrinsic, args, depth),
         }
     }
 
@@ -1139,7 +1169,7 @@ impl<'a> Vm<'a> {
 
     fn force(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
         let mut cur = val;
-        while let VmVal::Thunk(cell) = cur {
+        while let VmVal::Thunk(cell) | VmVal::Feedback(cell) = cur {
             let action = {
                 let mut state = cell.borrow_mut();
                 match &*state {
@@ -1198,7 +1228,11 @@ impl<'a> Vm<'a> {
             } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for f in fields {
-                    out.push(self.deep_force(f, depth)?);
+                    if ctor_name == "__Closure" && matches!(f, VmVal::Feedback(_)) {
+                        out.push(f);
+                    } else {
+                        out.push(self.deep_force(f, depth)?);
+                    }
                 }
                 Ok(VmVal::Data {
                     type_name,
@@ -1210,6 +1244,181 @@ impl<'a> Vm<'a> {
                 })
             }
             other => Ok(other),
+        }
+    }
+
+    // A fixed-point primitive supplies the one value that may be a busy cell.
+    // Regular calls still force ordinary arguments before passing them here.
+    fn apply_fixed_callback(
+        &mut self,
+        function: VmVal,
+        new_args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let (name, mut args) = resolve_closure_target(self.force(function, depth)?)?;
+        let target = self.resolve_call_target(&name)?;
+        args.extend(new_args);
+        if let VmCallTarget::Function(function) = target {
+            let arity = function.params.len();
+            if args.len() < arity {
+                return Ok(vm_closure(&name, args));
+            }
+            if args.len() > arity {
+                let excess = args.split_off(arity);
+                let partial_result = self.call_func(function, args, depth + 1)?;
+                return self.apply_fixed_callback(partial_result, excess, depth + 1);
+            }
+            self.call_func(function, args, depth + 1)
+        } else {
+            self.dispatch_call(target, args, depth + 1)
+        }
+    }
+
+    fn call_intrinsic(
+        &mut self,
+        intrinsic: VmIntrinsic,
+        args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        self.step()?;
+        match (intrinsic, args.as_slice()) {
+            (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
+            (VmIntrinsic::MfixReader, [function, environment]) => {
+                let (cell, feedback) = busy_feedback();
+                let result = self.apply_fixed_callback(
+                    function.clone(),
+                    vec![feedback, environment.clone()],
+                    depth,
+                )?;
+                *cell.borrow_mut() = VmThunkState::Done(result.clone());
+                Ok(result)
+            }
+            (VmIntrinsic::ArrowLoop, [function]) => {
+                if let VmVal::Data {
+                    type_name, fields, ..
+                } = function
+                    && type_name == "Kleisli"
+                    && let [callback] = fields.as_slice()
+                {
+                    Ok(vm_wrapper(
+                        "Kleisli",
+                        vm_closure("__typeclass_loop_kleisli", vec![callback.clone()]),
+                    ))
+                } else {
+                    Ok(vm_closure("__typeclass_loop_pure", vec![function.clone()]))
+                }
+            }
+            (VmIntrinsic::PureFeedback, [function, arg]) => {
+                let (cell, feedback) = busy_feedback();
+                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let result = self.apply_fixed_callback(function.clone(), vec![input], depth)?;
+                tie_feedback_pair(&cell, result)
+            }
+            (VmIntrinsic::KleisliFeedback, [function, arg]) => {
+                self.kleisli_loop(function, arg, depth)
+            }
+            (VmIntrinsic::ReaderFeedback, [function, arg, environment]) => {
+                let (cell, feedback) = busy_feedback();
+                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let pair = self.apply_fixed_callback(
+                    function.clone(),
+                    vec![input, environment.clone()],
+                    depth,
+                )?;
+                tie_feedback_pair(&cell, pair)
+            }
+            _ => Err(vm_err("E02105", "incorrect fixed-point argument count")),
+        }
+    }
+
+    fn monad_fix(&mut self, function: &VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        let mut list = Vec::new();
+        loop {
+            let (cell, feedback) = busy_feedback();
+            let result = self.apply_fixed_callback(function.clone(), vec![feedback], depth)?;
+            match result {
+                VmVal::List(values) => {
+                    if let Some(current) = values.get(list.len()) {
+                        *cell.borrow_mut() = VmThunkState::Done(current.clone());
+                        list.push(current.clone());
+                    } else {
+                        return Ok(VmVal::List(list));
+                    }
+                }
+                VmVal::Data {
+                    ref ctor_name,
+                    ref fields,
+                    ..
+                } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
+                    && fields.len() == 1 =>
+                {
+                    *cell.borrow_mut() = VmThunkState::Done(fields[0].clone());
+                    return Ok(result);
+                }
+                VmVal::Data { ref ctor_name, .. }
+                    if matches!(ctor_name.as_str(), "Nothing" | "Left") =>
+                {
+                    return Ok(result);
+                }
+                other if resolve_closure_target(other.clone()).is_ok() => {
+                    return Ok(vm_closure(
+                        "__typeclass_mfix_reader",
+                        vec![function.clone()],
+                    ));
+                }
+                _ => return Err(vm_err("E02114", "unsupported MonadFix result in mSSA")),
+            }
+        }
+    }
+
+    fn kleisli_loop(
+        &mut self,
+        function: &VmVal,
+        arg: &VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let mut list = Vec::new();
+        loop {
+            let (cell, feedback) = busy_feedback();
+            let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+            let result = self.apply_fixed_callback(function.clone(), vec![input], depth)?;
+            match result {
+                VmVal::List(values) => {
+                    if let Some(pair) = values.get(list.len()) {
+                        list.push(tie_feedback_pair(&cell, pair.clone())?);
+                    } else {
+                        return Ok(VmVal::List(list));
+                    }
+                }
+                VmVal::Data {
+                    type_name,
+                    type_module,
+                    tag,
+                    ctor_name,
+                    field_names,
+                    mut fields,
+                } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
+                    && fields.len() == 1 =>
+                {
+                    let pair = fields.pop().expect("single constructor field");
+                    let item = tie_feedback_pair(&cell, pair)?;
+                    return Ok(VmVal::Data {
+                        type_name,
+                        type_module,
+                        tag,
+                        ctor_name,
+                        field_names,
+                        fields: vec![item],
+                    });
+                }
+                other if resolve_closure_target(other.clone()).is_ok() => {
+                    return Ok(vm_closure(
+                        "__typeclass_loop_reader",
+                        vec![function.clone(), arg.clone()],
+                    ));
+                }
+                other => return Ok(other),
+            }
         }
     }
 
@@ -1259,7 +1468,12 @@ impl<'a> Vm<'a> {
                         } => {
                             let mut fvals = Vec::with_capacity(fields.len());
                             for r in fields {
-                                fvals.push(self.force(regs[*r].clone(), depth)?);
+                                let val = regs[*r].clone();
+                                if ctor_name == "__Closure" && matches!(val, VmVal::Feedback(_)) {
+                                    fvals.push(val);
+                                } else {
+                                    fvals.push(self.force(val, depth)?);
+                                }
                             }
                             regs[*dst] = VmVal::Data {
                                 type_name: type_name.clone(),
@@ -1430,6 +1644,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::PackedBuiltin(name, _) => {
                                 return self.call_packed_builtin(name, &cvals, depth);
                             }
+                            VmCallTarget::Intrinsic(intrinsic) => {
+                                return self.call_intrinsic(intrinsic, cvals, depth);
+                            }
                         }
                         args = cvals;
                         continue 'tail_loop;
@@ -1451,6 +1668,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::PackedBuiltin(name, _) => {
                                 return self.call_packed_builtin(name, &cvals, depth);
                             }
+                            VmCallTarget::Intrinsic(intrinsic) => {
+                                return self.call_intrinsic(intrinsic, cvals, depth);
+                            }
                         }
                         args = cvals;
                         continue 'tail_loop;
@@ -1467,6 +1687,52 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+}
+
+fn vm_closure(func: &str, captures: Vec<VmVal>) -> VmVal {
+    VmVal::Data {
+        type_name: "__Closure".to_owned(),
+        type_module: None,
+        tag: 0,
+        ctor_name: "__Closure".to_owned(),
+        field_names: None,
+        fields: std::iter::once(VmVal::Symbol(format!("__fn:{func}")))
+            .chain(captures)
+            .collect(),
+    }
+}
+
+fn vm_wrapper(name: &str, item: VmVal) -> VmVal {
+    VmVal::Data {
+        type_name: name.to_owned(),
+        type_module: None,
+        tag: 0,
+        ctor_name: name.to_owned(),
+        field_names: None,
+        fields: vec![item],
+    }
+}
+
+fn busy_feedback() -> (Rc<RefCell<VmThunkState>>, VmVal) {
+    let cell = Rc::new(RefCell::new(VmThunkState::Busy));
+    (Rc::clone(&cell), VmVal::Feedback(cell))
+}
+
+fn tie_feedback_pair(cell: &RefCell<VmThunkState>, pair: VmVal) -> Result<VmVal, Box<Diagnostic>> {
+    if let VmVal::Tuple(mut items) = pair
+        && items.len() == 2
+    {
+        let feedback = items.pop().expect("second tuple field");
+        let value = items.pop().expect("first tuple field");
+        let self_reference =
+            matches!(&feedback, VmVal::Feedback(original) if std::ptr::eq(cell, original.as_ref()));
+        if !self_reference {
+            *cell.borrow_mut() = VmThunkState::Done(feedback);
+        }
+        Ok(value)
+    } else {
+        Err(vm_err("E02101", "loopA feedback is not a pair"))
     }
 }
 
@@ -1579,7 +1845,7 @@ fn vm_to_value(val: VmVal) -> Value {
             fields: fields.into_iter().map(vm_to_value).collect(),
             field_names,
         },
-        VmVal::Thunk(_) => Value::Unit,
+        VmVal::Thunk(_) | VmVal::Feedback(_) => Value::Unit,
     }
 }
 
