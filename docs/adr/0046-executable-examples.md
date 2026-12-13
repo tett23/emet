@@ -1,6 +1,6 @@
 # ADR 0046: 標準ライブラリの使い方を Emet のテストで示す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
