@@ -1430,10 +1430,11 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                         .map(|n| n as u8)
                         .ok_or("invalid $bytestring: expected hexadecimal digits")
                 };
-                let bytes = hex
-                    .as_bytes()
-                    .chunks_exact(2)
-                    .map(|pair| Ok((decode(pair[0])? << 4) | decode(pair[1])?))
+                let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+                debug_assert!(tail.is_empty());
+                let bytes = pairs
+                    .iter()
+                    .map(|[hi, lo]| Ok((decode(*hi)? << 4) | decode(*lo)?))
                     .collect::<Result<Vec<_>, &str>>()?;
                 return Ok(Value::ByteString(bytes));
             }

@@ -93,7 +93,7 @@ fn adr0045_i2_slicing_and_unicode_operations() {
     expected(
         "String",
         "Text.unpack (Text.toCaseFold (Text.pack \"Straße Σςİ\"))",
-        "\"strasse σσi\u{307}\"",
+        "\"strasse σσi\\u{307}\"",
     );
     expected(
         "List Nat",
@@ -218,6 +218,58 @@ fn adr0045_i4_compiled_and_c_abi_values_agree() {
     )
     .unwrap_or_else(|bag| panic!("{:?}", bag.resolve()));
     assert_eq!(direct, compiled.value);
+
+    let classes = format!(
+        r#"{IMPORTS}
+import std::Semigroup
+import std::Monoid
+import std::Read
+import std::Show
+
+sampleText :: Text
+sampleText = Semigroup.append (Monoid.mconcat [Monoid.mempty, Text.pack "\u{{d}}\u{{0}}\"𐐀"]) (Text.pack "あ")
+
+sampleBytes :: ByteString
+sampleBytes = Semigroup.append Monoid.mempty (ByteString.pack [0, 255])
+
+readText :: Text -> Maybe Text
+readText value = Read.read (Show.show value)
+
+readBytes :: ByteString -> Maybe ByteString
+readBytes value = Read.read (Show.show value)
+
+main :: (Maybe Text, Maybe ByteString, Bool, Bool)
+main = (readText sampleText, readBytes sampleBytes, sampleText == Text.pack "\u{{d}}\u{{0}}\"𐐀あ", sampleBytes == ByteString.pack [0, 255])
+"#
+    );
+    let direct = evaluate(&classes).unwrap_or_else(|bag| panic!("{:?}", bag.resolve()));
+    let compiled = compile_and_run_compiled(
+        "packed_classes.emet",
+        &classes,
+        "main",
+        vec![],
+        &EvalConfig::default(),
+        &BuildConfig::default(),
+    )
+    .unwrap_or_else(|bag| panic!("{:?}", bag.resolve()));
+    assert_eq!(direct, compiled.value);
+    let Value::Tuple(values) = direct else {
+        panic!("expected tuple")
+    };
+    for (index, expected) in [
+        (0, Value::Text("\r\0\"𐐀あ".into())),
+        (1, Value::ByteString(vec![0, 255])),
+    ] {
+        let Value::Data {
+            ctor_name, fields, ..
+        } = &values[index]
+        else {
+            panic!("expected Maybe")
+        };
+        assert_eq!(ctor_name, "Just");
+        assert_eq!(fields, &[expected]);
+    }
+    assert_eq!(values[2..], [Value::Bool(true), Value::Bool(true)]);
 
     for (ty, argument) in [
         ("ByteString", r#"{"$bytestring":"007fff"}"#),

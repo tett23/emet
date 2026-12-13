@@ -122,13 +122,13 @@ fn adr0045_i4_vm_fold_applies_curried_callbacks() {
     let source = r#"
 import std::ByteString
 pub main :: ByteString -> (Nat, Nat)
-main bytes = (ByteString.foldl' bump 0 bytes, apply (ByteString.foldr step identity bytes))
+main bytes = (ByteString.foldl' bump 0 bytes, applyClosure (ByteString.foldr step identity bytes))
 bump :: Nat -> Nat -> Nat
 bump n = add n
 add :: Nat -> Nat -> Nat
 add x y = x + y
-apply :: (Nat -> Nat) -> Nat
-apply f = f 0
+applyClosure :: (Nat -> Nat) -> Nat
+applyClosure f = f 0
 step :: Nat -> (Nat -> Nat) -> Nat -> Nat
 step n next acc = next (n + acc)
 identity :: Nat -> Nat

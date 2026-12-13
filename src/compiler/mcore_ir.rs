@@ -43,6 +43,13 @@ const CODE_INVALID_INDEX_OR_TAG: DiagnosticCode = DiagnosticCode::from_static("E
 const CODE_DEPTH_EXCEEDED: DiagnosticCode = DiagnosticCode::from_static("E09007");
 const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008");
 
+fn builtin_arity(name: &str) -> Option<usize> {
+    match name {
+        "ByteString.__read" | "ByteString.__show" | "Text.__read" | "Text.__show" => Some(1),
+        _ => crate::stdlib::lookup_by_canonical(name).map(|builtin| builtin.arity),
+    }
+}
+
 fn mcore_ir_span() -> Span {
     Span::new("<mcore-ir>", 1, 1, ByteRange::new(0, 0))
 }
@@ -1747,9 +1754,9 @@ impl<'a> LowerIrCtx<'a> {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
                 if !self.defined_funcs.contains(func)
-                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                    && let Some(arity) = builtin_arity(func)
                 {
-                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
                     FrontendExpr::BuiltinCall {
                         name: func.clone(),
                         args: lowered_args,
@@ -1764,9 +1771,9 @@ impl<'a> LowerIrCtx<'a> {
             }
             CoreExpr::Closure { func, captures } => {
                 if !self.defined_funcs.contains(func)
-                    && let Some(spec) = crate::stdlib::lookup_by_canonical(func)
+                    && let Some(arity) = builtin_arity(func)
                 {
-                    self.ensure_builtin(func, spec.arity, BuiltinKind::Stub);
+                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
                 }
                 FrontendExpr::Closure {
                     func: func.clone(),

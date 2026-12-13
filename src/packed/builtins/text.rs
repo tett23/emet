@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 use super::{
     ByteSlice, PackedAtom, PackedRef, PackedResult, PackedValue, TextSlice, expect_bool,
@@ -390,7 +391,22 @@ fn case_fold(input: &str) -> String {
 }
 
 pub(crate) fn show_text(value: &TextSlice) -> String {
-    format!("{:?}", value.as_str())
+    let mut out = String::with_capacity(value.as_str().len() + 2);
+    out.push('"');
+    for ch in value.as_str().chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub(crate) fn read_text(raw: &str) -> Option<TextSlice> {

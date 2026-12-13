@@ -13926,3 +13926,6 @@ mod where_lifetime_tests;
 
 #[cfg(test)]
 mod packed_bytes_tests;
+
+#[cfg(test)]
+mod packed_types_tests;

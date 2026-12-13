@@ -2584,6 +2584,16 @@ fn compute_completions(
     // 3. Dot completion: `Effect.partial` or `expr.field_partial`
     if let Some((lhs_word, partial)) = split_dot_completion_prefix(line_prefix) {
         if lhs_word.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let before_dot = &line_prefix[..line_prefix.len() - partial.len() - 1];
+            let module = before_dot
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':')))
+                .next()
+                .unwrap_or(lhs_word);
+            for sig in module_exports(module.strip_prefix("std::").unwrap_or(module)) {
+                if sig.name.starts_with(partial) {
+                    push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+                }
+            }
             for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
                 if spec.effect == lhs_word && spec.op.starts_with(partial) {
                     push_item(spec.op.to_owned(), 2, Some(format_builtin_op_sig(spec)));
