@@ -8,6 +8,20 @@ impl LowerCtx {
             }
             return;
         }
+        if matches!(
+            name,
+            "__typeclass_alternative_empty_maybe" | "__typeclass_alternative_empty_list"
+        ) {
+            if self.generated_typeclass_funcs.insert(name.to_owned()) {
+                let body = if name == "__typeclass_alternative_empty_maybe" {
+                    construct("Nothing", "Maybe", 0, Vec::new())
+                } else {
+                    CoreExpr::MakeList(Vec::new())
+                };
+                self.typeclass_function(name, &[], body);
+            }
+            return;
+        }
         if name == "__typeclass_arr_function" {
             if self.generated_typeclass_funcs.insert(name.to_owned()) {
                 self.typeclass_function(name, &["function"], var("function"));
@@ -31,6 +45,8 @@ impl LowerCtx {
                 | "Comonad.duplicate"
                 | "Comonad.extend"
                 | "__typeclass_lift_a2_identity"
+                | "__typeclass_fmap_identity"
+                | "not"
                 | "Contravariant.contramap"
                 | "Semigroupoid.comp"
                 | "__typeclass_app_function"
@@ -47,6 +63,16 @@ impl LowerCtx {
                     "Comonad.extract" => self.lower_extract(),
                     "Comonad.duplicate" => self.lower_duplicate(),
                     "__typeclass_lift_a2_identity" => self.lower_identity_lift_a2(),
+                    "__typeclass_fmap_identity" => self.lower_identity_fmap(),
+                    "not" => self.typeclass_function(
+                        "not",
+                        &["value"],
+                        CoreExpr::If {
+                            cond: Box::new(var("value")),
+                            then_br: Box::new(CoreExpr::Lit(CoreLit::Bool(false))),
+                            else_br: Box::new(CoreExpr::Lit(CoreLit::Bool(true))),
+                        },
+                    ),
                     "Comonad.extend" => self.lower_extend(),
                     "Contravariant.contramap" => self.lower_contramap(),
                     "Semigroupoid.comp" => self.lower_semigroupoid_comp(),
@@ -158,6 +184,22 @@ impl LowerCtx {
                 cond: Box::new(var("condition")),
                 then_br: Box::new(success),
                 else_br: Box::new(failure),
+            },
+        );
+    }
+
+    fn lower_identity_fmap(&mut self) {
+        self.typeclass_function(
+            "__typeclass_fmap_identity",
+            &["function", "input"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("input")),
+                alts: vec![constructor_pattern(
+                    "Identity",
+                    &["item"],
+                    wrap("Identity", core_call("function", vec![var("item")], false)),
+                )],
+                default: Some(Box::new(CoreExpr::MatchFail)),
             },
         );
     }

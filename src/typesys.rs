@@ -6234,6 +6234,8 @@ impl<'a> TypeEngine<'a> {
                         | "Ord"
                         | "Alternative"
                         | "Applicative"
+                        | "Functor"
+                        | "MonadPlus"
                         | "Arrow"
                         | "ArrowApply"
                         | "ArrowZero"
@@ -6242,9 +6244,9 @@ impl<'a> TypeEngine<'a> {
                 && let [ty] = c.args.as_slice()
                 && let Some(name) = head_con_name(ty)
                 && let Some(concrete) = match (c.class_name.as_str(), name.as_str()) {
-                    ("Alternative", "Maybe") => Some("Maybe"),
-                    ("Alternative", "List") => Some("List"),
-                    ("Applicative", "Identity") => Some("Identity"),
+                    ("Alternative" | "MonadPlus", "Maybe") => Some("Maybe"),
+                    ("Alternative" | "MonadPlus", "List") => Some("List"),
+                    ("Applicative" | "Functor" | "Show", "Identity") => Some("Identity"),
                     ("Show", "Nat") => Some("Nat"),
                     ("Show", "Int") => Some("Int"),
                     ("Show", "Rat") => Some("Rat"),

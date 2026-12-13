@@ -429,6 +429,23 @@ main = Applicative.guard False
 "#,
         ),
         (
+            "Alternative and MonadPlus default and fold",
+            r#"
+import std::Alternative
+import std::MonadPlus
+pub main :: (List Bool, Maybe Bool, Maybe Bool, List Bool, List Bool)
+main = (empty, mzero, asum (NonEmpty Nothing [Just True]), msum [[True], [False]], asum [])
+"#,
+        ),
+        (
+            "Identity fmap and show",
+            r#"
+import std::Data::Functor::Identity
+pub main :: (Identity Bool, String)
+main = (fmap not (Identity True), show (Identity True))
+"#,
+        ),
+        (
             "Maybe and List optional",
             r#"
 import std::Control::Applicative

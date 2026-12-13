@@ -977,8 +977,9 @@ enum VmIntrinsic {
     ComposeKleisli,
     ComposeReader,
     ArrApply,
-    ShowNumber,
+    ShowValue,
     Optional,
+    AlternativeFold { list: bool },
     StringLength,
     SplitApply { kleisli: bool, fanout: bool },
     SplitReader,
@@ -994,8 +995,9 @@ impl VmIntrinsic {
             | Self::ArrowChoice { .. }
             | Self::ArrowPair { .. }
             | Self::ArrKleisli(_)
-            | Self::ShowNumber
+            | Self::ShowValue
             | Self::Optional
+            | Self::AlternativeFold { .. }
             | Self::StringLength => 1,
             Self::MfixReader
             | Self::PureFeedback
@@ -1101,7 +1103,9 @@ impl VmIntrinsic {
             "__typeclass_kleisli_cid_apply" => Self::CategoryKleisliIdApply,
             "__typeclass_compose_kleisli_apply" => Self::ComposeKleisli,
             "__typeclass_compose_reader_apply" => Self::ComposeReader,
-            "__typeclass_show_number" => Self::ShowNumber,
+            "__typeclass_show_value" => Self::ShowValue,
+            "__typeclass_alternative_fold_maybe" => Self::AlternativeFold { list: false },
+            "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
             "Alternative.optional" => Self::Optional,
             "String.length" => Self::StringLength,
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
@@ -1424,11 +1428,8 @@ impl<'a> Vm<'a> {
     ) -> Result<VmVal, Box<Diagnostic>> {
         self.step()?;
         match (intrinsic, args.as_slice()) {
-            (
-                VmIntrinsic::ShowNumber,
-                [number @ (VmVal::Nat(_) | VmVal::Int(_) | VmVal::Rat(_))],
-            ) => {
-                let value = vm_to_value(number.clone());
+            (VmIntrinsic::ShowValue, [value]) => {
+                let value = vm_to_value(value.clone());
                 Ok(VmVal::String(crate::eval::show_value(&value)))
             }
             (VmIntrinsic::StringLength, [VmVal::String(value)]) => {

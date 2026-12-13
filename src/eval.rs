@@ -2224,21 +2224,22 @@ fn typed_standard_target(
     classes: &BTreeMap<String, &'static str>,
 ) -> Option<(&'static str, usize)> {
     let specialize = |canonical: &str| match canonical {
-        "Alternative.guard" => crate::stdlib::alternative_guard_target(classes.get("Alternative")?)
-            .map(|target| (target, 1)),
         "Arrow.arr" => crate::stdlib::arrow_arr_target(classes).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
         "Category.cid" => crate::stdlib::category_cid_target(classes).map(|target| (target, 0)),
-        _ => None,
+        _ => crate::stdlib::alternative_target(canonical, classes),
     };
     let canonical = match expr {
         Expr::Var(name) if !locals.contains(name) => {
-            let EvalGlobalTarget::Builtin { canonical, .. } = ctx.resolve_global_target(name)
-            else {
-                return None;
+            return match ctx.resolve_global_target(name) {
+                EvalGlobalTarget::Builtin { canonical, .. } => specialize(&canonical),
+                EvalGlobalTarget::ClassMethod { .. } => {
+                    let &(canonical, _) = ctx.std_unqualified.get(name)?;
+                    specialize(canonical)
+                }
+                _ => None,
             };
-            return specialize(&canonical);
         }
         Expr::Qualified(segments) => crate::stdlib::lookup_qualified_segs(segments)?.canonical,
         Expr::FieldAccess { target, field } => {

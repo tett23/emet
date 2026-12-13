@@ -5213,10 +5213,30 @@ pub fn parsed_stdlib_module(module: &str) -> Option<&'static Module> {
     parsed_stdlib_modules().get(norm)
 }
 
-pub(crate) fn alternative_guard_target(instance: &str) -> Option<&'static str> {
-    match instance {
-        "Maybe" => Some("__typeclass_guard_maybe"),
-        "List" => Some("__typeclass_guard_list"),
+pub(crate) fn alternative_target(
+    canonical: &str,
+    classes: &std::collections::BTreeMap<String, &'static str>,
+) -> Option<(&'static str, usize)> {
+    let class = match canonical {
+        "Alternative.guard" | "Alternative.empty" | "Alternative.asum" => "Alternative",
+        "MonadPlus.mzero" | "MonadPlus.msum" => "MonadPlus",
+        _ => return None,
+    };
+    match (canonical, classes.get(class).copied()?) {
+        ("Alternative.guard", "Maybe") => Some(("__typeclass_guard_maybe", 1)),
+        ("Alternative.guard", "List") => Some(("__typeclass_guard_list", 1)),
+        ("Alternative.empty" | "MonadPlus.mzero", "Maybe") => {
+            Some(("__typeclass_alternative_empty_maybe", 0))
+        }
+        ("Alternative.empty" | "MonadPlus.mzero", "List") => {
+            Some(("__typeclass_alternative_empty_list", 0))
+        }
+        ("Alternative.asum" | "MonadPlus.msum", "Maybe") => {
+            Some(("__typeclass_alternative_fold_maybe", 1))
+        }
+        ("Alternative.asum" | "MonadPlus.msum", "List") => {
+            Some(("__typeclass_alternative_fold_list", 1))
+        }
         _ => None,
     }
 }

@@ -2690,19 +2690,25 @@ fn class_method_target(
         return None;
     }
     let target = match name.as_str() {
-        "Alternative.guard" => crate::stdlib::alternative_guard_target(sites.get("Alternative")?)
-            .map(|target| (target, 1)),
         "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
         "Category.cid" => crate::stdlib::category_cid_target(sites).map(|target| (target, 0)),
-        "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int" | "Rat")) => {
-            Some(("__typeclass_show_number", 1))
+        "show"
+            if matches!(
+                sites.get("Show").copied(),
+                Some("Nat" | "Int" | "Rat" | "Identity")
+            ) =>
+        {
+            Some(("__typeclass_show_value", 1))
         }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {
             Some(("__typeclass_lift_a2_identity", 3))
         }
-        _ => None,
+        "Functor.fmap" if sites.get("Functor") == Some(&"Identity") => {
+            Some(("__typeclass_fmap_identity", 2))
+        }
+        _ => crate::stdlib::alternative_target(&name, sites),
     };
     if let Some((func, arity)) = target {
         return Some((func.to_owned(), arity));

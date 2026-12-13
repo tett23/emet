@@ -228,6 +228,8 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
   `Identity` と `Kleisli` などのラッパ型、および新しいメソッドは対応するモジュールから公開する。
   `Alternative.guard` は結果型に応じて `Maybe Unit` または `List Unit` を返す。
   `Alternative.optional` は `Maybe` の値を `Just` で包み、リストでは各要素を `Just` で包んで末尾に `Nothing` を加える。
+  `empty` と `mzero` は結果型に応じて `Nothing` または空リストを返す。
+  `asum` と `msum` は要素順に選択を行い、`Maybe` では最初の `Just` を返し、リストではすべての候補を連結する。
   `Arrow.arr` は通常の関数をアローとして扱い、`Kleisli` を返す場合は関数の結果を対象モナドに持ち上げる。
   `Arrow.splitA` は入力ペアの要素ごとに左から順に関数を適用し、`Kleisli` ではモナドの順序と短絡に従う。
   `Arrow.fanin` は `Either` のコンストラクタに対応する側のアローだけを適用する。

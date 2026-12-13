@@ -10,6 +10,7 @@ impl Vm<'_> {
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
         match (intrinsic, args.as_slice()) {
+            (VmIntrinsic::AlternativeFold { list }, [value]) => fold_alternative(value, list),
             (VmIntrinsic::Optional, [VmVal::List(values)]) => {
                 let items = values.iter().cloned().map(|value| maybe_value(Some(value)));
                 Ok(VmVal::List(
@@ -583,6 +584,70 @@ fn either(left: bool, item: VmVal) -> VmVal {
         ctor_name: if left { "Left" } else { "Right" }.to_owned(),
         field_names: None,
         fields: vec![item],
+    }
+}
+
+fn fold_alternative(value: &VmVal, list: bool) -> Result<VmVal, Box<Diagnostic>> {
+    let values = foldable_values(value)?;
+    if list {
+        let mut members = Vec::new();
+        for value in values {
+            let VmVal::List(items) = value else {
+                return Err(vm_err("E02114", "expected a List alternative"));
+            };
+            members.extend(items);
+        }
+        Ok(VmVal::List(members))
+    } else {
+        for value in values {
+            if let VmVal::Data {
+                type_name,
+                ctor_name,
+                ..
+            } = &value
+                && type_name == "Maybe"
+            {
+                if ctor_name == "Just" {
+                    return Ok(value);
+                }
+            } else {
+                return Err(vm_err("E02114", "expected a Maybe alternative"));
+            }
+        }
+        Ok(maybe_value(None))
+    }
+}
+
+fn foldable_values(value: &VmVal) -> Result<Vec<VmVal>, Box<Diagnostic>> {
+    match value {
+        VmVal::List(items) => Ok(items.clone()),
+        VmVal::Data {
+            type_name,
+            ctor_name,
+            fields,
+            ..
+        } => match (type_name.as_str(), ctor_name.as_str(), fields.as_slice()) {
+            ("Maybe", "Nothing", []) | ("Either", "Left", [_]) => Ok(Vec::new()),
+            ("Identity", "Identity", [item])
+            | ("Maybe", "Just", [item])
+            | ("Either", "Right", [item]) => Ok(vec![item.clone()]),
+            ("NonEmpty", "NonEmpty", _) => non_empty_items(fields.clone()),
+            ("Set", _, [VmVal::List(items)]) => Ok(items.clone()),
+            ("Map", _, [VmVal::List(entries)]) => entries
+                .iter()
+                .map(|entry| {
+                    if let VmVal::Tuple(items) = entry
+                        && let [_, value] = items.as_slice()
+                    {
+                        Ok(value.clone())
+                    } else {
+                        Err(vm_err("E02101", "corrupt Map entry"))
+                    }
+                })
+                .collect(),
+            _ => Err(vm_err("E02114", "no Foldable instance for runtime value")),
+        },
+        _ => Err(vm_err("E02114", "no Foldable instance for runtime value")),
     }
 }
 

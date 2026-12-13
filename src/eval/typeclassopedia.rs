@@ -308,8 +308,14 @@ impl Machine<'_> {
             ("Alternative.guard", [RuntimeVal::Bool(false)]) => {
                 return_value(self.alternative_empty(), tail)
             }
+            ("__typeclass_alternative_empty_maybe", []) => return_value(make_nothing(), tail),
+            ("__typeclass_alternative_empty_list", []) => {
+                return_value(vec_to_list_val(Vec::new()), tail)
+            }
+            ("__typeclass_alternative_fold_maybe", [value]) => self.asum(value, Some(false), tail),
+            ("__typeclass_alternative_fold_list", [value]) => self.asum(value, Some(true), tail),
             ("Alternative.optional", [value]) => self.optional(value, tail),
-            ("Alternative.asum" | "MonadPlus.msum", [value]) => self.asum(value, tail),
+            ("Alternative.asum" | "MonadPlus.msum", [value]) => self.asum(value, None, tail),
             (
                 "Contravariant.getPredicate"
                 | "Contravariant.getComparison"
@@ -536,11 +542,16 @@ impl Machine<'_> {
         }
     }
 
-    fn asum(&self, value: &RuntimeVal, tail: bool) -> EvalRes<Control> {
+    fn asum(&self, value: &RuntimeVal, list: Option<bool>, tail: bool) -> EvalRes<Control> {
         let members = extract_foldable_elems(value)?;
         let mut members = members.into_iter();
         let Some(first) = members.next() else {
-            return return_value(self.alternative_empty(), tail);
+            let empty = match list {
+                Some(true) => vec_to_list_val(Vec::new()),
+                Some(false) => make_nothing(),
+                None => self.alternative_empty(),
+            };
+            return return_value(empty, tail);
         };
         let value = members.try_fold(first, |left, right| self.choice(&left, &right))?;
         return_value(value, tail)
