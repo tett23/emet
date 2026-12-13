@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXPECTED_TLA2TOOLS_SHA256: &str =
-    "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f";
+    "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 const EXPECTED_LEAN_LINUX_SHA256: &str =
     "6d7e1c6f951009b7f277df996c196c9747c0b6b80b30b74e61acc894577a3106";
 
@@ -282,8 +282,8 @@ fn adr0015_i4_external_action_shas_and_tool_sha256_digests_are_pinned() {
     }
 
     assert!(
-        yaml.contains("https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"),
-        "tla2tools.jar v1.8.0 release URL must be pinned"
+        yaml.contains("https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"),
+        "tla2tools.jar v1.7.4 release URL must be pinned"
     );
     assert!(
         yaml.contains(EXPECTED_TLA2TOOLS_SHA256),
