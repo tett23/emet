@@ -1,6 +1,6 @@
 # ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化
 
-Status: accepted
+Status: superseded [{"part":"PR CI のキャッシュと並列分割による非破壊高速化","by":["docs/adr/0053-split-pr-ci-rust-jobs.md"]}]
 
 ## 文脈
 
