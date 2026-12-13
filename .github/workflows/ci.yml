@@ -116,7 +116,9 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Install wasm32-wasip1 target
         run: rustup target add wasm32-wasip1
-      - run: sh scripts/ci/native-test-targets.sh run wasi-regressions
+      - env:
+          EMET_TEST_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || '' }}
+        run: sh scripts/ci/native-test-targets.sh run wasi-regressions
 
   rust-lsp-budget:
     needs: classify
@@ -153,16 +155,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: musl-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
-            ${{ runner.os }}-rust-musl-
+          key: ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install x86_64-unknown-linux-musl target
         run: rustup target add x86_64-unknown-linux-musl
       - name: Build static musl emet binary and verify zero libc/openssl/libresolv dynamic deps
@@ -177,14 +177,22 @@ jobs:
               exit 1
             fi
           done
-      - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
-        run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
-      - name: Install wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
-      - name: Build wasm32-wasip1 staticlib and verify archive
+      - name: Run ADR 0007 and ADR 0010 integration tests on static musl target with the dev profile
+        if: github.event_name == 'pull_request'
         run: |
           set -eu
-          cargo clippy --target wasm32-wasip1 --lib --locked -- -D warnings
-          RUSTFLAGS="-D warnings" cargo build --locked --target wasm32-wasip1 --lib
-          test -f target/wasm32-wasip1/debug/libemet.a
-          ar -t target/wasm32-wasip1/debug/libemet.a >/dev/null
+          RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --profile dev --target x86_64-unknown-linux-musl --test adr0007 --test adr0010 --no-run --message-format=json > "$RUNNER_TEMP/musl-tests.jsonl"
+          sh scripts/ci/musl-library-reuse.sh "$RUNNER_TEMP/musl-tests.jsonl"
+          RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --profile dev --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
+      - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
+        if: github.event_name != 'pull_request'
+        run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
+      - name: Save static musl cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.musl-cache.outputs.cache-primary-key }}

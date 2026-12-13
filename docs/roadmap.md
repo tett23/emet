@@ -31,6 +31,12 @@
 
 - **分割およびキャッシュ化後の PR CI 所要時間（300 s 以下）の実測確認**：[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md) の実装後、プルリクエスト上で [CI ワークフロー](../.github/workflows/ci.yml) および [Budget CI ワークフロー](../.github/workflows/budget-ci.yml) を実行し、非ドキュメント変更 PR のクリティカルパス所要時間の第 95 百分位が `300` s 以下であることを GitHub Actions の実行ログで確認する。
 
+- **PR CI のクリティカルパスを短くする構成の比較**：[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) と [Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の構成は実装済みで、採否は Actions の計測で決める。
+同じソースで現行構成と候補構成の組を10組以上実行し、クリティカルパスの p50 と最大、遅い方の結合テストジョブの p50 と最大を比べる（0065 の A1〜A6）。
+採用後は、各ターゲットが一度ずつ実行されたこと、最初の `main` への push で `test` プロファイルのテストが通ること、非文書変更 PR の初回成功20件の p95 が `300` s 以下であることを確かめる（0065 の A7、A8）。
+`Cargo.lock` を変えない PR の `rust-musl` で `Compiling mimoid` が出ずに保存のステップが走らないこと、採用後の最初の `main` への push で新しい鍵のキャッシュが保存されることも確かめる（0066 の A1、A2）。
+結合テストの配分が 0065 の A5 を満たさなければ、重みの表を空にして名前順の偶奇に戻す。
+
 ## 未決事項
 
 - **`explain` 診断コードの先頭 2 桁割当**：`emet explain` の診断コードは `tett23/golem` とほぼ同じく `E` と 5 桁の数字を採る方針だが、先頭 2 桁のカテゴリ割当は言語と検査系の仕様がもうすこし固まった段階で決める（[emet CLI 仕様の提案](research/cli-specification-proposal.md)）。

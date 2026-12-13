@@ -36,15 +36,21 @@ if [ "$#" -eq 2 ]; then
   printf 'native executable inventories agree (%s tests)\n' "$(awk 'END { print NR }' "$work/actual")"
   exit 0
 fi
-[ "$#" -eq 0 ] || {
-  printf 'usage: %s [all-targets.jsonl unit-targets.jsonl]\n' "$0" >&2
-  exit 2
-}
+case "${1-}" in
+  '' | adr0065_*) ;;
+  *)
+    printf 'usage: %s [all-targets.jsonl unit-targets.jsonl | adr0065_CHECK]\n' "$0" >&2
+    exit 2
+    ;;
+esac
 
 mkdir "$work/bin"
 export TEST_TARGETS="$work/targets"
 export TEST_ARGS="$work/args"
 export TEST_RUSTC_ARGS="$work/rustc-args"
+export EMET_TEST_WEIGHTS="$work/weights"
+: > "$EMET_TEST_WEIGHTS"
+unset EMET_TEST_PROFILE
 export PATH="$work/bin:$PATH"
 
 cat > "$work/bin/cargo" <<'CARGO'
@@ -63,7 +69,7 @@ case "$*" in
         ]}
     ' < "$TEST_TARGETS"
     ;;
-  'test --locked --test '*)
+  'test --locked --test '* | 'test --locked --profile dev --test '*)
     printf '%s\n' "$@" >> "$TEST_ARGS"
     exit "${MOCK_TEST_FAIL:-0}"
     ;;
@@ -95,6 +101,127 @@ run_fails() {
     exit 1
   fi
 }
+
+weights() {
+  printf '%s\n' "$@" | tr ' ' '\t' > "$EMET_TEST_WEIGHTS"
+}
+
+assignment() {
+  printf '0:%s\n1:%s\n' "$(list 0 | tr '\n' ' ')" "$(list 1 | tr '\n' ' ')"
+}
+
+adr0065_i1_i2_i3_run_time_partition() {
+  : > "$EMET_TEST_WEIGHTS"
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 > "$TEST_TARGETS"
+  test -z "$(list 0)"
+  test -z "$(list 1)"
+
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 beta alpha > "$TEST_TARGETS"
+  weights 'alpha 5' 'beta 5'
+  test "$(list 0)" = alpha
+  test "$(list 1)" = beta
+
+  # heavy goes to job 0; light and unknown (median of 7, 7 and 40 is 7) to job 1,
+  # where the ties of weight 7 are ordered by name.
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 light heavy unknown mid > "$TEST_TARGETS"
+  weights '# comment' '' 'heavy 40' 'mid 7' 'light 7' 'gone 1000'
+  test "$(list 0)" = "$(printf '%s\n' heavy)"
+  test "$(list 1)" = "$(printf '%s\n' light mid unknown)"
+  forward=$(assignment)
+  printf '%s\n' unknown mid light heavy adr0041 adr0040 adr0039 adr0038 adr0037 > "$TEST_TARGETS"
+  test "$(assignment)" = "$forward"
+
+  # With an even count the median is the lower middle weight: 10 of 1, 10, 25, 30.
+  weights 'a 10' 'b 30' 'c 25' 'd 1'
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 u d c b a > "$TEST_TARGETS"
+  test "$(list 0)" = "$(printf '%s\n' b u)"
+  test "$(list 1)" = "$(printf '%s\n' a c d)"
+
+  weights 'big 9' 'a 4' 'b 3' 'c 2'
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 c b a big > "$TEST_TARGETS"
+  test "$(list 0)" = big
+  test "$(list 1)" = "$(printf '%s\n' a b c)"
+  printf '%s\n' big a b c adr0041 adr0040 adr0039 adr0038 adr0037 > "$TEST_TARGETS"
+  test "$(list 0)" = big
+
+  : > "$EMET_TEST_WEIGHTS"
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 > "$TEST_TARGETS"
+  for name in e d c b a 9 8 7 6 5 4 3 2 1 0; do
+    printf 'n%s\n' "$name" >> "$TEST_TARGETS"
+  done
+  test "$(list 0)" = "$(printf 'n%s\n' 0 2 4 6 8 a c e)"
+  test "$(list 1)" = "$(printf 'n%s\n' 1 3 5 7 9 b d)"
+  weights 'other 50'
+  test "$(list 0)" = "$(printf 'n%s\n' 0 2 4 6 8 a c e)"
+}
+
+adr0065_i4_dedicated_targets() {
+  weights 'adr0037 900' 'adr0038 800' 'adr0039 700' 'adr0040 600' 'adr0041 500' 'zeta 2' 'alpha 1'
+  printf '%s\n' zeta adr0041 adr0040 alpha adr0039 adr0038 adr0037 > "$TEST_TARGETS"
+  test "$(list 0)" = zeta
+  test "$(list 1)" = alpha
+  test "$(list wasi-core)" = adr0037
+  test "$(list wasi-regressions)" = "$(printf '%s\n' adr0038 adr0039 adr0040 adr0041)"
+}
+
+adr0065_i5_invalid_weight_table() {
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 alpha > "$TEST_TARGETS"
+  for table in 'alpha 1|alpha 2' 'alpha 0' 'alpha -3' 'alpha 1.5' 'alpha x' 'alpha 01' \
+    'alpha' 'alpha 1 2' ' 4'; do
+    printf '%s\n' "$table" | tr '|' '\n' | tr ' ' '\t' > "$EMET_TEST_WEIGHTS"
+    for shard in 0 1 wasi-core wasi-regressions; do
+      : > "$TEST_ARGS"
+      if sh "$script" list "$shard" > "$work/output" 2> "$work/errors"; then
+        printf 'expected the weight table `%s` to fail\n' "$table" >&2
+        exit 1
+      fi
+      test ! -s "$work/output"
+      run_fails "$shard"
+      test ! -s "$work/output"
+      test ! -s "$TEST_ARGS"
+    done
+  done
+  printf 'alpha\t1\nalpha\t2\n' > "$EMET_TEST_WEIGHTS"
+  run_fails 0
+  grep -F 'duplicate target: alpha' "$work/errors" > /dev/null
+  EMET_TEST_WEIGHTS="$work/no-such-table" run_fails 0
+  test ! -s "$work/output"
+  : > "$EMET_TEST_WEIGHTS"
+}
+
+adr0065_i6_test_profile_by_event() {
+  : > "$EMET_TEST_WEIGHTS"
+  printf '%s\n' adr0030 adr0037 adr0038 adr0039 adr0040 adr0041 > "$TEST_TARGETS"
+  : > "$TEST_ARGS"
+  sh "$script" run wasi-regressions
+  test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --test adr0038 --test adr0039 --test adr0040 --test adr0041)"
+  : > "$TEST_ARGS"
+  EMET_TEST_PROFILE= sh "$script" run wasi-regressions
+  test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --test adr0038 --test adr0039 --test adr0040 --test adr0041)"
+  : > "$TEST_ARGS"
+  EMET_TEST_PROFILE=dev sh "$script" run wasi-regressions
+  test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --profile dev --test adr0038 --test adr0039 --test adr0040 --test adr0041)"
+  : > "$TEST_ARGS"
+  EMET_TEST_PROFILE=release run_fails wasi-regressions
+  grep -F 'unsupported EMET_TEST_PROFILE: release' "$work/errors" > /dev/null
+  test ! -s "$TEST_ARGS"
+}
+
+run_check() {
+  case "$1" in
+    adr0065_i1_i2_i3_run_time_partition | adr0065_i4_dedicated_targets | \
+      adr0065_i5_invalid_weight_table | adr0065_i6_test_profile_by_event) "$1" ;;
+    *)
+      printf 'unknown check: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+}
+
+if [ "$#" -eq 1 ]; then
+  run_check "$1"
+  exit 0
+fi
 
 printf '%s\n' adr0040 zeta adr0037 alpha adr0041 adr0039 adr0030 gamma adr0038 > "$TEST_TARGETS"
 test "$(list 0)" = "$(printf '%s\n' adr0030 gamma)"
@@ -149,5 +276,9 @@ adr0059_i1_wasi_target_partition() {
 }
 
 adr0059_i1_wasi_target_partition
+adr0065_i1_i2_i3_run_time_partition
+adr0065_i4_dedicated_targets
+adr0065_i5_invalid_weight_table
+adr0065_i6_test_profile_by_event
 
 printf 'native test partition checks passed\n'

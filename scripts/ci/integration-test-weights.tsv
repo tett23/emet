@@ -1,0 +1,61 @@
+# Run-time weights of the ordinary integration-test targets (Emet ADR 0065).
+# Each weight is the median, in milliseconds (at least 1), of the
+# `test result: ... finished in` seconds that ubuntu-24.04 CI logs of the
+# `rust-integration` jobs report with the `test` profile.
+# Targets with fewer than three samples are left out and take the median weight.
+# Measured on 2026-12-13 from these runs (run: checked-out commit; jobs):
+#   49126991821: 91ec5e6aee770a23630b91fd89cc1d54fe4dbd06; 151121007827 151121007795
+#   49124328816: 2d1daf07931a5da3e40124b1fcf58a257cab26ed; 151112630818 151112630833
+#   49111085497: 67ca89dc9c0fe649a37e7f443acb288a36332950; 151070814150 151070814183
+#   49104975068: 491442330dc141a3a06243a96097c1d1709ab0c4; 151051439044 151051439050
+#   49127573093: 9ce2f9a70eae2c017148ebd1cd09dc69d87e028d; 151122907396 151122907296
+#   49124919870: 546829421fb726beb531ea0a8bfb62f2de141c55; 151114431494 151114431587
+#   49111505895: 25bd2a61ce1ce7ab5c1c7b9ff0920abc5aff2f48; 151072153833 151072153868
+# Samples: 7 per target, except adr0044 and adr0052 (4); adr0062 (2) is left out.
+# Format: target name, a tab, and a positive integer weight in milliseconds.
+adr0001	320
+adr0002	1
+adr0003	10
+adr0004	34820
+adr0005	10
+adr0006	40
+adr0007	530
+adr0008	70
+adr0009	40
+adr0010	60
+adr0011	200
+adr0012	11010
+adr0013	540
+adr0014	80
+adr0015	70
+adr0016	10
+adr0017	10
+adr0018	10
+adr0019	1
+adr0020	10
+adr0021	10
+adr0022	10
+adr0023	10
+adr0024	10
+adr0025	10
+adr0026	1080
+adr0027	10
+adr0028	10
+adr0029	40
+adr0030	290
+adr0031	30
+adr0033	10
+adr0034	10
+adr0035	10
+adr0036	10
+adr0037_native	10
+adr0043	10
+adr0044	20
+adr0045	10
+adr0046	70
+adr0047	430
+adr0050	1
+adr0051	1
+adr0052	10
+adr0056	10
+adr0057	90

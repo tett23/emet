@@ -335,15 +335,33 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget` を `classify` の後で並列実行する。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl` を `classify` の後で並列実行する。
   結合テストのターゲットは Cargo メタデータから取得する。
   `adr0030` の LSP 回帰テストと `adr0037_native` のホスト OS 回帰テストは通常の結合テストに含める。
   `rust-wasi-core` は `rustc --test` で `adr0037` の検査バイナリを作り、WASI のビルドと静的ライブラリの検査を行う（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
   `adr0038` から `adr0041` は `rust-wasi-regressions` で実行する。
   WASI の二つのジョブは、それぞれの runner に `wasm32-wasip1` を用意する（[ADR 0059](adr/0059-split-wasi-integration-checks.md)）。
-  残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
-  lint、テスト、LSP 予算検査のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
-  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+  プルリクエストでは、`rust-wasi-regressions` が `EMET_TEST_PROFILE=dev` を設定し、四つのターゲットを `--profile dev` で実行する。
+  `main` への push では、`test` プロファイルで実行する。
+  `EMET_TEST_PROFILE` は未設定か空なら `test` プロファイルを、`dev` なら `--profile dev` を選び、それ以外の値ではスクリプトが失敗する（[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md)）。
+- 残りの通常のターゲットは、テストの実行時間を重みとして二つの `rust-integration` に配分する。
+  重みは [重みの表](../scripts/ci/integration-test-weights.tsv) にあり、ターゲットの名前とミリ秒の整数を並べる。
+  値は `test` プロファイルの CI のログに出る `finished in` の秒数の中央値で、表は計測したコミットと Actions の実行 ID を記録する。
+  表にないターゲットの重みは、表にある現行のターゲットの重みの中央値（昇順で ⌈n/2⌉ 番目）とする。
+  表にあるターゲットが一つもなければ、すべての重みを1とする。
+  ターゲットを重みの降順、同じ重みでは名前の昇順に並べ、先頭から重みの合計が小さい方のジョブに入れる。
+  合計が同じなら組0に入れる。
+  重みがすべて1なら、この割り当ては名前順の偶奇と一致する。
+  同じ名前が2行ある表や、正の整数でない重みを持つ表では、スクリプトは何も出力せずに失敗する（[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md)）。
+- `rust-musl` 以外のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
+  `rust-musl` は `+crt-static` の静的 `musl` バイナリをビルドし、`libc`、`libssl`、`libcrypto`、`libresolv` への動的依存が無いことを確かめ、`musl` 向けの `adr0007` と `adr0010` を実行する。
+  プルリクエストでは、二つのテストをバイナリと同じ `RUSTFLAGS` と `--profile dev` で実行する。
+  その前に `--no-run --message-format=json` の出力を `scripts/ci/musl-library-reuse.sh` に渡し、テストの段階で Emet のライブラリを再コンパイルしないことを確かめる。
+  `main` への push では、`test` プロファイルで実行する。
+  `wasm32-wasip1` の `clippy`、ビルド、`libemet.a` の検査は `rust-musl` では行わず、`rust-wasi-core` が担う（[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md)）。
+  `rust-musl` は Cargo レジストリ、Git 依存、`target` をキャッシュする。
+  鍵は `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock` のハッシュだけから作る。
+  プルリクエストでは `actions/cache/restore` で復元だけを行い、`main` への push ではジョブの最後に `actions/cache/save` で保存する（[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md)）。
 - `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
   このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
   模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。

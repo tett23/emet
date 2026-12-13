@@ -420,15 +420,316 @@ fn adr0053_i2_i3_job_inputs() {
         "+crt-static",
         "for lib in libc libssl libcrypto libresolv",
         "--test adr0007 --test adr0010",
-        "rustup target add wasm32-wasip1",
-        "cargo clippy --target wasm32-wasip1 --lib --locked -- -D warnings",
-        "test -f target/wasm32-wasip1/debug/libemet.a",
-        "ar -t target/wasm32-wasip1/debug/libemet.a",
     ] {
         assert!(musl.contains(preserved), "musl lost `{preserved}`");
     }
 
     assert_all_uses_pinned_to_40_hex(&ci_yml, "ci.yml");
+}
+
+fn workflow_steps(job: &str) -> Vec<String> {
+    let (_, steps) = job
+        .split_once("\n    steps:\n")
+        .expect("workflow job without steps");
+    steps
+        .split("\n      - ")
+        .map(|step| step.trim_start_matches("      - ").to_owned())
+        .collect()
+}
+
+fn workflow_step<'a>(steps: &'a [String], needle: &str) -> &'a str {
+    let found: Vec<&String> = steps.iter().filter(|step| step.contains(needle)).collect();
+    assert_eq!(found.len(), 1, "expected one step with `{needle}`");
+    found[0]
+}
+
+fn native_target_check(name: &str) {
+    let output = Command::new("sh")
+        .args(["scripts/ci/test-native-test-targets.sh", name])
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{name}: {output:?}");
+}
+
+fn native_targets(shard: &str, weights: Option<&std::path::Path>) -> Vec<String> {
+    let mut command = Command::new("sh");
+    command
+        .args(["scripts/ci/native-test-targets.sh", "list", shard])
+        .current_dir(repo_root());
+    if let Some(weights) = weights {
+        command.env("EMET_TEST_WEIGHTS", weights);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "shard {shard}: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn adr0065_i1_i2_i3_run_time_partition() {
+    native_target_check("adr0065_i1_i2_i3_run_time_partition");
+
+    // I3 on the current targets: an empty table gives the name-parity assignment.
+    let tmp = TempDir::new("empty-weights");
+    let empty = tmp.path.join("weights.tsv");
+    fs::write(&empty, "# no weights\n").unwrap();
+    let zero = native_targets("0", Some(&empty));
+    let one = native_targets("1", Some(&empty));
+    let mut names: Vec<String> = zero.iter().chain(&one).cloned().collect();
+    names.sort_unstable();
+    assert!(names.len() >= 2);
+    let even: Vec<String> = names.iter().step_by(2).cloned().collect();
+    let odd: Vec<String> = names.iter().skip(1).step_by(2).cloned().collect();
+    assert_eq!(zero, even);
+    assert_eq!(one, odd);
+
+    // The committed table is valid, names each target once, and records its sources.
+    let table =
+        fs::read_to_string(repo_root().join("scripts/ci/integration-test-weights.tsv")).unwrap();
+    assert!(table.contains("finished in"));
+    assert!(
+        table
+            .lines()
+            .any(|line| line.starts_with("#   ") && line.contains(": "))
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for line in table
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (name, weight) = line.split_once('\t').expect("name<TAB>weight");
+        assert!(seen.insert(name.to_owned()), "duplicate weight for {name}");
+        assert!(weight.parse::<u64>().unwrap() >= 1, "{line}");
+    }
+    let mut weighted = native_targets("0", None);
+    weighted.extend(native_targets("1", None));
+    weighted.sort_unstable();
+    assert_eq!(weighted, names);
+}
+
+#[test]
+fn adr0065_i4_dedicated_targets() {
+    native_target_check("adr0065_i4_dedicated_targets");
+    let mut ordinary = native_targets("0", None);
+    ordinary.extend(native_targets("1", None));
+    for dedicated in ["adr0037", "adr0038", "adr0039", "adr0040", "adr0041"] {
+        assert!(
+            !ordinary.iter().any(|name| name == dedicated),
+            "{dedicated}"
+        );
+    }
+}
+
+#[test]
+fn adr0065_i5_invalid_weight_table() {
+    native_target_check("adr0065_i5_invalid_weight_table");
+}
+
+#[test]
+fn adr0065_i6_test_profile_by_event() {
+    native_target_check("adr0065_i6_test_profile_by_event");
+
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let regressions = workflow_job(&ci_yml, "rust-wasi-regressions");
+    let steps = workflow_steps(&regressions);
+    let run = workflow_step(&steps, "native-test-targets.sh run wasi-regressions");
+    assert!(
+        run.contains(
+            "EMET_TEST_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || '' }}"
+        )
+    );
+    for name in ["rust-integration", "rust-wasi-core", "rust-test"] {
+        assert!(
+            !workflow_job(&ci_yml, name).contains("EMET_TEST_PROFILE"),
+            "{name}"
+        );
+    }
+
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    let steps = workflow_steps(&musl);
+    let tests: Vec<&String> = steps
+        .iter()
+        .filter(|step| step.contains("--test adr0007 --test adr0010"))
+        .collect();
+    assert_eq!(tests.len(), 2);
+    let pr = workflow_step(&steps, "if: github.event_name == 'pull_request'");
+    assert!(pr.lines().any(|line| line.trim()
+        == "RUSTFLAGS=\"-C target-feature=+crt-static\" cargo test --locked --profile dev --target x86_64-unknown-linux-musl --test adr0007 --test adr0010"));
+    let push = workflow_step(&steps, "if: github.event_name != 'pull_request'");
+    assert!(push.contains(
+        "run: RUSTFLAGS=\"-C target-feature=+crt-static\" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010"
+    ));
+    assert!(!push.contains("--profile"));
+}
+
+#[test]
+fn adr0065_i7_i8_musl_job_contents() {
+    let root = repo_root();
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    assert!(
+        !musl.contains("wasm32-wasip1"),
+        "rust-musl must not build WASI"
+    );
+    assert!(
+        musl.contains("    needs: classify\n    if: needs.classify.outputs.docs_only != 'true'")
+    );
+    let steps = workflow_steps(&musl);
+    let build = workflow_step(&steps, "cargo build --locked --bin emet");
+    assert!(build.contains(
+        "RUSTFLAGS=\"-C target-feature=+crt-static\" cargo build --locked --bin emet --target x86_64-unknown-linux-musl"
+    ));
+    assert!(build.contains("ldd target/x86_64-unknown-linux-musl/debug/emet"));
+    assert!(build.contains("for lib in libc libssl libcrypto libresolv"));
+    assert!(
+        !build.contains("if: "),
+        "the binary checks run on every event"
+    );
+    for step in steps.iter().filter(|step| step.contains("cargo test")) {
+        assert!(step.contains("RUSTFLAGS=\"-C target-feature=+crt-static\""));
+        assert!(step.contains("--target x86_64-unknown-linux-musl --test adr0007 --test adr0010"));
+    }
+
+    let core = workflow_job(&ci_yml, "rust-wasi-core");
+    assert!(core.contains("rustup target add wasm32-wasip1"));
+    assert!(core.contains("sh scripts/ci/native-test-targets.sh run wasi-core"));
+    let checks = fs::read_to_string(root.join("tests/adr0037.rs")).unwrap();
+    for check in [
+        "\"clippy\",\n            \"--target\",\n            \"wasm32-wasip1\",\n            \"--lib\",\n            \"--locked\",\n            \"--\",\n            \"-D\",\n            \"warnings\",",
+        "&[\"build\", \"--target\", \"wasm32-wasip1\", \"--lib\", \"--locked\"],\n        Some(\"-D warnings\"),",
+        "Command::new(\"ar\")\n        .arg(\"-t\")",
+    ] {
+        assert!(checks.contains(check), "rust-wasi-core lost `{check}`");
+    }
+}
+
+#[test]
+fn adr0065_i9_musl_library_reuse() {
+    let root = repo_root();
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    let steps = workflow_steps(&musl);
+    let pr = workflow_step(&steps, "if: github.event_name == 'pull_request'");
+    let probe = pr
+        .find("--test adr0007 --test adr0010 --no-run --message-format=json > \"$RUNNER_TEMP/musl-tests.jsonl\"")
+        .unwrap();
+    let check = pr
+        .find("sh scripts/ci/musl-library-reuse.sh \"$RUNNER_TEMP/musl-tests.jsonl\"")
+        .unwrap();
+    assert!(pr.ends_with("--test adr0007 --test adr0010"));
+    let run = pr.rfind("--test adr0007 --test adr0010").unwrap();
+    assert!(probe < check && check < run);
+    let build = steps
+        .iter()
+        .position(|step| step.contains("cargo build --locked --bin emet"))
+        .unwrap();
+    let tests = steps.iter().position(|step| step.as_str() == pr).unwrap();
+    assert_eq!(tests, build + 1, "the PR tests follow the binary build");
+
+    let tmp = TempDir::new("musl-reuse");
+    let artifact = |name: &str, kind: &str, test: bool, fresh: bool| {
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///x#{name}@0.1.0","target":{{"name":"{name}","kind":["{kind}"]}},"profile":{{"test":{test}}},"fresh":{fresh}}}"#
+        )
+    };
+    let finished = r#"{"reason":"build-finished","success":true}"#;
+    for (label, lines, ok) in [
+        (
+            "fresh",
+            vec![
+                artifact("mimoid", "lib", false, true),
+                artifact("emet", "rlib", false, true),
+                artifact("adr0007", "test", true, false),
+                finished.to_owned(),
+            ],
+            true,
+        ),
+        (
+            "rebuilt",
+            vec![
+                artifact("emet", "rlib", false, false),
+                artifact("adr0007", "test", true, false),
+                finished.to_owned(),
+            ],
+            false,
+        ),
+        (
+            "missing",
+            vec![
+                artifact("adr0007", "test", true, false),
+                finished.to_owned(),
+            ],
+            false,
+        ),
+        (
+            "failed",
+            vec![
+                artifact("emet", "rlib", false, true),
+                r#"{"reason":"build-finished","success":false}"#.to_owned(),
+            ],
+            false,
+        ),
+    ] {
+        let path = tmp.path.join(format!("{label}.jsonl"));
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let out = Command::new("sh")
+            .arg("scripts/ci/musl-library-reuse.sh")
+            .arg(&path)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{label}: {out:?}");
+    }
+}
+
+#[test]
+fn adr0066_i1_i2_musl_cache_key_and_paths() {
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    let steps = workflow_steps(&musl);
+    let restore = workflow_step(&steps, "actions/cache/restore@");
+    let key = restore
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("key: "))
+        .unwrap();
+    assert!(key.contains("hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock')"));
+    assert!(
+        !key.contains("src/**") && !key.contains("build.rs"),
+        "{key}"
+    );
+    assert!(!restore.contains("restore-keys"));
+    let save = workflow_step(&steps, "actions/cache/save@");
+    assert!(save.contains("key: ${{ steps.musl-cache.outputs.cache-primary-key }}"));
+    assert!(restore.starts_with("id: musl-cache\n"));
+    let paths = "path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key:";
+    assert!(restore.contains(paths));
+    assert!(save.contains(paths));
+    assert!(!musl.contains("actions/cache@"));
+}
+
+#[test]
+fn adr0066_i3_i4_musl_cache_save_by_event() {
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    let steps = workflow_steps(&musl);
+    let pin = "@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0";
+    let restore = workflow_step(&steps, "actions/cache/restore@");
+    assert!(restore.contains(&format!("uses: actions/cache/restore{pin}")));
+    assert!(
+        !restore.contains("if: "),
+        "the cache is restored on every event"
+    );
+    let save = workflow_step(&steps, "actions/cache/save@");
+    assert!(save.contains(&format!("uses: actions/cache/save{pin}")));
+    assert!(save.starts_with(
+        "name: Save static musl cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+    ));
+    assert_eq!(steps.last().map(String::as_str), Some(save));
+    assert!(!save.contains("continue-on-error"));
 }
 
 #[test]
