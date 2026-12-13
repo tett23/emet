@@ -39,6 +39,13 @@
 %trivia Comment
 %trivia Pragma
 %trivia Nl
+%token BadDot
+%token BadByte
+%token BadStr
+%trivia BadDot
+%trivia BadByte
+%trivia BadStr
+%inline Bad
 
 %token Lower
 %token Upper
@@ -110,6 +117,12 @@
 %token RowOpen
 %token RowClose
 
+%recover e01009 Recover
+%recover e01009_trailing SkipDecl
+%recover e01004_trailing SkipDecl
+%recover e01009_decl SkipDecl
+%recover e01004_kw Recover
+%inline Item
 %inline Sp
 %inline SpN
 %inline SpN1
@@ -127,10 +140,51 @@
 %inline TAtom_N
 %inline PatAtom
 %inline PatAtom_N
+%inline ClassItem
+%inline WhereItem
+%inline HandleClause
+%inline CmpOp
+%inline CmpOp_N
+%inline ConsOp
+%inline ConsOp_N
 
 # --- module
 
-Module <- Seps? (TopDecl (Seps TopDecl)*)? Seps? Sp !.
+Module <- Seps? (Item (Seps Item)*)? Seps? Sp !.
+
+# Syntax errors. The labels carry the diagnostic codes of Emet in lower case. An
+# error inside a declaration is reported at the next token and the rest of the
+# declaration is skipped; a token left after a complete declaration is reported
+# by DeclEnd. This follows the recovery of the hand-written parser it replaced.
+Item <- TopDecl DeclEnd
+      / BadDecl
+
+DeclEnd <- Sp (&SepNl / &RBrace / !.)
+         / Sp &KwIn (Never ^e01004_trailing)
+         / Sp &DisallowedKw (Never ^e01004_trailing)
+         / Sp (Never ^e01009_trailing)
+
+BadDecl <- Sp &. (Never ^e01009_decl)
+
+Err <- Sp (Never ^e01009) DeclEnd
+
+Err_N <- SpN (Never ^e01009) DeclEnd
+
+Never <- !''
+
+Recover <- ''
+
+SkipDecl <- SkipItem*
+
+SkipItem <- !(Sp SepNl) !(Sp RBrace) !(Sp !.) Sp (SkipGroup / StrLit / CharLit / SkipAny)
+
+SkipGroup <- '(' SkipInner* (')' / !.)
+           / '[' SkipInner* (']' / !.)
+           / '{' SkipInner* ('}' / !.)
+
+SkipInner <- SkipGroup / StrLit / CharLit / Comment / ![)\]}] .
+
+SkipAny <- ![([{] .
 
 Seps <- (Sp SepNl)+
 
@@ -184,15 +238,15 @@ ModSeg <- Lower / Upper
 
 # --- import
 
-ImportDecl <- Sp KwImport (Sp StrLit / ImportPath) ImportEmpty?
+ImportDecl <- Sp KwImport (Sp StrLit ImportEmpty? / ImportPath)
 
-ImportPath <- Sp ModSeg (Sp ColonColon SpN ModSeg)* (Sp ColonColon SpN ImportItems)?
+ImportPath <- Sp ModSeg (Sp ColonColon SpN ModSeg)* (Sp ColonColon SpN ImportItems / ImportEmpty)?
 
 ImportItems <- LBrace (SpN ModSeg / SpN Comma)* SpN RBrace
              / Star
 
 ImportEmpty <- Sp Unit
-             / Sp LParen SpN RParen
+             / Sp LParen (SpN RParen / SpN (Never ^e01009_decl))
 
 # --- data
 
@@ -246,7 +300,7 @@ ClassBody <- BlockSep* (ClassItem BlockSep*)*
 
 ClassItem <- MethodSig / FunEq
 
-MethodSig <- Sp Lower (Sp ColonColon SpN) Type
+MethodSig <- Sp Lower (Sp ColonColon SpN) (Type / Err)
 
 EffectDecl <- Sp KwEffect Sp Upper TypeParams (SpN KwWhere)? Sp LBrace EffectBody Sp RBrace
 
@@ -267,13 +321,13 @@ BlockSep <- Sp SepNl / Sp Semi
 
 # --- signatures and equations
 
-TypeSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) Type
+TypeSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
 
-FunEq <- (Sp KwLazy)? Sp Lower Params EqBody WhereClause*
+FunEq <- (Sp KwLazy)? Sp Lower Params (EqBody / Err) WhereClause*
 
 Params <- (!SymId PatAtom)*
 
-EqBody <- (Sp Eq SpN) Expr
+EqBody <- (Sp Eq SpN) (Expr / BadKw / Err)
         / GuardEq+
 
 GuardEq <- (SpN Pipe) GuardCond (Sp Eq SpN) Expr
@@ -286,13 +340,19 @@ WhereBody <- BlockSep* (WhereItem BlockSep*)*
 
 WhereItem <- WhereSig / FunEq
 
-WhereSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) Type
+WhereSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
+
+# A reserved word of other languages where an expression goes: reported, then the
+# rest of the declaration is skipped as after any other error.
+BadKw <- Sp &DisallowedKw (Never ^e01004_kw) DisallowedKw DeclEnd
 
 # --- types
 
-Type <- EffType / DepFun / FunType
+Type <- EffType / DepFun / FunType / TypeHole
 
-Type_N <- EffType_N / DepFun_N / FunType_N
+Type_N <- EffType_N / DepFun_N / FunType_N / TypeHole
+
+TypeHole <- &(SpN !.)
 
 EffType <- EffectRow Type
 
@@ -350,9 +410,9 @@ TLower <- Sp Lower (Sp ColonColon SpN ModSeg)+
 TLower_N <- SpN Lower (SpN ColonColon SpN ModSeg)+
          / SpN Lower
 
-TParen <- Sp LParen Type_N (SpN Comma Type_N)* SpN RParen
+TParen <- Sp LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
 
-TParen_N <- SpN LParen Type_N (SpN Comma Type_N)* SpN RParen
+TParen_N <- SpN LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
 
 Refinement <- Sp LBrace SpN Lower SpN ColonColon Type_N SpN Pipe Expr_N SpN RBrace
 
@@ -479,13 +539,13 @@ CmpOp <- (SpN EqEq SpN) / (SpN Neq SpN) / (SpN Le SpN) / (SpN Ge SpN) / (SpN Lt 
 
 CmpOp_N <- (SpN EqEq SpN) / (SpN Neq SpN) / (SpN Le SpN) / (SpN Ge SpN) / (SpN Lt SpN) / (SpN Gt SpN)
 
-Add <- Mul (((SpN Plus SpN) / (Sp Minus SpN)) Mul)*
+Add <- Mul (((SpN Plus SpN) / (Sp Minus SpN)) (Mul / BadKw / Err))*
 
-Add_N <- Mul_N (((SpN Plus SpN) / (SpN Minus SpN)) Mul_N)*
+Add_N <- Mul_N (((SpN Plus SpN) / (SpN Minus SpN)) (Mul_N / BadKw / Err))*
 
-Mul <- Unary (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) Unary)*
+Mul <- Unary (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) (Unary / BadKw / Err))*
 
-Mul_N <- Unary_N (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) Unary_N)*
+Mul_N <- Unary_N (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) (Unary_N / BadKw / Err))*
 
 Unary <- Sp Minus SpN Unary
         / App ((SpN Pow SpN) Unary)?
@@ -493,9 +553,9 @@ Unary <- Sp Minus SpN Unary
 Unary_N <- SpN Minus SpN Unary_N
         / App_N ((SpN Pow SpN) Unary_N)?
 
-App <- Atom (!SymId Atom)*
+App <- Atom (!SymId Atom)* BadKw?
 
-App_N <- Atom_N (!SymId Atom_N)*
+App_N <- Atom_N (!SymId Atom_N)* BadKw?
 
 Atom <- Case / Perform / Handle / Assume / LazyE / Postfix
 
@@ -517,13 +577,13 @@ Simple <- Paren / ListE / RecordE / QualE / ConE / VarE / LitE / ResumeE
 
 Simple_N <- Paren_N / ListE_N / RecordE_N / QualE_N / ConE_N / VarE_N / LitE_N / ResumeE_N
 
-Paren <- Sp LParen Expr_N (SpN Comma SpN Expr_N)* SpN RParen
+Paren <- Sp LParen (Expr_N / BadKw / Err_N) (SpN Comma SpN Expr_N)* (SpN RParen / Err_N)
 
-Paren_N <- SpN LParen Expr_N (SpN Comma SpN Expr_N)* SpN RParen
+Paren_N <- SpN LParen (Expr_N / BadKw / Err_N) (SpN Comma SpN Expr_N)* (SpN RParen / Err_N)
 
-ListE <- Sp LBracket (Expr_N (SpN Comma SpN Expr_N)*)? SpN RBracket
+ListE <- Sp LBracket (Expr_N (SpN Comma SpN Expr_N)*)? (SpN RBracket / Err_N)
 
-ListE_N <- SpN LBracket (Expr_N (SpN Comma SpN Expr_N)*)? SpN RBracket
+ListE_N <- SpN LBracket (Expr_N (SpN Comma SpN Expr_N)*)? (SpN RBracket / Err_N)
 
 RecordE <- Sp Upper Sp LBrace SpN RBrace
           / Sp Upper Sp LBrace RecordField (SpN Comma RecordField)* SpN RBrace
@@ -590,12 +650,12 @@ Assume_N <- SpN KwAssume Expr_N SpN KwIn Expr_N
 
 # --- tokens
 
-Sp <- (Ws / Comment / Pragma)*
+Sp <- (Ws / Comment / Pragma / Bad)*
 
-SpN <- (Ws / Comment / Pragma / Nl)*
+SpN <- (Ws / Comment / Pragma / Bad / Nl)*
 
 
-SpN1 <- (Ws / Comment / Pragma / Nl)+
+SpN1 <- (Ws / Comment / Pragma / Bad / Nl)+
 
 Ws <- [ \t]+
 
@@ -606,6 +666,15 @@ Pragma <- '{-#' (!'#-}' .)* '#-}'
         / '#pragma' !IdentCont (!'\n' .)*
 
 Nl <- '\n'
+
+# Lexemes the hand-written lexer reported and dropped; src/cst.rs reports them.
+Bad <- BadDot / BadByte / BadStr
+
+BadDot <- '.' [0-9]+ IdentCont*
+
+BadByte <- '#' !('pragma' !IdentCont)
+
+BadStr <- '"' ('\\' !'\n' . / !["\n] .)* &('\n' / !.)
 
 SepNl <- '\n'
 

@@ -107,6 +107,23 @@ int32_t emet_explain_cbor(
 
 void emet_buffer_free(EmetBytes buf);
 
+/* Parsing by the host (Emet ADR 0063). The callback returns the { cst, ast, errors }
+ * CBOR of peg-hs for the grammar of emet_grammar_source(): 0 on success, 1 when the
+ * CBOR carries recovered syntax errors, any other value on failure. Emet calls the
+ * free function exactly once for every non-NULL out_cbor, whatever the result. */
+typedef int32_t (*EmetParserCallback)(
+    void *user,
+    const uint8_t *source,
+    size_t source_len,
+    uint8_t **out_cbor,
+    size_t *out_len
+);
+typedef void (*EmetParserFree)(void *user, uint8_t *ptr, size_t len);
+
+int32_t emet_set_parser_callback(EmetParserCallback parse, EmetParserFree free, void *user);
+int32_t emet_clear_parser_callback(void);
+EmetBytes emet_grammar_source(void); /* grammar/Emet.hpeg as UTF-8; free with emet_buffer_free */
+
 #ifdef __cplusplus
 }
 #endif
