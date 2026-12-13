@@ -1,6 +1,6 @@
 # ADR 0053: Rust の PR CI を検査の種類とテストターゲットで分割する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
