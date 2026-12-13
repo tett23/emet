@@ -14,9 +14,12 @@ use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, PrimOp,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value};
+use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::packed::ByteSlice;
 use crate::syntax::TypeExpr;
+
+mod bytes;
 
 pub type BlockId = usize;
 pub type VReg = usize;
@@ -919,6 +922,7 @@ enum VmVal {
     },
     Tuple(Vec<VmVal>),
     List(Vec<VmVal>),
+    Bytes(ByteSlice),
     Data {
         type_name: String,
         type_module: Option<String>,
@@ -938,6 +942,11 @@ enum VmThunkState {
     Done(VmVal),
 }
 
+enum VmCallTarget<'a> {
+    Function(&'a SsaFunc),
+    BytesBuiltin(&'static str),
+}
+
 struct Vm<'a> {
     funcs: BTreeMap<String, &'a SsaFunc>,
     ctor_order: BTreeMap<String, usize>,
@@ -955,29 +964,13 @@ pub fn exec_ssa_program(
     args: Vec<Value>,
     config: &EvalConfig,
 ) -> Result<EvalResult, DiagnosticBag> {
-    let mut funcs = BTreeMap::new();
-    for f in &program.funcs {
-        funcs.insert(f.name.clone(), f);
-    }
-    let Some(&entry) = funcs.get(fn_name) else {
+    let mut vm = Vm::new(program, config);
+    let Some(&entry) = vm.funcs.get(fn_name) else {
         return Err(DiagnosticBag::new().with(Diagnostic::error(
             DiagnosticCode::from_static("E02102"),
             Span::new("<vm>", 1, 1, ByteRange::new(0, 0)),
             format!("undefined function `{fn_name}`"),
         )));
-    };
-    let mut ctor_order = BTreeMap::new();
-    for (name, meta) in &program.ctors {
-        ctor_order.insert(name.clone(), meta.order);
-    }
-    let mut vm = Vm {
-        funcs,
-        ctor_order,
-        ctors: &program.ctors,
-        config,
-        steps: 0,
-        tail_calls: 0,
-        max_depth: 0,
     };
     let vm_args: Vec<VmVal> = args.into_iter().map(value_to_vm).collect();
     let raw = vm
@@ -1001,6 +994,57 @@ pub fn exec_ssa_program(
 }
 
 impl<'a> Vm<'a> {
+    fn new(program: &'a SsaProgram, config: &'a EvalConfig) -> Self {
+        Self {
+            funcs: program.funcs.iter().map(|f| (f.name.clone(), f)).collect(),
+            ctor_order: program
+                .ctors
+                .iter()
+                .map(|(name, meta)| (name.clone(), meta.order))
+                .collect(),
+            ctors: &program.ctors,
+            config,
+            steps: 0,
+            tail_calls: 0,
+            max_depth: 0,
+        }
+    }
+
+    fn resolve_call_target(&self, name: &str) -> Result<VmCallTarget<'a>, Box<Diagnostic>> {
+        if let Some(&function) = self.funcs.get(name) {
+            return Ok(VmCallTarget::Function(function));
+        }
+        bytes::builtin_name(name)
+            .map(VmCallTarget::BytesBuiltin)
+            .ok_or_else(|| vm_err("E02102", format!("undefined function `{name}`")))
+    }
+
+    fn append_forced_args(
+        &mut self,
+        prefix: &mut Vec<VmVal>,
+        regs: &[VmVal],
+        args: &[VReg],
+        depth: usize,
+    ) -> Result<(), Box<Diagnostic>> {
+        prefix.reserve(args.len());
+        for reg in args {
+            prefix.push(self.force(regs[*reg].clone(), depth)?);
+        }
+        Ok(())
+    }
+
+    fn dispatch_call(
+        &mut self,
+        target: VmCallTarget<'a>,
+        args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        match target {
+            VmCallTarget::Function(function) => self.call_func(function, args, depth),
+            VmCallTarget::BytesBuiltin(name) => bytes::eval_builtin(name, &args),
+        }
+    }
+
     fn step(&mut self) -> Result<(), Box<Diagnostic>> {
         self.steps += 1;
         if self.steps > self.config.step_limit {
@@ -1203,15 +1247,10 @@ impl<'a> Vm<'a> {
                             func: target_name,
                             args: call_args,
                         } => {
-                            let target_fn =
-                                self.funcs.get(target_name).copied().ok_or_else(|| {
-                                    vm_err("E02102", format!("undefined function `{target_name}`"))
-                                })?;
-                            let mut cvals = Vec::with_capacity(call_args.len());
-                            for r in call_args {
-                                cvals.push(self.force(regs[*r].clone(), depth)?);
-                            }
-                            regs[*dst] = self.call_func(target_fn, cvals, depth + 1)?;
+                            let target = self.resolve_call_target(target_name)?;
+                            let mut cvals = Vec::new();
+                            self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
+                            regs[*dst] = self.dispatch_call(target, cvals, depth + 1)?;
                         }
                         SsaInst::CallClosure {
                             dst,
@@ -1219,17 +1258,10 @@ impl<'a> Vm<'a> {
                             args: call_args,
                         } => {
                             let cval = self.force(regs[*callee].clone(), depth)?;
-                            let (target_name, captured) = resolve_closure_target(cval)?;
-                            let target_fn =
-                                self.funcs.get(&target_name).copied().ok_or_else(|| {
-                                    vm_err("E02102", format!("undefined function `{target_name}`"))
-                                })?;
-                            let mut cvals = Vec::with_capacity(captured.len() + call_args.len());
-                            cvals.extend(captured);
-                            for r in call_args {
-                                cvals.push(self.force(regs[*r].clone(), depth)?);
-                            }
-                            regs[*dst] = self.call_func(target_fn, cvals, depth + 1)?;
+                            let (target_name, mut cvals) = resolve_closure_target(cval)?;
+                            let target = self.resolve_call_target(&target_name)?;
+                            self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
+                            regs[*dst] = self.dispatch_call(target, cvals, depth + 1)?;
                         }
                         SsaInst::AllocThunk { dst, .. } => {
                             regs[*dst] = VmVal::Thunk(Rc::new(RefCell::new(VmThunkState::Uninit)));
@@ -1315,16 +1347,17 @@ impl<'a> Vm<'a> {
                         func: target_name,
                         args: call_args,
                     } => {
-                        let target_fn = self.funcs.get(target_name).copied().ok_or_else(|| {
-                            vm_err("E02102", format!("undefined function `{target_name}`"))
-                        })?;
-                        let mut cvals = Vec::with_capacity(call_args.len());
-                        for r in call_args {
-                            cvals.push(self.force(regs[*r].clone(), depth)?);
-                        }
-                        func = target_fn;
-                        args = cvals;
+                        let target = self.resolve_call_target(target_name)?;
+                        let mut cvals = Vec::new();
+                        self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
                         self.tail_calls += 1;
+                        match target {
+                            VmCallTarget::Function(function) => func = function,
+                            VmCallTarget::BytesBuiltin(name) => {
+                                return bytes::eval_builtin(name, &cvals);
+                            }
+                        }
+                        args = cvals;
                         continue 'tail_loop;
                     }
                     SsaTerm::TailCallClosure {
@@ -1332,18 +1365,17 @@ impl<'a> Vm<'a> {
                         args: call_args,
                     } => {
                         let cval = self.force(regs[*callee].clone(), depth)?;
-                        let (target_name, captured) = resolve_closure_target(cval)?;
-                        let target_fn = self.funcs.get(&target_name).copied().ok_or_else(|| {
-                            vm_err("E02102", format!("undefined function `{target_name}`"))
-                        })?;
-                        let mut cvals = Vec::with_capacity(captured.len() + call_args.len());
-                        cvals.extend(captured);
-                        for r in call_args {
-                            cvals.push(self.force(regs[*r].clone(), depth)?);
-                        }
-                        func = target_fn;
-                        args = cvals;
+                        let (target_name, mut cvals) = resolve_closure_target(cval)?;
+                        let target = self.resolve_call_target(&target_name)?;
+                        self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
                         self.tail_calls += 1;
+                        match target {
+                            VmCallTarget::Function(function) => func = function,
+                            VmCallTarget::BytesBuiltin(name) => {
+                                return bytes::eval_builtin(name, &cvals);
+                            }
+                        }
+                        args = cvals;
                         continue 'tail_loop;
                     }
                     SsaTerm::Return { val } => {
@@ -1405,6 +1437,9 @@ fn lit_to_vm(lit: &CoreLit) -> VmVal {
 }
 
 fn value_to_vm(val: Value) -> VmVal {
+    if let Some(bytes) = bytes_from_public_value(&val) {
+        return VmVal::Bytes(bytes);
+    }
     match val {
         Value::Unit => VmVal::Unit,
         Value::Bool(b) => VmVal::Bool(b),
@@ -1437,6 +1472,7 @@ fn value_to_vm(val: Value) -> VmVal {
 
 fn vm_to_value(val: VmVal) -> Value {
     match val {
+        VmVal::Bytes(bytes) => crate::runtime::bytes_to_value(bytes.as_slice()),
         VmVal::Unit => Value::Unit,
         VmVal::Bool(b) => Value::Bool(b),
         VmVal::Nat(n) => Value::Nat(n),
@@ -1633,6 +1669,13 @@ fn compare_vm_vals(
         (VmVal::Bool(x), VmVal::Bool(y)) => Ok(x.cmp(y)),
         (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(y)),
         (VmVal::String(x), VmVal::String(y)) => Ok(x.cmp(y)),
+        (VmVal::Bytes(x), VmVal::Bytes(y)) => Ok(x.as_slice().cmp(y.as_slice())),
+        (VmVal::Bytes(x), VmVal::Data { type_name, .. }) if type_name == "Bytes" => {
+            compare_vm_vals(&bytes::as_vm_data(x), b, ctor_order)
+        }
+        (VmVal::Data { type_name, .. }, VmVal::Bytes(y)) if type_name == "Bytes" => {
+            compare_vm_vals(a, &bytes::as_vm_data(y), ctor_order)
+        }
         (VmVal::Symbol(x), VmVal::Symbol(y)) => Ok(x.cmp(y)),
         (
             VmVal::HostOpaque {
@@ -1708,6 +1751,7 @@ fn match_alt_tag(
                 ctor_name: target, ..
             },
         ) => Ok(ctor_name == target),
+        (VmVal::Bytes(_), CoreAltTag::Ctor { ctor_name, .. }) => Ok(ctor_name == "Bytes"),
         (VmVal::Tuple(xs), CoreAltTag::Tuple { arity }) => Ok(xs.len() == *arity),
         (VmVal::List(xs), CoreAltTag::ListNil) => Ok(xs.is_empty()),
         (VmVal::List(xs), CoreAltTag::ListCons) => Ok(!xs.is_empty()),
@@ -1729,6 +1773,11 @@ fn extract_alt_field(
             .get(index)
             .cloned()
             .ok_or_else(|| vm_err("E04105", "constructor field index out of bounds")),
+        (VmVal::Bytes(bytes), CoreAltTag::Ctor { ctor_name, .. })
+            if ctor_name == "Bytes" && index == 0 =>
+        {
+            Ok(bytes::as_vm_list(bytes.as_slice()))
+        }
         (VmVal::Tuple(items), CoreAltTag::Tuple { .. }) => items
             .get(index)
             .cloned()
@@ -1812,3 +1861,6 @@ pub fn ssa_program_has_tail_calls(program: &SsaProgram) -> bool {
 fn _collect_fn_names(program: &SsaProgram) -> BTreeSet<String> {
     program.funcs.iter().map(|f| f.name.clone()).collect()
 }
+
+#[cfg(test)]
+mod packed_bytes_tests;

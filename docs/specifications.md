@@ -209,6 +209,10 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
 
 - **言語側標準ライブラリ**：`Prelude`、全 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）の全 55 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
+- 直接評価器と mSSA VM は `Bytes` を不変バッファと半開範囲で表す。
+  `Bytes.slice` は元のバッファに対する範囲を作る。
+  直接評価器の値の凍結と復元でもバッファと範囲を共有する。
+  公開 Rust API の `Value::Data` と C ABI の `$data` には、範囲内のバイトを `List Nat` フィールドとして渡す（[ADR 0051](adr/0051-share-bytes-and-bytestring-storage.md)）。
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。

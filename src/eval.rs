@@ -7,6 +7,7 @@
 //! - Mutual tail-call optimization (constant non-tail frame depth, `I3`)
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,6 +21,7 @@ use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effec
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::packed::ByteSlice;
 use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern, TypeExpr,
@@ -162,6 +164,7 @@ enum RuntimeVal {
     Symbol(String),
     Tuple(Vec<RuntimeVal>),
     List(Rc<ListCell>),
+    Bytes(ByteSlice),
     Data {
         type_name: String,
         ctor_name: String,
@@ -2901,6 +2904,9 @@ pub(crate) fn eval_modules_with_host_and_entry(
 }
 
 fn value_to_runtime(val: Value) -> RuntimeVal {
+    if let Some(bytes) = bytes_from_public_value(&val) {
+        return RuntimeVal::Bytes(bytes);
+    }
     match val {
         Value::Unit => RuntimeVal::Unit,
         Value::Bool(b) => RuntimeVal::Bool(b),
@@ -2939,6 +2945,7 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
 
 fn runtime_to_value(val: &RuntimeVal) -> Value {
     match val {
+        RuntimeVal::Bytes(bytes) => crate::runtime::bytes_to_value(bytes.as_slice()),
         RuntimeVal::Unit => Value::Unit,
         RuntimeVal::Bool(b) => Value::Bool(*b),
         RuntimeVal::Nat(n) => Value::Nat(n.clone()),
@@ -6557,6 +6564,9 @@ impl<'a> Machine<'a> {
                         RuntimeVal::String(s) => {
                             charge(&mut budget, 1_u64.saturating_add(s.len() as u64))?;
                         }
+                        RuntimeVal::Bytes(bytes) => {
+                            charge(&mut budget, bytes_value_spread(&bytes))?
+                        }
                         RuntimeVal::Tuple(xs) => {
                             charge(&mut budget, 1)?;
                             for x in xs.into_iter().rev() {
@@ -9635,31 +9645,24 @@ impl<'a> Machine<'a> {
             }
             ("Symbol.name", [RuntimeVal::Symbol(s)]) => Ok(RuntimeVal::String(s.clone())),
             ("Symbol.fromString", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Symbol(s.clone())),
-            ("Bytes.empty", []) => Ok(pack_bytes(&[])),
+            ("Bytes.empty", []) => Ok(pack_bytes(&[][..])),
             ("Bytes.singleton", [b]) => {
                 let byte = runtime_int_to_u8(b)?;
-                Ok(pack_bytes(&[byte]))
+                Ok(pack_bytes(&[byte][..]))
             }
             ("Bytes.fromList", [RuntimeVal::List(c)]) => {
-                let mut bytes = Vec::new();
-                for item in list_cell_to_vec(c) {
-                    bytes.push(runtime_int_to_u8(&item)?);
-                }
-                Ok(pack_bytes(&bytes))
+                let bytes = list_cell_to_vec(c)
+                    .iter()
+                    .map(runtime_int_to_u8)
+                    .collect::<EvalRes<Vec<_>>>()?;
+                Ok(pack_bytes(bytes))
             }
-            ("Bytes.toList", [b]) => {
-                let bytes = unpack_bytes(b)?;
-                let vals = bytes
-                    .into_iter()
-                    .map(|byte| RuntimeVal::Nat(BigNat::from_u64(u64::from(byte))))
-                    .collect();
-                Ok(vec_to_list_val(vals))
-            }
+            ("Bytes.toList", [b]) => Ok(bytes_runtime_list(&unpack_bytes(b)?)),
             ("Bytes.fromString", [RuntimeVal::String(s)]) => Ok(pack_bytes(s.as_bytes())),
             ("Bytes.toString", [b]) => {
                 let bytes = unpack_bytes(b)?;
-                match String::from_utf8(bytes) {
-                    Ok(s) => Ok(make_just(RuntimeVal::String(s))),
+                match std::str::from_utf8(&bytes) {
+                    Ok(s) => Ok(make_just(RuntimeVal::String(s.to_owned()))),
                     Err(_) => Ok(make_nothing()),
                 }
             }
@@ -9671,24 +9674,22 @@ impl<'a> Machine<'a> {
                 let bytes = unpack_bytes(b)?;
                 Ok(RuntimeVal::Bool(bytes.is_empty()))
             }
-            ("Bytes.concat", [a, b]) => {
-                let mut out = unpack_bytes(a)?;
-                out.extend(unpack_bytes(b)?);
-                Ok(pack_bytes(&out))
-            }
+            ("Bytes.concat", [a, b]) => concat_bytes(a, b),
             ("Bytes.concatList", [RuntimeVal::List(c)]) => {
                 let mut out = Vec::new();
                 for item in list_cell_to_vec(c) {
-                    out.extend(unpack_bytes(&item)?);
+                    out.extend_from_slice(&unpack_bytes(&item)?);
                 }
-                Ok(pack_bytes(&out))
+                Ok(pack_bytes(out))
             }
             ("Bytes.slice", [start, end, b]) => {
-                let bytes = unpack_bytes(b)?;
-                let s = runtime_int_to_usize(start).min(bytes.len());
-                let e = runtime_int_to_usize(end).min(bytes.len());
-                let slice = if s <= e { &bytes[s..e] } else { &[] };
-                Ok(pack_bytes(slice))
+                let start = runtime_int_to_usize(start);
+                let end = runtime_int_to_usize(end);
+                let slice = match b {
+                    RuntimeVal::Bytes(bytes) => bytes.slice(start, end),
+                    _ => ByteSlice::new(unpack_bytes(b)?.into_owned()).slice(start, end),
+                };
+                Ok(RuntimeVal::Bytes(slice))
             }
             ("Bytes.index", [b, idx]) => {
                 let bytes = unpack_bytes(b)?;
@@ -9705,7 +9706,7 @@ impl<'a> Machine<'a> {
             ("Bytes.sha256", [b]) => {
                 let bytes = unpack_bytes(b)?;
                 let digest = crate::runtime::crypto::Sha256::digest(&bytes);
-                Ok(pack_bytes(&digest))
+                Ok(pack_bytes(digest.as_slice()))
             }
             ("Map.empty", []) => Ok(pack_map_entries(Vec::new())),
             ("Map.singleton", [k, v]) => Ok(pack_map_entries(vec![(k.clone(), v.clone())])),
@@ -10962,18 +10963,7 @@ fn semigroup_append_vals(
             "GT" => Ok(make_ordering("GT")),
             _ => Ok(b_val.clone()),
         },
-        (
-            ref a_val @ RuntimeVal::Data {
-                type_name: ref ta, ..
-            },
-            ref b_val @ RuntimeVal::Data {
-                type_name: ref tb, ..
-            },
-        ) if ta == "Bytes" && tb == "Bytes" => {
-            let mut out = unpack_bytes(a_val)?;
-            out.extend(unpack_bytes(b_val)?);
-            Ok(pack_bytes(&out))
-        }
+        (ref a, ref b) if is_bytes(a) && is_bytes(b) => concat_bytes(a, b),
         (
             ref a_val @ RuntimeVal::Data {
                 type_name: ref ta, ..
@@ -11059,7 +11049,7 @@ fn mempty_for_type_expr(ty: Option<&TypeExpr>) -> RuntimeVal {
         TypeExpr::Unit => RuntimeVal::Unit,
         TypeExpr::Con(n) if n == "String" => RuntimeVal::String(String::new()),
         TypeExpr::Con(n) if n == "Ordering" => make_ordering("EQ"),
-        TypeExpr::Con(n) if n == "Bytes" => pack_bytes(&[]),
+        TypeExpr::Con(n) if n == "Bytes" => pack_bytes(&[][..]),
         TypeExpr::Con(n) if n == "Set" => pack_set_items(Vec::new()),
         TypeExpr::Con(n) if n == "Map" => pack_map_entries(Vec::new()),
         TypeExpr::App(f, _) => match type_expr_head_name(&f.node).as_deref() {
@@ -11457,8 +11447,12 @@ fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()
     while let Some(item) = stack.pop() {
         match item {
             Item::Val(v) => match v {
-                RuntimeVal::String(s) => {
-                    let cost = 1_u64.saturating_add(s.len() as u64);
+                RuntimeVal::String(_) | RuntimeVal::Bytes(_) => {
+                    let cost = match v {
+                        RuntimeVal::String(s) => 1_u64.saturating_add(s.len() as u64),
+                        RuntimeVal::Bytes(bytes) => bytes_value_spread(bytes),
+                        _ => unreachable!(),
+                    };
                     if cost > rem {
                         return Err(Machine::err(
                             "E04107",
@@ -11710,22 +11704,57 @@ fn format_rat_golem(rat: &BigRat) -> EvalRes<String> {
     Ok(out)
 }
 
-fn pack_bytes(bytes: &[u8]) -> RuntimeVal {
-    let list = bytes
-        .iter()
-        .map(|&b| RuntimeVal::Nat(BigNat::from_u64(u64::from(b))))
-        .collect();
+fn pack_bytes(bytes: impl Into<Arc<[u8]>>) -> RuntimeVal {
+    RuntimeVal::Bytes(ByteSlice::new(bytes))
+}
+
+pub(crate) fn bytes_from_public_value(val: &Value) -> Option<ByteSlice> {
+    if let Value::Data {
+        type_name,
+        ctor_name,
+        type_module: None,
+        field_names: None,
+        ..
+    } = val
+        && type_name == "Bytes"
+        && ctor_name == "Bytes"
+    {
+        return crate::runtime::value_to_bytes(val).ok().map(ByteSlice::new);
+    }
+    None
+}
+
+fn is_bytes(val: &RuntimeVal) -> bool {
+    matches!(val, RuntimeVal::Bytes(_))
+        || matches!(val, RuntimeVal::Data { type_name, .. } if type_name == "Bytes")
+}
+
+fn bytes_runtime_list(bytes: &[u8]) -> RuntimeVal {
+    vec_to_list_val(
+        bytes
+            .iter()
+            .map(|&byte| RuntimeVal::Nat(BigNat::from_u64(u64::from(byte))))
+            .collect(),
+    )
+}
+
+fn bytes_runtime_data(bytes: &ByteSlice) -> RuntimeVal {
     RuntimeVal::Data {
         type_name: "Bytes".to_owned(),
         ctor_name: "Bytes".to_owned(),
         type_module: None,
-        fields: vec![vec_to_list_val(list)],
+        fields: vec![bytes_runtime_list(bytes.as_slice())],
         field_names: None,
         test_registration: None,
     }
 }
 
-fn unpack_bytes(val: &RuntimeVal) -> EvalRes<Vec<u8>> {
+fn unpack_bytes(val: &RuntimeVal) -> EvalRes<Cow<'_, [u8]>> {
+    if let RuntimeVal::Bytes(bytes) = val {
+        return Ok(Cow::Borrowed(bytes.as_slice()));
+    }
+    // Public values with a noncanonical constructor, metadata, or payload keep
+    // their original shape and the existing validation at the point of use.
     let RuntimeVal::Data {
         type_name, fields, ..
     } = val
@@ -11738,11 +11767,22 @@ fn unpack_bytes(val: &RuntimeVal) -> EvalRes<Vec<u8>> {
     let RuntimeVal::List(cell) = &fields[0] else {
         return Err(Machine::err("E02101", "corrupt Bytes payload"));
     };
-    let mut out = Vec::new();
-    for item in list_cell_to_vec(cell) {
-        out.push(runtime_int_to_u8(&item)?);
-    }
-    Ok(out)
+    list_cell_to_vec(cell)
+        .iter()
+        .map(runtime_int_to_u8)
+        .collect::<EvalRes<Vec<_>>>()
+        .map(Cow::Owned)
+}
+
+fn concat_bytes(a: &RuntimeVal, b: &RuntimeVal) -> EvalRes<RuntimeVal> {
+    let mut out = unpack_bytes(a)?.into_owned();
+    out.extend_from_slice(&unpack_bytes(b)?);
+    Ok(pack_bytes(out))
+}
+
+fn bytes_value_spread(bytes: &ByteSlice) -> u64 {
+    // Public Bytes are Data containing a List, with a cons cell and Nat for each byte.
+    2_u64.saturating_add((bytes.as_slice().len() as u64).saturating_mul(2))
 }
 
 fn pack_map_entries(pairs: Vec<(RuntimeVal, RuntimeVal)>) -> RuntimeVal {
@@ -11893,6 +11933,7 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
         RuntimeVal::String(_) => Some("String"),
         RuntimeVal::Symbol(_) => Some("Symbol"),
         RuntimeVal::List(_) => Some("List"),
+        RuntimeVal::Bytes(_) => Some("Bytes"),
         RuntimeVal::Data { type_name, .. } => Some(type_name.as_str()),
         RuntimeVal::HostOpaque { type_tag, .. } => Some(type_tag.as_str()),
         _ => None,
@@ -11911,6 +11952,7 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
         RuntimeVal::String(s) => format!("{s:?}"),
         RuntimeVal::Symbol(s) => format!(":{s}"),
         RuntimeVal::HostOpaque { type_tag, handle } => format!("<{type_tag}#{handle}>"),
+        RuntimeVal::Bytes(bytes) => format!("Bytes {:?}", bytes.as_slice()),
         RuntimeVal::Tuple(xs) => {
             let parts: Vec<String> = xs.iter().map(show_runtime_val).collect();
             format!("({})", parts.join(", "))
@@ -11934,6 +11976,7 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
                         RuntimeVal::Data { fields: fs, .. } if !fs.is_empty() => {
                             format!("({})", show_runtime_val(f))
                         }
+                        RuntimeVal::Bytes(_) => format!("({})", show_runtime_val(f)),
                         _ => show_runtime_val(f),
                     })
                     .collect();
@@ -12024,6 +12067,11 @@ fn try_match_pattern_into(
                     }
                     None => MatchIntoStep::Mismatch,
                 },
+                (EvalPattern::Con { name, args }, RuntimeVal::Bytes(bytes))
+                    if name.as_ref() == "Bytes" && args.len() == 1 =>
+                {
+                    try_match_pattern_into(&args[0], &bytes_runtime_list(bytes.as_slice()), out)
+                }
                 (
                     EvalPattern::Con { name, args },
                     RuntimeVal::Data {
@@ -12156,6 +12204,13 @@ fn compare_vals(
         (RuntimeVal::Bool(x), RuntimeVal::Bool(y)) => Ok(x.cmp(y)),
         (RuntimeVal::Char(x), RuntimeVal::Char(y)) => Ok(x.cmp(y)),
         (RuntimeVal::String(x), RuntimeVal::String(y)) => Ok(x.cmp(y)),
+        (RuntimeVal::Bytes(x), RuntimeVal::Bytes(y)) => Ok(x.as_slice().cmp(y.as_slice())),
+        (RuntimeVal::Bytes(x), RuntimeVal::Data { type_name, .. }) if type_name == "Bytes" => {
+            compare_vals(&bytes_runtime_data(x), b, ctor_order)
+        }
+        (RuntimeVal::Data { type_name, .. }, RuntimeVal::Bytes(y)) if type_name == "Bytes" => {
+            compare_vals(a, &bytes_runtime_data(y), ctor_order)
+        }
         (RuntimeVal::Symbol(x), RuntimeVal::Symbol(y)) => Ok(x.cmp(y)),
         (
             RuntimeVal::HostOpaque {
@@ -13130,6 +13185,7 @@ pub enum FrozenVal {
     },
     Tuple(Vec<FrozenVal>),
     List(Vec<FrozenVal>),
+    Bytes(ByteSlice),
     Data {
         type_name: String,
         ctor_name: String,
@@ -13502,6 +13558,7 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
         RuntimeVal::Rat(r) => FrozenVal::Rat(r.clone()),
         RuntimeVal::Char(c) => FrozenVal::Char(*c),
         RuntimeVal::String(s) => FrozenVal::String(s.clone()),
+        RuntimeVal::Bytes(bytes) => FrozenVal::Bytes(bytes.clone()),
         RuntimeVal::Symbol(s) => FrozenVal::Symbol(s.clone()),
         RuntimeVal::HostOpaque { type_tag, handle } => FrozenVal::HostOpaque {
             type_tag: type_tag.clone(),
@@ -13677,6 +13734,7 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
         FrozenVal::Rat(r) => RuntimeVal::Rat(r.clone()),
         FrozenVal::Char(c) => RuntimeVal::Char(*c),
         FrozenVal::String(s) => RuntimeVal::String(s.clone()),
+        FrozenVal::Bytes(bytes) => RuntimeVal::Bytes(bytes.clone()),
         FrozenVal::Symbol(s) => RuntimeVal::Symbol(s.clone()),
         FrozenVal::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque {
             type_tag: type_tag.clone(),
@@ -13789,3 +13847,6 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
 
 #[cfg(test)]
 mod where_lifetime_tests;
+
+#[cfg(test)]
+mod packed_bytes_tests;

@@ -18,6 +18,7 @@ pub mod lsp;
 pub mod manifest;
 pub mod module;
 pub mod numeric;
+mod packed;
 pub mod pattern;
 pub mod peg_json;
 pub mod profiler;
