@@ -3674,6 +3674,10 @@ struct TypeEngine<'a> {
     locally_handled_effects: BTreeSet<String>,
     effect_sites: Vec<(ByteRange, EffRow, BTreeSet<String>)>,
     all_handled_effects: BTreeSet<String>,
+    /// Dependent parameters in effect at the effect site being compared (ADR 0069).
+    effect_dep_labels: BTreeSet<String>,
+    /// Fresh names given to dependent parameters of function values (ADR 0064 I4, ADR 0069).
+    fresh_dep_labels: BTreeSet<String>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -3697,6 +3701,8 @@ impl<'a> TypeEngine<'a> {
             locally_handled_effects: BTreeSet::new(),
             effect_sites: Vec::new(),
             all_handled_effects: BTreeSet::new(),
+            effect_dep_labels: BTreeSet::new(),
+            fresh_dep_labels: BTreeSet::new(),
         }
     }
 
@@ -3913,6 +3919,7 @@ impl<'a> TypeEngine<'a> {
                 let (name, effect, ret) = if has_dep_effect_label(&as_fun, p) {
                     let fresh = format!("{p}#{}", self.next_skolem);
                     self.next_skolem += 1;
+                    self.fresh_dep_labels.insert(fresh.clone());
                     let map = BTreeMap::from([(p.clone(), Ty::Var(fresh.clone()))]);
                     (
                         fresh,
@@ -4502,6 +4509,20 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// Compares an effect site's row with the ambient row, with the dependent parameters of
+    /// `scope` as the checker state that `unify_row_sub` reads (ADR 0069).
+    fn unify_effect_site(
+        &mut self,
+        scope: &ScopeEnv<'_>,
+        actual: &EffRow,
+        expected: &EffRow,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        self.effect_dep_labels.clone_from(&scope.dep_labels);
+        self.unify_row_sub(actual, expected, assumptions, local_eqs)
+    }
+
     fn unify_row_sub(
         &mut self,
         actual: &EffRow,
@@ -4533,8 +4554,16 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             // ADR 0064: the bare `E` satisfies the labelled requirement `E arg`.
+            // ADR 0069: a type-variable argument is a label only for a dependent parameter.
             if !matched
-                && let Some(base) = effect_label_base(ae)
+                && let Some(base) = effect_label_base(
+                    ae,
+                    &self
+                        .effect_dep_labels
+                        .union(&self.fresh_dep_labels)
+                        .cloned()
+                        .collect(),
+                )
                 && e.effects.iter().any(|ee| ee == base)
             {
                 matched = true;
@@ -4862,7 +4891,8 @@ impl<'a> TypeEngine<'a> {
                     let inst = self.instantiate_scheme(scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
                         self.record_effect_site(span, &eff);
-                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        if let Err(err) =
+                            self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
                         }
@@ -4885,7 +4915,8 @@ impl<'a> TypeEngine<'a> {
                     let inst = self.instantiate_scheme(&scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
                         self.record_effect_site(span, &eff);
-                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        if let Err(err) =
+                            self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
                         }
@@ -4905,7 +4936,8 @@ impl<'a> TypeEngine<'a> {
                     let inst = self.instantiate_scheme(scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
                         self.record_effect_site(span, &eff);
-                        if let Err(err) = self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
+                        if let Err(err) =
+                            self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
                         }
@@ -5076,9 +5108,13 @@ impl<'a> TypeEngine<'a> {
                             let inst = self.instantiate_scheme(scheme, span);
                             if let Ty::Eff(eff, inner) = inst {
                                 self.record_effect_site(span, &eff);
-                                if let Err(err) =
-                                    self.unify_row_sub(&eff, ambient, assumptions, local_eqs)
-                                {
+                                if let Err(err) = self.unify_effect_site(
+                                    scope,
+                                    &eff,
+                                    ambient,
+                                    assumptions,
+                                    local_eqs,
+                                ) {
                                     self.emit_type_err(span, err);
                                 }
                                 return *inner;
@@ -5230,7 +5266,7 @@ impl<'a> TypeEngine<'a> {
                         let effect = &effect;
                         self.record_effect_site(span, effect);
                         if let Err(err) =
-                            self.unify_row_sub(effect, ambient, assumptions, local_eqs)
+                            self.unify_effect_site(scope, effect, ambient, assumptions, local_eqs)
                         {
                             self.emit_type_err(span, err);
                         }
@@ -5271,9 +5307,13 @@ impl<'a> TypeEngine<'a> {
                             self.emit_type_err(fun_e.span, err);
                         }
                         self.record_effect_site(span, &eff_meta);
-                        if let Err(err) =
-                            self.unify_row_sub(&eff_meta, ambient, assumptions, local_eqs)
-                        {
+                        if let Err(err) = self.unify_effect_site(
+                            scope,
+                            &eff_meta,
+                            ambient,
+                            assumptions,
+                            local_eqs,
+                        ) {
                             self.emit_type_err(span, err);
                         }
                         self.resolve(&rty)
@@ -5621,7 +5661,7 @@ impl<'a> TypeEngine<'a> {
             tail: RowTail::Closed,
         };
         self.record_effect_site(span, &needed);
-        if let Err(err) = self.unify_row_sub(&needed, ambient, assumptions, local_eqs) {
+        if let Err(err) = self.unify_effect_site(scope, &needed, ambient, assumptions, local_eqs) {
             self.emit_type_err(span, err);
         }
 
@@ -6693,10 +6733,14 @@ fn is_effect_label_arg(ty: &Ty) -> bool {
     }
 }
 
-/// Returns the element without its value argument for `E arg` (ADR 0064).
-fn effect_label_base(ty: &Ty) -> Option<&Ty> {
+/// Returns the element without its value argument for `E arg` (ADR 0064). A `Ty::Var`
+/// argument is removed only when it names a dependent parameter in `dep_labels` (ADR 0069).
+fn effect_label_base<'t>(ty: &'t Ty, dep_labels: &BTreeSet<String>) -> Option<&'t Ty> {
     match ty {
-        Ty::App(f, a) if is_effect_label_arg(a) => Some(f),
+        Ty::App(f, a) => match a.as_ref() {
+            Ty::Var(v) => dep_labels.contains(v).then_some(f.as_ref()),
+            other => is_effect_label_arg(other).then_some(f.as_ref()),
+        },
         _ => None,
     }
 }
@@ -9844,5 +9888,29 @@ fn unify_gadt_reachability(
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, arg: &str) -> Ty {
+        Ty::App(
+            Box::new(Ty::Con(name.to_owned())),
+            Box::new(Ty::Var(arg.to_owned())),
+        )
+    }
+
+    #[test]
+    fn adr0069_i5_effect_label_base_keeps_type_variable() {
+        let dep_labels = BTreeSet::from(["path".to_owned()]);
+        let state_s = elem("State", "s");
+        let file_path = elem("File", "path");
+        assert_eq!(effect_label_base(&state_s, &dep_labels), None);
+        assert_eq!(
+            effect_label_base(&file_path, &dep_labels),
+            Some(&Ty::Con("File".to_owned()))
+        );
     }
 }
