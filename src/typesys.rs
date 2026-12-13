@@ -696,10 +696,23 @@ impl Ty {
     }
 }
 
-/// Formats an effect row element without outer parentheses (`File "a"`, `State Int`), the form
-/// that `ExportInfo` and the C ABI pass to hosts (ADR 0064 I5).
+/// Formats an effect row element for `ExportInfo` and the C ABI (ADR 0064 I5).
+///
+/// An element with an ADR 0064 argument (a literal, a tuple of literals, or a dependent
+/// parameter named in `dep_params`) prints without outer parentheses (`File "a"`,
+/// `File path`). Every other element prints exactly as `Ty`'s `Display` (`(State Int)`).
 #[must_use]
-pub fn format_effect_element(ty: &Ty) -> String {
+pub fn format_effect_element(ty: &Ty, dep_params: &[String]) -> String {
+    let has_arg = match ty {
+        Ty::App(_, a) => match a.as_ref() {
+            Ty::Var(v) => dep_params.contains(v),
+            other => is_effect_label_arg(other),
+        },
+        _ => false,
+    };
+    if !has_arg {
+        return ty.to_string();
+    }
     let mut args = Vec::new();
     let mut head = ty;
     while let Ty::App(f, a) = head {

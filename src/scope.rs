@@ -478,6 +478,7 @@ pub struct ScopeIndex {
     ref_prefix_max_end: Vec<usize>,
     sorted_binders: Vec<usize>,
     binder_prefix_max_end: Vec<usize>,
+    dep_effect_arg_spans: BTreeSet<(usize, usize)>,
 }
 
 impl ScopeIndex {
@@ -496,7 +497,15 @@ impl ScopeIndex {
             ref_prefix_max_end: Vec::new(),
             sorted_binders: Vec::new(),
             binder_prefix_max_end: Vec::new(),
+            dep_effect_arg_spans: BTreeSet::new(),
         }
+    }
+
+    /// Returns `true` when `span` is a dependent parameter written as the argument of an
+    /// effect row element (`<File path>`, ADR 0064).
+    #[must_use]
+    pub fn is_dep_effect_arg(&self, span: ByteRange) -> bool {
+        self.dep_effect_arg_spans.contains(&(span.start, span.end))
     }
 
     /// Returns reference indices sorted by `(span.start, span.end, original_index)`.
@@ -724,6 +733,7 @@ enum TypeContext {
 
 struct ScopeResolver {
     module_id: ModuleId,
+    dep_effect_arg_spans: BTreeSet<(usize, usize)>,
     binders: Vec<BinderInfo>,
     binder_ref_counts: Vec<usize>,
     top_levels: Vec<TopLevelDeclInfo>,
@@ -857,6 +867,7 @@ impl ScopeResolver {
 
         Self {
             module_id,
+            dep_effect_arg_spans: BTreeSet::new(),
             binders: Vec::new(),
             binder_ref_counts: Vec::new(),
             top_levels: Vec::new(),
@@ -1586,6 +1597,7 @@ impl ScopeResolver {
                 && self.is_dep_param_in_scope(v)
             {
                 self.resolve_type_expr(&f.node, f.span, TypeContext::EffectHead);
+                self.dep_effect_arg_spans.insert((a.span.start, a.span.end));
                 self.resolve_value_var(v, a.span);
                 continue;
             }
@@ -2166,6 +2178,7 @@ impl ScopeResolver {
             ref_prefix_max_end,
             sorted_binders,
             binder_prefix_max_end,
+            dep_effect_arg_spans: self.dep_effect_arg_spans,
         }
     }
 }

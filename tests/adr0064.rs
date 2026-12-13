@@ -482,3 +482,78 @@ fn adr0064_i10_literal_argument_labels() {
         }
     }
 }
+
+fn decoded_semantic_tokens(src: &str) -> Vec<(u32, u32, u32, u32)> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "emet.toml".to_owned(),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_owned(),
+    );
+    files.insert("src/main.emet".to_owned(), src.to_owned());
+    let data = semantic_tokens(&files, "src/main.emet");
+    let (mut line, mut col) = (0u32, 0u32);
+    data.chunks(5)
+        .map(|c| {
+            if c[0] > 0 {
+                line += c[0];
+                col = c[1];
+            } else {
+                col += c[1];
+            }
+            (line, col, c[2], c[3])
+        })
+        .collect()
+}
+
+fn token_kind_at(src: &str, toks: &[(u32, u32, u32, u32)], line: u32, needle: &str) -> Option<u32> {
+    let line_src = src.lines().nth(line as usize).expect("line");
+    let start = u32::try_from(line_src.find(needle).expect("needle")).expect("col");
+    toks.iter()
+        .find(|t| t.0 == line && t.1 == start)
+        .map(|t| t.3)
+}
+
+#[test]
+fn adr0064_i1_semantic_tokens_dep_arg_is_parameter_refinement_var_stays_variable() {
+    let src = "pub f :: (path :: String) -> <File path> String\nf path = File.read path\n\npub h :: {x :: Int | x > 0} -> Int\nh y = y\n";
+    let toks = decoded_semantic_tokens(src);
+    // TOK_PARAMETER = 3, TOK_VARIABLE = 4.
+    assert_eq!(token_kind_at(src, &toks, 0, "path>"), Some(3), "{toks:?}");
+    assert_eq!(token_kind_at(src, &toks, 3, "x >"), Some(4), "{toks:?}");
+}
+
+#[test]
+fn adr0064_i5_effects_without_arguments_print_as_before() {
+    let main = "\
+pub effect State s {
+  get :: Unit -> s
+}
+
+pub counter :: Int -> <State Int> Int
+counter n = n
+
+pub reading :: (path :: String) -> <File path> String
+reading path = File.read path
+";
+    let mut files = BTreeMap::new();
+    files.insert(
+        "emet.toml".to_owned(),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_owned(),
+    );
+    files.insert("src/main.emet".to_owned(), main.to_owned());
+    let embed = EmbedEngine::new();
+    let prog = embed.load_memory_project(&files).expect("load project");
+    let by_name: BTreeMap<&str, &Vec<String>> = prog
+        .exports()
+        .iter()
+        .map(|e| (e.name.as_str(), &e.effects))
+        .collect();
+    assert_eq!(
+        by_name.get("counter").map(|v| v.as_slice()),
+        Some(&["(State Int)".to_owned()][..])
+    );
+    assert_eq!(
+        by_name.get("reading").map(|v| v.as_slice()),
+        Some(&["File path".to_owned()][..])
+    );
+}
