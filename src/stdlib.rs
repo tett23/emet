@@ -5290,3 +5290,32 @@ pub(crate) fn arrow_zero_target(
         _ => None,
     }
 }
+
+const CATEGORY_CID_KLEISLI_TARGETS: &[(&str, &str)] = &[
+    ("__typeclass_cid_maybe", "Maybe"),
+    ("__typeclass_cid_list", "List"),
+    ("__typeclass_cid_either", "Either"),
+    ("__typeclass_cid_identity", "Identity"),
+    ("__typeclass_cid_nonempty", "NonEmpty"),
+    ("__typeclass_cid_reader", "__Fun"),
+];
+
+pub(crate) fn category_cid_target(
+    classes: &std::collections::BTreeMap<String, &'static str>,
+) -> Option<&'static str> {
+    match classes.get("Category").copied()? {
+        "Op" => return Some("__typeclass_cid_op"),
+        "Kleisli" => {}
+        _ => return None,
+    }
+    let monad = classes.get("Monad")?;
+    CATEGORY_CID_KLEISLI_TARGETS
+        .iter()
+        .find_map(|(name, concrete)| (concrete == monad).then_some(*name))
+}
+
+pub(crate) fn category_cid_monad(target: &str) -> Option<&'static str> {
+    CATEGORY_CID_KLEISLI_TARGETS
+        .iter()
+        .find_map(|(name, monad)| (*name == target).then_some(*monad))
+}

@@ -48,12 +48,60 @@ impl Vm<'_> {
                 Ok(either(left, value))
             }
             (VmIntrinsic::ReaderPure, [value, _]) => Ok(value.clone()),
-            (VmIntrinsic::ArrowSplit, [first, second]) => make_binary_arrow(
+            (VmIntrinsic::ArrowPair { second }, [function]) => {
+                Ok(make_pair_arrow(second, function))
+            }
+            (VmIntrinsic::PairApply { second, kleisli }, [function, input]) => {
+                let (first, last) = pair_inputs(input, "firstA and secondA expect a pair")?;
+                let (arg, other) = if second { (last, first) } else { (first, last) };
+                let result =
+                    self.apply_intrinsic_callback(function.clone(), vec![arg.clone()], depth)?;
+                if !kleisli {
+                    return Ok(arrow_pair_result(second, other, result));
+                }
+                if resolve_closure_target(result.clone()).is_ok() {
+                    let symbol = if second {
+                        "__typeclass_second_reader"
+                    } else {
+                        "__typeclass_first_reader"
+                    };
+                    return Ok(vm_closure(symbol, vec![result, other.clone()]));
+                }
+                map_monadic_value(result, |value| arrow_pair_result(second, other, value))
+            }
+            (VmIntrinsic::PairReader { second }, [function, other, environment]) => {
+                let value = self.apply_intrinsic_callback(
+                    function.clone(),
+                    vec![environment.clone()],
+                    depth,
+                )?;
+                Ok(arrow_pair_result(second, other, value))
+            }
+            (VmIntrinsic::ArrowSplit { fanout }, [first, second]) => {
+                let (pure, kleisli) = if fanout {
+                    ("__typeclass_fanout_pure", "__typeclass_fanout_kleisli")
+                } else {
+                    ("__typeclass_split_pure", "__typeclass_split_kleisli")
+                };
+                make_binary_arrow(first, second, pure, kleisli)
+            }
+            (VmIntrinsic::ArrowSplitChoice, [first, second]) => make_binary_arrow(
                 first,
                 second,
-                "__typeclass_split_pure",
-                "__typeclass_split_kleisli",
+                "__typeclass_split_choice_pure",
+                "__typeclass_split_choice_kleisli",
             ),
+            (VmIntrinsic::SplitChoiceApply { kleisli }, [first, second, input]) => {
+                let (left, item) = either_payload(input)?;
+                let action = if left { first } else { second };
+                let result =
+                    self.apply_intrinsic_callback(action.clone(), vec![item.clone()], depth)?;
+                if kleisli {
+                    map_choice(left, result)
+                } else {
+                    Ok(either(left, result))
+                }
+            }
             (VmIntrinsic::ArrowFanin, [first, second]) => make_binary_arrow(
                 first,
                 second,
@@ -64,6 +112,36 @@ impl Vm<'_> {
                 let (is_left, item) = either_payload(input)?;
                 let action = if is_left { first } else { second };
                 self.apply_intrinsic_callback(action.clone(), vec![item.clone()], depth)
+            }
+            (VmIntrinsic::CategoryId { op }, []) => {
+                let identity = vm_closure("__typeclass_category_identity", Vec::new());
+                Ok(if op {
+                    vm_wrapper("Op", identity)
+                } else {
+                    identity
+                })
+            }
+            (VmIntrinsic::IdentityApply, [input]) => Ok(input.clone()),
+            (VmIntrinsic::CategoryKleisliId(monad), []) => Ok(vm_wrapper(
+                "Kleisli",
+                vm_closure(
+                    "__typeclass_kleisli_cid_apply",
+                    vec![VmVal::String(monad.to_owned())],
+                ),
+            )),
+            (VmIntrinsic::CategoryKleisliIdApply, [VmVal::String(monad), input]) => {
+                pure_choice(monad, input.clone())
+            }
+            (VmIntrinsic::ComposeKleisli, [outer, inner, input]) => {
+                let result =
+                    self.apply_intrinsic_callback(inner.clone(), vec![input.clone()], depth)?;
+                self.compose_kleisli_result(result, outer, depth)
+            }
+            (VmIntrinsic::ComposeReader, [outer, inner, environment]) => {
+                let value =
+                    self.apply_intrinsic_callback(inner.clone(), vec![environment.clone()], depth)?;
+                let reader = self.apply_intrinsic_callback(outer.clone(), vec![value], depth)?;
+                self.apply_intrinsic_callback(reader, vec![environment.clone()], depth)
             }
             (VmIntrinsic::ArrKleisli(monad), [function]) => Ok(vm_wrapper(
                 "Kleisli",
@@ -77,8 +155,13 @@ impl Vm<'_> {
                     self.apply_intrinsic_callback(function.clone(), vec![input.clone()], depth)?;
                 pure_choice(monad, value)
             }
-            (VmIntrinsic::SplitApply { kleisli }, [first, second, input]) => {
-                self.apply_split(first, second, input, kleisli, depth)
+            (VmIntrinsic::SplitApply { kleisli, fanout }, [first, second, input]) => {
+                let (left, right) = if fanout {
+                    (input, input)
+                } else {
+                    pair_inputs(input, "splitA expects a pair")?
+                };
+                self.apply_split(first, second, (left, right), kleisli, depth)
             }
             (VmIntrinsic::SplitReader, [first, second, arg, environment]) => {
                 let first_value =
@@ -97,16 +180,10 @@ impl Vm<'_> {
         &mut self,
         first: &VmVal,
         second: &VmVal,
-        inputs: &VmVal,
+        (left, right): (&VmVal, &VmVal),
         kleisli: bool,
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
-        let VmVal::Tuple(items) = inputs else {
-            return Err(vm_err("E02101", "splitA expects a pair"));
-        };
-        let [left, right] = items.as_slice() else {
-            return Err(vm_err("E02101", "splitA expects a pair"));
-        };
         let left_value = self.apply_intrinsic_callback(first.clone(), vec![left.clone()], depth)?;
         if kleisli {
             self.split_kleisli_result(left_value, second, right, depth)
@@ -206,6 +283,91 @@ impl Vm<'_> {
         }
     }
 
+    fn compose_kleisli_result(
+        &mut self,
+        inner: VmVal,
+        outer: &VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        match inner {
+            VmVal::Data {
+                ref type_name,
+                ref ctor_name,
+                ..
+            } if matches!(
+                (type_name.as_str(), ctor_name.as_str()),
+                ("Maybe", "Nothing") | ("Either", "Left")
+            ) =>
+            {
+                Ok(inner)
+            }
+            VmVal::Data {
+                type_name,
+                ctor_name,
+                mut fields,
+                ..
+            } if fields.len() == 1
+                && matches!(
+                    (type_name.as_str(), ctor_name.as_str()),
+                    ("Maybe", "Just") | ("Either", "Right") | ("Identity", "Identity")
+                ) =>
+            {
+                self.apply_intrinsic_callback(outer.clone(), vec![fields.remove(0)], depth)
+            }
+            VmVal::List(items) => {
+                let mut result = Vec::new();
+                for item in items {
+                    let VmVal::List(values) =
+                        self.apply_intrinsic_callback(outer.clone(), vec![item], depth)?
+                    else {
+                        return Err(vm_err(
+                            "E02114",
+                            "Kleisli composition expects matching List actions",
+                        ));
+                    };
+                    result.extend(values);
+                }
+                Ok(VmVal::List(result))
+            }
+            VmVal::Data {
+                type_name, fields, ..
+            } if type_name == "NonEmpty" => {
+                let mut result = Vec::new();
+                for item in non_empty_items(fields)? {
+                    let VmVal::Data {
+                        type_name, fields, ..
+                    } = self.apply_intrinsic_callback(outer.clone(), vec![item], depth)?
+                    else {
+                        return Err(vm_err(
+                            "E02114",
+                            "Kleisli composition expects matching NonEmpty actions",
+                        ));
+                    };
+                    if type_name != "NonEmpty" {
+                        return Err(vm_err(
+                            "E02114",
+                            "Kleisli composition expects matching NonEmpty actions",
+                        ));
+                    }
+                    result.extend(non_empty_items(fields)?);
+                }
+                let mut result = result.into_iter();
+                let head = result
+                    .next()
+                    .ok_or_else(|| vm_err("E02101", "empty NonEmpty action"))?;
+                Ok(non_empty(head, result.collect()))
+            }
+            reader if resolve_closure_target(reader.clone()).is_ok() => Ok(vm_closure(
+                "__typeclass_compose_reader_apply",
+                vec![outer.clone(), reader],
+            )),
+            _ => Err(vm_err(
+                "E02114",
+                "could not resolve monad for Kleisli composition",
+            )),
+        }
+    }
+
     fn make_choice(&self, left: bool, function: &VmVal) -> Result<VmVal, Box<Diagnostic>> {
         if let VmVal::Data {
             type_name, fields, ..
@@ -243,6 +405,7 @@ impl Vm<'_> {
                 | "__typeclass_right_kleisli"
                 | "__typeclass_arr_apply"
                 | "__typeclass_app_kleisli_payload"
+                | "__typeclass_kleisli_cid_apply"
         ) && let Some(VmVal::String(monad)) = captures.first()
         {
             return Some(monad.clone());
@@ -252,6 +415,18 @@ impl Vm<'_> {
             "__typeclass_arrow_zero_maybe_apply" => return Some("Maybe".to_owned()),
             "__typeclass_arrow_plus_apply" => return self.callback_monad(captures.first()?),
             _ => {}
+        }
+        if matches!(
+            VmIntrinsic::from_symbol(&name),
+            Some(
+                VmIntrinsic::PairApply { kleisli: true, .. }
+                    | VmIntrinsic::SplitApply { kleisli: true, .. }
+                    | VmIntrinsic::SplitChoiceApply { kleisli: true }
+                    | VmIntrinsic::ComposeKleisli
+                    | VmIntrinsic::FaninApply
+            )
+        ) {
+            return self.callback_monad(captures.first()?);
         }
         let ty = self.funcs.get(&name)?.return_type.as_ref()?;
         type_head(ty)
@@ -278,6 +453,45 @@ impl Vm<'_> {
         } else {
             Ok(either(left, value))
         }
+    }
+}
+
+fn pair_inputs<'a>(
+    value: &'a VmVal,
+    error: &'static str,
+) -> Result<(&'a VmVal, &'a VmVal), Box<Diagnostic>> {
+    if let VmVal::Tuple(items) = value
+        && let [first, second] = items.as_slice()
+    {
+        Ok((first, second))
+    } else {
+        Err(vm_err("E02101", error))
+    }
+}
+
+fn arrow_pair_result(second: bool, other: &VmVal, value: VmVal) -> VmVal {
+    VmVal::Tuple(if second {
+        vec![other.clone(), value]
+    } else {
+        vec![value, other.clone()]
+    })
+}
+
+fn make_pair_arrow(second: bool, function: &VmVal) -> VmVal {
+    if let Some(callback) = kleisli_field(function) {
+        let symbol = if second {
+            "__typeclass_second_kleisli"
+        } else {
+            "__typeclass_first_kleisli"
+        };
+        vm_wrapper("Kleisli", vm_closure(symbol, vec![callback.clone()]))
+    } else {
+        let symbol = if second {
+            "__typeclass_second_pure"
+        } else {
+            "__typeclass_first_pure"
+        };
+        vm_closure(symbol, vec![function.clone()])
     }
 }
 

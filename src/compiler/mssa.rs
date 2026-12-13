@@ -961,24 +961,38 @@ enum VmIntrinsic {
     ChoiceApply { left: bool, kleisli: bool },
     MapReaderChoice { left: bool },
     ReaderPure,
-    ArrowSplit,
+    ArrowPair { second: bool },
+    PairApply { second: bool, kleisli: bool },
+    PairReader { second: bool },
+    ArrowSplit { fanout: bool },
+    ArrowSplitChoice,
+    SplitChoiceApply { kleisli: bool },
     ArrowFanin,
     FaninApply,
     ArrKleisli(&'static str),
+    CategoryId { op: bool },
+    IdentityApply,
+    CategoryKleisliId(&'static str),
+    CategoryKleisliIdApply,
+    ComposeKleisli,
+    ComposeReader,
     ArrApply,
     ShowNumber,
     Optional,
     StringLength,
-    SplitApply { kleisli: bool },
+    SplitApply { kleisli: bool, fanout: bool },
     SplitReader,
 }
 
 impl VmIntrinsic {
     fn arity(self) -> usize {
         match self {
-            Self::Mfix
+            Self::CategoryKleisliId(_) | Self::CategoryId { .. } => 0,
+            Self::IdentityApply
+            | Self::Mfix
             | Self::ArrowLoop
             | Self::ArrowChoice { .. }
+            | Self::ArrowPair { .. }
             | Self::ArrKleisli(_)
             | Self::ShowNumber
             | Self::Optional
@@ -989,11 +1003,18 @@ impl VmIntrinsic {
             | Self::ChoiceApply { kleisli: false, .. }
             | Self::MapReaderChoice { .. }
             | Self::ReaderPure
-            | Self::ArrowSplit
+            | Self::ArrowSplit { .. }
+            | Self::ArrowSplitChoice
+            | Self::PairApply { .. }
+            | Self::CategoryKleisliIdApply
             | Self::ArrowFanin => 2,
             Self::ReaderFeedback
             | Self::ChoiceApply { kleisli: true, .. }
             | Self::SplitApply { .. }
+            | Self::PairReader { .. }
+            | Self::SplitChoiceApply { .. }
+            | Self::ComposeKleisli
+            | Self::ComposeReader
             | Self::FaninApply
             | Self::ArrApply => 3,
             Self::SplitReader => 4,
@@ -1029,16 +1050,63 @@ impl VmIntrinsic {
             "__typeclass_reader_left" => Self::MapReaderChoice { left: true },
             "__typeclass_reader_right" => Self::MapReaderChoice { left: false },
             "__typeclass_reader_pure" => Self::ReaderPure,
-            "Arrow.splitA" => Self::ArrowSplit,
-            "__typeclass_split_pure" => Self::SplitApply { kleisli: false },
-            "__typeclass_split_kleisli" => Self::SplitApply { kleisli: true },
+            "Arrow.firstA" => Self::ArrowPair { second: false },
+            "Arrow.secondA" => Self::ArrowPair { second: true },
+            "__typeclass_first_pure" => Self::PairApply {
+                second: false,
+                kleisli: false,
+            },
+            "__typeclass_second_pure" => Self::PairApply {
+                second: true,
+                kleisli: false,
+            },
+            "__typeclass_first_kleisli" => Self::PairApply {
+                second: false,
+                kleisli: true,
+            },
+            "__typeclass_second_kleisli" => Self::PairApply {
+                second: true,
+                kleisli: true,
+            },
+            "__typeclass_first_reader" => Self::PairReader { second: false },
+            "__typeclass_second_reader" => Self::PairReader { second: true },
+            "Arrow.splitA" => Self::ArrowSplit { fanout: false },
+            "Arrow.fanout" => Self::ArrowSplit { fanout: true },
+            "__typeclass_split_pure" => Self::SplitApply {
+                kleisli: false,
+                fanout: false,
+            },
+            "__typeclass_split_kleisli" => Self::SplitApply {
+                kleisli: true,
+                fanout: false,
+            },
+            "__typeclass_fanout_pure" => Self::SplitApply {
+                kleisli: false,
+                fanout: true,
+            },
+            "__typeclass_fanout_kleisli" => Self::SplitApply {
+                kleisli: true,
+                fanout: true,
+            },
+            "ArrowChoice.splitChoice" => Self::ArrowSplitChoice,
+            "__typeclass_split_choice_pure" => Self::SplitChoiceApply { kleisli: false },
+            "__typeclass_split_choice_kleisli" => Self::SplitChoiceApply { kleisli: true },
             "__typeclass_split_reader" => Self::SplitReader,
             "ArrowChoice.fanin" => Self::ArrowFanin,
             "__typeclass_fanin_apply" => Self::FaninApply,
             "__typeclass_arr_apply" => Self::ArrApply,
+            "Category.cid" => Self::CategoryId { op: false },
+            "__typeclass_cid_op" => Self::CategoryId { op: true },
+            "__typeclass_category_identity" => Self::IdentityApply,
+            "__typeclass_kleisli_cid_apply" => Self::CategoryKleisliIdApply,
+            "__typeclass_compose_kleisli_apply" => Self::ComposeKleisli,
+            "__typeclass_compose_reader_apply" => Self::ComposeReader,
             "__typeclass_show_number" => Self::ShowNumber,
             "Alternative.optional" => Self::Optional,
             "String.length" => Self::StringLength,
+            _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
+                Self::CategoryKleisliId(monad)
+            }
             _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
         })
     }

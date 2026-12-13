@@ -6237,6 +6237,7 @@ impl<'a> TypeEngine<'a> {
                         | "Arrow"
                         | "ArrowApply"
                         | "ArrowZero"
+                        | "Category"
                 )
                 && let [ty] = c.args.as_slice()
                 && let Some(name) = head_con_name(ty)
@@ -6248,7 +6249,10 @@ impl<'a> TypeEngine<'a> {
                     ("Show", "Int") => Some("Int"),
                     ("Show", "Rat") => Some("Rat"),
                     ("Arrow" | "ArrowApply", "__Fun") => Some("__Fun"),
-                    ("Arrow" | "ArrowApply" | "ArrowZero", "Kleisli") => Some("Kleisli"),
+                    ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => {
+                        Some("Kleisli")
+                    }
+                    ("Category", "Op") => Some("Op"),
                     (_, "ByteString") => Some("ByteString"),
                     (_, "Text") => Some("Text"),
                     _ => None,
@@ -6256,8 +6260,10 @@ impl<'a> TypeEngine<'a> {
             {
                 let site = self.resolved_class_sites.entry(ob.span).or_default();
                 site.insert(c.class_name.clone(), concrete);
-                if matches!(c.class_name.as_str(), "Arrow" | "ArrowApply" | "ArrowZero")
-                    && concrete == "Kleisli"
+                if matches!(
+                    c.class_name.as_str(),
+                    "Arrow" | "ArrowApply" | "ArrowZero" | "Category"
+                ) && concrete == "Kleisli"
                     && let Ty::App(_, monad) = ty.strip_refined()
                     && let Some(monad) = head_con_name(monad)
                     && let Some((_, monad)) = crate::stdlib::ARROW_ARR_KLEISLI_TARGETS

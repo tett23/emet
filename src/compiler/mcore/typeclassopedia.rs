@@ -507,12 +507,30 @@ impl LowerCtx {
             )],
             default: Some(Box::new(CoreExpr::MatchFail)),
         };
+        let kleisli = CoreExpr::Case {
+            scrutinee: Box::new(var("inner")),
+            alts: vec![constructor_pattern(
+                "Kleisli",
+                &["inner_kleisli"],
+                wrap(
+                    "Kleisli",
+                    CoreExpr::Closure {
+                        func: "__typeclass_compose_kleisli_apply".to_owned(),
+                        captures: vec![var("outer_kleisli"), var("inner_kleisli")],
+                    },
+                ),
+            )],
+            default: Some(Box::new(CoreExpr::MatchFail)),
+        };
         self.typeclass_function(
             "Semigroupoid.comp",
             &["outer", "inner"],
             CoreExpr::Case {
                 scrutinee: Box::new(var("outer")),
-                alts: vec![constructor_pattern("Op", &["outer_op"], op)],
+                alts: vec![
+                    constructor_pattern("Op", &["outer_op"], op),
+                    constructor_pattern("Kleisli", &["outer_kleisli"], kleisli),
+                ],
                 default: Some(Box::new(core_compose("outer", "inner"))),
             },
         );

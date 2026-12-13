@@ -2229,6 +2229,7 @@ fn typed_standard_target(
         "Arrow.arr" => crate::stdlib::arrow_arr_target(classes).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
+        "Category.cid" => crate::stdlib::category_cid_target(classes).map(|target| (target, 0)),
         _ => None,
     };
     let canonical = match expr {

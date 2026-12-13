@@ -684,3 +684,180 @@ main = (Arrow.runKleisli (Arrow.plusArrow (Kleisli leftValues) (Kleisli rightVal
     ]);
     assert_eq!(arrow_results(source), (Ok(expected.clone()), Ok(expected)));
 }
+
+#[test]
+fn adr0044_i2_i3_arrow_and_category_vm_parity() {
+    let cases = [
+        (
+            "firstA",
+            r#"
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Int, Bool)
+main = Arrow.firstA inc (number, False)
+"#,
+        ),
+        (
+            "secondA",
+            r#"
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Bool, Int)
+main = Arrow.secondA inc (False, number)
+"#,
+        ),
+        (
+            "fanout",
+            r#"
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Int, String)
+main = Arrow.fanout inc show number
+"#,
+        ),
+        (
+            "splitChoice",
+            r#"
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+inp :: Either Int Int
+inp = Left number
+pub main :: Either Int Int
+main = Arrow.splitChoice inc inc inp
+"#,
+        ),
+        (
+            "Kleisli comp",
+            r#"
+import std::Arrow
+import std::Semigroupoid
+inc :: Int -> Maybe Int
+inc n = Just (n + 1)
+step :: Kleisli Maybe Int Int
+step = Kleisli inc
+number :: Int
+number = (-1) + 4
+pub main :: Maybe Int
+main = Arrow.runKleisli (Semigroupoid.comp step step) number
+"#,
+        ),
+        (
+            "Kleisli cid",
+            r#"
+import std::Arrow
+import std::Category
+number :: Int
+number = (-1) + 4
+pub main :: Maybe Int
+main = Arrow.runKleisli Category.cid number
+"#,
+        ),
+        (
+            "Kleisli List composition",
+            r#"
+import std::Arrow
+import std::Semigroupoid
+branch :: Int -> List Int
+branch n = [n, n + 1]
+step :: Kleisli List Int Int
+step = Kleisli branch
+number :: Int
+number = (-1) + 4
+pub main :: List Int
+main = Arrow.runKleisli (Semigroupoid.comp step step) number
+"#,
+        ),
+        (
+            "Kleisli arrow combinators",
+            r#"
+import std::Arrow
+inc :: Int -> Maybe Int
+inc n = Just (n + 1)
+alwaysNothing :: Int -> Maybe Int
+alwaysNothing _ = Nothing
+step :: Kleisli Maybe Int Int
+step = Kleisli inc
+absent :: Kleisli Maybe Int Int
+absent = Kleisli alwaysNothing
+number :: Int
+number = (-1) + 4
+inp :: Either Int Int
+inp = Right number
+pub main :: (Maybe (Int, Bool), Maybe (Bool, Int), Maybe (Int, Int), Maybe (Either Int Int))
+main = (Arrow.runKleisli (Arrow.firstA step) (number, False),
+        Arrow.runKleisli (Arrow.secondA step) (False, number),
+        Arrow.runKleisli (Arrow.fanout absent step) number,
+        Arrow.runKleisli (Arrow.splitChoice absent step) inp)
+"#,
+        ),
+        (
+            "Op cid",
+            r#"
+import std::Category
+import std::Contravariant
+number :: Int
+number = (-1) + 4
+pub main :: Int
+main = Contravariant.getOp Category.cid number
+"#,
+        ),
+        (
+            "Pure cid as a value",
+            r#"
+import std::Category
+applyIdentity :: (Int -> Int) -> Int
+applyIdentity f = f ((-1) + 4)
+pub main :: Int
+main = applyIdentity Category.cid
+"#,
+        ),
+        (
+            "Choice preserves the monad of a composed product arrow",
+            r#"
+import std::Arrow
+import std::Semigroupoid
+inc :: Int -> Maybe Int
+inc n = Just (n + 1)
+step :: Kleisli Maybe Int Int
+step = Kleisli inc
+input :: Either (Int, Bool) String
+input = Right "unchanged"
+pub main :: Maybe (Either (Int, Bool) String)
+main = Arrow.runKleisli (Arrow.leftA (Arrow.firstA (Semigroupoid.comp step step))) input
+"#,
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, source) in cases {
+        let direct = evaluate(source);
+        let compiled = compile_and_run_compiled(
+            "adr0044_arrow_category.emet",
+            source,
+            "main",
+            Vec::new(),
+            &EvalConfig::default(),
+            &BuildConfig::default(),
+        )
+        .map(|result| result.value)
+        .map_err(|bag| bag.resolve());
+        match (direct, compiled) {
+            (Ok(direct), Ok(compiled)) if direct == compiled => {}
+            (direct, compiled) => {
+                mismatches.push(format!("{name}: direct {direct:?}, VM {compiled:?}"))
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

@@ -353,6 +353,10 @@ impl Machine<'_> {
             }
             ("Semigroupoid.comp", [outer, inner]) => self.compose_arrows(outer, inner, tail),
             ("Category.cid", []) => return_value(self.category_identity(), tail),
+            ("__typeclass_cid_op", []) => return_value(wrapper("Op", "Op", identity()), tail),
+            (name, []) if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
+                return_value(Self::arr_kleisli(identity(), monad.to_owned()), tail)
+            }
             ("Arrow.arr", [fun]) => return_value(self.arr(fun.clone()), tail),
             ("__typeclass_arr_function", [fun]) => return_value(fun.clone(), tail),
             (name, [fun]) if let Some(monad) = crate::stdlib::arrow_arr_monad(name) => {

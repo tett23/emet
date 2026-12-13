@@ -2695,6 +2695,7 @@ fn class_method_target(
         "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
+        "Category.cid" => crate::stdlib::category_cid_target(sites).map(|target| (target, 0)),
         "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int" | "Rat")) => {
             Some(("__typeclass_show_number", 1))
         }
