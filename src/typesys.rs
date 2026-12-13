@@ -8089,6 +8089,9 @@ fn check_module_with_env_repl_allowed_and_profile(
                 }
                 all_case_scrutinees.extend(fun_out.case_scrutinees);
                 local_types.extend(fun_out.local_types);
+                if let Some(sites) = env.resolved_class_sites.as_mut() {
+                    sites.extend(fun_out.resolved_class_sites);
+                }
                 if let Some(inferred_sc) = fun_out.inferred_scheme {
                     top_level_schemes
                         .entry(fn_name.clone())

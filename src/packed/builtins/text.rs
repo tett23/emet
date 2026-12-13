@@ -15,6 +15,10 @@ pub(super) fn text<V: PackedValue>(
     invoke: &mut impl FnMut(&V, Vec<V>) -> PackedResult<V>,
 ) -> PackedResult<V> {
     match (op, args) {
+        ("__compare" | "__ordering" | "__min" | "__max", [a, b]) => {
+            let order = expect_text(a)?.as_str().cmp(expect_text(b)?.as_str());
+            Ok(super::packed_order(op, a, b, order))
+        }
         ("empty", []) => Ok(packed("")),
         ("singleton", [value]) => Ok(packed(expect_char(value)?.to_string())),
         ("pack", [value]) => Ok(packed(expect_string(value)?)),

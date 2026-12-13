@@ -9,6 +9,14 @@ pub(super) fn builtin_name(name: &str) -> Option<(&'static str, usize)> {
         "Text.__show" => return Some(("Text.__show", 1)),
         "ByteString.__read" => return Some(("ByteString.__read", 1)),
         "ByteString.__show" => return Some(("ByteString.__show", 1)),
+        "ByteString.__compare" => return Some(("ByteString.__compare", 2)),
+        "ByteString.__ordering" => return Some(("ByteString.__ordering", 2)),
+        "ByteString.__min" => return Some(("ByteString.__min", 2)),
+        "ByteString.__max" => return Some(("ByteString.__max", 2)),
+        "Text.__compare" => return Some(("Text.__compare", 2)),
+        "Text.__ordering" => return Some(("Text.__ordering", 2)),
+        "Text.__min" => return Some(("Text.__min", 2)),
+        "Text.__max" => return Some(("Text.__max", 2)),
         _ => {}
     }
     let spec = crate::stdlib::lookup_by_canonical(name)?;

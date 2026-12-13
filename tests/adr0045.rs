@@ -271,6 +271,51 @@ main = (readText sampleText, readBytes sampleBytes, sampleText == Text.pack "\u{
     }
     assert_eq!(values[2..], [Value::Bool(true), Value::Bool(true)]);
 
+    for (ty, expression, expected) in [
+        (
+            "Text",
+            r#"case Read.read "\"a\"" of { Just result -> result; Nothing -> Text.empty }"#,
+            Value::Text("a".into()),
+        ),
+        (
+            "String",
+            r#"Show.show (True ? Text.pack "a" : Text.empty)"#,
+            Value::String("\"a\"".into()),
+        ),
+        (
+            "Bool",
+            "Ord.compare (ByteString.pack [255]) (ByteString.pack [1]) == 1",
+            Value::Bool(true),
+        ),
+        (
+            "Bool",
+            "Ord.ordering (Text.pack \"é\") (Text.pack \"𐀀\") == LT",
+            Value::Bool(true),
+        ),
+        (
+            "Text",
+            "Ord.min (Text.pack \"𐀀\") (Text.pack \"é\")",
+            Value::Text("é".into()),
+        ),
+    ] {
+        let source = format!(
+            "{IMPORTS}\nimport std::Read\nimport std::Show\nimport std::Ord\nmain :: {ty}\nmain = {expression}\n"
+        );
+        let direct =
+            evaluate(&source).unwrap_or_else(|bag| panic!("{expression}: {:?}", bag.resolve()));
+        let compiled = compile_and_run_compiled(
+            "packed_context.emet",
+            &source,
+            "main",
+            vec![],
+            &EvalConfig::default(),
+            &BuildConfig::default(),
+        )
+        .unwrap_or_else(|bag| panic!("{expression}: {:?}", bag.resolve()));
+        assert_eq!(direct, expected, "{expression}");
+        assert_eq!(compiled.value, expected, "{expression}");
+    }
+
     for (ty, argument) in [
         ("ByteString", r#"{"$bytestring":"007fff"}"#),
         ("Text", r#"{"$text":"あé𐐀"}"#),

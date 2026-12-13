@@ -2590,6 +2590,7 @@ fn class_method_target(
         "Monoid.mempty" => ("Monoid", "empty", 0),
         "Monoid.mconcat" => ("Monoid", "concat", 1),
         "compare" => ("Ord", "__compare", 2),
+        "Ord.ordering" => ("Ord", "__ordering", 2),
         "Ord.min" => ("Ord", "__min", 2),
         "Ord.max" => ("Ord", "__max", 2),
         _ => return None,

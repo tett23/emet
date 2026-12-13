@@ -64,6 +64,16 @@ pub(crate) fn dispatch_packed_builtin<V: PackedValue>(
     })
 }
 
+fn packed_order<V: PackedValue>(op: &str, a: &V, b: &V, ordering: Ordering) -> V {
+    match op {
+        "__compare" => V::from_packed(PackedAtom::Int(BigInt::from_i64(ordering as i64))),
+        "__ordering" => V::from_packed(PackedAtom::Ordering(ordering)),
+        "__min" if ordering != Ordering::Greater => a.clone(),
+        "__max" if ordering != Ordering::Less => a.clone(),
+        _ => b.clone(),
+    }
+}
+
 fn packed_error(message: &'static str) -> Box<Diagnostic> {
     Box::new(Diagnostic::error(
         DiagnosticCode::from_static("E02101"),

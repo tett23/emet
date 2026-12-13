@@ -47,9 +47,11 @@ fn builtin_arity(name: &str) -> Option<usize> {
     match name {
         "ByteString.__read" | "ByteString.__show" | "Text.__read" | "Text.__show" => Some(1),
         "ByteString.__compare"
+        | "ByteString.__ordering"
         | "ByteString.__min"
         | "ByteString.__max"
         | "Text.__compare"
+        | "Text.__ordering"
         | "Text.__min"
         | "Text.__max" => Some(2),
         _ => crate::stdlib::lookup_by_canonical(name).map(|builtin| builtin.arity),
