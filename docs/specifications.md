@@ -314,14 +314,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget` を `classify` の後で並列実行する。
   結合テストのターゲットは Cargo メタデータから取得する。
-  `adr0030` はリリースバイナリを使う `rust-lsp-budget` で実行する。
-  `adr0037` は `rust-wasi-core` で、`adr0038` から `adr0041` は `rust-wasi-regressions` で実行する。
+  `adr0030` の LSP 回帰テストと `adr0037_native` のホスト OS 回帰テストは通常の結合テストに含める。
+  `rust-wasi-core` は `rustc --test` で `adr0037` の検査バイナリを作り、WASI のビルドと静的ライブラリの検査を行う（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
+  `adr0038` から `adr0041` は `rust-wasi-regressions` で実行する。
   WASI の二つのジョブは、それぞれの runner に `wasm32-wasip1` を用意する（[ADR 0059](adr/0059-split-wasi-integration-checks.md)）。
   残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
   lint、テスト、LSP 予算検査のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
   `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。
-  `validate-budgets.sh` は模擬 CI 履歴（`count: 20`、`p95: 300`）を使い、`bin/budget-check --measure-to` の全 5 行が検査結果の `R` 行になることを確かめる（[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+- `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
+  このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
+  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。

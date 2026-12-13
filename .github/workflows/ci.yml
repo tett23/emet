@@ -136,7 +136,6 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Build release emet binary for LSP budget verification
         run: cargo build --release --locked --bin emet
-      - run: sh scripts/ci/native-test-targets.sh run lsp
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tett23/dotfiles

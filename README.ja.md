@@ -99,7 +99,8 @@ git config core.hooksPath .githooks
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
 ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
-静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
+WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
+ネイティブ CI は静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 

@@ -98,7 +98,8 @@ The hooks enforce two repository rules locally:
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
 Native CI runs lint checks, unit tests, two integration test shards, the two WASI integration test jobs, and the LSP budget checks in parallel.
-It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
+The WASI core checks use a standalone Rust test runner, and the LSP budget checks run against a release binary.
+Native CI also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 

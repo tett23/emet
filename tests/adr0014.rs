@@ -574,10 +574,16 @@ fn adr0014_a3_toolchain_pinning_and_extended_tla_formal_correspondence() {
         "sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}",
         "sh scripts/ci/native-test-targets.sh run wasi-core",
         "sh scripts/ci/native-test-targets.sh run wasi-regressions",
-        "sh scripts/ci/native-test-targets.sh run lsp",
+        "sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check",
     ] {
-        let step = format!("- run: {test_command}");
-        assert!(ci_yml.lines().any(|line| line.trim() == step));
+        let step = format!("run: {test_command}");
+        assert!(
+            ci_yml.lines().any(|line| {
+                let line = line.trim();
+                line.strip_prefix("- ").unwrap_or(line) == step
+            }),
+            "missing CI command `{test_command}`"
+        );
     }
 
     let formal_doc = fs::read_to_string(root.join("docs/research/formal-verification-models.md"))
