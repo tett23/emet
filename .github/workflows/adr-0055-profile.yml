@@ -1,0 +1,49 @@
+name: ADR 0055 Compiler Profile
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+      - name: Profile Emet while building lsp_protocol
+        working-directory: fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/profile-rustc" <<'WRAPPER'
+          #!/bin/sh
+          previous=
+          for arg do
+              if [ "$previous" = "--crate-name" ] && [ "$arg" = "emet" ]; then
+                  exec "$@" -Ztime-passes -Zself-profile="$EMET_PROFILE_DIR"
+              fi
+              previous=$arg
+          done
+          exec "$@"
+          WRAPPER
+          chmod +x "$RUNNER_TEMP/profile-rustc"
+          mkdir -p "$RUNNER_TEMP/emet-rustc-profile"
+          NIGHTLY=$(tr -d '[:space:]' < nightly.txt)
+          RUSTC_WRAPPER="$RUNNER_TEMP/profile-rustc" EMET_PROFILE_DIR="$RUNNER_TEMP/emet-rustc-profile" \
+            cargo +"$NIGHTLY" fuzz build --target-dir "$RUNNER_TEMP/profile-target" lsp_protocol \
+            2>&1 | tee "$RUNNER_TEMP/emet-rustc-profile/rustc.log"
+          test -n "$(find "$RUNNER_TEMP/emet-rustc-profile" -name '*.mm_profdata' -print -quit)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-rustc-profile
+          path: ${{ runner.temp }}/emet-rustc-profile
+          retention-days: 7
+          if-no-files-found: error

@@ -1,4 +1,4 @@
-name: ADR 0055 Fuzz Comparison
+name: ADR 0055 Fuzz Restore Comparison
 
 on:
   pull_request:
@@ -172,6 +172,9 @@ jobs:
 
   fuzz-single:
     name: fuzz-single (${{ matrix.cache_id }}, ${{ matrix.trial }})
+    permissions:
+      actions: read
+      contents: read
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
@@ -291,6 +294,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Fetch previous revision's build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trial-single-${{ matrix.cache_id }}
+          path: ${{ runner.temp }}/fuzz-replay
+          run-id: 49095664465
+          github-token: ${{ github.token }}
+      - name: Restore previous revision's build outputs
+        run: |
+          tar --zstd -xf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME"
       - name: Install nightly and cargo-fuzz
         run: |
           NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
@@ -312,24 +326,12 @@ jobs:
           name: trial-failure-single-${{ matrix.trial }}-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
-      - name: Archive previous revision's build outputs
-        if: success() && matrix.trial == 1
-        run: |
-          mkdir -p "$RUNNER_TEMP/fuzz-replay"
-          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst" fuzz/target
-          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME" .cargo/registry .cargo/git .cargo/bin/cargo-fuzz
-      - name: Upload previous revision's build outputs
-        if: success() && matrix.trial == 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trial-single-${{ matrix.cache_id }}
-          path: ${{ runner.temp }}/fuzz-replay
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
 
   fuzz-pair:
     name: fuzz-pair (${{ matrix.cache_id }}, ${{ matrix.trial }})
+    permissions:
+      actions: read
+      contents: read
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
@@ -413,6 +415,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Fetch previous revision's build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trial-pair-${{ matrix.cache_id }}
+          path: ${{ runner.temp }}/fuzz-replay
+          run-id: 49095664465
+          github-token: ${{ github.token }}
+      - name: Restore previous revision's build outputs
+        run: |
+          tar --zstd -xf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME"
       - name: Install nightly and cargo-fuzz
         run: |
           NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
@@ -456,18 +469,3 @@ jobs:
           name: trial-failure-pair-${{ matrix.trial }}-${{ matrix.second }}
           path: fuzz/artifacts/${{ matrix.second }}
           if-no-files-found: ignore
-      - name: Archive previous revision's build outputs
-        if: success() && matrix.trial == 1
-        run: |
-          mkdir -p "$RUNNER_TEMP/fuzz-replay"
-          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst" fuzz/target
-          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME" .cargo/registry .cargo/git .cargo/bin/cargo-fuzz
-      - name: Upload previous revision's build outputs
-        if: success() && matrix.trial == 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trial-pair-${{ matrix.cache_id }}
-          path: ${{ runner.temp }}/fuzz-replay
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error

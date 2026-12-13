@@ -261,3 +261,5 @@ mod tests {
         assert!(!version().is_empty());
     }
 }
+
+// ADR 0055 benchmark: changed source revision for restored build-output trials.
