@@ -214,6 +214,11 @@ jobs:
           if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
             cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
           fi
+      - name: Build fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
       - name: Smoke fuzz ${{ matrix.target }}
         run: sh fuzz/run.sh ${{ matrix.target }} 30
       - name: Upload fuzz artifacts on failure

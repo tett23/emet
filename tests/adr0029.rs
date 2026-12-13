@@ -885,14 +885,19 @@ fn adr0029_a3_docs_specs_readme_roadmap_and_musl_synced() {
     let root = repo_root();
     let adr = fs::read_to_string(root.join("docs/adr/0029-untrusted-input-fuzzing-and-ci.md"))
         .expect("read ADR 0029");
-    assert!(
-        adr.contains("Status: accepted\n"),
-        "ADR 0029 must have Status: accepted"
-    );
+    let status = adr.lines().nth(2).expect("ADR 0029 status");
+    assert!(status.starts_with("Status: superseded ["));
+    assert!(status.contains("docs/adr/0055-share-pr-fuzz-builds.md"));
+    assert!(status.contains(r#""kind":"replace""#));
 
     let specs =
         fs::read_to_string(root.join("docs/specifications.md")).expect("read specifications.md");
-    assert!(specs.contains("adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）"));
+    let adr_entry = specs
+        .lines()
+        .find(|line| line.starts_with("- [ADR 0029:"))
+        .expect("specifications list ADR 0029");
+    assert!(adr_entry.contains("`superseded`"));
+    assert!(adr_entry.contains("adr/0055-share-pr-fuzz-builds.md"));
     assert!(specs.contains("fuzz/"));
     assert!(specs.contains("fuzz-scheduled.yml"));
 
