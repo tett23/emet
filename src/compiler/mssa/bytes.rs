@@ -91,7 +91,7 @@ fn as_vm_nat(byte: u8) -> VmVal {
     VmVal::Nat(BigNat::from_u64(u64::from(byte)))
 }
 
-fn maybe(value: Option<VmVal>) -> VmVal {
+pub(super) fn maybe(value: Option<VmVal>) -> VmVal {
     let (name, tag, fields) = match value {
         Some(value) => ("Just", 1, vec![value]),
         None => ("Nothing", 0, Vec::new()),

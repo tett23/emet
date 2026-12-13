@@ -16,10 +16,12 @@ use crate::compiler::mcore::{
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
-use crate::packed::ByteSlice;
+use crate::packed::builtins::dispatch_packed_builtin;
+use crate::packed::{ByteSlice, TextSlice};
 use crate::syntax::TypeExpr;
 
 mod bytes;
+mod packed_values;
 
 pub type BlockId = usize;
 pub type VReg = usize;
@@ -923,6 +925,8 @@ enum VmVal {
     Tuple(Vec<VmVal>),
     List(Vec<VmVal>),
     Bytes(ByteSlice),
+    ByteString(ByteSlice),
+    Text(TextSlice),
     Data {
         type_name: String,
         type_module: Option<String>,
@@ -945,6 +949,7 @@ enum VmThunkState {
 enum VmCallTarget<'a> {
     Function(&'a SsaFunc),
     BytesBuiltin(&'static str),
+    PackedBuiltin(&'static str, usize),
 }
 
 struct Vm<'a> {
@@ -1014,6 +1019,9 @@ impl<'a> Vm<'a> {
         if let Some(&function) = self.funcs.get(name) {
             return Ok(VmCallTarget::Function(function));
         }
+        if let Some((name, arity)) = packed_values::builtin_name(name) {
+            return Ok(VmCallTarget::PackedBuiltin(name, arity));
+        }
         bytes::builtin_name(name)
             .map(VmCallTarget::BytesBuiltin)
             .ok_or_else(|| vm_err("E02102", format!("undefined function `{name}`")))
@@ -1042,7 +1050,80 @@ impl<'a> Vm<'a> {
         match target {
             VmCallTarget::Function(function) => self.call_func(function, args, depth),
             VmCallTarget::BytesBuiltin(name) => bytes::eval_builtin(name, &args),
+            VmCallTarget::PackedBuiltin(name, _) => self.call_packed_builtin(name, &args, depth),
         }
+    }
+
+    fn call_packed_builtin(
+        &mut self,
+        name: &str,
+        args: &[VmVal],
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        self.check_call_depth(depth)?;
+        dispatch_packed_builtin(name, args, |callback, args| {
+            self.call_packed_callback(callback.clone(), args, depth + 1)
+        })
+        .unwrap_or_else(|| Err(vm_err("E02102", format!("undefined function `{name}`"))))
+    }
+
+    fn call_packed_callback(
+        &mut self,
+        mut callee: VmVal,
+        mut args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        loop {
+            self.step()?;
+            let (name, mut supplied) = resolve_closure_target(self.force(callee, depth)?)?;
+            let target = self.resolve_call_target(&name)?;
+            let arity = match target {
+                VmCallTarget::Function(function) => function.params.len(),
+                VmCallTarget::PackedBuiltin(_, arity) => arity,
+                VmCallTarget::BytesBuiltin(name) => {
+                    crate::stdlib::lookup_by_canonical(name)
+                        .expect("resolved Bytes builtin has a standard library signature")
+                        .arity
+                }
+            };
+            let missing = arity.saturating_sub(supplied.len());
+            let remaining = args.split_off(missing.min(args.len()));
+            for arg in args {
+                supplied.push(self.force(arg, depth)?);
+            }
+            if supplied.len() < arity {
+                let fields = std::iter::once(VmVal::Symbol(format!("__fn:{name}")))
+                    .chain(supplied)
+                    .collect();
+                return Ok(VmVal::Data {
+                    type_name: "__Closure".to_owned(),
+                    type_module: None,
+                    tag: 0,
+                    ctor_name: "__Closure".to_owned(),
+                    field_names: None,
+                    fields,
+                });
+            }
+            callee = self.dispatch_call(target, supplied, depth)?;
+            if remaining.is_empty() {
+                return self.force(callee, depth);
+            }
+            args = remaining;
+        }
+    }
+
+    fn check_call_depth(&mut self, depth: usize) -> Result<(), Box<Diagnostic>> {
+        if depth > self.config.max_non_tail_depth {
+            return Err(vm_err(
+                "E04101",
+                format!(
+                    "non-tail call depth limit {} exceeded",
+                    self.config.max_non_tail_depth
+                ),
+            ));
+        }
+        self.max_depth = self.max_depth.max(depth);
+        Ok(())
     }
 
     fn step(&mut self) -> Result<(), Box<Diagnostic>> {
@@ -1138,18 +1219,8 @@ impl<'a> Vm<'a> {
         mut args: Vec<VmVal>,
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
-        if depth > self.config.max_non_tail_depth {
-            return Err(vm_err(
-                "E04101",
-                format!(
-                    "non-tail call depth limit {} exceeded",
-                    self.config.max_non_tail_depth
-                ),
-            ));
-        }
-        self.max_depth = self.max_depth.max(depth);
+        self.check_call_depth(depth)?;
 
-        // Tail-call loop: TailCall updates `func` and `args` in place without growing `depth`.
         'tail_loop: loop {
             self.step()?;
             let mut regs = vec![VmVal::Unit; func.num_vregs.max(func.params.len())];
@@ -1356,6 +1427,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::BytesBuiltin(name) => {
                                 return bytes::eval_builtin(name, &cvals);
                             }
+                            VmCallTarget::PackedBuiltin(name, _) => {
+                                return self.call_packed_builtin(name, &cvals, depth);
+                            }
                         }
                         args = cvals;
                         continue 'tail_loop;
@@ -1373,6 +1447,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::Function(function) => func = function,
                             VmCallTarget::BytesBuiltin(name) => {
                                 return bytes::eval_builtin(name, &cvals);
+                            }
+                            VmCallTarget::PackedBuiltin(name, _) => {
+                                return self.call_packed_builtin(name, &cvals, depth);
                             }
                         }
                         args = cvals;
@@ -1448,6 +1525,8 @@ fn value_to_vm(val: Value) -> VmVal {
         Value::Rat(r) => VmVal::Rat(r),
         Value::Char(c) => VmVal::Char(c),
         Value::String(s) => VmVal::String(s),
+        Value::ByteString(bytes) => VmVal::ByteString(ByteSlice::new(bytes)),
+        Value::Text(text) => VmVal::Text(TextSlice::new(text)),
         Value::Symbol(s) => VmVal::Symbol(s),
         Value::Tuple(xs) => VmVal::Tuple(xs.into_iter().map(value_to_vm).collect()),
         Value::List(xs) => VmVal::List(xs.into_iter().map(value_to_vm).collect()),
@@ -1473,6 +1552,8 @@ fn value_to_vm(val: Value) -> VmVal {
 fn vm_to_value(val: VmVal) -> Value {
     match val {
         VmVal::Bytes(bytes) => crate::runtime::bytes_to_value(bytes.as_slice()),
+        VmVal::ByteString(bytes) => Value::ByteString(bytes.as_slice().to_vec()),
+        VmVal::Text(text) => Value::Text(text.as_str().to_owned()),
         VmVal::Unit => Value::Unit,
         VmVal::Bool(b) => Value::Bool(b),
         VmVal::Nat(n) => Value::Nat(n),
@@ -1669,7 +1750,10 @@ fn compare_vm_vals(
         (VmVal::Bool(x), VmVal::Bool(y)) => Ok(x.cmp(y)),
         (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(y)),
         (VmVal::String(x), VmVal::String(y)) => Ok(x.cmp(y)),
-        (VmVal::Bytes(x), VmVal::Bytes(y)) => Ok(x.as_slice().cmp(y.as_slice())),
+        (VmVal::Bytes(x), VmVal::Bytes(y)) | (VmVal::ByteString(x), VmVal::ByteString(y)) => {
+            Ok(x.as_slice().cmp(y.as_slice()))
+        }
+        (VmVal::Text(x), VmVal::Text(y)) => Ok(x.as_str().cmp(y.as_str())),
         (VmVal::Bytes(x), VmVal::Data { type_name, .. }) if type_name == "Bytes" => {
             compare_vm_vals(&bytes::as_vm_data(x), b, ctor_order)
         }
@@ -1864,3 +1948,6 @@ fn _collect_fn_names(program: &SsaProgram) -> BTreeSet<String> {
 
 #[cfg(test)]
 mod packed_bytes_tests;
+
+#[cfg(test)]
+mod packed_types_tests;
