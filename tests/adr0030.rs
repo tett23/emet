@@ -379,7 +379,7 @@ fn adr0053_i1_test_target_partition() {
     expected.sort_unstable();
 
     let mut actual = Vec::new();
-    for shard in ["0", "1", "wasi", "lsp"] {
+    for shard in ["0", "1", "wasi-core", "wasi-regressions", "lsp"] {
         let output = Command::new("sh")
             .args(["scripts/ci/native-test-targets.sh", "list", shard])
             .current_dir(&root)
@@ -408,7 +408,8 @@ fn adr0053_i2_i3_job_inputs() {
         "rust-lint",
         "rust-test",
         "rust-integration",
-        "rust-wasi-tests",
+        "rust-wasi-core",
+        "rust-wasi-regressions",
         "rust-lsp-budget",
     ] {
         let job = workflow_job(&ci_yml, name);
@@ -436,11 +437,6 @@ fn adr0053_i2_i3_job_inputs() {
     let integration = workflow_job(&ci_yml, "rust-integration");
     assert!(integration.contains("shard: [0, 1]"));
     assert!(integration.contains("sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}"));
-    let wasi = workflow_job(&ci_yml, "rust-wasi-tests");
-    assert!(wasi.contains("rustup target add wasm32-wasip1"));
-    assert!(wasi.contains("sh scripts/ci/native-test-targets.sh run wasi"));
-    assert!(!wasi.contains("CARGO_TARGET_DIR"));
-
     let lsp = workflow_job(&ci_yml, "rust-lsp-budget");
     assert!(
         lsp.contains("\n    env:\n      EMET_BIN: ${{ github.workspace }}/target/release/emet")
@@ -512,7 +508,8 @@ fn adr0053_i4_docs_only() {
         "rust-lint",
         "rust-test",
         "rust-integration",
-        "rust-wasi-tests",
+        "rust-wasi-core",
+        "rust-wasi-regressions",
         "rust-lsp-budget",
         "rust-musl",
         "fuzz",
@@ -531,6 +528,23 @@ fn adr0053_i4_docs_only() {
         let job = workflow_job(&docs, name);
         assert!(job.contains(check));
         assert!(!job.contains("docs_only"));
+    }
+}
+
+#[test]
+fn adr0059_i2_i3_wasi_job_inputs() {
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    for (name, shard) in [
+        ("rust-wasi-core", "wasi-core"),
+        ("rust-wasi-regressions", "wasi-regressions"),
+    ] {
+        let job = workflow_job(&ci_yml, name);
+        assert!(
+            job.contains("    needs: classify\n    if: needs.classify.outputs.docs_only != 'true'")
+        );
+        assert!(job.contains("rustup target add wasm32-wasip1"));
+        assert!(job.contains(&format!("sh scripts/ci/native-test-targets.sh run {shard}")));
+        assert!(!job.contains("CARGO_TARGET_DIR"));
     }
 }
 

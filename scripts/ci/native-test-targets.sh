@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-    printf 'usage: %s {list|run} {0|1|wasi|lsp}\n' "$0" >&2
+    printf 'usage: %s {list|run} {0|1|wasi|wasi-core|wasi-regressions|lsp}\n' "$0" >&2
     exit 2
 }
 
@@ -11,7 +11,7 @@ usage() {
 mode=$1
 shard=$2
 case "$mode" in list | run) ;; *) usage ;; esac
-case "$shard" in 0 | 1 | wasi | lsp) ;; *) usage ;; esac
+case "$shard" in 0 | 1 | wasi | wasi-core | wasi-regressions | lsp) ;; *) usage ;; esac
 
 cd "$(dirname "$0")/../.."
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
@@ -35,7 +35,8 @@ sorted=$(printf '%s\n' "$targets" | LC_ALL=C sort)
 selected=$(printf '%s\n' "$sorted" | LC_ALL=C awk -v shard="$shard" '
     BEGIN {
         required["adr0030"] = "lsp"
-        for (i = 37; i <= 41; i++) required[sprintf("adr%04d", i)] = "wasi"
+        required["adr0037"] = "wasi-core"
+        for (i = 38; i <= 41; i++) required[sprintf("adr%04d", i)] = "wasi-regressions"
     }
     {
         if (seen[$0]++) {
@@ -44,7 +45,7 @@ selected=$(printf '%s\n' "$sorted" | LC_ALL=C awk -v shard="$shard" '
             next
         }
         if ($0 in required) {
-            if (shard == required[$0]) print
+            if (shard == required[$0] || (shard == "wasi" && required[$0] != "lsp")) print
         } else {
             if (shard == ordinal % 2) print
             ordinal++

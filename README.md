@@ -97,7 +97,7 @@ The hooks enforce two repository rules locally:
 - `.githooks/pre-commit` runs `adr-guard` to ensure committed ADRs are immutable except for status lines and links, and that ADR references have links.
 - `.githooks/commit-msg` checks that commits modifying `README.md` also update `README.ja.md` in the same commit, unless the last paragraph carries a `Translation-Unchanged: <reason>` trailer.
 
-Native CI runs lint checks, unit tests, two integration test shards, the WASI integration tests, and the LSP budget checks in parallel.
+Native CI runs lint checks, unit tests, two integration test shards, the two WASI integration test jobs, and the LSP budget checks in parallel.
 It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build, and smoke-tests 12 fuzzing targets. Each fuzz job reports build and smoke-test times separately. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))

@@ -572,7 +572,8 @@ fn adr0014_a3_toolchain_pinning_and_extended_tla_formal_correspondence() {
     for test_command in [
         "cargo test --locked --lib --bins --examples --benches",
         "sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}",
-        "sh scripts/ci/native-test-targets.sh run wasi",
+        "sh scripts/ci/native-test-targets.sh run wasi-core",
+        "sh scripts/ci/native-test-targets.sh run wasi-regressions",
         "sh scripts/ci/native-test-targets.sh run lsp",
     ] {
         let step = format!("- run: {test_command}");
