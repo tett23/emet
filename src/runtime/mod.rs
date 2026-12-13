@@ -104,8 +104,8 @@ mod platform {
         linux::get_args()
     }
 
-    pub fn run_process(cmd: &str, args: &[String]) -> Result<i32, String> {
-        linux::run_process(cmd, args).map_err(|e| e.to_string())
+    pub fn run_process(cmd: &str, args: &[String], quiet_stdout: bool) -> Result<i32, String> {
+        linux::run_process_with_stdout(cmd, args, quiet_stdout).map_err(|e| e.to_string())
     }
 }
 
@@ -113,7 +113,7 @@ mod platform {
 mod platform {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     pub enum SymlinkProbe {
         Symlink,
@@ -191,11 +191,13 @@ mod platform {
         std::env::args().collect()
     }
 
-    pub fn run_process(cmd: &str, args: &[String]) -> Result<i32, String> {
-        let status = Command::new(cmd)
-            .args(args)
-            .status()
-            .map_err(|e| e.to_string())?;
+    pub fn run_process(cmd: &str, args: &[String], quiet_stdout: bool) -> Result<i32, String> {
+        let mut command = Command::new(cmd);
+        command.args(args);
+        if quiet_stdout {
+            command.stdout(Stdio::null());
+        }
+        let status = command.status().map_err(|e| e.to_string())?;
         Ok(status.code().unwrap_or(-1))
     }
 }
@@ -326,6 +328,7 @@ pub struct RuntimeHostHandler {
     tls_roots: Option<x509::CertPool>,
     console_reader: Option<Mutex<Box<dyn BufRead + Send>>>,
     console_writer: Option<Mutex<Box<dyn Write + Send>>>,
+    quiet_stdout: bool,
     last_exit_code: Mutex<Option<i64>>,
 }
 
@@ -347,6 +350,7 @@ impl RuntimeHostHandler {
             tls_roots: None,
             console_reader: None,
             console_writer: None,
+            quiet_stdout: false,
             last_exit_code: Mutex::new(None),
         }
     }
@@ -363,6 +367,7 @@ impl RuntimeHostHandler {
             tls_roots: None,
             console_reader: None,
             console_writer: None,
+            quiet_stdout: false,
             last_exit_code: Mutex::new(None),
         }
     }
@@ -386,6 +391,12 @@ impl RuntimeHostHandler {
     pub fn with_console_writer<W: Write + Send + 'static>(mut self, writer: W) -> Self {
         self.console_writer = Some(Mutex::new(Box::new(writer)));
         self
+    }
+
+    #[must_use]
+    pub(crate) fn without_stdout(mut self) -> Self {
+        self.quiet_stdout = true;
+        self.with_console_writer(std::io::sink())
     }
 
     /// Returns the most recent structured exit code recorded by `Exit.exitWith`, if any.
@@ -763,7 +774,8 @@ impl HostEffectHandler for RuntimeHostHandler {
                     };
                     str_args.push(s.clone());
                 }
-                let code = platform::run_process(cmd, &str_args).map_err(host_err)?;
+                let code =
+                    platform::run_process(cmd, &str_args, self.quiet_stdout).map_err(host_err)?;
                 Ok(Value::Int(BigInt::from_i64(i64::from(code))))
             }
             ("Console", "print", [Value::String(msg)]) => {

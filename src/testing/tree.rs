@@ -3,8 +3,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
 use crate::testing::sandbox::TestRng;
@@ -94,6 +94,108 @@ impl TestContext {
 }
 
 pub(crate) type TestBodyFn = Arc<dyn Fn(&TestContext) -> Result<(), String> + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct TestFailure {
+    pub(crate) message: String,
+    pub(crate) cause: Option<String>,
+    pub(crate) location: Option<Span>,
+    pub(crate) code: Option<DiagnosticCode>,
+    pub(crate) expected: Option<String>,
+    pub(crate) actual: Option<String>,
+    pub(crate) counterexample: Option<String>,
+}
+
+impl From<String> for Box<TestFailure> {
+    fn from(message: String) -> Self {
+        Box::new(TestFailure {
+            message,
+            ..TestFailure::default()
+        })
+    }
+}
+
+pub(crate) type TestResult = Result<(), Box<TestFailure>>;
+type RegisteredBody = Weak<<TestBodyFn as std::ops::Deref>::Target>;
+type PendingFailure = (Arc<AtomicBool>, Box<TestFailure>);
+
+/// Metadata for one CLI run. Weak body identities remain stable through
+/// flattening without retaining the closures that report failures.
+#[derive(Default)]
+pub(crate) struct TestMetadata {
+    registrations: Mutex<BTreeMap<usize, (RegisteredBody, Span)>>,
+    pending: Mutex<BTreeMap<usize, PendingFailure>>,
+    failures: Mutex<BTreeMap<usize, Box<TestFailure>>>,
+}
+
+impl TestMetadata {
+    fn body_key(body: &TestBodyFn) -> usize {
+        Arc::as_ptr(body).cast::<()>() as usize
+    }
+
+    pub(crate) fn register(&self, tree: TestTree, span: Span) -> TestTree {
+        if let TestTree::SingleTest { body, .. } = &tree {
+            self.registrations
+                .lock()
+                .expect("test registrations")
+                .insert(Self::body_key(body), (Arc::downgrade(body), span));
+        }
+        tree
+    }
+
+    pub(crate) fn locations(&self, suite: &FlattenedSuite) -> BTreeMap<usize, Span> {
+        let registrations = self.registrations.lock().expect("test registrations");
+        suite
+            .tests
+            .iter()
+            .filter_map(|test| {
+                let (_, span) = registrations.get(&Self::body_key(&test.body))?;
+                Some((test.tree_index, span.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn single_test(
+        self: &Arc<Self>,
+        name: impl Into<String>,
+        effect_class: TestEffectClass,
+        body: impl Fn(&TestContext) -> TestResult + Send + Sync + 'static,
+    ) -> TestTree {
+        let metadata = Arc::clone(self);
+        TestTree::single_test(name, effect_class, move |ctx| {
+            body(ctx).map_err(|mut failure| {
+                let message = std::mem::take(&mut failure.message);
+                metadata
+                    .pending
+                    .lock()
+                    .expect("pending test failures")
+                    .insert(
+                        Arc::as_ptr(&ctx.cancelled) as usize,
+                        (Arc::clone(&ctx.cancelled), failure),
+                    );
+                message
+            })
+        })
+    }
+
+    pub(crate) fn finish_failure(&self, tree_index: usize, cancelled: &Arc<AtomicBool>) {
+        let pending = self
+            .pending
+            .lock()
+            .expect("pending test failures")
+            .remove(&(Arc::as_ptr(cancelled) as usize));
+        if let Some((_, failure)) = pending {
+            self.failures
+                .lock()
+                .expect("test failures")
+                .insert(tree_index, failure);
+        }
+    }
+
+    pub(crate) fn take_failures(&self) -> BTreeMap<usize, Box<TestFailure>> {
+        std::mem::take(&mut *self.failures.lock().expect("test failures"))
+    }
+}
+
 type ResourceTreeBuilder = Arc<dyn Fn(&Arc<dyn Any + Send + Sync>) -> TestTree + Send + Sync>;
 
 /// Unified intermediate representation across all Emet test paradigms.

@@ -274,6 +274,12 @@ impl RelatedSpan {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(crate) struct TestEvidence {
+    pub(crate) range: Option<ByteRange>,
+    pub(crate) assertion: Option<(String, String)>,
+}
+
 /// A single structured diagnostic item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Diagnostic {
@@ -285,6 +291,7 @@ pub struct Diagnostic {
     related: Vec<RelatedSpan>,
     root_cause: Option<String>,
     derived_from: Option<String>,
+    test_evidence: Option<Box<TestEvidence>>,
 }
 
 impl Diagnostic {
@@ -305,6 +312,7 @@ impl Diagnostic {
             related: Vec::new(),
             root_cause: None,
             derived_from: None,
+            test_evidence: None,
         }
     }
 
@@ -355,6 +363,23 @@ impl Diagnostic {
     pub fn derived_from(mut self, cause_key: impl Into<String>) -> Self {
         self.derived_from = Some(cause_key.into());
         self
+    }
+
+    pub(crate) fn add_test_assertion(&mut self, expected: String, actual: String) {
+        self.test_evidence
+            .get_or_insert_with(Box::default)
+            .assertion = Some((expected, actual));
+    }
+
+    pub(crate) fn add_test_range(&mut self, range: ByteRange) {
+        self.test_evidence
+            .get_or_insert_with(Box::default)
+            .range
+            .get_or_insert(range);
+    }
+
+    pub(crate) fn test_evidence(&self) -> Option<&TestEvidence> {
+        self.test_evidence.as_deref()
     }
 
     /// Returns the diagnostic code.

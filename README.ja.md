@@ -65,6 +65,10 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 失敗を確認するには、ファイルを一時ディレクトリにコピーして期待値を `4` から `5` に変え、コマンドにコピー先のパスを渡す。
 コピー先の値を `4` に戻すと、両方のテストが成功する。
 
+失敗やタイムアウトだけを個別に追うには、`emet test` に `--format ai` を渡す。
+失敗とタイムアウトを一件一行で出力し、最後に集計を一行付ける。
+失敗の詳細を読むには、シード値、並列度、テストの選択をそろえて `--format human` で再実行する。
+
 また、`build`、`test`、`repl`、`lint`、`fmt`、および `lsp` の各サブコマンドは `--profile` および `--profile-json`（`stdout` へ混入させず `stderr` へのみ整形表または単一行 JSON を出力し、無効時はオーバーヘッドなし）を受け付ける。
 これらの経路では、すべての言語意味論を維持したまま、`OnceLock` による型および降下固定テーブル共有とモジュール単位オーバーレイ、フォーマッタ無変更時の検証短絡、重複走査を省いたインプレース `mCore` 最適化、LSP の `semanticTokens/full` キャッシュ、ならびに CEK 評価器の共有不変 `EvalExpr` IR、スライスカーソル継続、`cached_top_env`、`EvalWhereTemplate`、`Rc<str>` キー `SmallScope` フレーム、および `is_local` 静的スコープ判定で高速化している。
 

@@ -2,7 +2,7 @@
 //! weighted LPT ordering, work stealing, `StatusMap`-style deterministic
 //! tree-order reporting, and `test-timings.bin` updates (ADR 0008).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,28 +15,30 @@ use crate::testing::golden::GoldenOptions;
 use crate::testing::sandbox::TestRng;
 use crate::testing::tree::{
     AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter, TestContext,
-    TestTree, flatten_test_tree,
+    TestFailure, TestMetadata, TestTree, flatten_test_tree,
 };
 use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_epoch_secs};
 
 const CODE_CYCLIC_DEP: DiagnosticCode = DiagnosticCode::from_static("E08002");
 
-/// Output format for `emet test` and `emet test timings`.
+/// Output format for `emet test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TestOutputFormat {
     #[default]
     Human,
     Json,
+    Ai,
 }
 
 impl TestOutputFormat {
-    /// Parses `--format human|json`.
+    /// Parses `--format human|json|ai`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "human" => Ok(Self::Human),
             "json" => Ok(Self::Json),
+            "ai" => Ok(Self::Ai),
             other => Err(format!(
-                "invalid `--format` value `{other}` (expected `human` or `json`)"
+                "invalid `--format` value `{other}` (expected `human`, `json` or `ai`)"
             )),
         }
     }
@@ -156,13 +158,100 @@ impl TestReport {
         if self.failed_count() == 0 { 0 } else { 1 }
     }
 
-    /// Renders results in exact `TestTree` definition order (`human` or `json`).
+    /// Renders results in exact `TestTree` definition order.
     #[must_use]
     pub fn render(&self, format: TestOutputFormat) -> String {
         match format {
             TestOutputFormat::Human => self.render_human(),
             TestOutputFormat::Json => self.render_json(),
+            TestOutputFormat::Ai => self.render_ai(&BTreeMap::new(), &BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn render_ai(
+        &self,
+        locations: &BTreeMap<usize, Span>,
+        failures: &BTreeMap<usize, Box<TestFailure>>,
+    ) -> String {
+        let mut out = String::new();
+        let mut fail = 0;
+        let mut timeout = 0;
+        for result in &self.results {
+            match result.outcome {
+                TestOutcomeKind::Fail => fail += 1,
+                TestOutcomeKind::Timeout => timeout += 1,
+                TestOutcomeKind::Pass | TestOutcomeKind::Skipped => continue,
+            }
+            out.push_str("{\"id\":");
+            push_json_str(&mut out, &result.test_id);
+            out.push_str(",\"status\":");
+            push_json_str(&mut out, result.outcome.as_str());
+
+            let evidence = failures
+                .get(&result.tree_index)
+                .filter(|_| result.outcome == TestOutcomeKind::Fail);
+            if let Some(at) = evidence
+                .and_then(|f| f.location.as_ref())
+                .or_else(|| locations.get(&result.tree_index))
+            {
+                out.push_str(",\"at\":[");
+                push_json_str(&mut out, &at.file);
+                let _ = write!(out, ",{},{}]", at.line, at.column);
+            }
+            if let Some(code) = evidence.and_then(|f| f.code) {
+                out.push_str(",\"code\":");
+                push_json_str(&mut out, code.as_str());
+            }
+            let mut cut = Vec::new();
+            let expected = evidence.and_then(|f| f.expected.as_deref());
+            let actual = evidence.and_then(|f| f.actual.as_deref());
+            let counterexample = evidence.and_then(|f| f.counterexample.as_deref());
+            let message = if result.outcome == TestOutcomeKind::Fail
+                && expected.is_none()
+                && actual.is_none()
+            {
+                evidence
+                    .and_then(|f| f.cause.as_deref())
+                    .or(result.message.as_deref())
+            } else {
+                None
+            };
+            for (key, value) in [
+                ("expected", expected),
+                ("actual", actual),
+                ("counterexample", counterexample),
+                ("message", message),
+            ] {
+                if let Some(value) = value {
+                    let end = value.floor_char_boundary(256.min(value.len()));
+                    if end < value.len() {
+                        cut.push(key);
+                    }
+                    let _ = write!(out, ",\"{key}\":");
+                    push_json_str(&mut out, &value[..end]);
+                }
+            }
+            if !cut.is_empty() {
+                out.push_str(",\"cut\":[");
+                for (index, key) in cut.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push_json_str(&mut out, key);
+                }
+                out.push(']');
+            }
+            out.push_str("}\n");
+        }
+        let _ = writeln!(
+            out,
+            "{{\"v\":1,\"seed\":\"{}\",\"jobs\":{},\"pass\":{},\"fail\":{fail},\"timeout\":{timeout},\"skip\":{}}}",
+            self.seed,
+            self.jobs,
+            self.passed_count(),
+            self.skipped_count(),
+        );
+        out
     }
 
     #[must_use]
@@ -235,6 +324,14 @@ impl TestReport {
 /// reporting, LPT scheduling, work-stealing, DAG dependency checks, and full execution
 /// across multiple independent failures (ADR 0008 I2, I3, I4, A1, A3).
 pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport, DiagnosticBag> {
+    run_test_tree_with_metadata(tree, config, None).map(|(report, _)| report)
+}
+
+pub(crate) fn run_test_tree_with_metadata(
+    tree: &TestTree,
+    config: &TestConfig,
+    metadata: Option<&TestMetadata>,
+) -> Result<(TestReport, BTreeMap<usize, Span>), DiagnosticBag> {
     if config.jobs == 0 {
         return Err(DiagnosticBag::new().with(Diagnostic::error(
             DiagnosticCode::from_static("E08006"),
@@ -263,11 +360,14 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
                 message: None,
             })
             .collect();
-        return Ok(TestReport {
-            seed: config.seed,
-            jobs: config.jobs,
-            results,
-        });
+        return Ok((
+            TestReport {
+                seed: config.seed,
+                jobs: config.jobs,
+                results,
+            },
+            BTreeMap::new(),
+        ));
     }
 
     let dag = build_dag(&suite.tests)?;
@@ -277,7 +377,7 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
         .map(|t| timings.estimate_duration_us(&t.test_id))
         .collect();
 
-    let results = execute_dag(&suite, &dag, &estimates, config);
+    let results = execute_dag(&suite, &dag, &estimates, config, metadata);
 
     if !config.no_history && !config.timings_read_only {
         let mut updated = timings;
@@ -296,11 +396,15 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
             .map_err(|d| DiagnosticBag::new().with(*d))?;
     }
 
-    Ok(TestReport {
-        seed: config.seed,
-        jobs: config.jobs,
-        results,
-    })
+    let locations = metadata.map_or_else(BTreeMap::new, |data| data.locations(&suite));
+    Ok((
+        TestReport {
+            seed: config.seed,
+            jobs: config.jobs,
+            results,
+        },
+        locations,
+    ))
 }
 
 struct DagInfo {
@@ -389,6 +493,7 @@ fn execute_dag(
     dag: &DagInfo,
     estimates: &[u64],
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
 ) -> Vec<TestCaseResult> {
     let n = suite.tests.len();
     if n == 0 {
@@ -441,7 +546,15 @@ fn execute_dag(
             let shared_ref = Arc::clone(&shared);
             let worker_id = next_worker.fetch_add(1, Ordering::SeqCst);
             scope.spawn(move || {
-                worker_loop(worker_id, suite, dag, estimates, config, &shared_ref);
+                worker_loop(
+                    worker_id,
+                    suite,
+                    dag,
+                    estimates,
+                    config,
+                    metadata,
+                    &shared_ref,
+                );
             });
         }
     });
@@ -470,6 +583,7 @@ fn worker_loop(
     dag: &DagInfo,
     estimates: &[u64],
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
     shared: &Arc<(Mutex<SchedulerState>, Condvar)>,
 ) {
     let (lock, cvar) = &**shared;
@@ -509,7 +623,7 @@ fn worker_loop(
                 message: Some(reason),
             }
         } else {
-            run_single_test(idx, test, estimates[idx], config)
+            run_single_test(idx, test, estimates[idx], config, metadata)
         };
 
         // Release any `WithResource` scopes whose last test just finished.
@@ -572,6 +686,7 @@ fn run_single_test(
     test: &FlattenedTest,
     estimated_us: u64,
     config: &TestConfig,
+    metadata: Option<&TestMetadata>,
 ) -> TestCaseResult {
     let rng = TestRng::for_test(config.seed, &test.test_id);
     let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
@@ -591,8 +706,17 @@ fn run_single_test(
             let dur = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             (res, dur, false)
         }
-        Some(timeout_ms) => run_with_timeout(idx, &test.body, ctx, cancelled, timeout_ms),
+        Some(timeout_ms) => {
+            run_with_timeout(idx, &test.body, ctx, Arc::clone(&cancelled), timeout_ms)
+        }
     };
+
+    if outcome_res.is_err()
+        && !timed_out
+        && let Some(metadata) = metadata
+    {
+        metadata.finish_failure(idx, &cancelled);
+    }
 
     match outcome_res {
         Ok(()) if !timed_out => TestCaseResult {

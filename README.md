@@ -65,6 +65,9 @@ From the repository root, run the [unit test example](examples/tests/Double.emet
 To see a failed assertion, copy the file to a temporary directory, change the expected result from `4` to `5`, and run the command with the copy's path.
 Restore `4` in the copy to make both assertions pass again.
 
+Pass `--format ai` to `emet test` for a JSON Lines report with one line per failure or timeout and a final summary.
+To read the full failure details, rerun the same command with `--format human` and the same seed, worker count, and test selection.
+
 The `build`, `test`, `repl`, `lint`, `fmt`, and `lsp` subcommands also accept `--profile` and `--profile-json` (emitting human-readable tables or single-line JSON solely to `stderr` without affecting `stdout`, with zero timing overhead when disabled).
 Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tables with per-module overlays, short-circuits unchanged formatter verification, optimizes `mCore` in place without redundant subtree scans, caches LSP `semanticTokens/full` arrays, and evaluates a shared immutable `EvalExpr` IR with slice cursors, `cached_top_env`, `EvalWhereTemplate`, `Rc<str>` `SmallScope` frames, and `is_local` lexical resolution in the CEK evaluator while preserving all language semantics.
 

@@ -384,7 +384,7 @@ impl<A: Clone + Send + Sync + 'static, B: Clone + Send + Sync + 'static> Gen<(A,
 
 /// Outcome of running a property test via [`check_prop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PropOutcome<T> {
+pub enum PropOutcome<T, E = String> {
     Passed {
         tests_run: usize,
     },
@@ -393,7 +393,7 @@ pub enum PropOutcome<T> {
         shrink_steps: usize,
         initial_value: T,
         shrunk_value: T,
-        failure_message: String,
+        failure_message: E,
     },
 }
 
@@ -403,6 +403,19 @@ pub fn check_prop<T, F>(tests: usize, seed: u64, generator: &Gen<T>, prop: F) ->
 where
     T: Clone + Send + Sync + 'static,
     F: Fn(&T) -> Result<(), String>,
+{
+    check_prop_with_failure(tests, seed, generator, prop)
+}
+
+pub(crate) fn check_prop_with_failure<T, E, F>(
+    tests: usize,
+    seed: u64,
+    generator: &Gen<T>,
+    prop: F,
+) -> PropOutcome<T, E>
+where
+    T: Clone + Send + Sync + 'static,
+    F: Fn(&T) -> Result<(), E>,
 {
     let total = tests.max(1);
     for idx in 0..total {
@@ -424,10 +437,10 @@ where
     PropOutcome::Passed { tests_run: total }
 }
 
-fn shrink_rose<T, F>(mut cur: Rose<T>, mut cur_msg: String, prop: &F) -> (T, usize, String)
+fn shrink_rose<T, E, F>(mut cur: Rose<T>, mut cur_msg: E, prop: &F) -> (T, usize, E)
 where
     T: Clone + Send + Sync + 'static,
-    F: Fn(&T) -> Result<(), String>,
+    F: Fn(&T) -> Result<(), E>,
 {
     let mut steps = 0usize;
     while steps < 256 {
