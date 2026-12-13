@@ -467,30 +467,6 @@ fn adr0053_i2_i3_job_inputs() {
         assert!(musl.contains(preserved), "musl lost `{preserved}`");
     }
 
-    let fuzz = workflow_job(&ci_yml, "fuzz");
-    for target in [
-        "syntax_fmt",
-        "manifest_toml",
-        "cbor_decode",
-        "json_decode",
-        "peg_payload",
-        "mcor_decode",
-        "lsp_protocol",
-        "embed_cabi",
-        "dns_decode",
-        "x509_der_pem",
-        "tls_record",
-        "crypto_and_os",
-    ] {
-        assert!(fuzz.contains(&format!("          - {target}")));
-    }
-    assert_eq!(
-        fuzz.lines()
-            .filter(|line| line.starts_with("          - "))
-            .count(),
-        12
-    );
-    assert!(fuzz.contains("sh fuzz/run.sh ${{ matrix.target }} 30"));
     assert_all_uses_pinned_to_40_hex(&ci_yml, "ci.yml");
 }
 
@@ -512,7 +488,6 @@ fn adr0053_i4_docs_only() {
         "rust-wasi-regressions",
         "rust-lsp-budget",
         "rust-musl",
-        "fuzz",
     ] {
         let job = workflow_job(&ci_yml, name);
         assert!(

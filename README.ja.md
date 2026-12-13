@@ -99,15 +99,17 @@ git config core.hooksPath .githooks
 - `.githooks/commit-msg` は、`README.md` を変えたコミットが同じコミット内で `README.ja.md` も更新しているかを確かめる。翻訳に影響しない変更では、コミットメッセージの最後の段落に `Translation-Unchanged: <理由>` を書く。
 
 ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
-静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドを検証し、12 のファジングターゲットをスモークテストする。各ファジングジョブではビルドとスモーク実行の時間を別々に記録する（[CI ワークフロー](.github/workflows/ci.yml)）。
+静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 
 Docs ワークフローは文書と ADR を検査する。
 Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4 の証明と TLC のモデルを検査する。
-定期ファジングは隔離された `fuzz/` ワークスペースで各ターゲットを週 2 回、600 秒ずつ実行する（[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)、[定期ファジングワークフロー](.github/workflows/fuzz-scheduled.yml)）。
+定期ファジングは毎日 03:23 JST に隔離された `fuzz/` ワークスペースの全 12 ターゲットをビルドして実行する。
+各ターゲットを 600 秒ずつ実行し、ビルドと実行の時間を別々のステップで記録する。
+メンテナーは対象の ref を選んで手動でも実行できる（[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)、[定期ファジングワークフロー](.github/workflows/fuzz-scheduled.yml)）。
 
-変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルド、ファズスモーク実行、およびテストを省略する構成としている。
+変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する。
 
 全テストスイートは次のコマンドで実行できる。
 
