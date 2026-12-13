@@ -1,6 +1,6 @@
 # ADR 0055: PR CI の fuzz ビルドを計測し runner 内で共有する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
