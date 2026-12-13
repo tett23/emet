@@ -1,6 +1,6 @@
 # ADR 0061: 内蔵 mimoid を上流の bc9577a に更新する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
