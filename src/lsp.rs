@@ -2589,9 +2589,15 @@ fn compute_completions(
                 .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':')))
                 .next()
                 .unwrap_or(lhs_word);
-            for sig in module_exports(module.strip_prefix("std::").unwrap_or(module)) {
-                if sig.name.starts_with(partial) {
-                    push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+            let module = normalize_module_name(module.strip_prefix("std::").unwrap_or(module));
+            if matches!(
+                module,
+                "ByteString" | "ByteString.Char8" | "Text" | "Text.Encoding"
+            ) {
+                for sig in module_exports(module) {
+                    if sig.name.starts_with(partial) {
+                        push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+                    }
                 }
             }
             for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
