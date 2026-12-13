@@ -1,6 +1,6 @@
 # ADR 0018: `peg-hs` rc8 の CBOR 形式 CST と AST の復号および外部パーサ連携
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0026-peg-hs-rc10-libpeghs-integration.md"],"kind":"supplement","note":"peg-hs rc10 の libpeghs C ABI 統合およびインプロセス解析経路を追加"},{"part":"外部 peg-hs CLI の標準出力の受信と CBOR 復号","by":["docs/adr/0056-read-peg-cbor-as-stream.md"],"kind":"replace"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0026-peg-hs-rc10-libpeghs-integration.md"],"kind":"supplement","note":"peg-hs rc10 の libpeghs C ABI 統合およびインプロセス解析経路を追加"},{"part":"外部 peg-hs CLI の標準出力の受信と CBOR 復号","by":["docs/adr/0056-read-peg-cbor-as-stream.md"],"kind":"replace"},{"part":"不変条件","by":["docs/adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md"],"kind":"replace","note":"I2 のうち peg-hs の構文解析の結果を深さ 257 以上で拒否する部分を置き換える"}]
 
 ## 文脈
 
