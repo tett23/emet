@@ -28,6 +28,24 @@ jobs:
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: ./scripts/ci/classify-changes.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
+  rust-lint:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: rustc --version && cargo fmt --version && cargo clippy --version
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
   rust-test:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
@@ -41,19 +59,66 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-rust-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
-            ${{ runner.os }}-rust-test-
-      - run: rustc --version && cargo fmt --version && cargo clippy --version
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo test --locked --lib --bins --examples --benches
+
+  rust-integration:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}
+
+  rust-wasi-tests:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Install wasm32-wasip1 target
         run: rustup target add wasm32-wasip1
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: sh scripts/ci/native-test-targets.sh run wasi
+
+  rust-lsp-budget:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      EMET_BIN: ${{ github.workspace }}/target/release/emet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: Build release emet binary for LSP budget verification
         run: cargo build --release --locked --bin emet
-      - run: cargo test --locked --all-targets
+      - run: sh scripts/ci/native-test-targets.sh run lsp
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tett23/dotfiles
@@ -61,8 +126,6 @@ jobs:
           path: .budget-tools
           persist-credentials: false
       - name: Validate docs/budgets.md and measurement scripts
-        env:
-          EMET_BIN: ${{ github.workspace }}/target/release/emet
         run: sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check
 
   rust-musl:

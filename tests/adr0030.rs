@@ -318,37 +318,161 @@ greet x = \"😀\" ++ show x
     );
 }
 
-#[test]
-fn adr0030_i3_ci_workflow_parallel_cached_and_preserves_all_checks() {
-    let root = repo_root();
-    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+fn workflow_job(workflow: &str, job: &str) -> String {
+    let marker = format!("\n  {job}:\n");
+    let (_, steps) = workflow
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("missing workflow job `{job}`"));
+    steps
+        .lines()
+        .take_while(|line| !line.starts_with("  ") || line.starts_with("   "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
-    for required_job in ["classify:", "rust-test:", "rust-musl:", "fuzz:"] {
-        assert!(
-            ci_yml.contains(required_job),
-            "ci.yml must contain job `{required_job}`"
+#[test]
+fn adr0053_i1_test_target_partition() {
+    let root = repo_root();
+    let fixtures = Command::new("sh")
+        .arg("scripts/ci/test-native-test-targets.sh")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(fixtures.status.success(), "{fixtures:?}");
+
+    let metadata = Command::new("cargo")
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success(), "{metadata:?}");
+    let json = parse_json(&String::from_utf8(metadata.stdout).unwrap()).unwrap();
+    let manifest = format!(
+        "{}/Cargo.toml",
+        json.get("workspace_root").unwrap().as_str().unwrap()
+    );
+    let package = json
+        .get("packages")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pkg| pkg.get("manifest_path").and_then(JsonValue::as_str) == Some(&manifest))
+        .unwrap();
+    let mut expected: Vec<&str> = package
+        .get("targets")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|target| {
+            target
+                .get("kind")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|kind| kind.as_str() == Some("test"))
+        })
+        .map(|target| target.get("name").unwrap().as_str().unwrap())
+        .collect();
+    expected.sort_unstable();
+
+    let mut actual = Vec::new();
+    for shard in ["0", "1", "wasi", "lsp"] {
+        let output = Command::new("sh")
+            .args(["scripts/ci/native-test-targets.sh", "list", shard])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "shard {shard}: {output:?}");
+        actual.extend(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned),
         );
     }
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "every Cargo integration test must be selected exactly once"
+    );
+}
+
+#[test]
+fn adr0053_i2_i3_job_inputs() {
+    let root = repo_root();
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    for name in [
+        "rust-lint",
+        "rust-test",
+        "rust-integration",
+        "rust-wasi-tests",
+        "rust-lsp-budget",
+    ] {
+        let job = workflow_job(&ci_yml, name);
+        assert!(
+            job.lines().any(|line| line == "    needs: classify"),
+            "{name}"
+        );
+        assert!(job.contains("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"));
+        assert!(job.contains(
+            "path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n          key:"
+        ));
+        assert!(job.contains("runner.os") && job.contains("runner.arch"));
+        assert!(job.contains("hashFiles('rust-toolchain.toml', 'Cargo.lock')"));
+    }
+
+    let lint = workflow_job(&ci_yml, "rust-lint");
+    assert!(lint.contains("rustc --version && cargo fmt --version && cargo clippy --version"));
+    assert!(lint.contains("cargo fmt --check"));
+    assert!(lint.contains("cargo clippy --all-targets --locked -- -D warnings"));
     assert!(
-        !ci_yml.contains("\n  rust:\n"),
-        "ci.yml must split monolithic `rust:` job into `rust-test:` and `rust-musl:`"
+        workflow_job(&ci_yml, "rust-test")
+            .contains("cargo test --locked --lib --bins --examples --benches")
     );
 
-    let cache_action = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
-    assert!(
-        ci_yml.matches(cache_action).count() >= 3,
-        "ci.yml must use SHA-pinned actions/cache in rust-test, rust-musl, and fuzz"
-    );
+    let integration = workflow_job(&ci_yml, "rust-integration");
+    assert!(integration.contains("shard: [0, 1]"));
+    assert!(integration.contains("sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}"));
+    let wasi = workflow_job(&ci_yml, "rust-wasi-tests");
+    assert!(wasi.contains("rustup target add wasm32-wasip1"));
+    assert!(wasi.contains("sh scripts/ci/native-test-targets.sh run wasi"));
+    assert!(!wasi.contains("CARGO_TARGET_DIR"));
 
+    let lsp = workflow_job(&ci_yml, "rust-lsp-budget");
+    assert!(
+        lsp.contains("\n    env:\n      EMET_BIN: ${{ github.workspace }}/target/release/emet")
+    );
+    let build = lsp
+        .find("cargo build --release --locked --bin emet")
+        .unwrap();
+    let test = lsp
+        .find("sh scripts/ci/native-test-targets.sh run lsp")
+        .unwrap();
+    let validation = lsp
+        .find("sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check")
+        .unwrap();
+    assert!(build < test && test < validation);
+    assert!(lsp.contains("ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea"));
+
+    let musl = workflow_job(&ci_yml, "rust-musl");
     for preserved in [
-        "cargo fmt --check",
-        "cargo clippy --all-targets --locked -- -D warnings",
-        "cargo test --locked --all-targets",
         "x86_64-unknown-linux-musl",
         "+crt-static",
         "for lib in libc libssl libcrypto libresolv",
         "--test adr0007 --test adr0010",
-        "validate-budgets.sh",
+        "rustup target add wasm32-wasip1",
+        "cargo clippy --target wasm32-wasip1 --lib --locked -- -D warnings",
+        "test -f target/wasm32-wasip1/debug/libemet.a",
+        "ar -t target/wasm32-wasip1/debug/libemet.a",
+    ] {
+        assert!(musl.contains(preserved), "musl lost `{preserved}`");
+    }
+
+    let fuzz = workflow_job(&ci_yml, "fuzz");
+    for target in [
         "syntax_fmt",
         "manifest_toml",
         "cbor_decode",
@@ -361,15 +485,85 @@ fn adr0030_i3_ci_workflow_parallel_cached_and_preserves_all_checks() {
         "x509_der_pem",
         "tls_record",
         "crypto_and_os",
-        "sh fuzz/run.sh ${{ matrix.target }} 30",
     ] {
+        assert!(fuzz.contains(&format!("          - {target}")));
+    }
+    assert_eq!(
+        fuzz.lines()
+            .filter(|line| line.starts_with("          - "))
+            .count(),
+        12
+    );
+    assert!(fuzz.contains("sh fuzz/run.sh ${{ matrix.target }} 30"));
+    assert_all_uses_pinned_to_40_hex(&ci_yml, "ci.yml");
+}
+
+#[test]
+fn adr0053_i4_docs_only() {
+    let root = repo_root();
+    let fixtures = Command::new("sh")
+        .arg("scripts/ci/test-classify-changes.sh")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(fixtures.status.success(), "{fixtures:?}");
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    for name in [
+        "rust-lint",
+        "rust-test",
+        "rust-integration",
+        "rust-wasi-tests",
+        "rust-lsp-budget",
+        "rust-musl",
+        "fuzz",
+    ] {
+        let job = workflow_job(&ci_yml, name);
         assert!(
-            ci_yml.contains(preserved),
-            "ci.yml must preserve `{preserved}`"
+            job.contains("    needs: classify\n    if: needs.classify.outputs.docs_only != 'true'"),
+            "{name}"
         );
     }
+    let docs = fs::read_to_string(root.join(".github/workflows/docs.yml")).unwrap();
+    for (name, check) in [
+        ("adr", "tett23/adr-guard@"),
+        ("docs", "scripts/ci/check-docs-links.sh"),
+    ] {
+        let job = workflow_job(&docs, name);
+        assert!(job.contains(check));
+        assert!(!job.contains("docs_only"));
+    }
+}
 
-    assert_all_uses_pinned_to_40_hex(&ci_yml, "ci.yml");
+#[test]
+fn adr0053_i5_latency() {
+    let root = repo_root();
+    let tmp = TempDir::new("split-ci-latency");
+    let fixture = tmp.path.join("attempts.json");
+    fs::write(&fixture, r#"
+      [{"id":53, "created_at":"2026-12-13T00:00:00Z", "conclusion":"success", "jobs":[
+        {"name":"classify", "conclusion":"success", "started_at":"2026-12-13T00:00:00Z", "completed_at":"2026-12-13T00:00:05Z"},
+        {"name":"rust-test", "conclusion":"success", "started_at":"2026-12-13T00:00:08Z", "completed_at":"2026-12-13T00:00:48Z"},
+        {"name":"rust-integration (0)", "conclusion":"success", "started_at":"2026-12-13T00:00:14Z", "completed_at":"2026-12-13T00:02:14Z"},
+        {"name":"rust-wasi-tests", "conclusion":"success", "started_at":"2026-12-13T00:01:00Z", "completed_at":"2026-12-13T00:04:40Z"},
+        {"name":"fuzz (syntax_fmt)", "conclusion":"skipped", "started_at":null, "completed_at":null}
+      ]}]
+    "#).unwrap();
+    let out = Command::new("sh")
+        .args(["scripts/ci/ci-latency.sh", "records"])
+        .arg(fixture)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json = parse_json(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    let run = &json.get("runs").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        run.get("job").and_then(JsonValue::as_str),
+        Some("rust-wasi-tests")
+    );
+    assert_eq!(run.get("execution").and_then(JsonValue::as_u64), Some(220));
+    assert_eq!(run.get("elapsed").and_then(JsonValue::as_u64), Some(225));
+    assert_eq!(json.get("p95").and_then(JsonValue::as_u64), Some(225));
 }
 
 #[test]
@@ -711,7 +905,10 @@ fn adr0030_a3_docs_budgets_specs_readme_and_roadmap_synced() {
         "docs/roadmap.md must not retain unimplemented marker for completed ADR 0030"
     );
     assert!(
-        adr0030.contains("Status: accepted") || adr0030.contains("Status: accepted-pending"),
+        adr0030.lines().any(|line| {
+            line == "Status: accepted"
+                || line == r#"Status: superseded [{"part":"PR CI のキャッシュと並列分割による非破壊高速化","by":["docs/adr/0053-split-pr-ci-rust-jobs.md"]}]"#
+        }),
         "ADR 0030 status must be valid"
     );
     let _ = parse_json;
