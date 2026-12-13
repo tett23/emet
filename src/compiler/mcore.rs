@@ -2692,6 +2692,10 @@ fn class_method_target(
     let target = match name.as_str() {
         "Alternative.guard" => crate::stdlib::alternative_guard_target(sites.get("Alternative")?)
             .map(|target| (target, 1)),
+        "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
+        "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int" | "Rat")) => {
+            Some(("__typeclass_show_number", 1))
+        }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {
             Some(("__typeclass_lift_a2_identity", 3))
         }

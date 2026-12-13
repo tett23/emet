@@ -2,6 +2,12 @@ use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, LowerCtx, PrimOp, 
 
 impl LowerCtx {
     pub(super) fn ensure_typeclass_builtin(&mut self, name: &str) {
+        if name == "__typeclass_arr_function" {
+            if self.generated_typeclass_funcs.insert(name.to_owned()) {
+                self.typeclass_function(name, &["function"], var("function"));
+            }
+            return;
+        }
         if matches!(name, "__typeclass_guard_maybe" | "__typeclass_guard_list") {
             if self.generated_typeclass_funcs.insert(name.to_owned()) {
                 self.lower_guard(name);

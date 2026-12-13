@@ -2217,19 +2217,26 @@ fn lower_fun_eqs(
     Rc::from(lowered)
 }
 
-fn guard_target(
+fn typed_standard_target(
     expr: &Expr,
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
-    instance: &str,
+    classes: &BTreeMap<String, &'static str>,
 ) -> Option<&'static str> {
-    let is_guard = match expr {
-        Expr::Var(name) if !locals.contains(name) => matches!(
-            ctx.resolve_global_target(name),
-            EvalGlobalTarget::Builtin { canonical, .. } if canonical.as_ref() == "Alternative.guard"
-        ),
-        Expr::Qualified(segments) => crate::stdlib::lookup_qualified_segs(segments)
-            .is_some_and(|spec| spec.canonical == "Alternative.guard"),
+    let specialize = |canonical: &str| match canonical {
+        "Alternative.guard" => crate::stdlib::alternative_guard_target(classes.get("Alternative")?),
+        "Arrow.arr" => crate::stdlib::arrow_arr_target(classes),
+        _ => None,
+    };
+    let canonical = match expr {
+        Expr::Var(name) if !locals.contains(name) => {
+            let EvalGlobalTarget::Builtin { canonical, .. } = ctx.resolve_global_target(name)
+            else {
+                return None;
+            };
+            return specialize(&canonical);
+        }
+        Expr::Qualified(segments) => crate::stdlib::lookup_qualified_segs(segments)?.canonical,
         Expr::FieldAccess { target, field } => {
             let (root, rest) = extract_field_chain(&target.node, field)?;
             if locals.contains(root) || ctx.fn_indices.contains_key(root) {
@@ -2239,24 +2246,16 @@ fn guard_target(
                 .chain(rest)
                 .map(str::to_owned)
                 .collect();
-            crate::stdlib::lookup_qualified_segs(&segments)
-                .is_some_and(|spec| spec.canonical == "Alternative.guard")
+            crate::stdlib::lookup_qualified_segs(&segments)?.canonical
         }
-        _ => false,
+        _ => return None,
     };
-    if is_guard {
-        crate::stdlib::alternative_guard_target(instance)
-    } else {
-        None
-    }
+    specialize(canonical)
 }
 
 fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
-    if let Some(instance) = ctx
-        .class_sites
-        .and_then(|sites| sites.get(&expr.span))
-        .and_then(|classes| classes.get("Alternative"))
-        && let Some(canonical) = guard_target(&expr.node, locals, ctx, instance)
+    if let Some(classes) = ctx.class_sites.and_then(|sites| sites.get(&expr.span))
+        && let Some(canonical) = typed_standard_target(&expr.node, locals, ctx, classes)
     {
         return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
             canonical: Rc::from(canonical),

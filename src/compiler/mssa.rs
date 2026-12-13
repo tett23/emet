@@ -962,6 +962,11 @@ enum VmIntrinsic {
     MapReaderChoice { left: bool },
     ReaderPure,
     ArrowSplit,
+    ArrowFanin,
+    FaninApply,
+    ArrKleisli(&'static str),
+    ArrApply,
+    ShowNumber,
     SplitApply { kleisli: bool },
     SplitReader,
 }
@@ -969,17 +974,24 @@ enum VmIntrinsic {
 impl VmIntrinsic {
     fn arity(self) -> usize {
         match self {
-            Self::Mfix | Self::ArrowLoop | Self::ArrowChoice { .. } => 1,
+            Self::Mfix
+            | Self::ArrowLoop
+            | Self::ArrowChoice { .. }
+            | Self::ArrKleisli(_)
+            | Self::ShowNumber => 1,
             Self::MfixReader
             | Self::PureFeedback
             | Self::KleisliFeedback
             | Self::ChoiceApply { kleisli: false, .. }
             | Self::MapReaderChoice { .. }
             | Self::ReaderPure
-            | Self::ArrowSplit => 2,
+            | Self::ArrowSplit
+            | Self::ArrowFanin => 2,
             Self::ReaderFeedback
             | Self::ChoiceApply { kleisli: true, .. }
-            | Self::SplitApply { .. } => 3,
+            | Self::SplitApply { .. }
+            | Self::FaninApply
+            | Self::ArrApply => 3,
             Self::SplitReader => 4,
         }
     }
@@ -1017,7 +1029,11 @@ impl VmIntrinsic {
             "__typeclass_split_pure" => Self::SplitApply { kleisli: false },
             "__typeclass_split_kleisli" => Self::SplitApply { kleisli: true },
             "__typeclass_split_reader" => Self::SplitReader,
-            _ => return None,
+            "ArrowChoice.fanin" => Self::ArrowFanin,
+            "__typeclass_fanin_apply" => Self::FaninApply,
+            "__typeclass_arr_apply" => Self::ArrApply,
+            "__typeclass_show_number" => Self::ShowNumber,
+            _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
         })
     }
 }
@@ -1334,6 +1350,13 @@ impl<'a> Vm<'a> {
     ) -> Result<VmVal, Box<Diagnostic>> {
         self.step()?;
         match (intrinsic, args.as_slice()) {
+            (
+                VmIntrinsic::ShowNumber,
+                [number @ (VmVal::Nat(_) | VmVal::Int(_) | VmVal::Rat(_))],
+            ) => {
+                let value = vm_to_value(number.clone());
+                Ok(VmVal::String(crate::eval::show_value(&value)))
+            }
             (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
             (VmIntrinsic::MfixReader, [function, environment]) => {
                 let (cell, feedback) = busy_feedback();

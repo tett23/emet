@@ -429,6 +429,43 @@ main = Applicative.guard False
 "#,
         ),
         (
+            "Pure and Kleisli arr",
+            r#"
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Int, Maybe Int)
+main = (Arrow.arr inc number, Arrow.runKleisli (Arrow.arr inc) number)
+"#,
+        ),
+        (
+            "Pure and Kleisli fanin",
+            r#"
+import std::Arrow
+other :: String -> String
+other _ = "ok"
+liftLeft :: Int -> Maybe String
+liftLeft n = Just (show n)
+liftRight :: String -> Maybe String
+liftRight _ = Nothing
+number :: Int
+number = (-1) + 4
+left :: Either Int String
+left = Left number
+right :: Either Int String
+right = Right "x"
+pub main :: (String, String, Maybe String, Maybe String)
+main = (
+  Arrow.fanin show other left,
+  Arrow.fanin show other right,
+  Arrow.runKleisli (Arrow.fanin (Kleisli liftLeft) (Kleisli liftRight)) left,
+  Arrow.runKleisli (Arrow.fanin (Kleisli liftLeft) (Kleisli liftRight)) right
+)
+"#,
+        ),
+        (
             "Pure splitA",
             r#"
 import std::Control::Arrow

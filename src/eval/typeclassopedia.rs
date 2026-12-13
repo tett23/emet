@@ -354,6 +354,10 @@ impl Machine<'_> {
             ("Semigroupoid.comp", [outer, inner]) => self.compose_arrows(outer, inner, tail),
             ("Category.cid", []) => return_value(self.category_identity(), tail),
             ("Arrow.arr", [fun]) => return_value(self.arr(fun.clone()), tail),
+            ("__typeclass_arr_function", [fun]) => return_value(fun.clone(), tail),
+            (name, [fun]) if let Some(monad) = crate::stdlib::arrow_arr_monad(name) => {
+                return_value(Self::arr_kleisli(fun.clone(), monad.to_owned()), tail)
+            }
             ("Arrow.firstA", [_]) => return_value(arrow_closure("__typeclass.first", args), tail),
             ("Arrow.secondA", [_]) => return_value(arrow_closure("__typeclass.second", args), tail),
             ("Arrow.splitA", [_, _]) => {
@@ -753,18 +757,22 @@ impl Machine<'_> {
 
     fn arr(&self, function: RuntimeVal) -> RuntimeVal {
         if let Some(monad) = self.kleisli_monad_hint() {
-            wrapper(
-                "Kleisli",
-                "Kleisli",
-                closure(
-                    "__typeclass.arr",
-                    vec![RuntimeVal::String(monad), function],
-                    1,
-                ),
-            )
+            Self::arr_kleisli(function, monad)
         } else {
             function
         }
+    }
+
+    fn arr_kleisli(function: RuntimeVal, monad: String) -> RuntimeVal {
+        wrapper(
+            "Kleisli",
+            "Kleisli",
+            closure(
+                "__typeclass.arr",
+                vec![RuntimeVal::String(monad), function],
+                1,
+            ),
+        )
     }
 
     fn arrow_apply(&self) -> RuntimeVal {

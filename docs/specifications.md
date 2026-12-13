@@ -227,7 +227,9 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
   たとえば `std::Arrow` と `std::Control::Arrow` は同じモジュールを参照する。
   `Identity` と `Kleisli` などのラッパ型、および新しいメソッドは対応するモジュールから公開する。
   `Alternative.guard` は結果型に応じて `Maybe Unit` または `List Unit` を返す。
+  `Arrow.arr` は通常の関数をアローとして扱い、`Kleisli` を返す場合は関数の結果を対象モナドに持ち上げる。
   `Arrow.splitA` は入力ペアの要素ごとに左から順に関数を適用し、`Kleisli` ではモナドの順序と短絡に従う。
+  `Arrow.fanin` は `Either` のコンストラクタに対応する側のアローだけを適用する。
   `Identity` の `liftA2` は二つの値を取り出して関数に渡し、結果を `Identity` で包む。
   `Prelude` の無修飾公開集合は 124 関数である。
 - **packed バイト列とテキスト**。バイト列の型 `Bytes` と `ByteString`、UTF-8 テキストの型 `Text`、文字列リテラルの型 `String` はそれぞれ独立して扱う（[ADR 0045](adr/0045-bytestring-and-text-types.md)）。

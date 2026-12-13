@@ -6234,6 +6234,7 @@ impl<'a> TypeEngine<'a> {
                         | "Ord"
                         | "Alternative"
                         | "Applicative"
+                        | "Arrow"
                 )
                 && let [ty] = c.args.as_slice()
                 && let Some(name) = head_con_name(ty)
@@ -6241,15 +6242,28 @@ impl<'a> TypeEngine<'a> {
                     ("Alternative", "Maybe") => Some("Maybe"),
                     ("Alternative", "List") => Some("List"),
                     ("Applicative", "Identity") => Some("Identity"),
+                    ("Show", "Nat") => Some("Nat"),
+                    ("Show", "Int") => Some("Int"),
+                    ("Show", "Rat") => Some("Rat"),
+                    ("Arrow", "__Fun") => Some("__Fun"),
+                    ("Arrow", "Kleisli") => Some("Kleisli"),
                     (_, "ByteString") => Some("ByteString"),
                     (_, "Text") => Some("Text"),
                     _ => None,
                 }
             {
-                self.resolved_class_sites
-                    .entry(ob.span)
-                    .or_default()
-                    .insert(c.class_name.clone(), concrete);
+                let site = self.resolved_class_sites.entry(ob.span).or_default();
+                site.insert(c.class_name.clone(), concrete);
+                if c.class_name == "Arrow"
+                    && concrete == "Kleisli"
+                    && let Ty::App(_, monad) = ty.strip_refined()
+                    && let Some(monad) = head_con_name(monad)
+                    && let Some((_, monad)) = crate::stdlib::ARROW_ARR_KLEISLI_TARGETS
+                        .iter()
+                        .find(|(_, concrete)| *concrete == monad.as_str())
+                {
+                    site.insert("Monad".to_owned(), monad);
+                }
             }
             if !self.entails_class(&c, assumed, 0) {
                 let args_str: Vec<String> = c.args.iter().map(ToString::to_string).collect();

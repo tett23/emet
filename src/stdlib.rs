@@ -5220,3 +5220,33 @@ pub(crate) fn alternative_guard_target(instance: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+pub(crate) const ARROW_ARR_KLEISLI_TARGETS: &[(&str, &str)] = &[
+    ("__typeclass_arr_maybe", "Maybe"),
+    ("__typeclass_arr_list", "List"),
+    ("__typeclass_arr_either", "Either"),
+    ("__typeclass_arr_identity", "Identity"),
+    ("__typeclass_arr_nonempty", "NonEmpty"),
+    ("__typeclass_arr_reader", "__Fun"),
+];
+
+pub(crate) fn arrow_arr_target(
+    classes: &std::collections::BTreeMap<String, &'static str>,
+) -> Option<&'static str> {
+    match classes.get("Arrow").copied()? {
+        "__Fun" => Some("__typeclass_arr_function"),
+        "Kleisli" => {
+            let monad = classes.get("Monad")?;
+            ARROW_ARR_KLEISLI_TARGETS
+                .iter()
+                .find_map(|(target, concrete)| (concrete == monad).then_some(*target))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn arrow_arr_monad(target: &str) -> Option<&'static str> {
+    ARROW_ARR_KLEISLI_TARGETS
+        .iter()
+        .find_map(|(name, monad)| (*name == target).then_some(*monad))
+}

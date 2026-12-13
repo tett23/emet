@@ -34,7 +34,35 @@ impl Vm<'_> {
                 Ok(either(left, value))
             }
             (VmIntrinsic::ReaderPure, [value, _]) => Ok(value.clone()),
-            (VmIntrinsic::ArrowSplit, [first, second]) => make_split(first, second),
+            (VmIntrinsic::ArrowSplit, [first, second]) => make_binary_arrow(
+                first,
+                second,
+                "__typeclass_split_pure",
+                "__typeclass_split_kleisli",
+            ),
+            (VmIntrinsic::ArrowFanin, [first, second]) => make_binary_arrow(
+                first,
+                second,
+                "__typeclass_fanin_apply",
+                "__typeclass_fanin_apply",
+            ),
+            (VmIntrinsic::FaninApply, [first, second, input]) => {
+                let (is_left, item) = either_payload(input)?;
+                let action = if is_left { first } else { second };
+                self.apply_intrinsic_callback(action.clone(), vec![item.clone()], depth)
+            }
+            (VmIntrinsic::ArrKleisli(monad), [function]) => Ok(vm_wrapper(
+                "Kleisli",
+                vm_closure(
+                    "__typeclass_arr_apply",
+                    vec![VmVal::String(monad.to_owned()), function.clone()],
+                ),
+            )),
+            (VmIntrinsic::ArrApply, [VmVal::String(monad), function, input]) => {
+                let value =
+                    self.apply_intrinsic_callback(function.clone(), vec![input.clone()], depth)?;
+                pure_choice(monad, value)
+            }
             (VmIntrinsic::SplitApply { kleisli }, [first, second, input]) => {
                 self.apply_split(first, second, input, kleisli, depth)
             }
@@ -197,7 +225,7 @@ impl Vm<'_> {
         let (name, captures) = resolve_closure_target(function.clone()).ok()?;
         if matches!(
             name.as_str(),
-            "__typeclass_left_kleisli" | "__typeclass_right_kleisli"
+            "__typeclass_left_kleisli" | "__typeclass_right_kleisli" | "__typeclass_arr_apply"
         ) && let Some(VmVal::String(monad)) = captures.first()
         {
             return Some(monad.clone());
@@ -214,22 +242,8 @@ impl Vm<'_> {
         monad: Option<&str>,
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
-        let VmVal::Data {
-            type_name,
-            ctor_name,
-            fields,
-            ..
-        } = input
-        else {
-            return Err(vm_err("E02101", "choice arrow expects Either"));
-        };
-        let [item] = fields.as_slice() else {
-            return Err(vm_err("E02101", "choice arrow expects an Either payload"));
-        };
-        if type_name != "Either" {
-            return Err(vm_err("E02101", "choice arrow expects Either"));
-        }
-        if (ctor_name == "Left") != left {
+        let (is_left, item) = either_payload(input)?;
+        if is_left != left {
             return match monad {
                 Some(monad) => pure_choice(monad, input.clone()),
                 None => Ok(input.clone()),
@@ -244,23 +258,34 @@ impl Vm<'_> {
     }
 }
 
-fn make_split(first: &VmVal, second: &VmVal) -> Result<VmVal, Box<Diagnostic>> {
+fn either_payload(value: &VmVal) -> Result<(bool, &VmVal), Box<Diagnostic>> {
+    if let VmVal::Data {
+        type_name,
+        ctor_name,
+        fields,
+        ..
+    } = value
+        && type_name == "Either"
+        && let [item] = fields.as_slice()
+    {
+        return Ok((ctor_name == "Left", item));
+    }
+    Err(vm_err("E02101", "choice arrow expects an Either payload"))
+}
+
+fn make_binary_arrow(
+    first: &VmVal,
+    second: &VmVal,
+    pure: &str,
+    kleisli: &str,
+) -> Result<VmVal, Box<Diagnostic>> {
     match (kleisli_field(first), kleisli_field(second)) {
         (Some(first), Some(second)) => Ok(vm_wrapper(
             "Kleisli",
-            vm_closure(
-                "__typeclass_split_kleisli",
-                vec![first.clone(), second.clone()],
-            ),
+            vm_closure(kleisli, vec![first.clone(), second.clone()]),
         )),
-        (None, None) => Ok(vm_closure(
-            "__typeclass_split_pure",
-            vec![first.clone(), second.clone()],
-        )),
-        _ => Err(vm_err(
-            "E02114",
-            "splitA expects two arrows of the same type",
-        )),
+        (None, None) => Ok(vm_closure(pure, vec![first.clone(), second.clone()])),
+        _ => Err(vm_err("E02114", "expected two arrows of the same type")),
     }
 }
 
