@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXPECTED_TLA2TOOLS_SHA256: &str =
-    "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b";
+    "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f";
 const EXPECTED_LEAN_LINUX_SHA256: &str =
     "6d7e1c6f951009b7f277df996c196c9747c0b6b80b30b74e61acc894577a3106";
 
