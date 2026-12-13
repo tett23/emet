@@ -1,6 +1,6 @@
 # ADR 0060: WASI と LSP の専用ジョブから重複するホストビルドを除く
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

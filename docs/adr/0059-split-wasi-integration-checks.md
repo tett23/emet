@@ -1,6 +1,6 @@
 # ADR 0059: WASI 静的ライブラリの検査と利用側の回帰テストを分割する
 
-Status: accepted
+Status: superseded [{"part":"WASI コアのホスト用検査バイナリのビルドと OS 回帰テストの配置","by":["docs/adr/0060-remove-redundant-host-builds-from-ci.md"],"kind":"replace"}]
 
 ## 文脈
 
