@@ -30,7 +30,8 @@ use crate::syntax::{
     parse_module_recover,
 };
 use crate::typesys::{
-    EffRow, RowTail, Ty, TypeCheckArtifacts, check_project_modules_with_provider_overlay_and_host,
+    EffRow, ResolvedClassSites, RowTail, Ty, TypeCheckArtifacts,
+    check_project_modules_with_provider_overlay_and_host,
     check_project_modules_with_provider_overlay_host_and_options, format_scheme_for_hover,
 };
 
@@ -599,6 +600,7 @@ impl EmbedEngine {
             manifest: res.manifest.clone(),
             resolution: res,
             parsed_modules,
+            resolved_class_sites: checked.resolved_class_sites,
             entry_module,
             imported,
             host_modules: active_host_modules,
@@ -776,6 +778,7 @@ pub struct LoadedProgram {
     manifest: EmetManifest,
     resolution: ProjectResolution,
     parsed_modules: BTreeMap<ModuleId, Module>,
+    resolved_class_sites: BTreeMap<String, ResolvedClassSites>,
     entry_module: Module,
     imported: Vec<ImportedEvalModule>,
     host_modules: Vec<HostModuleSpec>,
@@ -857,6 +860,7 @@ impl LoadedProgram {
         emit_mcore_ir_from_project_modules(
             &self.resolution,
             &self.parsed_modules,
+            &self.resolved_class_sites,
             &self.host_modules,
             optimize,
         )
@@ -898,7 +902,11 @@ impl LoadedProgram {
 
         let total_timer = ProfileTimer::start();
         let lower_timer = ProfileTimer::start();
-        let mut lowered = lower_parsed_modules_with_res(&self.resolution, &self.parsed_modules)?;
+        let mut lowered = lower_parsed_modules_with_res(
+            &self.resolution,
+            &self.parsed_modules,
+            &self.resolved_class_sites,
+        )?;
         let opt_stats = if opts.optimize {
             optimize_mcore(&mut lowered.program)
         } else {
