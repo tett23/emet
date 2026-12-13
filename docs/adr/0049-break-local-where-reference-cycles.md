@@ -1,6 +1,6 @@
 # ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

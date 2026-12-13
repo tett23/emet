@@ -335,4 +335,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充](adr/0043-expand-prelude-from-haskell-and-std.md)（`accepted`）
 - [ADR 0046: 標準ライブラリの使い方を Emet のテストで示す](adr/0046-executable-examples.md)（`accepted`）
 - [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
+- [ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ](adr/0049-break-local-where-reference-cycles.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
