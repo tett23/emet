@@ -1,6 +1,6 @@
 # ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
