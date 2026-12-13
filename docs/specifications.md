@@ -167,6 +167,7 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
 呼び出し先の要求を呼び出し元のエフェクト行が満たすかは、次の規則で決める。
 
 - 引数なしの要素 `File` は、`File` と `File "s"` のどちらの要求も満たす。
+- 引数なしの要素 `State` は、型の変数や型を引数に持つ `State s` と `State Int` の要求を満たさない（[ADR 0069](adr/0069-bare-effects-do-not-satisfy-type-variable-arguments.md)）。
 - 引数つきの要素 `File "s"` は、`File "s"` の要求だけを満たし、`File "t"` と `File` の要求は満たさない。
 - 開いたエフェクト行の尾（`| e`）は、今までどおり残りの要求を受ける。
 

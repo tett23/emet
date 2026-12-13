@@ -1,6 +1,6 @@
 # ADR 0069: 引数なしの要素は型の変数を引数に持つ要求を満たさない
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
