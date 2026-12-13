@@ -4,6 +4,8 @@
 //! annotations (`Dup`, `Drop`), `TailCall` terminators, and a deterministic
 //! exact-arithmetic VM matching `eval.rs` semantics.
 
+mod typeclassopedia;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -955,6 +957,10 @@ enum VmIntrinsic {
     PureFeedback,
     KleisliFeedback,
     ReaderFeedback,
+    ArrowChoice { left: bool },
+    ChoiceApply { left: bool, kleisli: bool },
+    MapReaderChoice { left: bool },
+    ReaderPure,
 }
 
 impl VmIntrinsic {
@@ -966,6 +972,27 @@ impl VmIntrinsic {
             "__typeclass_loop_pure" => Self::PureFeedback,
             "__typeclass_loop_kleisli" => Self::KleisliFeedback,
             "__typeclass_loop_reader" => Self::ReaderFeedback,
+            "ArrowChoice.leftA" => Self::ArrowChoice { left: true },
+            "ArrowChoice.rightA" => Self::ArrowChoice { left: false },
+            "__typeclass_left_pure" => Self::ChoiceApply {
+                left: true,
+                kleisli: false,
+            },
+            "__typeclass_right_pure" => Self::ChoiceApply {
+                left: false,
+                kleisli: false,
+            },
+            "__typeclass_left_kleisli" => Self::ChoiceApply {
+                left: true,
+                kleisli: true,
+            },
+            "__typeclass_right_kleisli" => Self::ChoiceApply {
+                left: false,
+                kleisli: true,
+            },
+            "__typeclass_reader_left" => Self::MapReaderChoice { left: true },
+            "__typeclass_reader_right" => Self::MapReaderChoice { left: false },
+            "__typeclass_reader_pure" => Self::ReaderPure,
             _ => return None,
         })
     }
@@ -1249,7 +1276,7 @@ impl<'a> Vm<'a> {
 
     // A fixed-point primitive supplies the one value that may be a busy cell.
     // Regular calls still force ordinary arguments before passing them here.
-    fn apply_fixed_callback(
+    fn apply_intrinsic_callback(
         &mut self,
         function: VmVal,
         new_args: Vec<VmVal>,
@@ -1266,7 +1293,7 @@ impl<'a> Vm<'a> {
             if args.len() > arity {
                 let excess = args.split_off(arity);
                 let partial_result = self.call_func(function, args, depth + 1)?;
-                return self.apply_fixed_callback(partial_result, excess, depth + 1);
+                return self.apply_intrinsic_callback(partial_result, excess, depth + 1);
             }
             self.call_func(function, args, depth + 1)
         } else {
@@ -1285,7 +1312,7 @@ impl<'a> Vm<'a> {
             (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
             (VmIntrinsic::MfixReader, [function, environment]) => {
                 let (cell, feedback) = busy_feedback();
-                let result = self.apply_fixed_callback(
+                let result = self.apply_intrinsic_callback(
                     function.clone(),
                     vec![feedback, environment.clone()],
                     depth,
@@ -1311,7 +1338,7 @@ impl<'a> Vm<'a> {
             (VmIntrinsic::PureFeedback, [function, arg]) => {
                 let (cell, feedback) = busy_feedback();
                 let input = VmVal::Tuple(vec![arg.clone(), feedback]);
-                let result = self.apply_fixed_callback(function.clone(), vec![input], depth)?;
+                let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
                 tie_feedback_pair(&cell, result)
             }
             (VmIntrinsic::KleisliFeedback, [function, arg]) => {
@@ -1320,14 +1347,14 @@ impl<'a> Vm<'a> {
             (VmIntrinsic::ReaderFeedback, [function, arg, environment]) => {
                 let (cell, feedback) = busy_feedback();
                 let input = VmVal::Tuple(vec![arg.clone(), feedback]);
-                let pair = self.apply_fixed_callback(
+                let pair = self.apply_intrinsic_callback(
                     function.clone(),
                     vec![input, environment.clone()],
                     depth,
                 )?;
                 tie_feedback_pair(&cell, pair)
             }
-            _ => Err(vm_err("E02105", "incorrect fixed-point argument count")),
+            _ => self.call_choice_intrinsic(intrinsic, args, depth),
         }
     }
 
@@ -1335,7 +1362,7 @@ impl<'a> Vm<'a> {
         let mut list = Vec::new();
         loop {
             let (cell, feedback) = busy_feedback();
-            let result = self.apply_fixed_callback(function.clone(), vec![feedback], depth)?;
+            let result = self.apply_intrinsic_callback(function.clone(), vec![feedback], depth)?;
             match result {
                 VmVal::List(values) => {
                     if let Some(current) = values.get(list.len()) {
@@ -1381,7 +1408,7 @@ impl<'a> Vm<'a> {
         loop {
             let (cell, feedback) = busy_feedback();
             let input = VmVal::Tuple(vec![arg.clone(), feedback]);
-            let result = self.apply_fixed_callback(function.clone(), vec![input], depth)?;
+            let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
             match result {
                 VmVal::List(values) => {
                     if let Some(pair) = values.get(list.len()) {

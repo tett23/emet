@@ -311,3 +311,100 @@ fn adr0044_a1_embedded_modules_and_hierarchical_aliases() {
     emet::check::check_module("adr0044_aliases.emet", source, &module, &mut bag);
     assert!(!bag.has_errors(false), "{:?}", bag.resolve());
 }
+
+#[test]
+fn adr0044_i3_mssa_standard_instances() {
+    let cases = [
+        (
+            "Kleisli leftA",
+            r#"
+import std::Control::Arrow
+lifted :: Kleisli Maybe Int Int
+lifted = Kleisli Just
+n :: Int
+n = (-1) + 4
+leftInput :: Either Int String
+leftInput = Left n
+rightInput :: Either Int String
+rightInput = Right "text"
+pub main :: (Maybe (Either Int String), Maybe (Either Int String))
+main = (
+  Arrow.runKleisli (Arrow.leftA lifted) leftInput,
+  Arrow.runKleisli (Arrow.leftA lifted) rightInput
+)
+"#,
+        ),
+        (
+            "Identity extract",
+            r#"
+import std::Control::Comonad
+import std::Data::Functor::Identity
+pub main :: Int
+main = Comonad.extract (Identity 4)
+"#,
+        ),
+        (
+            "NonEmpty extract",
+            r#"
+import std::Control::Comonad
+pub main :: Int
+main = Comonad.extract (NonEmpty 10 [20])
+"#,
+        ),
+        (
+            "Predicate contramap",
+            r#"
+import std::Data::Functor::Contravariant
+inc :: Int -> Int
+inc n = n + 1
+bigger :: Int -> Bool
+bigger n = n > 2
+pub main :: Bool
+main = Contravariant.getPredicate (Contravariant.contramap inc (Predicate bigger)) 2
+"#,
+        ),
+        (
+            "Op comp",
+            r#"
+import std::Data::Functor::Contravariant
+import std::Data::Semigroupoid
+inc :: Int -> Int
+inc n = n + 1
+twice :: Int -> Int
+twice n = n * 2
+pub main :: Int
+main = Contravariant.getOp (Semigroupoid.comp (Op inc) (Op twice)) 3
+"#,
+        ),
+        (
+            "Pure Category",
+            r#"
+import std::Control::Category
+pub main :: Int
+main = Category.cid 42
+"#,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, source) in cases {
+        let direct = evaluate(source).map_err(|bag| format!("{name} direct: {bag:?}"));
+        let compiled = compile_and_run_compiled(
+            "adr0044_instances.emet",
+            source,
+            "main",
+            Vec::new(),
+            &EvalConfig::default(),
+            &BuildConfig::default(),
+        )
+        .map(|value| value.value)
+        .map_err(|bag| format!("{name} mSSA: {:?}", bag.resolve()));
+        match (direct, compiled) {
+            (Ok(direct), Ok(compiled)) if direct == compiled => {}
+            (Ok(direct), Ok(compiled)) => {
+                failures.push(format!("{name}: direct {direct:?}, mSSA {compiled:?}"))
+            }
+            (Err(error), _) | (_, Err(error)) => failures.push(error),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

@@ -5,6 +5,8 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+mod typeclassopedia;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
@@ -538,86 +540,6 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
-    fn ensure_typeclass_builtin(&mut self, name: &str) {
-        let wrapper = match name {
-            "Arrow.runKleisli" => Some("Kleisli"),
-            "Identity.runIdentity" => Some("Identity"),
-            "Contravariant.getPredicate" => Some("Predicate"),
-            "Contravariant.getComparison" => Some("Comparison"),
-            "Contravariant.getEquivalence" => Some("Equivalence"),
-            "Contravariant.getOp" => Some("Op"),
-            _ => None,
-        };
-        if let Some(wrapper) = wrapper {
-            if self.generated_typeclass_funcs.insert(name.to_owned()) {
-                self.extra_funcs.push(CoreFunc {
-                    name: name.to_owned(),
-                    is_pub: false,
-                    params: vec!["wrapper".to_owned()],
-                    return_type: None,
-                    purity: Purity::PartialPure,
-                    body: CoreExpr::Case {
-                        scrutinee: Box::new(CoreExpr::Var("wrapper".to_owned())),
-                        alts: vec![CoreAlt {
-                            pat: CoreAltTag::Ctor {
-                                ctor_name: wrapper.to_owned(),
-                                tag: 0,
-                            },
-                            bindings: vec!["field".to_owned()],
-                            body: CoreExpr::Var("field".to_owned()),
-                        }],
-                        default: Some(Box::new(CoreExpr::MatchFail)),
-                    },
-                });
-            }
-            return;
-        }
-        let (parameters, application_order): (&[&str], &[&str]) = match name {
-            "Profunctor.dimap" => (
-                &["before", "after", "function"],
-                &["before", "function", "after"],
-            ),
-            "Profunctor.lmap" => (&["before", "function"], &["before", "function"]),
-            "Profunctor.rmap" => (&["after", "function"], &["function", "after"]),
-            _ => return,
-        };
-        if !self.generated_typeclass_funcs.insert(name.to_owned()) {
-            return;
-        }
-
-        let params: Vec<String> = parameters.iter().map(|p| (*p).to_owned()).collect();
-        let adapter_name = self.fresh("profunctor_adapter");
-        let mut adapter_params = params.clone();
-        adapter_params.push("value".to_owned());
-        let body = application_order.iter().enumerate().fold(
-            CoreExpr::Var("value".to_owned()),
-            |arg, (index, callee)| CoreExpr::CallClosure {
-                callee: Box::new(CoreExpr::Var((*callee).to_owned())),
-                args: vec![arg],
-                is_tail: index + 1 == application_order.len(),
-            },
-        );
-        self.extra_funcs.push(CoreFunc {
-            name: adapter_name.clone(),
-            is_pub: false,
-            params: adapter_params,
-            return_type: None,
-            purity: Purity::PartialPure,
-            body,
-        });
-        self.extra_funcs.push(CoreFunc {
-            name: name.to_owned(),
-            is_pub: false,
-            body: CoreExpr::Closure {
-                func: adapter_name,
-                captures: params.iter().cloned().map(CoreExpr::Var).collect(),
-            },
-            params,
-            return_type: None,
-            purity: Purity::TotalPure,
-        });
-    }
-
     fn lower_ctor_application(
         &mut self,
         module_id: &str,
@@ -658,7 +580,7 @@ impl LowerCtx {
                 is_pub: false,
                 body: make_con(params.iter().cloned().map(CoreExpr::Var).collect()),
                 params,
-                return_type: None,
+                return_type: Some(TypeExpr::Con(meta.type_name.clone())),
                 purity: Purity::TotalPure,
             });
             self.constructor_funcs.insert(key, func.clone());
@@ -1254,6 +1176,9 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
             ("LT", "Ordering", 0, 0, 0),
             ("EQ", "Ordering", 1, 1, 0),
             ("GT", "Ordering", 2, 2, 0),
+            ("Left", "Either", 0, 0, 1),
+            ("Right", "Either", 1, 1, 1),
+            ("NonEmpty", "NonEmpty", 0, 0, 2),
         ] {
             map.insert(
                 name.to_owned(),
@@ -2199,6 +2124,31 @@ fn resolve_qualified_symbol_arity(
     (resolved, arity)
 }
 
+fn lower_known_application(
+    ctx: &mut LowerCtx,
+    name: String,
+    mut args: Vec<CoreExpr>,
+    arity: usize,
+    tail: bool,
+) -> CoreExpr {
+    // Only the pure Category instance produces a directly callable value.
+    if name == "Category.cid" && !args.is_empty() {
+        let input = args.remove(0);
+        if args.is_empty() {
+            input
+        } else {
+            CoreExpr::CallClosure {
+                callee: Box::new(input),
+                args,
+                is_tail: tail,
+            }
+        }
+    } else {
+        ctx.ensure_typeclass_builtin(&name);
+        build_saturated_call(name, args, arity, tail)
+    }
+}
+
 fn build_saturated_call(
     func: String,
     mut args: Vec<CoreExpr>,
@@ -2876,8 +2826,9 @@ fn lower_app_chain(
             }
 
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
-                ctx.ensure_typeclass_builtin(&resolved);
-                return Ok(build_saturated_call(resolved, args, arity, tail_pos));
+                return Ok(lower_known_application(
+                    ctx, resolved, args, arity, tail_pos,
+                ));
             }
             let callee = CoreExpr::Var(resolved);
             Ok(CoreExpr::CallClosure {
@@ -2890,8 +2841,9 @@ fn lower_app_chain(
             let (resolved, arity_opt) =
                 resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
             if let Some(arity) = arity_opt {
-                ctx.ensure_typeclass_builtin(&resolved);
-                return Ok(build_saturated_call(resolved, args, arity, tail_pos));
+                return Ok(lower_known_application(
+                    ctx, resolved, args, arity, tail_pos,
+                ));
             }
             Ok(CoreExpr::CallClosure {
                 callee: Box::new(CoreExpr::Var(resolved)),
