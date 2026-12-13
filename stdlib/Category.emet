@@ -1,0 +1,4 @@
+import std::Semigroupoid
+pub class Semigroupoid k => Category k where {
+  cid :: k a a
+}

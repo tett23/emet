@@ -845,6 +845,7 @@ impl LoadedProgram {
             args,
             config,
             host_ref,
+            Some(&self.resolved_class_sites),
         )
         .map_err(|d| DiagnosticBag::new().with(d))
     }

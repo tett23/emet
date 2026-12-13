@@ -1,0 +1,6 @@
+import std::Functor
+pub class Functor w => Comonad w where {
+  extract :: w a -> a
+  duplicate :: w a -> w (w a)
+  extend :: (w a -> <|e> b) -> w a -> <|e> w b
+}

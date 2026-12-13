@@ -333,10 +333,29 @@ impl ExportedModuleSymbols {
         for sig in module_exports(norm) {
             out.values.insert(sig.name.to_owned());
         }
+        let typeclassopedia = crate::stdlib::TYPECLASSOPEDIA_MODULES;
+        if typeclassopedia.contains(&norm)
+            && let Some(module) = crate::stdlib::parsed_stdlib_module(norm)
+        {
+            for decl in &module.decls {
+                Self::collect_decl(&mut out, &decl.node, None, None, &BTreeSet::new());
+            }
+        }
         match norm {
+            "Applicative" | "Monad" => {
+                out.classes.insert(norm.to_owned());
+                out.classes.insert(
+                    if norm == "Applicative" {
+                        "Alternative"
+                    } else {
+                        "MonadPlus"
+                    }
+                    .to_owned(),
+                );
+            }
             "Eq" | "Show" | "Read" | "Enum" | "Bounded" | "Num" | "Real" | "Integral"
-            | "Fractional" | "RealFrac" | "Semigroup" | "Monoid" | "Functor" | "Applicative"
-            | "Monad" | "MonadFail" | "Foldable" | "Traversable" => {
+            | "Fractional" | "RealFrac" | "Semigroup" | "Monoid" | "Functor" | "MonadFail"
+            | "Foldable" | "Traversable" => {
                 out.classes.insert(norm.to_owned());
             }
             "Ord" => {
@@ -822,6 +841,7 @@ impl ScopeResolver {
             "Traversable",
         ]
         .into_iter()
+        .chain(crate::stdlib::TYPECLASSOPEDIA_CLASS_NAMES.iter().copied())
         .map(str::to_owned)
         .collect();
 

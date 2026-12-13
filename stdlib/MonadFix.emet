@@ -1,0 +1,4 @@
+import std::Monad
+pub class Monad m => MonadFix m where {
+  mfix :: (a -> m a) -> m a
+}

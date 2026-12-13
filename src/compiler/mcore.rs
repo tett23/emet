@@ -5,6 +5,8 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+mod typeclassopedia;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
@@ -533,9 +535,63 @@ struct LowerCtx {
     func_constraints: BTreeMap<String, Vec<String>>,
     next_id: usize,
     extra_funcs: Vec<CoreFunc>,
+    generated_typeclass_funcs: BTreeSet<String>,
+    constructor_funcs: BTreeMap<(Option<String>, String), String>,
 }
 
 impl LowerCtx {
+    fn lower_ctor_application(
+        &mut self,
+        module_id: &str,
+        name: &str,
+        fields: Vec<CoreExpr>,
+    ) -> CoreExpr {
+        let Some(meta) = self.lookup_ctor(module_id, name).cloned() else {
+            return CoreExpr::MakeCon {
+                type_name: name.to_owned(),
+                type_module: None,
+                tag: 0,
+                ctor_name: name.to_owned(),
+                field_names: None,
+                fields,
+            };
+        };
+        let make_con = |fields| CoreExpr::MakeCon {
+            type_name: meta.type_name.clone(),
+            type_module: meta.type_module.clone(),
+            tag: meta.tag,
+            ctor_name: meta.ctor_name.clone(),
+            field_names: meta.field_names.clone(),
+            fields,
+        };
+        if fields.len() >= meta.arity {
+            return make_con(fields);
+        }
+        let key = (meta.type_module.clone(), meta.ctor_name.clone());
+        let func = if let Some(func) = self.constructor_funcs.get(&key) {
+            func.clone()
+        } else {
+            let func = self.fresh("constructor");
+            let params: Vec<String> = (0..meta.arity)
+                .map(|index| format!("field{index}"))
+                .collect();
+            self.extra_funcs.push(CoreFunc {
+                name: func.clone(),
+                is_pub: false,
+                body: make_con(params.iter().cloned().map(CoreExpr::Var).collect()),
+                params,
+                return_type: Some(TypeExpr::Con(meta.type_name.clone())),
+                purity: Purity::TotalPure,
+            });
+            self.constructor_funcs.insert(key, func.clone());
+            func
+        };
+        CoreExpr::Closure {
+            func,
+            captures: fields,
+        }
+    }
+
     fn get_ctor(&self, ctor_name: &str) -> Option<&CtorMeta> {
         self.ctors
             .get(ctor_name)
@@ -679,6 +735,8 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
         func_constraints: BTreeMap::new(),
         next_id: 0,
         extra_funcs: Vec::new(),
+        generated_typeclass_funcs: BTreeSet::new(),
+        constructor_funcs: BTreeMap::new(),
     };
 
     let mut bag = DiagnosticBag::new();
@@ -1118,6 +1176,9 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
             ("LT", "Ordering", 0, 0, 0),
             ("EQ", "Ordering", 1, 1, 0),
             ("GT", "Ordering", 2, 2, 0),
+            ("Left", "Either", 0, 0, 1),
+            ("Right", "Either", 1, 1, 1),
+            ("NonEmpty", "NonEmpty", 0, 0, 2),
         ] {
             map.insert(
                 name.to_owned(),
@@ -1131,6 +1192,32 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
                     field_names: None,
                 },
             );
+        }
+        for module in crate::stdlib::TYPECLASSOPEDIA_MODULES {
+            let Some(module) = crate::stdlib::parsed_stdlib_module(module) else {
+                continue;
+            };
+            for decl in &module.decls {
+                if let Decl::Data { name, ctors, .. } = &decl.node {
+                    for (order, ctor) in ctors.iter().enumerate() {
+                        let CtorKind::Positional(fields) = &ctor.node.kind else {
+                            continue;
+                        };
+                        map.insert(
+                            ctor.node.name.clone(),
+                            CtorMeta {
+                                type_name: name.clone(),
+                                type_module: None,
+                                ctor_name: ctor.node.name.clone(),
+                                tag: order as u32,
+                                order,
+                                arity: fields.len(),
+                                field_names: None,
+                            },
+                        );
+                    }
+                }
+            }
         }
         map
     })
@@ -1217,6 +1304,7 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
         TypeExpr::QualifiedCon(segs) => segs.last().cloned(),
         TypeExpr::App(f, _) => type_expr_head_name(&f.node),
         TypeExpr::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
+        TypeExpr::Fun { .. } | TypeExpr::DepFun { .. } => Some("__Fun".to_owned()),
         TypeExpr::EffectAnnotated { ty: inner, .. }
         | TypeExpr::Constrained { ty: inner, .. }
         | TypeExpr::Refined { base: inner, .. }
@@ -2036,6 +2124,31 @@ fn resolve_qualified_symbol_arity(
     (resolved, arity)
 }
 
+fn lower_known_application(
+    ctx: &mut LowerCtx,
+    name: String,
+    mut args: Vec<CoreExpr>,
+    arity: usize,
+    tail: bool,
+) -> CoreExpr {
+    // Only the pure Category instance produces a directly callable value.
+    if name == "Category.cid" && !args.is_empty() {
+        let input = args.remove(0);
+        if args.is_empty() {
+            input
+        } else {
+            CoreExpr::CallClosure {
+                callee: Box::new(input),
+                args,
+                is_tail: tail,
+            }
+        }
+    } else {
+        ctx.ensure_typeclass_builtin(&name);
+        build_saturated_call(name, args, arity, tail)
+    }
+}
+
 fn build_saturated_call(
     func: String,
     mut args: Vec<CoreExpr>,
@@ -2152,6 +2265,7 @@ fn lower_expr(
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
+        ctx.ensure_typeclass_builtin(&func);
         if arity == 0 {
             return Ok(build_saturated_call(func, Vec::new(), 0, tail_pos));
         }
@@ -2175,6 +2289,7 @@ fn lower_expr(
                 .cloned()
                 .unwrap_or_else(|| v.clone());
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
+                ctx.ensure_typeclass_builtin(&resolved);
                 if arity == 0 {
                     Ok(CoreExpr::App {
                         func: resolved,
@@ -2195,6 +2310,7 @@ fn lower_expr(
             let (resolved, arity_opt) =
                 resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
             if let Some(arity) = arity_opt {
+                ctx.ensure_typeclass_builtin(&resolved);
                 if arity == 0 {
                     Ok(CoreExpr::App {
                         func: resolved,
@@ -2218,17 +2334,7 @@ fn lower_expr(
             if name == "False" {
                 return Ok(CoreExpr::Lit(CoreLit::Bool(false)));
             }
-            let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();
-            Ok(CoreExpr::MakeCon {
-                type_name: meta
-                    .as_ref()
-                    .map_or_else(|| name.clone(), |m| m.type_name.clone()),
-                type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
-                tag: meta.as_ref().map_or(0, |m| m.tag),
-                ctor_name: name.clone(),
-                field_names: meta.and_then(|m| m.field_names),
-                fields: Vec::new(),
-            })
+            Ok(ctx.lower_ctor_application(&scope.module_id, name, Vec::new()))
         }
         Expr::Unit => Ok(CoreExpr::Lit(CoreLit::Unit)),
         Expr::Nat(n) => Ok(CoreExpr::Lit(CoreLit::Nat(n.clone()))),
@@ -2583,6 +2689,30 @@ fn class_method_target(
     if ctx.fn_ret_types.contains_key(&name) {
         return None;
     }
+    let target = match name.as_str() {
+        "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
+        "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
+        "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
+        "Category.cid" => crate::stdlib::category_cid_target(sites).map(|target| (target, 0)),
+        "show"
+            if matches!(
+                sites.get("Show").copied(),
+                Some("Nat" | "Int" | "Rat" | "Identity")
+            ) =>
+        {
+            Some(("__typeclass_show_value", 1))
+        }
+        "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {
+            Some(("__typeclass_lift_a2_identity", 3))
+        }
+        "Functor.fmap" if sites.get("Functor") == Some(&"Identity") => {
+            Some(("__typeclass_fmap_identity", 2))
+        }
+        _ => crate::stdlib::alternative_target(&name, sites),
+    };
+    if let Some((func, arity)) = target {
+        return Some((func.to_owned(), arity));
+    }
     let (class, op, arity) = match name.as_str() {
         "Read.read" => ("Read", "__read", 1),
         "show" => ("Show", "__show", 1),
@@ -2620,6 +2750,7 @@ fn lower_app_chain(
         args.push(lower_spanned_expr(ctx, arg, scope, false, bag)?);
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
+        ctx.ensure_typeclass_builtin(&func);
         return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
 
@@ -2638,19 +2769,7 @@ fn lower_app_chain(
                 })
             }
         }
-        Expr::Con(ctor_name) => {
-            let meta = ctx.lookup_ctor(&scope.module_id, ctor_name).cloned();
-            Ok(CoreExpr::MakeCon {
-                type_name: meta
-                    .as_ref()
-                    .map_or_else(|| ctor_name.clone(), |m| m.type_name.clone()),
-                type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
-                tag: meta.as_ref().map_or(0, |m| m.tag),
-                ctor_name: ctor_name.clone(),
-                field_names: meta.and_then(|m| m.field_names),
-                fields: args,
-            })
-        }
+        Expr::Con(ctor_name) => Ok(ctx.lower_ctor_application(&scope.module_id, ctor_name, args)),
         Expr::Var(name) => {
             if let Some(wf) = scope.where_fns.get(name) {
                 let mut full_args: Vec<CoreExpr> =
@@ -2733,7 +2852,9 @@ fn lower_app_chain(
             }
 
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
-                return Ok(build_saturated_call(resolved, args, arity, tail_pos));
+                return Ok(lower_known_application(
+                    ctx, resolved, args, arity, tail_pos,
+                ));
             }
             let callee = CoreExpr::Var(resolved);
             Ok(CoreExpr::CallClosure {
@@ -2746,7 +2867,9 @@ fn lower_app_chain(
             let (resolved, arity_opt) =
                 resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
             if let Some(arity) = arity_opt {
-                return Ok(build_saturated_call(resolved, args, arity, tail_pos));
+                return Ok(lower_known_application(
+                    ctx, resolved, args, arity, tail_pos,
+                ));
             }
             Ok(CoreExpr::CallClosure {
                 callee: Box::new(CoreExpr::Var(resolved)),

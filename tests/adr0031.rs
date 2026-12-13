@@ -487,7 +487,9 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
     ]
     .into_iter()
     .collect();
-    let eval_src = fs::read_to_string(repo_root().join("src/eval.rs")).expect("read eval.rs");
+    let eval_src = ["src/eval.rs", "src/eval/typeclassopedia.rs"]
+        .map(|path| fs::read_to_string(repo_root().join(path)).expect("read evaluator source"))
+        .join("\n");
     let mut pure_tested = 0usize;
     for sig in exports {
         if effect_mods.contains(sig.module) || sig.module.starts_with("Test") {

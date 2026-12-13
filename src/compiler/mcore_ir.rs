@@ -54,6 +54,9 @@ fn builtin_arity(name: &str) -> Option<usize> {
         | "Text.__ordering"
         | "Text.__min"
         | "Text.__max" => Some(2),
+        "__typeclass_compose_kleisli_apply" => Some(3),
+        "__typeclass_cid_op" => Some(0),
+        _ if crate::stdlib::category_cid_monad(name).is_some() => Some(0),
         _ => crate::stdlib::lookup_by_canonical(name).map(|builtin| builtin.arity),
     }
 }

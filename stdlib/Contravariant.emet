@@ -1,0 +1,23 @@
+import std::Functor
+pub data Predicate a = Predicate (a -> Bool)
+pub data Comparison a = Comparison (a -> a -> Ordering)
+pub data Equivalence a = Equivalence (a -> a -> Bool)
+pub data Op r a = Op (a -> r)
+pub class Contravariant f where {
+  contramap :: (a -> b) -> f b -> f a
+}
+
+pub phantom :: (Functor f, Contravariant f) => f a -> f b
+phantom value = contramap (const ()) (fmap (const ()) value)
+
+pub getPredicate :: Predicate a -> a -> Bool
+getPredicate (Predicate f) = f
+
+pub getComparison :: Comparison a -> a -> a -> Ordering
+getComparison (Comparison f) = f
+
+pub getEquivalence :: Equivalence a -> a -> a -> Bool
+getEquivalence (Equivalence f) = f
+
+pub getOp :: Op r a -> a -> r
+getOp (Op f) = f

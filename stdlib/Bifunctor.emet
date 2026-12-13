@@ -1,0 +1,5 @@
+pub class Bifunctor p where {
+  bimap :: (a -> <|e> b) -> (c -> <|e> d) -> p a c -> <|e> p b d
+  first :: (a -> <|e> b) -> p a c -> <|e> p b c
+  second :: (b -> <|e> c) -> p a b -> <|e> p a c
+}

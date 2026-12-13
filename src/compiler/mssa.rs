@@ -4,6 +4,8 @@
 //! annotations (`Dup`, `Drop`), `TailCall` terminators, and a deterministic
 //! exact-arithmetic VM matching `eval.rs` semantics.
 
+mod typeclassopedia;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -936,6 +938,7 @@ enum VmVal {
         fields: Vec<VmVal>,
     },
     Thunk(Rc<RefCell<VmThunkState>>),
+    Feedback(Rc<RefCell<VmThunkState>>),
 }
 
 #[derive(Debug, Clone)]
@@ -946,10 +949,178 @@ enum VmThunkState {
     Done(VmVal),
 }
 
+#[derive(Clone, Copy)]
+enum VmIntrinsic {
+    Mfix,
+    MfixReader,
+    ArrowLoop,
+    PureFeedback,
+    KleisliFeedback,
+    ReaderFeedback,
+    ArrowChoice { left: bool },
+    ChoiceApply { left: bool, kleisli: bool },
+    MapReaderChoice { left: bool },
+    ReaderPure,
+    ArrowPair { second: bool },
+    PairApply { second: bool, kleisli: bool },
+    PairReader { second: bool },
+    ArrowSplit { fanout: bool },
+    ArrowSplitChoice,
+    SplitChoiceApply { kleisli: bool },
+    ArrowFanin,
+    FaninApply,
+    ArrKleisli(&'static str),
+    CategoryId { op: bool },
+    IdentityApply,
+    CategoryKleisliId(&'static str),
+    CategoryKleisliIdApply,
+    ComposeKleisli,
+    ComposeReader,
+    ArrApply,
+    ShowValue,
+    Optional,
+    AlternativeFold { list: bool },
+    StringLength,
+    SplitApply { kleisli: bool, fanout: bool },
+    SplitReader,
+}
+
+impl VmIntrinsic {
+    fn arity(self) -> usize {
+        match self {
+            Self::CategoryKleisliId(_) | Self::CategoryId { .. } => 0,
+            Self::IdentityApply
+            | Self::Mfix
+            | Self::ArrowLoop
+            | Self::ArrowChoice { .. }
+            | Self::ArrowPair { .. }
+            | Self::ArrKleisli(_)
+            | Self::ShowValue
+            | Self::Optional
+            | Self::AlternativeFold { .. }
+            | Self::StringLength => 1,
+            Self::MfixReader
+            | Self::PureFeedback
+            | Self::KleisliFeedback
+            | Self::ChoiceApply { kleisli: false, .. }
+            | Self::MapReaderChoice { .. }
+            | Self::ReaderPure
+            | Self::ArrowSplit { .. }
+            | Self::ArrowSplitChoice
+            | Self::PairApply { .. }
+            | Self::CategoryKleisliIdApply
+            | Self::ArrowFanin => 2,
+            Self::ReaderFeedback
+            | Self::ChoiceApply { kleisli: true, .. }
+            | Self::SplitApply { .. }
+            | Self::PairReader { .. }
+            | Self::SplitChoiceApply { .. }
+            | Self::ComposeKleisli
+            | Self::ComposeReader
+            | Self::FaninApply
+            | Self::ArrApply => 3,
+            Self::SplitReader => 4,
+        }
+    }
+
+    fn from_symbol(name: &str) -> Option<Self> {
+        Some(match name {
+            "MonadFix.mfix" => Self::Mfix,
+            "__typeclass_mfix_reader" => Self::MfixReader,
+            "ArrowLoop.loopA" => Self::ArrowLoop,
+            "__typeclass_loop_pure" => Self::PureFeedback,
+            "__typeclass_loop_kleisli" => Self::KleisliFeedback,
+            "__typeclass_loop_reader" => Self::ReaderFeedback,
+            "ArrowChoice.leftA" => Self::ArrowChoice { left: true },
+            "ArrowChoice.rightA" => Self::ArrowChoice { left: false },
+            "__typeclass_left_pure" => Self::ChoiceApply {
+                left: true,
+                kleisli: false,
+            },
+            "__typeclass_right_pure" => Self::ChoiceApply {
+                left: false,
+                kleisli: false,
+            },
+            "__typeclass_left_kleisli" => Self::ChoiceApply {
+                left: true,
+                kleisli: true,
+            },
+            "__typeclass_right_kleisli" => Self::ChoiceApply {
+                left: false,
+                kleisli: true,
+            },
+            "__typeclass_reader_left" => Self::MapReaderChoice { left: true },
+            "__typeclass_reader_right" => Self::MapReaderChoice { left: false },
+            "__typeclass_reader_pure" => Self::ReaderPure,
+            "Arrow.firstA" => Self::ArrowPair { second: false },
+            "Arrow.secondA" => Self::ArrowPair { second: true },
+            "__typeclass_first_pure" => Self::PairApply {
+                second: false,
+                kleisli: false,
+            },
+            "__typeclass_second_pure" => Self::PairApply {
+                second: true,
+                kleisli: false,
+            },
+            "__typeclass_first_kleisli" => Self::PairApply {
+                second: false,
+                kleisli: true,
+            },
+            "__typeclass_second_kleisli" => Self::PairApply {
+                second: true,
+                kleisli: true,
+            },
+            "__typeclass_first_reader" => Self::PairReader { second: false },
+            "__typeclass_second_reader" => Self::PairReader { second: true },
+            "Arrow.splitA" => Self::ArrowSplit { fanout: false },
+            "Arrow.fanout" => Self::ArrowSplit { fanout: true },
+            "__typeclass_split_pure" => Self::SplitApply {
+                kleisli: false,
+                fanout: false,
+            },
+            "__typeclass_split_kleisli" => Self::SplitApply {
+                kleisli: true,
+                fanout: false,
+            },
+            "__typeclass_fanout_pure" => Self::SplitApply {
+                kleisli: false,
+                fanout: true,
+            },
+            "__typeclass_fanout_kleisli" => Self::SplitApply {
+                kleisli: true,
+                fanout: true,
+            },
+            "ArrowChoice.splitChoice" => Self::ArrowSplitChoice,
+            "__typeclass_split_choice_pure" => Self::SplitChoiceApply { kleisli: false },
+            "__typeclass_split_choice_kleisli" => Self::SplitChoiceApply { kleisli: true },
+            "__typeclass_split_reader" => Self::SplitReader,
+            "ArrowChoice.fanin" => Self::ArrowFanin,
+            "__typeclass_fanin_apply" => Self::FaninApply,
+            "__typeclass_arr_apply" => Self::ArrApply,
+            "Category.cid" => Self::CategoryId { op: false },
+            "__typeclass_cid_op" => Self::CategoryId { op: true },
+            "__typeclass_category_identity" => Self::IdentityApply,
+            "__typeclass_kleisli_cid_apply" => Self::CategoryKleisliIdApply,
+            "__typeclass_compose_kleisli_apply" => Self::ComposeKleisli,
+            "__typeclass_compose_reader_apply" => Self::ComposeReader,
+            "__typeclass_show_value" => Self::ShowValue,
+            "__typeclass_alternative_fold_maybe" => Self::AlternativeFold { list: false },
+            "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
+            "Alternative.optional" => Self::Optional,
+            "String.length" => Self::StringLength,
+            _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
+                Self::CategoryKleisliId(monad)
+            }
+            _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
+        })
+    }
+}
+
 enum VmCallTarget<'a> {
     Function(&'a SsaFunc),
     BytesBuiltin(&'static str),
     PackedBuiltin(&'static str, usize),
+    Intrinsic(VmIntrinsic),
 }
 
 struct Vm<'a> {
@@ -1022,8 +1193,11 @@ impl<'a> Vm<'a> {
         if let Some((name, arity)) = packed_values::builtin_name(name) {
             return Ok(VmCallTarget::PackedBuiltin(name, arity));
         }
-        bytes::builtin_name(name)
-            .map(VmCallTarget::BytesBuiltin)
+        if let Some(name) = bytes::builtin_name(name) {
+            return Ok(VmCallTarget::BytesBuiltin(name));
+        }
+        VmIntrinsic::from_symbol(name)
+            .map(VmCallTarget::Intrinsic)
             .ok_or_else(|| vm_err("E02102", format!("undefined function `{name}`")))
     }
 
@@ -1051,6 +1225,7 @@ impl<'a> Vm<'a> {
             VmCallTarget::Function(function) => self.call_func(function, args, depth),
             VmCallTarget::BytesBuiltin(name) => bytes::eval_builtin(name, &args),
             VmCallTarget::PackedBuiltin(name, _) => self.call_packed_builtin(name, &args, depth),
+            VmCallTarget::Intrinsic(intrinsic) => self.call_intrinsic(intrinsic, args, depth),
         }
     }
 
@@ -1080,6 +1255,7 @@ impl<'a> Vm<'a> {
             let arity = match target {
                 VmCallTarget::Function(function) => function.params.len(),
                 VmCallTarget::PackedBuiltin(_, arity) => arity,
+                VmCallTarget::Intrinsic(intrinsic) => intrinsic.arity(),
                 VmCallTarget::BytesBuiltin(name) => {
                     crate::stdlib::lookup_by_canonical(name)
                         .expect("resolved Bytes builtin has a standard library signature")
@@ -1139,7 +1315,7 @@ impl<'a> Vm<'a> {
 
     fn force(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
         let mut cur = val;
-        while let VmVal::Thunk(cell) = cur {
+        while let VmVal::Thunk(cell) | VmVal::Feedback(cell) = cur {
             let action = {
                 let mut state = cell.borrow_mut();
                 match &*state {
@@ -1198,7 +1374,11 @@ impl<'a> Vm<'a> {
             } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for f in fields {
-                    out.push(self.deep_force(f, depth)?);
+                    if ctor_name == "__Closure" && matches!(f, VmVal::Feedback(_)) {
+                        out.push(f);
+                    } else {
+                        out.push(self.deep_force(f, depth)?);
+                    }
                 }
                 Ok(VmVal::Data {
                     type_name,
@@ -1210,6 +1390,188 @@ impl<'a> Vm<'a> {
                 })
             }
             other => Ok(other),
+        }
+    }
+
+    // A fixed-point primitive supplies the one value that may be a busy cell.
+    // Regular calls still force ordinary arguments before passing them here.
+    fn apply_intrinsic_callback(
+        &mut self,
+        function: VmVal,
+        new_args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let (name, mut args) = resolve_closure_target(self.force(function, depth)?)?;
+        let target = self.resolve_call_target(&name)?;
+        args.extend(new_args);
+        if let VmCallTarget::Function(function) = target {
+            let arity = function.params.len();
+            if args.len() < arity {
+                return Ok(vm_closure(&name, args));
+            }
+            if args.len() > arity {
+                let excess = args.split_off(arity);
+                let partial_result = self.call_func(function, args, depth + 1)?;
+                return self.apply_intrinsic_callback(partial_result, excess, depth + 1);
+            }
+            self.call_func(function, args, depth + 1)
+        } else {
+            self.dispatch_call(target, args, depth + 1)
+        }
+    }
+
+    fn call_intrinsic(
+        &mut self,
+        intrinsic: VmIntrinsic,
+        args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        self.step()?;
+        match (intrinsic, args.as_slice()) {
+            (VmIntrinsic::ShowValue, [value]) => {
+                let value = vm_to_value(value.clone());
+                Ok(VmVal::String(crate::eval::show_value(&value)))
+            }
+            (VmIntrinsic::StringLength, [VmVal::String(value)]) => {
+                Ok(VmVal::Int(BigInt::from_i64(value.chars().count() as i64)))
+            }
+            (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
+            (VmIntrinsic::MfixReader, [function, environment]) => {
+                let (cell, feedback) = busy_feedback();
+                let result = self.apply_intrinsic_callback(
+                    function.clone(),
+                    vec![feedback, environment.clone()],
+                    depth,
+                )?;
+                *cell.borrow_mut() = VmThunkState::Done(result.clone());
+                Ok(result)
+            }
+            (VmIntrinsic::ArrowLoop, [function]) => {
+                if let VmVal::Data {
+                    type_name, fields, ..
+                } = function
+                    && type_name == "Kleisli"
+                    && let [callback] = fields.as_slice()
+                {
+                    Ok(vm_wrapper(
+                        "Kleisli",
+                        vm_closure("__typeclass_loop_kleisli", vec![callback.clone()]),
+                    ))
+                } else {
+                    Ok(vm_closure("__typeclass_loop_pure", vec![function.clone()]))
+                }
+            }
+            (VmIntrinsic::PureFeedback, [function, arg]) => {
+                let (cell, feedback) = busy_feedback();
+                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
+                tie_feedback_pair(&cell, result)
+            }
+            (VmIntrinsic::KleisliFeedback, [function, arg]) => {
+                self.kleisli_loop(function, arg, depth)
+            }
+            (VmIntrinsic::ReaderFeedback, [function, arg, environment]) => {
+                let (cell, feedback) = busy_feedback();
+                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let pair = self.apply_intrinsic_callback(
+                    function.clone(),
+                    vec![input, environment.clone()],
+                    depth,
+                )?;
+                tie_feedback_pair(&cell, pair)
+            }
+            _ => self.call_choice_intrinsic(intrinsic, args, depth),
+        }
+    }
+
+    fn monad_fix(&mut self, function: &VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        let mut list = Vec::new();
+        loop {
+            let (cell, feedback) = busy_feedback();
+            let result = self.apply_intrinsic_callback(function.clone(), vec![feedback], depth)?;
+            match result {
+                VmVal::List(values) => {
+                    if let Some(current) = values.get(list.len()) {
+                        *cell.borrow_mut() = VmThunkState::Done(current.clone());
+                        list.push(current.clone());
+                    } else {
+                        return Ok(VmVal::List(list));
+                    }
+                }
+                VmVal::Data {
+                    ref ctor_name,
+                    ref fields,
+                    ..
+                } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
+                    && fields.len() == 1 =>
+                {
+                    *cell.borrow_mut() = VmThunkState::Done(fields[0].clone());
+                    return Ok(result);
+                }
+                VmVal::Data { ref ctor_name, .. }
+                    if matches!(ctor_name.as_str(), "Nothing" | "Left") =>
+                {
+                    return Ok(result);
+                }
+                other if resolve_closure_target(other.clone()).is_ok() => {
+                    return Ok(vm_closure(
+                        "__typeclass_mfix_reader",
+                        vec![function.clone()],
+                    ));
+                }
+                _ => return Err(vm_err("E02114", "unsupported MonadFix result in mSSA")),
+            }
+        }
+    }
+
+    fn kleisli_loop(
+        &mut self,
+        function: &VmVal,
+        arg: &VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let mut list = Vec::new();
+        loop {
+            let (cell, feedback) = busy_feedback();
+            let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+            let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
+            match result {
+                VmVal::List(values) => {
+                    if let Some(pair) = values.get(list.len()) {
+                        list.push(tie_feedback_pair(&cell, pair.clone())?);
+                    } else {
+                        return Ok(VmVal::List(list));
+                    }
+                }
+                VmVal::Data {
+                    type_name,
+                    type_module,
+                    tag,
+                    ctor_name,
+                    field_names,
+                    mut fields,
+                } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
+                    && fields.len() == 1 =>
+                {
+                    let pair = fields.pop().expect("single constructor field");
+                    let item = tie_feedback_pair(&cell, pair)?;
+                    return Ok(VmVal::Data {
+                        type_name,
+                        type_module,
+                        tag,
+                        ctor_name,
+                        field_names,
+                        fields: vec![item],
+                    });
+                }
+                other if resolve_closure_target(other.clone()).is_ok() => {
+                    return Ok(vm_closure(
+                        "__typeclass_loop_reader",
+                        vec![function.clone(), arg.clone()],
+                    ));
+                }
+                other => return Ok(other),
+            }
         }
     }
 
@@ -1259,7 +1621,12 @@ impl<'a> Vm<'a> {
                         } => {
                             let mut fvals = Vec::with_capacity(fields.len());
                             for r in fields {
-                                fvals.push(self.force(regs[*r].clone(), depth)?);
+                                let val = regs[*r].clone();
+                                if ctor_name == "__Closure" && matches!(val, VmVal::Feedback(_)) {
+                                    fvals.push(val);
+                                } else {
+                                    fvals.push(self.force(val, depth)?);
+                                }
                             }
                             regs[*dst] = VmVal::Data {
                                 type_name: type_name.clone(),
@@ -1430,6 +1797,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::PackedBuiltin(name, _) => {
                                 return self.call_packed_builtin(name, &cvals, depth);
                             }
+                            VmCallTarget::Intrinsic(intrinsic) => {
+                                return self.call_intrinsic(intrinsic, cvals, depth);
+                            }
                         }
                         args = cvals;
                         continue 'tail_loop;
@@ -1451,6 +1821,9 @@ impl<'a> Vm<'a> {
                             VmCallTarget::PackedBuiltin(name, _) => {
                                 return self.call_packed_builtin(name, &cvals, depth);
                             }
+                            VmCallTarget::Intrinsic(intrinsic) => {
+                                return self.call_intrinsic(intrinsic, cvals, depth);
+                            }
                         }
                         args = cvals;
                         continue 'tail_loop;
@@ -1467,6 +1840,52 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+}
+
+fn vm_closure(func: &str, captures: Vec<VmVal>) -> VmVal {
+    VmVal::Data {
+        type_name: "__Closure".to_owned(),
+        type_module: None,
+        tag: 0,
+        ctor_name: "__Closure".to_owned(),
+        field_names: None,
+        fields: std::iter::once(VmVal::Symbol(format!("__fn:{func}")))
+            .chain(captures)
+            .collect(),
+    }
+}
+
+fn vm_wrapper(name: &str, item: VmVal) -> VmVal {
+    VmVal::Data {
+        type_name: name.to_owned(),
+        type_module: None,
+        tag: 0,
+        ctor_name: name.to_owned(),
+        field_names: None,
+        fields: vec![item],
+    }
+}
+
+fn busy_feedback() -> (Rc<RefCell<VmThunkState>>, VmVal) {
+    let cell = Rc::new(RefCell::new(VmThunkState::Busy));
+    (Rc::clone(&cell), VmVal::Feedback(cell))
+}
+
+fn tie_feedback_pair(cell: &RefCell<VmThunkState>, pair: VmVal) -> Result<VmVal, Box<Diagnostic>> {
+    if let VmVal::Tuple(mut items) = pair
+        && items.len() == 2
+    {
+        let feedback = items.pop().expect("second tuple field");
+        let value = items.pop().expect("first tuple field");
+        let self_reference =
+            matches!(&feedback, VmVal::Feedback(original) if std::ptr::eq(cell, original.as_ref()));
+        if !self_reference {
+            *cell.borrow_mut() = VmThunkState::Done(feedback);
+        }
+        Ok(value)
+    } else {
+        Err(vm_err("E02101", "loopA feedback is not a pair"))
     }
 }
 
@@ -1579,7 +1998,7 @@ fn vm_to_value(val: VmVal) -> Value {
             fields: fields.into_iter().map(vm_to_value).collect(),
             field_names,
         },
-        VmVal::Thunk(_) => Value::Unit,
+        VmVal::Thunk(_) | VmVal::Feedback(_) => Value::Unit,
     }
 }
 

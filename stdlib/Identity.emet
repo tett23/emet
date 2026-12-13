@@ -1,0 +1,3 @@
+pub data Identity a = Identity a
+pub runIdentity :: Identity a -> a
+runIdentity (Identity x) = x
