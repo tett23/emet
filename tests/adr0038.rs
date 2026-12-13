@@ -17,8 +17,8 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "bc9577af801014052b806afba49510cdae448b06";
-const OLD_MIMOID_REV: &str = "840acc992e32eb277ff0b87a64a1049c68bde672";
+const EXPECTED_MIMOID_REV: &str = "b620a21008682af91256ec03840c0c4cfae5c5f0";
+const OLD_MIMOID_REV: &str = "bc9577af801014052b806afba49510cdae448b06";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
 
@@ -51,7 +51,7 @@ fn assert_no_warnings(output: &Output, context: &str) {
 }
 
 #[test]
-fn adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps() {
+fn adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps() {
     let root = repo_root();
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");

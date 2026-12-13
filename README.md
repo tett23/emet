@@ -25,6 +25,18 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 
 CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 When using the external `peg-hs` CLI, Emet decodes CBOR while reading standard output from the child process.
+
+To build the peg-hs revision tested with Emet, run the setup script with a destination that does not exist yet.
+The build needs Git, Cabal and the GHC version selected by the upstream project.
+The Linux build also needs `patchelf`.
+
+```sh
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-6643a41"
+```
+
+The script builds the CLI and libpeghs from `6643a4119444992d3e0ea0818041db06abeb0fe6` and records the commit in `REVISION`.
+For callers of `emet::peg_json`, set `PEG_HS` to the installed `bin/peg-hs` or `LIBPEGHS` to the shared library under `lib/shared/`. You can also select either path in `PegHsConfig`.
+
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
 The [inductive contract prototype](docs/adr/0048-check-inductive-contracts.md) checks explicit proofs about mathematical models of pure functions over natural numbers.
@@ -87,7 +99,7 @@ Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tab
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `EmbedCompileOptions::enable_profiling` / `CompiledProgramArtifact::profile`, `EvalConfig::enable_profiling` / `EvalStats::profile`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
 It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
-The integrated compiler backend is pinned to mimoid `bc9577af801014052b806afba49510cdae448b06`. [Emet ADR 0061](docs/adr/0061-sync-mimoid-head.md) records the update.
+The integrated compiler backend is pinned to mimoid `b620a21008682af91256ec03840c0c4cfae5c5f0`. [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) records the update.
 
 ## Development
 

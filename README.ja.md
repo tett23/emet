@@ -25,6 +25,18 @@ README.ja.md はその日本語訳である。
 
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
 外部 `peg-hs` CLI を使うときは、子プロセスの標準出力を読みながら CBOR を復号する。
+
+Emet で検証する peg-hs を用意するには、まだ存在しない配置先をセットアップスクリプトに渡す。
+ビルドには Git、Cabal と、上流のプロジェクトが指定する GHC が必要である。
+Linux では `patchelf` も必要になる。
+
+```sh
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-6643a41"
+```
+
+スクリプトは `6643a4119444992d3e0ea0818041db06abeb0fe6` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+`emet::peg_json` を呼び出す環境で、`PEG_HS` に配置先の `bin/peg-hs`、または `LIBPEGHS` に `lib/shared/` にある共有ライブラリを指定する。使うパスは `PegHsConfig` でも選べる。
+
 また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
 [帰納的契約の試作](docs/adr/0048-check-inductive-contracts.md)は、自然数上の純粋関数の数学的モデルに対する明示的な証明を検査する。
@@ -88,7 +100,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
-内蔵コンパイラバックエンドは mimoid の `bc9577af801014052b806afba49510cdae448b06` に固定している。更新の経緯は [Emet ADR 0061](docs/adr/0061-sync-mimoid-head.md) を参照。
+内蔵コンパイラバックエンドは mimoid の `b620a21008682af91256ec03840c0c4cfae5c5f0` に固定している。更新の経緯は [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) を参照。
 
 ## 開発
 

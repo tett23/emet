@@ -1,6 +1,6 @@
 # ADR 0061: 内蔵 mimoid を上流の bc9577a に更新する
 
-Status: accepted
+Status: superseded [{"part":"実装すること の mimoid 固定リビジョン","by":["docs/adr/0062-sync-peg-hs-and-mimoid-head.md"]},{"part":"不変条件 I1 の固定リビジョン","by":["docs/adr/0062-sync-peg-hs-and-mimoid-head.md"]}]
 
 ## 文脈
 
