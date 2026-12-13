@@ -569,7 +569,15 @@ fn adr0014_a3_toolchain_pinning_and_extended_tla_formal_correspondence() {
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     assert!(ci_yml.contains("cargo fmt --check"));
     assert!(ci_yml.contains("cargo clippy --all-targets --locked -- -D warnings"));
-    assert!(ci_yml.contains("cargo test --locked --all-targets"));
+    for test_command in [
+        "cargo test --locked --lib --bins --examples --benches",
+        "sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}",
+        "sh scripts/ci/native-test-targets.sh run wasi",
+        "sh scripts/ci/native-test-targets.sh run lsp",
+    ] {
+        let step = format!("- run: {test_command}");
+        assert!(ci_yml.lines().any(|line| line.trim() == step));
+    }
 
     let formal_doc = fs::read_to_string(root.join("docs/research/formal-verification-models.md"))
         .expect("read formal-verification-models.md");

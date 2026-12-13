@@ -324,9 +324,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 `emet` の応答性と CI 待機時間を継続的に監視するため、性能予算の一覧を [docs/budgets.md](budgets.md) に定めている（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
 
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
-- **PR CI 予算（300 s）**：[CI ワークフロー](../.github/workflows/ci.yml) は `rust` 検査を `rust-test` と `rust-musl` に並列分割し、40 桁 SHA で固定した `actions/cache` で `rust-test`、`rust-musl`、および 12 ターゲット `fuzz` ジョブの成果物を再利用してクリティカルパス所要時間の第 `95` 百分位を `300` s 以下に保つ。
-  `rust-test` には `wasm32-wasip1` ターゲット導入を、`rust-musl` には静的 `musl` 検証に加えて `wasm32-wasip1` の `clippy` と `libemet.a` 生成検証を組み込んでいる（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
-  `rust-test` 内では `scripts/ci/validate-budgets.sh` が模擬 CI 履歴（`count: 20`、`p95: 300`）で `bin/budget-check --measure-to` の全 `5` 行が `R` となることを検証する。
+- PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
+  クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、`rust-wasi-tests`、`rust-lsp-budget` を `classify` の後で並列実行する。
+  結合テストのターゲットは Cargo メタデータから取得する。
+  `adr0030` はリリースバイナリを使う `rust-lsp-budget` で、`adr0037` から `adr0041` は `wasm32-wasip1` を用意した `rust-wasi-tests` で実行する。
+  残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
+  五種類のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
+  `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査し、`fuzz` は 12 ターゲットをスモークテストする（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+- `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。
+  `validate-budgets.sh` は模擬 CI 履歴（`count: 20`、`p95: 300`）を使い、`bin/budget-check --measure-to` の全 5 行が検査結果の `R` 行になることを確かめる（[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
@@ -362,7 +369,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md) により補足）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
 - [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
-- [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`accepted`）
+- [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`superseded`、ネイティブ CI の割り当てを [ADR 0053](adr/0053-split-pr-ci-rust-jobs.md) で置換）
 - [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
 - [ADR 0033: 汎用宣言注釈構文 `@name(...)`、公開シグネチャ構造、および取り込み一覧の IDE 問い合わせ拡張](adr/0033-declaration-annotations-and-structured-ide-queries.md)（`accepted`）
