@@ -1,6 +1,6 @@
 # ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
