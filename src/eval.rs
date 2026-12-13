@@ -17,7 +17,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::check::check_module;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 pub use crate::effects::{HandlerKind, classify_handler_clause};
@@ -32,10 +31,11 @@ use crate::packed::{ByteSlice, TextSlice};
 mod packed_values;
 use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern, TypeExpr,
-    WhereItem, parse_module,
+    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern, Spanned,
+    TypeExpr, WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
+use crate::typesys::{ResolvedClassSites, check_module_for_lowering};
 
 /// Default deterministic evaluation step budget.
 pub const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
@@ -866,7 +866,7 @@ impl Program {
         imported: &[ImportedEvalModule],
         host_modules: &[HostModuleSpec],
     ) -> Self {
-        Self::from_modules_with_entry_and_host(main_module, imported, host_modules, "package")
+        Self::from_modules_with_entry_and_host(main_module, imported, host_modules, "package", None)
     }
 
     fn from_modules_with_entry_and_host(
@@ -874,6 +874,7 @@ impl Program {
         imported: &[ImportedEvalModule],
         host_modules: &[HostModuleSpec],
         entry_module_key: &str,
+        class_sites: Option<&BTreeMap<String, ResolvedClassSites>>,
     ) -> Self {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -1482,6 +1483,7 @@ impl Program {
             }
 
             let dep_ctx = LowerCtx {
+                class_sites: class_sites.and_then(|sites| sites.get(&imp_mod.module_key)),
                 in_captured_module: true,
                 fn_indices: &dep_fn_indices,
                 dep_builtins: &dep_builtins,
@@ -1769,6 +1771,7 @@ impl Program {
         }
 
         let main_ctx = LowerCtx {
+            class_sites: class_sites.and_then(|sites| sites.get(entry_module_key)),
             in_captured_module: false,
             fn_indices: &fn_indices,
             dep_builtins: &empty_dep_builtins,
@@ -1909,6 +1912,7 @@ fn build_top_env(functions: &BTreeMap<String, Rc<FnDef>>, entry_module_key: &str
 }
 
 struct LowerCtx<'a> {
+    class_sites: Option<&'a ResolvedClassSites>,
     in_captured_module: bool,
     fn_indices: &'a BTreeMap<String, usize>,
     dep_builtins: &'a BTreeMap<String, (String, usize)>,
@@ -1924,6 +1928,7 @@ impl<'a> LowerCtx<'a> {
         static EMPTY_DEP_BUILTINS: std::sync::OnceLock<BTreeMap<String, (String, usize)>> =
             std::sync::OnceLock::new();
         Self {
+            class_sites: None,
             in_captured_module: false,
             fn_indices: &program.fn_indices,
             dep_builtins: EMPTY_DEP_BUILTINS.get_or_init(BTreeMap::new),
@@ -2072,18 +2077,18 @@ fn lower_pattern(
 
 fn lower_eq_body(body: &EqBody, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalEqBody {
     match body {
-        EqBody::Simple(e) => EvalEqBody::Simple(lower_expr(&e.node, locals, ctx)),
+        EqBody::Simple(e) => EvalEqBody::Simple(lower_expr(e, locals, ctx)),
         EqBody::Guarded(guards) => {
             let lowered: Vec<EvalGuardBranch> = guards
                 .iter()
                 .map(|g| {
                     let cond = match &g.node.cond.node {
                         GuardCond::Otherwise => EvalGuardCond::Otherwise,
-                        GuardCond::Expr(e) => EvalGuardCond::Expr(lower_expr(&e.node, locals, ctx)),
+                        GuardCond::Expr(e) => EvalGuardCond::Expr(lower_expr(e, locals, ctx)),
                     };
                     EvalGuardBranch {
                         cond,
-                        body: lower_expr(&g.node.body.node, locals, ctx),
+                        body: lower_expr(&g.node.body, locals, ctx),
                     }
                 })
                 .collect();
@@ -2138,7 +2143,7 @@ fn lower_where_template(
             thunks.push(EvalWhereThunkSpec {
                 trace_name: Rc::from(format!("thunk:{wname}")),
                 name: wname,
-                expr: lower_expr(&body_expr.node, &where_locals, ctx),
+                expr: lower_expr(body_expr, &where_locals, ctx),
                 type_hint: sig_ty.and_then(type_expr_hint_from),
             });
         } else {
@@ -2212,8 +2217,53 @@ fn lower_fun_eqs(
     Rc::from(lowered)
 }
 
-fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
-    let lowered = match expr {
+fn guard_target(
+    expr: &Expr,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+    instance: &str,
+) -> Option<&'static str> {
+    let is_guard = match expr {
+        Expr::Var(name) if !locals.contains(name) => matches!(
+            ctx.resolve_global_target(name),
+            EvalGlobalTarget::Builtin { canonical, .. } if canonical.as_ref() == "Alternative.guard"
+        ),
+        Expr::Qualified(segments) => crate::stdlib::lookup_qualified_segs(segments)
+            .is_some_and(|spec| spec.canonical == "Alternative.guard"),
+        Expr::FieldAccess { target, field } => {
+            let (root, rest) = extract_field_chain(&target.node, field)?;
+            if locals.contains(root) || ctx.fn_indices.contains_key(root) {
+                return None;
+            }
+            let segments: Vec<String> = std::iter::once(root)
+                .chain(rest)
+                .map(str::to_owned)
+                .collect();
+            crate::stdlib::lookup_qualified_segs(&segments)
+                .is_some_and(|spec| spec.canonical == "Alternative.guard")
+        }
+        _ => false,
+    };
+    if is_guard {
+        crate::stdlib::alternative_guard_target(instance)
+    } else {
+        None
+    }
+}
+
+fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
+    if let Some(instance) = ctx
+        .class_sites
+        .and_then(|sites| sites.get(&expr.span))
+        .and_then(|classes| classes.get("Alternative"))
+        && let Some(canonical) = guard_target(&expr.node, locals, ctx, instance)
+    {
+        return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
+            canonical: Rc::from(canonical),
+            arity: 1,
+        }));
+    }
+    let lowered = match &expr.node {
         Expr::Unit => EvalExpr::Unit,
         Expr::Nat(n) => EvalExpr::Nat(n.clone()),
         Expr::Rat(r) => EvalExpr::Rat(r.clone()),
@@ -2281,24 +2331,20 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
             if elems.is_empty() {
                 EvalExpr::Unit
             } else {
-                let lowered_elems: Vec<EvalExprRef> = elems
-                    .iter()
-                    .map(|e| lower_expr(&e.node, locals, ctx))
-                    .collect();
+                let lowered_elems: Vec<EvalExprRef> =
+                    elems.iter().map(|e| lower_expr(e, locals, ctx)).collect();
                 EvalExpr::Tuple(Rc::from(lowered_elems))
             }
         }
         Expr::List(elems) => {
-            let lowered_elems: Vec<EvalExprRef> = elems
-                .iter()
-                .map(|e| lower_expr(&e.node, locals, ctx))
-                .collect();
+            let lowered_elems: Vec<EvalExprRef> =
+                elems.iter().map(|e| lower_expr(e, locals, ctx)).collect();
             EvalExpr::List(Rc::from(lowered_elems))
         }
         Expr::Record { name, fields } => {
             let lowered_fields: Vec<(Rc<str>, EvalExprRef)> = fields
                 .iter()
-                .map(|(k, v)| (Rc::from(k.as_str()), lower_expr(&v.node, locals, ctx)))
+                .map(|(k, v)| (Rc::from(k.as_str()), lower_expr(v, locals, ctx)))
                 .collect();
             EvalExpr::Record {
                 name: Rc::from(name.as_str()),
@@ -2306,7 +2352,7 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
             }
         }
         Expr::FieldAccess { target, field } => {
-            let lowered_target = lower_expr(&target.node, locals, ctx);
+            let lowered_target = lower_expr(target, locals, ctx);
             if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, field) {
                 let root_is_local = locals.contains(root_var);
                 let (mod_key, sym) = match rest_segs.split_last() {
@@ -2341,16 +2387,16 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
                 }
             }
         }
-        Expr::Neg(inner) => EvalExpr::Neg(lower_expr(&inner.node, locals, ctx)),
-        Expr::Lazy(inner) => EvalExpr::Lazy(lower_expr(&inner.node, locals, ctx)),
+        Expr::Neg(inner) => EvalExpr::Neg(lower_expr(inner, locals, ctx)),
+        Expr::Lazy(inner) => EvalExpr::Lazy(lower_expr(inner, locals, ctx)),
         Expr::App(first, _) => {
             let mut spine = Vec::new();
             let mut cur = expr;
             let mut range = first.span;
-            while let Expr::App(f, a) = cur {
-                spine.push(lower_expr(&a.node, locals, ctx));
+            while let Expr::App(f, a) = &cur.node {
+                spine.push(lower_expr(a, locals, ctx));
                 range = f.span;
-                cur = &f.node;
+                cur = f;
             }
             spine.reverse();
             EvalExpr::App {
@@ -2360,8 +2406,8 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
             }
         }
         Expr::BinOp { op, lhs, rhs } => {
-            let l = lower_expr(&lhs.node, locals, ctx);
-            let r = lower_expr(&rhs.node, locals, ctx);
+            let l = lower_expr(lhs, locals, ctx);
+            let r = lower_expr(rhs, locals, ctx);
             match op {
                 BinOp::And => EvalExpr::ShortCircuit {
                     is_or: false,
@@ -2385,9 +2431,9 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
             then_br,
             else_br,
         } => EvalExpr::Ternary {
-            cond: lower_expr(&cond.node, locals, ctx),
-            then_br: lower_expr(&then_br.node, locals, ctx),
-            else_br: lower_expr(&else_br.node, locals, ctx),
+            cond: lower_expr(cond, locals, ctx),
+            then_br: lower_expr(then_br, locals, ctx),
+            else_br: lower_expr(else_br, locals, ctx),
         },
         Expr::Case {
             scrutinee,
@@ -2408,19 +2454,17 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
                 })
                 .collect();
             EvalExpr::Case {
-                scrutinee: lower_expr(&scrutinee.node, locals, ctx),
+                scrutinee: lower_expr(scrutinee, locals, ctx),
                 branches: Rc::from(lowered_branches),
             }
         }
         Expr::Assume { cond, body } => EvalExpr::Assume {
-            cond: lower_expr(&cond.node, locals, ctx),
-            body: lower_expr(&body.node, locals, ctx),
+            cond: lower_expr(cond, locals, ctx),
+            body: lower_expr(body, locals, ctx),
         },
         Expr::Perform { effect, op, args } => {
-            let lowered_args: Vec<EvalExprRef> = args
-                .iter()
-                .map(|a| lower_expr(&a.node, locals, ctx))
-                .collect();
+            let lowered_args: Vec<EvalExprRef> =
+                args.iter().map(|a| lower_expr(a, locals, ctx)).collect();
             EvalExpr::Perform {
                 effect: effect.as_deref().map(Rc::from),
                 op: Rc::from(op.as_str()),
@@ -2437,7 +2481,7 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
                 let mut ret_locals = locals.clone();
                 let mut binding_hint = 0usize;
                 let pat = lower_pattern(&rc.node.pat.node, &mut ret_locals, &mut binding_hint);
-                let rbody = lower_expr(&rc.node.body.node, &ret_locals, ctx);
+                let rbody = lower_expr(&rc.node.body, &ret_locals, ctx);
                 Rc::new(EvalReturnClause {
                     pat,
                     binding_hint,
@@ -2461,7 +2505,7 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
                         && let Expr::App(callee, resume_arg) = &oc.node.body.node
                         && matches!(callee.node, Expr::Resume)
                     {
-                        Some(lower_expr(&resume_arg.node, &op_locals, ctx))
+                        Some(lower_expr(resume_arg, &op_locals, ctx))
                     } else {
                         None
                     };
@@ -2476,13 +2520,13 @@ fn lower_expr(expr: &Expr, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> Eva
                         op: Rc::from(oc.node.op.as_str()),
                         params: Rc::from(params),
                         kind,
-                        body: lower_expr(&oc.node.body.node, &op_locals, ctx),
+                        body: lower_expr(&oc.node.body, &op_locals, ctx),
                         tail_resume_arg,
                     }
                 })
                 .collect();
             EvalExpr::Handle {
-                body: lower_expr(&body.node, locals, ctx),
+                body: lower_expr(body, locals, ctx),
                 return_clause,
                 op_clauses: Rc::from(lowered_ops),
                 too_many_returns,
@@ -2858,12 +2902,23 @@ fn compile_and_eval_inner(
     let Some(module) = parse_module(file, source, &mut bag) else {
         return Err(bag);
     };
-    check_module(file, source, &module, &mut bag);
+    let sites = check_module_for_lowering(file, source, &module, &mut bag, None);
     if bag.has_errors(false) {
         return Err(bag);
     }
-    eval_function_inner(&module, fn_name, args, config, host)
-        .map_err(|diag| DiagnosticBag::new().with(diag))
+    let class_sites = BTreeMap::from([("package".to_owned(), sites)]);
+    eval_modules_with_host_and_entry(
+        &module,
+        "package",
+        &[],
+        &[],
+        fn_name,
+        args,
+        config,
+        host,
+        Some(&class_sites),
+    )
+    .map_err(|diag| DiagnosticBag::new().with(diag))
 }
 
 /// Evaluates `fn_name` with the given forced `args` against a parsed [`Module`].
@@ -2931,6 +2986,7 @@ pub(crate) fn eval_modules_with_host(
         args,
         config,
         host,
+        None,
     )
 }
 
@@ -2944,12 +3000,14 @@ pub(crate) fn eval_modules_with_host_and_entry(
     args: Vec<Value>,
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
+    class_sites: Option<&BTreeMap<String, ResolvedClassSites>>,
 ) -> Result<EvalOutcome, Diagnostic> {
     let program = Program::from_modules_with_entry_and_host(
         entry_module,
         imported,
         host_modules,
         entry_module_key,
+        class_sites,
     );
     let fn_def = if let Some(f) = program.functions.get(fn_name).cloned() {
         f

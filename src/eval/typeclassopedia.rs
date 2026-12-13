@@ -285,6 +285,18 @@ impl Machine<'_> {
             ("Alternative.alt" | "MonadPlus.mplus", [left, right]) => self
                 .choice(left, right)
                 .and_then(|val| return_value(val, tail)),
+            ("__typeclass_guard_list", [RuntimeVal::Bool(condition)]) => {
+                let unit = condition.then_some(RuntimeVal::Unit);
+                return_value(vec_to_list_val(unit.into_iter().collect()), tail)
+            }
+            ("__typeclass_guard_maybe", [RuntimeVal::Bool(condition)]) => {
+                let value = if *condition {
+                    make_just(RuntimeVal::Unit)
+                } else {
+                    make_nothing()
+                };
+                return_value(value, tail)
+            }
             ("Alternative.guard", [RuntimeVal::Bool(true)]) => return_value(
                 if self.alternative_kind() {
                     vec_to_list_val(vec![RuntimeVal::Unit])

@@ -2265,6 +2265,7 @@ fn lower_expr(
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
+        ctx.ensure_typeclass_builtin(&func);
         if arity == 0 {
             return Ok(build_saturated_call(func, Vec::new(), 0, tail_pos));
         }
@@ -2688,6 +2689,17 @@ fn class_method_target(
     if ctx.fn_ret_types.contains_key(&name) {
         return None;
     }
+    let target = match name.as_str() {
+        "Alternative.guard" => crate::stdlib::alternative_guard_target(sites.get("Alternative")?)
+            .map(|target| (target, 1)),
+        "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {
+            Some(("__typeclass_lift_a2_identity", 3))
+        }
+        _ => None,
+    };
+    if let Some((func, arity)) = target {
+        return Some((func.to_owned(), arity));
+    }
     let (class, op, arity) = match name.as_str() {
         "Read.read" => ("Read", "__read", 1),
         "show" => ("Show", "__show", 1),
@@ -2725,6 +2737,7 @@ fn lower_app_chain(
         args.push(lower_spanned_expr(ctx, arg, scope, false, bag)?);
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
+        ctx.ensure_typeclass_builtin(&func);
         return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
 

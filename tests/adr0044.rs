@@ -413,6 +413,22 @@ main = Comonad.extend headOf (NonEmpty True [False, True])
 "#,
         ),
         (
+            "List guard",
+            r#"
+import std::Alternative
+pub main :: List Unit
+main = Alternative.guard True
+"#,
+        ),
+        (
+            "Maybe guard",
+            r#"
+import std::Control::Applicative
+pub main :: Maybe Unit
+main = Applicative.guard False
+"#,
+        ),
+        (
             "Pure splitA",
             r#"
 import std::Control::Arrow
@@ -442,6 +458,16 @@ second :: Int
 second = (-1) + 6
 pub main :: Maybe (Int, Int)
 main = Arrow.runKleisli (Arrow.splitA a b) (first, second)
+"#,
+        ),
+        (
+            "Identity liftA2",
+            r#"
+import std::Data::Functor::Identity
+add :: Int -> Int -> Int
+add x y = x + y
+pub main :: Int
+main = Identity.runIdentity (liftA2 add (Identity 1) (Identity 2))
 "#,
         ),
         (
@@ -478,13 +504,31 @@ main = Category.cid 42
 }
 
 #[test]
-fn adr0044_i2_identity_lift_a2() {
+fn adr0044_i1_guard_resolves_each_result_type() {
     let source = r#"
-import std::Data::Functor::Identity
-add :: Int -> Int -> Int
-add x y = x + y
-pub main :: Int
-main = Identity.runIdentity (liftA2 add (Identity 1) (Identity 2))
+import std::Alternative
+requireList :: List Unit -> List Unit
+requireList values = values
+asMaybe :: Bool -> Maybe Unit
+asMaybe = guard
+pub main :: (List Unit, List Unit, Maybe Unit, Maybe Unit)
+main = (requireList (guard True), guard False, asMaybe True, Alternative.guard False)
 "#;
-    assert_eq!(evaluate(source).unwrap(), int(3));
+    let compiled = compile_and_run_compiled(
+        "adr0044_guard.emet",
+        source,
+        "main",
+        vec![],
+        &EvalConfig::default(),
+        &BuildConfig::default(),
+    )
+    .unwrap();
+    let expected = Value::Tuple(vec![
+        Value::List(vec![Value::Unit]),
+        Value::List(vec![]),
+        just(Value::Unit),
+        nothing(),
+    ]);
+    assert_eq!(evaluate(source).unwrap(), expected);
+    assert_eq!(compiled.value, expected);
 }

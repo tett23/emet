@@ -5212,3 +5212,11 @@ pub fn parsed_stdlib_module(module: &str) -> Option<&'static Module> {
     let norm = normalize_module_name(module);
     parsed_stdlib_modules().get(norm)
 }
+
+pub(crate) fn alternative_guard_target(instance: &str) -> Option<&'static str> {
+    match instance {
+        "Maybe" => Some("__typeclass_guard_maybe"),
+        "List" => Some("__typeclass_guard_list"),
+        _ => None,
+    }
+}

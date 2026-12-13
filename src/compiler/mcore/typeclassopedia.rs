@@ -1,7 +1,13 @@
-use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, LowerCtx, PrimOp, Purity};
+use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, LowerCtx, PrimOp, Purity};
 
 impl LowerCtx {
     pub(super) fn ensure_typeclass_builtin(&mut self, name: &str) {
+        if matches!(name, "__typeclass_guard_maybe" | "__typeclass_guard_list") {
+            if self.generated_typeclass_funcs.insert(name.to_owned()) {
+                self.lower_guard(name);
+            }
+            return;
+        }
         if matches!(
             name,
             "Alternative.alt"
@@ -12,6 +18,7 @@ impl LowerCtx {
                 | "Comonad.extract"
                 | "Comonad.duplicate"
                 | "Comonad.extend"
+                | "__typeclass_lift_a2_identity"
                 | "Contravariant.contramap"
                 | "Semigroupoid.comp"
         ) {
@@ -23,6 +30,7 @@ impl LowerCtx {
                     "Bifunctor.second" => self.lower_bifunctor(name, false, true),
                     "Comonad.extract" => self.lower_extract(),
                     "Comonad.duplicate" => self.lower_duplicate(),
+                    "__typeclass_lift_a2_identity" => self.lower_identity_lift_a2(),
                     "Comonad.extend" => self.lower_extend(),
                     "Contravariant.contramap" => self.lower_contramap(),
                     "Semigroupoid.comp" => self.lower_semigroupoid_comp(),
@@ -108,6 +116,55 @@ impl LowerCtx {
             return_type: None,
             purity: Purity::TotalPure,
         });
+    }
+
+    fn lower_guard(&mut self, name: &str) {
+        let unit = CoreExpr::Lit(CoreLit::Unit);
+        let (success, failure) = if name == "__typeclass_guard_list" {
+            (
+                CoreExpr::MakeList(vec![unit]),
+                CoreExpr::MakeList(Vec::new()),
+            )
+        } else {
+            (
+                construct("Just", "Maybe", 1, vec![unit]),
+                construct("Nothing", "Maybe", 0, Vec::new()),
+            )
+        };
+        self.typeclass_function(
+            name,
+            &["condition"],
+            CoreExpr::If {
+                cond: Box::new(var("condition")),
+                then_br: Box::new(success),
+                else_br: Box::new(failure),
+            },
+        );
+    }
+
+    fn lower_identity_lift_a2(&mut self) {
+        let mapped = wrap(
+            "Identity",
+            core_call(
+                "function",
+                vec![var("left_value"), var("right_value")],
+                false,
+            ),
+        );
+        let right = CoreExpr::Case {
+            scrutinee: Box::new(var("right")),
+            alts: vec![constructor_pattern("Identity", &["right_value"], mapped)],
+            default: Some(Box::new(CoreExpr::MatchFail)),
+        };
+        self.typeclass_function(
+            "__typeclass_lift_a2_identity",
+            &["function", "left", "right"],
+            CoreExpr::Case {
+                scrutinee: Box::new(var("left")),
+                alts: vec![constructor_pattern("Identity", &["left_value"], right)],
+                default: Some(Box::new(CoreExpr::MatchFail)),
+            },
+        );
     }
 
     fn lower_alternative_choice(&mut self, name: &str) {

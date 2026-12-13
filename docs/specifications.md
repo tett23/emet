@@ -226,6 +226,9 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 - **Typeclassopedia の追加モジュール**：短い名前と Haskell に対応する階層名から参照できる（[ADR 0044](adr/0044-typeclassopedia-hierarchy.md)）。
   たとえば `std::Arrow` と `std::Control::Arrow` は同じモジュールを参照する。
   `Identity` と `Kleisli` などのラッパ型、および新しいメソッドは対応するモジュールから公開する。
+  `Alternative.guard` は結果型に応じて `Maybe Unit` または `List Unit` を返す。
+  `Arrow.splitA` は入力ペアの要素ごとに左から順に関数を適用し、`Kleisli` ではモナドの順序と短絡に従う。
+  `Identity` の `liftA2` は二つの値を取り出して関数に渡し、結果を `Identity` で包む。
   `Prelude` の無修飾公開集合は 124 関数である。
 - **packed バイト列とテキスト**。バイト列の型 `Bytes` と `ByteString`、UTF-8 テキストの型 `Text`、文字列リテラルの型 `String` はそれぞれ独立して扱う（[ADR 0045](adr/0045-bytestring-and-text-types.md)）。
   `ByteString` と `Text` は `Eq`、`Ord`、`Show`、`Read`、`Semigroup`、`Monoid` のインスタンスを提供する。

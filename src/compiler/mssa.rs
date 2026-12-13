@@ -967,6 +967,23 @@ enum VmIntrinsic {
 }
 
 impl VmIntrinsic {
+    fn arity(self) -> usize {
+        match self {
+            Self::Mfix | Self::ArrowLoop | Self::ArrowChoice { .. } => 1,
+            Self::MfixReader
+            | Self::PureFeedback
+            | Self::KleisliFeedback
+            | Self::ChoiceApply { kleisli: false, .. }
+            | Self::MapReaderChoice { .. }
+            | Self::ReaderPure
+            | Self::ArrowSplit => 2,
+            Self::ReaderFeedback
+            | Self::ChoiceApply { kleisli: true, .. }
+            | Self::SplitApply { .. } => 3,
+            Self::SplitReader => 4,
+        }
+    }
+
     fn from_symbol(name: &str) -> Option<Self> {
         Some(match name {
             "MonadFix.mfix" => Self::Mfix,
@@ -1144,6 +1161,7 @@ impl<'a> Vm<'a> {
             let arity = match target {
                 VmCallTarget::Function(function) => function.params.len(),
                 VmCallTarget::PackedBuiltin(_, arity) => arity,
+                VmCallTarget::Intrinsic(intrinsic) => intrinsic.arity(),
                 VmCallTarget::BytesBuiltin(name) => {
                     crate::stdlib::lookup_by_canonical(name)
                         .expect("resolved Bytes builtin has a standard library signature")
