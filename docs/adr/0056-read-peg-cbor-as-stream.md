@@ -1,6 +1,6 @@
 # ADR 0056: 外部 peg-hs の CBOR を標準出力から逐次復号する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
