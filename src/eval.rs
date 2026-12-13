@@ -35,7 +35,9 @@ use crate::syntax::{
     TypeExpr, WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
-use crate::typesys::{ResolvedClassSites, check_module_for_lowering};
+use crate::typesys::{
+    ResolvedClassSites, Ty, check_module_for_lowering, concretize, subst_evidence,
+};
 
 /// Default deterministic evaluation step budget.
 pub const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
@@ -275,6 +277,19 @@ enum EvalExpr {
         global_target: EvalGlobalTarget,
     },
     Qualified(EvalQualifiedTarget),
+    /// A standard method selected at run time from the evidence of the
+    /// enclosing constrained function (Emet ADR 0054).
+    EvidenceMethod {
+        canonical: Rc<str>,
+        params: Rc<BTreeMap<String, Ty>>,
+        fallback: EvalExprRef,
+    },
+    /// A reference to a constrained function together with the types its
+    /// type variables were instantiated with (Emet ADR 0054).
+    EvidenceFn {
+        fn_idx: usize,
+        evidence: Rc<BTreeMap<String, Ty>>,
+    },
     Con(Rc<str>),
     Tuple(Rc<[EvalExprRef]>),
     List(Rc<[EvalExprRef]>),
@@ -624,6 +639,11 @@ enum EnvNode {
         bindings: BTreeMap<String, LocalBinding>,
         parent: Env,
     },
+    /// Class evidence of the constrained function whose body runs below.
+    Evidence {
+        evidence: Rc<BTreeMap<String, Ty>>,
+        parent: Env,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -667,6 +687,26 @@ impl Env {
         Self(Rc::new(EnvNode::LocalFrame { bindings, parent }))
     }
 
+    fn with_evidence(evidence: Rc<BTreeMap<String, Ty>>, parent: Env) -> Self {
+        Self(Rc::new(EnvNode::Evidence { evidence, parent }))
+    }
+
+    /// The evidence of the innermost constrained function this environment
+    /// belongs to.
+    fn evidence(&self) -> Option<&Rc<BTreeMap<String, Ty>>> {
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            cur = match &*node.0 {
+                EnvNode::Evidence { evidence, .. } => return Some(evidence),
+                EnvNode::Scope { parent, .. }
+                | EnvNode::SmallScope { parent, .. }
+                | EnvNode::ModuleWhereFrame { parent, .. } => parent.as_ref(),
+                EnvNode::LocalFrame { parent, .. } => Some(parent),
+            };
+        }
+        None
+    }
+
     fn module_where_frame(
         bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
         parent: Option<Env>,
@@ -689,7 +729,9 @@ impl Env {
                 EnvNode::SmallScope { parent, .. } | EnvNode::ModuleWhereFrame { parent, .. } => {
                     cur = parent.as_ref();
                 }
-                EnvNode::LocalFrame { parent, .. } => cur = Some(parent),
+                EnvNode::LocalFrame { parent, .. } | EnvNode::Evidence { parent, .. } => {
+                    cur = Some(parent);
+                }
             }
         }
         None
@@ -767,6 +809,7 @@ impl Env {
                     }
                     cur = Some(parent);
                 }
+                EnvNode::Evidence { parent, .. } => cur = Some(parent),
             }
         }
         None
@@ -2217,31 +2260,24 @@ fn lower_fun_eqs(
     Rc::from(lowered)
 }
 
-fn typed_standard_target(
+/// The standard method `expr` names, before instance selection.
+fn standard_canonical(
     expr: &Expr,
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
-    classes: &BTreeMap<String, &'static str>,
-) -> Option<(&'static str, usize)> {
-    let specialize = |canonical: &str| match canonical {
-        "Arrow.arr" => crate::stdlib::arrow_arr_target(classes).map(|target| (target, 1)),
-        "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
-        "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
-        "Category.cid" => crate::stdlib::category_cid_target(classes).map(|target| (target, 0)),
-        _ => crate::stdlib::alternative_target(canonical, classes),
-    };
-    let canonical = match expr {
-        Expr::Var(name) if !locals.contains(name) => {
-            return match ctx.resolve_global_target(name) {
-                EvalGlobalTarget::Builtin { canonical, .. } => specialize(&canonical),
-                EvalGlobalTarget::ClassMethod { .. } => {
-                    let &(canonical, _) = ctx.std_unqualified.get(name)?;
-                    specialize(canonical)
-                }
-                _ => None,
-            };
-        }
-        Expr::Qualified(segments) => crate::stdlib::lookup_qualified_segs(segments)?.canonical,
+) -> Option<Rc<str>> {
+    match expr {
+        Expr::Var(name) if !locals.contains(name) => match ctx.resolve_global_target(name) {
+            EvalGlobalTarget::Builtin { canonical, .. } => Some(canonical),
+            EvalGlobalTarget::ClassMethod { .. } => {
+                let &(canonical, _) = ctx.std_unqualified.get(name)?;
+                Some(Rc::from(canonical))
+            }
+            _ => None,
+        },
+        Expr::Qualified(segments) => Some(Rc::from(
+            crate::stdlib::lookup_qualified_segs(segments)?.canonical,
+        )),
         Expr::FieldAccess { target, field } => {
             let (root, rest) = extract_field_chain(&target.node, field)?;
             if locals.contains(root) || ctx.fn_indices.contains_key(root) {
@@ -2251,22 +2287,81 @@ fn typed_standard_target(
                 .chain(rest)
                 .map(str::to_owned)
                 .collect();
-            crate::stdlib::lookup_qualified_segs(&segments)?.canonical
+            Some(Rc::from(
+                crate::stdlib::lookup_qualified_segs(&segments)?.canonical,
+            ))
         }
-        _ => return None,
-    };
-    specialize(canonical)
+        _ => None,
+    }
+}
+
+/// The builtin implementing the standard method `canonical` for the
+/// instances in `classes`.
+fn specialize_standard(
+    canonical: &str,
+    classes: &BTreeMap<String, &'static str>,
+) -> Option<(&'static str, usize)> {
+    match canonical {
+        "Arrow.arr" => crate::stdlib::arrow_arr_target(classes).map(|target| (target, 1)),
+        "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
+        "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
+        "Category.cid" => crate::stdlib::category_cid_target(classes).map(|target| (target, 0)),
+        _ => crate::stdlib::alternative_target(canonical, classes),
+    }
+}
+
+fn typed_standard_target(
+    expr: &Expr,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+    classes: &BTreeMap<String, &'static str>,
+) -> Option<(&'static str, usize)> {
+    specialize_standard(&standard_canonical(expr, locals, ctx)?, classes)
 }
 
 fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
-    if let Some(classes) = ctx.class_sites.and_then(|sites| sites.get(&expr.span))
-        && let Some((canonical, arity)) = typed_standard_target(&expr.node, locals, ctx, classes)
-    {
-        return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-            canonical: Rc::from(canonical),
-            arity,
-        }));
+    if let Some(sites) = ctx.class_sites {
+        if let Some(classes) = sites.concrete.get(&expr.span)
+            && let Some((canonical, arity)) =
+                typed_standard_target(&expr.node, locals, ctx, classes)
+        {
+            return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
+                canonical: Rc::from(canonical),
+                arity,
+            }));
+        }
+        // A standard method whose instance depends on the enclosing
+        // function's evidence (Emet ADR 0054).
+        if let Some(params) = sites.params.get(&expr.span)
+            && let Some(canonical) = standard_canonical(&expr.node, locals, ctx)
+        {
+            return EvalExprRef::new(EvalExpr::EvidenceMethod {
+                canonical,
+                params: Rc::new(params.clone()),
+                fallback: lower_expr_node(expr, locals, ctx),
+            });
+        }
+        // A reference to a constrained function passes the evidence the
+        // type checker resolved for it.
+        if let Expr::Var(name) = &expr.node
+            && !locals.contains(name)
+            && let Some(evidence) = sites.calls.get(&expr.span)
+            && let EvalGlobalTarget::FnIdx(fn_idx) = ctx.resolve_global_target(name)
+        {
+            return EvalExprRef::new(EvalExpr::EvidenceFn {
+                fn_idx,
+                evidence: Rc::new(evidence.clone()),
+            });
+        }
     }
+    lower_expr_node(expr, locals, ctx)
+}
+
+fn lower_expr_node(
+    expr: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> EvalExprRef {
     let lowered = match &expr.node {
         Expr::Unit => EvalExpr::Unit,
         Expr::Nat(n) => EvalExpr::Nat(n.clone()),
@@ -4788,6 +4883,66 @@ impl<'a> Machine<'a> {
                     ));
                 };
                 Ok(Control::ApplyVal { val, tail })
+            }
+            EvalExpr::EvidenceMethod {
+                canonical,
+                params,
+                fallback,
+            } => {
+                let target = env.evidence().and_then(|evidence| {
+                    let classes: BTreeMap<String, &'static str> = params
+                        .iter()
+                        .flat_map(|(class, ty)| concretize(class, &subst_evidence(ty, evidence)))
+                        .collect();
+                    specialize_standard(canonical, &classes)
+                });
+                match target {
+                    Some((canonical, 0)) => {
+                        self.eval_builtin_fn_control(canonical, Vec::new(), tail)
+                    }
+                    Some((canonical, arity)) => Ok(Control::ApplyVal {
+                        val: RuntimeVal::BuiltinFn {
+                            name: canonical.to_owned(),
+                            arity,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    }),
+                    None => Ok(Control::Eval {
+                        expr: fallback.clone(),
+                        env,
+                        tail,
+                    }),
+                }
+            }
+            EvalExpr::EvidenceFn { fn_idx, evidence } => {
+                let fn_def = Rc::clone(&self.program.fn_table[*fn_idx]);
+                let evidence = match env.evidence() {
+                    Some(outer) => Rc::new(
+                        evidence
+                            .iter()
+                            .map(|(var, ty)| (var.clone(), subst_evidence(ty, outer)))
+                            .collect(),
+                    ),
+                    None => Rc::clone(evidence),
+                };
+                let base = fn_def
+                    .captured_env
+                    .clone()
+                    .unwrap_or_else(|| self.program.top_env());
+                let defining = Some(Env::with_evidence(evidence, base));
+                if fn_def.arity == 0 {
+                    self.invoke_fn_control(fn_def, defining, Vec::new(), tail)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::PartialFn {
+                            fn_def,
+                            defining,
+                            args: Vec::new(),
+                        },
+                        tail,
+                    })
+                }
             }
             EvalExpr::Qualified(qtarget) => match qtarget {
                 EvalQualifiedTarget::Builtin { canonical, arity } => {
@@ -14020,6 +14175,7 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                 layers.push(layer);
                 cur = Some(parent);
             }
+            EnvNode::Evidence { parent, .. } => cur = Some(parent),
         }
     }
     layers

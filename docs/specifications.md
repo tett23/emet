@@ -122,6 +122,18 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 `Bifunctor` の `bimap`、`first`、`second` と `Comonad.extend` は、適用中にコールバックを呼び、その効果行をメソッドの効果行に含める。
 `Comonad.extract (Comonad.duplicate x)` は `x` と同じ型を返す。
 
+標準型クラスの制約を持つ多相関数では、型検査が呼び出し元ごとに選んだ標準インスタンスを、直接評価器と mSSA の両方が使う（[ADR 0054](adr/0054-pass-standard-class-evidence.md)）。
+対象のクラスは、降下でインスタンスを選ぶ `Read`、`Show`、`Semigroup`、`Monoid`、`Ord`、`Alternative`、`Applicative`、`Functor`、`MonadPlus`、`Arrow`、`ArrowApply`、`ArrowZero`、`Category` である。
+型検査は、対象のクラスのメソッド参照ごとに、具象インスタンスと、制約付き関数の型変数を含むクラス引数を分けて記録する。
+型検査は、制約付き関数の参照ごとに、その関数の型変数を具体化した型も記録する。
+`Kleisli m` の `Category`、`Arrow`、`ArrowApply`、`ArrowZero` のインスタンスでは、`m` を具体化した型から `Monad` のインスタンスも定める。
+mCore の降下は、利用者が定義した型クラスの制約を持たない関数を、具体化した型の組ごとに一度だけ複製して降下し、複製の本体のメソッド参照に具象インスタンスを使う。
+具体化した型に型変数が残る参照は、複製を作らずに従来の経路で降下する。
+直接評価器は、具体化した型を関数の呼び出し環境に置き、本体の `Alternative`、`MonadPlus`、`Arrow`、`ArrowApply`、`ArrowZero`、`Category` のメソッド参照を、実行時にその型から選ぶ。
+直接評価器は、ほかのメソッド参照を従来どおり実行時の値から選ぶ。
+部分適用した値と本体で作った関数値は呼び出し環境を保持するため、作った時点の型でメソッドを選ぶ。
+利用者が定義した型クラスの制約を持つ関数は、従来どおり辞書引数と単相化で降下する。
+
 ## Algebraic Effect システム
 
 `emet` は `IO` モナドおよび `unsafePerformIO` を持たず、すべての作用を Koka 風の行多相 Algebraic Effect として型表現する（[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)）。
