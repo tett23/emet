@@ -1,0 +1,8 @@
+redundant :: Bool -> Int
+redundant _ = 1
+redundant True = 2
+
+redundantGuard :: Int -> Int
+redundantGuard x
+  | otherwise = 0
+  | x > 0 = 1

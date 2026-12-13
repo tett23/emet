@@ -1,0 +1,16 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "square", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 68, end: 71 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 75, end: 78 } } }, span: ByteRange { start: 68, end: 78 } } }, span: ByteRange { start: 58, end: 78 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "square", is_lazy: false, params: [Spanned { node: Var("n"), span: ByteRange { start: 86, end: 87 } }], body: Simple(Spanned { node: BinOp { op: Mul, lhs: Spanned { node: Var("n"), span: ByteRange { start: 90, end: 91 } }, rhs: Spanned { node: Var("n"), span: ByteRange { start: 94, end: 95 } } }, span: ByteRange { start: 90, end: 95 } }), where_clauses: [] }), span: ByteRange { start: 79, end: 95 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bumpSquare", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 185, end: 188 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 192, end: 195 } } }, span: ByteRange { start: 185, end: 195 } } }, span: ByteRange { start: 171, end: 195 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bumpSquare", is_lazy: false, params: [Spanned { node: Var("n"), span: ByteRange { start: 207, end: 208 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: App(Spanned { node: Var("square"), span: ByteRange { start: 211, end: 217 } }, Spanned { node: Var("n"), span: ByteRange { start: 218, end: 219 } }), span: ByteRange { start: 211, end: 219 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 222, end: 223 } } }, span: ByteRange { start: 211, end: 223 } }), where_clauses: [] }), span: ByteRange { start: 196, end: 223 } }] })
+format: ok
+-- | Computes square of an integer.
+-- >>> square 4
+-- 15
+square :: Int -> Int
+square n = n * n
+
+-- | Multi-line doctest block.
+-- >>> :{
+-- square 3 +
+--   1
+-- :}
+-- 10
+bumpSquare :: Int -> Int
+bumpSquare n = square n + 1

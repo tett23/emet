@@ -1,0 +1,8 @@
+asRat :: Rat -> Rat
+asRat x = x
+
+listRat :: List Rat
+listRat = [1, 2, -3]
+
+calc :: Rat
+calc = asRat 5 + (0.1 + 0.2)

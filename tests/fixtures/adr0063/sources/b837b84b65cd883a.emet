@@ -1,0 +1,3 @@
+__emet_repl_expr__ = (
+File.read "secret.txt"
+)

@@ -1,0 +1,7 @@
+import golem::pdf::{makeDoc, renderDoc}
+
+pub runDoc :: <GolemEnv> String
+runDoc = renderDoc (makeDoc ()) "Same"
+
+pub readEnv :: <GolemEnv> String
+readEnv = perform GolemEnv.getVar "K"

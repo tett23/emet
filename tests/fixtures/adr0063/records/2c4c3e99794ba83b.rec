@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Control", "Category"]), items: Module, empty: false }, span: ByteRange { start: 1, end: 30 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 43, end: 46 } } }, span: ByteRange { start: 31, end: 46 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Category", "cid"]), span: ByteRange { start: 54, end: 66 } }, Spanned { node: Nat(BigNat { limbs: [42] }), span: ByteRange { start: 67, end: 69 } }), span: ByteRange { start: 54, end: 69 } }), where_clauses: [] }), span: ByteRange { start: 47, end: 69 } }] })
+format: ok
+import std::Control::Category
+pub main :: Int
+main = Category.cid 42

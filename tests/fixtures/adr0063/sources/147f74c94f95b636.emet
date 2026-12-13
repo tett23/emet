@@ -1,0 +1,10 @@
+import golem::pdf::{makeDoc, renderDoc, failHost}
+
+pub runDoc :: <GolemEnv> String
+runDoc = renderDoc (makeDoc ()) "Hello"
+
+pub readEnv :: <GolemEnv> String
+readEnv = perform GolemEnv.getVar "KEY"
+
+pub triggerFail :: String
+triggerFail = failHost ()

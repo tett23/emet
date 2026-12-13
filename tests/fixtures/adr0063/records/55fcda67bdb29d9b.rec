@@ -1,0 +1,12 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Private, name: "User", params: [], ctors: [Spanned { node: DataCtor { name: "User", kind: Record([Spanned { node: RecordField { vis: Private, name: "userId", ty: Spanned { node: Con("Int"), span: ByteRange { start: 57, end: 60 } } }, span: ByteRange { start: 47, end: 60 } }, Spanned { node: RecordField { vis: Private, name: "userName", ty: Spanned { node: Con("String"), span: ByteRange { start: 74, end: 80 } } }, span: ByteRange { start: 62, end: 80 } }]) }, span: ByteRange { start: 40, end: 82 } }], deriving: [] }, span: ByteRange { start: 28, end: 82 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "greet", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("User"), span: ByteRange { start: 93, end: 97 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 101, end: 107 } } }, span: ByteRange { start: 93, end: 107 } } }, span: ByteRange { start: 84, end: 107 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "greet", is_lazy: false, params: [Spanned { node: Var("u"), span: ByteRange { start: 114, end: 115 } }], body: Simple(Spanned { node: BinOp { op: Concat, lhs: Spanned { node: FieldAccess { target: Spanned { node: Var("u"), span: ByteRange { start: 118, end: 119 } }, field: "userName" }, span: ByteRange { start: 118, end: 128 } }, rhs: Spanned { node: String("(["), span: ByteRange { start: 132, end: 136 } } }, span: ByteRange { start: 118, end: 136 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "prefix", is_lazy: false, params: [], body: Simple(Spanned { node: String("hi"), span: ByteRange { start: 160, end: 164 } }), where_clauses: [] }), span: ByteRange { start: 151, end: 164 } }], span: ByteRange { start: 139, end: 168 } }] }), span: ByteRange { start: 108, end: 168 } }] })
+format: ok
+-- unclosed comment paren (
+data User = User { userId :: Int, userName :: String }
+
+greet :: User -> String
+greet u = u.userName ++ "(["
+  where {
+    prefix = "hi"
+  }
+
+broken :: Int ->

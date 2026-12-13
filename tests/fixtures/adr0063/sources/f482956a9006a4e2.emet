@@ -1,0 +1,1 @@
+_std :: MonadFail m => String -> m a

@@ -1,0 +1,7 @@
+import std::Test::Spec
+
+badFileAction :: Unit -> <File> Unit
+badFileAction () = perform File.write "oops.txt" "bad"
+
+tests :: TestTree
+tests = it "raw file fails" badFileAction

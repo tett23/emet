@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 19, end: 22 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("File"), span: ByteRange { start: 27, end: 31 } }, Spanned { node: Con("Console"), span: ByteRange { start: 33, end: 40 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("Int"), span: ByteRange { start: 42, end: 45 } } }, span: ByteRange { start: 19, end: 45 } } }, span: ByteRange { start: 14, end: 45 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 48, end: 49 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 52, end: 53 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "a", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 66, end: 67 } }), where_clauses: [] }), span: ByteRange { start: 62, end: 67 } }], span: ByteRange { start: 54, end: 69 } }] }), span: ByteRange { start: 46, end: 69 } }] })
+format: ok
+-- CST header
+f :: Int -> <Console, File> Int
+f x = x where {
+  a = 1
+}

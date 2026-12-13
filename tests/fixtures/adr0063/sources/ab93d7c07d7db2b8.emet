@@ -1,0 +1,13 @@
+-- Use generated lists to check that reversing twice restores the input.
+-- Run: emet test examples/tests/Reverse.emet --seed 7 --no-history --format json
+-- To see a failure, copy this file and change the final items in checkReverse to [].
+
+import std::List::{reverse}
+import std::Test::Assert
+import std::Test::Prop
+
+checkReverse :: List Int -> <Fail, Rand, Trace> Unit
+checkReverse items = shouldBe (reverse (reverse items)) []
+
+tests :: TestTree
+tests = prop "reverse-twice" (list (linear 0 12) (int (linear (-10) 10))) checkReverse

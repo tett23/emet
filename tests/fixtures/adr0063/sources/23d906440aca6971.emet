@@ -1,0 +1,5 @@
+badWhere :: Int
+badWhere = loop
+  where {
+    loop = loop
+  }

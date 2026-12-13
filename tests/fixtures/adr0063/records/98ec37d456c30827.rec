@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Map"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "idInt", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 26, end: 29 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 33, end: 36 } } }, span: ByteRange { start: 26, end: 36 } } }, span: ByteRange { start: 17, end: 36 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "idInt", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 43, end: 44 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 47, end: 48 } }), where_clauses: [] }), span: ByteRange { start: 37, end: 48 } }] })
+format: ok
+import std::Map
+
+idInt :: Int -> Int
+idInt x = x

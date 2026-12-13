@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: Class { annotations: [], vis: Private, supers: [], name: "Functor", params: [TypeParam { name: "f", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "fmap", ty: Spanned { node: Fun { param: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 35, end: 36 } }, effect: None, ret: Spanned { node: Var("b"), span: ByteRange { start: 40, end: 41 } } }, span: ByteRange { start: 35, end: 41 } }, effect: None, ret: Spanned { node: Fun { param: Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 46, end: 47 } }, Spanned { node: Var("a"), span: ByteRange { start: 48, end: 49 } }), span: ByteRange { start: 46, end: 49 } }, effect: None, ret: Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 53, end: 54 } }, Spanned { node: Var("b"), span: ByteRange { start: 55, end: 56 } }), span: ByteRange { start: 53, end: 56 } } }, span: ByteRange { start: 46, end: 56 } } }, span: ByteRange { start: 35, end: 56 } } }, span: ByteRange { start: 26, end: 56 } }], defaults: [] }, span: ByteRange { start: 0, end: 58 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Functor", args: [Spanned { node: Con("Int"), span: ByteRange { start: 77, end: 80 } }], methods: [Spanned { node: FunEq { annotations: [], name: "fmap", is_lazy: false, params: [Spanned { node: Var("f"), span: ByteRange { start: 96, end: 97 } }, Spanned { node: Var("x"), span: ByteRange { start: 98, end: 99 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 102, end: 103 } }), where_clauses: [] }, span: ByteRange { start: 91, end: 103 } }] }, span: ByteRange { start: 60, end: 105 } }] })
+format: ok
+class Functor f where {
+  fmap :: (a -> b) -> f a -> f b
+}
+
+instance Functor Int where {
+  fmap f x = x
+}

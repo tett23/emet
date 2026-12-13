@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "g", is_lazy: false, ty: Spanned { node: EffectAnnotated { effect: EffectRowExpr { effects: [Spanned { node: Con("File"), span: ByteRange { start: 6, end: 10 } }], tail: None, bare_vars: [] }, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 19, end: 22 } } }, span: ByteRange { start: 12, end: 22 } } }, span: ByteRange { start: 5, end: 22 } } }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "g", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 25, end: 26 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 29, end: 30 } }), where_clauses: [] }), span: ByteRange { start: 23, end: 30 } }] })
+format: ok
+g :: <File> Int -> Int
+g x = x

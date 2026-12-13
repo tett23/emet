@@ -1,0 +1,3 @@
+pub data Box = MkA Int
+pub val :: Int
+val = 1

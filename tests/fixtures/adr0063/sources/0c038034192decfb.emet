@@ -1,0 +1,1 @@
+_std :: Fractional a => a -> a

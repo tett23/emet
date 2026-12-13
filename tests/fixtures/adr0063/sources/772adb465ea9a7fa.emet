@@ -1,0 +1,5 @@
+calc :: Int -> Int -> Int
+calc x y = let_val + y
+  where {
+    let_val = x + 1
+  }

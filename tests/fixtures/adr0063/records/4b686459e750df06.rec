@@ -1,0 +1,9 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Private, name: "Hidden", params: [], ctors: [Spanned { node: DataCtor { name: "Hidden", kind: Positional([Spanned { node: Con("Int"), span: ByteRange { start: 21, end: 24 } }]) }, span: ByteRange { start: 14, end: 24 } }], deriving: [] }, span: ByteRange { start: 0, end: 24 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "leak", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Hidden"), span: ByteRange { start: 38, end: 44 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 48, end: 51 } } }, span: ByteRange { start: 38, end: 51 } } }, span: ByteRange { start: 26, end: 51 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "leak", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 57, end: 58 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 61, end: 62 } }), where_clauses: [] }), span: ByteRange { start: 52, end: 62 } }, Spanned { node: TypeSig { annotations: [], vis: PubIn(["package", "b"]), name: "wrong_ancestor", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 101, end: 104 } } }, span: ByteRange { start: 64, end: 104 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "wrong_ancestor", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 122, end: 123 } }), where_clauses: [] }), span: ByteRange { start: 105, end: 123 } }] })
+format: ok
+data Hidden = Hidden Int
+
+pub leak :: Hidden -> Int
+leak x = 0
+
+pub(in package::b) wrong_ancestor :: Int
+wrong_ancestor = 2

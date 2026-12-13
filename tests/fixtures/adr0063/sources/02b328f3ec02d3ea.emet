@@ -1,0 +1,5 @@
+pub mulThree :: Int -> Int
+mulThree x = x * 3
+
+pub hiddenFromNamed :: Int -> Int
+hiddenFromNamed x = x + 999

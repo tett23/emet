@@ -1,0 +1,27 @@
+
+import std::Data::Bifunctor
+import std::Control::Comonad
+
+effect Tick {
+  tick :: Int -> Int
+}
+
+tickOnce :: Int -> <Tick> Int
+tickOnce n = perform tick n
+tickPair :: (Int, Int) -> <Tick> Int
+tickPair (first, second) = perform tick (first + second)
+bif :: Unit -> (Int, Int)
+bif () = Bifunctor.bimap tickOnce tickOnce (1, 2)
+com :: Unit -> (Int, Int)
+com () = Comonad.extend tickPair (1, 2)
+main :: ((Int, Int), (Int, Int))
+main = (
+  handle (bif ()) with {
+    return value -> value
+    tick n -> resume (n + 10)
+  },
+  handle (com ()) with {
+    return value -> value
+    tick n -> resume (n + 20)
+  }
+)

@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "callDeniedFile", is_lazy: false, ty: Spanned { node: EffectAnnotated { effect: EffectRowExpr { effects: [Spanned { node: Con("File"), span: ByteRange { start: 23, end: 27 } }], tail: None, bare_vars: [] }, ty: Spanned { node: Con("String"), span: ByteRange { start: 29, end: 35 } } }, span: ByteRange { start: 22, end: 35 } } }, span: ByteRange { start: 0, end: 35 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "callDeniedFile", is_lazy: false, params: [], body: Simple(Spanned { node: Perform { effect: Some("File"), op: "read", args: [Spanned { node: String("/etc/passwd"), span: ByteRange { start: 71, end: 84 } }] }, span: ByteRange { start: 53, end: 84 } }), where_clauses: [] }), span: ByteRange { start: 36, end: 84 } }] })
+format: ok
+pub callDeniedFile :: <File> String
+callDeniedFile = perform File.read "/etc/passwd"

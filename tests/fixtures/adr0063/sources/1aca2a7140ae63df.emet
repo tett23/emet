@@ -1,0 +1,7 @@
+-- comment
+
+pub g :: Int -> <Console, State> Int
+g x = case x of {
+  0 -> 1
+  _ -> x + 2
+}

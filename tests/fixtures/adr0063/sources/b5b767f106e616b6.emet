@@ -1,0 +1,19 @@
+import package::glob_mod::*
+
+pub class Scorable a where {
+  score :: a -> Int
+  score _ = globDouble 4
+}
+
+pub data Item = Item Int | Fallback
+pub data DefaultItem = DefaultItem
+
+instance Scorable Item where {
+  score (Item n) = localHelper n
+  score Fallback = globDouble 4
+}
+
+instance Scorable DefaultItem where {}
+
+localHelper :: Int -> Int
+localHelper n = globDouble n + 1

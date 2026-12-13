@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Control", "Applicative"]), items: Module, empty: false }, span: ByteRange { start: 1, end: 33 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: App(Spanned { node: Con("Maybe"), span: ByteRange { start: 46, end: 51 } }, Spanned { node: Unit, span: ByteRange { start: 52, end: 56 } }), span: ByteRange { start: 46, end: 56 } } }, span: ByteRange { start: 34, end: 56 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Applicative", "guard"]), span: ByteRange { start: 64, end: 81 } }, Spanned { node: Con("False"), span: ByteRange { start: 82, end: 87 } }), span: ByteRange { start: 64, end: 87 } }), where_clauses: [] }), span: ByteRange { start: 57, end: 87 } }] })
+format: ok
+import std::Control::Applicative
+pub main :: Maybe Unit
+main = Applicative.guard False

@@ -1,0 +1,8 @@
+f :: Bool -> Int
+f b = case b of {
+  True -> x
+    where {
+      x = 1
+    }
+  False -> 0
+}

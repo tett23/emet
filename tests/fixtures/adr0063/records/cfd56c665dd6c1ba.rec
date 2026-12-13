@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Console", "print"]), span: ByteRange { start: 23, end: 36 } }, Spanned { node: String("hello"), span: ByteRange { start: 37, end: 44 } }), span: ByteRange { start: 23, end: 44 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 46 } }] })
+format: ok
+__emet_repl_expr__ = (
+    Console.print "hello"
+)

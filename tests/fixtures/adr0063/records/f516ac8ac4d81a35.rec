@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "tag", is_lazy: false, ty: Spanned { node: Con("Symbol"), span: ByteRange { start: 7, end: 13 } } }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "tag", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 20, end: 21 } }, Spanned { node: Symbol("sym"), span: ByteRange { start: 22, end: 26 } }), span: ByteRange { start: 20, end: 26 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 26 } }] })
+format: ok
+tag :: Symbol
+tag = f :sym

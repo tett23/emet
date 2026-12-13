@@ -1,0 +1,5 @@
+showVal :: Int -> String
+showVal x = "😀" ++ tag
+  where {
+    tag = "ok"
+  }

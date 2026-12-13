@@ -1,0 +1,5 @@
+import "../../outside.emet" ()
+import "/etc/passwd" ()
+
+pub main :: Int
+main = 0

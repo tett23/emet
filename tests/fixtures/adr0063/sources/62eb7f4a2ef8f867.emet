@@ -1,0 +1,2 @@
+hidden :: Int -> Int
+hidden x = x + 1

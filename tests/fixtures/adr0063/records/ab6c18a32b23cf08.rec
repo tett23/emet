@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 8, end: 12 } }, effect: Some(EffectRowExpr { effects: [], tail: Some(Spanned { node: "e", span: ByteRange { start: 18, end: 19 } }), bare_vars: [] }), ret: Spanned { node: Unit, span: ByteRange { start: 21, end: 25 } } }, span: ByteRange { start: 8, end: 25 } } }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [Spanned { node: Unit, span: ByteRange { start: 31, end: 33 } }], body: Simple(Spanned { node: Unit, span: ByteRange { start: 36, end: 38 } }), where_clauses: [] }), span: ByteRange { start: 26, end: 38 } }] })
+format: ok
+main :: Unit -> <|e> Unit
+main () = ()

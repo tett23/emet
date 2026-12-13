@@ -1,0 +1,4 @@
+pub x :: Int
+x = 10
+
+pub data Tag = TagA

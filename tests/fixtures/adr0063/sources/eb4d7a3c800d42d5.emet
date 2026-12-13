@@ -1,0 +1,7 @@
+data Vec (n :: Int) a where {
+  VNil :: Vec 0 a
+  VCons :: a -> Vec (n - 1) a -> Vec n a
+}
+
+badZero :: a -> Vec n a -> Vec 0 a
+badZero x xs = VCons x xs

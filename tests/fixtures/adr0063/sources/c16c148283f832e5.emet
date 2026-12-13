@@ -1,0 +1,8 @@
+requirePos :: {k :: Int | k > 0} -> Int
+requirePos k = k
+
+checkedUse :: Int -> Int
+checkedUse n = assume (n > 0) in requirePos n
+
+erasedTrap :: Int -> Int
+erasedTrap n = assume (n > 0 && (1 % 0 == 0)) in n

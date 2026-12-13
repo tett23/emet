@@ -1,0 +1,3 @@
+import package::a
+main :: Int
+main = fa 1

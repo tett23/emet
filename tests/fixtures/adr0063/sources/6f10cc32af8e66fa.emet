@@ -1,0 +1,8 @@
+
+import std::Data::Profunctor
+inc :: Int -> Int
+inc x = x + 1
+twice :: Int -> Int
+twice x = x * 2
+pub main :: Int
+main = Profunctor.dimap inc twice inc 3

@@ -1,0 +1,1 @@
+pub data Boxed = One Int | Two Bool

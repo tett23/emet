@@ -1,0 +1,2 @@
+dupPat :: Int -> Int -> Int
+dupPat _unused unused = 0

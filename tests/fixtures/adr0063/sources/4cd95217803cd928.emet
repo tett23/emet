@@ -1,0 +1,6 @@
+badLazy :: Int
+badLazy = x
+  where {
+    lazy x = y
+    lazy y = x
+  }

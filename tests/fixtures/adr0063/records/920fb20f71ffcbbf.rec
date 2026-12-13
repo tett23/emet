@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: App(Spanned { node: Var("append"), span: ByteRange { start: 26, end: 32 } }, Spanned { node: String(""), span: ByteRange { start: 33, end: 35 } }), span: ByteRange { start: 26, end: 35 } }, Spanned { node: String("hello"), span: ByteRange { start: 36, end: 43 } }), span: ByteRange { start: 26, end: 43 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 45 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    append "" "hello"
+)

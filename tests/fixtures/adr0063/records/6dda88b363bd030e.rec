@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "shared", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } } }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "shared", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 27, end: 28 } }), where_clauses: [] }), span: ByteRange { start: 18, end: 28 } }] })
+format: ok
+pub shared :: Int
+shared = 2

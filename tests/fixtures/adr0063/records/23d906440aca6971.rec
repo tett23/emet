@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "badWhere", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badWhere", is_lazy: false, params: [], body: Simple(Spanned { node: Var("loop"), span: ByteRange { start: 27, end: 31 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "loop", is_lazy: false, params: [], body: Simple(Spanned { node: Var("loop"), span: ByteRange { start: 53, end: 57 } }), where_clauses: [] }), span: ByteRange { start: 46, end: 57 } }], span: ByteRange { start: 34, end: 61 } }] }), span: ByteRange { start: 16, end: 61 } }] })
+format: ok
+badWhere :: Int
+badWhere = loop
+  where {
+    loop = loop
+  }

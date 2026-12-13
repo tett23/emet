@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 7, end: 13 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 17, end: 23 } } }, span: ByteRange { start: 7, end: 23 } } }, span: ByteRange { start: 0, end: 23 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad", is_lazy: false, params: [Spanned { node: Var("path"), span: ByteRange { start: 28, end: 32 } }], body: Simple(Spanned { node: Perform { effect: Some("File"), op: "read", args: [Spanned { node: Var("path"), span: ByteRange { start: 53, end: 57 } }] }, span: ByteRange { start: 35, end: 57 } }), where_clauses: [] }), span: ByteRange { start: 24, end: 57 } }] })
+format: ok
+bad :: String -> String
+bad path = perform File.read path

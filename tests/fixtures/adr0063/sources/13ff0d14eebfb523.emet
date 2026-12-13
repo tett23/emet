@@ -1,0 +1,2 @@
+pub ok :: Int
+ok = 3

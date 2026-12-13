@@ -1,0 +1,9 @@
+import package::cls
+import package::ty
+
+instance MyShow Tag where {
+  myShow Tag = "Tag"
+}
+
+main :: String
+main = "ok"

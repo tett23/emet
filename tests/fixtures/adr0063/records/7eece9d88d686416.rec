@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("leak.emet"), items: Empty, empty: true }, span: ByteRange { start: 0, end: 21 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 34, end: 37 } } }, span: ByteRange { start: 22, end: 37 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 45, end: 46 } }), where_clauses: [] }), span: ByteRange { start: 38, end: 46 } }] })
+format: ok
+import "leak.emet" ()
+pub main :: Int
+main = 0

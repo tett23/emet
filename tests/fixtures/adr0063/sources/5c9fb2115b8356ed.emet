@@ -1,0 +1,1 @@
+_std :: (Traversable t, Monad m) => t (m a) -> m (t a)

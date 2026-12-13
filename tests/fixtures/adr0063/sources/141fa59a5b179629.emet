@@ -1,0 +1,8 @@
+import std::ByteString
+import std::ByteString::Char8
+import std::Text
+import std::Text::Encoding
+import std::Bytes
+
+main :: List Nat
+main = ByteString.unpack (ByteString.take 2 (ByteString.drop 1 (ByteString.fromBytes (Bytes.fromList [1, 128, 255, 5]))))

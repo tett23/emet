@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["M"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 11 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 21, end: 24 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 28, end: 31 } } }, span: ByteRange { start: 21, end: 31 } } }, span: ByteRange { start: 12, end: 31 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 34, end: 35 } }], body: Simple(Spanned { node: Case { scrutinee: Spanned { node: Var("x"), span: ByteRange { start: 43, end: 44 } }, branches: [Spanned { node: CaseBranch { pat: Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 52, end: 53 } }, body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 57, end: 58 } }) }, span: ByteRange { start: 52, end: 58 } }, Spanned { node: CaseBranch { pat: Spanned { node: Wildcard, span: ByteRange { start: 61, end: 62 } }, body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 66, end: 67 } }) }, span: ByteRange { start: 61, end: 67 } }] }, span: ByteRange { start: 38, end: 69 } }), where_clauses: [] }), span: ByteRange { start: 32, end: 69 } }] })
+format: ok
+import M ()
+pub f :: Int -> Int
+f x = case x of {
+  0 -> 1
+  _ -> x
+}

@@ -1,0 +1,14 @@
+import Golem
+
+pub passthrough :: PdfDoc -> <Setting> (PdfDoc, Int, String)
+passthrough doc = (doc, Golem.tagOf doc, perform Setting.getSetting "paper")
+
+pub spin :: Int -> Int
+spin 0 = 0
+spin n = spin (n - 1)
+
+pub callSpinViaHost :: <Setting> Int
+callSpinViaHost = perform Setting.reenterSpin
+
+pub callPanic :: Int -> Int
+callPanic x = Golem.panicBoom x

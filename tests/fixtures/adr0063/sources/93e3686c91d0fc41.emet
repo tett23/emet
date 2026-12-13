@@ -1,0 +1,6 @@
+
+import std::Bytes
+pub main :: Bytes -> Bytes
+main bytes = use (Bytes.slice 1 (Bytes.length bytes - 1)) bytes
+use :: (Bytes -> Bytes) -> Bytes -> Bytes
+use f bytes = f bytes

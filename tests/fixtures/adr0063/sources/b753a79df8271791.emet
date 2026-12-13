@@ -1,0 +1,7 @@
+secret :: Int
+secret = 99
+
+pub(package) pkg_helper :: Int
+pkg_helper = 7
+
+pub data Book = Book { pub title :: String, pages :: Int }

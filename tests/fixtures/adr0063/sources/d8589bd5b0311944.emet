@@ -1,0 +1,9 @@
+-- Leading module comment
+data Boxed a = Boxed a
+
+-- Function comment
+addOne :: Int -> <Console, File> Int
+addOne x = x + 1 -- trailing comment
+  where {
+    unusedHelper = 0
+  }

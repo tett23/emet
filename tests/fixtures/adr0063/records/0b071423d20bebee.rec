@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: FieldAccess { target: Spanned { node: Var("shapes"), span: ByteRange { start: 26, end: 32 } }, field: "area" }, span: ByteRange { start: 26, end: 37 } }, Spanned { node: App(Spanned { node: App(Spanned { node: Con("Rect"), span: ByteRange { start: 39, end: 43 } }, Spanned { node: Nat(BigNat { limbs: [6] }), span: ByteRange { start: 44, end: 45 } }), span: ByteRange { start: 39, end: 45 } }, Spanned { node: Nat(BigNat { limbs: [7] }), span: ByteRange { start: 46, end: 47 } }), span: ByteRange { start: 39, end: 47 } }), span: ByteRange { start: 26, end: 47 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 50 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    shapes.area (Rect 6 7)
+)

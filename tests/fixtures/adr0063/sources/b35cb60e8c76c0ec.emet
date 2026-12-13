@@ -1,0 +1,11 @@
+import host::doc
+import std::Clock
+
+pub run :: Int -> <Clock, Doc> Int
+run x = Clock.now () + doc.bump x
+
+pub runCompiled :: Int -> <Doc> Int
+runCompiled x = matchUnit (perform Doc.mark) x
+
+matchUnit :: Unit -> Int -> Int
+matchUnit () v = v + 7

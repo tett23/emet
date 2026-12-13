@@ -1,0 +1,4 @@
+{-# INLINE bad #-}
+#pragma once
+bad :: Int -> Int
+bad x = let y = x in y

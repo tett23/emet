@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "inc", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 7, end: 10 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } } }, span: ByteRange { start: 7, end: 17 } } }, span: ByteRange { start: 0, end: 17 } }] })
+format: ok
+inc :: Int -> Int

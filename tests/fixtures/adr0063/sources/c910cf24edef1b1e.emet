@@ -1,0 +1,5 @@
+import Golem::Inline
+import Golem::Block
+
+pub buildDoc :: String -> Block
+buildDoc s = Block.para (Inline.text s)

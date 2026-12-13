@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["shapes"]), items: Module, empty: false }, span: ByteRange { start: 14, end: 27 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 51, end: 52 } }, rhs: Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 55, end: 56 } } }, span: ByteRange { start: 51, end: 56 } }), where_clauses: [] }), span: ByteRange { start: 28, end: 58 } }] })
+format: ok
+import helper
+import shapes
+__emet_repl_expr__ = (
+    1 + 2
+)

@@ -1,0 +1,2 @@
+half :: Rat
+half = 0.5

@@ -1,0 +1,5 @@
+pub main :: Int
+main = f 10
+  where {
+    f x = x + 1
+  }

@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "golemVersion", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 20, end: 23 } } }, span: ByteRange { start: 0, end: 23 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "golemVersion", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 39, end: 40 } }), where_clauses: [] }), span: ByteRange { start: 24, end: 40 } }] })
+format: ok
+pub golemVersion :: Int
+golemVersion = 1

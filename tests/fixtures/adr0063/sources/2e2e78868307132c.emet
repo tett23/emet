@@ -1,0 +1,7 @@
+class MyTag a where {
+  tagOf :: a -> Int
+}
+
+instance MyTag Nat where {
+  tagOf n = n + 1
+}

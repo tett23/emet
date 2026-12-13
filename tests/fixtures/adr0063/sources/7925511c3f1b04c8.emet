@@ -1,0 +1,8 @@
+classify :: Int -> Int
+classify n
+  | n < 0 = -1
+  | n == 0 = 0
+  | otherwise = (n > 10 ? 2 : 1)
+
+main :: (Int, Int, Int)
+main = (classify (-5), classify 0, classify 42)

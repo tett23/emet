@@ -1,0 +1,2 @@
+data PairBox =
+  PairBox Int Int

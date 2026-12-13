@@ -1,0 +1,7 @@
+pub data Color = Red | Blue
+pub class Measurable a where {
+  measure :: a -> Int
+}
+pub effect Ping {
+  ping :: Unit -> Int
+}

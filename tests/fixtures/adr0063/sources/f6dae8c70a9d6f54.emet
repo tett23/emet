@@ -1,0 +1,7 @@
+data Color = Cyan
+
+pub usePreludeId :: Int
+usePreludeId = id 42
+
+pub useOwnCtor :: Color
+useOwnCtor = Cyan

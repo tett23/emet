@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("broken.emet"), items: Empty, empty: true }, span: ByteRange { start: 0, end: 23 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "broken_mod"]), items: Empty, empty: true }, span: ByteRange { start: 24, end: 53 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 67, end: 70 } } }, span: ByteRange { start: 55, end: 70 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 78, end: 79 } }), where_clauses: [] }), span: ByteRange { start: 71, end: 79 } }] })
+format: ok
+import "broken.emet" ()
+import package::broken_mod ()
+
+pub main :: Int
+main = 1

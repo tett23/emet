@@ -1,0 +1,4 @@
+data Inline = Text String
+type Blocks = List Inline
+pub inline :: Int -> Int
+inline x = x

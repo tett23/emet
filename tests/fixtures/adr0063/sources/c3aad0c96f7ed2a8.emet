@@ -1,0 +1,7 @@
+
+import std::Data::Profunctor
+import std::String
+inc :: Int -> Int
+inc n = n + 1
+pub main :: String
+main = Profunctor.dimap String.length show inc "éb"

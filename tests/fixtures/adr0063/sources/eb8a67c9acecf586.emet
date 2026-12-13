@@ -1,0 +1,10 @@
+import std::ByteString
+import std::ByteString::Char8
+import std::Text
+import std::Text::Encoding
+import std::Bytes
+
+a :: String
+a = Text.unpack (Text.pack "ok")
+b :: ByteString
+b = ByteString.fromBytes (Bytes.fromList [7])

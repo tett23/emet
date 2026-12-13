@@ -1,0 +1,2 @@
+f :: Double -> Double
+f x = x

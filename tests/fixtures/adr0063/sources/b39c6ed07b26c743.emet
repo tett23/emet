@@ -1,0 +1,6 @@
+import package::types::{Boxed, One, Two}
+
+pub bad :: Boxed -> Int
+bad b = case b of {
+  One n -> n
+}

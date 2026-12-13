@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "util"]), items: Named(["triple"]), empty: false }, span: ByteRange { start: 0, end: 30 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("triple"), span: ByteRange { start: 54, end: 60 } }, Spanned { node: Nat(BigNat { limbs: [14] }), span: ByteRange { start: 61, end: 63 } }), span: ByteRange { start: 54, end: 63 } }), where_clauses: [] }), span: ByteRange { start: 31, end: 65 } }] })
+format: ok
+import package::util::{ triple }
+__emet_repl_expr__ = (
+    triple 14
+)

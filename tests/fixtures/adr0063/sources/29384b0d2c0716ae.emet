@@ -1,0 +1,20 @@
+calcWithWhere :: Int -> Int
+calcWithWhere x = shared + shared + recSum x 0
+  where {
+    shared :: Int
+    shared = 10 + 1
+
+    recSum :: Int -> Int -> Int
+    recSum 0 acc = acc
+    recSum n acc = recSum (n - 1) (acc + n)
+  }
+
+cycleWhere :: Int -> Int
+cycleWhere x = a + x
+  where {
+    a = b + 1
+    b = a + 1
+  }
+
+pub main :: Int
+main = calcWithWhere 2 + calcWithWhere 5

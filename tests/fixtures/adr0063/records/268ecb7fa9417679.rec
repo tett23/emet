@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "encodeUtf8", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Text"), span: ByteRange { start: 18, end: 22 } }, effect: None, ret: Spanned { node: Con("ByteString"), span: ByteRange { start: 26, end: 36 } } }, span: ByteRange { start: 18, end: 36 } } }, span: ByteRange { start: 0, end: 36 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "decodeUtf8", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("ByteString"), span: ByteRange { start: 56, end: 66 } }, effect: None, ret: Spanned { node: App(Spanned { node: Con("Maybe"), span: ByteRange { start: 70, end: 75 } }, Spanned { node: Con("Text"), span: ByteRange { start: 76, end: 80 } }), span: ByteRange { start: 70, end: 80 } } }, span: ByteRange { start: 56, end: 80 } } }, span: ByteRange { start: 38, end: 80 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "decodeUtf8Lenient", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("ByteString"), span: ByteRange { start: 107, end: 117 } }, effect: None, ret: Spanned { node: Con("Text"), span: ByteRange { start: 121, end: 125 } } }, span: ByteRange { start: 107, end: 125 } } }, span: ByteRange { start: 82, end: 125 } }] })
+format: ok
+pub encodeUtf8 :: Text -> ByteString
+
+pub decodeUtf8 :: ByteString -> Maybe Text
+
+pub decodeUtf8Lenient :: ByteString -> Text

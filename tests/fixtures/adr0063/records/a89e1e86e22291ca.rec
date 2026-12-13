@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "beta"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "a", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 30, end: 33 } } }, span: ByteRange { start: 21, end: 33 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "a", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 38, end: 39 } }), where_clauses: [] }), span: ByteRange { start: 34, end: 39 } }] })
+format: ok
+import package::beta
+pub a :: Int
+a = 1

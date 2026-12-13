@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [11] }), span: ByteRange { start: 23, end: 25 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "a", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [12] }), span: ByteRange { start: 44, end: 46 } }), where_clauses: [] }), span: ByteRange { start: 40, end: 46 } }], span: ByteRange { start: 28, end: 50 } }] }), span: ByteRange { start: 16, end: 50 } }] })
+format: ok
+pub main :: Int
+main = 11
+  where {
+    a = 12
+  }

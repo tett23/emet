@@ -1,0 +1,3 @@
+-- CST header
+f :: Int -> <File, Console> Int
+f x = x where { a = 1 }

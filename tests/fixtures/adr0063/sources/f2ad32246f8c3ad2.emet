@@ -1,0 +1,70 @@
+import std::List
+import std::String
+
+keep :: Char -> Char
+keep c = c
+
+pub testListAt :: (Maybe String, Maybe String, Maybe String, Maybe String, Maybe String)
+testListAt = (
+  List.at 0 ["a", "b"],
+  List.at 1 ["a", "b"],
+  List.at 5 ["a"],
+  List.at 0 [],
+  List.at 340282366920938463463374607431768211456 ["a", "b"]
+)
+
+pub testIsEmptyAndRange :: (Bool, Bool, List Int, List Int, List Int, List Int)
+testIsEmptyAndRange = (
+  List.isEmpty [],
+  List.isEmpty [1],
+  List.range 3 1,
+  List.range 3 3,
+  List.range 2 4,
+  List.range (-2) 1
+)
+
+pub testFromNumbers :: (String, String, String, String, String, String)
+testFromNumbers = (
+  String.fromChar 'あ',
+  String.fromInt 0,
+  String.fromInt (-42),
+  String.fromInt 123456789012345678901234567890,
+  String.fromNat 0,
+  String.fromNat 987654321098765432109876543210
+)
+
+pub testFromRat :: (String, String, String, String, String, String, String, String, String)
+testFromRat = (
+  String.fromRat 0,
+  String.fromRat (4 / 2),
+  String.fromRat (-10 / 2),
+  String.fromRat (1 / 4),
+  String.fromRat (-3 / 20),
+  String.fromRat (1 / 200),
+  String.fromRat (1 / 3),
+  String.fromRat (-2 / 3),
+  String.fromRat (10 / 3)
+)
+
+pub testFromRatLarge :: (String, String)
+testFromRatLarge = (
+  String.fromRat (1000000000000000000 / 3),
+  String.fromRat (1 / 10000000000)
+)
+
+pub testJoinMapToNat :: (String, String, String, String, String, Maybe Nat, Maybe Nat, Maybe Nat, Maybe Nat, Maybe Nat, Maybe Nat, Maybe Nat, Maybe Nat)
+testJoinMapToNat = (
+  String.join ", " ["x", "y"],
+  String.join "," [],
+  String.join "" ["a", "b", "c"],
+  String.map keep "",
+  String.map keep "ab",
+  String.toNat "0",
+  String.toNat "007",
+  String.toNat "123456789012345678901234567890",
+  String.toNat "",
+  String.toNat "-1",
+  String.toNat "+7",
+  String.toNat " 7",
+  String.toNat "１２"
+)

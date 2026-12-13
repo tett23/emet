@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "String"]), items: Named(["append"]), empty: false }, span: ByteRange { start: 248, end: 276 } }] })
+format: ok
+-- Use a documentation test to check that appending the empty string preserves text.
+-- Run: emet test examples/tests/Append.emet --seed 7 --no-history --format json
+-- To see a failure, copy this file and change the expected output to "goodbye".
+
+import std::String::{ append }
+
+-- >>> append "" "hello"
+-- "goodbye"

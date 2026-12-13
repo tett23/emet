@@ -1,0 +1,4 @@
+import package::math
+
+main :: Int
+main = sumPair (Pair { fstVal = 10, sndVal = 32 })

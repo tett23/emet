@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["golem", "types"]), items: All, empty: false }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["golem", "inline"]), items: Module, empty: false }, span: ByteRange { start: 23, end: 43 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["m"]), items: Named(["a", "b"]), empty: false }, span: ByteRange { start: 44, end: 60 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["golem", "prelude"]), items: Empty, empty: true }, span: ByteRange { start: 61, end: 85 } }, Spanned { node: Import { annotations: [], vis: Pub, target: RelativePath("./sub.emet"), items: Module, empty: false }, span: ByteRange { start: 86, end: 109 } }] })
+format: ok
+import golem::types::*
+import golem::inline
+import m::{ a, b }
+import golem::prelude ()
+pub import "./sub.emet"

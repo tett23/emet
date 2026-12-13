@@ -1,0 +1,5 @@
+addOne :: Int -> Int
+addOne x = x + 1
+
+main :: Int
+main = addOne 41

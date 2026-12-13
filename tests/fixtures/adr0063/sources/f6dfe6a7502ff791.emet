@@ -1,0 +1,1 @@
+_std :: (Foldable t, Alternative f) => t (f a) -> f a

@@ -1,0 +1,17 @@
+pair :: Int -> Int -> (Int, Int)
+pair x y = (x, y)
+
+shortAnd :: Bool -> Int -> Bool
+shortAnd b n = b && (n % 0 == 0)
+
+shortOr :: Bool -> Int -> Bool
+shortOr b n = b || (n % 0 == 0)
+
+leftFirst :: Int
+leftFirst = fstPair (pair (1 % 0) loopVal)
+  where {
+    loopVal = loopVal
+  }
+
+fstPair :: (Int, Int) -> Int
+fstPair (a, _) = a

@@ -1,0 +1,2 @@
+pub callDeniedFile :: <File> String
+callDeniedFile = perform File.read "/etc/passwd"

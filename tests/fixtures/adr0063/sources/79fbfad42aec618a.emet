@@ -1,0 +1,5 @@
+calc :: Int -> Int -> Rat
+calc a b = (a + b) * (a - b) / 2
+
+main :: Rat
+main = calc 7 3

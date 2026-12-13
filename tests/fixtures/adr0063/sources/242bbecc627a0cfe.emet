@@ -1,0 +1,8 @@
+import std::List
+import std::Monad
+
+inc :: Int -> Int
+inc x = x + 1
+
+main :: Maybe Int
+main = fmap inc (Just 41)

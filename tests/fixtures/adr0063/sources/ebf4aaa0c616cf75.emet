@@ -1,0 +1,4 @@
+__emet_doctest_expr__ = (
+square 3 +
+  1
+)

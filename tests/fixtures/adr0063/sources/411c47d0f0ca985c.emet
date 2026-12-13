@@ -1,0 +1,5 @@
+helper :: Int -> Int
+helper x = x * 2
+
+pub doublePlus :: Int -> Int
+doublePlus x = helper x + 1

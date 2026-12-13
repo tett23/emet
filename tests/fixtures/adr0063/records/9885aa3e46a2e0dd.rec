@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: App(Spanned { node: Con("Int"), span: ByteRange { start: 7, end: 10 } }, Spanned { node: Con("Bool"), span: ByteRange { start: 11, end: 15 } }), span: ByteRange { start: 7, end: 15 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 19, end: 22 } } }, span: ByteRange { start: 7, end: 22 } } }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 27, end: 28 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 31, end: 32 } }), where_clauses: [] }), span: ByteRange { start: 23, end: 32 } }] })
+format: ok
+bad :: Int Bool -> Int
+bad x = 0

@@ -1,0 +1,3 @@
+import cyc_a
+pub fb :: Int
+fb = 2

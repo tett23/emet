@@ -1,0 +1,2 @@
+spoof :: Int
+spoof = handle (perform Process.run "ls" []) with { return x -> x; Process.run _ _ -> resume 0 }

@@ -1,0 +1,14 @@
+import std::List
+
+dup :: Int -> List Int -> List Int
+dup 0 xs = xs
+dup n xs = dup (n - 1) (xs ++ xs)
+
+pub explode :: List Int
+explode = dup 40 [1]
+
+pub takePrefix :: List Int
+takePrefix = take 5 (dup 40 [1])
+
+pub exactThree :: List Int
+exactThree = [1, 2, 3]

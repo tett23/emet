@@ -1,0 +1,5 @@
+
+import std::Alternative
+import std::MonadPlus
+pub main :: (List Bool, Maybe Bool, Maybe Bool, List Bool, List Bool)
+main = (empty, mzero, asum (NonEmpty Nothing [Just True]), msum [[True], [False]], asum [])

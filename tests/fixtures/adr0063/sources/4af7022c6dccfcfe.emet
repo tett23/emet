@@ -1,0 +1,9 @@
+
+import std::Data::Semigroupoid
+effect Tick {
+  tick :: Int -> Int
+}
+tickOnce :: Int -> <Tick> Int
+tickOnce x = perform tick x
+main :: Int -> Int
+main = Semigroupoid.comp id tickOnce

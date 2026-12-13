@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Module, empty: false }, span: ByteRange { start: 18, end: 35 } }, Spanned { node: TypeSig { annotations: [], vis: PubSuper, name: "bad_root_super", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 66, end: 69 } } }, span: ByteRange { start: 37, end: 69 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad_root_super", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 87, end: 88 } }), where_clauses: [] }), span: ByteRange { start: 70, end: 88 } }] })
+format: ok
+import package::a
+import package::b
+
+pub(super) bad_root_super :: Int
+bad_root_super = 1

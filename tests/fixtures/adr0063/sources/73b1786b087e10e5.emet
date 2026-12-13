@@ -1,0 +1,5 @@
+f :: Int -> Int
+g :: Int -> Int
+f 0 = 1
+g x = x
+f n = n

@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: App(Spanned { node: Con("PairBox"), span: ByteRange { start: 26, end: 33 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 34, end: 35 } }), span: ByteRange { start: 26, end: 35 } }, Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 36, end: 37 } }), span: ByteRange { start: 26, end: 37 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 39 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    PairBox 1 2
+)

@@ -1,0 +1,2 @@
+pub relFn :: Int
+relFn = 20

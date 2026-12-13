@@ -1,0 +1,13 @@
+import std::Test::Spec
+import std::Test::Golden
+
+makeOut :: Unit -> <Fail, Rand, Trace> String
+makeOut () = "wrong\n"
+
+diffFmt :: String -> String -> String
+diffFmt a b = a ++ b
+
+tests :: TestTree
+tests = describe "pure_golden_diff" [
+  goldenVsStringDiff "read_host_diff" "/tmp/claude-501/emet-adr0009-i3_pure_fs-32212-3/host_secret.golden" diffFmt makeOut
+]

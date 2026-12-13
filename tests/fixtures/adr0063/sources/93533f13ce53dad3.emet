@@ -1,0 +1,10 @@
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+readState :: Unit -> <State Int> Int
+readState () = perform get ()
+
+badPure :: Unit -> Int
+badPure () = readState ()

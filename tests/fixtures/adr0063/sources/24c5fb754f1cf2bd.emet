@@ -1,0 +1,11 @@
+data Point = Point { x :: Int, y :: Int }
+
+sumPoint :: Point -> List Int -> Int
+sumPoint p [] = p.x + p.y
+sumPoint p (h : _) = assume (h > 0) in (p.x + h)
+
+greet :: String -> Bool
+greet s = (s ++ "!") == "hi!"
+
+main :: Int
+main = greet "hi" ? sumPoint (Point { x = 10, y = 20 }) [12] : 0

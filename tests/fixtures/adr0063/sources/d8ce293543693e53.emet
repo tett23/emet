@@ -1,0 +1,11 @@
+
+import std::Arrow
+import std::Semigroupoid
+inc :: Int -> Maybe Int
+inc n = Just (n + 1)
+step :: Kleisli Maybe Int Int
+step = Kleisli inc
+input :: Either (Int, Bool) String
+input = Right "unchanged"
+pub main :: Maybe (Either (Int, Bool) String)
+main = Arrow.runKleisli (Arrow.leftA (Arrow.firstA (Semigroupoid.comp step step))) input

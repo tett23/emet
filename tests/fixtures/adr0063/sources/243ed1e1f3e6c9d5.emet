@@ -1,0 +1,7 @@
+{-# OPTIONS_GHC
+  -Wall
+#-}
+{-# OPEN
+#pragma inline
+pub ok :: Int -> Int
+ok x = x + 1

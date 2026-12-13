@@ -1,0 +1,19 @@
+requirePos :: {n :: Int | n > 0} -> Int
+requirePos n = n
+
+withAssume :: Int -> Int
+withAssume n = assume (n > 0) in requirePos n
+
+withMultiVarLia :: Int -> Int -> Int
+withMultiVarLia x y = assume (x > y && y > 0) in requirePos (x - 1)
+
+withArith :: {k :: Int | k >= 0} -> Int
+withArith k = requirePos (k + 1)
+
+withGuard :: Int -> Int
+withGuard n
+  | n > 0 = requirePos n
+  | otherwise = 1
+
+subRef :: {k :: Int | k > 5} -> Int
+subRef k = requirePos k

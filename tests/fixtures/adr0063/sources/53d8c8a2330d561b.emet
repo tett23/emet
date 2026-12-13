@@ -1,0 +1,2 @@
+pub(super) for_super :: Int
+for_super = 1

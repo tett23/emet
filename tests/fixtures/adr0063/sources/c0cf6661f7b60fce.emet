@@ -1,0 +1,36 @@
+zeroArg :: Int
+zeroArg = 42
+
+zeroPat :: Int -> Int
+zeroPat 0 = 100
+zeroPat _ = 200
+
+sum8 :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+sum8 a b c d e f g h = a + b + c + d + e + f + g + h
+
+sum10 :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+sum10 a b c d e f g h i j = a + b + c + d + e + f + g + h + i + j
+
+shadowTest :: Int -> Int
+shadowTest x = case x of {
+  x -> x + (case (x + 1) of {
+    x -> x * 2
+  })
+}
+
+whereRec :: Int -> Int
+whereRec n = go n 0
+  where {
+    go 0 acc = acc
+    go k acc = go (k - 1) (acc + k)
+  }
+
+caseVariants :: Maybe Int -> Int
+caseVariants m = case m of {
+  Nothing -> 0
+  Just v | v > 10 -> v * 2
+  Just v -> v
+}
+
+pub main :: Int
+main = zeroArg + zeroPat 0 + zeroPat 5 + sum8 1 2 3 4 5 6 7 8 + sum10 1 2 3 4 5 6 7 8 9 10 + shadowTest 3 + whereRec 5 + caseVariants Nothing + caseVariants (Just 12) + caseVariants (Just 4)

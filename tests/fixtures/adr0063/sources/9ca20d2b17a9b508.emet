@@ -1,0 +1,6 @@
+import package::nope ()
+import "missing.emet" ()
+import std::NoSuchModule ()
+
+pub main :: Int
+main = 0

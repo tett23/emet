@@ -1,0 +1,3 @@
+import package::a
+pub main :: Int
+main = 0

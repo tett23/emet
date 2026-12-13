@@ -1,0 +1,12 @@
+import std::Prelude
+import std::List
+import std::Map
+
+sumLen :: List Int -> Int
+sumLen xs = List.length xs
+
+shadowMap :: Int -> Int
+shadowMap empty = empty + 1
+
+main :: Int
+main = sumLen [1, 2] + shadowMap 3

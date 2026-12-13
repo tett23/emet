@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 5, end: 8 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 12, end: 15 } } }, span: ByteRange { start: 5, end: 15 } } }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 18, end: 19 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 22, end: 23 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "a", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 36, end: 37 } }), where_clauses: [] }), span: ByteRange { start: 32, end: 37 } }], span: ByteRange { start: 24, end: 39 } }] }), span: ByteRange { start: 16, end: 39 } }] })
+format: ok
+f :: Int -> Int
+f x = x where {
+  a = 1
+}

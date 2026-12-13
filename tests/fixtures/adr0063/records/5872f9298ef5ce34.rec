@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "qualInc", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 15, end: 18 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 22, end: 25 } } }, span: ByteRange { start: 15, end: 25 } } }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "qualInc", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 34, end: 35 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 38, end: 39 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 42, end: 43 } } }, span: ByteRange { start: 38, end: 43 } }), where_clauses: [] }), span: ByteRange { start: 26, end: 43 } }] })
+format: ok
+pub qualInc :: Int -> Int
+qualInc x = x + 1

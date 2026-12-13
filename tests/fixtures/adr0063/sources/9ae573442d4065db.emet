@@ -1,0 +1,2 @@
+pub unusedA :: Int
+unusedA = 10

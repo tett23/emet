@@ -1,0 +1,3 @@
+class MyTag a where {
+  tagOf :: a -> Int
+}

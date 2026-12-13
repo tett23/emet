@@ -1,0 +1,4 @@
+import std::File
+
+roundtrip :: Unit -> <File> String
+roundtrip () = File.read "note.txt"

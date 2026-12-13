@@ -1,0 +1,17 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "core"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: Data { annotations: [], vis: Pub, name: "Box", params: [TypeParam { name: "a", kind: None }], ctors: [Spanned { node: DataCtor { name: "Box", kind: Positional([Spanned { node: Var("a"), span: ByteRange { start: 43, end: 44 } }]) }, span: ByteRange { start: 39, end: 44 } }], deriving: ["Eq", "Show"] }, span: ByteRange { start: 22, end: 64 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Functor", args: [Spanned { node: Con("Box"), span: ByteRange { start: 83, end: 86 } }], methods: [Spanned { node: FunEq { annotations: [], name: "fmap", is_lazy: false, params: [Spanned { node: Var("f"), span: ByteRange { start: 102, end: 103 } }, Spanned { node: Con { name: "Box", args: [Spanned { node: Var("x"), span: ByteRange { start: 109, end: 110 } }] }, span: ByteRange { start: 105, end: 110 } }], body: Simple(Spanned { node: App(Spanned { node: Con("Box"), span: ByteRange { start: 114, end: 117 } }, Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 119, end: 120 } }, Spanned { node: Var("x"), span: ByteRange { start: 121, end: 122 } }), span: ByteRange { start: 119, end: 122 } }), span: ByteRange { start: 114, end: 122 } }), where_clauses: [] }, span: ByteRange { start: 97, end: 123 } }] }, span: ByteRange { start: 66, end: 125 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Applicative", args: [Spanned { node: Con("Box"), span: ByteRange { start: 148, end: 151 } }], methods: [Spanned { node: FunEq { annotations: [], name: "pure", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 167, end: 168 } }], body: Simple(Spanned { node: App(Spanned { node: Con("Box"), span: ByteRange { start: 171, end: 174 } }, Spanned { node: Var("x"), span: ByteRange { start: 175, end: 176 } }), span: ByteRange { start: 171, end: 176 } }), where_clauses: [] }, span: ByteRange { start: 162, end: 176 } }] }, span: ByteRange { start: 127, end: 178 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Monad", args: [Spanned { node: Con("Box"), span: ByteRange { start: 195, end: 198 } }], methods: [Spanned { node: FunEq { annotations: [], name: "bind", is_lazy: false, params: [Spanned { node: Con { name: "Box", args: [Spanned { node: Var("x"), span: ByteRange { start: 219, end: 220 } }] }, span: ByteRange { start: 215, end: 220 } }, Spanned { node: Var("f"), span: ByteRange { start: 222, end: 223 } }], body: Simple(Spanned { node: App(Spanned { node: Var("f"), span: ByteRange { start: 226, end: 227 } }, Spanned { node: Var("x"), span: ByteRange { start: 228, end: 229 } }), span: ByteRange { start: 226, end: 229 } }), where_clauses: [] }, span: ByteRange { start: 209, end: 229 } }] }, span: ByteRange { start: 180, end: 231 } }] })
+format: ok
+import package::core
+
+pub data Box a = Box a deriving (Eq, Show)
+
+instance Functor Box where {
+  fmap f (Box x) = Box (f x)
+}
+
+instance Applicative Box where {
+  pure x = Box x
+}
+
+instance Monad Box where {
+  bind (Box x) f = f x
+}

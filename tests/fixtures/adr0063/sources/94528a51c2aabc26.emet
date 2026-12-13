@@ -1,0 +1,1 @@
+_std :: Int -> List a -> (List a, List a)

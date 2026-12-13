@@ -1,0 +1,8 @@
+add :: Int -> Int -> Int
+add x y = x + y
+
+unitId :: Unit -> Unit
+unitId () = ()
+
+main :: Int
+main = add 10 20

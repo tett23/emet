@@ -1,0 +1,7 @@
+import std::Test::Prop
+
+badProp :: Int -> <File> Unit
+badProp _ = perform File.write "prop.txt" "x"
+
+tests :: TestTree
+tests = prop "raw file in prop" (int (linear 0 10)) badProp

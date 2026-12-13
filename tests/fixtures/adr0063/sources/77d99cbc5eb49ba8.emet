@@ -1,0 +1,4 @@
+-- unclosed comment paren (
+data User = User { userId :: Int, userName :: String }
+
+greet :: User -> String

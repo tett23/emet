@@ -1,0 +1,34 @@
+data Inline = Text String | Space
+data Block = Para Inline
+type Inlines = List Inline
+type Blocks = List Block
+data Varargs = Varargs (List String)
+data Layout = LayoutBox Int
+data Drawing = DrawingPath String
+data Pdf = PdfDoc String
+data Setting = WritingVertical
+data Host = MkHost Int
+
+pub inline :: Int -> Int
+inline x = x + 1
+
+pub block :: Block -> Int
+block (Para _) = 1
+
+pub filter :: Inlines -> Blocks
+filter xs = [Para (Text "ok")]
+
+pub fn :: Int -> Int
+fn n = n * 2
+
+pub book :: String -> String
+book s = s
+
+checkHost :: Host -> Int
+checkHost (MkHost n) = n
+
+checkDrawing :: Layout.Drawing -> Int
+checkDrawing _ = 0
+
+main :: Int
+main = inline 1 + block (Para Space) + fn 3 + checkHost (MkHost 4)

@@ -1,0 +1,4 @@
+import std::Data::Text
+
+main :: Text
+main = Text.pack "a"

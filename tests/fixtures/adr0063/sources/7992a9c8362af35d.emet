@@ -1,0 +1,10 @@
+
+pub make :: Int -> Int
+make = force ? add 2 : add 2
+  where {
+    force = value > 0
+    value :: Int
+    value = 8
+    unused = 100
+    add a b = a + b + value
+  }

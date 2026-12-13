@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 23, end: 24 } }, rhs: Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 27, end: 28 } } }, span: ByteRange { start: 23, end: 28 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 30 } }] })
+format: ok
+__emet_repl_expr__ = (
+    1 + 2
+)

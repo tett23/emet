@@ -1,0 +1,2 @@
+g :: Int -> Int
+g x = x * 2

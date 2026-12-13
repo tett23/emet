@@ -1,0 +1,7 @@
+pub data Inline = Text String | Strong (List Inline)
+
+pub mkGolemText :: String -> Inline
+mkGolemText s = Text s
+
+pub mkGolemStrong :: List Inline -> Inline
+mkGolemStrong xs = Strong xs

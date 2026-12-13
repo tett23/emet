@@ -1,0 +1,8 @@
+import package::alpha
+import package::beta
+import package::parent
+import package::parent::child
+import dep_lib::{api_fn, internal_pkg_fn}
+
+main :: Int
+main = api_fn

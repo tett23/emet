@@ -1,0 +1,7 @@
+
+import std::Arrow
+import std::Category
+number :: Int
+number = (-1) + 4
+pub main :: Maybe Int
+main = Arrow.runKleisli Category.cid number

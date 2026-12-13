@@ -1,0 +1,8 @@
+
+import std::Control::Arrow
+inc :: Int -> Int
+inc x = x + 1
+dec :: Int -> Int
+dec x = x - 1
+pub main :: (Int, Int)
+main = Arrow.splitA inc dec (1, 5)

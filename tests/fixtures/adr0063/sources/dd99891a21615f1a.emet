@@ -1,0 +1,2 @@
+pub depScale :: Int -> Int
+depScale n = n * 2

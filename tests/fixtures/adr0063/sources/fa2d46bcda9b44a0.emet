@@ -1,0 +1,14 @@
+
+effect Choice {
+  choose :: Unit -> Bool
+}
+pub main :: List Int
+main = handle chooseWithLocal 3 with {
+  return xs -> xs
+  Choice.choose () -> resume True ++ resume False
+}
+chooseWithLocal n = addChoice n (perform Choice.choose ())
+  where {
+    bonus = 8
+    addChoice n b = [b ? n + bonus : n]
+  }

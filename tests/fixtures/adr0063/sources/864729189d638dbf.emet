@@ -1,0 +1,2 @@
+main :: std::Int -> Foo::Bar
+main x = Foo::id x -- αβγ

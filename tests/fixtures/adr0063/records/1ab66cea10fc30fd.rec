@@ -1,0 +1,11 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "cls"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 19 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "ty"]), items: Module, empty: false }, span: ByteRange { start: 20, end: 38 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "MyShow", args: [Spanned { node: Con("Tag"), span: ByteRange { start: 56, end: 59 } }], methods: [Spanned { node: FunEq { annotations: [], name: "myShow", is_lazy: false, params: [Spanned { node: Con { name: "Tag", args: [] }, span: ByteRange { start: 77, end: 80 } }], body: Simple(Spanned { node: String("Tag"), span: ByteRange { start: 83, end: 88 } }), where_clauses: [] }, span: ByteRange { start: 70, end: 88 } }] }, span: ByteRange { start: 40, end: 90 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("String"), span: ByteRange { start: 100, end: 106 } } }, span: ByteRange { start: 92, end: 106 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: String("ok"), span: ByteRange { start: 114, end: 118 } }), where_clauses: [] }), span: ByteRange { start: 107, end: 118 } }] })
+format: ok
+import package::cls
+import package::ty
+
+instance MyShow Tag where {
+  myShow Tag = "Tag"
+}
+
+main :: String
+main = "ok"

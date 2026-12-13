@@ -1,0 +1,10 @@
+
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+inp :: Either Int Int
+inp = Left number
+pub main :: Either Int Int
+main = Arrow.splitChoice inc inc inp

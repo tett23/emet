@@ -1,0 +1,4 @@
+data Natural = Z | S Natural
+add :: Natural -> Natural -> Natural
+add Z y = assume True in y
+add (S n) y = S (add n y)

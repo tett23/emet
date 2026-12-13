@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 5, end: 8 } } }, span: ByteRange { start: 0, end: 8 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("unsafePerformIO"), span: ByteRange { start: 13, end: 28 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 29, end: 30 } }), span: ByteRange { start: 13, end: 30 } }), where_clauses: [] }), span: ByteRange { start: 9, end: 30 } }] })
+format: ok
+f :: Int
+f = unsafePerformIO 1

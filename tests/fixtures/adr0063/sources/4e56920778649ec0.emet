@@ -1,0 +1,3 @@
+-- Header comment
+pub f :: Int -> <Console, State> Int
+f x = x + 1

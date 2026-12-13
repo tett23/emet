@@ -1,0 +1,7 @@
+data Natural = Z | S Natural
+effect Next {
+next :: Natural -> Natural
+}
+f :: Natural -> <Next> Natural
+f Z = perform Next.next Z
+f (S n) = n

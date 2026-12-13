@@ -1,0 +1,18 @@
+-- Use unit tests to check the result of doubling two natural numbers.
+-- Run: emet test examples/tests/Double.emet --seed 7 --no-history --format json
+-- To see a failure, copy this file and change the expected result from 4 to 5.
+
+import std::Test::Spec
+import std::Test::Assert
+
+double :: Nat -> Nat
+double n = n + n
+
+checkZero :: Unit -> <Fail> Unit
+checkZero () = assertEqual "zero" 0 (double 0)
+
+checkPair :: Unit -> <Fail> Unit
+checkPair () = assertEqual "pair" 5 (double 2)
+
+tests :: TestTree
+tests = describe "double" [it "zero" checkZero, it "pair" checkPair]

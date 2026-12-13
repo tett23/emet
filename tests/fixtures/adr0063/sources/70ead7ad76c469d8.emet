@@ -1,0 +1,3 @@
+import cyc_b
+pub fa :: Int
+fa = 1

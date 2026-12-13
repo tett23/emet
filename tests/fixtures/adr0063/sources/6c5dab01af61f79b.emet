@@ -1,0 +1,7 @@
+import package::math::{doublePlus}
+
+helper :: Int -> Int
+helper x = x + 10
+
+pub main :: Int
+main = doublePlus (helper 5)

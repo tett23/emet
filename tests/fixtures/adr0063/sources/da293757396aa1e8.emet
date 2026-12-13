@@ -1,0 +1,15 @@
+import package::types
+import std::List
+
+useBox :: Boxed Int -> Int -> Int
+useBox b unused = case b of {
+  Boxed { val = v } -> helper v + localAdd 2
+}
+  where {
+    localAdd x = x + 1
+  }
+
+inferredFn a = a + 10
+
+main :: Int
+main = useBox (Boxed { val = 5 }) 0

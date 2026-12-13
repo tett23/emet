@@ -1,0 +1,1 @@
+_std :: Integral a => a -> Int

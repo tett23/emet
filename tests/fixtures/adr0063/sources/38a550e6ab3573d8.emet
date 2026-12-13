@@ -1,0 +1,12 @@
+pub data Choice = PickA | PickB
+
+data UnusedChoice = UnusedOnly
+
+pub pick :: Int -> Choice
+pick n = n == 0 ? PickA : PickB
+
+pub tagNum :: Choice -> Int
+tagNum c = case c of {
+  PickA -> 1
+  PickB -> 2
+}

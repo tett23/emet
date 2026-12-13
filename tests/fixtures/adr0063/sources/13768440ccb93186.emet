@@ -1,0 +1,3 @@
+import package::alpha
+pub c :: Int
+c = 3

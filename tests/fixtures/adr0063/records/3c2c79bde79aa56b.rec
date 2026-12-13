@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 17 } }] })
+format: ok
+import package::a

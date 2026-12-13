@@ -1,0 +1,6 @@
+sumNonTail :: Int -> Int
+sumNonTail 0 = 0
+sumNonTail n = 1 + sumNonTail (n - 1)
+
+main :: Int
+main = sumNonTail 25

@@ -1,0 +1,7 @@
+
+import std::Control::Comonad
+main :: (NonEmpty Int, Int)
+main = (
+  Comonad.extract (Comonad.duplicate (NonEmpty 10 [20])),
+  Comonad.extract (Comonad.extract (Comonad.duplicate (NonEmpty 10 [20])))
+)

@@ -1,0 +1,2 @@
+pub shared :: Int
+shared = 2

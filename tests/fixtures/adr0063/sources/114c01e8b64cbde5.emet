@@ -1,0 +1,2 @@
+pub sideVal :: Int
+sideVal = 999

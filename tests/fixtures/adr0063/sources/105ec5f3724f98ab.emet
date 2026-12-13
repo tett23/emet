@@ -1,0 +1,2 @@
+my_add :: Int -> Int
+my_add x = x + 1

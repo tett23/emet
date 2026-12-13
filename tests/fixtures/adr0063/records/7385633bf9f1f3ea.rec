@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("a.emet"), items: Empty, empty: true }, span: ByteRange { start: 0, end: 59 } }] })
+format: ok
+import "a.emet" (
+    -- comment line 1
+    -- comment line 2
+)

@@ -1,0 +1,5 @@
+import std::List
+import std::String
+
+main :: String
+main = String.fromRat (1 / 3)

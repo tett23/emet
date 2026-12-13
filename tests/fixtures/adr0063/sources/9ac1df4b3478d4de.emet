@@ -1,0 +1,87 @@
+effect Tick {
+  bump :: Int -> Int
+}
+
+effStop :: Int -> <Tick> Bool
+effStop x = perform bump x >= 6
+
+effStep :: Int -> <Tick> Int
+effStep x = perform bump x + 1
+
+effAdd :: Int -> Int -> <Tick> Int
+effAdd a b = perform bump (a + b)
+
+effPred :: Int -> <Tick> Bool
+effPred x = perform bump x < 3
+
+effBreakPred :: Int -> <Tick> Bool
+effBreakPred x = perform bump x >= 3
+
+effSum3 :: Int -> Int -> Int -> <Tick> Int
+effSum3 a b c = perform bump (a + b + c)
+
+effMaybe :: Int -> <Tick> Maybe Int
+effMaybe x = Just (perform bump x)
+
+effMaybeStop :: Int -> <Tick> Maybe Int
+effMaybeStop x = x == 0 ? Nothing : Just (perform bump x)
+
+pub main :: (
+  Int,
+  List Int,
+  List Int,
+  List Int,
+  List Int,
+  (List Int, List Int),
+  (List Int, List Int),
+  List Int,
+  Maybe (List Int),
+  Maybe Unit,
+  Maybe Unit
+)
+main = (
+  handle (until effStop effStep 0) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (scanl effAdd 0 [1, 2]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (scanl1 effAdd [1, 2, 3]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (scanr effAdd 0 [1, 2]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (scanr1 effAdd [1, 2, 3]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (span effPred [0, 1, 2, 0]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (break effBreakPred [0, 1, 2, 0]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (zipWith3 effSum3 [1, 2] [10, 20] [100, 200]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (mapM effMaybe [10, 20]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (mapM_ effMaybe [10, 20]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (mapM_ effMaybeStop [10, 0, 20]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  }
+)

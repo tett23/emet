@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Data", "Text"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 22 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("Text"), span: ByteRange { start: 32, end: 36 } } }, span: ByteRange { start: 24, end: 36 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["Text", "pack"]), span: ByteRange { start: 44, end: 53 } }, Spanned { node: String("a"), span: ByteRange { start: 54, end: 57 } }), span: ByteRange { start: 44, end: 57 } }), where_clauses: [] }), span: ByteRange { start: 37, end: 57 } }] })
+format: ok
+import std::Data::Text
+
+main :: Text
+main = Text.pack "a"

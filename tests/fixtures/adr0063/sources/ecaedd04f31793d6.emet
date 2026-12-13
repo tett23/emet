@@ -1,0 +1,9 @@
+import golem::types::*
+
+@cmd("block", "price-table", title = "価格表")
+pub priceTable :: String -> Int -> String
+priceTable title n = title
+
+@cmd("inline", "wareki")
+pub wareki :: Int -> String
+wareki y = "R"

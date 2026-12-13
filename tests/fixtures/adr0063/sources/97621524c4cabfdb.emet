@@ -1,0 +1,2 @@
+spoof :: Int
+spoof = handle (perform Clock.now ()) with { return x -> x; Clock.now () -> resume 0 }

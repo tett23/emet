@@ -1,0 +1,36 @@
+data Expr a where {
+  LitInt :: Int -> Expr Int
+  LitBool :: Bool -> Expr Bool
+  Add :: Expr Int -> Expr Int -> Expr Int
+  EqInt :: Expr Int -> Expr Int -> Expr Bool
+}
+
+eval :: Expr a -> a
+eval (LitInt n) = n
+eval (LitBool b) = b
+eval (Add l r) = eval l + eval r
+eval (EqInt l r) = eval l == eval r
+
+data Vec (n :: Int) a where {
+  VNil :: Vec 0 a
+  VCons :: a -> Vec (n - 1) a -> Vec n a
+}
+
+vhead :: {n :: Int | n > 0} -> Vec n a -> a
+vhead _ (VCons x _) = x
+
+vmap :: (a -> b) -> Vec n a -> Vec n b
+vmap _ VNil = VNil
+vmap f (VCons x xs) = VCons (f x) (vmap f xs)
+
+double :: Int -> Int
+double x = x * 2
+
+sampleVec :: Vec 2 Int
+sampleVec = VCons 10 (VCons 20 VNil)
+
+mainExpr :: Bool
+mainExpr = eval (EqInt (Add (LitInt 2) (LitInt 3)) (LitInt 5))
+
+mainVec :: Int
+mainVec = vhead 2 (vmap double sampleVec)

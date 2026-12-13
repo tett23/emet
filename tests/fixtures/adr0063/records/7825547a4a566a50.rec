@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [Annotation { name: "cmd", args: [AnnotationArg { key: None, key_quoted: false, value: String("block") }, AnnotationArg { key: Some("title"), key_quoted: false, value: String("注意") }], span: ByteRange { start: 0, end: 31 } }, Annotation { name: "inline", args: [], span: ByteRange { start: 32, end: 39 } }], vis: Pub, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 49, end: 52 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 56, end: 59 } } }, span: ByteRange { start: 49, end: 59 } } }, span: ByteRange { start: 0, end: 59 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 62, end: 63 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 66, end: 67 } }), where_clauses: [] }), span: ByteRange { start: 60, end: 67 } }] })
+format: ok
+@cmd("block", title = "注意")
+@inline
+pub f :: Int -> Int
+f x = x

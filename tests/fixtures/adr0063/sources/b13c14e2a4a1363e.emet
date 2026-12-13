@@ -1,0 +1,2 @@
+pub wrap :: Int -> Maybe Int
+wrap n = Just (id n)

@@ -1,0 +1,13 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeAlias { annotations: [], vis: Private, name: "Name", params: [], ty: Spanned { node: Con("String"), span: ByteRange { start: 30, end: 36 } } }, span: ByteRange { start: 18, end: 36 } }, Spanned { node: Class { annotations: [], vis: Private, supers: [], name: "Pretty", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "pp", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 69, end: 70 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 74, end: 80 } } }, span: ByteRange { start: 69, end: 80 } } }, span: ByteRange { start: 63, end: 80 } }], defaults: [] }, span: ByteRange { start: 38, end: 82 } }, Spanned { node: Effect { annotations: [], vis: Private, name: "Log", params: [], ops: [Spanned { node: EffectOpSig { name: "info", ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 107, end: 113 } }, effect: None, ret: Spanned { node: Unit, span: ByteRange { start: 117, end: 121 } } }, span: ByteRange { start: 107, end: 121 } } }, span: ByteRange { start: 99, end: 121 } }] }, span: ByteRange { start: 84, end: 123 } }] })
+format: ok
+import std::List
+
+type Name = String
+
+class Pretty a where {
+  pp :: a -> String
+}
+
+effect Log {
+  info :: String -> Unit
+}

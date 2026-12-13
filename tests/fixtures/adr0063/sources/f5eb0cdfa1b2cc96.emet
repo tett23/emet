@@ -1,0 +1,2 @@
+pub helper :: Int -> Int
+helper n = n + 10

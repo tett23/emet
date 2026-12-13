@@ -1,0 +1,31 @@
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+class Functor f where {
+  fmapEff :: (a -> <|e> b) -> f a -> <|e> f b
+}
+
+instance Functor Maybe where {
+  fmapEff f Nothing = Nothing
+  fmapEff f (Just x) = Just (f x)
+}
+
+inc :: Int -> Int
+inc x = x + 1
+
+bump :: Int -> <State Int> Int
+bump x = x + perform get ()
+
+pureCase :: Maybe Int
+pureCase = fmapEff inc (Just 41)
+
+effCase :: Unit -> <State Int> Maybe Int
+effCase () = fmapEff bump (Just 10)
+
+main :: Maybe Int
+main = handle (effCase ()) with {
+  return x -> x
+  get () -> resume 5
+}

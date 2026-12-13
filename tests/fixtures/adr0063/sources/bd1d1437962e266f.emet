@@ -1,0 +1,7 @@
+pub main :: Int
+main = f 10
+  where {
+    f :: Int -> Int
+    f n = case n of { 0 -> 1; _ -> 1 + f (n - 1)
+  }
+  }

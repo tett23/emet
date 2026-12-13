@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["dep", "live"]), items: All, empty: false }, span: ByteRange { start: 0, end: 19 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 33, end: 36 } } }, span: ByteRange { start: 21, end: 36 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("depVal"), span: ByteRange { start: 44, end: 50 } }), where_clauses: [] }), span: ByteRange { start: 37, end: 50 } }] })
+format: ok
+import dep::live::*
+
+pub main :: Int
+main = depVal

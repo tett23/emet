@@ -1,0 +1,2 @@
+spoof :: Unit
+spoof = handle (perform Console.print "hi") with { return x -> x; print _ -> resume () }

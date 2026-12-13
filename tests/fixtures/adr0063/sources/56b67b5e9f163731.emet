@@ -1,0 +1,7 @@
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+main :: Unit -> <State Int> Unit
+main () = perform put 1

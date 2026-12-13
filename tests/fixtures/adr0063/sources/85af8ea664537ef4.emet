@@ -1,0 +1,2 @@
+pub identity :: Text -> Text
+identity x = x

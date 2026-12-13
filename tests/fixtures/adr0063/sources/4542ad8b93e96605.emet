@@ -1,0 +1,4 @@
+
+import std::Data::Functor::Identity
+pub main :: (Identity Bool, String)
+main = (fmap not (Identity True), show (Identity True))

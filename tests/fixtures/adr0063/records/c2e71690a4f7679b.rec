@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: App(Spanned { node: Con("List"), span: ByteRange { start: 8, end: 12 } }, Spanned { node: Con("Int"), span: ByteRange { start: 13, end: 16 } }), span: ByteRange { start: 8, end: 16 } } }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: App(Spanned { node: Var("enumFromTo"), span: ByteRange { start: 24, end: 34 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 35, end: 36 } }), span: ByteRange { start: 24, end: 36 } }, Spanned { node: Nat(BigNat { limbs: [1000000000] }), span: ByteRange { start: 37, end: 47 } }), span: ByteRange { start: 24, end: 47 } }), where_clauses: [] }), span: ByteRange { start: 17, end: 47 } }] })
+format: ok
+main :: List Int
+main = enumFromTo 1 1000000000

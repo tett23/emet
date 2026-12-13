@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "badLazy", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 11, end: 14 } } }, span: ByteRange { start: 0, end: 14 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badLazy", is_lazy: false, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 25, end: 26 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "x", is_lazy: true, params: [], body: Simple(Spanned { node: Var("y"), span: ByteRange { start: 50, end: 51 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 51 } }, Spanned { node: Eq(FunEq { annotations: [], name: "y", is_lazy: true, params: [], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 65, end: 66 } }), where_clauses: [] }), span: ByteRange { start: 56, end: 66 } }], span: ByteRange { start: 29, end: 70 } }] }), span: ByteRange { start: 15, end: 70 } }] })
+format: ok
+badLazy :: Int
+badLazy = x
+  where {
+    lazy x = y
+    lazy y = x
+  }

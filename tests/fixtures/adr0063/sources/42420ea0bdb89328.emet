@@ -1,0 +1,1 @@
+_std :: Num a => a -> a -> a

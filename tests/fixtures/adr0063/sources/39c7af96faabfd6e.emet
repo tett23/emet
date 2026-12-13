@@ -1,0 +1,1 @@
+_std :: Text -> Text -> (Text, Text)

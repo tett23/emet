@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "bigPos", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 10, end: 13 } } }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bigPos", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [0, 2147483648] }), span: ByteRange { start: 23, end: 42 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 42 } }] })
+format: ok
+bigPos :: Int
+bigPos = 9223372036854775808

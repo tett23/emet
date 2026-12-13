@@ -1,0 +1,1 @@
+_std :: ArrowPlus k => k a b -> k a b -> k a b

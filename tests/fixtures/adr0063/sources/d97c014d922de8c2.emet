@@ -1,0 +1,25 @@
+import std::Test
+import std::Test::Spec
+import std::Test::Assert
+
+virtualFileA :: Unit -> <Fail, Trace, File, Clock> Unit
+virtualFileA () = checkStep (perform File.write "shared.txt" "alpha")
+  where {
+    checkStep _ = assertEqual "sandbox A reads alpha" "alpha" (perform File.read "shared.txt")
+  }
+
+virtualFileB :: Unit -> <Fail, Trace, File, Clock> Unit
+virtualFileB () = checkStep (perform File.write "shared.txt" "beta")
+  where {
+    checkStep _ = assertEqual "sandbox B reads beta" "beta" (perform File.read "shared.txt")
+  }
+
+hostSmoke :: Unit -> <Fail, File> Unit
+hostSmoke () = assertBool "host checked" True
+
+tests :: TestTree
+tests = describe "sandbox" [
+  it "parallel A" (withSandbox virtualFileA),
+  it "parallel B" (withSandbox virtualFileB),
+  itHost "host api allowed" hostSmoke
+]

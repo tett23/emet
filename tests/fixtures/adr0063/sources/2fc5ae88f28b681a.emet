@@ -1,0 +1,1 @@
+_std :: String -> (Unit -> <Fail, Rand, Trace> Unit) -> TestTree
