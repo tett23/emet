@@ -413,10 +413,11 @@ instance Ord Tag where {
 
 #[test]
 fn adr0031_i3_embedded_stdlib_emet_modules_and_eval_complete_coverage() {
-    // 1. All 55 modules in ALL_STD_MODULES have embedded .emet source and parse cleanly.
+    // All catalog entries, including extensions to ADR 0031, have embedded source.
     let mods = all_module_names();
-    assert_eq!(mods.len(), 55);
     let parsed_all = parsed_stdlib_modules();
+    assert_eq!(mods.len(), parsed_all.len());
+    assert!(mods.len() >= 55);
     for m in mods {
         let src = embedded_stdlib_source(m)
             .unwrap_or_else(|| panic!("missing embedded stdlib source for `{m}`"));
@@ -478,7 +479,7 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
         ])
     );
 
-    // 3. Verify every pure/core STD_EXPORTS canonical symbol is implemented in eval.rs (no E02101).
+    // 3. Verify that the evaluator has a handler for each pure export, including shared packed handlers.
     let exports = all_exported_signatures();
     let effect_mods: BTreeSet<&str> = [
         "File", "Dir", "Path", "Env", "Exit", "Timeout", "Process", "Time", "Net", "Console",
@@ -492,10 +493,17 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
         if effect_mods.contains(sig.module) || sig.module.starts_with("Test") {
             continue;
         }
-        let quoted = format!("\"{}\"", sig.canonical);
+        let (implementation, symbol) = match sig.module {
+            "ByteString" | "ByteString.Char8" => {
+                (include_str!("../src/packed/builtins/bytes.rs"), sig.name)
+            }
+            "Text" | "Text.Encoding" => (include_str!("../src/packed/builtins/text.rs"), sig.name),
+            _ => (eval_src.as_str(), sig.canonical),
+        };
+        let quoted = format!("\"{symbol}\"");
         assert!(
-            eval_src.contains(&quoted),
-            "pure STD_EXPORTS canonical `{}` must have an evaluator handler in src/eval.rs",
+            implementation.contains(&quoted),
+            "pure STD_EXPORTS canonical `{}` must have an evaluator handler",
             sig.canonical
         );
         pure_tested += 1;

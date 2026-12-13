@@ -750,6 +750,8 @@ impl ScopeResolver {
             "Symbol",
             "Ordering",
             "Bytes",
+            "ByteString",
+            "Text",
             "Word",
             "Word8",
             "Word16",

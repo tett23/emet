@@ -1327,6 +1327,22 @@ fn value_to_json(val: &Value) -> JsonValue {
             JsonValue::Object(vec![("$char".into(), JsonValue::String(c.to_string()))])
         }
         Value::String(s) => JsonValue::String(s.clone()),
+        Value::ByteString(bytes) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let hex: String = bytes
+                .iter()
+                .flat_map(|&byte| {
+                    [
+                        char::from(HEX[usize::from(byte >> 4)]),
+                        char::from(HEX[usize::from(byte & 15)]),
+                    ]
+                })
+                .collect();
+            JsonValue::Object(vec![("$bytestring".into(), JsonValue::String(hex))])
+        }
+        Value::Text(text) => {
+            JsonValue::Object(vec![("$text".into(), JsonValue::String(text.clone()))])
+        }
         Value::Symbol(s) => {
             JsonValue::Object(vec![("$symbol".into(), JsonValue::String(s.clone()))])
         }
@@ -1401,6 +1417,33 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
             Ok(Value::List(out))
         }
         JsonValue::Object(_) => {
+            if let Some(val) = val.get("$bytestring") {
+                let hex = val
+                    .as_str()
+                    .ok_or("expected hexadecimal string in $bytestring")?;
+                if !hex.len().is_multiple_of(2) {
+                    return Err("invalid $bytestring: odd hexadecimal length".into());
+                }
+                let decode = |byte| {
+                    char::from(byte)
+                        .to_digit(16)
+                        .map(|n| n as u8)
+                        .ok_or("invalid $bytestring: expected hexadecimal digits")
+                };
+                let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+                debug_assert!(tail.is_empty());
+                let bytes = pairs
+                    .iter()
+                    .map(|[hi, lo]| Ok((decode(*hi)? << 4) | decode(*lo)?))
+                    .collect::<Result<Vec<_>, &str>>()?;
+                return Ok(Value::ByteString(bytes));
+            }
+            if let Some(val) = val.get("$text") {
+                return val
+                    .as_str()
+                    .map(|text| Value::Text(text.to_owned()))
+                    .ok_or_else(|| "expected UTF-8 string in $text".into());
+            }
             if let Some(nat_str) = val.get("$nat").and_then(JsonValue::as_str) {
                 return BigNat::from_decimal(nat_str)
                     .map(Value::Nat)

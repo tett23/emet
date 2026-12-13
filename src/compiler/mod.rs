@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::check::{check_module, check_module_profiled};
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, SourceMap, Span,
     format_diagnostics,
@@ -29,14 +28,15 @@ use crate::profiler::{
 };
 use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
 use crate::typesys::{
+    ResolvedClassSites, check_module_for_lowering,
     check_project_modules_with_provider_overlay_host_options_and_profile,
-    check_project_with_provider,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
-    CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput, lower_module_to_mcore,
-    lower_module_to_mcore_with_meta, lower_modules_to_mcore, mangle_module_symbol, optimize_mcore,
+    CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput,
+    lower_module_to_mcore_for_lowering, lower_modules_to_mcore_for_lowering, mangle_module_symbol,
+    optimize_mcore,
 };
 use mcore_ir::{
     McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered,
@@ -345,12 +345,12 @@ pub fn compile_module_to_artifacts(
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
     validate_target_emit(config.target, config.emit)?;
     let mut bag = DiagnosticBag::new();
-    check_module(file, source, module, &mut bag);
+    let sites = check_module_for_lowering(file, source, module, &mut bag, None);
     if bag.has_errors(false) {
         return Err(bag);
     }
 
-    let lowered = lower_module_to_mcore_with_meta(module)?;
+    let lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
     compile_lowered_to_artifacts(lowered, config)
 }
 
@@ -406,11 +406,11 @@ pub fn compile_and_run_compiled(
     };
     let mut cfg = build_cfg.clone();
     cfg.assume_mode = eval_cfg.assume_mode;
-    check_module(file, source, &module, &mut bag);
+    let sites = check_module_for_lowering(file, source, &module, &mut bag, None);
     if bag.has_errors(false) {
         return Err(bag);
     }
-    let mut core = lower_module_to_mcore(&module)?;
+    let mut core = lower_module_to_mcore_for_lowering(&module, Some(sites))?.program;
     if cfg.optimize {
         let _ = optimize_mcore(&mut core);
     }
@@ -975,7 +975,7 @@ fn build_single_file_mcore_ir_profiled(
 
     let mut bag = DiagnosticBag::new();
     let tc_timer = ProfileTimer::start();
-    check_module_profiled(
+    let sites = check_module_for_lowering(
         &file_label,
         &source,
         &module,
@@ -991,11 +991,12 @@ fn build_single_file_mcore_ir_profiled(
 
     let decls_count = module.decls.len();
     let lower_timer = ProfileTimer::start();
-    let mut lowered = lower_module_to_mcore_with_meta(&module).map_err(|err_bag| {
-        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
-        let _ = stderr.write_all(rendered.as_bytes());
-        1
-    })?;
+    let mut lowered =
+        lower_module_to_mcore_for_lowering(&module, Some(sites)).map_err(|err_bag| {
+            let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+            let _ = stderr.write_all(rendered.as_bytes());
+            1
+        })?;
     let stats = if cfg.optimize {
         optimize_mcore(&mut lowered.program)
     } else {
@@ -1051,41 +1052,34 @@ pub(crate) fn lower_package_to_mcore_with_provider(
         return Err((res.diagnostics, res.sources));
     }
 
-    let check_bag = check_project_with_provider(project_root, provider);
-    if check_bag.has_errors(false) {
-        return Err((check_bag, res.sources));
+    let checked = check_project_modules_with_provider_overlay_host_options_and_profile(
+        project_root,
+        &BTreeMap::new(),
+        provider,
+        &[],
+        false,
+        None,
+        None,
+    );
+    if checked.bag.has_errors(false) {
+        return Err((checked.bag, res.sources));
     }
-
-    let order = res.topological_order.as_deref().unwrap_or(&[]);
-    let mut parsed_modules: BTreeMap<ModuleId, Module> = BTreeMap::new();
-    let mut parse_bag = DiagnosticBag::new();
-
-    for mod_id in order {
-        if matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host) {
-            continue;
-        }
-        let Some(file_label) = res.module_files.get(mod_id) else {
-            continue;
-        };
-        let Some(src) = res.sources.get(file_label) else {
-            continue;
-        };
-        if let Some(m) = parse_module(file_label, src, &mut parse_bag) {
-            parsed_modules.insert(mod_id.clone(), m);
-        }
-    }
-    if parse_bag.has_errors(false) {
-        return Err((parse_bag, res.sources));
-    }
-
-    let lowered = lower_parsed_modules_with_res(&res, &parsed_modules)
-        .map_err(|err_bag| (err_bag, res.sources.clone()))?;
+    let parsed_modules = checked
+        .parsed
+        .into_iter()
+        .filter(|(id, _)| !matches!(id.package, PackageOrigin::Std | PackageOrigin::Host))
+        .map(|(id, (_, _, module))| (id, module))
+        .collect();
+    let lowered =
+        lower_parsed_modules_with_res(&res, &parsed_modules, &checked.resolved_class_sites)
+            .map_err(|bag| (bag, res.sources.clone()))?;
     Ok((lowered, res.sources))
 }
 
 pub(crate) fn lower_parsed_modules_with_res(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
+    resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let order = res.topological_order.as_deref().unwrap_or(&[]);
     let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
@@ -1120,16 +1114,17 @@ pub(crate) fn lower_parsed_modules_with_res(
         });
     }
 
-    lower_modules_to_mcore(&inputs)
+    lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone()))
 }
 
 pub(crate) fn emit_mcore_ir_from_project_modules(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
+    resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
     host_modules: &[HostModuleSpec],
     optimize: bool,
 ) -> Result<Vec<u8>, DiagnosticBag> {
-    let lowered = lower_parsed_modules_with_res(res, parsed_modules)?;
+    let lowered = lower_parsed_modules_with_res(res, parsed_modules, resolved_class_sites)?;
     let cfg = BuildConfig {
         optimize,
         ..BuildConfig::default()
@@ -1211,13 +1206,16 @@ fn build_package_mcore_ir_profiled(
     let modules_count = parsed_modules.len();
 
     let lower_timer = ProfileTimer::start();
-    let mut lowered =
-        lower_parsed_modules_with_res(&checked.resolution, &parsed_modules).map_err(|err_bag| {
-            let rendered =
-                format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
-            let _ = stderr.write_all(rendered.as_bytes());
-            1
-        })?;
+    let mut lowered = lower_parsed_modules_with_res(
+        &checked.resolution,
+        &parsed_modules,
+        &checked.resolved_class_sites,
+    )
+    .map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
     let stats = if cfg.optimize {
         optimize_mcore(&mut lowered.program)
     } else {
