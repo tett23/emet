@@ -311,7 +311,9 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、`rust-wasi-tests`、`rust-lsp-budget` を `classify` の後で並列実行する。
   結合テストのターゲットは Cargo メタデータから取得する。
   `adr0030` はリリースバイナリを使う `rust-lsp-budget` で、`adr0037` から `adr0041` は `wasm32-wasip1` を用意した `rust-wasi-tests` で実行する。
-  残りのターゲットは名前を昇順に並べ、偶数と奇数の位置で二つの `rust-integration` に割り当てる。
+  残りのターゲットは Linux CI で計測したコンパイル時間と実行時間の和を重みにする。
+  重みが大きい順に、合計の小さい方の `rust-integration` に割り当てる。
+  未計測のターゲットには通常ターゲットの計測済み重みの中央値を使う（[ADR 0058](adr/0058-balance-native-integration-shards.md)）。
   五種類のネイティブジョブのキャッシュ対象は Cargo レジストリと Git 依存である。
   `rust-musl` は静的 `musl` と `wasm32-wasip1` の `clippy` および `libemet.a` の生成を検査し、`fuzz` は 12 ターゲットをスモークテストする（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - `rust-lsp-budget` は `adr0030` と `scripts/ci/validate-budgets.sh` に同じリリースバイナリの絶対パスを渡す。

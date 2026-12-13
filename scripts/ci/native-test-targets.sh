@@ -1,5 +1,5 @@
 #!/bin/sh
-# Select the emet integration-test targets for a native CI job (ADR 0053).
+# Select the emet integration-test targets for a native CI job (ADR 0053, ADR 0058).
 set -eu
 
 usage() {
@@ -45,9 +45,8 @@ selected=$(printf '%s\n' "$sorted" | LC_ALL=C awk -v shard="$shard" '
         }
         if ($0 in required) {
             if (shard == required[$0]) print
-        } else {
-            if (shard == ordinal % 2) print
-            ordinal++
+        } else if (shard == "0" || shard == "1") {
+            print
         }
     }
     END {
@@ -60,6 +59,39 @@ selected=$(printf '%s\n' "$sorted" | LC_ALL=C awk -v shard="$shard" '
         exit failed
     }
 ')
+
+case "$shard" in
+    0 | 1)
+        selected=$(printf '%s\n' "$selected" | jq -Rrs \
+            --rawfile weights scripts/ci/native-test-weights.tsv --argjson shard "$shard" '
+            def weight_table:
+                reduce (split("\n")[] | select(length > 0 and (startswith("#") | not))) as $row
+                    ({};
+                     ($row | capture("^(?<name>[^\t]+)\t(?<ms>[1-9][0-9]*)$")
+                       // error("invalid native test weight row: \($row)")) as $entry
+                     | if has($entry.name) then error("duplicate native test weight: \($entry.name)")
+                       else .[$entry.name] = ($entry.ms | tonumber)
+                       end);
+
+            def median_weight:
+                sort | length as $n
+                | if $n == 0 then 1
+                  else (.[(($n - 1) / 2 | floor)] + .[($n / 2 | floor)]) / 2
+                  end;
+
+            ($weights | weight_table) as $recorded
+            | (split("\n") | map(select(length > 0))) as $names
+            | ([$names[] | $recorded[.] // empty] | median_weight) as $default
+            | [$names[] | {name: ., weight: ($recorded[.] // $default)}]
+            | sort_by(-.weight, .name)
+            | reduce .[] as $target ({totals: [0, 0], assigned: []};
+                (if .totals[0] <= .totals[1] then 0 else 1 end) as $index
+                | .totals[$index] += $target.weight
+                | if $index == $shard then .assigned += [$target.name] else . end)
+            | .assigned | sort[]
+        ')
+        ;;
+esac
 
 [ -n "$selected" ] || exit 0
 if [ "$mode" = list ]; then

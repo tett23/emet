@@ -101,6 +101,8 @@ git config core.hooksPath .githooks
 ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、WASI の結合テスト、および LSP の予算検査を並列に実行する。
 静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドを検証し、12 のファジングターゲットをスモークテストする。各ファジングジョブではビルドとスモーク実行の時間を別々に記録する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
+通常の結合テストは、Linux で記録したコンパイルと実行の時間を使って二つのグループに割り当てる。
+
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 
 Docs ワークフローは文書と ADR を検査する。

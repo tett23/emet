@@ -100,6 +100,8 @@ The hooks enforce two repository rules locally:
 Native CI runs lint checks, unit tests, two integration test shards, the WASI integration tests, and the LSP budget checks in parallel.
 It also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build, and smoke-tests 12 fuzzing targets. Each fuzz job reports build and smoke-test times separately. ([CI workflow](.github/workflows/ci.yml))
 
+Native CI assigns regular integration tests to the two shards using recorded Linux compile and test durations.
+
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 
 The Docs workflow checks documentation and ADRs.

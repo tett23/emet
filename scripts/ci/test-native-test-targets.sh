@@ -41,7 +41,11 @@ fi
   exit 2
 }
 
-mkdir "$work/bin"
+mkdir -p "$work/bin" "$work/checkout/scripts/ci"
+cp "$script" "$work/checkout/scripts/ci/native-test-targets.sh"
+script="$work/checkout/scripts/ci/native-test-targets.sh"
+weights_file="$work/checkout/scripts/ci/native-test-weights.tsv"
+: > "$weights_file"
 export TEST_TARGETS="$work/targets"
 export TEST_ARGS="$work/args"
 export PATH="$work/bin:$PATH"
@@ -93,6 +97,38 @@ test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --test alpha --test 
 printf '%s\n' aardvark >> "$TEST_TARGETS"
 test "$(list 0)" = "$(printf '%s\n' aardvark gamma)"
 test "$(list 1)" = "$(printf '%s\n' alpha zeta)"
+
+adr0058_i1_i2_weighted_partition() {
+  printf '%s\t%s\n' alpha 9 gamma 3 zeta 1 adr0030 1000 removed_target 1000 > "$weights_file"
+  test "$(list 0)" = alpha
+  test "$(list 1)" = "$(printf '%s\n' aardvark gamma zeta)"
+
+  printf '%s\n' adr0038 alpha adr0041 aardvark adr0037 adr0030 zeta adr0039 adr0040 gamma > "$TEST_TARGETS"
+  test "$(list 0)" = alpha
+  test "$(list 1)" = "$(printf '%s\n' aardvark gamma zeta)"
+
+  printf '%s\t%s\n' alpha 1 alpha 2 >> "$weights_file"
+  run_fails 0
+  grep -F 'duplicate native test weight: alpha' "$work/errors" > /dev/null
+  for invalid_weight in 0 -1 1.5 invalid; do
+    printf '%s\t%s\n' alpha "$invalid_weight" > "$weights_file"
+    run_fails 0
+    grep -F 'invalid native test weight row' "$work/errors" > /dev/null
+  done
+  : > "$weights_file"
+}
+
+adr0058_i3_dedicated_targets() {
+  printf '%s\t%s\n' adr0037 1000 adr0030 1000 > "$weights_file"
+  test "$(list lsp)" = adr0030
+  test "$(list wasi)" = "$(printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041)"
+  test "$(list 0)" = "$(printf '%s\n' aardvark gamma)"
+  test "$(list 1)" = "$(printf '%s\n' alpha zeta)"
+  : > "$weights_file"
+}
+
+adr0058_i1_i2_weighted_partition
+adr0058_i3_dedicated_targets
 
 MOCK_TEST_FAIL=9 run_fails 0
 MOCK_METADATA_FAIL=1 run_fails 0
