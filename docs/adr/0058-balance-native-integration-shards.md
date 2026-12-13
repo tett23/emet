@@ -1,6 +1,6 @@
 # ADR 0058: 通常の結合テストを実測時間で二つのジョブに配分する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

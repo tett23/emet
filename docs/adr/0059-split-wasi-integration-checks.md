@@ -1,6 +1,6 @@
 # ADR 0059: WASI 静的ライブラリの検査と利用側の回帰テストを分割する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

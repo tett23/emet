@@ -1,6 +1,6 @@
 # ADR 0057: fuzz スモークを夜間の定期実行へ移す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
