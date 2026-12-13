@@ -299,6 +299,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "peg-hs parse --format cbor Main.emet",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E01015"),
+        title: "Disallowed compiler pragma directive",
+        cause: "Source file contains a compiler pragma directive such as {-# ... #-} or #pragma",
+        explanation: "Emet forbids compiler pragma directives (`{-# ... #-}` and `#pragma`) and does not support toggling language extensions or compiler behavior per file or declaration. Remove the pragma, or use semantics-neutral declaration annotations (`@ident` or `@ident(...)`) to attach metadata for host environments.",
+        example: "@inline\npub f :: Int -> Int\nf x = x",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E02101"),
         title: "Type mismatch",
         cause: "Inferred expression type does not unify with the expected type",

@@ -53,6 +53,9 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - **文字コードと改行**：ソースファイルは BOM なしの UTF-8 とし、改行コードは LF のみを受理する。
 先頭 BOM、不正な UTF-8 バイト列、および CR を含む改行は読み込み段階で構文前のエラーとする。
 - **コメント**：`--` から行末までの単一行コメントのみを持ち、ブロックコメントは持たない。
+- **プラグマの禁止**：言語拡張の切り替え、最適化指示、または検査挙動の変更を行うコンパイラプラグマ構文（`{-# ... #-}`、`#pragma` 等）を持たず、コメントおよびリテラルの外に現れた場合は字句解析段階で断片トークンを生成せずに単一の診断コード `E01015` で拒否する（[ADR 0050](adr/0050-disallow-compiler-pragmas.md)）。
+  `{-#` に対しては同じファイル内の終端 `#-}`（存在しない場合は現在行の改行 `\n` の直前）までを、`#pragma` に続いて識別子継続文字以外の境界が来る場合は現在行の改行 `\n` の直前までを 1 件の `E01015` として消費し、後続宣言の解析を独立に継続する。
+  なお、単語 `pragma` 自体の識別子利用、宣言注釈 `@pragma`、単独の `#`（`E01009`）、ならびにホスト環境向けのメタデータには言語意味論へ干渉しない宣言注釈 `@ident` および `@ident(...)`（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）のみを用いる。
 - **識別子**：ASCII 英字、数字、および `_` からなり、識別子内に `-` は書けない。
 小文字または `_` で始まる識別子は値、関数、型変数、およびエフェクト行変数を表し、大文字で始まる識別子は型、データコンストラクタ、およびエフェクト名を表す。
 一文字の `_` はパターンのワイルドカードとする。
@@ -195,6 +198,8 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
+  また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
+  このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
@@ -307,3 +312,5 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0040: 型検査、フォーマッタ、`mCore`、LSP、および CEK 評価器の非破壊高速化](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)（`accepted`）
 - [ADR 0041: CEK 評価器の非複製共有式 IR、継続スライス化、および環境キャッシュ](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)（`accepted`）
 - [ADR 0042: adr-guard を v0.14.0 に更新する](adr/0042-update-adr-guard-to-v0.14.0.md)（`accepted`）
+- [ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充](adr/0043-expand-prelude-from-haskell-and-std.md)（`accepted`）
+- [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）

@@ -1,7 +1,12 @@
 import std::Monoid
+import std::Monad
 
 pub class Foldable t where {
   foldMap :: Monoid m => (a -> <|e> m) -> t a -> <|e> m
   foldr :: (a -> b -> <|e> b) -> b -> t a -> <|e> b
   foldl' :: (b -> a -> <|e> b) -> b -> t a -> <|e> b
 }
+
+pub mapM_ :: (Foldable t, Monad m) => (a -> <|e> m b) -> t a -> <|e> m Unit
+
+pub sequence_ :: (Foldable t, Monad m) => t (m a) -> m Unit

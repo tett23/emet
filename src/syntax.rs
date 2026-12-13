@@ -758,6 +758,21 @@ fn lex(file: &str, src: &str, bag: &mut DiagnosticBag) -> Vec<Token> {
             prev_was_ws_or_open = true;
             continue;
         }
+        if let Some((end, msg)) = scan_disallowed_pragma_end(bytes, pos) {
+            bag.push(
+                Diagnostic::error(
+                    DiagnosticCode::from_static("E01015"),
+                    Span::from_source(file, src, pos, end),
+                    msg,
+                )
+                .with_help(
+                    "remove the pragma or use `@ident(...)` declaration annotations for host metadata",
+                ),
+            );
+            pos = end;
+            prev_was_ws_or_open = true;
+            continue;
+        }
 
         // Unit literal `()`
         if b == b'(' && bytes.get(pos + 1) == Some(&b')') {
@@ -1019,6 +1034,30 @@ fn lex(file: &str, src: &str, bag: &mut DiagnosticBag) -> Vec<Token> {
     }
 
     tokens
+}
+
+fn scan_disallowed_pragma_end(bytes: &[u8], start: usize) -> Option<(usize, &'static str)> {
+    if bytes[start..].starts_with(b"{-#") {
+        let search_from = start + 3;
+        let end = match bytes[search_from..].windows(3).position(|w| w == b"#-}") {
+            Some(rel_end) => search_from + rel_end + 3,
+            None => skip_to_eol(bytes, search_from),
+        };
+        return Some((
+            end,
+            "compiler pragma directives (`{-# ... #-}`) are disallowed in Emet",
+        ));
+    }
+    if bytes[start..].starts_with(b"#pragma")
+        && !bytes.get(start + 7).is_some_and(|&c| is_ident_cont(c))
+    {
+        let end = skip_to_eol(bytes, start + 7);
+        return Some((
+            end,
+            "compiler pragma directives (`#pragma`) are disallowed in Emet",
+        ));
+    }
+    None
 }
 
 fn skip_to_eol(bytes: &[u8], mut pos: usize) -> usize {
@@ -4857,4 +4896,33 @@ impl<'a> Parser<'a> {
 /// Converts a literal parse error into `NumericError` if needed externally.
 pub fn check_literal(raw: &str) -> Result<NumericValue, NumericError> {
     parse_numeric_literal(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adr0042_i3_parse_module_recover_checks_following_decl_type_error() {
+        let src = "\
+{-# LANGUAGE GADTs #-}
+#pragma once
+bad :: Int
+bad = \"wrong\"
+";
+        let mut bag = DiagnosticBag::new();
+        let module = parse_module_recover("recover.emet", src, &mut bag)
+            .expect("parse_module_recover yields module");
+        crate::check::check_module("recover.emet", src, &module, &mut bag);
+        let diags = bag.resolve();
+        let e01015 = DiagnosticCode::from_static("E01015");
+        let e02101 = DiagnosticCode::from_static("E02101");
+        let e01009 = DiagnosticCode::from_static("E01009");
+        assert_eq!(diags.iter().filter(|d| d.code() == e01015).count(), 2);
+        assert!(
+            diags.iter().any(|d| d.code() == e02101),
+            "expected independent E02101 after pragmas, got: {diags:?}"
+        );
+        assert!(!diags.iter().any(|d| d.code() == e01009));
+    }
 }

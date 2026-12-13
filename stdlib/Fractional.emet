@@ -1,6 +1,9 @@
 import std::Num
+import std::Real
 
 pub class Num a => Fractional a where {
   recip :: a -> a
   fromRational :: Rat -> a
 }
+
+pub realToFrac :: (Real a, Fractional b) => a -> b
