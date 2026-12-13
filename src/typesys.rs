@@ -915,7 +915,164 @@ struct InstanceInfo {
     span: ByteRange,
 }
 
-pub(crate) type ResolvedClassSites = BTreeMap<ByteRange, BTreeMap<String, &'static str>>;
+/// Standard instances chosen for one method reference: class name to instance type name.
+pub(crate) type ClassSite = BTreeMap<String, &'static str>;
+
+/// Class evidence the type checker resolved for lowering (Emet ADR 0054).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResolvedClassSites {
+    /// Method references whose standard instances are known concretely.
+    pub(crate) concrete: BTreeMap<ByteRange, ClassSite>,
+    /// Method references whose class argument contains a skolem of the
+    /// enclosing constrained function: class name to that argument.
+    pub(crate) params: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
+    /// References to constrained functions: type variable of the referenced
+    /// scheme to the type it was instantiated with.
+    pub(crate) calls: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
+}
+
+impl ResolvedClassSites {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.concrete.is_empty() && self.params.is_empty() && self.calls.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.concrete.extend(other.concrete);
+        self.params.extend(other.params);
+        self.calls.extend(other.calls);
+    }
+
+    /// The standard instances of the method reference at `span`, using
+    /// `evidence` for the skolems of the enclosing constrained function.
+    pub(crate) fn site(
+        &self,
+        span: ByteRange,
+        evidence: &BTreeMap<String, Ty>,
+    ) -> Option<ClassSite> {
+        if let Some(site) = self.concrete.get(&span) {
+            return Some(site.clone());
+        }
+        let params = self.params.get(&span)?;
+        if evidence.is_empty() {
+            return None;
+        }
+        let site: ClassSite = params
+            .iter()
+            .flat_map(|(class, ty)| concretize(class, &subst_evidence(ty, evidence)))
+            .collect();
+        (!site.is_empty()).then_some(site)
+    }
+}
+
+/// Replaces skolems named in `evidence` by their instantiated types.
+pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Skolem(_, name) | Ty::Var(name) => {
+            evidence.get(name).cloned().unwrap_or_else(|| ty.clone())
+        }
+        Ty::List(a) => Ty::List(Box::new(subst_evidence(a, evidence))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_evidence(a, evidence))),
+        Ty::Lazy(a) => Ty::Lazy(Box::new(subst_evidence(a, evidence))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_evidence(x, evidence)).collect()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(subst_evidence(f, evidence)),
+            Box::new(subst_evidence(a, evidence)),
+        ),
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: param_name.clone(),
+            param: Box::new(subst_evidence(param, evidence)),
+            effect: effect.clone(),
+            ret: Box::new(subst_evidence(ret, evidence)),
+        },
+        Ty::Refined { var, base, pred } => Ty::Refined {
+            var: var.clone(),
+            base: Box::new(subst_evidence(base, evidence)),
+            pred: pred.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Whether `ty` still mentions a skolem or a meta variable.
+pub(crate) fn ty_is_open(ty: &Ty) -> bool {
+    match ty {
+        Ty::Skolem(..) | Ty::Meta(_) | Ty::Var(_) => true,
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_is_open(a),
+        Ty::Tuple(xs) => xs.iter().any(ty_is_open),
+        Ty::App(f, a) => ty_is_open(f) || ty_is_open(a),
+        Ty::Fun { param, ret, .. } => ty_is_open(param) || ty_is_open(ret),
+        _ => false,
+    }
+}
+
+fn ty_has_skolem(ty: &Ty) -> bool {
+    match ty {
+        Ty::Skolem(..) => true,
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_skolem(a),
+        Ty::Tuple(xs) => xs.iter().any(ty_has_skolem),
+        Ty::App(f, a) => ty_has_skolem(f) || ty_has_skolem(a),
+        Ty::Fun { param, ret, .. } => ty_has_skolem(param) || ty_has_skolem(ret),
+        _ => false,
+    }
+}
+
+/// Standard classes whose instance the lowering selects from type checking.
+fn is_lowered_standard_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Read"
+            | "Show"
+            | "Semigroup"
+            | "Monoid"
+            | "Ord"
+            | "Alternative"
+            | "Applicative"
+            | "Functor"
+            | "MonadPlus"
+            | "Arrow"
+            | "ArrowApply"
+            | "ArrowZero"
+            | "Category"
+    )
+}
+
+/// The standard instance that `class ty` selects, with the `Monad` instance a
+/// `Kleisli m` instance requires. Empty when no lowered instance applies.
+pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
+    let Some(name) = head_con_name(ty) else {
+        return Vec::new();
+    };
+    let concrete = match (class, name.as_str()) {
+        ("Alternative" | "MonadPlus", "Maybe") => "Maybe",
+        ("Alternative" | "MonadPlus", "List") => "List",
+        ("Applicative" | "Functor" | "Show", "Identity") => "Identity",
+        ("Show", "Nat") => "Nat",
+        ("Show", "Int") => "Int",
+        ("Show", "Rat") => "Rat",
+        ("Arrow" | "ArrowApply", "__Fun") => "__Fun",
+        ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => "Kleisli",
+        ("Category", "Op") => "Op",
+        (_, "ByteString") => "ByteString",
+        (_, "Text") => "Text",
+        _ => return Vec::new(),
+    };
+    let mut out = vec![(class.to_owned(), concrete)];
+    if concrete == "Kleisli"
+        && let Ty::App(_, monad) = ty.strip_refined()
+        && let Some(monad) = head_con_name(monad)
+        && let Some((_, monad)) = crate::stdlib::ARROW_ARR_KLEISLI_TARGETS
+            .iter()
+            .find(|(_, concrete)| *concrete == monad.as_str())
+    {
+        out.push(("Monad".to_owned(), monad));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TypeCheckArtifacts {
@@ -3506,6 +3663,8 @@ struct TypeEngine<'a> {
     row_metas: Vec<Option<EffRow>>,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
+    /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
+    pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
     resolved_class_sites: ResolvedClassSites,
     pending_indices: Vec<PendingIndexObligation>,
     numeric_metas: BTreeSet<usize>,
@@ -3528,7 +3687,8 @@ impl<'a> TypeEngine<'a> {
             row_metas: Vec::new(),
             next_skolem: 1,
             pending_classes: Vec::new(),
-            resolved_class_sites: BTreeMap::new(),
+            pending_calls: Vec::new(),
+            resolved_class_sites: ResolvedClassSites::default(),
             pending_indices: Vec::new(),
             numeric_metas: BTreeSet::new(),
             case_scrutinees: BTreeMap::new(),
@@ -3726,6 +3886,9 @@ impl<'a> TypeEngine<'a> {
                 },
                 span,
             });
+        }
+        if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() {
+            self.pending_calls.push((span, map.clone()));
         }
         let inst = subst_ty_with_rows(&scheme.ty, &map, &row_map);
         self.freshen_dep_effect_labels(&inst)
@@ -6365,6 +6528,16 @@ impl<'a> TypeEngine<'a> {
             }
         }
 
+        for (span, vars) in std::mem::take(&mut self.pending_calls) {
+            let resolved: BTreeMap<String, Ty> = vars
+                .iter()
+                .map(|(var, ty)| (var.clone(), self.resolve(ty)))
+                .filter(|(_, ty)| !ty_has_meta(ty))
+                .collect();
+            if !resolved.is_empty() {
+                self.resolved_class_sites.calls.insert(span, resolved);
+            }
+        }
         let obligations = std::mem::take(&mut self.pending_classes);
         for ob in obligations {
             let resolved_args: Vec<Ty> =
@@ -6378,54 +6551,24 @@ impl<'a> TypeEngine<'a> {
                 continue;
             }
             if self.env.resolved_class_sites.is_some()
-                && matches!(
-                    c.class_name.as_str(),
-                    "Read"
-                        | "Show"
-                        | "Semigroup"
-                        | "Monoid"
-                        | "Ord"
-                        | "Alternative"
-                        | "Applicative"
-                        | "Functor"
-                        | "MonadPlus"
-                        | "Arrow"
-                        | "ArrowApply"
-                        | "ArrowZero"
-                        | "Category"
-                )
+                && is_lowered_standard_class(&c.class_name)
                 && let [ty] = c.args.as_slice()
-                && let Some(name) = head_con_name(ty)
-                && let Some(concrete) = match (c.class_name.as_str(), name.as_str()) {
-                    ("Alternative" | "MonadPlus", "Maybe") => Some("Maybe"),
-                    ("Alternative" | "MonadPlus", "List") => Some("List"),
-                    ("Applicative" | "Functor" | "Show", "Identity") => Some("Identity"),
-                    ("Show", "Nat") => Some("Nat"),
-                    ("Show", "Int") => Some("Int"),
-                    ("Show", "Rat") => Some("Rat"),
-                    ("Arrow" | "ArrowApply", "__Fun") => Some("__Fun"),
-                    ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => {
-                        Some("Kleisli")
-                    }
-                    ("Category", "Op") => Some("Op"),
-                    (_, "ByteString") => Some("ByteString"),
-                    (_, "Text") => Some("Text"),
-                    _ => None,
-                }
             {
-                let site = self.resolved_class_sites.entry(ob.span).or_default();
-                site.insert(c.class_name.clone(), concrete);
-                if matches!(
-                    c.class_name.as_str(),
-                    "Arrow" | "ArrowApply" | "ArrowZero" | "Category"
-                ) && concrete == "Kleisli"
-                    && let Ty::App(_, monad) = ty.strip_refined()
-                    && let Some(monad) = head_con_name(monad)
-                    && let Some((_, monad)) = crate::stdlib::ARROW_ARR_KLEISLI_TARGETS
-                        .iter()
-                        .find(|(_, concrete)| *concrete == monad.as_str())
-                {
-                    site.insert("Monad".to_owned(), monad);
+                if ty_has_skolem(ty) {
+                    self.resolved_class_sites
+                        .params
+                        .entry(ob.span)
+                        .or_default()
+                        .insert(c.class_name.clone(), ty.clone());
+                } else {
+                    let concrete = concretize(&c.class_name, ty);
+                    if !concrete.is_empty() {
+                        self.resolved_class_sites
+                            .concrete
+                            .entry(ob.span)
+                            .or_default()
+                            .extend(concrete);
+                    }
                 }
             }
             if !self.entails_class(&c, assumed, 0) {
@@ -7278,7 +7421,7 @@ fn check_module_artifacts_internal(
         .as_ref()
         .map(|_| crate::profiler::ProfileTimer::start());
     let mut env = TypeEnv::new(None);
-    env.resolved_class_sites = for_lowering.then(BTreeMap::new);
+    env.resolved_class_sites = for_lowering.then(ResolvedClassSites::default);
     let artifacts = check_module_with_env_repl_allowed_and_profile(
         file,
         source,
@@ -7434,7 +7577,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
             continue;
         };
         let mut env = TypeEnv::new(Some(mod_id.clone()));
-        env.resolved_class_sites = Some(BTreeMap::new());
+        env.resolved_class_sites = Some(ResolvedClassSites::default());
         if let Some(imports) = res.module_imports.get(mod_id) {
             for imp in imports {
                 if matches!(imp.items, ImportItems::Empty) {
