@@ -662,24 +662,522 @@ def stackAfter : List Frame → List CborToken → Option (List Frame)
       | some (.inr fs') => stackAfter fs' rest
       | _ => none
 
+/-! ### Helper lemmas for the recursion-free decoder -/
+
+/-- Continues a run of `runFrames` after one step result. -/
+private def resume : Option (CborNode ⊕ List Frame) → List CborToken →
+    Option (CborNode × List CborToken)
+  | none, _ => none
+  | some (.inl n), rest => some (n, rest)
+  | some (.inr fs), rest => runFrames fs rest
+
+private theorem resume_inr (fs : List Frame) (rest : List CborToken) :
+    resume (some (.inr fs)) rest = runFrames fs rest := rfl
+
+private theorem runFrames_cons (fs : List Frame) (t : CborToken) (rest : List CborToken) :
+    runFrames fs (t :: rest) = resume (step fs t) rest := by
+  cases h : step fs t with
+  | none => simp [runFrames, resume, h]
+  | some r => cases r <;> simp [runFrames, resume, h]
+
+/-- The top of the stack is not waiting for a map key, so the next token starts an item. -/
+private def NotKey : List Frame → Prop
+  | .mapKey _ _ :: _ => False
+  | _ => True
+
+private theorem step_of_notKey (fs : List Frame) (h : NotKey fs) :
+    step fs .scalar = deliver .scalar fs ∧
+    step fs (.arr 0) = deliver (.array []) fs ∧
+    (∀ k, step fs (.arr (k + 1)) = some (.inr (.arr (k + 1) [] :: fs))) ∧
+    step fs (.map 0) = deliver (.map []) fs ∧
+    (∀ k, step fs (.map (k + 1)) = some (.inr (.mapKey (k + 1) [] :: fs))) := by
+  match fs, h with
+  | [], _ => exact ⟨rfl, rfl, fun _ => rfl, rfl, fun _ => rfl⟩
+  | .arr _ _ :: _, _ => exact ⟨rfl, rfl, fun _ => rfl, rfl, fun _ => rfl⟩
+  | .mapVal _ _ :: _, _ => exact ⟨rfl, rfl, fun _ => rfl, rfl, fun _ => rfl⟩
+  | .mapKey _ _ :: _, h => exact h.elim
+
+private theorem deliver_length (n : CborNode) :
+    ∀ (fs fs' : List Frame), deliver n fs = some (.inr fs') → fs'.length ≤ fs.length
+  | [], fs', h => by simp [deliver] at h
+  | .arr 0 _ :: _, fs', h => by simp [deliver] at h
+  | .arr 1 acc :: fs, fs', h => by
+      have := deliver_length (.array (n :: acc).reverse) fs fs' h
+      simp only [List.length_cons]
+      omega
+  | .arr (k + 2) acc :: fs, fs', h => by
+      simp only [deliver, Option.some.injEq, Sum.inr.injEq] at h
+      subst h
+      simp
+  | .mapKey _ _ :: _, fs', h => by simp [deliver] at h
+  | .mapVal 0 _ :: _, fs', h => by simp [deliver] at h
+  | .mapVal 1 acc :: fs, fs', h => by
+      have := deliver_length (CborNode.map ((CborNode.scalar, n) :: acc).reverse) fs fs' h
+      simp only [List.length_cons]
+      omega
+  | .mapVal (k + 2) acc :: fs, fs', h => by
+      simp only [deliver, Option.some.injEq, Sum.inr.injEq] at h
+      subst h
+      simp
+
+private theorem runFrames_consumes :
+    ∀ (fs : List Frame) (tokens : List CborToken) (node : CborNode) (rem : List CborToken),
+      runFrames fs tokens = some (node, rem) → ∃ k, 0 < k ∧ rem = tokens.drop k
+  | _, [], _, _, h => by simp [runFrames] at h
+  | fs, t :: rest, node, rem, h => by
+      rw [runFrames_cons] at h
+      cases hs : step fs t with
+      | none => simp [hs, resume] at h
+      | some r =>
+          cases r with
+          | inl n =>
+              simp only [hs, resume, Option.some.injEq, Prod.mk.injEq] at h
+              exact ⟨1, Nat.one_pos, by simp [h.2]⟩
+          | inr fs' =>
+              simp only [hs, resume] at h
+              obtain ⟨k, _, hr⟩ := runFrames_consumes fs' rest node rem h
+              exact ⟨k + 1, Nat.succ_pos k, by simp [hr]⟩
+
+/- Fuel-bounded decoding of an item on top of any stack whose top is not waiting for a key
+is replayed by `runFrames`, which then hands the item to `deliver`. -/
+mutual
+  private theorem fuel_item_runFrames (fuel : Nat) (tokens : List CborToken)
+      (node : CborNode) (rem : List CborToken)
+      (h : decodeCborFuel fuel tokens = some (node, rem)) (fs : List Frame) (hk : NotKey fs) :
+      runFrames fs tokens = resume (deliver node fs) rem := by
+    have hs := step_of_notKey fs hk
+    cases fuel with
+    | zero =>
+        cases tokens with
+        | nil => simp [decodeCborFuel] at h
+        | cons tok rest =>
+            cases tok with
+            | scalar =>
+                simp only [decodeCborFuel, Option.some.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl⟩
+                rw [runFrames_cons, hs.1]
+            | arr _ => simp [decodeCborFuel] at h
+            | map _ => simp [decodeCborFuel] at h
+    | succ k =>
+        cases tokens with
+        | nil => simp [decodeCborFuel] at h
+        | cons tok rest =>
+            cases tok with
+            | scalar =>
+                simp only [decodeCborFuel, Option.some.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl⟩
+                rw [runFrames_cons, hs.1]
+            | arr len =>
+                unfold decodeCborFuel at h
+                cases ha : decodeArrayFuel k len rest with
+                | none => simp [ha] at h
+                | some res =>
+                    rcases res with ⟨items, r⟩
+                    simp only [ha, Option.some.injEq, Prod.mk.injEq] at h
+                    rcases h with ⟨rfl, rfl⟩
+                    cases len with
+                    | zero =>
+                        simp only [decodeArrayFuel, Option.some.injEq, Prod.mk.injEq] at ha
+                        rcases ha with ⟨rfl, rfl⟩
+                        rw [runFrames_cons, hs.2.1]
+                    | succ m =>
+                        rw [runFrames_cons, hs.2.2.1 m]
+                        have e := fuel_array_runFrames k (m + 1) rest items _ ha
+                          (Nat.succ_pos m) [] fs
+                        simpa [resume] using e
+            | map len =>
+                unfold decodeCborFuel at h
+                cases hm : decodeMapFuel k len rest with
+                | none => simp [hm] at h
+                | some res =>
+                    rcases res with ⟨entries, r⟩
+                    simp only [hm, Option.some.injEq, Prod.mk.injEq] at h
+                    rcases h with ⟨rfl, rfl⟩
+                    cases len with
+                    | zero =>
+                        simp only [decodeMapFuel, Option.some.injEq, Prod.mk.injEq] at hm
+                        rcases hm with ⟨rfl, rfl⟩
+                        rw [runFrames_cons, hs.2.2.2.1]
+                    | succ m =>
+                        rw [runFrames_cons, hs.2.2.2.2 m]
+                        have e := fuel_map_runFrames k (m + 1) rest entries _ hm
+                          (Nat.succ_pos m) [] fs
+                        simpa [resume] using e
+
+  private theorem fuel_array_runFrames (fuel n : Nat) (tokens : List CborToken)
+      (items : List CborNode) (rem : List CborToken)
+      (h : decodeArrayFuel fuel n tokens = some (items, rem)) (hn : 0 < n)
+      (acc : List CborNode) (fs : List Frame) :
+      runFrames (.arr n acc :: fs) tokens =
+        resume (deliver (.array (acc.reverse ++ items)) fs) rem := by
+    cases n with
+    | zero => exact absurd hn (Nat.lt_irrefl 0)
+    | succ n' =>
+        unfold decodeArrayFuel at h
+        cases h1 : decodeCborFuel fuel tokens with
+        | none => simp [h1] at h
+        | some res1 =>
+            rcases res1 with ⟨hd, r1⟩
+            simp only [h1] at h
+            cases h2 : decodeArrayFuel fuel n' r1 with
+            | none => simp [h2] at h
+            | some res2 =>
+                rcases res2 with ⟨tl, r2⟩
+                simp only [h2, Option.some.injEq, Prod.mk.injEq] at h
+                rcases h with ⟨rfl, rfl⟩
+                rw [fuel_item_runFrames fuel tokens hd r1 h1 (.arr (n' + 1) acc :: fs) trivial]
+                cases n' with
+                | zero =>
+                    simp only [decodeArrayFuel, Option.some.injEq, Prod.mk.injEq] at h2
+                    rcases h2 with ⟨rfl, rfl⟩
+                    simp [deliver]
+                | succ j =>
+                    have e := fuel_array_runFrames fuel (j + 1) r1 tl r2 h2 (Nat.succ_pos j)
+                      (hd :: acc) fs
+                    simp only [deliver, resume_inr]
+                    rw [e]
+                    simp
+
+  private theorem fuel_map_runFrames (fuel n : Nat) (tokens : List CborToken)
+      (entries : List (CborNode × CborNode)) (rem : List CborToken)
+      (h : decodeMapFuel fuel n tokens = some (entries, rem)) (hn : 0 < n)
+      (acc : List (CborNode × CborNode)) (fs : List Frame) :
+      runFrames (.mapKey n acc :: fs) tokens =
+        resume (deliver (.map (acc.reverse ++ entries)) fs) rem := by
+    cases n with
+    | zero => exact absurd hn (Nat.lt_irrefl 0)
+    | succ n' =>
+        cases tokens with
+        | nil => simp [decodeMapFuel] at h
+        | cons keyTok rest =>
+            cases keyTok with
+            | arr _ => simp [decodeMapFuel] at h
+            | map _ => simp [decodeMapFuel] at h
+            | scalar =>
+                unfold decodeMapFuel at h
+                cases h1 : decodeCborFuel fuel rest with
+                | none => simp [h1] at h
+                | some res1 =>
+                    rcases res1 with ⟨val, r1⟩
+                    simp only [h1] at h
+                    cases h2 : decodeMapFuel fuel n' r1 with
+                    | none => simp [h2] at h
+                    | some res2 =>
+                        rcases res2 with ⟨tl, r2⟩
+                        simp only [h2, Option.some.injEq, Prod.mk.injEq] at h
+                        rcases h with ⟨rfl, rfl⟩
+                        rw [runFrames_cons]
+                        show runFrames (.mapVal (n' + 1) acc :: fs) rest = _
+                        rw [fuel_item_runFrames fuel rest val r1 h1
+                          (.mapVal (n' + 1) acc :: fs) trivial]
+                        cases n' with
+                        | zero =>
+                            simp only [decodeMapFuel, Option.some.injEq, Prod.mk.injEq] at h2
+                            rcases h2 with ⟨rfl, rfl⟩
+                            simp [deliver]
+                        | succ j =>
+                            have e := fuel_map_runFrames fuel (j + 1) r1 tl r2 h2
+                              (Nat.succ_pos j) ((.scalar, val) :: acc) fs
+                            simp only [deliver, resume_inr]
+                            rw [e]
+                            simp
+end
+
+/-- What `runFrames` must have read when it succeeds from a stack whose top is not waiting
+for a key: one whole item, which the fuel decoder reads with any fuel at least its depth. -/
+private def ItemRun (tokens : List CborToken) : Prop :=
+  ∀ (fs : List Frame) (r : CborNode × List CborToken), NotKey fs →
+    runFrames fs tokens = some r →
+    ∃ node rem, rem.length < tokens.length ∧
+      (∀ g, node.depth ≤ g → decodeCborFuel g tokens = some (node, rem)) ∧
+      runFrames fs tokens = resume (deliver node fs) rem
+
+/-- The array counterpart of `ItemRun`: `runFrames` reads the remaining `n` items. -/
+private def ArrayRun (tokens : List CborToken) : Prop :=
+  ∀ (n : Nat) (acc : List CborNode) (fs : List Frame) (r : CborNode × List CborToken), 0 < n →
+    runFrames (.arr n acc :: fs) tokens = some r →
+    ∃ items rem, rem.length < tokens.length ∧
+      (∀ g, listDepth items ≤ g → decodeArrayFuel g n tokens = some (items, rem)) ∧
+      runFrames (.arr n acc :: fs) tokens =
+        resume (deliver (.array (acc.reverse ++ items)) fs) rem
+
+/-- The map counterpart of `ItemRun`: `runFrames` reads the remaining `n` entries. -/
+private def MapRun (tokens : List CborToken) : Prop :=
+  ∀ (n : Nat) (acc : List (CborNode × CborNode)) (fs : List Frame)
+    (r : CborNode × List CborToken), 0 < n →
+    runFrames (.mapKey n acc :: fs) tokens = some r →
+    ∃ entries rem, rem.length < tokens.length ∧
+      (∀ g, pairListDepth entries ≤ g → decodeMapFuel g n tokens = some (entries, rem)) ∧
+      runFrames (.mapKey n acc :: fs) tokens =
+        resume (deliver (.map (acc.reverse ++ entries)) fs) rem
+
+private theorem itemRun_of (tokens : List CborToken)
+    (harr : ∀ t rest, tokens = t :: rest → ArrayRun rest ∧ MapRun rest) :
+    ItemRun tokens := by
+  intro fs r hk hr
+  have hs := step_of_notKey fs hk
+  cases tokens with
+  | nil => simp [runFrames] at hr
+  | cons t rest =>
+      have ⟨hA, hM⟩ := harr t rest rfl
+      cases t with
+      | scalar =>
+          refine ⟨.scalar, rest, by simp, fun g _ => ?_, ?_⟩
+          · cases g <;> simp [decodeCborFuel]
+          · rw [runFrames_cons, hs.1]
+      | arr len =>
+          cases len with
+          | zero =>
+              refine ⟨.array [], rest, by simp, fun g hg => ?_, ?_⟩
+              · cases g with
+                | zero => simp [CborNode.depth, listDepth] at hg
+                | succ g' => simp [decodeCborFuel, decodeArrayFuel]
+              · rw [runFrames_cons, hs.2.1]
+          | succ m =>
+              rw [runFrames_cons, hs.2.2.1 m] at hr
+              simp only [resume] at hr
+              obtain ⟨items, rem, hl, hd, he⟩ := hA (m + 1) [] fs r (Nat.succ_pos m) hr
+              refine ⟨.array items, rem, by simp; omega, fun g hg => ?_, ?_⟩
+              · obtain ⟨g', rfl⟩ : ∃ g', g = g' + 1 :=
+                  ⟨g - 1, by simp only [CborNode.depth] at hg; omega⟩
+                have hg' : listDepth items ≤ g' := by
+                  simp only [CborNode.depth] at hg
+                  omega
+                simp [decodeCborFuel, hd g' hg']
+              · rw [runFrames_cons, hs.2.2.1 m]
+                simpa [resume] using he
+      | map len =>
+          cases len with
+          | zero =>
+              refine ⟨.map [], rest, by simp, fun g hg => ?_, ?_⟩
+              · cases g with
+                | zero => simp [CborNode.depth, pairListDepth] at hg
+                | succ g' => simp [decodeCborFuel, decodeMapFuel]
+              · rw [runFrames_cons, hs.2.2.2.1]
+          | succ m =>
+              rw [runFrames_cons, hs.2.2.2.2 m] at hr
+              simp only [resume] at hr
+              obtain ⟨entries, rem, hl, hd, he⟩ := hM (m + 1) [] fs r (Nat.succ_pos m) hr
+              refine ⟨.map entries, rem, by simp; omega, fun g hg => ?_, ?_⟩
+              · obtain ⟨g', rfl⟩ : ∃ g', g = g' + 1 :=
+                  ⟨g - 1, by simp only [CborNode.depth] at hg; omega⟩
+                have hg' : pairListDepth entries ≤ g' := by
+                  simp only [CborNode.depth] at hg
+                  omega
+                simp [decodeCborFuel, hd g' hg']
+              · rw [runFrames_cons, hs.2.2.2.2 m]
+                simpa [resume] using he
+
+private theorem runs_bounded :
+    ∀ (N : Nat) (tokens : List CborToken), tokens.length ≤ N →
+      ItemRun tokens ∧ ArrayRun tokens ∧ MapRun tokens
+  | 0, tokens, hl => by
+      have : tokens = [] := List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hl)
+      subst this
+      refine ⟨?_, ?_, ?_⟩
+      · intro fs r _ hr
+        simp [runFrames] at hr
+      · intro n acc fs r _ hr
+        simp [runFrames] at hr
+      · intro n acc fs r _ hr
+        simp [runFrames] at hr
+  | N + 1, tokens, hl => by
+      have ih := runs_bounded N
+      have hItem : ItemRun tokens := by
+        apply itemRun_of tokens
+        intro t rest he
+        subst he
+        simp only [List.length_cons] at hl
+        exact ⟨(ih rest (by omega)).2.1, (ih rest (by omega)).2.2⟩
+      refine ⟨hItem, ?_, ?_⟩
+      · intro n acc fs r hn hr
+        obtain ⟨hd, r1, hl1, hd1, he1⟩ := hItem (.arr n acc :: fs) r trivial hr
+        cases n with
+        | zero => exact absurd hn (Nat.lt_irrefl 0)
+        | succ n' =>
+            cases n' with
+            | zero =>
+                refine ⟨[hd], r1, hl1, fun g hg => ?_, ?_⟩
+                · have hg' : hd.depth ≤ g := by
+                    simp only [listDepth] at hg
+                    omega
+                  simp [decodeArrayFuel, hd1 g hg']
+                · rw [he1]
+                  simp [deliver]
+            | succ j =>
+                have hr1 : runFrames (.arr (j + 1) (hd :: acc) :: fs) r1 = some r := by
+                  rw [he1] at hr
+                  simpa [deliver, resume] using hr
+                obtain ⟨tl, r2, hl2, hd2, he2⟩ :=
+                  (ih r1 (by omega)).2.1 (j + 1) (hd :: acc) fs r (Nat.succ_pos j) hr1
+                refine ⟨hd :: tl, r2, by omega, fun g hg => ?_, ?_⟩
+                · have hg1 : hd.depth ≤ g := by
+                    simp only [listDepth] at hg
+                    omega
+                  have hg2 : listDepth tl ≤ g := by
+                    simp only [listDepth] at hg
+                    omega
+                  unfold decodeArrayFuel; simp only [hd1 g hg1, hd2 g hg2]
+                · rw [he1]
+                  simp only [deliver, resume_inr]
+                  rw [he2]
+                  simp
+      · intro n acc fs r hn hr
+        cases tokens with
+        | nil => simp [runFrames] at hr
+        | cons t rest =>
+            simp only [List.length_cons] at hl
+            cases t with
+            | arr _ => simp [runFrames, step] at hr
+            | map _ => simp [runFrames, step] at hr
+            | scalar =>
+                rw [runFrames_cons] at hr
+                change runFrames (.mapVal n acc :: fs) rest = some r at hr
+                obtain ⟨val, r1, hl1, hd1, he1⟩ :=
+                  (ih rest (by omega)).1 (.mapVal n acc :: fs) r trivial hr
+                have hstep : runFrames (.mapKey n acc :: fs) (.scalar :: rest) =
+                    runFrames (.mapVal n acc :: fs) rest := by
+                  rw [runFrames_cons]
+                  rfl
+                cases n with
+                | zero => exact absurd hn (Nat.lt_irrefl 0)
+                | succ n' =>
+                    cases n' with
+                    | zero =>
+                        refine ⟨[(.scalar, val)], r1, by simp; omega, fun g hg => ?_, ?_⟩
+                        · have hg' : val.depth ≤ g := by
+                            simp only [pairListDepth] at hg
+                            omega
+                          simp [decodeMapFuel, hd1 g hg']
+                        · rw [hstep, he1]
+                          simp [deliver]
+                    | succ j =>
+                        have hr1 :
+                            runFrames (.mapKey (j + 1) ((.scalar, val) :: acc) :: fs) r1 =
+                              some r := by
+                          rw [he1] at hr
+                          simpa [deliver, resume] using hr
+                        obtain ⟨tl, r2, hl2, hd2, he2⟩ :=
+                          (ih r1 (by omega)).2.2 (j + 1) ((.scalar, val) :: acc) fs r
+                            (Nat.succ_pos j) hr1
+                        refine ⟨(.scalar, val) :: tl, r2, by simp; omega, fun g hg => ?_, ?_⟩
+                        · have hg1 : val.depth ≤ g := by
+                            simp only [pairListDepth] at hg
+                            omega
+                          have hg2 : pairListDepth tl ≤ g := by
+                            simp only [pairListDepth] at hg
+                            omega
+                          unfold decodeMapFuel; simp only [hd1 g hg1, hd2 g hg2]
+                        · rw [hstep, he1]
+                          simp only [deliver, resume_inr]
+                          rw [he2]
+                          simp
+
 /-- ADR 0068 I9 (termination): the decoder either rejects or returns a node together with a
 proper suffix of its input, so every successful call consumes at least one token. -/
 theorem adr0068_i9_decodeUnbounded_consumes (tokens : List CborToken) (node : CborNode)
     (rem : List CborToken) (h : decodeUnbounded tokens = some (node, rem)) :
-    ∃ k, 0 < k ∧ rem = tokens.drop k := by
-  sorry
+    ∃ k, 0 < k ∧ rem = tokens.drop k :=
+  runFrames_consumes [] tokens node rem h
 
 /-- A step pushes at most one frame. -/
 theorem adr0068_i9_step_pushes_at_most_one (fs fs' : List Frame) (t : CborToken)
     (h : step fs t = some (.inr fs')) :
     fs'.length ≤ fs.length + 1 := by
-  sorry
+  match fs, t with
+  | .mapKey k acc :: fs, .scalar =>
+      simp only [step, Option.some.injEq, Sum.inr.injEq] at h
+      subst h
+      simp only [List.length_cons]; omega
+  | .mapKey _ _ :: _, .arr _ => simp [step] at h
+  | .mapKey _ _ :: _, .map _ => simp [step] at h
+  | [], t =>
+      have hs := step_of_notKey [] trivial
+      cases t with
+      | scalar => rw [hs.1] at h; have := deliver_length _ _ _ h; omega
+      | arr k =>
+          cases k with
+          | zero => rw [hs.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.1 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+      | map k =>
+          cases k with
+          | zero => rw [hs.2.2.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.2.2 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+  | .arr a acc :: fs, t =>
+      have hs := step_of_notKey (.arr a acc :: fs) trivial
+      cases t with
+      | scalar => rw [hs.1] at h; have := deliver_length _ _ _ h; omega
+      | arr k =>
+          cases k with
+          | zero => rw [hs.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.1 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+      | map k =>
+          cases k with
+          | zero => rw [hs.2.2.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.2.2 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+  | .mapVal a acc :: fs, t =>
+      have hs := step_of_notKey (.mapVal a acc :: fs) trivial
+      cases t with
+      | scalar => rw [hs.1] at h; have := deliver_length _ _ _ h; omega
+      | arr k =>
+          cases k with
+          | zero => rw [hs.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.1 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+      | map k =>
+          cases k with
+          | zero => rw [hs.2.2.2.1] at h; have := deliver_length _ _ _ h; omega
+          | succ k =>
+              rw [hs.2.2.2.2 k] at h
+              simp only [Option.some.injEq, Sum.inr.injEq] at h
+              subst h
+              simp only [List.length_cons]; omega
+
+private theorem stackAfter_length :
+    ∀ (fs : List Frame) (pre : List CborToken) (fs' : List Frame),
+      stackAfter fs pre = some fs' → fs'.length ≤ fs.length + pre.length
+  | fs, [], fs', h => by
+      simp only [stackAfter, Option.some.injEq] at h
+      subst h
+      simp
+  | fs, t :: rest, fs', h => by
+      cases hs : step fs t with
+      | none => simp [stackAfter, hs] at h
+      | some r =>
+          cases r with
+          | inl n => simp [stackAfter, hs] at h
+          | inr fs₁ =>
+              simp only [stackAfter, hs] at h
+              have h1 := stackAfter_length fs₁ rest fs' h
+              have h2 := adr0068_i9_step_pushes_at_most_one fs fs₁ t hs
+              simp only [List.length_cons]
+              omega
 
 /-- ADR 0068 I9 (stack length): the stack never holds more frames than tokens read. -/
 theorem adr0068_i9_stack_le_consumed (pre : List CborToken) (fs : List Frame)
     (h : stackAfter [] pre = some fs) :
     fs.length ≤ pre.length := by
-  sorry
+  have := stackAfter_length [] pre fs h
+  simpa using this
 
 /-- Fuel-bounded decoding that succeeds is reproduced by the unbounded decoder,
 for any fuel. -/
@@ -687,7 +1185,9 @@ theorem adr0068_i9_fuel_success_implies_unbounded (fuel : Nat) (tokens : List Cb
     (node : CborNode) (rem : List CborToken)
     (h : decodeCborFuel fuel tokens = some (node, rem)) :
     decodeUnbounded tokens = some (node, rem) := by
-  sorry
+  unfold decodeUnbounded
+  rw [fuel_item_runFrames fuel tokens node rem h [] trivial]
+  simp [deliver, resume]
 
 /-- Unbounded decoding of a tree whose depth is at most `fuel` is reproduced by the
 fuel-bounded decoder. -/
@@ -695,7 +1195,13 @@ theorem adr0068_i9_unbounded_within_depth_implies_fuel (fuel : Nat) (tokens : Li
     (node : CborNode) (rem : List CborToken)
     (h : decodeUnbounded tokens = some (node, rem)) (hd : node.depth ≤ fuel) :
     decodeCborFuel fuel tokens = some (node, rem) := by
-  sorry
+  unfold decodeUnbounded at h
+  obtain ⟨node', rem', _, hdec, he⟩ :=
+    (runs_bounded tokens.length tokens (Nat.le_refl _)).1 [] (node, rem) trivial h
+  rw [h] at he
+  simp only [deliver, resume, Option.some.injEq, Prod.mk.injEq] at he
+  rcases he with ⟨rfl, rfl⟩
+  exact hdec fuel hd
 
 /-- ADR 0068 I9 (agreement): within depth 256 the two decoders return the same result. -/
 theorem adr0068_i9_agrees_with_fuel_within_256 (tokens : List CborToken) (node : CborNode)
@@ -708,6 +1214,11 @@ theorem adr0068_i9_agrees_with_fuel_within_256 (tokens : List CborToken) (node :
 /-- `decodeUnbounded` accepts 257 nested singleton arrays, which `decodeCborFuel 256` rejects. -/
 theorem adr0068_i9_unbounded_accepts_257 :
     (decodeUnbounded (nestArr 257)).isSome = true := by
-  sorry
+  have h := nestArr_accepts 257
+  cases hd : decodeCborFuel 257 (nestArr 257) with
+  | none => simp [hd] at h
+  | some res =>
+      rcases res with ⟨node, rem⟩
+      simp [adr0068_i9_fuel_success_implies_unbounded 257 _ node rem hd]
 
 end Emet.Cbor
