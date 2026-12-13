@@ -1,0 +1,473 @@
+name: ADR 0055 Fuzz Comparison
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  classify:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/ci/classify-changes.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  rust-lint:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: rustc --version && cargo fmt --version && cargo clippy --version
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  rust-test:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo test --locked --lib --bins --examples --benches
+
+  rust-integration:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}
+
+  rust-wasi-tests:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - run: sh scripts/ci/native-test-targets.sh run wasi
+
+  rust-lsp-budget:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      EMET_BIN: ${{ github.workspace }}/target/release/emet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Build release emet binary for LSP budget verification
+        run: cargo build --release --locked --bin emet
+      - run: sh scripts/ci/native-test-targets.sh run lsp
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tett23/dotfiles
+          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          path: .budget-tools
+          persist-credentials: false
+      - name: Validate docs/budgets.md and measurement scripts
+        run: sh scripts/ci/validate-budgets.sh .budget-tools/bin/budget-check
+
+  rust-musl:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}-
+            ${{ runner.os }}-rust-musl-
+      - name: Install x86_64-unknown-linux-musl target
+        run: rustup target add x86_64-unknown-linux-musl
+      - name: Build static musl emet binary and verify zero libc/openssl/libresolv dynamic deps
+        run: |
+          set -eu
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --bin emet --target x86_64-unknown-linux-musl
+          ldd_out=$(ldd target/x86_64-unknown-linux-musl/debug/emet 2>&1 || true)
+          printf '%s\n' "$ldd_out"
+          for lib in libc libssl libcrypto libresolv; do
+            if printf '%s\n' "$ldd_out" | grep -qF "$lib"; then
+              echo "forbidden dynamic dependency detected: $lib" >&2
+              exit 1
+            fi
+          done
+      - name: Run ADR 0007 and ADR 0010 integration tests on static musl target
+        run: RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target x86_64-unknown-linux-musl --test adr0007 --test adr0010
+      - name: Install wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - name: Build wasm32-wasip1 staticlib and verify archive
+        run: |
+          set -eu
+          cargo clippy --target wasm32-wasip1 --lib --locked -- -D warnings
+          RUSTFLAGS="-D warnings" cargo build --locked --target wasm32-wasip1 --lib
+          test -f target/wasm32-wasip1/debug/libemet.a
+          ar -t target/wasm32-wasip1/debug/libemet.a >/dev/null
+
+  fuzz-single:
+    name: fuzz-single (${{ matrix.cache_id }}, ${{ matrix.trial }})
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - trial: 1
+            target: syntax_fmt
+            cache_id: syntax_fmt
+          - trial: 1
+            target: manifest_toml
+            cache_id: manifest_toml
+          - trial: 1
+            target: cbor_decode
+            cache_id: cbor_decode
+          - trial: 1
+            target: json_decode
+            cache_id: json_decode
+          - trial: 1
+            target: peg_payload
+            cache_id: peg_payload
+          - trial: 1
+            target: mcor_decode
+            cache_id: mcor_decode
+          - trial: 1
+            target: lsp_protocol
+            cache_id: lsp_protocol
+          - trial: 1
+            target: embed_cabi
+            cache_id: embed_cabi
+          - trial: 1
+            target: dns_decode
+            cache_id: dns_decode
+          - trial: 1
+            target: x509_der_pem
+            cache_id: x509_der_pem
+          - trial: 1
+            target: tls_record
+            cache_id: tls_record
+          - trial: 1
+            target: crypto_and_os
+            cache_id: crypto_and_os
+          - trial: 2
+            target: syntax_fmt
+            cache_id: syntax_fmt
+          - trial: 2
+            target: manifest_toml
+            cache_id: manifest_toml
+          - trial: 2
+            target: cbor_decode
+            cache_id: cbor_decode
+          - trial: 2
+            target: json_decode
+            cache_id: json_decode
+          - trial: 2
+            target: peg_payload
+            cache_id: peg_payload
+          - trial: 2
+            target: mcor_decode
+            cache_id: mcor_decode
+          - trial: 2
+            target: lsp_protocol
+            cache_id: lsp_protocol
+          - trial: 2
+            target: embed_cabi
+            cache_id: embed_cabi
+          - trial: 2
+            target: dns_decode
+            cache_id: dns_decode
+          - trial: 2
+            target: x509_der_pem
+            cache_id: x509_der_pem
+          - trial: 2
+            target: tls_record
+            cache_id: tls_record
+          - trial: 2
+            target: crypto_and_os
+            cache_id: crypto_and_os
+          - trial: 3
+            target: syntax_fmt
+            cache_id: syntax_fmt
+          - trial: 3
+            target: manifest_toml
+            cache_id: manifest_toml
+          - trial: 3
+            target: cbor_decode
+            cache_id: cbor_decode
+          - trial: 3
+            target: json_decode
+            cache_id: json_decode
+          - trial: 3
+            target: peg_payload
+            cache_id: peg_payload
+          - trial: 3
+            target: mcor_decode
+            cache_id: mcor_decode
+          - trial: 3
+            target: lsp_protocol
+            cache_id: lsp_protocol
+          - trial: 3
+            target: embed_cabi
+            cache_id: embed_cabi
+          - trial: 3
+            target: dns_decode
+            cache_id: dns_decode
+          - trial: 3
+            target: x509_der_pem
+            cache_id: x509_der_pem
+          - trial: 3
+            target: tls_record
+            cache_id: tls_record
+          - trial: 3
+            target: crypto_and_os
+            cache_id: crypto_and_os
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
+            cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+          fi
+      - name: Build fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
+      - name: Smoke fuzz ${{ matrix.target }}
+        run: sh fuzz/run.sh ${{ matrix.target }} 30
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-failure-single-${{ matrix.trial }}-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+      - name: Archive previous revision's build outputs
+        if: success() && matrix.trial == 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz-replay"
+          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst" fuzz/target
+          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME" .cargo/registry .cargo/git .cargo/bin/cargo-fuzz
+      - name: Upload previous revision's build outputs
+        if: success() && matrix.trial == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-single-${{ matrix.cache_id }}
+          path: ${{ runner.temp }}/fuzz-replay
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  fuzz-pair:
+    name: fuzz-pair (${{ matrix.cache_id }}, ${{ matrix.trial }})
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - trial: 1
+            first: crypto_and_os
+            second: manifest_toml
+            cache_id: crypto_and_os-manifest_toml
+          - trial: 1
+            first: x509_der_pem
+            second: json_decode
+            cache_id: x509_der_pem-json_decode
+          - trial: 1
+            first: tls_record
+            second: dns_decode
+            cache_id: tls_record-dns_decode
+          - trial: 1
+            first: embed_cabi
+            second: lsp_protocol
+            cache_id: embed_cabi-lsp_protocol
+          - trial: 1
+            first: cbor_decode
+            second: mcor_decode
+            cache_id: cbor_decode-mcor_decode
+          - trial: 1
+            first: syntax_fmt
+            second: peg_payload
+            cache_id: syntax_fmt-peg_payload
+          - trial: 2
+            first: crypto_and_os
+            second: manifest_toml
+            cache_id: crypto_and_os-manifest_toml
+          - trial: 2
+            first: x509_der_pem
+            second: json_decode
+            cache_id: x509_der_pem-json_decode
+          - trial: 2
+            first: tls_record
+            second: dns_decode
+            cache_id: tls_record-dns_decode
+          - trial: 2
+            first: embed_cabi
+            second: lsp_protocol
+            cache_id: embed_cabi-lsp_protocol
+          - trial: 2
+            first: cbor_decode
+            second: mcor_decode
+            cache_id: cbor_decode-mcor_decode
+          - trial: 2
+            first: syntax_fmt
+            second: peg_payload
+            cache_id: syntax_fmt-peg_payload
+          - trial: 3
+            first: crypto_and_os
+            second: manifest_toml
+            cache_id: crypto_and_os-manifest_toml
+          - trial: 3
+            first: x509_der_pem
+            second: json_decode
+            cache_id: x509_der_pem-json_decode
+          - trial: 3
+            first: tls_record
+            second: dns_decode
+            cache_id: tls_record-dns_decode
+          - trial: 3
+            first: embed_cabi
+            second: lsp_protocol
+            cache_id: embed_cabi-lsp_protocol
+          - trial: 3
+            first: cbor_decode
+            second: mcor_decode
+            cache_id: cbor_decode-mcor_decode
+          - trial: 3
+            first: syntax_fmt
+            second: peg_payload
+            cache_id: syntax_fmt-peg_payload
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
+            cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+          fi
+      - name: Build fuzz ${{ matrix.first }}
+        id: build_first
+        continue-on-error: true
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.first }}
+        run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
+      - name: Build fuzz ${{ matrix.second }}
+        id: build_second
+        continue-on-error: true
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.second }}
+        run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
+      - name: Smoke fuzz pair
+        if: ${{ !cancelled() }}
+        env:
+          FIRST_TARGET: ${{ matrix.first }}
+          SECOND_TARGET: ${{ matrix.second }}
+          FIRST_BUILD_OUTCOME: ${{ steps.build_first.outcome }}
+          SECOND_BUILD_OUTCOME: ${{ steps.build_second.outcome }}
+        run: sh scripts/ci/fuzz-smoke-pair.sh "$FIRST_TARGET" "$SECOND_TARGET" "$FIRST_BUILD_OUTCOME" "$SECOND_BUILD_OUTCOME"
+      - name: Upload ${{ matrix.first }} fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-failure-pair-${{ matrix.trial }}-${{ matrix.first }}
+          path: fuzz/artifacts/${{ matrix.first }}
+          if-no-files-found: ignore
+      - name: Upload ${{ matrix.second }} fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-failure-pair-${{ matrix.trial }}-${{ matrix.second }}
+          path: fuzz/artifacts/${{ matrix.second }}
+          if-no-files-found: ignore
+      - name: Archive previous revision's build outputs
+        if: success() && matrix.trial == 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz-replay"
+          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/workspace.tar.zst" fuzz/target
+          tar --zstd -cf "$RUNNER_TEMP/fuzz-replay/cargo.tar.zst" -C "$HOME" .cargo/registry .cargo/git .cargo/bin/cargo-fuzz
+      - name: Upload previous revision's build outputs
+        if: success() && matrix.trial == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-pair-${{ matrix.cache_id }}
+          path: ${{ runner.temp }}/fuzz-replay
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
