@@ -146,6 +146,15 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）、`rust-toolchain.toml`（`1.100.0`、`rustfmt` および `clippy` 固定）、および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg`、`formal/TestTimeoutAndModel.cfg`、`formal/TlsHandshake.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
 夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
 
+[ADR 0048](adr/0048-check-inductive-contracts.md) の帰納的契約検査は、型検査済みの純粋関数を自然数上の数学的モデルに写す試作である。
+対象の関数は、零と単項の後者だけで構成する再帰データ型を引数と戻り値に持つ。
+先頭引数を零と後者に分け、自己再帰は後者の枝で先頭引数を直前の自然数に置き換え、残りの引数を保つ場合に限る。
+
+Rust の内部 API は、対象の関数名、命題、証明木を受け取り、等号、含意、全称量化と自然数の帰納法の規則を再検査する。
+モデルについて証明が成立すると、抽出した定義と命題を返す。
+証明が成立しない場合は、穴の位置を並べた未解決、最初の規則違反と位置を示す無効、またはソース位置を示す対象外を返す。
+検査結果の有効範囲はモデル内に限り、通常のコンパイル、最適化、言語のテスト判定からは独立している。
+
 ## 診断コードと CLI
 
 単一バイナリ `emet` の配下に 8 つの主要サブコマンドを備え、すべての診断は前述の診断三原則（1 つの原因に 1 つのコード、diagnostics の決定性、一括収集）に従う（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）。
@@ -320,4 +329,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0042: adr-guard を v0.14.0 に更新する](adr/0042-update-adr-guard-to-v0.14.0.md)（`accepted`）
 - [ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充](adr/0043-expand-prelude-from-haskell-and-std.md)（`accepted`）
 - [ADR 0046: 標準ライブラリの使い方を Emet のテストで示す](adr/0046-executable-examples.md)（`accepted`）
+- [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）

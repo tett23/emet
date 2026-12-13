@@ -1,6 +1,6 @@
 # ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
