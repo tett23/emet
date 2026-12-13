@@ -6122,13 +6122,20 @@ impl<'a> TypeEngine<'a> {
             if self.env.resolved_class_sites.is_some()
                 && matches!(
                     c.class_name.as_str(),
-                    "Read" | "Show" | "Semigroup" | "Monoid" | "Ord" | "Alternative"
+                    "Read"
+                        | "Show"
+                        | "Semigroup"
+                        | "Monoid"
+                        | "Ord"
+                        | "Alternative"
+                        | "Applicative"
                 )
                 && let [ty] = c.args.as_slice()
                 && let Some(name) = head_con_name(ty)
                 && let Some(concrete) = match (c.class_name.as_str(), name.as_str()) {
                     ("Alternative", "Maybe") => Some("Maybe"),
                     ("Alternative", "List") => Some("List"),
+                    ("Applicative", "Identity") => Some("Identity"),
                     (_, "ByteString") => Some("ByteString"),
                     (_, "Text") => Some("Text"),
                     _ => None,
