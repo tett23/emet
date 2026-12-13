@@ -15,6 +15,7 @@
 //! than `max_depth`.
 
 use std::fmt;
+use std::io::{self, BufRead};
 
 use crate::json::JsonValue;
 
@@ -43,28 +44,46 @@ pub fn parse_cbor(bytes: &[u8]) -> Result<JsonValue, CborError> {
 
 /// Decodes a single RFC 8949 CBOR data item enforcing nesting limit `max_depth`.
 pub fn parse_cbor_with_depth(bytes: &[u8], max_depth: usize) -> Result<JsonValue, CborError> {
-    let mut decoder = CborDecoder {
-        bytes,
+    CborDecoder {
+        reader: bytes,
+        input_len: Some(bytes.len()),
         pos: 0,
         max_depth,
-    };
-    let val = decoder.parse_item(0)?;
-    if decoder.pos < decoder.bytes.len() {
-        return Err(decoder.err_here("unexpected trailing bytes after CBOR data item"));
     }
-    Ok(val)
+    .decode()
 }
 
-struct CborDecoder<'a> {
-    bytes: &'a [u8],
+/// Decodes one CBOR data item from a buffered reader and requires EOF after the item.
+pub(crate) fn parse_cbor_reader(reader: &mut impl BufRead) -> Result<JsonValue, CborError> {
+    CborDecoder {
+        reader,
+        input_len: None,
+        pos: 0,
+        max_depth: DEFAULT_MAX_CBOR_DEPTH,
+    }
+    .decode()
+}
+
+struct CborDecoder<R> {
+    reader: R,
+    input_len: Option<usize>,
     pos: usize,
     max_depth: usize,
 }
 
-impl<'a> CborDecoder<'a> {
+impl<R: BufRead> CborDecoder<R> {
+    fn decode(&mut self) -> Result<JsonValue, CborError> {
+        let value = self.parse_item(0)?;
+        match self.reader.read_exact(&mut [0]) {
+            Ok(()) => Err(self.err_here("unexpected trailing bytes after CBOR data item")),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(value),
+            Err(err) => Err(self.err_here(format!("failed to read CBOR input: {err}"))),
+        }
+    }
+
     fn err_at(&self, offset: usize, message: impl Into<String>) -> CborError {
         CborError {
-            offset: offset.min(self.bytes.len()),
+            offset,
             message: message.into(),
         }
     }
@@ -74,21 +93,19 @@ impl<'a> CborDecoder<'a> {
     }
 
     fn read_byte(&mut self) -> Result<u8, CborError> {
-        let Some(&b) = self.bytes.get(self.pos) else {
-            return Err(self.err_here("unexpected end of CBOR input"));
-        };
-        self.pos += 1;
-        Ok(b)
+        Ok(self.read_exact::<1>(self.pos)?[0])
     }
 
     fn read_exact<const N: usize>(&mut self, start: usize) -> Result<[u8; N], CborError> {
-        let end = self.pos.saturating_add(N);
-        let Some(slice) = self.bytes.get(self.pos..end) else {
-            return Err(self.err_at(start, "unexpected end of CBOR input"));
-        };
-        self.pos = end;
-        let mut buf = [0u8; N];
-        buf.copy_from_slice(slice);
+        let mut buf = [0; N];
+        self.reader.read_exact(&mut buf).map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                self.err_at(start, "unexpected end of CBOR input")
+            } else {
+                self.err_at(start, format!("failed to read CBOR input: {err}"))
+            }
+        })?;
+        self.pos = self.pos.saturating_add(N);
         Ok(buf)
     }
 
@@ -156,8 +173,9 @@ impl<'a> CborDecoder<'a> {
         let len_u64 = self.read_uint_arg(start, info)?;
         let len = usize::try_from(len_u64)
             .map_err(|_| self.err_at(start, "CBOR length exceeds platform address space"))?;
-        let remaining = self.bytes.len() - self.pos;
-        if min_bytes_per_elem > 0 && len.saturating_mul(min_bytes_per_elem) > remaining {
+        if let Some(input_len) = self.input_len
+            && len.saturating_mul(min_bytes_per_elem) > input_len - self.pos
+        {
             return Err(self.err_at(start, "unexpected end of CBOR input"));
         }
         Ok(len)
@@ -166,12 +184,23 @@ impl<'a> CborDecoder<'a> {
     fn read_text_body(&mut self, start: usize, info: u8) -> Result<String, CborError> {
         let len = self.read_len(start, info, 1)?;
         let body_start = self.pos;
-        let body_end = body_start + len;
-        let slice = &self.bytes[body_start..body_end];
-        let s = std::str::from_utf8(slice)
-            .map_err(|_| self.err_at(body_start, "invalid UTF-8 in CBOR text string"))?;
-        self.pos = body_end;
-        Ok(s.to_owned())
+        let mut bytes = Vec::new();
+        while bytes.len() < len {
+            let chunk = match self.reader.fill_buf() {
+                Ok([]) => return Err(self.err_at(start, "unexpected end of CBOR input")),
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(self.err_here(format!("failed to read CBOR input: {err}")));
+                }
+            };
+            let count = chunk.len().min(len - bytes.len());
+            bytes.extend_from_slice(&chunk[..count]);
+            self.reader.consume(count);
+            self.pos = self.pos.saturating_add(count);
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| self.err_at(body_start, "invalid UTF-8 in CBOR text string"))
     }
 
     fn parse_item(&mut self, depth: usize) -> Result<JsonValue, CborError> {
@@ -220,7 +249,7 @@ impl<'a> CborDecoder<'a> {
             ));
         }
         let len = self.read_len(start, info, 1)?;
-        let mut items = Vec::with_capacity(len);
+        let mut items = Vec::with_capacity(self.input_len.map_or(0, |_| len));
         for _ in 0..len {
             items.push(self.parse_item(next_depth)?);
         }
@@ -236,7 +265,7 @@ impl<'a> CborDecoder<'a> {
             ));
         }
         let len = self.read_len(start, info, 2)?;
-        let mut members = Vec::with_capacity(len);
+        let mut members = Vec::with_capacity(self.input_len.map_or(0, |_| len));
         for _ in 0..len {
             let key_start = self.pos;
             let key_ib = self.read_byte()?;
@@ -376,6 +405,79 @@ fn encode_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::json::parse_json;
+    use std::io::{BufReader, Cursor, Read};
+
+    #[test]
+    fn adr0056_i1_i3_chunked_cbor() {
+        let value = parse_json(r#"{"日本語":["𐀀",4294967296,65536,-257,null,{"a":true}]}"#)
+            .expect("JSON fixture");
+        let encoded = encode_cbor(&value).expect("encode CBOR fixture");
+
+        for size in [1, 2, 3, 7, 4096] {
+            let mut reader = BufReader::with_capacity(size, Cursor::new(&encoded));
+            assert_eq!(parse_cbor_reader(&mut reader), Ok(value.clone()));
+        }
+
+        for end in 0..encoded.len() {
+            let mut reader = BufReader::with_capacity(1, &encoded[..end]);
+            assert!(parse_cbor_reader(&mut reader).is_err());
+        }
+
+        let mut trailing = encoded;
+        let offset = trailing.len();
+        trailing.push(0xf6);
+        let err = parse_cbor_reader(&mut BufReader::with_capacity(1, &trailing[..]))
+            .expect_err("one CBOR data item only");
+        assert_eq!(err.offset, offset);
+
+        for header in [0x7b, 0x9b, 0xbb] {
+            let huge = [header, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+            let err = parse_cbor_reader(&mut BufReader::with_capacity(1, &huge[..]))
+                .expect_err("declared bytes or entries are absent");
+            assert!(err.offset <= huge.len());
+        }
+    }
+
+    #[test]
+    fn adr0056_i2_rejects_a_decoded_header_without_reading_the_rest() {
+        struct InvalidHeader(bool);
+
+        impl Read for InvalidHeader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(
+                    !self.0,
+                    "decoder must reject byte strings without reading more input"
+                );
+                self.0 = true;
+                buf[0] = 0x5b;
+                Ok(1)
+            }
+        }
+
+        let err = parse_cbor_reader(&mut BufReader::new(InvalidHeader(false)))
+            .expect_err("byte strings are outside the CBOR subset");
+        assert_eq!(err.offset, 0);
+        assert!(err.message.contains("byte strings"));
+    }
+
+    #[test]
+    fn adr0056_i5_slice_and_ffi() {
+        for (bytes, offset, message) in [
+            (&[0x82, 0x00][..], 0, "unexpected end of CBOR input"),
+            (&[0x18][..], 0, "unexpected end of CBOR input"),
+            (&[0x61, 0xff][..], 1, "invalid UTF-8 in CBOR text string"),
+            (
+                &[0xf6, 0xf6][..],
+                1,
+                "unexpected trailing bytes after CBOR data item",
+            ),
+        ] {
+            let err = parse_cbor(bytes).expect_err("invalid slice");
+            assert_eq!((err.offset, err.message.as_str()), (offset, message));
+        }
+    }
 
     #[test]
     fn cbor_doctest_smoke() {
