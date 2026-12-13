@@ -42,6 +42,8 @@ Key characteristics inherited from the initial Emet specification include:
 - **Rust-style project, visibility, and module resolution**: configures packages with `emet.toml`, follows Rust module and `pub` visibility rules, supports relative imports (`import "<path>"`) and validation-only empty imports (`import M ()`, `import "<path>" ()`) with duplicate/conflict checks (`E03009`, `E03010`) and explicit unqualified import collision checks (`E03011`, `E03012`), supports `closure_only` closure-based discovery, and rejects cyclic module dependencies at compile time.
 - **Deterministic, single-pass diagnostics (`tett23/golem` principles)**: assigns one unique error code per distinct cause, guarantees deterministic diagnostic output regardless of worker count or environment, and collects all independent errors in a single run without cascading false positives ("no whack-a-mole debugging").
 - **Strict evaluation by default with explicit `lazy`**: evaluates function arguments eagerly from left to right, memoizes zero-argument `where` bindings on demand, and uses the explicit `lazy` keyword whenever call-by-need laziness is desired (with cycle detection).
+  In the direct evaluator, an unused local `where` definition does not retain its environment.
+  A returned local function keeps the bindings it needs for later calls.
 - **Koka-style algebraic effects**: tracks side effects in function arrow signatures using explicit row syntax (`<|e>` and `<E1 | e>`) without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
 - **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically and guarantees mutual tail-call optimization without loop statements.
 
