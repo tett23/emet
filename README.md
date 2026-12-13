@@ -65,11 +65,11 @@ It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,relea
 
 ## Development
 
-Install [adr-guard](https://github.com/tett23/adr-guard) v0.13.1 or later, and enable the git hooks in each clone.
+Install [adr-guard](https://github.com/tett23/adr-guard) v0.14.0 or later, and enable the git hooks in each clone.
 The hook setting is local to each clone, so run it after cloning.
 
 ```sh
-cargo install --git https://github.com/tett23/adr-guard --tag v0.13.1
+cargo install --git https://github.com/tett23/adr-guard --tag v0.14.0
 git config core.hooksPath .githooks
 ```
 

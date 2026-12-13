@@ -261,6 +261,8 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
   `rust-test` 内では `scripts/ci/validate-budgets.sh` が模擬 CI 履歴（`count: 20`、`p95: 300`）で `bin/budget-check --measure-to` の全 `5` 行が `R` となることを検証する。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
+文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
+
 ## ADR 一覧
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`）
@@ -304,3 +306,4 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0039: Emet 組み込みプロファイラ（コンパイルパイプライン、LSP 解析、および CEK 評価器）](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)（`accepted`）
 - [ADR 0040: 型検査、フォーマッタ、`mCore`、LSP、および CEK 評価器の非破壊高速化](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)（`accepted`）
 - [ADR 0041: CEK 評価器の非複製共有式 IR、継続スライス化、および環境キャッシュ](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)（`accepted`）
+- [ADR 0042: adr-guard を v0.14.0 に更新する](adr/0042-update-adr-guard-to-v0.14.0.md)（`accepted`）

@@ -65,11 +65,11 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 ## 開発
 
-[adr-guard](https://github.com/tett23/adr-guard) の v0.13.1 以降をインストールし、クローンごとに Git のフックを有効化する。
+[adr-guard](https://github.com/tett23/adr-guard) の v0.14.0 以降をインストールし、クローンごとに Git のフックを有効化する。
 フックの設定はクローンごとに保存されるため、クローンした環境ごとに実行する。
 
 ```sh
-cargo install --git https://github.com/tett23/adr-guard --tag v0.13.1
+cargo install --git https://github.com/tett23/adr-guard --tag v0.14.0
 git config core.hooksPath .githooks
 ```
 
