@@ -817,9 +817,11 @@ fn adr0029_a2_ci_and_scheduled_fuzz_workflows_pinned_and_classified() {
     assert!(ci_text.contains("needs.classify.outputs.docs_only != 'true'"));
     assert!(ci_text.contains("fail-fast: false"));
     assert!(ci_text.contains("cargo-fuzz --version 0.13.2 --locked"));
-    assert!(ci_text.contains("sh fuzz/run.sh ${{ matrix.target }} 30"));
-    assert!(ci_text.contains("fuzz-artifacts-${{ matrix.target }}"));
-    assert!(ci_text.contains("fuzz/artifacts/${{ matrix.target }}"));
+    assert!(ci_text.contains("sh scripts/ci/fuzz-smoke-pair.sh"));
+    for slot in ["first", "second"] {
+        assert!(ci_text.contains(&format!("fuzz-artifacts-${{{{ matrix.{slot} }}}}")));
+        assert!(ci_text.contains(&format!("fuzz/artifacts/${{{{ matrix.{slot} }}}}")));
+    }
     assert!(ci_text.contains("if-no-files-found: ignore"));
 
     let sched_text = fs::read_to_string(&sched_path).expect("read fuzz-scheduled.yml");

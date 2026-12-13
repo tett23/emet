@@ -179,19 +179,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - syntax_fmt
-          - manifest_toml
-          - cbor_decode
-          - json_decode
-          - peg_payload
-          - mcor_decode
-          - lsp_protocol
-          - embed_cabi
-          - dns_decode
-          - x509_der_pem
-          - tls_record
-          - crypto_and_os
+        include:
+          - first: crypto_and_os
+            second: manifest_toml
+          - first: x509_der_pem
+            second: json_decode
+          - first: tls_record
+            second: dns_decode
+          - first: embed_cabi
+            second: lsp_protocol
+          - first: cbor_decode
+            second: mcor_decode
+          - first: syntax_fmt
+            second: peg_payload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -203,10 +203,10 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/cargo-fuzz
             fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/nightly.txt', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-${{ hashFiles('src/**', 'fuzz/fuzz_targets/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-pair-${{ matrix.first }}-${{ matrix.second }}-${{ hashFiles('fuzz/nightly.txt', '.github/workflows/ci.yml', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs', 'fuzz/src/**', 'fuzz/fuzz_targets/**') }}
           restore-keys: |
-            ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/nightly.txt', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-
-            ${{ runner.os }}-fuzz-${{ matrix.target }}-
+            ${{ runner.os }}-${{ runner.arch }}-fuzz-pair-${{ matrix.first }}-${{ matrix.second }}-${{ hashFiles('fuzz/nightly.txt', '.github/workflows/ci.yml', 'Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock') }}-
+            ${{ runner.os }}-${{ runner.arch }}-fuzz-pair-${{ matrix.first }}-${{ matrix.second }}-
       - name: Install nightly and cargo-fuzz
         run: |
           NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
@@ -214,17 +214,39 @@ jobs:
           if [ ! -x "$HOME/.cargo/bin/cargo-fuzz" ]; then
             cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
           fi
-      - name: Build fuzz ${{ matrix.target }}
+      - name: Build fuzz ${{ matrix.first }}
+        id: build_first
+        continue-on-error: true
         working-directory: fuzz
         env:
-          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_TARGET: ${{ matrix.first }}
         run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
-      - name: Smoke fuzz ${{ matrix.target }}
-        run: sh fuzz/run.sh ${{ matrix.target }} 30
-      - name: Upload fuzz artifacts on failure
+      - name: Build fuzz ${{ matrix.second }}
+        id: build_second
+        continue-on-error: true
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.second }}
+        run: cargo +"$(tr -d '[:space:]' < nightly.txt)" fuzz build --verbose "$FUZZ_TARGET"
+      - name: Smoke fuzz pair
+        if: ${{ !cancelled() }}
+        env:
+          FIRST_TARGET: ${{ matrix.first }}
+          SECOND_TARGET: ${{ matrix.second }}
+          FIRST_BUILD_OUTCOME: ${{ steps.build_first.outcome }}
+          SECOND_BUILD_OUTCOME: ${{ steps.build_second.outcome }}
+        run: sh scripts/ci/fuzz-smoke-pair.sh "$FIRST_TARGET" "$SECOND_TARGET" "$FIRST_BUILD_OUTCOME" "$SECOND_BUILD_OUTCOME"
+      - name: Upload ${{ matrix.first }} fuzz artifacts on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
+          name: fuzz-artifacts-${{ matrix.first }}
+          path: fuzz/artifacts/${{ matrix.first }}
+          if-no-files-found: ignore
+      - name: Upload ${{ matrix.second }} fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.second }}
+          path: fuzz/artifacts/${{ matrix.second }}
           if-no-files-found: ignore
