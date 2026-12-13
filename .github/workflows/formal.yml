@@ -88,7 +88,7 @@ jobs:
           jar="$RUNNER_TEMP/tla2tools.jar"
           curl -fsSL -o "$jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          printf '28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  %s\n' "$jar" | sha256sum -c -
+          printf '60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f  %s\n' "$jar" | sha256sum -c -
       - name: Run TLC model checker on all formal/*.tla specifications
         run: |
           set -eu
