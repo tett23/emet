@@ -131,6 +131,11 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する（[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)、[ADR 0041](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)）。
 内部表現では、`Program` 構築時と `thaw_frozen_val` 時に公開 AST を共有不変 IR（`EvalExprRef`、`EvalExpr`、`EvalPattern`、事前グループ化 `EvalWhereTemplate`、および末尾再開分類済み `EvalHandlerOp`）へ変換して継続フレームをスライス添字カーソル化し、空束縛時の親環境再利用、`Rc<str>` キーの上限 `8` 変数 `SmallScope`（`9` 変数以上は `BTreeMap` へフォールバック）、`Program::cached_top_env`、ならびに `is_local` 静的スコープ判定で複製と割り当てを省く。
+- **直接評価器の局所 `where` フレーム**：局所関数のテンプレートと未評価のサンクのセルは、所属するフレームを参照しない。
+  名前を値として取り出すときに、その名前を見つけたフレームを値に保持させる。
+  同じ呼び出しでは各サンクのセルを共有し、評価したサンクは結果をセルに保存する。
+  フレームを凍結するときは局所関数の定義を `SelfWhereRef` とし、サンクは評価済みの結果を使う。
+  未評価と評価中のサンクは凍結時に `Unit` とする（[ADR 0049](adr/0049-break-local-where-reference-cycles.md)）。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON（および rc8 の CBOR 出力）を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
 - **バイナリ形式 `mcore-ir v1/v2`（`MCOR`）生成契約と `mimoid` バックエンド統合**：最適化コンパイラバックエンド `tett23/mimoid`（自身も `[dependencies]` が空の純粋 Rust クレート）との接続および直接呼び出しのため、`mcore-ir v1`/`v2`（`MCOR`）バイナリの生成と検証と復号を行う（[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md)）。
   バイナリは 8 バイト固定ヘッダ（`b"MCOR"`、`version = 1` かつ `flags = 0`、または `version = 2` かつ `flags & !0x001F == 0`）、重複排除済み UTF-8 文字列テーブル、`source_lang`（`Some("emet")`）、コンストラクタ宣言、組み込み宣言、v2 フラグ `0x0001` 時の `FrontendHostEffect` 表、および 30 種の式ノード（v1 タグ `0..=22`、v2 の `HostOpaqueLit` タグ `23` と最大 64 ワードの `BigIntLit` タグ `24`、ならびに v2 拡張の `LetRec` タグ `25`、`FloatLit` タグ `26`、`While` タグ `27`、`Throw` タグ `28`、`TryCatch` タグ `29`）と 59 種のプリミティブ演算（v1 タグ `0..=13`、v2 タグ `14..=58`）を持つ関数群で構成する。

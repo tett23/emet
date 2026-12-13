@@ -171,6 +171,7 @@ enum RuntimeVal {
     },
     PartialFn {
         fn_def: Rc<FnDef>,
+        defining: Option<Env>,
         args: Vec<RuntimeVal>,
     },
     PartialCtor {
@@ -192,7 +193,7 @@ enum RuntimeVal {
         args: Vec<RuntimeVal>,
     },
     Continuation(Rc<CapturedCont>),
-    Thunk(Rc<RefCell<ThunkState>>),
+    Thunk(ResolvedThunk),
     HostOpaque {
         type_tag: String,
         handle: u64,
@@ -416,7 +417,7 @@ struct EvalWhereThunkSpec {
 #[derive(Debug, Clone)]
 struct EvalWhereFnSpec {
     name: String,
-    fn_def_template: FnDef,
+    fn_def_template: Rc<FnDef>,
 }
 
 #[derive(Debug, Clone)]
@@ -468,16 +469,121 @@ enum ListCell {
     Append(Rc<ListCell>, Rc<ListCell>),
 }
 
-#[derive(Debug, Clone)]
-enum ThunkState {
-    Pending {
-        trace_name: Option<Rc<str>>,
-        expr: EvalExprRef,
-        env: Env,
-        type_hint: Option<TypeHint>,
-    },
+#[derive(Debug)]
+enum ThunkState<P> {
+    Pending(P),
     Busy,
     Done(RuntimeVal),
+}
+
+type MemoCell<P> = Rc<RefCell<ThunkState<P>>>;
+
+#[derive(Debug)]
+struct LazyExpr {
+    expr: EvalExprRef,
+    env: Env,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedThunk {
+    Lazy(MemoCell<LazyExpr>),
+    Local {
+        cell: MemoCell<EvalWhereThunkSpec>,
+        defining: Env,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ThunkUpdate {
+    Lazy(MemoCell<LazyExpr>),
+    Local(MemoCell<EvalWhereThunkSpec>),
+}
+
+struct ThunkEval {
+    expr: EvalExprRef,
+    env: Env,
+    trace_name: Option<Rc<str>>,
+    type_hint: Option<TypeHint>,
+    update: ThunkUpdate,
+}
+
+impl ResolvedThunk {
+    fn lazy(expr: EvalExprRef, env: Env) -> Self {
+        Self::Lazy(Rc::new(RefCell::new(ThunkState::Pending(LazyExpr {
+            expr,
+            env,
+        }))))
+    }
+
+    fn start(&self) -> ThunkState<ThunkEval> {
+        fn start_cell<P, T>(cell: &MemoCell<P>, pending: impl FnOnce(P) -> T) -> ThunkState<T> {
+            let mut state = cell.borrow_mut();
+            match &*state {
+                ThunkState::Busy => ThunkState::Busy,
+                ThunkState::Done(val) => ThunkState::Done(val.clone()),
+                ThunkState::Pending(_) => {
+                    let ThunkState::Pending(spec) =
+                        std::mem::replace(&mut *state, ThunkState::Busy)
+                    else {
+                        unreachable!();
+                    };
+                    ThunkState::Pending(pending(spec))
+                }
+            }
+        }
+
+        match self {
+            Self::Lazy(cell) => start_cell(cell, |lazy| ThunkEval {
+                expr: lazy.expr,
+                env: lazy.env,
+                trace_name: None,
+                type_hint: None,
+                update: ThunkUpdate::Lazy(Rc::clone(cell)),
+            }),
+            Self::Local { cell, defining } => start_cell(cell, |spec| ThunkEval {
+                expr: spec.expr,
+                env: defining.clone(),
+                trace_name: Some(spec.trace_name),
+                type_hint: spec.type_hint,
+                update: ThunkUpdate::Local(Rc::clone(cell)),
+            }),
+        }
+    }
+
+    fn map_done<T>(&self, map: impl FnOnce(&RuntimeVal) -> T) -> Option<T> {
+        fn map_state<P, T>(cell: &MemoCell<P>, map: impl FnOnce(&RuntimeVal) -> T) -> Option<T> {
+            match &*cell.borrow() {
+                ThunkState::Done(val) => Some(map(val)),
+                ThunkState::Pending(_) | ThunkState::Busy => None,
+            }
+        }
+        match self {
+            Self::Lazy(cell) => map_state(cell, map),
+            Self::Local { cell, .. } => map_state(cell, map),
+        }
+    }
+}
+
+impl ThunkUpdate {
+    fn identity(&self) -> usize {
+        match self {
+            Self::Lazy(cell) => Rc::as_ptr(cell) as usize,
+            Self::Local(cell) => Rc::as_ptr(cell) as usize,
+        }
+    }
+
+    fn complete(&self, val: RuntimeVal) {
+        match self {
+            Self::Lazy(cell) => *cell.borrow_mut() = ThunkState::Done(val),
+            Self::Local(cell) => *cell.borrow_mut() = ThunkState::Done(val),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LocalBinding {
+    Function(Rc<FnDef>),
+    Delayed(MemoCell<EvalWhereThunkSpec>),
 }
 
 const SMALL_SCOPE_LIMIT: usize = 8;
@@ -493,10 +599,13 @@ enum EnvNode {
         bindings: Vec<(Rc<str>, RuntimeVal)>,
         parent: Option<Env>,
     },
-    WhereFrame {
-        is_module_env: bool,
+    ModuleWhereFrame {
         bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
         parent: Option<Env>,
+    },
+    LocalFrame {
+        bindings: BTreeMap<String, LocalBinding>,
+        parent: Env,
     },
 }
 
@@ -537,26 +646,15 @@ impl Env {
         }))
     }
 
-    fn where_frame(
-        bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
-        parent: Option<Env>,
-    ) -> Self {
-        Self(Rc::new(EnvNode::WhereFrame {
-            is_module_env: false,
-            bindings,
-            parent,
-        }))
+    fn local_frame(bindings: BTreeMap<String, LocalBinding>, parent: Env) -> Self {
+        Self(Rc::new(EnvNode::LocalFrame { bindings, parent }))
     }
 
     fn module_where_frame(
         bindings: Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
         parent: Option<Env>,
     ) -> Self {
-        Self(Rc::new(EnvNode::WhereFrame {
-            is_module_env: true,
-            bindings,
-            parent,
-        }))
+        Self(Rc::new(EnvNode::ModuleWhereFrame { bindings, parent }))
     }
 
     fn defining_module(&self) -> Option<&str> {
@@ -571,74 +669,86 @@ impl Env {
                     }
                     cur = parent.as_ref();
                 }
-                EnvNode::SmallScope { parent, .. } | EnvNode::WhereFrame { parent, .. } => {
+                EnvNode::SmallScope { parent, .. } | EnvNode::ModuleWhereFrame { parent, .. } => {
                     cur = parent.as_ref();
                 }
+                EnvNode::LocalFrame { parent, .. } => cur = Some(parent),
             }
         }
         None
     }
 
     fn lookup(&self, name: &str) -> Option<RuntimeVal> {
-        let mut cur = Some(self);
-        while let Some(node) = cur {
-            match &*node.0 {
-                EnvNode::Scope {
-                    bindings, parent, ..
-                } => {
-                    if let Some(v) = bindings.get(name) {
-                        return Some(v.clone());
-                    }
-                    cur = parent.as_ref();
-                }
-                EnvNode::SmallScope { bindings, parent } => {
-                    if let Some((_, v)) = bindings.iter().rev().find(|(k, _)| k.as_ref() == name) {
-                        return Some(v.clone());
-                    }
-                    cur = parent.as_ref();
-                }
-                EnvNode::WhereFrame {
-                    bindings, parent, ..
-                } => {
-                    if let Some(v) = bindings.borrow().get(name) {
-                        return Some(v.clone());
-                    }
-                    cur = parent.as_ref();
-                }
-            }
-        }
-        None
+        self.find_binding(
+            name,
+            false,
+            RuntimeVal::clone,
+            |binding, defining| match binding {
+                LocalBinding::Function(fn_def) => RuntimeVal::PartialFn {
+                    fn_def: Rc::clone(fn_def),
+                    defining: Some(defining.clone()),
+                    args: Vec::new(),
+                },
+                LocalBinding::Delayed(cell) => RuntimeVal::Thunk(ResolvedThunk::Local {
+                    cell: Rc::clone(cell),
+                    defining: defining.clone(),
+                }),
+            },
+        )
+    }
+
+    fn contains(&self, name: &str, module_only: bool) -> bool {
+        self.find_binding(name, module_only, |_| (), |_, _| ())
+            .is_some()
     }
 
     fn lookup_module_env(&self, name: &str) -> Option<RuntimeVal> {
+        self.find_binding(name, true, RuntimeVal::clone, |_, _| {
+            unreachable!("module lookup never resolves a local binding")
+        })
+    }
+
+    fn find_binding<T>(
+        &self,
+        name: &str,
+        module_only: bool,
+        from_value: impl Fn(&RuntimeVal) -> T,
+        from_local: impl Fn(&LocalBinding, &Env) -> T,
+    ) -> Option<T> {
         let mut cur = Some(self);
         while let Some(node) = cur {
             match &*node.0 {
                 EnvNode::Scope {
-                    module_key: Some(_),
+                    module_key,
                     bindings,
                     parent,
-                } => {
-                    if let Some(v) = bindings.get(name) {
-                        return Some(v.clone());
+                } if !module_only || module_key.is_some() => {
+                    if let Some(val) = bindings.get(name) {
+                        return Some(from_value(val));
+                    }
+                    cur = parent.as_ref();
+                }
+                EnvNode::SmallScope { bindings, parent } if !module_only => {
+                    if let Some((_, val)) = bindings.iter().rev().find(|(k, _)| k.as_ref() == name)
+                    {
+                        return Some(from_value(val));
                     }
                     cur = parent.as_ref();
                 }
                 EnvNode::Scope { parent, .. } | EnvNode::SmallScope { parent, .. } => {
                     cur = parent.as_ref();
                 }
-                EnvNode::WhereFrame {
-                    is_module_env: true,
-                    bindings,
-                    parent,
-                } => {
-                    if let Some(v) = bindings.borrow().get(name) {
-                        return Some(v.clone());
+                EnvNode::ModuleWhereFrame { bindings, parent } => {
+                    if let Some(val) = bindings.borrow().get(name) {
+                        return Some(from_value(val));
                     }
                     cur = parent.as_ref();
                 }
-                EnvNode::WhereFrame { parent, .. } => {
-                    cur = parent.as_ref();
+                EnvNode::LocalFrame { bindings, parent } => {
+                    if !module_only && let Some(binding) = bindings.get(name) {
+                        return Some(from_local(binding, node));
+                    }
+                    cur = Some(parent);
                 }
             }
         }
@@ -1090,6 +1200,7 @@ impl Program {
                                             fname.clone(),
                                             RuntimeVal::PartialFn {
                                                 fn_def: Rc::clone(fdef),
+                                                defining: None,
                                                 args: Vec::new(),
                                             },
                                         );
@@ -1135,6 +1246,7 @@ impl Program {
                                                     fname.clone(),
                                                     RuntimeVal::PartialFn {
                                                         fn_def: Rc::clone(fdef),
+                                                        defining: None,
                                                         args: Vec::new(),
                                                     },
                                                 );
@@ -1152,7 +1264,7 @@ impl Program {
             let mut dep_builtins: BTreeMap<String, (String, usize)> = BTreeMap::new();
             for (bname, bval) in &dep_parent_bindings {
                 match bval {
-                    RuntimeVal::PartialFn { fn_def, args } if args.is_empty() => {
+                    RuntimeVal::PartialFn { fn_def, args, .. } if args.is_empty() => {
                         if let Some(&idx) = fn_ptr_to_idx.get(&(Rc::as_ptr(fn_def) as usize)) {
                             dep_fn_indices.insert(bname.clone(), idx);
                         }
@@ -1383,6 +1495,7 @@ impl Program {
                     name.clone(),
                     RuntimeVal::PartialFn {
                         fn_def: Rc::clone(&fn_def),
+                        defining: None,
                         args: Vec::new(),
                     },
                 );
@@ -1702,6 +1815,7 @@ fn build_top_env(functions: &BTreeMap<String, Rc<FnDef>>, entry_module_key: &str
                 name.clone(),
                 RuntimeVal::PartialFn {
                     fn_def: Rc::clone(fn_def),
+                    defining: None,
                     args: Vec::new(),
                 },
             );
@@ -1957,7 +2071,7 @@ fn lower_where_template(
             let lowered_weqs = lower_fun_eqs(&weqs, &where_locals, ctx);
             fns.push(EvalWhereFnSpec {
                 name: wname.clone(),
-                fn_def_template: FnDef {
+                fn_def_template: Rc::new(FnDef {
                     name: wname,
                     arity,
                     lazy_params: Rc::from(lazy_params),
@@ -1966,7 +2080,7 @@ fn lower_where_template(
                     equations: lowered_weqs,
                     raw_equations: Rc::from(weqs),
                     captured_env: None,
-                },
+                }),
             });
         }
     }
@@ -2347,6 +2461,7 @@ fn bind_resolved_eval_import(
                     fname.clone(),
                     RuntimeVal::PartialFn {
                         fn_def: Rc::clone(fdef),
+                        defining: None,
                         args: Vec::new(),
                     },
                 );
@@ -2852,10 +2967,7 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
             Value::Function(name.clone())
         }
         RuntimeVal::Continuation(_) => Value::Function("<continuation>".to_owned()),
-        RuntimeVal::Thunk(cell) => match &*cell.borrow() {
-            ThunkState::Done(inner) => runtime_to_value(inner),
-            _ => Value::Unit,
-        },
+        RuntimeVal::Thunk(thunk) => thunk.map_done(runtime_to_value).unwrap_or(Value::Unit),
         RuntimeVal::HostOpaque { type_tag, handle } => Value::HostOpaque {
             type_tag: type_tag.clone(),
             handle: *handle,
@@ -2875,6 +2987,7 @@ enum Control {
     },
     InvokeFn {
         fn_def: Rc<FnDef>,
+        defining: Option<Env>,
         args: Vec<RuntimeVal>,
         tail: bool,
     },
@@ -2917,7 +3030,7 @@ enum Frame {
         saved_hint_len: usize,
     },
     ForceThunk {
-        cell: Rc<RefCell<ThunkState>>,
+        update: ThunkUpdate,
         saved_hint_len: usize,
         tail: bool,
     },
@@ -3299,7 +3412,7 @@ enum StdHoState {
 enum MatchIntoStep {
     Matched,
     Mismatch,
-    NeedForce(Rc<RefCell<ThunkState>>),
+    NeedForce(ResolvedThunk),
 }
 
 #[derive(Clone)]
@@ -3749,6 +3862,7 @@ impl<'a> Machine<'a> {
     fn invoke_fn_control(
         &mut self,
         fn_def: Rc<FnDef>,
+        defining: Option<Env>,
         args: Vec<RuntimeVal>,
         caller_tail: bool,
     ) -> EvalRes<Control> {
@@ -3765,6 +3879,7 @@ impl<'a> Machine<'a> {
         }
         Ok(Control::InvokeFn {
             fn_def,
+            defining,
             args,
             tail: true,
         })
@@ -3810,7 +3925,11 @@ impl<'a> Machine<'a> {
             return Err(Self::err("E02105", "too many arguments passed to function"));
         }
         if args.len() < fn_def.arity {
-            let val = RuntimeVal::PartialFn { fn_def, args };
+            let val = RuntimeVal::PartialFn {
+                fn_def,
+                defining: None,
+                args,
+            };
             check_runtime_spread(&val, self.effective_config.max_return_spread)?;
             return Ok(self.finish_result(runtime_to_value(&val)));
         }
@@ -3821,6 +3940,7 @@ impl<'a> Machine<'a> {
 
         let mut control = Control::InvokeFn {
             fn_def,
+            defining: None,
             args,
             tail: true,
         };
@@ -3836,9 +3956,12 @@ impl<'a> Machine<'a> {
                     return Ok(self.finish_result(Value::Unit));
                 }
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
-                Control::InvokeFn { fn_def, args, tail } => {
-                    self.step_invoke_fn(fn_def, args, tail)?
-                }
+                Control::InvokeFn {
+                    fn_def,
+                    defining,
+                    args,
+                    tail,
+                } => self.step_invoke_fn(fn_def, defining, args, tail)?,
                 Control::MatchEqs {
                     fn_def,
                     eq_idx,
@@ -3871,9 +3994,8 @@ impl<'a> Machine<'a> {
     }
 
     fn force_or_continue(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
-        if let RuntimeVal::Thunk(cell) = &val {
-            let state = cell.borrow().clone();
-            match state {
+        if let RuntimeVal::Thunk(thunk) = &val {
+            match thunk.start() {
                 ThunkState::Done(v) => {
                     if let Some(ref mut p) = self.profiler {
                         p.on_thunk_memo_hit();
@@ -3886,15 +4008,15 @@ impl<'a> Machine<'a> {
                         "cyclic evaluation detected in `where` or `lazy` thunk",
                     ));
                 }
-                ThunkState::Pending {
+                ThunkState::Pending(ThunkEval {
                     trace_name,
                     expr,
                     env,
                     type_hint,
-                } => {
-                    *cell.borrow_mut() = ThunkState::Busy;
+                    update,
+                }) => {
                     if let Some(ref mut p) = self.profiler {
-                        p.on_thunk_force_start(Rc::as_ptr(cell) as usize);
+                        p.on_thunk_force_start(update.identity());
                     }
                     if self.config.record_trace
                         && let Some(tname) = trace_name
@@ -3906,7 +4028,7 @@ impl<'a> Machine<'a> {
                         self.target_type_hints.push(hint);
                     }
                     self.kont.push(Frame::ForceThunk {
-                        cell: Rc::clone(cell),
+                        update,
                         saved_hint_len,
                         tail,
                     });
@@ -3922,11 +4044,15 @@ impl<'a> Machine<'a> {
     }
 
     fn resolve_var_from_env_val(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
-        if let RuntimeVal::PartialFn { fn_def, args } = &val
+        if let RuntimeVal::PartialFn {
+            fn_def,
+            defining,
+            args,
+        } = &val
             && fn_def.arity == 0
             && args.is_empty()
         {
-            return self.invoke_fn_control(Rc::clone(fn_def), Vec::new(), tail);
+            return self.invoke_fn_control(Rc::clone(fn_def), defining.clone(), Vec::new(), tail);
         }
         if let RuntimeVal::BuiltinFn {
             name: bname,
@@ -3946,11 +4072,12 @@ impl<'a> Machine<'a> {
     fn resolve_global_by_name(&mut self, name: &str, tail: bool) -> EvalRes<Control> {
         if let Some(fn_def) = self.program.functions.get(name).cloned() {
             if fn_def.arity == 0 {
-                self.invoke_fn_control(fn_def, Vec::new(), tail)
+                self.invoke_fn_control(fn_def, None, Vec::new(), tail)
             } else {
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::PartialFn {
                         fn_def,
+                        defining: None,
                         args: Vec::new(),
                     },
                     tail,
@@ -4113,12 +4240,7 @@ impl<'a> Machine<'a> {
                 if let Some(ref mut p) = self.profiler {
                     p.on_thunk_created();
                 }
-                let thunk = Rc::new(RefCell::new(ThunkState::Pending {
-                    trace_name: None,
-                    expr: inner.clone(),
-                    env,
-                    type_hint: None,
-                }));
+                let thunk = ResolvedThunk::lazy(inner.clone(), env);
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::Thunk(thunk),
                     tail,
@@ -4227,6 +4349,7 @@ impl<'a> Machine<'a> {
                     if fn_def.arity > 0 {
                         let callee = RuntimeVal::PartialFn {
                             fn_def,
+                            defining: None,
                             args: Vec::new(),
                         };
                         let evaluated = Vec::with_capacity(args.len());
@@ -4335,9 +4458,9 @@ impl<'a> Machine<'a> {
                 sym,
             } => {
                 let shadowed_by_env = if *root_is_local {
-                    env.lookup(root_var).is_some()
+                    env.contains(root_var, false)
                 } else if *in_captured_module {
-                    env.lookup_module_env(root_var).is_some()
+                    env.contains(root_var, true)
                 } else {
                     false
                 };
@@ -4564,11 +4687,12 @@ impl<'a> Machine<'a> {
 
     fn invoke_or_partial_fn(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
         if fn_def.arity == 0 {
-            self.invoke_fn_control(fn_def, Vec::new(), tail)
+            self.invoke_fn_control(fn_def, None, Vec::new(), tail)
         } else {
             Ok(Control::ApplyVal {
                 val: RuntimeVal::PartialFn {
                     fn_def,
+                    defining: None,
                     args: Vec::new(),
                 },
                 tail,
@@ -4979,6 +5103,7 @@ impl<'a> Machine<'a> {
     fn step_invoke_fn(
         &mut self,
         fn_def: Rc<FnDef>,
+        defining: Option<Env>,
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
@@ -4991,10 +5116,12 @@ impl<'a> Machine<'a> {
         if let Some(ref hint) = fn_def.return_type_hint {
             self.target_type_hints.push(hint.clone());
         }
-        let base_env = fn_def
-            .captured_env
-            .clone()
-            .unwrap_or_else(|| self.program.top_env());
+        let base_env = defining.unwrap_or_else(|| {
+            fn_def
+                .captured_env
+                .clone()
+                .unwrap_or_else(|| self.program.top_env())
+        });
         let fn_env = self.build_where_env(&fn_def, base_env);
         Ok(Control::MatchEqs {
             fn_def,
@@ -5013,34 +5140,23 @@ impl<'a> Machine<'a> {
         else {
             return base_env;
         };
-        let where_map = Rc::new(RefCell::new(BTreeMap::new()));
-        let where_env = Env::where_frame(Rc::clone(&where_map), Some(base_env));
-
-        let mut map_ref = where_map.borrow_mut();
-        for thunk_spec in &tmpl.thunks {
+        let mut bindings = BTreeMap::new();
+        for spec in &tmpl.thunks {
             if let Some(ref mut p) = self.profiler {
                 p.on_thunk_created();
             }
-            let thunk = Rc::new(RefCell::new(ThunkState::Pending {
-                trace_name: Some(Rc::clone(&thunk_spec.trace_name)),
-                expr: thunk_spec.expr.clone(),
-                env: where_env.clone(),
-                type_hint: thunk_spec.type_hint.clone(),
-            }));
-            map_ref.insert(thunk_spec.name.clone(), RuntimeVal::Thunk(thunk));
+            let cell = Rc::new(RefCell::new(ThunkState::Pending(spec.clone())));
+            bindings.insert(spec.name.clone(), LocalBinding::Delayed(cell));
         }
-        for fn_spec in &tmpl.fns {
-            let mut local_def = fn_spec.fn_def_template.clone();
-            local_def.captured_env = Some(where_env.clone());
-            map_ref.insert(
-                fn_spec.name.clone(),
-                RuntimeVal::PartialFn {
-                    fn_def: Rc::new(local_def),
-                    args: Vec::new(),
-                },
+        for spec in &tmpl.fns {
+            bindings.insert(
+                spec.name.clone(),
+                LocalBinding::Function(Rc::clone(&spec.fn_def_template)),
             );
         }
-        drop(map_ref);
+        let where_env = Env::local_frame(bindings, base_env);
+        #[cfg(test)]
+        where_lifetime_tests::record_local_frame(&where_env);
         where_env
     }
 
@@ -5249,13 +5365,13 @@ impl<'a> Machine<'a> {
                 Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::ForceThunk {
-                cell,
+                update,
                 saved_hint_len,
                 tail: outer_tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::ForceThunk {
-                        cell,
+                        update,
                         saved_hint_len,
                         tail: outer_tail,
                     });
@@ -5263,9 +5379,9 @@ impl<'a> Machine<'a> {
                 }
                 self.target_type_hints.truncate(saved_hint_len);
                 if let Some(ref mut p) = self.profiler {
-                    p.on_thunk_force_done(Rc::as_ptr(&cell) as usize);
+                    p.on_thunk_force_done(update.identity());
                 }
-                *cell.borrow_mut() = ThunkState::Done(val.clone());
+                update.complete(val.clone());
                 Ok(StepResult::Next(Control::ApplyVal {
                     val,
                     tail: outer_tail,
@@ -5864,12 +5980,7 @@ impl<'a> Machine<'a> {
                 if let Some(ref mut p) = self.profiler {
                     p.on_thunk_created();
                 }
-                let thunk = Rc::new(RefCell::new(ThunkState::Pending {
-                    trace_name: None,
-                    expr: arg_expr,
-                    env: env.clone(),
-                    type_hint: None,
-                }));
+                let thunk = ResolvedThunk::lazy(arg_expr, env.clone());
                 evaluated.push(RuntimeVal::Thunk(thunk));
             } else {
                 self.kont.push(Frame::AppArg {
@@ -5899,7 +6010,11 @@ impl<'a> Machine<'a> {
         tail: bool,
     ) -> EvalRes<StepResult> {
         match callee {
-            RuntimeVal::PartialFn { fn_def, mut args } => {
+            RuntimeVal::PartialFn {
+                fn_def,
+                defining,
+                mut args,
+            } => {
                 if args.is_empty() {
                     args = new_args;
                 } else {
@@ -5907,18 +6022,22 @@ impl<'a> Machine<'a> {
                 }
                 if args.len() < fn_def.arity {
                     Ok(StepResult::Next(Control::ApplyVal {
-                        val: RuntimeVal::PartialFn { fn_def, args },
+                        val: RuntimeVal::PartialFn {
+                            fn_def,
+                            defining,
+                            args,
+                        },
                         tail,
                     }))
                 } else if args.len() == fn_def.arity {
                     Ok(StepResult::Next(
-                        self.invoke_fn_control(fn_def, args, tail)?,
+                        self.invoke_fn_control(fn_def, defining, args, tail)?,
                     ))
                 } else {
                     let rest = args.split_off(fn_def.arity);
                     self.kont.push(Frame::ApplyExcess { extra: rest, tail });
                     Ok(StepResult::Next(
-                        self.invoke_fn_control(fn_def, args, false)?,
+                        self.invoke_fn_control(fn_def, defining, args, false)?,
                     ))
                 }
             }
@@ -6056,7 +6175,7 @@ impl<'a> Machine<'a> {
         tail: bool,
     ) -> EvalRes<Control> {
         if let Some(fn_def) = self.try_resolve_class_method_fn(disp, &args) {
-            return self.invoke_fn_control(fn_def, args, tail);
+            return self.invoke_fn_control(fn_def, None, args, tail);
         }
         if let Some(canonical) = disp.builtin_canonical {
             return self.eval_builtin_fn_control(canonical, args, tail);
@@ -6213,12 +6332,15 @@ impl<'a> Machine<'a> {
                     Ok(c) => c,
                     Err(e) => break Err(e),
                 },
-                Control::InvokeFn { fn_def, args, tail } => {
-                    match sub.step_invoke_fn(fn_def, args, tail) {
-                        Ok(c) => c,
-                        Err(e) => break Err(e),
-                    }
-                }
+                Control::InvokeFn {
+                    fn_def,
+                    defining,
+                    args,
+                    tail,
+                } => match sub.step_invoke_fn(fn_def, defining, args, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::MatchEqs {
                     fn_def,
                     eq_idx,
@@ -6307,12 +6429,15 @@ impl<'a> Machine<'a> {
                     Ok(c) => c,
                     Err(e) => break Err(e),
                 },
-                Control::InvokeFn { fn_def, args, tail } => {
-                    match sub.step_invoke_fn(fn_def, args, tail) {
-                        Ok(c) => c,
-                        Err(e) => break Err(e),
-                    }
-                }
+                Control::InvokeFn {
+                    fn_def,
+                    defining,
+                    args,
+                    tail,
+                } => match sub.step_invoke_fn(fn_def, defining, args, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
                 Control::MatchEqs {
                     fn_def,
                     eq_idx,
@@ -11716,10 +11841,9 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
                 format!("{ctor_name} {}", parts.join(" "))
             }
         }
-        RuntimeVal::Thunk(cell) => match &*cell.borrow() {
-            ThunkState::Done(inner) => show_runtime_val(inner),
-            _ => "<thunk>".to_owned(),
-        },
+        RuntimeVal::Thunk(thunk) => thunk
+            .map_done(show_runtime_val)
+            .unwrap_or_else(|| "<thunk>".to_owned()),
         _ => "<function>".to_owned(),
     }
 }
@@ -11743,7 +11867,7 @@ fn try_match_pattern_into(
         EvalPattern::Lazy(inner) => try_match_pattern_into(inner, val, out),
         _ => {
             if let RuntimeVal::Thunk(cell) = val {
-                return MatchIntoStep::NeedForce(Rc::clone(cell));
+                return MatchIntoStep::NeedForce(cell.clone());
             }
             match (pat, val) {
                 (EvalPattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
@@ -13136,6 +13260,7 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<RuntimeVal> {
         let mut control = Control::InvokeFn {
             fn_def,
+            defining: None,
             args,
             tail: true,
         };
@@ -13150,9 +13275,12 @@ impl<'a> Machine<'a> {
                     return Ok(RuntimeVal::Unit);
                 }
                 Control::Eval { expr, env, tail } => self.step_eval(expr, env, tail)?,
-                Control::InvokeFn { fn_def, args, tail } => {
-                    self.step_invoke_fn(fn_def, args, tail)?
-                }
+                Control::InvokeFn {
+                    fn_def,
+                    defining,
+                    args,
+                    tail,
+                } => self.step_invoke_fn(fn_def, defining, args, tail)?,
                 Control::MatchEqs {
                     fn_def,
                     eq_idx,
@@ -13221,8 +13349,12 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
                 .collect(),
             field_names: field_names.clone(),
         },
-        RuntimeVal::PartialFn { fn_def, args } => {
-            let captured_layers = match &fn_def.captured_env {
+        RuntimeVal::PartialFn {
+            fn_def,
+            defining,
+            args,
+        } => {
+            let captured_layers = match defining.as_ref().or(fn_def.captured_env.as_ref()) {
                 Some(env) => freeze_env(env, seen_envs),
                 None => Vec::new(),
             };
@@ -13272,10 +13404,9 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
                 .map(|a| freeze_runtime_val(a, seen_envs))
                 .collect(),
         },
-        RuntimeVal::Thunk(cell) => match &*cell.borrow() {
-            ThunkState::Done(inner) => freeze_runtime_val(inner, seen_envs),
-            _ => FrozenVal::Unit,
-        },
+        RuntimeVal::Thunk(thunk) => thunk
+            .map_done(|value| freeze_runtime_val(value, seen_envs))
+            .unwrap_or(FrozenVal::Unit),
         RuntimeVal::Continuation(_) => FrozenVal::Unit,
     }
 }
@@ -13314,12 +13445,10 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                 layers.push(frozen_map);
                 cur = parent.as_ref();
             }
-            EnvNode::WhereFrame {
-                bindings, parent, ..
-            } => {
+            EnvNode::ModuleWhereFrame { bindings, parent } => {
                 let mut frozen_map = BTreeMap::new();
                 for (k, v) in bindings.borrow().iter() {
-                    if let RuntimeVal::PartialFn { fn_def, args } = v
+                    if let RuntimeVal::PartialFn { fn_def, args, .. } = v
                         && fn_def.captured_env.is_some()
                         && args.is_empty()
                     {
@@ -13330,6 +13459,23 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                 }
                 layers.push(frozen_map);
                 cur = parent.as_ref();
+            }
+            EnvNode::LocalFrame { bindings, parent } => {
+                let layer = bindings
+                    .iter()
+                    .map(|(name, binding)| {
+                        let frozen = match binding {
+                            LocalBinding::Function(_) => FrozenVal::SelfWhereRef(name.clone()),
+                            LocalBinding::Delayed(cell) => match &*cell.borrow() {
+                                ThunkState::Done(val) => freeze_runtime_val(val, seen_envs),
+                                ThunkState::Pending(_) | ThunkState::Busy => FrozenVal::Unit,
+                            },
+                        };
+                        (name.clone(), frozen)
+                    })
+                    .collect();
+                layers.push(layer);
+                cur = Some(parent);
             }
         }
     }
@@ -13421,6 +13567,7 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
             };
             RuntimeVal::PartialFn {
                 fn_def,
+                defining: None,
                 args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
             }
         }
@@ -13452,3 +13599,6 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
         },
     }
 }
+
+#[cfg(test)]
+mod where_lifetime_tests;
