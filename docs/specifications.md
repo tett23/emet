@@ -338,7 +338,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md) により補足）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
 - [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`accepted`）
-- [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`accepted`）
+- [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`superseded`、ネイティブ CI の割り当てを [ADR 0053](adr/0053-split-pr-ci-rust-jobs.md) で置換）
 - [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
 - [ADR 0033: 汎用宣言注釈構文 `@name(...)`、公開シグネチャ構造、および取り込み一覧の IDE 問い合わせ拡張](adr/0033-declaration-annotations-and-structured-ide-queries.md)（`accepted`）
