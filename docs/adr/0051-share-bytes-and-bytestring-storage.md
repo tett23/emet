@@ -1,6 +1,6 @@
 # ADR 0051: Bytes と ByteString の不変バッファを共有する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

@@ -224,6 +224,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
   `Text.Encoding.decodeUtf8` は不正 UTF-8 に `Nothing` を返し、`decodeUtf8Lenient` は不正なバイト列を置換文字 U+FFFD で復号する。
   直接評価器と mSSA VM では、`Bytes.slice` と `ByteString` の部分操作、`ByteString.fromBytes`、`ByteString.toBytes` がバイトバッファを共有する。
   `Text` の部分操作と値の凍結、復元では、UTF-8 の文字境界にそろえた範囲とバッファを引き継ぐ（[ADR 0051](adr/0051-share-bytes-and-bytestring-storage.md)）。
+  既存の `Bytes` は、公開 Rust API の `Value::Data` と C ABI の `$data` で、範囲内のバイトを `List Nat` フィールドとして渡す。
   公開 Rust API では `Value::ByteString` と `Value::Text` を使い、C ABI では `$bytestring` と `$text` を使う。
   `$bytestring` は小文字16進数で符号化する。
   `Bytes` は従来どおり公開 Rust API の `Value::Data` と C ABI の `$data` に範囲内のバイトを `List Nat` フィールドとして渡す。
@@ -359,3 +360,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
 - [ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ](adr/0049-break-local-where-reference-cycles.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
+- [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）
