@@ -1,6 +1,6 @@
 # ADR 0044: Typeclassopedia 準拠の標準型クラス階層および標準インスタンスの拡充
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"Contravariant と Profunctor の効果行、および Comonad の境界入力の期待値","by":["docs/adr/0052-pure-typeclass-adapter-callbacks.md"]}]
 
 ## 文脈
 
