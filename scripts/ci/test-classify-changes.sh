@@ -55,6 +55,15 @@ printf 'mixed\n' >> src/main.rs
 commit 'source change'
 check 'source change' false HEAD^ HEAD
 
+mkdir -p examples/tests
+printf 'example\n' > examples/tests/Double.emet
+commit 'runnable Emet example'
+check 'example is a test input' false HEAD^ HEAD
+
+printf 'Double.emet\tdouble/zero\n' > examples/tests/inventory.tsv
+commit 'example inventory'
+check 'example inventory is a test input' false HEAD^ HEAD
+
 printf 'workflow\n' > workflow.yml
 commit 'non-doc root file'
 check 'non-doc root file' false HEAD^ HEAD
