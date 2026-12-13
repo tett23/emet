@@ -1,6 +1,6 @@
 # ADR 0055: PR CI の fuzz ビルドを計測し runner 内で共有する
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"PR と main push の fuzz 配置と予算計測対象の構成","by":["docs/adr/0057-move-fuzz-to-nightly-ci.md"],"kind":"replace"}]
 
 ## 文脈
 
