@@ -803,7 +803,7 @@ fn assert_all_uses_pinned_to_sha(workflow_path: &Path) {
 }
 
 #[test]
-fn adr0029_a2_ci_and_scheduled_fuzz_workflows_pinned_and_classified() {
+fn adr0029_a2_workflows_pinned_and_fuzz_changes_classified() {
     let root = repo_root();
     let ci_path = root.join(".github/workflows/ci.yml");
     let sched_path = root.join(".github/workflows/fuzz-scheduled.yml");
@@ -811,37 +811,12 @@ fn adr0029_a2_ci_and_scheduled_fuzz_workflows_pinned_and_classified() {
     assert_all_uses_pinned_to_sha(&ci_path);
     assert_all_uses_pinned_to_sha(&sched_path);
 
-    let ci_text = fs::read_to_string(&ci_path).expect("read ci.yml");
-    assert!(ci_text.contains("\n  fuzz:\n"));
-    assert!(ci_text.contains("needs: classify"));
-    assert!(ci_text.contains("needs.classify.outputs.docs_only != 'true'"));
-    assert!(ci_text.contains("fail-fast: false"));
-    assert!(ci_text.contains("cargo-fuzz --version 0.13.2 --locked"));
-    assert!(ci_text.contains("sh fuzz/run.sh ${{ matrix.target }} 30"));
-    assert!(ci_text.contains("fuzz-artifacts-${{ matrix.target }}"));
-    assert!(ci_text.contains("fuzz/artifacts/${{ matrix.target }}"));
-    assert!(ci_text.contains("if-no-files-found: ignore"));
-
     let sched_text = fs::read_to_string(&sched_path).expect("read fuzz-scheduled.yml");
-    assert!(sched_text.contains("23 3 * * 1,4"));
-    assert!(sched_text.contains("workflow_dispatch:"));
     assert!(sched_text.contains("contents: read"));
     assert!(sched_text.contains("timeout-minutes: 60"));
-    assert!(sched_text.contains("fail-fast: false"));
     assert!(sched_text.contains("actions/cache/restore@"));
     assert!(sched_text.contains("actions/cache/save@"));
     assert!(sched_text.contains("fuzz-corpus-${{ matrix.target }}-"));
-    assert!(sched_text.contains("sh fuzz/run.sh --seeds ${{ matrix.target }} 600"));
-    assert!(sched_text.contains("if: always()"));
-    assert!(sched_text.contains("if: failure()"));
-
-    for (target, _) in FUZZ_TARGETS {
-        assert!(ci_text.contains(target), "ci.yml missing target {target}");
-        assert!(
-            sched_text.contains(target),
-            "fuzz-scheduled.yml missing target {target}"
-        );
-    }
 
     // Verify classify-changes.sh classifies fuzz/ changes as docs_only=false
     let tmp = unique_temp_dir("classify");
@@ -888,6 +863,7 @@ fn adr0029_a3_docs_specs_readme_roadmap_and_musl_synced() {
     let status = adr.lines().nth(2).expect("ADR 0029 status");
     assert!(status.starts_with("Status: superseded ["));
     assert!(status.contains("docs/adr/0055-share-pr-fuzz-builds.md"));
+    assert!(status.contains("docs/adr/0057-move-fuzz-to-nightly-ci.md"));
     assert!(status.contains(r#""kind":"replace""#));
 
     let specs =
@@ -898,6 +874,7 @@ fn adr0029_a3_docs_specs_readme_roadmap_and_musl_synced() {
         .expect("specifications list ADR 0029");
     assert!(adr_entry.contains("`superseded`"));
     assert!(adr_entry.contains("adr/0055-share-pr-fuzz-builds.md"));
+    assert!(adr_entry.contains("adr/0057-move-fuzz-to-nightly-ci.md"));
     assert!(specs.contains("fuzz/"));
     assert!(specs.contains("fuzz-scheduled.yml"));
 
