@@ -967,6 +967,8 @@ enum VmIntrinsic {
     ArrKleisli(&'static str),
     ArrApply,
     ShowNumber,
+    Optional,
+    StringLength,
     SplitApply { kleisli: bool },
     SplitReader,
 }
@@ -978,7 +980,9 @@ impl VmIntrinsic {
             | Self::ArrowLoop
             | Self::ArrowChoice { .. }
             | Self::ArrKleisli(_)
-            | Self::ShowNumber => 1,
+            | Self::ShowNumber
+            | Self::Optional
+            | Self::StringLength => 1,
             Self::MfixReader
             | Self::PureFeedback
             | Self::KleisliFeedback
@@ -1033,6 +1037,8 @@ impl VmIntrinsic {
             "__typeclass_fanin_apply" => Self::FaninApply,
             "__typeclass_arr_apply" => Self::ArrApply,
             "__typeclass_show_number" => Self::ShowNumber,
+            "Alternative.optional" => Self::Optional,
+            "String.length" => Self::StringLength,
             _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
         })
     }
@@ -1356,6 +1362,9 @@ impl<'a> Vm<'a> {
             ) => {
                 let value = vm_to_value(number.clone());
                 Ok(VmVal::String(crate::eval::show_value(&value)))
+            }
+            (VmIntrinsic::StringLength, [VmVal::String(value)]) => {
+                Ok(VmVal::Int(BigInt::from_i64(value.chars().count() as i64)))
             }
             (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
             (VmIntrinsic::MfixReader, [function, environment]) => {

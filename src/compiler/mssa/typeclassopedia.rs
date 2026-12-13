@@ -10,6 +10,20 @@ impl Vm<'_> {
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
         match (intrinsic, args.as_slice()) {
+            (VmIntrinsic::Optional, [VmVal::List(values)]) => {
+                let items = values.iter().cloned().map(|value| maybe_value(Some(value)));
+                Ok(VmVal::List(
+                    items.chain(std::iter::once(maybe_value(None))).collect(),
+                ))
+            }
+            (VmIntrinsic::Optional, [value @ VmVal::Data { type_name, .. }])
+                if type_name == "Maybe" =>
+            {
+                Ok(maybe_value(Some(value.clone())))
+            }
+            (VmIntrinsic::Optional, [_]) => {
+                Err(vm_err("E02114", "no Alternative instance for optional"))
+            }
             (VmIntrinsic::ArrowChoice { left }, [function]) => self.make_choice(left, function),
             (
                 VmIntrinsic::ChoiceApply {
@@ -349,16 +363,20 @@ fn either(left: bool, item: VmVal) -> VmVal {
     }
 }
 
+fn maybe_value(value: Option<VmVal>) -> VmVal {
+    VmVal::Data {
+        type_name: "Maybe".to_owned(),
+        type_module: None,
+        tag: u32::from(value.is_some()),
+        ctor_name: if value.is_some() { "Just" } else { "Nothing" }.to_owned(),
+        field_names: None,
+        fields: value.into_iter().collect(),
+    }
+}
+
 fn pure_choice(monad: &str, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
     match monad {
-        "Maybe" => Ok(VmVal::Data {
-            type_name: "Maybe".to_owned(),
-            type_module: None,
-            tag: 1,
-            ctor_name: "Just".to_owned(),
-            field_names: None,
-            fields: vec![value],
-        }),
+        "Maybe" => Ok(maybe_value(Some(value))),
         "Identity" => Ok(vm_wrapper("Identity", value)),
         "Either" => Ok(either(false, value)),
         "List" => Ok(VmVal::List(vec![value])),

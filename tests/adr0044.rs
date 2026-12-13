@@ -429,6 +429,25 @@ main = Applicative.guard False
 "#,
         ),
         (
+            "Maybe and List optional",
+            r#"
+import std::Control::Applicative
+pub main :: (Maybe (Maybe Int), List (Maybe Bool))
+main = (optional Nothing, optional [True, False])
+"#,
+        ),
+        (
+            "Profunctor with String.length and show",
+            r#"
+import std::Data::Profunctor
+import std::String
+inc :: Int -> Int
+inc n = n + 1
+pub main :: String
+main = Profunctor.dimap String.length show inc "éb"
+"#,
+        ),
+        (
             "Pure and Kleisli arr",
             r#"
 import std::Arrow
