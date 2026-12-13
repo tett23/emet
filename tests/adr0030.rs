@@ -472,7 +472,8 @@ fn adr0053_i2_i3_job_inputs() {
     }
 
     let fuzz = workflow_job(&ci_yml, "fuzz");
-    for target in [
+    assert!(fuzz.lines().any(|line| line == "    needs: classify"));
+    let mut expected = [
         "syntax_fmt",
         "manifest_toml",
         "cbor_decode",
@@ -485,16 +486,22 @@ fn adr0053_i2_i3_job_inputs() {
         "x509_der_pem",
         "tls_record",
         "crypto_and_os",
-    ] {
-        assert!(fuzz.contains(&format!("          - {target}")));
-    }
-    assert_eq!(
-        fuzz.lines()
-            .filter(|line| line.starts_with("          - "))
-            .count(),
-        12
-    );
-    assert!(fuzz.contains("sh fuzz/run.sh ${{ matrix.target }} 30"));
+    ];
+    let first: Vec<_> = fuzz
+        .lines()
+        .filter_map(|line| line.strip_prefix("          - first: "))
+        .collect();
+    let second: Vec<_> = fuzz
+        .lines()
+        .filter_map(|line| line.strip_prefix("            second: "))
+        .collect();
+    assert_eq!(first.len(), 6);
+    assert_eq!(second.len(), 6);
+    let mut assigned: Vec<_> = first.into_iter().chain(second).collect();
+    assigned.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(assigned, expected);
+    assert!(fuzz.contains("sh scripts/ci/fuzz-smoke-pair.sh"));
     assert_all_uses_pinned_to_40_hex(&ci_yml, "ci.yml");
 }
 
