@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_int;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use crate::cbor::parse_cbor;
+use crate::cbor::{CborError, parse_cbor, parse_cbor_reader};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -1015,7 +1016,11 @@ pub fn detect_peg_payload_format(bytes: &[u8]) -> PegPayloadFormat {
 
 /// Decodes a `peg-hs` rc8 CBOR payload into [`PegParseOutput`], reporting errors with `E01014`.
 pub fn decode_peg_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
-    let root = match parse_cbor(bytes) {
+    decode_cbor_root(parse_cbor(bytes))
+}
+
+fn decode_cbor_root(root: Result<JsonValue, CborError>) -> Result<PegParseOutput, DiagnosticBag> {
+    let root = match root {
         Ok(v) => v,
         Err(err) => {
             return Err(cbor_diag_bag(
@@ -1365,16 +1370,71 @@ fn run_external_peg_hs_cli(
     }
     cmd.arg(grammar_path).arg(input_path);
 
-    let output = cmd.output().map_err(|err| {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| {
         cbor_diag_bag(
             0,
             format!("failed to execute `peg-hs` at `{}`: {err}", bin.display()),
         )
     })?;
 
-    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if output.status.success() {
-        return decode_peg_cbor(&output.stdout).map_err(|mut bag| {
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let stderr_reader = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = match stderr_reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(cbor_diag_bag(
+                0,
+                format!("failed to read `peg-hs` stderr: {err}"),
+            ));
+        }
+    };
+
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let (has_output, decoded) = loop {
+        match stdout.fill_buf() {
+            Ok(prefix) => {
+                break (
+                    !prefix.is_empty(),
+                    decode_cbor_root(parse_cbor_reader(&mut stdout)),
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                break (
+                    false,
+                    Err(cbor_diag_bag(
+                        0,
+                        format!("failed to read `peg-hs` stdout: {err}"),
+                    )),
+                );
+            }
+        }
+    };
+    // On a decoding failure the child may still be writing. Drain the rest before waiting.
+    let drained = io::copy(&mut stdout, &mut io::sink());
+    drop(stdout);
+    let status = child.wait();
+    let stderr = stderr_reader.join();
+
+    let status =
+        status.map_err(|err| cbor_diag_bag(0, format!("failed to wait for `peg-hs`: {err}")))?;
+    let stderr = stderr
+        .map_err(|_| cbor_diag_bag(0, "failed to read `peg-hs` stderr".to_owned()))?
+        .map_err(|err| cbor_diag_bag(0, format!("failed to read `peg-hs` stderr: {err}")))?;
+    drained.map_err(|err| cbor_diag_bag(0, format!("failed to read `peg-hs` stdout: {err}")))?;
+
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let stderr_text = stderr_text.trim();
+    if status.success() {
+        return decoded.map_err(|mut bag| {
             if !stderr_text.is_empty() {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E01014"),
@@ -1388,25 +1448,24 @@ fn run_external_peg_hs_cli(
 
     // `peg-hs parse --format cbor` exits with code 1 while still writing a recovering
     // `{ cst, ast, errors }` CBOR payload to stdout when input has syntax errors.
-    if output.status.code() == Some(1) && !output.stdout.is_empty() {
-        return decode_peg_cbor(&output.stdout).map_err(|_| {
+    if status.code() == Some(1) && has_output {
+        return decoded.map_err(|_| {
             let detail = if stderr_text.is_empty() {
-                "invalid CBOR output on exit status 1".to_owned()
+                "invalid CBOR output on exit status 1"
             } else {
-                stderr_text.clone()
+                stderr_text
             };
             cbor_diag_bag(0, format!("`peg-hs parse --format cbor` failed: {detail}"))
         });
     }
 
-    let code_desc = output
-        .status
+    let code_desc = status
         .code()
         .map_or_else(|| "signal".to_owned(), |c| c.to_string());
     let detail = if stderr_text.is_empty() {
         format!("exit status {code_desc} with empty stderr")
     } else {
-        stderr_text
+        stderr_text.to_owned()
     };
     Err(cbor_diag_bag(
         0,
