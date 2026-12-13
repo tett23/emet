@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [native-ci-trials-disabled]
 
 permissions:
   contents: read
