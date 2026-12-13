@@ -1,6 +1,6 @@
 # ADR 0053: Rust の PR CI を検査の種類とテストターゲットで分割する
 
-Status: superseded-pending [{"part":"通常の結合テストの割り当て","by":["docs/adr/0058-balance-native-integration-shards.md"],"kind":"replace"},{"part":"WASI 結合テストのジョブ配置","by":["docs/adr/0059-split-wasi-integration-checks.md"],"kind":"replace"}]
+Status: superseded-pending [{"part":"通常の結合テストの割り当て","by":["docs/adr/0058-balance-native-integration-shards.md"],"kind":"replace"},{"part":"WASI 結合テストのジョブ配置","by":["docs/adr/0059-split-wasi-integration-checks.md"],"kind":"replace"},{"part":"LSP 予算ジョブと adr0030 の割り当て","by":["docs/adr/0060-remove-redundant-host-builds-from-ci.md"],"kind":"replace"}]
 
 ## 文脈
 
