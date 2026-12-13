@@ -1351,6 +1351,15 @@ fn env_libpeghs_explicitly_set() -> bool {
         || std::env::var_os("PEGHS_LIB_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// Runs `peg-hs parse --format cbor` on files already on disk (Emet ADR 0063).
+pub fn run_peg_hs_cli_on_file(
+    grammar_path: &Path,
+    input_path: &Path,
+    config: &PegHsConfig,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    run_external_peg_hs_cli(grammar_path, input_path, config)
+}
+
 fn run_external_peg_hs_cli(
     grammar_path: &Path,
     input_path: &Path,
