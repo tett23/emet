@@ -678,11 +678,37 @@ pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option
     }
 }
 
+/// Temporary first-stage recorder of Emet ADR 0063: when `EMET_RECORD_PARSE_DIR` is set,
+/// every source handed to the parser is written there under its content hash.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_parse_source(source: &str) {
+    let Some(dir) = std::env::var_os("EMET_RECORD_PARSE_DIR").filter(|d| !d.is_empty()) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let name = format!("{:016x}", crate::cst::source_hash(source));
+    let path = dir.join(format!("{name}.emet"));
+    if path.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp, source.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn record_parse_source(_source: &str) {}
+
 pub(crate) fn parse_module_recover(
     file: &str,
     source: &str,
     bag: &mut DiagnosticBag,
 ) -> Option<Module> {
+    record_parse_source(source);
     if source.starts_with('\u{FEFF}') || source.contains('\r') {
         let _ = validate_source_bytes(file, source.as_bytes(), bag);
         return None;

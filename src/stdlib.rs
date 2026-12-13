@@ -5188,29 +5188,44 @@ pub fn embedded_stdlib_source(module: &str) -> Option<&'static str> {
         .map(|(_, src)| *src)
 }
 
-/// Returns a lazily parsed, statically cached map of all 55 embedded `.emet` standard modules.
-pub fn parsed_stdlib_modules() -> &'static BTreeMap<&'static str, Module> {
-    static PARSED_STDLIB: OnceLock<BTreeMap<&'static str, Module>> = OnceLock::new();
-    PARSED_STDLIB.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for &(name, src) in EMBEDDED_STD_MODULES {
+/// Parses every embedded standard module with `parse`, which returns the module of a
+/// source or the diagnostics of a parser that could not run (Emet ADR 0063).
+/// A module whose source has errors is left out, as before.
+pub fn parse_stdlib_modules_with(
+    parse: impl Fn(&str, &str, &mut DiagnosticBag) -> Result<Option<Module>, DiagnosticBag>,
+) -> Result<BTreeMap<&'static str, Module>, DiagnosticBag> {
+    EMBEDDED_STD_MODULES
+        .iter()
+        .try_fold(BTreeMap::new(), |mut map, &(name, src)| {
             let mut bag = DiagnosticBag::new();
             let file = format!("stdlib/{}.emet", name.replace('.', "/"));
-            if let Some(module) = parse_module(&file, src, &mut bag)
+            if let Some(module) = parse(&file, src, &mut bag)?
                 && !bag.has_errors(false)
             {
                 map.insert(name, module);
             }
-        }
-        map
-    })
+            Ok(map)
+        })
+}
+
+/// Returns a lazily parsed, statically cached map of all embedded `.emet` standard modules.
+///
+/// The map is cached only when parsing succeeds; when no parser is available the
+/// diagnostics (`E01014`) are returned and the next call parses again (Emet ADR 0063).
+pub fn parsed_stdlib_modules() -> Result<&'static BTreeMap<&'static str, Module>, DiagnosticBag> {
+    static PARSED_STDLIB: OnceLock<BTreeMap<&'static str, Module>> = OnceLock::new();
+    if let Some(map) = PARSED_STDLIB.get() {
+        return Ok(map);
+    }
+    let map = parse_stdlib_modules_with(|file, src, bag| Ok(parse_module(file, src, bag)))?;
+    Ok(PARSED_STDLIB.get_or_init(|| map))
 }
 
 /// Returns the statically cached parsed AST for a standard library module.
 #[must_use]
 pub fn parsed_stdlib_module(module: &str) -> Option<&'static Module> {
     let norm = normalize_module_name(module);
-    parsed_stdlib_modules().get(norm)
+    parsed_stdlib_modules().ok()?.get(norm)
 }
 
 pub(crate) fn alternative_target(

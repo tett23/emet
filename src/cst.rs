@@ -1,0 +1,2725 @@
+//! Conversion of the peg-hs syntax tree of `grammar/Emet.hpeg` into Emet's syntax types (Emet ADR 0063).
+//!
+//! The grammar has no actions, so peg-hs returns only the lossless syntax tree (`CstNode`).
+//! [`cst_to_module`] walks that tree and builds the same [`Module`] and diagnostics as the
+//! hand-written parser of `syntax.rs`. Positions come from the byte offsets of the tree and
+//! the source text. A tree of an unknown shape is rejected with `E01014`; nothing here panics.
+
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::peg_json::{CstElementType, CstNode, PegSyntaxError};
+use crate::syntax::{
+    Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
+    DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
+    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Pattern,
+    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
+    WhereItem,
+};
+
+/// The text of `grammar/Emet.hpeg`, embedded in the library.
+pub const GRAMMAR_SOURCE: &str = include_str!("../grammar/Emet.hpeg");
+
+/// FNV-1a 64-bit hash of a source text, used to name recorded sources and fixtures.
+#[must_use]
+pub fn source_hash(source: &str) -> u64 {
+    source.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Token kinds that carry no syntax: white space, comments, separators and the
+/// lexemes that the hand-written lexer dropped with a diagnostic.
+const TRIVIA: &[&str] = &[
+    "Ws", "Comment", "Pragma", "Nl", "SepNl", "BadNum", "BadDot", "BadStr", "BadChar", "BadSym",
+    "BadByte",
+];
+
+/// A syntax tree that does not have the shape of `grammar/Emet.hpeg`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Malformed(String);
+
+type R<T> = Result<T, Malformed>;
+
+fn malformed<T>(what: impl Into<String>) -> R<T> {
+    Err(Malformed(what.into()))
+}
+
+fn base_kind(kind: &str) -> &str {
+    kind.strip_suffix("_N").unwrap_or(kind)
+}
+
+fn is_token(n: &CstNode) -> bool {
+    n.node_type == CstElementType::Token
+}
+
+fn is_trivia(n: &CstNode) -> bool {
+    is_token(n) && TRIVIA.contains(&n.kind.as_str())
+}
+
+/// The children of a node without trivia.
+fn els(n: &CstNode) -> Vec<&CstNode> {
+    n.children.iter().filter(|c| !is_trivia(c)).collect()
+}
+
+fn kind_is(n: &CstNode, kind: &str) -> bool {
+    base_kind(&n.kind) == kind
+}
+
+struct Cx<'a> {
+    file: &'a str,
+    source: &'a str,
+    bag: &'a mut DiagnosticBag,
+}
+
+impl Cx<'_> {
+    fn err(&mut self, code: &'static str, span: ByteRange, msg: impl Into<String>) {
+        self.bag.push(Diagnostic::error(
+            DiagnosticCode::from_static(code),
+            Span::from_source(self.file, self.source, span.start, span.end),
+            msg,
+        ));
+    }
+
+    fn range(&self, n: &CstNode) -> R<ByteRange> {
+        let (s, e) = (n.range.start.offset, n.range.end.offset);
+        if s > e || e > self.source.len() {
+            return malformed(format!("range {s}..{e} of `{}` is outside the source", n.kind));
+        }
+        if !self.source.is_char_boundary(s) || !self.source.is_char_boundary(e) {
+            return malformed(format!("range {s}..{e} of `{}` splits a character", n.kind));
+        }
+        Ok(ByteRange::new(s, e))
+    }
+
+    fn text<'s>(&'s self, n: &CstNode) -> R<&'s str> {
+        let r = self.range(n)?;
+        Ok(&self.source[r.start..r.end])
+    }
+
+    fn first_start(&self, n: &CstNode) -> R<usize> {
+        self.first_tok(n)
+            .map_or_else(|| malformed(format!("`{}` has no token", n.kind)), |t| Ok(self.range(t)?.start))
+    }
+
+    fn last_end(&self, n: &CstNode) -> R<usize> {
+        self.last_tok(n)
+            .map_or_else(|| malformed(format!("`{}` has no token", n.kind)), |t| Ok(self.range(t)?.end))
+    }
+
+    fn first_tok<'n>(&self, n: &'n CstNode) -> Option<&'n CstNode> {
+        if is_token(n) {
+            return (!is_trivia(n)).then_some(n);
+        }
+        n.children.iter().find_map(|c| self.first_tok(c))
+    }
+
+    fn last_tok<'n>(&self, n: &'n CstNode) -> Option<&'n CstNode> {
+        if is_token(n) {
+            return (!is_trivia(n)).then_some(n);
+        }
+        n.children.iter().rev().find_map(|c| self.last_tok(c))
+    }
+
+    fn whole(&self, n: &CstNode) -> R<ByteRange> {
+        Ok(ByteRange::new(self.first_start(n)?, self.last_end(n)?))
+    }
+}
+
+/// Converts the syntax tree and syntax errors of one parse into a [`Module`] and diagnostics.
+///
+/// Returns the module as `parse_module_recover` does: `None` only when the tree cannot be
+/// converted (`E01014`) or the source is rejected before parsing.
+pub fn cst_to_module(
+    file: &str,
+    source: &str,
+    cst: &CstNode,
+    errors: &[PegSyntaxError],
+    bag: &mut DiagnosticBag,
+) -> Option<Module> {
+    let mut cx = Cx { file, source, bag };
+    let result = lexical_diagnostics(&mut cx, cst)
+        .and_then(|()| syntax_errors(&mut cx, errors))
+        .and_then(|()| convert_module(&mut cx, cst));
+    match result {
+        Ok(module) => Some(module),
+        Err(Malformed(msg)) => {
+            cx.bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E01014"),
+                Span::new(file, 1, 1, ByteRange::new(0, 0)),
+                format!("malformed peg-hs syntax tree: {msg}"),
+            ));
+            None
+        }
+    }
+}
+
+/// Parses `source` with the backend of this process and converts the tree, as
+/// `syntax::parse_module_recover` does (Emet ADR 0063).
+pub fn parse_module_peg(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
+    match crate::parser_backend::parse_source(source) {
+        Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, bag),
+        Err(errors) => {
+            bag.extend_bag(errors);
+            None
+        }
+    }
+}
+
+/// Converts one peg-hs output into a module and diagnostics.
+pub fn output_to_module(
+    file: &str,
+    source: &str,
+    out: &crate::peg_json::PegParseOutput,
+    bag: &mut DiagnosticBag,
+) -> Option<Module> {
+    cst_to_module(file, source, &out.cst, &out.errors, bag)
+}
+
+/// Diagnostics of the trivia tokens the hand-written lexer reported and dropped.
+fn lexical_diagnostics(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
+    if is_token(n) {
+        let r = cx.range(n)?;
+        match n.kind.as_str() {
+            "Pragma" => {
+                let msg = if cx.source[r.start..].starts_with("#pragma") {
+                    "compiler pragma directives (`#pragma`) are disallowed in Emet"
+                } else {
+                    "compiler pragma directives (`{-# ... #-}`) are disallowed in Emet"
+                };
+                cx.bag.push(
+                    Diagnostic::error(
+                        DiagnosticCode::from_static("E01015"),
+                        Span::from_source(cx.file, cx.source, r.start, r.end),
+                        msg,
+                    )
+                    .with_help(
+                        "remove the pragma or use `@ident(...)` declaration annotations for host metadata",
+                    ),
+                );
+            }
+            "BadNum" => {
+                let lexeme = &cx.source[r.start..r.end];
+                cx.err("E01003", r, format!("invalid numeric literal `{lexeme}`"));
+            }
+            "BadDot" => {
+                let lexeme = &cx.source[r.start..r.end];
+                cx.err(
+                    "E01003",
+                    r,
+                    format!("invalid numeric literal `{lexeme}` (leading dot is not allowed)"),
+                );
+            }
+            "BadStr" => {
+                let _ = lex::quoted(cx, r.start);
+            }
+            "BadSym" => {
+                let _ = lex::quoted(cx, r.start + 1);
+            }
+            "BadChar" => {
+                let _ = lex::char_lit(cx, r.start);
+            }
+            "BadByte" => {
+                let ch = cx.source[r.start..].chars().next().unwrap_or('?');
+                cx.err("E01009", r, format!("unexpected character `{ch}`"));
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    n.children.iter().try_for_each(|c| lexical_diagnostics(cx, c))
+}
+
+/// Diagnostics of the syntax errors of peg-hs. A label names the code; an error without a
+/// label is `E01009`.
+fn syntax_errors(cx: &mut Cx<'_>, errors: &[PegSyntaxError]) -> R<()> {
+    errors.iter().try_for_each(|e| {
+        let start = e.range.start.offset;
+        if start > cx.source.len() {
+            return malformed(format!("syntax error at {start} is outside the source"));
+        }
+        let code = e
+            .label
+            .as_deref()
+            .and_then(label_code)
+            .unwrap_or("E01009");
+        let span = error_span(cx.source, start);
+        cx.err(code, span, e.message.clone().unwrap_or_else(|| e.rendered.clone()));
+        Ok(())
+    })
+}
+
+fn label_code(label: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "E01001", "E01002", "E01003", "E01004", "E01006", "E01007", "E01008", "E01009",
+        "E01010", "E01011", "E01015", "E02101",
+    ];
+    let head = label.split('_').next().unwrap_or(label);
+    CODES.iter().copied().find(|c| c.eq_ignore_ascii_case(head))
+}
+
+/// The span of the token that starts at `start`, as the hand-written parser reports it.
+fn error_span(source: &str, start: usize) -> ByteRange {
+    let start = start.min(source.len());
+    let rest = &source[start..];
+    let len = lex::token_len(rest);
+    ByteRange::new(start, start + len)
+}
+
+/// The lexical checks of string, character and symbol literals, with the codes and
+/// positions of the hand-written lexer.
+mod lex {
+    use super::Cx;
+    use crate::diagnostic::ByteRange;
+
+    fn is_ident_cont(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
+    }
+
+    /// The length of the token at the start of `rest`, for the span of a syntax error.
+    pub(super) fn token_len(rest: &str) -> usize {
+        let bytes = rest.as_bytes();
+        let Some(&b) = bytes.first() else {
+            return 0;
+        };
+        if b == b'\n' {
+            return 1;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            return bytes.iter().take_while(|&&c| is_ident_cont(c)).count();
+        }
+        const TWO: &[&str] = &["::", "->", "=>", "**", "++", "==", "/=", "<=", ">=", "&&", "||", "()"];
+        if TWO.iter().any(|t| rest.starts_with(t)) {
+            return 2;
+        }
+        if b == b'"' {
+            return quoted_len(rest);
+        }
+        rest.chars().next().map_or(1, char::len_utf8)
+    }
+
+    fn quoted_len(rest: &str) -> usize {
+        let bytes = rest.as_bytes();
+        let mut pos = 1;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' => return pos + 1,
+                b'\n' => return pos,
+                b'\\' => pos += 2,
+                _ => pos += 1,
+            }
+        }
+        bytes.len()
+    }
+
+    /// Decodes a quoted literal starting at `start` (the opening `"`), reporting `E01002`
+    /// and `E01006` as the hand-written lexer does.
+    pub(super) fn quoted(cx: &mut Cx<'_>, start: usize) -> Option<String> {
+        let src = cx.source;
+        let bytes = src.as_bytes();
+        let mut pos = start + 1;
+        let mut out = String::new();
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\n' {
+                cx.err(
+                    "E01002",
+                    ByteRange::new(start, pos),
+                    "unterminated string literal before end of line",
+                );
+                return None;
+            }
+            if b == b'\\' {
+                let esc_start = pos;
+                pos += 1;
+                out.push(escape(cx, esc_start, &mut pos)?);
+            } else {
+                let ch = src[pos..].chars().next()?;
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+        cx.err(
+            "E01002",
+            ByteRange::new(start, pos),
+            "unterminated string literal at end of file",
+        );
+        None
+    }
+
+    /// Decodes a character literal starting at `start` (the opening `'`).
+    pub(super) fn char_lit(cx: &mut Cx<'_>, start: usize) -> Option<char> {
+        let src = cx.source;
+        let bytes = src.as_bytes();
+        let mut pos = start + 1;
+        let mut chars = Vec::new();
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'\'' {
+                if chars.len() == 1 {
+                    return Some(chars[0]);
+                }
+                cx.err(
+                    "E01006",
+                    ByteRange::new(start, pos + 1),
+                    "character literal must contain exactly one Unicode scalar value",
+                );
+                return None;
+            }
+            if b == b'\n' {
+                cx.err(
+                    "E01002",
+                    ByteRange::new(start, pos),
+                    "unterminated character literal before end of line",
+                );
+                return None;
+            }
+            if b == b'\\' {
+                let esc_start = pos;
+                pos += 1;
+                chars.push(escape(cx, esc_start, &mut pos)?);
+            } else {
+                let ch = src[pos..].chars().next()?;
+                chars.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+        cx.err(
+            "E01002",
+            ByteRange::new(start, pos),
+            "unterminated character literal at end of file",
+        );
+        None
+    }
+
+    fn escape(cx: &mut Cx<'_>, esc_start: usize, pos: &mut usize) -> Option<char> {
+        let src = cx.source;
+        let bytes = src.as_bytes();
+        let Some(&code) = bytes.get(*pos) else {
+            cx.err(
+                "E01002",
+                ByteRange::new(esc_start, *pos),
+                "unterminated escape sequence",
+            );
+            return None;
+        };
+        *pos += 1;
+        match code {
+            b'"' => Some('"'),
+            b'\'' => Some('\''),
+            b'\\' => Some('\\'),
+            b'n' => Some('\n'),
+            b't' => Some('\t'),
+            b'u' => {
+                if bytes.get(*pos) != Some(&b'{') {
+                    cx.err(
+                        "E01006",
+                        ByteRange::new(esc_start, *pos),
+                        "expected `{` after `\\u` escape",
+                    );
+                    return None;
+                }
+                *pos += 1;
+                let hex_start = *pos;
+                while *pos < bytes.len() && bytes[*pos] != b'}' && bytes[*pos] != b'\n' {
+                    *pos += 1;
+                }
+                if bytes.get(*pos) != Some(&b'}') {
+                    cx.err(
+                        "E01006",
+                        ByteRange::new(esc_start, *pos),
+                        "unterminated `\\u{...}` escape",
+                    );
+                    return None;
+                }
+                let hex = &src[hex_start..*pos];
+                *pos += 1;
+                if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    cx.err(
+                        "E01006",
+                        ByteRange::new(esc_start, *pos),
+                        format!("invalid Unicode escape `\\u{{{hex}}}`"),
+                    );
+                    return None;
+                }
+                let scalar = u32::from_str_radix(hex, 16).ok()?;
+                if (0xD800..=0xDFFF).contains(&scalar) || scalar > 0x10_FFFF {
+                    cx.err(
+                        "E01006",
+                        ByteRange::new(esc_start, *pos),
+                        format!("invalid Unicode scalar value U+{scalar:04X}"),
+                    );
+                    return None;
+                }
+                char::from_u32(scalar)
+            }
+            other => {
+                cx.err(
+                    "E01006",
+                    ByteRange::new(esc_start, *pos),
+                    format!("unsupported escape sequence `\\{}`", other as char),
+                );
+                None
+            }
+        }
+    }
+}
+
+// --- the conversion
+
+fn tok<'a>(n: &'a CstNode, kind: &str) -> bool {
+    is_token(n) && n.kind == kind
+}
+
+fn convert_module(cx: &mut Cx<'_>, root: &CstNode) -> R<Module> {
+    if root.kind != "Module" || is_token(root) {
+        return malformed(format!("root `{}` is not `Module`", root.kind));
+    }
+    let mut decls = Vec::new();
+    for c in els(root) {
+        match c.node_type {
+            CstElementType::Error => {}
+            _ if kind_is(c, "TopDecl") => {
+                if let Some(d) = top_decl(cx, c)? {
+                    decls.push(d);
+                }
+            }
+            _ => return malformed(format!("unexpected `{}` in `Module`", c.kind)),
+        }
+    }
+    Ok(Module { decls })
+}
+
+fn top_decl(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<Decl>>> {
+    let span = cx.whole(n)?;
+    let mut annotations = Vec::new();
+    let mut vis = VisibilitySpec::Private;
+    let mut body = None;
+    for c in els(n) {
+        match base_kind(&c.kind) {
+            "Annotation" => annotations.push(annotation(cx, c)?),
+            "Vis" => vis = visibility(cx, c)?,
+            _ if body.is_none() && !is_token(c) => body = Some(c),
+            _ => return malformed(format!("unexpected `{}` in `TopDecl`", c.kind)),
+        }
+    }
+    let Some(body) = body else {
+        return malformed("`TopDecl` without a declaration");
+    };
+    let decl = match base_kind(&body.kind) {
+        "ImportDecl" => Some(import_decl(cx, body, annotations, vis)?),
+        "DataDecl" => data_decl(cx, body, annotations, vis)?,
+        "TypeDecl" => type_decl(cx, body, annotations, vis)?,
+        "ClassDecl" => class_decl(cx, body, annotations, vis)?,
+        "EffectDecl" => effect_decl(cx, body, annotations, vis)?,
+        "InstanceDecl" => {
+            if vis != VisibilitySpec::Private {
+                let kw = cx.range(first_el(body)?)?;
+                cx.err(
+                    "E01009",
+                    ByteRange::new(span.start, kw.end),
+                    "visibility modifier is not allowed on `instance` declaration",
+                );
+            }
+            instance_decl(cx, body, annotations)?
+        }
+        "DefaultDecl" => {
+            if vis != VisibilitySpec::Private {
+                let kw = cx.range(first_el(body)?)?;
+                cx.err(
+                    "E01009",
+                    ByteRange::new(span.start, kw.end),
+                    "visibility modifier is not allowed on `default` declaration",
+                );
+            }
+            default_decl(cx, body, annotations)?
+        }
+        "TypeSig" => {
+            let (name, is_lazy, ty) = sig_parts(cx, body)?;
+            ty.map(|ty| Decl::TypeSig {
+                annotations,
+                vis,
+                name,
+                is_lazy,
+                ty,
+            })
+        }
+        "FunEq" => {
+            if vis != VisibilitySpec::Private {
+                let name_tok = els(body)
+                    .into_iter()
+                    .find(|c| tok(c, "Lower"))
+                    .map_or_else(|| malformed("`FunEq` without a name"), Ok)?;
+                let name_end = cx.range(name_tok)?.end;
+                cx.err(
+                    "E01009",
+                    ByteRange::new(span.start, name_end),
+                    "visibility modifier belongs on type signature, not equation",
+                );
+            }
+            let mut eq = fun_eq(cx, body)?;
+            eq.annotations = annotations;
+            Some(Decl::FunEq(eq))
+        }
+        other => return malformed(format!("unknown declaration `{other}`")),
+    };
+    Ok(decl.map(|d| Spanned::new(d, span)))
+}
+
+fn first_el(n: &CstNode) -> R<&CstNode> {
+    els(n)
+        .into_iter()
+        .next()
+        .map_or_else(|| malformed(format!("empty `{}`", n.kind)), Ok)
+}
+
+fn tok_text(cx: &Cx<'_>, n: &CstNode, kind: &str) -> R<String> {
+    if !tok(n, kind) {
+        return malformed(format!("expected `{kind}`, found `{}`", n.kind));
+    }
+    Ok(cx.text(n)?.to_owned())
+}
+
+fn seg_text(cx: &Cx<'_>, n: &CstNode) -> R<String> {
+    if tok(n, "Lower") || tok(n, "Upper") {
+        Ok(cx.text(n)?.to_owned())
+    } else {
+        malformed(format!("expected a name, found `{}`", n.kind))
+    }
+}
+
+// --- annotations and visibility
+
+fn annotation(cx: &mut Cx<'_>, n: &CstNode) -> R<Annotation> {
+    let e = els(n);
+    let span = cx.whole(n)?;
+    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("annotation name"), Ok)?, "Lower")?;
+    let mut args = Vec::new();
+    if let Some(a) = e.get(2) {
+        for c in els(a) {
+            if kind_is(c, "AnnArg") {
+                args.push(annotation_arg(cx, c)?);
+            }
+        }
+    }
+    Ok(Annotation { name, args, span })
+}
+
+fn annotation_arg(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationArg> {
+    let e = els(n);
+    match e.as_slice() {
+        [k, eq, v] if tok(eq, "Eq") && tok(k, "Lower") => Ok(AnnotationArg {
+            key: Some(cx.text(k)?.to_owned()),
+            key_quoted: false,
+            value: annotation_value(cx, v)?,
+        }),
+        [k, eq, v] if tok(eq, "Eq") && tok(k, "StrLit") => Ok(AnnotationArg {
+            key: Some(string_value(cx, k)?),
+            key_quoted: true,
+            value: annotation_value(cx, v)?,
+        }),
+        [v] => Ok(AnnotationArg {
+            key: None,
+            key_quoted: false,
+            value: annotation_value(cx, v)?,
+        }),
+        _ => malformed("annotation argument"),
+    }
+}
+
+fn annotation_value(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationValue> {
+    let e = els(n);
+    let Some(first) = e.first() else {
+        return malformed("empty annotation value");
+    };
+    match first.kind.as_str() {
+        "Lower" => Ok(AnnotationValue::Ident(cx.text(first)?.to_owned())),
+        "Upper" => Ok(match cx.text(first)? {
+            "True" => AnnotationValue::Bool(true),
+            "False" => AnnotationValue::Bool(false),
+            other => AnnotationValue::Ident(other.to_owned()),
+        }),
+        "Num" => number_annotation(cx, first, false),
+        "Minus" => number_annotation(
+            cx,
+            e.get(1).copied().map_or_else(|| malformed("number after `-`"), Ok)?,
+            true,
+        ),
+        "StrLit" => Ok(AnnotationValue::String(string_value(cx, first)?)),
+        "CharLit" => Ok(AnnotationValue::Char(char_value(cx, first)?)),
+        "SymQ" | "SymId" => Ok(AnnotationValue::Symbol(symbol_value(cx, first)?)),
+        "Unit" => Ok(AnnotationValue::Unit),
+        "LBracket" => Ok(AnnotationValue::List(
+            e.iter()
+                .filter(|c| kind_is(c, "AnnValue"))
+                .map(|c| annotation_value(cx, c))
+                .collect::<R<_>>()?,
+        )),
+        "LParen" => {
+            let vals: Vec<AnnotationValue> = e
+                .iter()
+                .filter(|c| kind_is(c, "AnnValue"))
+                .map(|c| annotation_value(cx, c))
+                .collect::<R<_>>()?;
+            let has_comma = e.iter().any(|c| tok(c, "Comma"));
+            match (vals.len(), has_comma) {
+                (0, _) => Ok(AnnotationValue::Unit),
+                (1, false) => Ok(vals.into_iter().next().unwrap_or(AnnotationValue::Unit)),
+                _ => Ok(AnnotationValue::Tuple(vals)),
+            }
+        }
+        other => malformed(format!("annotation value `{other}`")),
+    }
+}
+
+fn number_annotation(cx: &mut Cx<'_>, n: &CstNode, negative: bool) -> R<AnnotationValue> {
+    let raw = tok_text(cx, n, "Num")?;
+    let span = cx.range(n)?;
+    let sign = if negative { "-" } else { "" };
+    if is_rat_lexeme(&raw) {
+        match BigRat::from_literal(&raw) {
+            Ok(r) => Ok(AnnotationValue::Rat(if negative { r.negate() } else { r })),
+            Err(e) => {
+                cx.err("E01009", span, format!("invalid rational `{sign}{raw}`: {e}"));
+                malformed_silent()
+            }
+        }
+    } else {
+        match BigInt::from_decimal(&raw) {
+            Ok(i) => Ok(AnnotationValue::Int(if negative { i.negate() } else { i })),
+            Err(e) => {
+                cx.err("E01009", span, format!("invalid integer `{sign}{raw}`: {e}"));
+                malformed_silent()
+            }
+        }
+    }
+}
+
+/// A value the hand-written parser rejects after reporting it; the caller drops the item.
+fn malformed_silent<T>() -> R<T> {
+    Err(Malformed(String::new()))
+}
+
+fn visibility(cx: &mut Cx<'_>, n: &CstNode) -> R<VisibilitySpec> {
+    let e = els(n);
+    let Some(scope) = e.iter().find(|c| kind_is(c, "VisScope")) else {
+        return Ok(VisibilitySpec::Pub);
+    };
+    let s = els(scope);
+    match s.first().map(|c| c.kind.as_str()) {
+        Some("CtxPackage") => Ok(VisibilitySpec::PubPackage),
+        Some("CtxSuper") => Ok(VisibilitySpec::PubSuper),
+        Some("KwIn") => Ok(VisibilitySpec::PubIn(
+            s.iter()
+                .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                .map(|c| seg_text(cx, c))
+                .collect::<R<_>>()?,
+        )),
+        _ => malformed("visibility scope"),
+    }
+}
+
+// --- declarations
+
+fn import_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+    vis: VisibilitySpec,
+) -> R<Decl> {
+    let e = els(n);
+    let mut items = ImportItems::Module;
+    let mut empty = false;
+    let mut target = None;
+    for c in e.iter().skip(1) {
+        match base_kind(&c.kind) {
+            "StrLit" => target = Some(ImportTarget::RelativePath(string_value(cx, c)?)),
+            "ImportPath" => {
+                let p = els(c);
+                let segs = p
+                    .iter()
+                    .filter(|t| tok(t, "Lower") || tok(t, "Upper"))
+                    .map(|t| seg_text(cx, t))
+                    .collect::<R<_>>()?;
+                if let Some(it) = p.iter().find(|t| kind_is(t, "ImportItems")) {
+                    let ie = els(it);
+                    items = if ie.first().is_some_and(|t| tok(t, "Star")) {
+                        ImportItems::All
+                    } else {
+                        ImportItems::Named(
+                            ie.iter()
+                                .filter(|t| tok(t, "Lower") || tok(t, "Upper"))
+                                .map(|t| seg_text(cx, t))
+                                .collect::<R<_>>()?,
+                        )
+                    };
+                }
+                target = Some(ImportTarget::ModulePath(segs));
+            }
+            "ImportEmpty" => {
+                empty = true;
+                items = ImportItems::Empty;
+            }
+            other => return malformed(format!("unexpected `{other}` in import")),
+        }
+    }
+    let Some(target) = target else {
+        return malformed("import without a target");
+    };
+    Ok(Decl::Import {
+        annotations,
+        vis,
+        target,
+        items,
+        empty,
+    })
+}
+
+fn type_params(cx: &mut Cx<'_>, n: Option<&CstNode>) -> R<Vec<TypeParam>> {
+    let Some(n) = n else {
+        return Ok(Vec::new());
+    };
+    els(n)
+        .into_iter()
+        .map(|p| {
+            let e = els(p);
+            match e.as_slice() {
+                [name] => Ok(TypeParam::unannotated(tok_text(cx, name, "Lower")?)),
+                [_, name, _, kind, _] => Ok(TypeParam {
+                    name: tok_text(cx, name, "Lower")?,
+                    kind: Some(kind_expr(cx, kind)?),
+                }),
+                _ => malformed("type parameter"),
+            }
+        })
+        .collect()
+}
+
+fn kind_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+    let e = els(n);
+    match e.as_slice() {
+        [atom] => kind_atom(cx, atom),
+        [atom, _, rest] => {
+            let lhs = kind_atom(cx, atom)?;
+            let rhs = kind_expr(cx, rest)?;
+            let span = ByteRange::new(lhs.span.start, rhs.span.end);
+            Ok(Spanned::new(KindExpr::Arrow(Box::new(lhs), Box::new(rhs)), span))
+        }
+        _ => malformed("kind"),
+    }
+}
+
+fn kind_atom(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+    let e = els(n);
+    match e.as_slice() {
+        [t] if tok(t, "Star") => Ok(Spanned::new(KindExpr::Star, cx.range(t)?)),
+        [t] if tok(t, "Upper") => Ok(Spanned::new(
+            KindExpr::Value(cx.text(t)?.to_owned()),
+            cx.range(t)?,
+        )),
+        [_, inner, _] => kind_expr(cx, inner),
+        _ => malformed("kind atom"),
+    }
+}
+
+fn find<'a>(e: &[&'a CstNode], kind: &str) -> Option<&'a CstNode> {
+    e.iter().copied().find(|c| kind_is(c, kind))
+}
+
+fn data_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+    vis: VisibilitySpec,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("data name"), Ok)?, "Upper")?;
+    let params = type_params(cx, find(&e, "TypeParams"))?;
+    let mut ctors = Vec::new();
+    if let Some(w) = find(&e, "DataWhere") {
+        for c in els(w).into_iter().filter(|c| kind_is(c, "GadtCtor")) {
+            let ce = els(c);
+            let span = cx.whole(c)?;
+            let cname = tok_text(cx, ce[0], "Upper")?;
+            let Some(ty) = ce.get(2) else {
+                return malformed("GADT constructor without a type");
+            };
+            let Some(ty) = type_expr(cx, ty)? else {
+                continue;
+            };
+            ctors.push(Spanned::new(
+                DataCtor {
+                    name: cname,
+                    kind: CtorKind::Gadt(ty),
+                },
+                span,
+            ));
+        }
+    }
+    if let Some(eq) = find(&e, "DataEq") {
+        for c in els(eq).into_iter().filter(|c| kind_is(c, "DataCtor")) {
+            match data_ctor(cx, c)? {
+                Some(ctor) => ctors.push(ctor),
+                None => return Ok(None),
+            }
+        }
+    }
+    let deriving = match find(&e, "Deriving") {
+        Some(d) => els(d)
+            .into_iter()
+            .filter(|c| kind_is(c, "DerivingClasses"))
+            .flat_map(els)
+            .filter(|c| tok(c, "Upper"))
+            .map(|c| Ok(cx.text(c)?.to_owned()))
+            .collect::<R<_>>()?,
+        None => Vec::new(),
+    };
+    Ok(Some(Decl::Data {
+        annotations,
+        vis,
+        name,
+        params,
+        ctors,
+        deriving,
+    }))
+}
+
+fn data_ctor(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<DataCtor>>> {
+    let e = els(n);
+    let span = cx.whole(n)?;
+    let name = tok_text(cx, e[0], "Upper")?;
+    let Some(body) = e.get(1) else {
+        return malformed("constructor without a body");
+    };
+    let b = els(body);
+    let kind = match b.first() {
+        Some(t) if tok(t, "ColonColon") => {
+            let Some(ty) = type_expr(cx, b.get(1).copied().map_or_else(|| malformed("GADT type"), Ok)?)? else {
+                return Ok(None);
+            };
+            CtorKind::Gadt(ty)
+        }
+        Some(t) if tok(t, "LBrace") => {
+            if b.len() == 2 {
+                cx.err(
+                    "E01011",
+                    span,
+                    format!("empty record constructor `{name} {{}}` is not allowed"),
+                );
+                CtorKind::Record(Vec::new())
+            } else {
+                let mut fields = Vec::new();
+                for f in b.iter().filter(|c| kind_is(c, "RecFieldDecl")) {
+                    let fe = els(f);
+                    let fspan = cx.whole(f)?;
+                    let (fvis, rest) = match fe.first() {
+                        Some(v) if kind_is(v, "Vis") => (visibility(cx, v)?, &fe[1..]),
+                        _ => (VisibilitySpec::Private, &fe[..]),
+                    };
+                    let [fname, _, fty] = rest else {
+                        return malformed("record field");
+                    };
+                    let Some(ty) = type_expr(cx, fty)? else {
+                        return Ok(None);
+                    };
+                    fields.push(Spanned::new(
+                        RecordField {
+                            vis: fvis,
+                            name: tok_text(cx, fname, "Lower")?,
+                            ty,
+                        },
+                        fspan,
+                    ));
+                }
+                CtorKind::Record(fields)
+            }
+        }
+        _ => {
+            let mut args = Vec::new();
+            for a in &b {
+                match type_expr(cx, a)? {
+                    Some(t) => args.push(t),
+                    None => return Ok(None),
+                }
+            }
+            CtorKind::Positional(args)
+        }
+    };
+    Ok(Some(Spanned::new(DataCtor { name, kind }, span)))
+}
+
+fn type_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+    vis: VisibilitySpec,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("type name"), Ok)?, "Upper")?;
+    let params = type_params(cx, find(&e, "TypeParams"))?;
+    let Some(body) = find(&e, "TypeAliasBody") else {
+        return malformed("type alias without a body");
+    };
+    let be = els(body);
+    let ty = match be.as_slice() {
+        [row] if kind_is(row, "EffectRow") => {
+            let span = cx.whole(row)?;
+            let effect = effect_row(cx, row)?;
+            Spanned::new(
+                TypeExpr::EffectAnnotated {
+                    effect,
+                    ty: Box::new(Spanned::new(TypeExpr::Unit, span)),
+                },
+                span,
+            )
+        }
+        [row, inner] if kind_is(row, "EffectRow") => {
+            let start = cx.first_start(row)?;
+            let effect = effect_row(cx, row)?;
+            let Some(inner) = type_expr(cx, inner)? else {
+                return Ok(None);
+            };
+            let span = ByteRange::new(start, inner.span.end);
+            Spanned::new(
+                TypeExpr::EffectAnnotated {
+                    effect,
+                    ty: Box::new(inner),
+                },
+                span,
+            )
+        }
+        [t] => match type_expr(cx, t)? {
+            Some(t) => t,
+            None => return Ok(None),
+        },
+        _ => return malformed("type alias body"),
+    };
+    Ok(Some(Decl::TypeAlias {
+        annotations,
+        vis,
+        name,
+        params,
+        ty,
+    }))
+}
+
+fn constraints(cx: &mut Cx<'_>, n: Option<&CstNode>) -> R<Option<Vec<Spanned<TypeConstraint>>>> {
+    let Some(n) = n else {
+        return Ok(Some(Vec::new()));
+    };
+    let Some(lhs) = els(n).first().copied() else {
+        return malformed("constraints");
+    };
+    match type_expr(cx, lhs)? {
+        Some(t) => to_constraints(cx, t),
+        None => Ok(None),
+    }
+}
+
+fn to_constraints(
+    cx: &mut Cx<'_>,
+    expr: Spanned<TypeExpr>,
+) -> R<Option<Vec<Spanned<TypeConstraint>>>> {
+    let items = match expr.node {
+        TypeExpr::Tuple(items) => items,
+        other => vec![Spanned::new(other, expr.span)],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let span = item.span;
+        let mut args = Vec::new();
+        let mut cur = item.node;
+        while let TypeExpr::App(f, a) = cur {
+            args.push(*a);
+            cur = f.node;
+        }
+        args.reverse();
+        if let TypeExpr::Con(class_name) = cur {
+            out.push(Spanned::new(TypeConstraint { class_name, args }, span));
+        } else {
+            cx.err(
+                "E01009",
+                span,
+                "expected type class constraint `Class arg...`",
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn class_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+    vis: VisibilitySpec,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let Some(supers) = constraints(cx, find(&e, "Constraints"))? else {
+        return Ok(None);
+    };
+    let name_tok = e
+        .iter()
+        .find(|c| tok(c, "Upper"))
+        .map_or_else(|| malformed("class name"), Ok)?;
+    let name = cx.text(name_tok)?.to_owned();
+    let params = type_params(cx, find(&e, "TypeParams"))?;
+    let mut methods = Vec::new();
+    let mut defaults = Vec::new();
+    if let Some(body) = find(&e, "ClassBody") {
+        for item in els(body) {
+            let span = cx.whole(item)?;
+            match base_kind(&item.kind) {
+                "MethodSig" => {
+                    let (mname, _, ty) = sig_parts(cx, item)?;
+                    if let Some(ty) = ty {
+                        methods.push(Spanned::new(ClassMethodSig { name: mname, ty }, span));
+                    }
+                }
+                "FunEq" => defaults.push(Spanned::new(fun_eq(cx, item)?, span)),
+                other => return malformed(format!("class item `{other}`")),
+            }
+        }
+    }
+    Ok(Some(Decl::Class {
+        annotations,
+        vis,
+        supers,
+        name,
+        params,
+        methods,
+        defaults,
+    }))
+}
+
+fn effect_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+    vis: VisibilitySpec,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("effect name"), Ok)?, "Upper")?;
+    let params = type_params(cx, find(&e, "TypeParams"))?;
+    let mut ops = Vec::new();
+    if let Some(body) = find(&e, "EffectBody") {
+        for item in els(body) {
+            let span = cx.whole(item)?;
+            let (op, _, ty) = sig_parts(cx, item)?;
+            if let Some(ty) = ty {
+                ops.push(Spanned::new(EffectOpSig { name: op, ty }, span));
+            }
+        }
+    }
+    Ok(Some(Decl::Effect {
+        annotations,
+        vis,
+        name,
+        params,
+        ops,
+    }))
+}
+
+fn instance_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let Some(constraints) = constraints(cx, find(&e, "Constraints"))? else {
+        return Ok(None);
+    };
+    let Some(name_at) = e.iter().position(|c| tok(c, "Upper")) else {
+        return malformed("instance class name");
+    };
+    let class_name = cx.text(e[name_at])?.to_owned();
+    let mut args = Vec::new();
+    for a in e[name_at + 1..]
+        .iter()
+        .take_while(|c| !is_token(c) && !kind_is(c, "InstanceBody"))
+    {
+        match type_expr(cx, a)? {
+            Some(t) => args.push(t),
+            None => return Ok(None),
+        }
+    }
+    let mut methods = Vec::new();
+    if let Some(body) = find(&e, "InstanceBody") {
+        for item in els(body) {
+            let span = cx.whole(item)?;
+            methods.push(Spanned::new(fun_eq(cx, item)?, span));
+        }
+    }
+    Ok(Some(Decl::Instance {
+        annotations,
+        constraints,
+        class_name,
+        args,
+        methods,
+    }))
+}
+
+fn default_decl(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    annotations: Vec<Annotation>,
+) -> R<Option<Decl>> {
+    let e = els(n);
+    let Some(body) = find(&e, "DefaultTypes") else {
+        return malformed("default without types");
+    };
+    let mut types = Vec::new();
+    for t in els(body).into_iter().filter(|c| !is_token(c)) {
+        match type_expr(cx, t)? {
+            Some(t) => types.push(t),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(Decl::Default { annotations, types }))
+}
+
+/// The parts of `lazy? name :: type`: the name, whether it is lazy, and the type.
+fn sig_parts(cx: &mut Cx<'_>, n: &CstNode) -> R<(String, bool, Option<Spanned<TypeExpr>>)> {
+    let e = els(n);
+    let is_lazy = e.first().is_some_and(|c| tok(c, "KwLazy"));
+    let rest = if is_lazy { &e[1..] } else { &e[..] };
+    match rest {
+        [name, _, ty] => Ok((tok_text(cx, name, "Lower")?, is_lazy, type_expr(cx, ty)?)),
+        [name, _] => Ok((tok_text(cx, name, "Lower")?, is_lazy, None)),
+        _ => malformed("signature"),
+    }
+}
+
+fn fun_eq(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
+    let e = els(n);
+    let is_lazy = e.first().is_some_and(|c| tok(c, "KwLazy"));
+    let rest = if is_lazy { &e[1..] } else { &e[..] };
+    let Some((name_tok, rest)) = rest.split_first() else {
+        return malformed("equation without a name");
+    };
+    let name = tok_text(cx, name_tok, "Lower")?;
+    let mut params = Vec::new();
+    let mut body = None;
+    let mut where_clauses = Vec::new();
+    for c in rest {
+        match base_kind(&c.kind) {
+            "Params" => {
+                for p in els(c) {
+                    params.push(pattern(cx, p)?);
+                }
+            }
+            "EqBody" => body = Some(eq_body(cx, c, "Eq")?),
+            "WhereClause" => where_clauses.push(where_clause(cx, c)?),
+            other => return malformed(format!("unexpected `{other}` in equation")),
+        }
+    }
+    if where_clauses.len() > 1 {
+        cx.err(
+            "E01008",
+            where_clauses[1].span,
+            "multiple `where` clauses on a single equation are not allowed",
+        );
+    }
+    let Some(body) = body else {
+        return malformed("equation without a body");
+    };
+    Ok(FunEq {
+        annotations: Vec::new(),
+        name,
+        is_lazy,
+        params,
+        body,
+        where_clauses,
+    })
+}
+
+/// The body `= expr` or the guards of an equation or a case branch; `sep` is the token
+/// between a guard and its expression.
+fn eq_body(cx: &mut Cx<'_>, n: &CstNode, sep: &str) -> R<EqBody> {
+    let e = els(n);
+    match e.as_slice() {
+        [t, x] if tok(t, sep) => Ok(EqBody::Simple(expr(cx, x)?)),
+        guards => Ok(EqBody::Guarded(
+            guards
+                .iter()
+                .map(|g| guard_branch(cx, g))
+                .collect::<R<_>>()?,
+        )),
+    }
+}
+
+fn guard_branch(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<GuardBranch>> {
+    let e = els(n);
+    let span = cx.whole(n)?;
+    let [_, cond, _, body] = e.as_slice() else {
+        return malformed("guard");
+    };
+    let ce = els(cond);
+    let cond = match ce.as_slice() {
+        [t] if tok(t, "KwOtherwise") => Spanned::new(GuardCond::Otherwise, cx.range(t)?),
+        [x] => {
+            let x = expr(cx, x)?;
+            let sp = x.span;
+            Spanned::new(GuardCond::Expr(x), sp)
+        }
+        _ => return malformed("guard condition"),
+    };
+    Ok(Spanned::new(
+        GuardBranch {
+            cond,
+            body: expr(cx, body)?,
+        },
+        span,
+    ))
+}
+
+fn where_clause(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Vec<Spanned<WhereItem>>>> {
+    let span = cx.whole(n)?;
+    let e = els(n);
+    let Some(body) = find(&e, "WhereBody") else {
+        return malformed("where clause without a body");
+    };
+    let mut items = Vec::new();
+    for item in els(body) {
+        let ispan = cx.whole(item)?;
+        match base_kind(&item.kind) {
+            "WhereSig" => {
+                let (name, is_lazy, ty) = sig_parts(cx, item)?;
+                if let Some(ty) = ty {
+                    items.push(Spanned::new(WhereItem::Sig { name, is_lazy, ty }, ispan));
+                }
+            }
+            "FunEq" => {
+                let eq = fun_eq(cx, item)?;
+                for wc in &eq.where_clauses {
+                    cx.err(
+                        "E01008",
+                        wc.span,
+                        "nested `where` inside a `where` binding is not allowed",
+                    );
+                }
+                items.push(Spanned::new(WhereItem::Eq(eq), ispan));
+            }
+            other => return malformed(format!("where item `{other}`")),
+        }
+    }
+    Ok(Spanned::new(items, span))
+}
+
+// --- types
+
+/// Converts a type node. `None` is a type the hand-written parser drops without a diagnostic.
+fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    let e = els(n);
+    let k = base_kind(&n.kind);
+    let t = match k {
+        "TypeHole" => return Ok(None),
+        "EffType" => {
+            let [row, inner] = e.as_slice() else {
+                return malformed("effect-annotated type");
+            };
+            let start = cx.first_start(row)?;
+            let effect = effect_row(cx, row)?;
+            let Some(inner) = type_expr(cx, inner)? else {
+                return Ok(None);
+            };
+            let span = ByteRange::new(start, inner.span.end);
+            Spanned::new(
+                TypeExpr::EffectAnnotated {
+                    effect,
+                    ty: Box::new(inner),
+                },
+                span,
+            )
+        }
+        "DepFun" => {
+            let start = cx.first_start(n)?;
+            let name = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("dependent parameter"), Ok)?, "Lower")?;
+            let Some(param) = type_expr(cx, e.get(3).copied().map_or_else(|| malformed("dependent parameter type"), Ok)?)? else {
+                return Ok(None);
+            };
+            let (effect, ret) = match &e[6..] {
+                [row, ret] => (Some(effect_row(cx, row)?), *ret),
+                [ret] => (None, *ret),
+                _ => return malformed("dependent function type"),
+            };
+            let Some(ret) = type_expr(cx, ret)? else {
+                return Ok(None);
+            };
+            let span = ByteRange::new(start, ret.span.end);
+            Spanned::new(
+                TypeExpr::DepFun {
+                    param_name: name,
+                    param: Box::new(param),
+                    effect,
+                    ret: Box::new(ret),
+                },
+                span,
+            )
+        }
+        "FunType" => match e.as_slice() {
+            [lhs] => return type_expr(cx, lhs),
+            [lhs, op, rest @ ..] => {
+                let Some(lhs) = type_expr(cx, lhs)? else {
+                    return Ok(None);
+                };
+                if tok(op, "FatArrow") {
+                    let [rhs] = rest else {
+                        return malformed("constrained type");
+                    };
+                    let Some(constraints) = to_constraints(cx, lhs)? else {
+                        return Ok(None);
+                    };
+                    let Some(rhs) = type_expr(cx, rhs)? else {
+                        return Ok(None);
+                    };
+                    let start = constraints.first().map_or(rhs.span.start, |c| c.span.start);
+                    let span = ByteRange::new(start, rhs.span.end);
+                    Spanned::new(
+                        TypeExpr::Constrained {
+                            constraints,
+                            ty: Box::new(rhs),
+                        },
+                        span,
+                    )
+                } else {
+                    let (effect, rhs) = match rest {
+                        [row, rhs] => (Some(effect_row(cx, row)?), *rhs),
+                        [rhs] => (None, *rhs),
+                        _ => return malformed("function type"),
+                    };
+                    let Some(rhs) = type_expr(cx, rhs)? else {
+                        return Ok(None);
+                    };
+                    let span = ByteRange::new(lhs.span.start, rhs.span.end);
+                    Spanned::new(
+                        TypeExpr::Fun {
+                            param: Box::new(lhs),
+                            effect,
+                            ret: Box::new(rhs),
+                        },
+                        span,
+                    )
+                }
+            }
+            [] => return malformed("empty function type"),
+        },
+        "TBin" | "TMul" => {
+            let Some((first, rest)) = e.split_first() else {
+                return malformed("type operator");
+            };
+            let Some(mut acc) = type_expr(cx, first)? else {
+                return Ok(None);
+            };
+            for pair in rest.chunks(2) {
+                let [op, rhs] = pair else {
+                    return malformed("type operator operand");
+                };
+                let op = match op.kind.as_str() {
+                    "Plus" => TypeArithOp::Add,
+                    "Minus" => TypeArithOp::Sub,
+                    "Star" => TypeArithOp::Mul,
+                    other => return malformed(format!("type operator `{other}`")),
+                };
+                let Some(rhs) = type_expr(cx, rhs)? else {
+                    return Ok(None);
+                };
+                let span = ByteRange::new(acc.span.start, rhs.span.end);
+                acc = Spanned::new(
+                    TypeExpr::Arith {
+                        op,
+                        lhs: Box::new(acc),
+                        rhs: Box::new(rhs),
+                    },
+                    span,
+                );
+            }
+            acc
+        }
+        "TApp" => match e.as_slice() {
+            [m, inner] if tok(m, "Minus") => {
+                let start = cx.range(m)?.start;
+                let Some(inner) = type_expr(cx, inner)? else {
+                    return Ok(None);
+                };
+                let span = ByteRange::new(start, inner.span.end);
+                match inner.node {
+                    TypeExpr::IntLit(v) => Spanned::new(TypeExpr::IntLit(v.negate()), span),
+                    node => Spanned::new(
+                        TypeExpr::Arith {
+                            op: TypeArithOp::Sub,
+                            lhs: Box::new(Spanned::new(TypeExpr::IntLit(BigInt::zero()), span)),
+                            rhs: Box::new(Spanned::new(node, inner.span)),
+                        },
+                        span,
+                    ),
+                }
+            }
+            [l, inner] if tok(l, "KwLazy") => {
+                let start = cx.range(l)?.start;
+                let Some(inner) = type_expr(cx, inner)? else {
+                    return Ok(None);
+                };
+                let span = ByteRange::new(start, inner.span.end);
+                Spanned::new(TypeExpr::Lazy(Box::new(inner)), span)
+            }
+            [first, rest @ ..] => {
+                let Some(mut acc) = type_expr(cx, first)? else {
+                    return Ok(None);
+                };
+                for a in rest {
+                    let Some(arg) = type_expr(cx, a)? else {
+                        return Ok(None);
+                    };
+                    let span = ByteRange::new(acc.span.start, arg.span.end);
+                    acc = Spanned::new(TypeExpr::App(Box::new(acc), Box::new(arg)), span);
+                }
+                acc
+            }
+            [] => return malformed("empty type application"),
+        },
+        "TParen" => {
+            let items: Vec<&CstNode> = e.iter().copied().filter(|c| !is_token(c)).collect();
+            let mut tys = Vec::with_capacity(items.len());
+            for i in items {
+                match type_expr(cx, i)? {
+                    Some(t) => tys.push(t),
+                    None => return Ok(None),
+                }
+            }
+            if e.iter().any(|c| tok(c, "Comma")) {
+                Spanned::new(TypeExpr::Tuple(tys), cx.whole(n)?)
+            } else {
+                match tys.into_iter().next() {
+                    Some(t) => t,
+                    None => return malformed("empty parenthesized type"),
+                }
+            }
+        }
+        "Refinement" => {
+            let span = cx.whole(n)?;
+            let [_, var, _, base, _, pred, _] = e.as_slice() else {
+                return malformed("refinement type");
+            };
+            let Some(base) = type_expr(cx, base)? else {
+                return Ok(None);
+            };
+            Spanned::new(
+                TypeExpr::Refined {
+                    var: tok_text(cx, var, "Lower")?,
+                    base: Box::new(base),
+                    pred: Box::new(expr(cx, pred)?),
+                },
+                span,
+            )
+        }
+        "TUnit" => Spanned::new(TypeExpr::Unit, cx.whole(n)?),
+        "TNum" => {
+            let t = first_el(n)?;
+            let raw = tok_text(cx, t, "Num")?;
+            match BigInt::from_decimal(&raw) {
+                Ok(v) => Spanned::new(TypeExpr::IntLit(v), cx.range(t)?),
+                Err(_) => return Ok(None),
+            }
+        }
+        "TUpper" | "TLower" => {
+            let span = cx.whole(n)?;
+            let segs: Vec<String> = e
+                .iter()
+                .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                .map(|c| seg_text(cx, c))
+                .collect::<R<_>>()?;
+            match (segs.as_slice(), k) {
+                ([one], "TUpper") if one == "Unit" => Spanned::new(TypeExpr::Unit, span),
+                ([one], "TUpper") => Spanned::new(TypeExpr::Con(one.clone()), span),
+                ([one], _) => Spanned::new(TypeExpr::Var(one.clone()), span),
+                _ => Spanned::new(TypeExpr::QualifiedCon(segs), span),
+            }
+        }
+        other => return malformed(format!("unknown type `{other}`")),
+    };
+    Ok(Some(t))
+}
+
+fn effect_row(cx: &mut Cx<'_>, n: &CstNode) -> R<EffectRowExpr> {
+    let mut row = EffectRowExpr::default();
+    for c in els(n) {
+        match base_kind(&c.kind) {
+            "RowItem" => {
+                let Some(item) = els(c).into_iter().next() else {
+                    return malformed("empty row item");
+                };
+                match base_kind(&item.kind) {
+                    "RowEffect" => {
+                        let Some(t) = els(item).into_iter().next() else {
+                            return malformed("empty row effect");
+                        };
+                        if let Some(t) = type_expr(cx, t)? {
+                            row.effects.push(t);
+                        }
+                    }
+                    "RowVar" => {
+                        let t = first_el(item)?;
+                        row.bare_vars
+                            .push(Spanned::new(tok_text(cx, t, "Lower")?, cx.range(t)?));
+                    }
+                    other => return malformed(format!("row item `{other}`")),
+                }
+            }
+            "RowTail" => {
+                let t = els(c)
+                    .into_iter()
+                    .find(|t| tok(t, "Lower"))
+                    .map_or_else(|| malformed("row tail"), Ok)?;
+                row.tail = Some(Spanned::new(cx.text(t)?.to_owned(), cx.range(t)?));
+            }
+            "RowOpen" | "RowClose" => {}
+            other => return malformed(format!("unexpected `{other}` in effect row")),
+        }
+    }
+    Ok(row)
+}
+
+// --- patterns
+
+fn pattern(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
+    let e = els(n);
+    let span = cx.whole(n)?;
+    let p = match base_kind(&n.kind) {
+        "Pat" => match e.as_slice() {
+            [p] => return pattern(cx, p),
+            [h, _, t] => {
+                let h = pattern(cx, h)?;
+                let t = pattern(cx, t)?;
+                let span = ByteRange::new(h.span.start, t.span.end);
+                return Ok(Spanned::new(Pattern::Cons(Box::new(h), Box::new(t)), span));
+            }
+            _ => return malformed("pattern"),
+        },
+        "PatApp" | "PLazy" => match e.as_slice() {
+            [p] => return pattern(cx, p),
+            [l, p] if tok(l, "KwLazy") => {
+                let start = cx.range(l)?.start;
+                let p = pattern(cx, p)?;
+                let span = ByteRange::new(start, p.span.end);
+                return Ok(Spanned::new(Pattern::Lazy(Box::new(p)), span));
+            }
+            _ => return malformed("pattern application"),
+        },
+        "PatCon" | "PUpper" => {
+            let name = tok_text(cx, e[0], "Upper")?;
+            if let Some(r) = e.get(1).filter(|c| kind_is(c, "RecordPat")) {
+                return record_pattern(cx, name, span, r);
+            }
+            let args = e[1..]
+                .iter()
+                .map(|a| pattern(cx, a))
+                .collect::<R<Vec<_>>>()?;
+            match (name.as_str(), args.is_empty()) {
+                ("True", true) => Pattern::Bool(true),
+                ("False", true) => Pattern::Bool(false),
+                _ => Pattern::Con { name, args },
+            }
+        }
+        "PWild" => Pattern::Wildcard,
+        "PVar" => Pattern::Var(tok_text(cx, first_el(n)?, "Lower")?),
+        "PLit" => {
+            let t = first_el(n)?;
+            match t.kind.as_str() {
+                "Unit" => Pattern::Unit,
+                "Num" => {
+                    let raw = cx.text(t)?.to_owned();
+                    if is_rat_lexeme(&raw) {
+                        Pattern::Rat(rat(&raw)?)
+                    } else {
+                        Pattern::Nat(nat(&raw)?)
+                    }
+                }
+                "CharLit" => Pattern::Char(char_value(cx, t)?),
+                "StrLit" => Pattern::String(string_value(cx, t)?),
+                "SymQ" | "SymId" => Pattern::Symbol(symbol_value(cx, t)?),
+                other => return malformed(format!("pattern literal `{other}`")),
+            }
+        }
+        "PNeg" => {
+            let raw = tok_text(cx, e.get(1).copied().map_or_else(|| malformed("negative pattern"), Ok)?, "Num")?;
+            if is_rat_lexeme(&raw) {
+                Pattern::NegRat(rat(&raw)?)
+            } else {
+                Pattern::NegNat(nat(&raw)?)
+            }
+        }
+        "PList" => Pattern::List(
+            e.iter()
+                .filter(|c| !is_token(c))
+                .map(|c| pattern(cx, c))
+                .collect::<R<_>>()?,
+        ),
+        "PParen" => {
+            let items = e
+                .iter()
+                .filter(|c| !is_token(c))
+                .map(|c| pattern(cx, c))
+                .collect::<R<Vec<_>>>()?;
+            if e.iter().any(|c| tok(c, "Comma")) {
+                Pattern::Tuple(items)
+            } else {
+                return items
+                    .into_iter()
+                    .next()
+                    .map_or_else(|| malformed("empty parenthesized pattern"), Ok);
+            }
+        }
+        other => return malformed(format!("unknown pattern `{other}`")),
+    };
+    Ok(Spanned::new(p, span))
+}
+
+fn record_pattern(
+    cx: &mut Cx<'_>,
+    name: String,
+    span: ByteRange,
+    r: &CstNode,
+) -> R<Spanned<Pattern>> {
+    let re = els(r);
+    if re.len() == 2 {
+        cx.err(
+            "E01011",
+            span,
+            format!("empty record pattern `{name} {{}}` is not allowed"),
+        );
+        return Ok(Spanned::new(
+            Pattern::Record {
+                name,
+                fields: Vec::new(),
+            },
+            span,
+        ));
+    }
+    let mut fields = Vec::new();
+    for f in re.iter().filter(|c| kind_is(c, "RecordPatField")) {
+        let fe = els(f);
+        let fname = tok_text(cx, fe[0], "Lower")?;
+        let pat = match fe.get(2) {
+            Some(p) => pattern(cx, p)?,
+            None => Spanned::new(Pattern::Var(fname.clone()), cx.range(fe[0])?),
+        };
+        fields.push((fname, pat));
+    }
+    Ok(Spanned::new(Pattern::Record { name, fields }, span))
+}
+
+// --- expressions
+
+fn bin_op(kind: &str) -> Option<BinOp> {
+    Some(match kind {
+        "OrOr" => BinOp::Or,
+        "AndAnd" => BinOp::And,
+        "EqEq" => BinOp::Eq,
+        "Neq" => BinOp::Ne,
+        "Lt" => BinOp::Lt,
+        "Le" => BinOp::Le,
+        "Gt" => BinOp::Gt,
+        "Ge" => BinOp::Ge,
+        "Concat" => BinOp::Concat,
+        "Colon" => BinOp::Cons,
+        "Plus" => BinOp::Add,
+        "Minus" => BinOp::Sub,
+        "Star" => BinOp::Mul,
+        "Slash" => BinOp::Div,
+        "Percent" => BinOp::Mod,
+        "Pow" => BinOp::Pow,
+        _ => return None,
+    })
+}
+
+fn binary(op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>) -> Spanned<Expr> {
+    let span = ByteRange::new(lhs.span.start, rhs.span.end);
+    Spanned::new(
+        Expr::BinOp {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        span,
+    )
+}
+
+fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
+    let e = els(n);
+    let k = base_kind(&n.kind);
+    match k {
+        "Expr" => match e.as_slice() {
+            [x] => expr(cx, x),
+            [c, _, t, _, f] => {
+                let c = expr(cx, c)?;
+                let t = expr(cx, t)?;
+                let f = expr(cx, f)?;
+                let span = ByteRange::new(c.span.start, f.span.end);
+                Ok(Spanned::new(
+                    Expr::Ternary {
+                        cond: Box::new(c),
+                        then_br: Box::new(t),
+                        else_br: Box::new(f),
+                    },
+                    span,
+                ))
+            }
+            _ => malformed("conditional expression"),
+        },
+        "OrC" | "AndC" | "CmpC" | "CatC" | "OrT" | "AndT" | "CmpT" | "CatT" | "Add" | "Mul" => {
+            let Some((first, rest)) = e.split_first() else {
+                return malformed("operator expression");
+            };
+            let mut acc = expr(cx, first)?;
+            for pair in rest.chunks(2) {
+                let [op, rhs] = pair else {
+                    return malformed("operand");
+                };
+                let Some(op) = bin_op(&op.kind) else {
+                    return malformed(format!("operator `{}`", op.kind));
+                };
+                let rhs = expr(cx, rhs)?;
+                acc = binary(op, acc, rhs);
+            }
+            Ok(acc)
+        }
+        "Unary" => match e.as_slice() {
+            [m, x] if tok(m, "Minus") => {
+                let start = cx.range(m)?.start;
+                let x = expr(cx, x)?;
+                let span = ByteRange::new(start, x.span.end);
+                Ok(Spanned::new(Expr::Neg(Box::new(x)), span))
+            }
+            [x] => expr(cx, x),
+            [x, _, y] => {
+                let x = expr(cx, x)?;
+                let y = expr(cx, y)?;
+                Ok(binary(BinOp::Pow, x, y))
+            }
+            _ => malformed("unary expression"),
+        },
+        "App" => {
+            let Some((first, rest)) = e.split_first() else {
+                return malformed("application");
+            };
+            let mut acc = expr(cx, first)?;
+            for a in rest {
+                let arg = expr(cx, a)?;
+                let span = ByteRange::new(acc.span.start, arg.span.end);
+                acc = Spanned::new(Expr::App(Box::new(acc), Box::new(arg)), span);
+            }
+            Ok(acc)
+        }
+        "LazyE" => {
+            let [l, x] = e.as_slice() else {
+                return malformed("lazy expression");
+            };
+            let start = cx.range(l)?.start;
+            let x = expr(cx, x)?;
+            let span = ByteRange::new(start, x.span.end);
+            Ok(Spanned::new(Expr::Lazy(Box::new(x)), span))
+        }
+        "Postfix" => {
+            let Some((first, rest)) = e.split_first() else {
+                return malformed("field access");
+            };
+            let mut acc = expr(cx, first)?;
+            for s in rest {
+                let se = els(s);
+                let field_tok = se.get(1).copied().map_or_else(|| malformed("field"), Ok)?;
+                let field = tok_text(cx, field_tok, "Lower")?;
+                let span = ByteRange::new(acc.span.start, cx.range(field_tok)?.end);
+                acc = Spanned::new(
+                    Expr::FieldAccess {
+                        target: Box::new(acc),
+                        field,
+                    },
+                    span,
+                );
+            }
+            Ok(acc)
+        }
+        "Paren" => {
+            let items = e
+                .iter()
+                .filter(|c| !is_token(c))
+                .map(|c| expr(cx, c))
+                .collect::<R<Vec<_>>>()?;
+            if e.iter().any(|c| tok(c, "Comma")) {
+                Ok(Spanned::new(Expr::Tuple(items), cx.whole(n)?))
+            } else {
+                items
+                    .into_iter()
+                    .next()
+                    .map_or_else(|| malformed("empty parentheses"), Ok)
+            }
+        }
+        "ListE" => Ok(Spanned::new(
+            Expr::List(
+                e.iter()
+                    .filter(|c| !is_token(c))
+                    .map(|c| expr(cx, c))
+                    .collect::<R<_>>()?,
+            ),
+            cx.whole(n)?,
+        )),
+        "RecordE" => {
+            let span = cx.whole(n)?;
+            let name = tok_text(cx, e[0], "Upper")?;
+            let fields_nodes: Vec<&CstNode> =
+                e.iter().copied().filter(|c| kind_is(c, "RecordField")).collect();
+            if fields_nodes.is_empty() {
+                cx.err(
+                    "E01011",
+                    span,
+                    format!("empty record construction `{name} {{}}` is not allowed"),
+                );
+            }
+            let mut fields = Vec::new();
+            for f in fields_nodes {
+                let fe = els(f);
+                let [fname, _, v] = fe.as_slice() else {
+                    return malformed("record field");
+                };
+                fields.push((tok_text(cx, fname, "Lower")?, expr(cx, v)?));
+            }
+            Ok(Spanned::new(Expr::Record { name, fields }, span))
+        }
+        "QualE" => Ok(Spanned::new(
+            Expr::Qualified(
+                e.iter()
+                    .filter(|c| tok(c, "Lower") || tok(c, "Upper"))
+                    .map(|c| seg_text(cx, c))
+                    .collect::<R<_>>()?,
+            ),
+            cx.whole(n)?,
+        )),
+        "ConE" => Ok(Spanned::new(
+            Expr::Con(tok_text(cx, first_el(n)?, "Upper")?),
+            cx.whole(n)?,
+        )),
+        "VarE" => Ok(Spanned::new(
+            Expr::Var(tok_text(cx, first_el(n)?, "Lower")?),
+            cx.whole(n)?,
+        )),
+        "ResumeE" => Ok(Spanned::new(Expr::Resume, cx.whole(n)?)),
+        "LitE" => {
+            let t = first_el(n)?;
+            let span = cx.range(t)?;
+            let node = match t.kind.as_str() {
+                "Unit" => Expr::Unit,
+                "Num" => {
+                    let raw = cx.text(t)?.to_owned();
+                    if is_rat_lexeme(&raw) {
+                        Expr::Rat(rat(&raw)?)
+                    } else {
+                        Expr::Nat(nat(&raw)?)
+                    }
+                }
+                "CharLit" => Expr::Char(char_value(cx, t)?),
+                "StrLit" => Expr::String(string_value(cx, t)?),
+                "SymQ" | "SymId" => Expr::Symbol(symbol_value(cx, t)?),
+                other => return malformed(format!("literal `{other}`")),
+            };
+            Ok(Spanned::new(node, span))
+        }
+        "Case" => {
+            let span = cx.whole(n)?;
+            let scrutinee = expr(cx, e.get(1).copied().map_or_else(|| malformed("case scrutinee"), Ok)?)?;
+            let Some(body) = find(&e, "CaseBody") else {
+                return malformed("case without branches");
+            };
+            let mut branches = Vec::new();
+            for b in els(body) {
+                branches.push(case_branch(cx, b)?);
+            }
+            Ok(Spanned::new(
+                Expr::Case {
+                    scrutinee: Box::new(scrutinee),
+                    branches,
+                },
+                span,
+            ))
+        }
+        "Perform" => {
+            let span = cx.whole(n)?;
+            let (effect, op, args_from) = match e.as_slice() {
+                [_, eff, d, op, ..] if tok(eff, "Upper") && tok(d, "Dot") => {
+                    (Some(cx.text(eff)?.to_owned()), tok_text(cx, op, "Lower")?, 4)
+                }
+                [_, op, ..] => (None, tok_text(cx, op, "Lower")?, 2),
+                _ => return malformed("perform"),
+            };
+            let args = e[args_from..]
+                .iter()
+                .map(|a| expr(cx, a))
+                .collect::<R<_>>()?;
+            Ok(Spanned::new(Expr::Perform { effect, op, args }, span))
+        }
+        "Handle" => {
+            let span = cx.whole(n)?;
+            let body = expr(cx, e.get(1).copied().map_or_else(|| malformed("handled expression"), Ok)?)?;
+            let Some(hb) = find(&e, "HandleBody") else {
+                return malformed("handle without clauses");
+            };
+            let mut return_clauses = Vec::new();
+            let mut op_clauses = Vec::new();
+            for c in els(hb) {
+                let cspan = cx.whole(c)?;
+                let ce = els(c);
+                match base_kind(&c.kind) {
+                    "ReturnClause" => {
+                        let [_, pat, _, body] = ce.as_slice() else {
+                            return malformed("return clause");
+                        };
+                        return_clauses.push(Spanned::new(
+                            HandleReturnClause {
+                                pat: pattern(cx, pat)?,
+                                body: expr(cx, body)?,
+                            },
+                            cspan,
+                        ));
+                    }
+                    "OpClause" => {
+                        let (effect, op, rest) = match ce.as_slice() {
+                            [eff, d, op, rest @ ..] if tok(eff, "Upper") && tok(d, "Dot") => {
+                                (Some(cx.text(eff)?.to_owned()), tok_text(cx, op, "Lower")?, rest)
+                            }
+                            [op, rest @ ..] => (None, tok_text(cx, op, "Lower")?, rest),
+                            [] => return malformed("operation clause"),
+                        };
+                        let Some((body, params_and_arrow)) = rest.split_last() else {
+                            return malformed("operation clause body");
+                        };
+                        let params = params_and_arrow
+                            .iter()
+                            .filter(|p| !is_token(p))
+                            .map(|p| pattern(cx, p))
+                            .collect::<R<_>>()?;
+                        op_clauses.push(Spanned::new(
+                            HandleOpClause {
+                                effect,
+                                op,
+                                params,
+                                body: expr(cx, body)?,
+                            },
+                            cspan,
+                        ));
+                    }
+                    other => return malformed(format!("handler clause `{other}`")),
+                }
+            }
+            Ok(Spanned::new(
+                Expr::Handle {
+                    body: Box::new(body),
+                    return_clauses,
+                    op_clauses,
+                },
+                span,
+            ))
+        }
+        "Assume" => {
+            let [a, c, _, b] = e.as_slice() else {
+                return malformed("assume");
+            };
+            let start = cx.range(a)?.start;
+            let c = expr(cx, c)?;
+            let b = expr(cx, b)?;
+            let span = ByteRange::new(start, b.span.end);
+            Ok(Spanned::new(
+                Expr::Assume {
+                    cond: Box::new(c),
+                    body: Box::new(b),
+                },
+                span,
+            ))
+        }
+        other => malformed(format!("unknown expression `{other}`")),
+    }
+}
+
+fn case_branch(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<CaseBranch>> {
+    let span = cx.whole(n)?;
+    let e = els(n);
+    let Some((pat, rest)) = e.split_first() else {
+        return malformed("case branch");
+    };
+    let pat = pattern(cx, pat)?;
+    let mut guards = Vec::new();
+    let mut body = None;
+    for c in rest {
+        match base_kind(&c.kind) {
+            "CaseArrow" => body = Some(eq_body(cx, c, "Arrow")?),
+            "CaseGuard" => guards.push(guard_branch(cx, c)?),
+            "WhereClause" => {
+                let wspan = cx.whole(c)?;
+                let _ = where_clause(cx, c)?;
+                cx.err(
+                    "E01008",
+                    wspan,
+                    "`where` clause is not allowed inside a `case` branch",
+                );
+            }
+            other => return malformed(format!("unexpected `{other}` in case branch")),
+        }
+    }
+    let body = match body {
+        Some(b) => b,
+        None if !guards.is_empty() => EqBody::Guarded(guards),
+        None => return malformed("case branch without a body"),
+    };
+    Ok(Spanned::new(CaseBranch { pat, body }, span))
+}
+
+// --- literals
+
+fn is_rat_lexeme(raw: &str) -> bool {
+    raw.contains('.') || raw.contains('e') || raw.contains('E')
+}
+
+fn nat(raw: &str) -> R<BigNat> {
+    BigNat::from_decimal(raw).map_or_else(|_| malformed(format!("natural `{raw}`")), Ok)
+}
+
+fn rat(raw: &str) -> R<BigRat> {
+    BigRat::from_literal(raw).map_or_else(|_| malformed(format!("rational `{raw}`")), Ok)
+}
+
+fn string_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {
+    let start = cx.range(t)?.start;
+    lex::quoted(cx, start).map_or_else(|| malformed("string literal"), Ok)
+}
+
+fn char_value(cx: &mut Cx<'_>, t: &CstNode) -> R<char> {
+    let start = cx.range(t)?.start;
+    lex::char_lit(cx, start).map_or_else(|| malformed("character literal"), Ok)
+}
+
+fn symbol_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {
+    let r = cx.range(t)?;
+    if t.kind == "SymQ" {
+        lex::quoted(cx, r.start + 1).map_or_else(|| malformed("symbol literal"), Ok)
+    } else {
+        Ok(cx.source[r.start + 1..r.end].to_owned())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod record {
+    //! Records of the hand-written parser and the corpus they cover (Emet ADR 0063, first stage).
+
+    use std::path::{Path, PathBuf};
+
+    use crate::diagnostic::DiagnosticBag;
+
+    pub(crate) const FIXTURE_DIR: &str = "tests/fixtures/adr0063";
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "emet") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// One source of the comparison corpus: a display name and the text.
+    pub(crate) struct Entry {
+        pub(crate) name: String,
+        pub(crate) source: String,
+    }
+
+    /// The corpus: the empty source, the standard library, `tests/**/*.emet` and the
+    /// sources collected with `EMET_RECORD_PARSE_DIR`, deduplicated by content.
+    pub(crate) fn corpus() -> Vec<Entry> {
+        let root = root();
+        let mut files = Vec::new();
+        walk(&root.join("stdlib"), &mut files);
+        let mut test_files = Vec::new();
+        walk(&root.join("tests"), &mut test_files);
+        files.extend(test_files);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = vec![Entry {
+            name: "<empty>".to_owned(),
+            source: String::new(),
+        }];
+        seen.insert(super::source_hash(""));
+        for f in files {
+            let Ok(source) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            if seen.insert(super::source_hash(&source)) {
+                let name = f
+                    .strip_prefix(&root)
+                    .map_or_else(|_| f.display().to_string(), |p| p.display().to_string());
+                out.push(Entry { name, source });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn record_path(source: &str) -> PathBuf {
+        root()
+            .join(FIXTURE_DIR)
+            .join("records")
+            .join(format!("{:016x}.rec", super::source_hash(source)))
+    }
+
+    /// Renders the diagnostics of a bag as `CODE line:column start..end` lines.
+    pub(crate) fn render_diagnostics(bag: &DiagnosticBag) -> String {
+        bag.resolve()
+            .iter()
+            .map(|d| {
+                let s = d.span();
+                format!(
+                    "diag: {} {}:{} {}..{}\n",
+                    d.code(),
+                    s.line,
+                    s.column,
+                    s.range.start,
+                    s.range.end
+                )
+            })
+            .collect()
+    }
+
+    /// Renders the result of `format_source` as `format: ok` and the text, or the codes of the errors.
+    pub(crate) fn render_format(result: &Result<String, DiagnosticBag>) -> String {
+        match result {
+            Ok(text) => format!("format: ok\n{text}"),
+            Err(bag) => {
+                let codes: Vec<String> =
+                    bag.resolve().iter().map(|d| d.code().to_string()).collect();
+                format!("format: err {}\n", codes.join(" "))
+            }
+        }
+    }
+
+    /// A parsed record: the three parts of ADR 0063.
+    pub(crate) struct Record {
+        pub(crate) module: String,
+        pub(crate) diagnostics: String,
+        pub(crate) format: String,
+    }
+
+    pub(crate) fn render(record: &Record) -> String {
+        format!(
+            "module: {}\n{}{}",
+            record.module, record.diagnostics, record.format
+        )
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Record> {
+        let rest = text.strip_prefix("module: ")?;
+        let (module, rest) = rest.split_once('\n')?;
+        let fmt_at = rest.find("format: ")?;
+        Some(Record {
+            module: module.to_owned(),
+            diagnostics: rest[..fmt_at].to_owned(),
+            format: rest[fmt_at..].to_owned(),
+        })
+    }
+
+    /// The record of the hand-written parser for one source.
+    pub(crate) fn hand_record(source: &str) -> Record {
+        let mut bag = DiagnosticBag::new();
+        let module = crate::syntax::parse_module("input.emet", source, &mut bag);
+        Record {
+            module: format!("{module:?}"),
+            diagnostics: render_diagnostics(&bag),
+            format: render_format(&crate::fmt::format_source("input.emet", source)),
+        }
+    }
+
+    /// Writes the records of the corpus, and copies the collected sources given by
+    /// `EMET_ADR0063_SOURCES` into the fixture directory. Run once, in the first stage:
+    /// `EMET_ADR0063_WRITE_RECORDS=1 cargo test --lib adr0063_write_records -- --ignored`.
+    #[test]
+    #[ignore = "writes the fixtures of Emet ADR 0063; run by hand in the first stage"]
+    fn adr0063_write_records() {
+        if std::env::var_os("EMET_ADR0063_WRITE_RECORDS").is_none() {
+            return;
+        }
+        let fixtures = root().join(FIXTURE_DIR);
+        let sources_dir = fixtures.join("sources");
+        std::fs::create_dir_all(&sources_dir).expect("create sources dir");
+        std::fs::create_dir_all(fixtures.join("records")).expect("create records dir");
+        let known: std::collections::BTreeSet<u64> =
+            corpus().iter().map(|e| super::source_hash(&e.source)).collect();
+        if let Some(dir) = std::env::var_os("EMET_ADR0063_SOURCES") {
+            let mut collected = Vec::new();
+            walk(Path::new(&dir), &mut collected);
+            for f in collected {
+                let source = std::fs::read_to_string(&f).expect("read collected source");
+                let hash = super::source_hash(&source);
+                if !known.contains(&hash) {
+                    std::fs::write(sources_dir.join(format!("{hash:016x}.emet")), &source)
+                        .expect("write collected source");
+                }
+            }
+        }
+        for entry in corpus() {
+            let record = hand_record(&entry.source);
+            std::fs::write(record_path(&entry.source), render(&record)).expect("write record");
+        }
+    }
+}
+
+#[cfg(test)]
+mod adr0063 {
+    //! The invariants of Emet ADR 0063. The corpus tests compare the peg-hs path with the
+    //! records of the hand-written parser in `tests/fixtures/adr0063/records`.
+    //!
+    //! They need `libpeghs` (`LIBPEGHS`) or `peg-hs` (`PEG_HS`); without either they print
+    //! a note and pass, since the default entry points still use `syntax.rs` (first stage).
+
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::record::{self, Record};
+    use crate::diagnostic::{ByteRange, DiagnosticBag};
+    use crate::parser_backend::{self, Discovery, HostParser, ParserBackend};
+    use crate::peg_json::{
+        CstElementType, CstNode, PegHsConfig, PegParseOutput, PegPos, PegRange,
+    };
+
+    /// Serializes the tests that change the process-wide parser callback.
+    static GLOBAL: Mutex<()> = Mutex::new(());
+
+    fn libpeghs_path() -> Option<PathBuf> {
+        std::env::var_os("LIBPEGHS")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn peg_hs_path() -> Option<PathBuf> {
+        std::env::var_os("PEG_HS")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn lib_backend() -> Option<ParserBackend> {
+        static LOADED: OnceLock<Option<ParserBackend>> = OnceLock::new();
+        LOADED
+            .get_or_init(|| {
+                let path = libpeghs_path()?;
+                let grammar = parser_backend::load_libpeghs(Some(&path)).expect("load grammar");
+                Some(ParserBackend::LibPegHs(Arc::new(grammar)))
+            })
+            .clone()
+    }
+
+    fn cli_backend() -> Option<ParserBackend> {
+        peg_hs_path().map(|bin| {
+            ParserBackend::Cli(PegHsConfig {
+                peg_hs_path: Some(bin),
+                interpret: true,
+                ..PegHsConfig::default()
+            })
+        })
+    }
+
+    fn any_backend() -> Option<ParserBackend> {
+        lib_backend().or_else(cli_backend)
+    }
+
+    /// The record of the peg-hs path for one source, in the form of the hand-written one.
+    pub(super) fn peg_record(backend: &ParserBackend, source: &str) -> (Record, Option<PegParseOutput>) {
+        let mut bag = DiagnosticBag::new();
+        let out = match backend.parse(source) {
+            Ok(out) => out,
+            Err(errors) => {
+                return (
+                    Record {
+                        module: "None".to_owned(),
+                        diagnostics: record::render_diagnostics(&errors),
+                        format: record::render_format(&Err(errors)),
+                    },
+                    None,
+                );
+            }
+        };
+        let module = super::output_to_module("input.emet", source, &out, &mut bag)
+            .filter(|_| !bag.has_errors(false));
+        let format = peg_format(backend, source, &out);
+        (
+            Record {
+                module: format!("{module:?}"),
+                diagnostics: record::render_diagnostics(&bag),
+                format: record::render_format(&format),
+            },
+            Some(out),
+        )
+    }
+
+    /// `format_source` on the tokens of the syntax tree (Emet ADR 0063, I9).
+    fn peg_format(
+        backend: &ParserBackend,
+        source: &str,
+        out: &PegParseOutput,
+    ) -> Result<String, DiagnosticBag> {
+        let without_bom = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+        let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+        let reparsed;
+        let out = if normalized == source {
+            out
+        } else {
+            reparsed = backend.parse(&normalized)?;
+            &reparsed
+        };
+        let mut bag = DiagnosticBag::new();
+        let module = super::output_to_module("input.emet", &normalized, out, &mut bag);
+        if module.is_none() || bag.has_errors(false) {
+            return Err(bag);
+        }
+        crate::fmt::format_source_with_cst("input.emet", &normalized, &out.cst)
+    }
+
+    fn token_text(n: &CstNode, out: &mut String) {
+        if n.node_type == CstElementType::Token {
+            out.push_str(n.text.as_deref().unwrap_or(""));
+        } else {
+            n.children.iter().for_each(|c| token_text(c, out));
+        }
+    }
+
+    /// Per corpus entry: whether the module, the diagnostics, and the lossless tokens and
+    /// the format agree with the record.
+    struct Outcome {
+        name: String,
+        module: bool,
+        diagnostics: bool,
+        lossless: bool,
+        format: bool,
+    }
+
+    fn outcomes() -> Option<&'static Vec<Outcome>> {
+        static OUTCOMES: OnceLock<Option<Vec<Outcome>>> = OnceLock::new();
+        OUTCOMES
+            .get_or_init(|| {
+                let backend = any_backend()?;
+                let report = std::env::var_os("EMET_ADR0063_REPORT").map(PathBuf::from);
+                if let Some(dir) = &report {
+                    std::fs::create_dir_all(dir).expect("create report dir");
+                }
+                let corpus = record::corpus();
+                let results = corpus
+                    .iter()
+                    .map(|entry| {
+                        let text = std::fs::read_to_string(record::record_path(&entry.source))
+                            .expect("record exists for every corpus entry");
+                        let want = record::parse(&text).expect("record parses");
+                        let (got, out) = peg_record(&backend, &entry.source);
+                        let lossless = out.as_ref().is_some_and(|o| {
+                            let mut s = String::new();
+                            token_text(&o.cst, &mut s);
+                            s == entry.source
+                        });
+                        let outcome = Outcome {
+                            name: entry.name.clone(),
+                            module: got.module == want.module,
+                            diagnostics: got.diagnostics == want.diagnostics,
+                            lossless,
+                            format: got.format == want.format,
+                        };
+                        if let Some(dir) = &report
+                            && !(outcome.module && outcome.diagnostics && outcome.format && lossless)
+                        {
+                            let name = format!("{:016x}", super::source_hash(&entry.source));
+                            let _ = std::fs::write(
+                                dir.join(format!("{name}.txt")),
+                                format!(
+                                    "name: {}\nmodule={} diagnostics={} lossless={} format={}\n--- want\n{}\n--- got\n{}\n",
+                                    entry.name,
+                                    outcome.module,
+                                    outcome.diagnostics,
+                                    lossless,
+                                    outcome.format,
+                                    record::render(&want),
+                                    record::render(&got)
+                                ),
+                            );
+                        }
+                        outcome
+                    })
+                    .collect();
+                Some(results)
+            })
+            .as_ref()
+    }
+
+    fn check(what: &str, ok: impl Fn(&Outcome) -> bool) {
+        let Some(outcomes) = outcomes() else {
+            eprintln!("adr0063: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); {what} not compared");
+            return;
+        };
+        let bad: Vec<&str> = outcomes
+            .iter()
+            .filter(|o| !ok(o))
+            .map(|o| o.name.as_str())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{what}: {} of {} corpus sources differ, e.g. {:?}",
+            bad.len(),
+            outcomes.len(),
+            &bad[..bad.len().min(15)]
+        );
+    }
+
+    #[test]
+    fn adr0063_i1_modules_match_records() {
+        check("modules", |o| o.module);
+    }
+
+    #[test]
+    fn adr0063_i2_diagnostics_match_records() {
+        check("diagnostics", |o| o.diagnostics);
+    }
+
+    #[test]
+    fn adr0063_i9_lossless_tokens_and_format() {
+        check("lossless tokens and format", |o| o.lossless && o.format);
+    }
+
+    #[test]
+    fn adr0063_i3_grammar_loads_in_interpreter() {
+        if let Some(path) = libpeghs_path() {
+            let grammar = parser_backend::load_libpeghs(Some(&path)).expect("libpeghs loads");
+            assert!(grammar.warnings().is_empty(), "{:?}", grammar.warnings());
+        } else {
+            eprintln!("adr0063: no LIBPEGHS; libpeghs load not checked");
+        }
+        if let Some(bin) = peg_hs_path() {
+            let grammar = parser_backend::grammar_file().expect("grammar file");
+            let input = std::env::temp_dir().join(format!("adr0063-i3-{}.emet", std::process::id()));
+            std::fs::write(&input, "f = 1\n").expect("write input");
+            let out = std::process::Command::new(bin)
+                .args(["parse", "--interpret", "--format", "cbor"])
+                .arg(&grammar)
+                .arg(&input)
+                .output()
+                .expect("run peg-hs");
+            let _ = std::fs::remove_file(&input);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            eprintln!("adr0063: no PEG_HS; peg-hs load not checked");
+        }
+    }
+
+    #[test]
+    fn adr0063_i4_libpeghs_and_cli_agree() {
+        let (Some(lib), Some(cli)) = (lib_backend(), cli_backend()) else {
+            eprintln!("adr0063: needs both LIBPEGHS and PEG_HS; not compared");
+            return;
+        };
+        let corpus = record::corpus();
+        let sample = corpus
+            .iter()
+            .filter(|e| e.name.starts_with("stdlib/"))
+            .take(5)
+            .chain(corpus.iter().filter(|e| {
+                std::fs::read_to_string(record::record_path(&e.source))
+                    .is_ok_and(|t| t.contains("\ndiag: "))
+            }).take(10));
+        for entry in sample {
+            let (a, _) = peg_record(&lib, &entry.source);
+            let (b, _) = peg_record(&cli, &entry.source);
+            assert_eq!(record::render(&a), record::render(&b), "{}", entry.name);
+        }
+    }
+
+    #[test]
+    fn adr0063_i5_no_backend() {
+        let _guard = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        parser_backend::clear_parser_callback();
+        let err = parser_backend::select_backend(&Discovery::none()).expect_err("no backend");
+        assert!(err.resolve().iter().any(|d| d.code().to_string() == "E01014"));
+        let stdlib = crate::stdlib::parse_stdlib_modules_with(|file, src, bag| {
+            let backend = parser_backend::select_backend(&Discovery::none())?;
+            let out = backend.parse(src)?;
+            Ok(super::output_to_module(file, src, &out, bag))
+        });
+        let err = stdlib.expect_err("no backend for the standard library");
+        assert!(err.resolve().iter().any(|d| d.code().to_string() == "E01014"));
+    }
+
+    fn pos(offset: usize) -> PegPos {
+        PegPos {
+            offset,
+            line: 1,
+            column: offset + 1,
+        }
+    }
+
+    fn node(node_type: CstElementType, kind: &str, start: usize, end: usize, children: Vec<CstNode>, text: Option<&str>) -> CstNode {
+        CstNode {
+            node_type,
+            kind: kind.to_owned(),
+            label: None,
+            range: PegRange {
+                start: pos(start),
+                end: pos(end),
+            },
+            children,
+            text: text.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn adr0063_i6_malformed_cst() {
+        let source = "f = 1\n";
+        let unknown = node(CstElementType::Rule, "Nonsense", 0, 5, vec![], None);
+        let out_of_range = node(
+            CstElementType::Rule,
+            "Module",
+            0,
+            99,
+            vec![node(CstElementType::Token, "Lower", 50, 99, vec![], Some("f"))],
+            None,
+        );
+        let missing_child = node(
+            CstElementType::Rule,
+            "Module",
+            0,
+            5,
+            vec![node(CstElementType::Rule, "TopDecl", 0, 5, vec![], None)],
+            None,
+        );
+        for cst in [unknown, out_of_range, missing_child] {
+            let mut bag = DiagnosticBag::new();
+            let module = super::cst_to_module("input.emet", source, &cst, &[], &mut bag);
+            assert!(module.is_none(), "{cst:?}");
+            assert!(bag.resolve().iter().any(|d| d.code().to_string() == "E01014"), "{cst:?}");
+        }
+    }
+
+    struct CallbackState {
+        cbor: Vec<u8>,
+        status: i32,
+        null: bool,
+        frees: AtomicUsize,
+    }
+
+    unsafe extern "C" fn test_parse(
+        user: *mut c_void,
+        _source: *const u8,
+        _len: usize,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32 {
+        let state = unsafe { &*user.cast::<CallbackState>() };
+        if state.null {
+            unsafe {
+                *out = std::ptr::null_mut();
+                *out_len = 0;
+            }
+        } else {
+            let mut copy = state.cbor.clone().into_boxed_slice();
+            unsafe {
+                *out_len = copy.len();
+                *out = copy.as_mut_ptr();
+            }
+            std::mem::forget(copy);
+        }
+        state.status
+    }
+
+    unsafe extern "C" fn test_free(user: *mut c_void, ptr: *mut u8, len: usize) {
+        let state = unsafe { &*user.cast::<CallbackState>() };
+        state.frees.fetch_add(1, Ordering::SeqCst);
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    }
+
+    /// The CBOR of `f = 1` with a recovered `E01009` error, as a host would return it.
+    fn cbor_with_error() -> Vec<u8> {
+        use crate::json::JsonValue as J;
+        let num = |n: usize| J::Number(n.to_string());
+        let text = |s: &str| J::String(s.to_owned());
+        let p = |o: usize| {
+            J::Object(vec![
+                ("offset".to_owned(), num(o)),
+                ("line".to_owned(), num(1)),
+                ("column".to_owned(), num(o + 1)),
+            ])
+        };
+        let range = |s: usize, e: usize| {
+            J::Object(vec![("start".to_owned(), p(s)), ("end".to_owned(), p(e))])
+        };
+        let cst = J::Object(vec![
+            ("type".to_owned(), text("rule")),
+            ("kind".to_owned(), text("Module")),
+            ("range".to_owned(), range(0, 5)),
+            ("children".to_owned(), J::Array(vec![])),
+        ]);
+        let error = J::Object(vec![
+            ("range".to_owned(), range(2, 3)),
+            ("label".to_owned(), text("e01009")),
+            ("message".to_owned(), text("host syntax error")),
+            ("expected".to_owned(), J::Array(vec![])),
+            ("rendered".to_owned(), text("1:3: host syntax error")),
+        ]);
+        crate::cbor::encode_cbor(&J::Object(vec![
+            ("cst".to_owned(), cst),
+            ("ast".to_owned(), J::Null),
+            ("errors".to_owned(), J::Array(vec![error])),
+        ]))
+        .expect("encode CBOR")
+    }
+
+    #[test]
+    fn adr0063_i7_callback_errors_reach_caller() {
+        let _guard = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = Box::new(CallbackState {
+            cbor: cbor_with_error(),
+            status: 1,
+            null: false,
+            frees: AtomicUsize::new(0),
+        });
+        let user = std::ptr::from_ref(state.as_ref()).cast_mut().cast::<c_void>();
+        parser_backend::set_parser_callback(HostParser::new(test_parse, test_free, user));
+        let mut bag = DiagnosticBag::new();
+        let _ = super::parse_module_peg("input.emet", "f = 1", &mut bag);
+        parser_backend::clear_parser_callback();
+        let diags = bag.resolve();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code().to_string() == "E01009" && d.span().range == ByteRange::new(2, 3)),
+            "{diags:?}"
+        );
+        assert_eq!(state.frees.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn adr0063_i8_callback_buffer_freed_once() {
+        for (status, null, frees) in [(0, false, 1), (1, false, 1), (7, false, 1), (0, true, 0), (7, true, 0)] {
+            let state = CallbackState {
+                cbor: cbor_with_error(),
+                status,
+                null,
+                frees: AtomicUsize::new(0),
+            };
+            let user = std::ptr::from_ref(&state).cast_mut().cast::<c_void>();
+            let host = HostParser::new(test_parse, test_free, user);
+            let _ = host.parse("f = 1");
+            assert_eq!(state.frees.load(Ordering::SeqCst), frees, "status {status}, null {null}");
+        }
+    }
+}

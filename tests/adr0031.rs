@@ -415,7 +415,7 @@ instance Ord Tag where {
 fn adr0031_i3_embedded_stdlib_emet_modules_and_eval_complete_coverage() {
     // All catalog entries, including extensions to ADR 0031, have embedded source.
     let mods = all_module_names();
-    let parsed_all = parsed_stdlib_modules();
+    let parsed_all = parsed_stdlib_modules().expect("stdlib parses");
     assert_eq!(mods.len(), parsed_all.len());
     assert!(mods.len() >= 55);
     for m in mods {
