@@ -1,0 +1,5 @@
+g :: String -> <File "b" | e> String
+g _ = File.read "b"
+
+f :: String -> <File "a", File "b"> String
+f s = g s

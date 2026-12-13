@@ -1,0 +1,14 @@
+effect Port {
+  open :: Unit -> Unit
+}
+
+effect Tag {
+  tag :: Unit -> Unit
+}
+
+effect Http {
+  get :: Unit -> Unit
+}
+
+f :: Unit -> <Http (1, "a"), Http (1.0, "a")> Unit
+f _ = ()

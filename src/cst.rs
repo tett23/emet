@@ -12,8 +12,8 @@ use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
     DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
     HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Pattern,
-    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
-    WhereItem,
+    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
+    VisibilitySpec, WhereItem,
 };
 
 /// The text of `grammar/Emet.hpeg`, embedded in the library.
@@ -1699,11 +1699,15 @@ fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
         "TNum" => {
             let t = first_el(n)?;
             let raw = tok_text(cx, t, "Num")?;
+            if is_rat_lexeme(&raw) {
+                return non_effect_literal(cx, n);
+            }
             match BigInt::from_decimal(&raw) {
                 Ok(v) => Spanned::new(TypeExpr::IntLit(v), cx.range(t)?),
                 Err(_) => return Ok(None),
             }
         }
+        "TLit" => return non_effect_literal(cx, n),
         "TUpper" | "TLower" => {
             let span = cx.whole(n)?;
             let segs: Vec<String> = e
@@ -1723,6 +1727,125 @@ fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
     Ok(Some(t))
 }
 
+/// A literal in a type outside an effect row element: kept, and reported (Emet ADR 0064).
+fn non_effect_literal(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    let Some(lit) = effect_lit(cx, n)? else {
+        return Ok(None);
+    };
+    cx.err(
+        "E01009",
+        lit.span,
+        "a non-integer literal can appear only as the argument of an effect row element",
+    );
+    Ok(Some(lit))
+}
+
+/// A literal argument `"s"`, `'c'`, `1`, `1.5`, `-1` or `:s` of an effect row element.
+fn effect_lit(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    let e = els(n);
+    let (neg, t) = match e.as_slice() {
+        [m, t] if tok(m, "Minus") => (true, *t),
+        [t] => (false, *t),
+        _ => return malformed("effect literal"),
+    };
+    let span = ByteRange::new(cx.first_start(n)?, cx.range(t)?.end);
+    let node = match t.kind.as_str() {
+        "StrLit" if !neg => TypeExpr::Lit(TypeLit::Str(string_value(cx, t)?)),
+        "CharLit" if !neg => TypeExpr::Lit(TypeLit::Char(char_value(cx, t)?)),
+        "SymQ" | "SymId" if !neg => TypeExpr::Lit(TypeLit::Symbol(symbol_value(cx, t)?)),
+        "Num" => {
+            let raw = cx.text(t)?.to_owned();
+            if is_rat_lexeme(&raw) {
+                match BigRat::from_literal(&raw) {
+                    Ok(r) => TypeExpr::Lit(TypeLit::Rat(if neg { r.negate() } else { r })),
+                    Err(err) => {
+                        cx.err("E01009", span, format!("invalid rational `{raw}`: {err}"));
+                        return Ok(None);
+                    }
+                }
+            } else {
+                let Ok(v) = BigInt::from_decimal(&raw) else {
+                    return Ok(None);
+                };
+                TypeExpr::IntLit(if neg { v.negate() } else { v })
+            }
+        }
+        _ => return malformed("effect literal"),
+    };
+    Ok(Some(Spanned::new(node, span)))
+}
+
+/// An effect row element `E`, `E arg ...` or `E lit` (Emet ADR 0064). It takes at most
+/// one literal argument other than integers.
+fn effect_elem(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    let e = els(n);
+    let Some((first, rest)) = e.split_first() else {
+        return malformed("effect row element");
+    };
+    let Some(mut base) = type_expr(cx, first)? else {
+        return Ok(None);
+    };
+    let mut lit_args = 0usize;
+    let mut non_int_lit = false;
+    for a in rest {
+        let arg = match base_kind(&a.kind) {
+            "EffLit" => effect_lit(cx, a)?,
+            "EffParen" => effect_paren(cx, a)?,
+            _ => type_expr(cx, a)?,
+        };
+        let Some(arg) = arg else { break };
+        if crate::syntax::is_effect_literal_arg(&arg.node) {
+            lit_args += 1;
+            non_int_lit |= !matches!(arg.node, TypeExpr::IntLit(_));
+        }
+        let span = ByteRange::new(base.span.start, arg.span.end);
+        base = Spanned::new(TypeExpr::App(Box::new(base), Box::new(arg)), span);
+    }
+    if lit_args >= 2 && non_int_lit {
+        cx.err(
+            "E01009",
+            base.span,
+            "an effect row element takes one literal argument; pass several values as a tuple",
+        );
+    }
+    Ok(Some(base))
+}
+
+/// A parenthesized argument of an effect row element, which may be a tuple of literals.
+fn effect_paren(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    let span = cx.whole(n)?;
+    let e = els(n);
+    let mut elems = Vec::new();
+    for c in e.iter().filter(|c| kind_is(c, "EffParenElem")) {
+        let inner = first_el(c)?;
+        let elem = if kind_is(inner, "EffLit") {
+            effect_lit(cx, inner)?
+        } else {
+            type_expr(cx, inner)?
+        };
+        let Some(elem) = elem else {
+            return Ok(None);
+        };
+        elems.push(elem);
+    }
+    if !e.iter().any(|c| tok(c, "Comma")) {
+        return Ok(elems.pop().map(|x| Spanned::new(x.node, span)));
+    }
+    let lits = elems
+        .iter()
+        .filter(|x| matches!(x.node, TypeExpr::Lit(_) | TypeExpr::IntLit(_)))
+        .count();
+    let has_str_like = elems.iter().any(|x| matches!(x.node, TypeExpr::Lit(_)));
+    if has_str_like && lits != elems.len() {
+        cx.err(
+            "E01009",
+            span,
+            "a tuple argument of an effect row element must contain only literals",
+        );
+    }
+    Ok(Some(Spanned::new(TypeExpr::Tuple(elems), span)))
+}
+
 fn effect_row(cx: &mut Cx<'_>, n: &CstNode) -> R<EffectRowExpr> {
     let mut row = EffectRowExpr::default();
     for c in els(n) {
@@ -1736,9 +1859,26 @@ fn effect_row(cx: &mut Cx<'_>, n: &CstNode) -> R<EffectRowExpr> {
                         let Some(t) = els(item).into_iter().next() else {
                             return malformed("empty row effect");
                         };
-                        if let Some(t) = type_expr(cx, t)? {
+                        let t = if kind_is(t, "EffElem") {
+                            effect_elem(cx, t)?
+                        } else {
+                            type_expr(cx, t)?
+                        };
+                        if let Some(t) = t {
                             row.effects.push(t);
                         }
+                    }
+                    "RowBadLower" => {
+                        let name = first_el(item)?;
+                        let text = cx.text(name)?.to_owned();
+                        let span = cx.range(name)?;
+                        cx.err(
+                            "E01009",
+                            span,
+                            format!(
+                                "effect names start with an uppercase letter; `{text}` cannot take a literal argument"
+                            ),
+                        );
                     }
                     "RowVar" => {
                         let t = first_el(item)?;

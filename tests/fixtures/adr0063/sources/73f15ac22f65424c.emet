@@ -1,0 +1,5 @@
+pub f :: (path :: String) -> <File path> String
+f path = File.read path
+
+pub h :: {x :: Int | x > 0} -> Int
+h y = y

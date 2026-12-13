@@ -1,0 +1,2 @@
+f :: String -> <File "q"> String
+f _ = perform File.read "q"
