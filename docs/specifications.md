@@ -227,6 +227,12 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 実行順序に関わらず出力は `TestTree` 定義順で決定論的に整列し、空スイートに対する `--format json` 出力でも指定された実 `seed` と実 `jobs` を出力し、複数失敗時も途中で停止せず全件報告し、各プロパティテストのシードはルート `--seed` と `test_id` のハッシュから導出する。
 なお、微小テスト結合閾値やワークスティーリングの詳細不変条件は実装を進めて実測を確認した段階で確定する。
 
+[標準ライブラリの見本](../examples/tests)は、自然数を扱う単体テスト、リストの反転を二度行うプロパティテスト、空文字列を連結するドキュメントテストを含む（[ADR 0046](adr/0046-executable-examples.md)）。
+CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` 付きで並列度 1 と 4 の両方で実行し、[ID 一覧](../examples/tests/inventory.tsv)と結果を照合する。
+各 ID が一度ずつ成功した場合に検査を通す。
+失敗する変更は一時ディレクトリに置いたコピーに加える。
+出版用関数は [Golem root ADR 0669 の目録](https://github.com/tett23/golem/blob/005de763b06c9d48493d597f392a1dc178b55a55/docs/adr/0669-emet-recipes.md#サンプルと再利用する関数の目録)を参照する。
+
 ## 組み込みライブラリ API と C ABI
 
 外部ホストアプリケーション（`tett23/golem` 等）へ外部クレート依存なしでインプロセス組み込みを行うため、`emet::embed` ファサードおよびゼロ依存 C ABI を提供する（[ADR 0024](adr/0024-embeddable-library-api-vfs-and-golem-c-abi.md)）。
@@ -313,4 +319,5 @@ CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 R
 - [ADR 0041: CEK 評価器の非複製共有式 IR、継続スライス化、および環境キャッシュ](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)（`accepted`）
 - [ADR 0042: adr-guard を v0.14.0 に更新する](adr/0042-update-adr-guard-to-v0.14.0.md)（`accepted`）
 - [ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充](adr/0043-expand-prelude-from-haskell-and-std.md)（`accepted`）
+- [ADR 0046: 標準ライブラリの使い方を Emet のテストで示す](adr/0046-executable-examples.md)（`accepted`）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
