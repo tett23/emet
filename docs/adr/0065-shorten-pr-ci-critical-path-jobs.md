@@ -1,6 +1,6 @@
 # ADR 0065: PR CI のクリティカルパスに並ぶ musl、WASI、結合テストのジョブを短くする
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"rust-musl のキャッシュ","by":["docs/adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md"]}]
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0037: `wasm32-wasip1` ターゲット向け静的ライブラリ（`staticlib`）対応
 
-Status: accepted
+Status: superseded [{"part":"rust-musl への wasm32-wasip1 のビルドの追加","by":["docs/adr/0065-shorten-pr-ci-critical-path-jobs.md"]}]
 
 ## 文脈
 
