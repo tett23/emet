@@ -1,2 +1,44 @@
-# Target name<TAB>compile plus test duration in milliseconds.
-# Record the measured source revision and Linux Actions run IDs here.
+# Linux GitHub Actions run 49100646298; source ebc38330329bb6fc119852f9455421c19bd2c2cf
+# Median of three per-target Cargo compile and test duration sums, in ms.
+adr0001	5230
+adr0002	3140
+adr0003	2470
+adr0004	37230
+adr0005	3400
+adr0006	8960
+adr0007	7650
+adr0008	5760
+adr0009	3970
+adr0010	4760
+adr0011	3660
+adr0012	14630
+adr0013	6300
+adr0014	4690
+adr0015	2170
+adr0016	5520
+adr0017	4410
+adr0018	3130
+adr0019	4700
+adr0020	3260
+adr0021	6400
+adr0022	3390
+adr0023	5560
+adr0024	7130
+adr0025	4690
+adr0026	5440
+adr0027	7850
+adr0028	6950
+adr0029	9190
+adr0031	6580
+adr0033	5370
+adr0034	5510
+adr0035	6110
+adr0036	5900
+adr0043	6400
+adr0045	4810
+adr0046	3100
+adr0047	3540
+adr0050	2830
+adr0051	1810
+adr0055	1070
+adr0056	1290
