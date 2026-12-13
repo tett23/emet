@@ -309,13 +309,11 @@ fn adr0037_a2_ci_workflow_verifies_wasm32_wasip1_build() {
         ci_yml.contains("rustup target add wasm32-wasip1"),
         "ci.yml must install wasm32-wasip1 target"
     );
+    // Emet ADR 0065: `rust-wasi-core` builds the target and checks `libemet.a`
+    // through this suite, so `rust-musl` no longer repeats the build.
     assert!(
-        ci_yml.contains("cargo build") && ci_yml.contains("--target wasm32-wasip1"),
-        "ci.yml must build wasm32-wasip1 target"
-    );
-    assert!(
-        ci_yml.contains("libemet.a"),
-        "ci.yml must verify libemet.a artifact"
+        ci_yml.contains("run: sh scripts/ci/native-test-targets.sh run wasi-core"),
+        "ci.yml must build wasm32-wasip1 target and verify libemet.a in rust-wasi-core"
     );
     assert!(
         ci_yml.contains("x86_64-unknown-linux-musl") && ci_yml.contains("+crt-static"),
@@ -341,8 +339,8 @@ fn adr0037_a3_docs_specs_readme_and_musl_synced() {
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
 
     assert!(
-        adr0037.contains("\nStatus: accepted\n"),
-        "ADR 0037 must have Status: accepted"
+        adr0037.contains("\nStatus: accepted\n") || adr0037.contains("\nStatus: superseded ["),
+        "ADR 0037 must have Status: accepted or superseded (Emet ADR 0065)"
     );
     assert!(
         specs.contains("0037-wasm32-wasip1-staticlib-support.md"),
