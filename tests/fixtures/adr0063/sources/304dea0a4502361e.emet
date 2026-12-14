@@ -1,0 +1,3 @@
+#pragma(inline)
+f :: Int -> Int
+f x = x

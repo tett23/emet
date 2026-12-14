@@ -1,0 +1,10 @@
+import std::Test::Prop::Exhaustive
+
+badExh :: Bool -> <Net> Unit
+badExh _ = ignoreNet (perform Net.resolve "localhost")
+  where {
+    ignoreNet _ = ()
+  }
+
+tests :: TestTree
+tests = exhaustive "raw net in exhaustive" tiersBool badExh

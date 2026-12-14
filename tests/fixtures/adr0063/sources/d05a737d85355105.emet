@@ -1,0 +1,8 @@
+
+import std::Alternative
+requireList :: List Unit -> List Unit
+requireList values = values
+asMaybe :: Bool -> Maybe Unit
+asMaybe = guard
+pub main :: (List Unit, List Unit, Maybe Unit, Maybe Unit)
+main = (requireList (guard True), guard False, asMaybe True, Alternative.guard False)

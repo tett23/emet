@@ -1,0 +1,39 @@
+module: Some(Module { decls: [Spanned { node: Effect { annotations: [], vis: Private, name: "E", params: [], ops: [Spanned { node: EffectOpSig { name: "op", ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 17, end: 21 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 25, end: 28 } } }, span: ByteRange { start: 17, end: 28 } } }, span: ByteRange { start: 11, end: 28 } }] }, span: ByteRange { start: 0, end: 30 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "missingVar", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 49, end: 52 } } }, span: ByteRange { start: 31, end: 52 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "missingVar", is_lazy: false, params: [], body: Simple(Spanned { node: Var("noSuchIdent"), span: ByteRange { start: 66, end: 77 } }), where_clauses: [] }), span: ByteRange { start: 53, end: 77 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "cycleThunk", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 97, end: 100 } } }, span: ByteRange { start: 79, end: 100 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "cycleThunk", is_lazy: false, params: [], body: Simple(Spanned { node: Var("a"), span: ByteRange { start: 114, end: 115 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "a", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("b"), span: ByteRange { start: 134, end: 135 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 138, end: 139 } } }, span: ByteRange { start: 134, end: 139 } }), where_clauses: [] }), span: ByteRange { start: 130, end: 139 } }, Spanned { node: Eq(FunEq { annotations: [], name: "b", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("a"), span: ByteRange { start: 148, end: 149 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 152, end: 153 } } }, span: ByteRange { start: 148, end: 153 } }), where_clauses: [] }), span: ByteRange { start: 144, end: 153 } }], span: ByteRange { start: 118, end: 157 } }] }), span: ByteRange { start: 101, end: 157 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "nonExhaustive", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 180, end: 183 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 187, end: 190 } } }, span: ByteRange { start: 180, end: 190 } } }, span: ByteRange { start: 159, end: 190 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "nonExhaustive", is_lazy: false, params: [Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 205, end: 206 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 209, end: 210 } }), where_clauses: [] }), span: ByteRange { start: 191, end: 210 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badCase", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 227, end: 230 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 234, end: 237 } } }, span: ByteRange { start: 227, end: 237 } } }, span: ByteRange { start: 212, end: 237 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badCase", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 246, end: 247 } }], body: Simple(Spanned { node: Case { scrutinee: Spanned { node: Var("x"), span: ByteRange { start: 255, end: 256 } }, branches: [Spanned { node: CaseBranch { pat: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 262, end: 263 } }, body: Simple(Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 267, end: 269 } }) }, span: ByteRange { start: 262, end: 269 } }] }, span: ByteRange { start: 250, end: 271 } }), where_clauses: [] }), span: ByteRange { start: 238, end: 271 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badReturnCount", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 295, end: 298 } } }, span: ByteRange { start: 273, end: 298 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badReturnCount", is_lazy: false, params: [], body: Simple(Spanned { node: Handle { body: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 323, end: 324 } }, return_clauses: [Spanned { node: HandleReturnClause { pat: Spanned { node: Var("x"), span: ByteRange { start: 341, end: 342 } }, body: Spanned { node: Var("x"), span: ByteRange { start: 346, end: 347 } } }, span: ByteRange { start: 334, end: 347 } }, Spanned { node: HandleReturnClause { pat: Spanned { node: Var("y"), span: ByteRange { start: 357, end: 358 } }, body: Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("y"), span: ByteRange { start: 362, end: 363 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 366, end: 367 } } }, span: ByteRange { start: 362, end: 367 } } }, span: ByteRange { start: 350, end: 367 } }], op_clauses: [] }, span: ByteRange { start: 316, end: 369 } }), where_clauses: [] }), span: ByteRange { start: 299, end: 369 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badHostHandle", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 392, end: 395 } } }, span: ByteRange { start: 371, end: 395 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badHostHandle", is_lazy: false, params: [], body: Simple(Spanned { node: Handle { body: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 419, end: 420 } }, return_clauses: [], op_clauses: [Spanned { node: HandleOpClause { effect: Some("Console"), op: "print", params: [Spanned { node: Var("s"), span: ByteRange { start: 444, end: 445 } }], body: Spanned { node: App(Spanned { node: Resume, span: ByteRange { start: 449, end: 455 } }, Spanned { node: Unit, span: ByteRange { start: 456, end: 458 } }), span: ByteRange { start: 449, end: 458 } } }, span: ByteRange { start: 430, end: 458 } }] }, span: ByteRange { start: 412, end: 460 } }), where_clauses: [] }), span: ByteRange { start: 396, end: 460 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badResume", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 479, end: 482 } } }, span: ByteRange { start: 462, end: 482 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badResume", is_lazy: false, params: [], body: Simple(Spanned { node: Resume, span: ByteRange { start: 495, end: 501 } }), where_clauses: [] }), span: ByteRange { start: 483, end: 501 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badUnhandled", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 523, end: 526 } } }, span: ByteRange { start: 503, end: 526 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badUnhandled", is_lazy: false, params: [], body: Simple(Spanned { node: Perform { effect: Some("E"), op: "op", args: [Spanned { node: Unit, span: ByteRange { start: 555, end: 557 } }] }, span: ByteRange { start: 542, end: 557 } }), where_clauses: [] }), span: ByteRange { start: 527, end: 557 } }] })
+format: ok
+effect E {
+  op :: Unit -> Int
+}
+pub missingVar :: Int
+missingVar = noSuchIdent
+
+pub cycleThunk :: Int
+cycleThunk = a
+  where {
+    a = b + 1
+    b = a + 1
+  }
+
+pub nonExhaustive :: Int -> Int
+nonExhaustive 0 = 1
+
+pub badCase :: Int -> Int
+badCase x = case x of {
+  1 -> 10
+}
+
+pub badReturnCount :: Int
+badReturnCount = handle 1 with {
+  return x -> x
+  return y -> y + 1
+}
+
+pub badHostHandle :: Int
+badHostHandle = handle 1 with {
+  Console.print s -> resume ()
+}
+
+pub badResume :: Int
+badResume = resume
+
+pub badUnhandled :: Int
+badUnhandled = perform E.op ()

@@ -1,0 +1,4 @@
+
+import std::Alternative
+pub main :: Maybe Bool
+main = Alternative.alt Nothing (Just True)

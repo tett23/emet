@@ -1,0 +1,25 @@
+
+import std::Data::Bifunctor
+import std::Data::Profunctor
+import std::Control::Comonad
+import std::Control::Category
+import std::Data::Semigroupoid
+import std::Control::Arrow
+import std::String
+
+inc :: Int -> Int
+inc x = x + 1
+dec :: Int -> Int
+dec x = x - 1
+negateInt :: Int -> Int
+negateInt x = -x
+
+main :: ((Int, String), Int, String, Int, Int, (Int, Int))
+main = (
+  Bifunctor.bimap inc show (1, 2),
+  Comonad.extract (Comonad.extract (Comonad.duplicate (NonEmpty 10 [20]))),
+  Profunctor.dimap String.length show inc "ab",
+  Category.cid 42,
+  Semigroupoid.comp negateInt String.length "abc",
+  Arrow.splitA inc dec (1, 5)
+)

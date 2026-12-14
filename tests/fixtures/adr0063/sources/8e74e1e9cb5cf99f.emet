@@ -1,0 +1,9 @@
+
+import std::Data::Functor::Contravariant
+import std::Data::Semigroupoid
+inc :: Int -> Int
+inc n = n + 1
+twice :: Int -> Int
+twice n = n * 2
+pub main :: Int
+main = Contravariant.getOp (Semigroupoid.comp (Op inc) (Op twice)) 3

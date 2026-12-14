@@ -1,0 +1,4 @@
+import package::math
+
+pub combine :: Int -> Int -> Int
+combine a b = math.doubleStep a + math.step b

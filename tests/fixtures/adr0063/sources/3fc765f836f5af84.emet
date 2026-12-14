@@ -1,0 +1,4 @@
+import package::util::{triple}
+__emet_repl_expr__ = (
+triple 14
+)

@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "fact", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 8, end: 11 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 15, end: 18 } } }, span: ByteRange { start: 8, end: 18 } } }, span: ByteRange { start: 0, end: 18 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "fact", is_lazy: false, params: [Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 24, end: 25 } }], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 28, end: 29 } }), where_clauses: [] }), span: ByteRange { start: 19, end: 29 } }] })
+format: ok
+fact :: Int -> Int
+fact 0 = 1

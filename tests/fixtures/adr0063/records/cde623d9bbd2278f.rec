@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Data", "Functor", "Identity"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 35 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: App(Spanned { node: Con("Identity"), span: ByteRange { start: 44, end: 52 } }, Spanned { node: Con("Int"), span: ByteRange { start: 53, end: 56 } }), span: ByteRange { start: 44, end: 56 } } }, span: ByteRange { start: 36, end: 56 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Con("Identity"), span: ByteRange { start: 64, end: 72 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 73, end: 74 } }), span: ByteRange { start: 64, end: 74 } }), where_clauses: [] }), span: ByteRange { start: 57, end: 74 } }] })
+format: ok
+import std::Data::Functor::Identity
+main :: Identity Int
+main = Identity 1

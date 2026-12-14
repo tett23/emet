@@ -1,0 +1,55 @@
+privateUnused :: Int -> Int
+privateUnused x = x + 1
+
+selfRecursiveUnused :: Int -> Int
+selfRecursiveUnused 0 = 0
+selfRecursiveUnused n = selfRecursiveUnused (n - 1)
+
+privateUsed :: Int -> Int
+privateUsed x = x + 2
+
+pub pubUnused :: Int -> Int
+pubUnused x = x + 3
+
+pub(package) pkgUnused :: Int -> Int
+pkgUnused x = x + 4
+
+data UnusedData = UnusedCtor Int
+
+data UsedData = UsedCtor { usedField :: Int }
+
+type UnusedAlias = Int
+
+type UsedAlias = Int
+
+class UnusedClass a where {
+  unusedMethod :: a -> Int
+}
+
+class UsedClass a where {
+  usedMethod :: a -> Int
+}
+
+instance UsedClass Int where {
+  usedMethod x = x
+}
+
+effect UnusedEff {
+  unusedOp :: Unit -> Int
+}
+
+effect UsedEff {
+  usedOp :: Unit -> Int
+}
+
+myTest :: TestTree
+myTest = testCase "ok" (assertEqual "eq" 1 1)
+
+helperForMain :: UsedAlias -> UsedData -> Int
+helperForMain a d = privateUsed a + d.usedField + usedMethod 1 + handle (perform UsedEff.usedOp ()) with {
+  return r -> r
+  usedOp () -> resume 0
+}
+
+main :: Int
+main = helperForMain 1 (UsedCtor { usedField = 5 })

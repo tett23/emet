@@ -1,0 +1,1 @@
+_std :: List (Either a b) -> List b

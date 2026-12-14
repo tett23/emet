@@ -1,0 +1,11 @@
+
+import std::Arrow
+import std::Semigroupoid
+branch :: Int -> List Int
+branch n = [n, n + 1]
+step :: Kleisli List Int Int
+step = Kleisli branch
+number :: Int
+number = (-1) + 4
+pub main :: List Int
+main = Arrow.runKleisli (Semigroupoid.comp step step) number

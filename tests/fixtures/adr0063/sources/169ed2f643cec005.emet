@@ -1,0 +1,1 @@
+_std :: ((a -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit) -> (a -> <Fail, Rand, Trace> Unit) -> TestTree

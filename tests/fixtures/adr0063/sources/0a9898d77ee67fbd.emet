@@ -1,0 +1,1 @@
+_std :: String -> (s -> Bool) -> Gen a -> (s -> a -> s) -> (a -> <Fail, Rand, Trace> Bool) -> StateCommand s

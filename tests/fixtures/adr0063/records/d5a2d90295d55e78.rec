@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "identity", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("ByteString"), span: ByteRange { start: 16, end: 26 } }, effect: None, ret: Spanned { node: Con("ByteString"), span: ByteRange { start: 30, end: 40 } } }, span: ByteRange { start: 16, end: 40 } } }, span: ByteRange { start: 0, end: 40 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "identity", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 50, end: 51 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 54, end: 55 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 55 } }] })
+format: ok
+pub identity :: ByteString -> ByteString
+identity x = x

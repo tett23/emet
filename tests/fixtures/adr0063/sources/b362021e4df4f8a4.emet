@@ -1,0 +1,19 @@
+
+import std::Control::Arrow
+leftValues :: Int -> List Int
+leftValues x = [x, x + 1]
+rightValues :: Int -> List Int
+rightValues x = [x + 2]
+firstMaybe :: Int -> Maybe Int
+firstMaybe x = x > 0 ? Just (x + 1) : Nothing
+secondMaybe :: Int -> Maybe Int
+secondMaybe x = Just (x + 2)
+combine :: Kleisli Maybe Int Int
+combine = Arrow.plusArrow (Kleisli firstMaybe) (Kleisli secondMaybe)
+positive :: Int
+positive = (-1) + 4
+zero :: Int
+zero = (-1) + 1
+pub main :: (List Int, Maybe Int, Maybe Int)
+main = (Arrow.runKleisli (Arrow.plusArrow (Kleisli leftValues) (Kleisli rightValues)) positive,
+  Arrow.runKleisli combine positive, Arrow.runKleisli combine zero)

@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "_std", is_lazy: false, ty: Spanned { node: DepFun { param_name: "path", param: Spanned { node: Con("String"), span: ByteRange { start: 17, end: 23 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: App(Spanned { node: Con("File"), span: ByteRange { start: 29, end: 33 } }, Spanned { node: Var("path"), span: ByteRange { start: 34, end: 38 } }), span: ByteRange { start: 29, end: 38 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("Bytes"), span: ByteRange { start: 40, end: 45 } } }, span: ByteRange { start: 8, end: 45 } } }, span: ByteRange { start: 0, end: 45 } }] })
+format: ok
+_std :: (path :: String) -> <File path> Bytes

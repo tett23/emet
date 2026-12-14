@@ -1,0 +1,13 @@
+effect Reader r {
+  ask :: Unit -> r
+}
+
+sumWithAsk :: Int -> Int -> <Reader Int> Int
+sumWithAsk 0 acc = acc
+sumWithAsk n acc = sumWithAsk (n - 1) (acc + perform ask ())
+
+runTail :: Int
+runTail = handle (sumWithAsk 25000 0) with {
+  return x -> x
+  ask () -> resume 2
+}

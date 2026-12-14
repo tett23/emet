@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "id", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 29, end: 32 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 36, end: 39 } } }, span: ByteRange { start: 29, end: 39 } } }, span: ByteRange { start: 19, end: 39 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "id", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 43, end: 44 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 47, end: 48 } }), where_clauses: [] }), span: ByteRange { start: 40, end: 48 } }] })
+format: ok
+-- >>> 1 + 2
+-- 3
+
+pub id :: Int -> Int
+id x = x

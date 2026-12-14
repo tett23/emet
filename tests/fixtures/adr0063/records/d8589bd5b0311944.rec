@@ -1,0 +1,11 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Private, name: "Boxed", params: [TypeParam { name: "a", kind: None }], ctors: [Spanned { node: DataCtor { name: "Boxed", kind: Positional([Spanned { node: Var("a"), span: ByteRange { start: 47, end: 48 } }]) }, span: ByteRange { start: 41, end: 48 } }], deriving: [] }, span: ByteRange { start: 26, end: 48 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "addOne", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 80, end: 83 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("Console"), span: ByteRange { start: 88, end: 95 } }, Spanned { node: Con("File"), span: ByteRange { start: 97, end: 101 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("Int"), span: ByteRange { start: 103, end: 106 } } }, span: ByteRange { start: 80, end: 106 } } }, span: ByteRange { start: 70, end: 106 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "addOne", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 114, end: 115 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 118, end: 119 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 122, end: 123 } } }, span: ByteRange { start: 118, end: 123 } }), where_clauses: [Spanned { node: [Spanned { node: Eq(FunEq { annotations: [], name: "unusedHelper", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 173, end: 174 } }), where_clauses: [] }), span: ByteRange { start: 158, end: 174 } }], span: ByteRange { start: 146, end: 178 } }] }), span: ByteRange { start: 107, end: 178 } }] })
+format: ok
+-- Leading module comment
+data Boxed a = Boxed a
+
+-- Function comment
+addOne :: Int -> <Console, File> Int
+addOne x = x + 1 -- trailing comment
+  where {
+    unusedHelper = 0
+  }

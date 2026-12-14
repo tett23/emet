@@ -1,0 +1,5 @@
+loopVal :: Int
+loopVal = x
+  where {
+    x = x + 1
+  }

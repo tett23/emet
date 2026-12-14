@@ -1,0 +1,2 @@
+main :: Identity Int
+main = Identity 1

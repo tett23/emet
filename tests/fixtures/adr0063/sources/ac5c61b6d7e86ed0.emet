@@ -1,0 +1,6 @@
+fact :: Int -> Int -> Int
+fact 0 acc = acc
+fact n acc = fact (n - 1) (acc * n)
+
+pub main :: Int
+main = fact 6 1

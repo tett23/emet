@@ -1,0 +1,5 @@
+import helper
+import shapes
+__emet_repl_expr__ = (
+helper.double 10
+)

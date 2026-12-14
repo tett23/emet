@@ -1,0 +1,15 @@
+data Custom = Boxed Int
+
+effect CustomEff {
+  read :: Unit -> Int
+}
+
+loopSum :: Int -> Int -> Int
+loopSum 0 acc = acc
+loopSum n acc = loopSum (n - 1) (acc + n)
+
+pub main :: Int
+main = loopSum 5 (case Boxed 1 of { Boxed x -> x }) + dead
+  where {
+    dead = 10 + 20
+  }

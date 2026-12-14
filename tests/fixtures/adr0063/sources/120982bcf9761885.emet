@@ -1,0 +1,20 @@
+@ann_imp
+import std::List
+@ann_data
+data Box a = Box a
+@ann_type
+type Alias = Int
+@ann_class
+class C a where {
+  m :: a -> Int
+}
+@ann_eff
+effect E {
+  op :: Unit -> Unit
+}
+@ann_inst
+instance C Int where {
+  m _ = 0
+}
+@ann_def
+default (Int)

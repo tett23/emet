@@ -1,0 +1,4 @@
+import package::rec::{sumTo}
+
+pub main :: Int
+main = sumTo 10 0

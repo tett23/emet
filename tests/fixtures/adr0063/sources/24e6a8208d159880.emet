@@ -1,0 +1,6 @@
+import package::a ()
+import package::helper::{addOne}
+import "b.emet" ()
+
+pub main :: Int
+main = addOne 41

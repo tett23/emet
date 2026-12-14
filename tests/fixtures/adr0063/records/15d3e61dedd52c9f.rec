@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "unsafeHead", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: App(Spanned { node: Con("Maybe"), span: ByteRange { start: 14, end: 19 } }, Spanned { node: Con("Int"), span: ByteRange { start: 20, end: 23 } }), span: ByteRange { start: 14, end: 23 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 27, end: 30 } } }, span: ByteRange { start: 14, end: 30 } } }, span: ByteRange { start: 0, end: 30 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "unsafeHead", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 42, end: 43 } }], body: Simple(Spanned { node: Case { scrutinee: Spanned { node: Var("x"), span: ByteRange { start: 51, end: 52 } }, branches: [Spanned { node: CaseBranch { pat: Spanned { node: Con { name: "Just", args: [Spanned { node: Var("v"), span: ByteRange { start: 65, end: 66 } }] }, span: ByteRange { start: 60, end: 66 } }, body: Simple(Spanned { node: Var("v"), span: ByteRange { start: 70, end: 71 } }) }, span: ByteRange { start: 60, end: 71 } }] }, span: ByteRange { start: 46, end: 73 } }), where_clauses: [] }), span: ByteRange { start: 31, end: 73 } }] })
+format: ok
+unsafeHead :: Maybe Int -> Int
+unsafeHead x = case x of {
+  Just v -> v
+}

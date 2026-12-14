@@ -1,0 +1,18 @@
+import std::List
+
+type Name = String
+
+class Pretty a where {
+  pp :: a -> String
+}
+
+effect Log {
+  info :: String -> Unit
+}
+
+data Color = Red | Rgb { r :: Int }
+
+instance Pretty Color where {
+  pp c = "color"
+}
+

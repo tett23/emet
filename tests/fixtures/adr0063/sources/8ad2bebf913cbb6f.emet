@@ -1,0 +1,6 @@
+effect LocalEff {
+  ping :: Unit -> Int
+}
+
+pub f :: Unit -> <LocalEff> Int
+f () = perform LocalEff.ping ()

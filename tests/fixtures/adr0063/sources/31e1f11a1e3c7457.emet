@@ -1,0 +1,23 @@
+keepFirst :: Int -> lazy Int -> Int
+keepFirst a b = a
+
+useTwice :: lazy Int -> Int
+useTwice x = x + x
+
+fib :: Int -> Int
+fib n = n <= 1 ? n : fib (n - 1) + fib (n - 2)
+
+testUnusedLazyArg :: Int
+testUnusedLazyArg = keepFirst 42 (1 % 0)
+
+testUnusedLazyExpr :: Int
+testUnusedLazyExpr = keepFirst 7 (lazy (1 % 0))
+
+testWhereOnce :: Int -> Int
+testWhereOnce n = n + shared + shared
+  where {
+    shared = 10 * 3 + 1
+  }
+
+testLazyOnce :: Int -> Int
+testLazyOnce n = useTwice (fib n)

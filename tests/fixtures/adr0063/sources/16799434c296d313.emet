@@ -1,0 +1,61 @@
+effect Tick {
+  bump :: Int -> Int
+}
+
+lt3 :: Int -> Bool
+lt3 x = x < 3
+
+inc :: Int -> Int
+inc x = x + 1
+
+effLt3 :: Int -> <Tick> Bool
+effLt3 x = perform bump x < 3
+
+effInc :: Int -> <Tick> Int
+effInc x = perform bump x
+
+pub main :: (
+  Maybe Int,
+  Maybe Int,
+  Maybe (List Int),
+  Maybe (List Int),
+  List Int,
+  List Int,
+  (List Int, List String),
+  List Char,
+  List String,
+  String,
+  List String,
+  String,
+  Int,
+  List Int,
+  List Int,
+  Int
+)
+main = (
+  last [1, 2],
+  last [],
+  init [1],
+  init [1, 2, 3],
+  takeWhile lt3 [1, 2, 3, 1],
+  dropWhile lt3 [1, 2, 3, 1],
+  unzip [(1, "a"), (2, "b")],
+  replicate 3 'x',
+  lines "a\nb",
+  unlines ["a", "b"],
+  words "  hi  there ",
+  unwords ["hi", "there"],
+  apply inc 41,
+  handle (takeWhile effLt3 [0, 1, 2, 0]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (dropWhile effLt3 [0, 1, 2, 0]) with {
+    return r -> r
+    bump x -> resume (x + 1)
+  },
+  handle (apply effInc 10) with {
+    return r -> r
+    bump x -> resume (x + 5)
+  }
+)

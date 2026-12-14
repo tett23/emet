@@ -1,0 +1,8 @@
+import std::Test::Prop::Exhaustive
+import std::Test::Assert
+
+checkBool :: Bool -> <Fail, Rand, Trace> Unit
+checkBool _ = assertBool "ok" True
+
+tests :: TestTree
+tests = exhaustiveDepth 18446744073709551615 "max_depth" tiersBool checkBool

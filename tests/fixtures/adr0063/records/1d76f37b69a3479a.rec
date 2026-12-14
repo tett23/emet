@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["shapes"]), items: Module, empty: false }, span: ByteRange { start: 14, end: 27 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: FieldAccess { target: Spanned { node: Var("helper"), span: ByteRange { start: 51, end: 57 } }, field: "double" }, span: ByteRange { start: 51, end: 64 } }, Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 65, end: 67 } }), span: ByteRange { start: 51, end: 67 } }), where_clauses: [] }), span: ByteRange { start: 28, end: 69 } }] })
+format: ok
+import helper
+import shapes
+__emet_repl_expr__ = (
+    helper.double 10
+)

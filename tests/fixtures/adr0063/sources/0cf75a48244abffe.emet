@@ -1,0 +1,8 @@
+tag :: Symbol
+tag = :accent
+
+label :: Symbol
+label = :"heading"
+
+badStr :: List Char
+badStr = "abc"

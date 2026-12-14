@@ -1,0 +1,6 @@
+never :: Int -> Bool
+never _ = False
+inc :: Int -> Int
+inc x = x + 1
+main :: Int
+main = until never inc 0

@@ -1,0 +1,24 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("rel.emet"), items: Empty, empty: true }, span: ByteRange { start: 26, end: 46 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Map"]), items: Empty, empty: true }, span: ByteRange { start: 47, end: 65 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "mid"]), items: Module, empty: false }, span: ByteRange { start: 66, end: 85 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad1", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 95, end: 98 } } }, span: ByteRange { start: 87, end: 98 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad1", is_lazy: false, params: [], body: Simple(Spanned { node: Var("secretVal"), span: ByteRange { start: 106, end: 115 } }), where_clauses: [] }), span: ByteRange { start: 99, end: 115 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad2", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 125, end: 128 } } }, span: ByteRange { start: 117, end: 128 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad2", is_lazy: false, params: [], body: Simple(Spanned { node: FieldAccess { target: Spanned { node: Var("helper"), span: ByteRange { start: 136, end: 142 } }, field: "secretVal" }, span: ByteRange { start: 136, end: 152 } }), where_clauses: [] }), span: ByteRange { start: 129, end: 152 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad3", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 162, end: 165 } } }, span: ByteRange { start: 154, end: 165 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad3", is_lazy: false, params: [], body: Simple(Spanned { node: Qualified(["Helper", "secretVal"]), span: ByteRange { start: 173, end: 189 } }), where_clauses: [] }), span: ByteRange { start: 166, end: 189 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad4", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 199, end: 202 } } }, span: ByteRange { start: 191, end: 202 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad4", is_lazy: false, params: [], body: Simple(Spanned { node: Var("relVal"), span: ByteRange { start: 210, end: 216 } }), where_clauses: [] }), span: ByteRange { start: 203, end: 216 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad5", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 226, end: 229 } } }, span: ByteRange { start: 218, end: 229 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad5", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("size"), span: ByteRange { start: 237, end: 241 } }, Spanned { node: Var("empty"), span: ByteRange { start: 243, end: 248 } }), span: ByteRange { start: 237, end: 248 } }), where_clauses: [] }), span: ByteRange { start: 230, end: 249 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 263, end: 266 } } }, span: ByteRange { start: 251, end: 266 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("midFn"), span: ByteRange { start: 274, end: 279 } }), where_clauses: [] }), span: ByteRange { start: 267, end: 279 } }] })
+format: ok
+import package::helper ()
+import "rel.emet" ()
+import std::Map ()
+import package::mid
+
+bad1 :: Int
+bad1 = secretVal
+
+bad2 :: Int
+bad2 = helper.secretVal
+
+bad3 :: Int
+bad3 = Helper.secretVal
+
+bad4 :: Int
+bad4 = relVal
+
+bad5 :: Int
+bad5 = size (empty)
+
+pub main :: Int
+main = midFn

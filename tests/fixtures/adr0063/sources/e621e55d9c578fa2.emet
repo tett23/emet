@@ -1,0 +1,58 @@
+effect Choice {
+  choose :: Unit -> Bool
+}
+
+effect Abort {
+  failFast :: Int -> Int
+}
+
+effect Ask {
+  ask :: Unit -> Int
+}
+
+chooseNum :: Bool -> Int -> Int -> Int
+chooseNum True a _ = a
+chooseNum False _ b = b
+
+sumChoices :: Int -> <Choice> Int
+sumChoices base =
+  (chooseNum (perform Choice.choose ()) 10 20)
+    + (chooseNum (perform Choice.choose ()) 1 2)
+    + base
+
+pub testMultiShot :: List Int
+testMultiShot = handle (sumChoices 100) with {
+  return x -> [x]
+  Choice.choose () -> resume True ++ resume False
+}
+
+pub testAbortive :: Int
+testAbortive = handle (1 + perform Abort.failFast 77 + 99) with {
+  return x -> x * 2
+  Abort.failFast n -> n + 3
+}
+
+pub testTailResumptive :: Int
+testTailResumptive = handle (perform Ask.ask () + perform Ask.ask () * 2) with {
+  Ask.ask () -> resume 7
+}
+
+guardChain :: Int -> Int -> Int
+guardChain x y
+  | x > 10 && y > 0 = x + y
+  | x == 0 || y == 0 = 0
+  | otherwise = -1
+guardChain _ _ = 999
+
+caseGuards :: Maybe Int -> Int
+caseGuards m = case m of {
+  Nothing -> 0
+  Just v | v > 5 -> v * 10
+  Just v | otherwise -> v + 1
+}
+
+pub testAssumeOk :: Int -> Int
+testAssumeOk n = assume (n > 0) in n * 3
+
+pub main :: Int
+main = testAbortive + testTailResumptive + guardChain 11 2 + guardChain 0 5 + guardChain 3 4 + caseGuards Nothing + caseGuards (Just 6) + caseGuards (Just 3) + testAssumeOk 4

@@ -1,0 +1,29 @@
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+effect Log {
+  logMsg :: String -> Unit
+}
+
+bothEff :: Unit -> <State Int, Log> Int
+bothEff () = perform get ()
+
+onlyLog :: Unit -> <Log> Int
+onlyLog () = handle (bothEff ()) with {
+  return x -> x
+  get () -> resume 7
+}
+
+withOpen :: (Unit -> <State Int | e> Int) -> <|e> Int
+withOpen act = handle (act ()) with {
+  return x -> x
+  get () -> resume 9
+}
+
+runAll :: Int
+runAll = handle (onlyLog () + withOpen bothEff) with {
+  return x -> x
+  logMsg _ -> resume ()
+}

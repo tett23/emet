@@ -1,0 +1,5 @@
+pub main :: Int
+main = 11
+  where {
+    a = 12
+  }

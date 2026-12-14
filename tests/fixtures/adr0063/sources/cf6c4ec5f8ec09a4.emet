@@ -1,0 +1,6 @@
+pub effect Port {
+  open :: Unit -> Unit
+}
+
+pub f :: (path :: String) -> <File path, File "a", Port 443> String
+f path = File.read path

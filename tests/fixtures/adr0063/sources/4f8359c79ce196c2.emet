@@ -1,0 +1,7 @@
+import package::util::{combine}
+
+pub compute :: Int -> Int -> Int
+compute x y = combine x y
+
+pub main :: Int
+main = compute 10 20

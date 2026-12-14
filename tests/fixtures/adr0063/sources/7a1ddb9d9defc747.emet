@@ -1,0 +1,3 @@
+@cmd("block", "price-table")
+pub priceTable :: String -> Int -> String
+priceTable title _ = title

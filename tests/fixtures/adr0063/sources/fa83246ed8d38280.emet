@@ -1,0 +1,2 @@
+f :: Int -> @a Int
+f x = x

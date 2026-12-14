@@ -1,0 +1,2 @@
+main :: (Int, Int)
+main = divMod 1 0

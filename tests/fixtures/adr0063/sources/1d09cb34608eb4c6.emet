@@ -1,0 +1,4 @@
+
+import std::Bytes
+pub middle :: Bytes -> Bytes
+middle bytes = Bytes.slice 1 3 bytes

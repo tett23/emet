@@ -1,0 +1,5 @@
+dup :: Unit -> <File, File> Unit
+dup () = ()
+
+unk :: Unit -> <NoSuchEff> Unit
+unk () = ()

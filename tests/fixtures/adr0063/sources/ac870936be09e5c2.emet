@@ -1,0 +1,98 @@
+inc :: Int -> Int
+inc x = x + 1
+
+add :: Int -> Int -> Int
+add x y = x + y
+
+stepM :: Int -> Maybe Int
+stepM x = Just (x + 10)
+
+dupStr :: Int -> String
+dupStr x = show x
+
+toListM :: Int -> Maybe (List Int)
+toListM x = Just [x, x + 1]
+
+cFunctor :: Maybe Int
+cFunctor = fmap inc (Just 2)
+
+cApplicative :: Maybe Int
+cApplicative = pure 3
+
+cAp :: Maybe Int
+cAp = ap (Just inc) (Just 4)
+
+cLiftA2 :: Maybe Int
+cLiftA2 = liftA2 add (Just 10) (Just 20)
+
+cMonad :: Maybe Int
+cMonad = bind (Just 5) stepM
+
+cSeq :: Maybe Int
+cSeq = seq (Just 1) (Just 9)
+
+cMonadFail :: Maybe Int
+cMonadFail = fail "boom"
+
+cFoldr :: Int
+cFoldr = foldr add 0 [1, 2, 3]
+
+cFoldl :: Int
+cFoldl = foldl' add 0 [1, 2, 3, 4]
+
+cFoldMap :: String
+cFoldMap = foldMap dupStr [1, 2, 3]
+
+cTraversable :: Maybe (List Int)
+cTraversable = sequenceA [Just 1, Just 2]
+
+cTraverse :: Maybe (List Int)
+cTraverse = traverse Just [1, 2, 3]
+
+cBoundedInt8 :: Int8
+cBoundedInt8 = minBound
+
+cBoundedInt8Max :: Int8
+cBoundedInt8Max = maxBound
+
+cBoundedWord8Max :: Word8
+cBoundedWord8Max = maxBound
+
+cSemigroup :: String
+cSemigroup = append "he" "llo"
+
+cMonoid :: List Int
+cMonoid = mconcat [[1, 2], [3]]
+
+cEnum :: Int
+cEnum = fromEnum GT
+
+cEqOrdShow :: (Bool, Bool, Int, String)
+cEqOrdShow = (eq 3 3, neq 3 4, compare 1 2, show EQ)
+
+cNum :: (Int, Int, Int)
+cNum = (abs (-7), negate 4, signum (-9))
+
+cReal :: Rat
+cReal = toRational 5
+
+cIntegral :: (Int, Int)
+cIntegral = (quot 7 2, mod (-7) 3)
+
+cRealFrac :: (Int, Int, Int, Int)
+cRealFrac = (floor 3.7, ceiling 3.2, truncate (-3.7), round 3.5)
+
+cRead :: Maybe Int
+cRead = read "42"
+
+polyOrdEq :: Ord a => a -> a -> Bool
+polyOrdEq x y = eq x y
+
+usePolySuper :: Bool
+usePolySuper = polyOrdEq 5 5
+
+polyMonad :: Monad m => Int -> m Int
+polyMonad x = fmap inc (pure x)
+
+usePolyMonad :: Maybe Int
+usePolyMonad = polyMonad 41

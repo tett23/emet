@@ -1,0 +1,6 @@
+
+import std::Control::Monad::Fix
+strictCycle :: Int -> Maybe Int
+strictCycle n = Just (n + 1)
+pub main :: Maybe Int
+main = MonadFix.mfix strictCycle

@@ -3,6 +3,7 @@
 pub mod cbor;
 pub mod check;
 pub mod compiler;
+pub mod cst;
 pub mod diagnostic;
 pub mod effects;
 pub mod embed;
@@ -19,6 +20,7 @@ pub mod manifest;
 pub mod module;
 pub mod numeric;
 mod packed;
+pub mod parser_backend;
 pub mod pattern;
 pub mod peg_json;
 pub mod profiler;

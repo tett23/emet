@@ -1,0 +1,15 @@
+import package::core
+
+pub data Box a = Box a deriving (Eq, Show)
+
+instance Functor Box where {
+  fmap f (Box x) = Box (f x)
+}
+
+instance Applicative Box where {
+  pure x = Box x
+}
+
+instance Monad Box where {
+  bind (Box x) f = f x
+}

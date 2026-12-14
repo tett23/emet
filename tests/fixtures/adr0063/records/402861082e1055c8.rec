@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "math"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 20 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 30, end: 33 } } }, span: ByteRange { start: 22, end: 33 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("sumPair"), span: ByteRange { start: 41, end: 48 } }, Spanned { node: Record { name: "Pair", fields: [("fstVal", Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 66, end: 68 } }), ("sndVal", Spanned { node: Nat(BigNat { limbs: [32] }), span: ByteRange { start: 79, end: 81 } })] }, span: ByteRange { start: 50, end: 83 } }), span: ByteRange { start: 41, end: 83 } }), where_clauses: [] }), span: ByteRange { start: 34, end: 84 } }] })
+format: ok
+import package::math
+
+main :: Int
+main = sumPair (Pair { fstVal = 10, sndVal = 32 })

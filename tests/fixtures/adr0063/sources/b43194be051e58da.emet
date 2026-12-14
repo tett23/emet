@@ -1,0 +1,89 @@
+import std::Map
+
+add :: Int -> Int -> Int
+add a b = a + b
+
+sum3 :: Int -> Int -> Int -> Int
+sum3 a b c = a + b + c
+
+wrapM :: Int -> Maybe Int
+wrapM x = Just x
+
+wrapL :: Int -> List Int
+wrapL x = [x]
+
+wrapR :: Int -> Either String Int
+wrapR x = Right x
+
+tTrue :: Int -> Bool
+tTrue _ = True
+
+tFalse :: Int -> Bool
+tFalse _ = False
+
+pub testEmpty :: (
+  Maybe Int,
+  Maybe Int,
+  List Int,
+  List Int,
+  List Int,
+  List Int,
+  Maybe String,
+  Maybe String,
+  (List Int, List Int),
+  (List Int, List Int),
+  (List Int, List Int),
+  (List Int, List Int),
+  List (Int, Int, Int),
+  List Int,
+  (List Int, List Int, List Int),
+  Maybe (List Int),
+  Maybe (List Int),
+  Maybe Unit,
+  Maybe Unit,
+  Maybe Unit
+)
+testEmpty = (
+  minimum [],
+  maximum [],
+  scanl1 add [],
+  scanr1 add [],
+  scanl add 5 [],
+  scanr add 5 [],
+  lookup 99 [(1, "a")],
+  lookup 1 [],
+  splitAt (-1) [1],
+  splitAt 5 [],
+  span tTrue [],
+  break tFalse [],
+  zip3 [] [1] [2],
+  zipWith3 sum3 [1] [] [2],
+  unzip3 [],
+  mapM wrapM [],
+  sequence [],
+  mapM_ wrapM [],
+  sequence_ [],
+  sequence_ Nothing
+)
+
+pub emptyMapMList :: List Unit
+emptyMapMList = mapM_ wrapL []
+
+pub emptyMapMEither :: Either String Unit
+emptyMapMEither = mapM_ wrapR []
+
+pub emptySeqList :: List Unit
+emptySeqList = sequence_ []
+
+pub emptySeqEither :: Either String Unit
+emptySeqEither = sequence_ []
+
+pub emptySeqEitherLeft :: Either String Unit
+emptySeqEitherLeft = sequence_ (Left "ignored")
+
+pub testMapLookupAndSeq :: (Maybe String, Maybe String, Maybe Int)
+testMapLookupAndSeq = (
+  lookup 2 [(1, "a"), (2, "b")],
+  Map.lookup 2 (Map.insert 2 "map_b" Map.empty),
+  seq (Just 1) (Just 99)
+)

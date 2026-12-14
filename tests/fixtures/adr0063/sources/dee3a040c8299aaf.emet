@@ -1,0 +1,5 @@
+data Tag = A | B
+instance Ord Tag where {
+  compare A B = -1
+  compare _ _ = 0
+}

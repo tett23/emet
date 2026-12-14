@@ -1,0 +1,1 @@
+_std :: (a -> b -> <|e> c) -> List a -> List b -> <|e> List c

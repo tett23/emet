@@ -1,0 +1,2 @@
+main :: List Int
+main = enumFromTo 1 1000000000

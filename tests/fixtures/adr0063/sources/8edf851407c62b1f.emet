@@ -1,0 +1,24 @@
+
+import std::Control::Arrow
+import std::Control::Monad::Fix
+factStep :: (Int -> Int) -> Maybe (Int -> Int)
+factStep recur = Just (fact recur)
+fact :: lazy (Int -> Int) -> Int -> Int
+fact recur n = n == 0 ? ((-1) + 2) : n * recur (n - 1)
+applyMaybe :: Maybe (Int -> Int) -> Int -> Maybe Int
+applyMaybe value n = case value of {
+  Just f -> Just (f n)
+  Nothing -> Nothing
+}
+feedback :: (Int, Int) -> (Int, Int)
+feedback (n, _) = (n + 1, n)
+identityLoop :: Kleisli Maybe (Int, Int) (Int, Int)
+identityLoop = Kleisli Just
+five :: Int
+five = (-1) + 6
+pub main :: (Maybe Int, Int, Maybe Int)
+main = (
+  applyMaybe (MonadFix.mfix factStep) five,
+  Arrow.loopA feedback five,
+  Arrow.runKleisli (Arrow.loopA identityLoop) five
+)

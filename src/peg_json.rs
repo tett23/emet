@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use crate::cbor::{CborError, parse_cbor, parse_cbor_reader};
+use crate::cbor::{
+    CborError, drop_json_iteratively, parse_cbor, parse_unbounded_cbor, parse_unbounded_cbor_reader,
+};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -66,6 +68,16 @@ pub struct CstNode {
     pub text: Option<String>,
 }
 
+/// Drops trees of any depth without recursion (Emet ADR 0068).
+impl Drop for CstNode {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 /// Expected token item inside a `peg-hs` syntax error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PegExpected {
@@ -94,6 +106,33 @@ pub enum AstValue {
         constructor: String,
         fields: Vec<AstValue>,
     },
+}
+
+impl AstValue {
+    fn items_mut(&mut self) -> Option<&mut Vec<AstValue>> {
+        match self {
+            Self::List(items) | Self::Node { fields: items, .. } => Some(items),
+            Self::Null | Self::Text(_) => None,
+        }
+    }
+
+    fn push_child(&mut self, child: AstValue) {
+        if let Some(items) = self.items_mut() {
+            items.push(child);
+        }
+    }
+}
+
+/// Drops values of any depth without recursion (Emet ADR 0068).
+impl Drop for AstValue {
+    fn drop(&mut self) {
+        let mut stack = self.items_mut().map(std::mem::take).unwrap_or_default();
+        while let Some(mut value) = stack.pop() {
+            if let Some(items) = value.items_mut() {
+                stack.append(items);
+            }
+        }
+    }
 }
 
 /// Top-level `peg-hs parse --format json` payload.
@@ -914,6 +953,15 @@ impl LoadedPegGrammar {
         input: &[u8],
         format: PegPayloadFormat,
     ) -> Result<PegParseOutput, DiagnosticBag> {
+        self.parse_bytes_with(input, format, |bytes| decode_peg_payload(bytes, format))
+    }
+
+    fn parse_bytes_with(
+        &self,
+        input: &[u8],
+        format: PegPayloadFormat,
+        decode: impl FnOnce(&[u8]) -> Result<PegParseOutput, DiagnosticBag>,
+    ) -> Result<PegParseOutput, DiagnosticBag> {
         let c_format = match format {
             PegPayloadFormat::Json => PEGHS_JSON,
             PegPayloadFormat::Cbor => PEGHS_CBOR,
@@ -955,7 +1003,7 @@ impl LoadedPegGrammar {
                         format!("peghs_parse returned status {rc} with empty or null payload"),
                     ));
                 }
-                decode_peg_payload(out_bytes, format)
+                decode(out_bytes)
             }
             2 => Err(decode_non_utf8_parse_error(out_bytes, format)),
             -1 => Err(cbor_diag_bag(
@@ -1015,8 +1063,10 @@ pub fn detect_peg_payload_format(bytes: &[u8]) -> PegPayloadFormat {
 }
 
 /// Decodes a `peg-hs` rc8 CBOR payload into [`PegParseOutput`], reporting errors with `E01014`.
+///
+/// The payload is read without recursion and without a nesting limit (Emet ADR 0068).
 pub fn decode_peg_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
-    decode_cbor_root(parse_cbor(bytes))
+    decode_cbor_root(parse_unbounded_cbor(bytes))
 }
 
 fn decode_cbor_root(root: Result<JsonValue, CborError>) -> Result<PegParseOutput, DiagnosticBag> {
@@ -1030,7 +1080,9 @@ fn decode_cbor_root(root: Result<JsonValue, CborError>) -> Result<PegParseOutput
         }
     };
 
-    decode_root(&root).map_err(|msg| cbor_diag_bag(0, msg))
+    let decoded = decode_root(&root).map_err(|msg| cbor_diag_bag(0, msg));
+    drop_json_iteratively(root);
+    decoded
 }
 
 /// Decodes a `peg-hs` payload using an explicit [`PegPayloadFormat`].
@@ -1351,6 +1403,15 @@ fn env_libpeghs_explicitly_set() -> bool {
         || std::env::var_os("PEGHS_LIB_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// Runs `peg-hs parse --format cbor` on files already on disk (Emet ADR 0063).
+pub fn run_peg_hs_cli_on_file(
+    grammar_path: &Path,
+    input_path: &Path,
+    config: &PegHsConfig,
+) -> Result<PegParseOutput, DiagnosticBag> {
+    run_external_peg_hs_cli(grammar_path, input_path, config)
+}
+
 fn run_external_peg_hs_cli(
     grammar_path: &Path,
     input_path: &Path,
@@ -1403,7 +1464,7 @@ fn run_external_peg_hs_cli(
             Ok(prefix) => {
                 break (
                     !prefix.is_empty(),
-                    decode_cbor_root(parse_cbor_reader(&mut stdout)),
+                    decode_cbor_root(parse_unbounded_cbor_reader(&mut stdout)),
                 );
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1563,7 +1624,39 @@ fn decode_opt_str(val: Option<&JsonValue>, field: &str) -> Result<Option<String>
     }
 }
 
-fn decode_cst(val: &JsonValue) -> Result<CstNode, String> {
+/// Decodes a syntax tree of any depth without recursion (Emet ADR 0068).
+fn decode_cst(root: &JsonValue) -> Result<CstNode, String> {
+    let mut open: Vec<(CstNode, std::slice::Iter<'_, JsonValue>)> = Vec::new();
+    let mut val = root;
+    loop {
+        let (node, kids) = decode_cst_head(val)?;
+        match kids {
+            Some(kids) if !kids.is_empty() => open.push((node, kids.iter())),
+            _ => match open.last_mut() {
+                Some((parent, _)) => parent.children.push(node),
+                None => return Ok(node),
+            },
+        }
+        val = loop {
+            let Some((_, rest)) = open.last_mut() else {
+                unreachable!("a node is open while its children are read")
+            };
+            if let Some(next) = rest.next() {
+                break next;
+            }
+            let Some((done, _)) = open.pop() else {
+                unreachable!("a node is open while its children are read")
+            };
+            match open.last_mut() {
+                Some((parent, _)) => parent.children.push(done),
+                None => return Ok(done),
+            }
+        };
+    }
+}
+
+/// One syntax tree node without its children, and the children to decode.
+fn decode_cst_head(val: &JsonValue) -> Result<(CstNode, Option<&[JsonValue]>), String> {
     let ty_str = val
         .get("type")
         .and_then(JsonValue::as_str)
@@ -1585,17 +1678,13 @@ fn decode_cst(val: &JsonValue) -> Result<CstNode, String> {
         .ok_or_else(|| "missing CST `range`".to_owned())
         .and_then(decode_range)?;
 
-    let (children, text) = match node_type {
+    let (kids, text) = match node_type {
         CstElementType::Rule | CstElementType::Error => {
             let arr = val
                 .get("children")
                 .and_then(JsonValue::as_array)
                 .ok_or("missing `children` on CST node")?;
-            let mut kids = Vec::with_capacity(arr.len());
-            for k in arr {
-                kids.push(decode_cst(k)?);
-            }
-            (kids, None)
+            (Some(arr), None)
         }
         CstElementType::Token => {
             let txt = val
@@ -1603,18 +1692,21 @@ fn decode_cst(val: &JsonValue) -> Result<CstNode, String> {
                 .and_then(JsonValue::as_str)
                 .ok_or("missing `text` on CST token")?
                 .to_owned();
-            (Vec::new(), Some(txt))
+            (None, Some(txt))
         }
     };
 
-    Ok(CstNode {
-        node_type,
-        kind,
-        label,
-        range,
-        children,
-        text,
-    })
+    Ok((
+        CstNode {
+            node_type,
+            kind,
+            label,
+            range,
+            children: Vec::with_capacity(kids.map_or(0, <[JsonValue]>::len)),
+            text,
+        },
+        kids,
+    ))
 }
 
 fn decode_syntax_error(val: &JsonValue) -> Result<PegSyntaxError, String> {
@@ -1652,17 +1744,46 @@ fn decode_syntax_error(val: &JsonValue) -> Result<PegSyntaxError, String> {
     })
 }
 
-fn decode_ast(val: &JsonValue) -> Result<AstValue, String> {
-    match val {
-        JsonValue::Null => Ok(AstValue::Null),
-        JsonValue::String(s) => Ok(AstValue::Text(s.clone())),
-        JsonValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(decode_ast(item)?);
-            }
-            Ok(AstValue::List(out))
+/// Decodes an AST value of any depth without recursion (Emet ADR 0068).
+fn decode_ast(root: &JsonValue) -> Result<AstValue, String> {
+    let mut open: Vec<(AstValue, std::slice::Iter<'_, JsonValue>)> = Vec::new();
+    let mut val = root;
+    loop {
+        let (node, kids) = decode_ast_head(val)?;
+        match kids {
+            Some(kids) if !kids.is_empty() => open.push((node, kids.iter())),
+            _ => match open.last_mut() {
+                Some((parent, _)) => parent.push_child(node),
+                None => return Ok(node),
+            },
         }
+        val = loop {
+            let Some((_, rest)) = open.last_mut() else {
+                unreachable!("a value is open while its items are read")
+            };
+            if let Some(next) = rest.next() {
+                break next;
+            }
+            let Some((done, _)) = open.pop() else {
+                unreachable!("a value is open while its items are read")
+            };
+            match open.last_mut() {
+                Some((parent, _)) => parent.push_child(done),
+                None => return Ok(done),
+            }
+        };
+    }
+}
+
+/// One AST value without its items, and the items to decode.
+fn decode_ast_head(val: &JsonValue) -> Result<(AstValue, Option<&[JsonValue]>), String> {
+    match val {
+        JsonValue::Null => Ok((AstValue::Null, None)),
+        JsonValue::String(s) => Ok((AstValue::Text(s.clone()), None)),
+        JsonValue::Array(items) => Ok((
+            AstValue::List(Vec::with_capacity(items.len())),
+            Some(items.as_slice()),
+        )),
         JsonValue::Object(_) => {
             let ty = val
                 .get("type")
@@ -1678,15 +1799,14 @@ fn decode_ast(val: &JsonValue) -> Result<AstValue, String> {
                 .get("fields")
                 .and_then(JsonValue::as_array)
                 .ok_or("missing `fields` array in AST node")?;
-            let mut fields = Vec::with_capacity(fields_arr.len());
-            for f in fields_arr {
-                fields.push(decode_ast(f)?);
-            }
-            Ok(AstValue::Node {
-                ty,
-                constructor,
-                fields,
-            })
+            Ok((
+                AstValue::Node {
+                    ty,
+                    constructor,
+                    fields: Vec::with_capacity(fields_arr.len()),
+                },
+                Some(fields_arr),
+            ))
         }
         other => Err(format!("unexpected JSON value in AST: {other:?}")),
     }

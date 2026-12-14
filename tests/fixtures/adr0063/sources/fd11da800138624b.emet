@@ -1,0 +1,3 @@
+effect File {
+  read :: String -> String
+}

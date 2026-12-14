@@ -1,0 +1,6 @@
+
+import std::ByteString
+import std::Text
+import std::Text::Encoding
+pub main :: Text -> ByteString -> (Text, Text, Maybe Text)
+main text bytes = (Text.take 2 text, Text.Encoding.decodeUtf8Lenient bytes, Text.Encoding.decodeUtf8 bytes)

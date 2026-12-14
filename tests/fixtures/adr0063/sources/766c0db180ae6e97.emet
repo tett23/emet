@@ -1,0 +1,10 @@
+import std::Map
+
+f :: Int -> Int
+f unusedParam = 1
+  where {
+    deadLocal = 99
+  }
+
+main :: Int
+main = f 10

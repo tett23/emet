@@ -1,0 +1,3 @@
+import "a.emet" ()
+pub main :: Int
+main = 0

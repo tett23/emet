@@ -1,0 +1,1 @@
+_std :: Contravariant f => (a -> b) -> f b -> f a

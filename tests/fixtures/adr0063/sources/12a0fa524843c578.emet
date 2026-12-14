@@ -1,0 +1,3 @@
+pub type Box = Int
+pub val :: Int
+val = 2

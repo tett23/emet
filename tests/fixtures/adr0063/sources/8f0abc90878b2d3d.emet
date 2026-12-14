@@ -1,0 +1,31 @@
+data Box a = Box { unbox :: a }
+
+class ShowVal a where {
+  showVal :: a -> Int
+}
+
+instance ShowVal Int where {
+  showVal x = x
+}
+
+effect Counter {
+  inc :: Int -> Int
+  abortNow :: Int -> Int
+}
+
+withCounter :: (Int -> Int) -> Int -> <Counter> Int
+withCounter f n = f (perform inc n)
+
+twenty :: Int
+twenty = 20
+
+pub main :: Int
+main = handle (withCounter (addOne) (showVal twenty)) with {
+  return x -> x
+  inc n -> resume (n + 1)
+  abortNow code -> code
+}
+  where {
+    addOne :: Int -> Int
+    addOne x = x + 1
+  }

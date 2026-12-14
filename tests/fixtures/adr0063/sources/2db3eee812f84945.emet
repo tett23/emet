@@ -1,0 +1,35 @@
+import std::List
+
+isEven :: Int -> Bool
+isEven 0 = True
+isEven n = isOdd (n - 1)
+
+isOdd :: Int -> Bool
+isOdd 0 = False
+isOdd n = isEven (n - 1)
+
+fib :: Int -> Int
+fib 0 = 0
+fib 1 = 1
+fib n = fib (n - 1) + fib (n - 2)
+
+useLazy :: lazy Int -> Int
+useLazy x = x + x
+
+thunkSum :: Int -> Int
+thunkSum x = a + a + useLazy (lazy (x + 20))
+  where {
+    a = 10 * 3 + 1
+  }
+
+inc :: Int -> Int
+inc x = x + 1
+
+sumInc :: Int -> Int -> Int
+sumInc acc x = acc + inc x
+
+pub runTail :: Bool
+runTail = isEven 100000
+
+pub runAll :: Int
+runAll = thunkSum (fib 8) + List.foldl sumInc 0 [1, 2, 3]

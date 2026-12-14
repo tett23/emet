@@ -1,0 +1,11 @@
+-- unclosed comment paren (
+data User = User { userId :: Int, userName :: String }
+
+greet :: User -> String
+greet u = u.userName ++ "(["
+  where {
+    prefix = "hi"
+  }
+
+broken :: Int ->
+

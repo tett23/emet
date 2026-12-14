@@ -1,0 +1,6 @@
+
+pub value :: Int
+value = n + n
+  where {
+    n = 3
+  }

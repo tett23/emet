@@ -1,0 +1,2 @@
+spoof :: String
+spoof = handle (perform Net.fetch "u") with { return x -> x; Net.fetch _ -> resume "x" }

@@ -1,0 +1,2 @@
+useQual :: std::Maybe Int -> Foo::Result
+useQual x = Foo::map std::id x

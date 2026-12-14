@@ -1,0 +1,10 @@
+effect State s {
+  get :: Unit -> s
+}
+
+bad :: Int
+bad = handle (perform get ()) with {
+  return x -> x
+  return y -> y + 1
+  get () -> resume 0
+}

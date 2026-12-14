@@ -1,0 +1,10 @@
+import std::Test::Spec
+import std::Test::Assert
+first :: Unit -> <Fail> Unit
+first () = assertEqual "first" 1 4
+second :: Unit -> <Fail> Unit
+second () = assertEqual "second" 2 4
+third :: Unit -> <Fail> Unit
+third () = assertEqual "third" 3 4
+tests :: TestTree
+tests = describe "group" [it "tag" first, it "tag" second, it "tag#2" third]

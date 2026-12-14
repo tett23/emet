@@ -1,0 +1,1 @@
+_std :: b -> Either a b -> b

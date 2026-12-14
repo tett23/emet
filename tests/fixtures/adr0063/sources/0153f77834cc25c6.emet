@@ -1,0 +1,2 @@
+pub fb :: Int
+fb = 2

@@ -1,0 +1,57 @@
+ge5 :: Int -> Bool
+ge5 x = x >= 5
+
+inc :: Int -> Int
+inc x = x + 1
+
+add :: Int -> Int -> Int
+add x y = x + y
+
+lt3 :: Int -> Bool
+lt3 x = x < 3
+
+ge3 :: Int -> Bool
+ge3 x = x >= 3
+
+sum3 :: Int -> Int -> Int -> Int
+sum3 a b c = a + b + c
+
+wrapM :: Int -> Maybe Int
+wrapM x = Just (x + 1)
+
+pub main :: (
+  Int, Int, Int, (Int, Int), (Int, Int), Rat, List Int, List Int,
+  List Int, List Int, List Int, List Int, (List Int, List Int),
+  (List Int, List Int), (List Int, List Int), Bool, Maybe String,
+  List (Int, Int, Int), List Int, (List Int, List Int, List Int),
+  Maybe Int, Maybe Int, Maybe (List Int), Maybe (List Int),
+  Maybe Unit, Maybe Unit
+)
+main = (
+  until ge5 inc 1,
+  asTypeOf 7 9,
+  subtract 3 10,
+  quotRem (-7) 3,
+  divMod (-7) 3,
+  realToFrac 3,
+  enumFromTo 1 3,
+  enumFromThenTo 0 2 4,
+  scanl add 0 [1, 2],
+  scanl1 add [1, 2],
+  scanr add 0 [1, 2],
+  scanr1 add [1, 2],
+  splitAt 1 [1, 2],
+  span lt3 [1, 3],
+  break ge3 [1, 3],
+  notElem 9 [1, 2],
+  lookup 1 [(1, "ok")],
+  zip3 [1] [2] [3],
+  zipWith3 sum3 [1] [2] [3],
+  unzip3 [(1, 2, 3)],
+  minimum [2, 1],
+  maximum [2, 1],
+  mapM wrapM [1, 2],
+  sequence [Just 1, Just 2],
+  mapM_ wrapM [1, 2],
+  sequence_ [Just 1, Just 2]
+)

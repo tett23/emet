@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: TypeAlias { annotations: [], vis: Pub, name: "Box", params: [], ty: Spanned { node: Con("Int"), span: ByteRange { start: 15, end: 18 } } }, span: ByteRange { start: 0, end: 18 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "val", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 30, end: 33 } } }, span: ByteRange { start: 19, end: 33 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "val", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [2] }), span: ByteRange { start: 40, end: 41 } }), where_clauses: [] }), span: ByteRange { start: 34, end: 41 } }] })
+format: ok
+pub type Box = Int
+pub val :: Int
+val = 2

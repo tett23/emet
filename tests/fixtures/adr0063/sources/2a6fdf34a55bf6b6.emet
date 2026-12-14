@@ -1,0 +1,2 @@
+pub helper :: Int -> Int
+helper x = x + 1

@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "File"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "roundtrip", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 31, end: 35 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("File"), span: ByteRange { start: 40, end: 44 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("String"), span: ByteRange { start: 46, end: 52 } } }, span: ByteRange { start: 31, end: 52 } } }, span: ByteRange { start: 18, end: 52 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "roundtrip", is_lazy: false, params: [Spanned { node: Unit, span: ByteRange { start: 63, end: 65 } }], body: Simple(Spanned { node: App(Spanned { node: Qualified(["File", "read"]), span: ByteRange { start: 68, end: 77 } }, Spanned { node: String("note.txt"), span: ByteRange { start: 78, end: 88 } }), span: ByteRange { start: 68, end: 88 } }), where_clauses: [] }), span: ByteRange { start: 53, end: 88 } }] })
+format: ok
+import std::File
+
+roundtrip :: Unit -> <File> String
+roundtrip () = File.read "note.txt"

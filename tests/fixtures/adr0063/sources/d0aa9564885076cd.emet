@@ -1,0 +1,4 @@
+pub data Boxed a = Boxed { pub val :: a }
+
+helper :: Int -> Int
+helper n = n + 1

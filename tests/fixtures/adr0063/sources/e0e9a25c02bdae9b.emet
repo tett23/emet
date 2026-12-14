@@ -1,0 +1,7 @@
+import std::Exit
+import std::File
+
+main :: Unit -> <Exit, File> String
+main () = case Exit.exitWith 42 of {
+  () -> File.read "must_not_run.txt"
+}

@@ -1,0 +1,10 @@
+
+pub main :: Int
+main = f 3
+  where {
+    f :: Int -> Int
+    f 0 = 11
+    f n = g (n - 1)
+    g :: Int -> Int
+    g n = f n
+  }

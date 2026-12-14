@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: TypeAlias { annotations: [], vis: Private, name: "Pair", params: [], ty: Spanned { node: EffectAnnotated { effect: EffectRowExpr { effects: [Spanned { node: Con("Console"), span: ByteRange { start: 13, end: 20 } }, Spanned { node: Con("File"), span: ByteRange { start: 22, end: 26 } }], tail: None, bare_vars: [] }, ty: Spanned { node: Unit, span: ByteRange { start: 12, end: 27 } } }, span: ByteRange { start: 12, end: 27 } } }, span: ByteRange { start: 0, end: 27 } }, Spanned { node: TypeAlias { annotations: [], vis: Private, name: "Keep", params: [], ty: Spanned { node: EffectAnnotated { effect: EffectRowExpr { effects: [Spanned { node: Con("File"), span: ByteRange { start: 41, end: 45 } }, Spanned { node: Con("Console"), span: ByteRange { start: 73, end: 80 } }], tail: None, bare_vars: [] }, ty: Spanned { node: Unit, span: ByteRange { start: 40, end: 82 } } }, span: ByteRange { start: 40, end: 82 } } }, span: ByteRange { start: 28, end: 82 } }] })
+format: ok
+type Pair = <Console, File>
+type Keep = <File,
+  -- keep comment order
+  Console >

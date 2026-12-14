@@ -1,0 +1,2 @@
+pub fa :: Int
+fa = 1

@@ -1,0 +1,1 @@
+_std :: Comparison a -> a -> a -> Ordering

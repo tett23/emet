@@ -1,0 +1,22 @@
+import package::helper ()
+import "rel.emet" ()
+import std::Map ()
+import package::mid
+
+bad1 :: Int
+bad1 = secretVal
+
+bad2 :: Int
+bad2 = helper.secretVal
+
+bad3 :: Int
+bad3 = Helper.secretVal
+
+bad4 :: Int
+bad4 = relVal
+
+bad5 :: Int
+bad5 = size (empty)
+
+pub main :: Int
+main = midFn

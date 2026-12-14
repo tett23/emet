@@ -54,6 +54,7 @@ pub fn parse_cbor_with_depth(bytes: &[u8], max_depth: usize) -> Result<JsonValue
 }
 
 /// Decodes one CBOR data item from a buffered reader and requires EOF after the item.
+#[cfg(test)]
 pub(crate) fn parse_cbor_reader(reader: &mut impl BufRead) -> Result<JsonValue, CborError> {
     CborDecoder {
         reader,
@@ -309,6 +310,218 @@ impl<R: BufRead> CborDecoder<R> {
                 start,
                 format!("unsupported CBOR simple value (additional info {other})"),
             )),
+        }
+    }
+}
+
+/// Decodes the `{cst, ast, errors}` CBOR of a peg-hs parse without recursion and without
+/// a nesting limit (Emet ADR 0068).
+///
+/// It accepts and rejects the same forms as [`parse_cbor`], with the same [`CborError`],
+/// except that it accepts nesting deeper than [`DEFAULT_MAX_CBOR_DEPTH`]. The arrays and
+/// maps being read are kept on a stack on the heap. Every item takes at least one byte,
+/// so the stack is never longer than the input.
+pub(crate) fn parse_unbounded_cbor(bytes: &[u8]) -> Result<JsonValue, CborError> {
+    CborDecoder {
+        reader: bytes,
+        input_len: Some(bytes.len()),
+        pos: 0,
+        max_depth: usize::MAX,
+    }
+    .decode_unbounded()
+}
+
+/// [`parse_unbounded_cbor`] on a buffered reader; requires EOF after the item.
+pub(crate) fn parse_unbounded_cbor_reader<R: BufRead>(
+    reader: &mut R,
+) -> Result<JsonValue, CborError> {
+    CborDecoder {
+        reader,
+        input_len: None,
+        pos: 0,
+        max_depth: usize::MAX,
+    }
+    .decode_unbounded()
+}
+
+/// Drops a [`JsonValue`] of any depth without recursion.
+pub(crate) fn drop_json_iteratively(value: JsonValue) {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            JsonValue::Array(items) => stack.extend(items),
+            JsonValue::Object(members) => stack.extend(members.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+/// An array or map whose items are being read by [`CborDecoder::decode_unbounded`].
+enum Open {
+    Array {
+        items: Vec<JsonValue>,
+        remaining: usize,
+    },
+    Map {
+        members: Vec<(String, JsonValue)>,
+        key: Option<String>,
+        remaining: usize,
+    },
+}
+
+impl Open {
+    fn into_items(self) -> Vec<JsonValue> {
+        match self {
+            Self::Array { items, .. } => items,
+            Self::Map { members, .. } => members.into_iter().map(|(_, v)| v).collect(),
+        }
+    }
+}
+
+/// The next step of [`CborDecoder::decode_unbounded`]: a whole item, or an array or map
+/// whose items follow.
+enum Head {
+    Item(JsonValue),
+    Open(Open),
+}
+
+impl<R: BufRead> CborDecoder<R> {
+    fn decode_unbounded(&mut self) -> Result<JsonValue, CborError> {
+        let mut open = Vec::new();
+        let result = self.unbounded_item(&mut open);
+        // Items read before an error may be deep; nothing here drops them recursively.
+        open.into_iter()
+            .flat_map(Open::into_items)
+            .for_each(drop_json_iteratively);
+        let value = result?;
+        match self.reader.read_exact(&mut [0]) {
+            Ok(()) => {
+                drop_json_iteratively(value);
+                Err(self.err_here("unexpected trailing bytes after CBOR data item"))
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(value),
+            Err(err) => {
+                drop_json_iteratively(value);
+                Err(self.err_here(format!("failed to read CBOR input: {err}")))
+            }
+        }
+    }
+
+    /// Reads one item into `open` until the outermost item is complete.
+    fn unbounded_item(&mut self, open: &mut Vec<Open>) -> Result<JsonValue, CborError> {
+        loop {
+            if let Some(Open::Map {
+                key: key @ None, ..
+            }) = open.last_mut()
+            {
+                *key = Some(self.read_map_key()?);
+            }
+            let mut done = match self.read_head()? {
+                Head::Open(o) => {
+                    open.push(o);
+                    continue;
+                }
+                Head::Item(v) => v,
+            };
+            loop {
+                match open.last_mut() {
+                    None => return Ok(done),
+                    Some(Open::Array { items, remaining }) => {
+                        items.push(done);
+                        *remaining -= 1;
+                        if *remaining > 0 {
+                            break;
+                        }
+                    }
+                    Some(Open::Map {
+                        members,
+                        key,
+                        remaining,
+                    }) => {
+                        members.push((key.take().unwrap_or_default(), done));
+                        *remaining -= 1;
+                        if *remaining > 0 {
+                            break;
+                        }
+                    }
+                }
+                done = match open.pop() {
+                    Some(Open::Array { items, .. }) => JsonValue::Array(items),
+                    Some(Open::Map { members, .. }) => JsonValue::Object(members),
+                    None => unreachable!("the stack was not empty"),
+                };
+            }
+        }
+    }
+
+    fn read_map_key(&mut self) -> Result<String, CborError> {
+        let key_start = self.pos;
+        let key_ib = self.read_byte()?;
+        let key_major = key_ib >> 5;
+        if key_major != 3 {
+            return Err(self.err_at(
+                key_start,
+                format!(
+                    "CBOR map key must be a UTF-8 text string (major type 3), found major type {key_major}"
+                ),
+            ));
+        }
+        self.read_text_body(key_start, key_ib & 0x1f)
+    }
+
+    /// The header of one item: a scalar is read whole; an empty array or map is whole too.
+    fn read_head(&mut self) -> Result<Head, CborError> {
+        let start = self.pos;
+        let ib = self.read_byte()?;
+        let major = ib >> 5;
+        let info = ib & 0x1f;
+        match major {
+            4 => {
+                let len = self.read_len(start, info, 1)?;
+                let items = Vec::with_capacity(self.input_len.map_or(0, |_| len));
+                Ok(if len == 0 {
+                    Head::Item(JsonValue::Array(items))
+                } else {
+                    Head::Open(Open::Array {
+                        items,
+                        remaining: len,
+                    })
+                })
+            }
+            5 => {
+                let len = self.read_len(start, info, 2)?;
+                let members = Vec::with_capacity(self.input_len.map_or(0, |_| len));
+                Ok(if len == 0 {
+                    Head::Item(JsonValue::Object(members))
+                } else {
+                    Head::Open(Open::Map {
+                        members,
+                        key: None,
+                        remaining: len,
+                    })
+                })
+            }
+            0 => Ok(Head::Item(JsonValue::Number(
+                self.read_uint_arg(start, info)?.to_string(),
+            ))),
+            1 => {
+                let n = self.read_uint_arg(start, info)?;
+                let signed = -1_i128 - i128::from(n);
+                let val = i64::try_from(signed).map_err(|_| {
+                    self.err_at(
+                        start,
+                        format!("negative CBOR integer {signed} overflows signed 64-bit range"),
+                    )
+                })?;
+                Ok(Head::Item(JsonValue::Number(val.to_string())))
+            }
+            2 => Err(self.err_at(start, "CBOR byte strings (major type 2) are not supported")),
+            3 => self
+                .read_text_body(start, info)
+                .map(|s| Head::Item(JsonValue::String(s))),
+            6 => Err(self.err_at(start, "CBOR semantic tags (major type 6) are not supported")),
+            7 => self.parse_simple_or_float(start, info).map(Head::Item),
+            _ => unreachable!("3-bit major type is always <= 7"),
         }
     }
 }

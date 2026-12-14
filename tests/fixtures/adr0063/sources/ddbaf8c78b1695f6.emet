@@ -1,0 +1,3 @@
+import "a.emet" ()
+pub b :: Int
+b = 2

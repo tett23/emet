@@ -1,0 +1,10 @@
+class MyTag a where {
+  tagOf :: a -> Int
+}
+
+instance MyTag Nat where {
+  tagOf n = n + 1
+}
+__emet_repl_expr__ = (
+tagOf 41
+)

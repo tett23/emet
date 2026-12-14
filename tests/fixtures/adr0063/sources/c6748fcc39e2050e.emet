@@ -1,0 +1,8 @@
+
+import std::Control::Arrow
+inc :: Int -> Int
+inc x = x + 1
+input :: Int
+input = (-1) + 4
+pub main :: Int
+main = Arrow.appA (inc, input)

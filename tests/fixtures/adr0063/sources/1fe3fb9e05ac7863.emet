@@ -1,0 +1,28 @@
+import std::Int
+import std::Word
+import std::Bits
+import std::Ratio
+import std::Eq
+import std::Ord
+import std::Enum
+import std::Real
+import std::Integral
+import std::Fractional
+import std::RealFrac
+import std::Semigroup
+import std::Monoid
+import std::Functor
+import std::Applicative
+import std::Monad
+import std::MonadFail
+import std::Foldable
+import std::Traversable
+
+inc :: Int -> Int
+inc x = x + 1
+
+step :: Int -> Maybe Int
+step x = Just (x + 1)
+
+main :: (Int16, Int32, Int64, Nat, Nat, Int, Int, Rat, (Int, Rat), Ordering, Int, Int, Maybe Int)
+main = (Int.sub16 (Int.toInt16 10) (Int.toInt16 3), Int.mul32 (Int.toInt32 6) (Int.toInt32 7), Int.add64 (Int.toInt64 100) (Int.toInt64 23), Word.add16 (Word.toWord16 100) (Word.toWord16 20), Word.sub32 (Word.toWord32 50) (Word.toWord32 8), Bits.clearBit 15 1, Bits.complementBit 5 0, Ratio.add (Ratio.fromInt 1) (Ratio.fromInt 2), Ratio.properFraction 3.5, Ord.ordering 1 2, Enum.toEnum 1, Integral.toInteger 9, Traversable.mapMaybe inc (Applicative.pureMaybe 4))

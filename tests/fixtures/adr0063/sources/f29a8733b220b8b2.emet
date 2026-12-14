@@ -1,0 +1,5 @@
+pub f :: Int -> Int
+f x = x + y
+  where {
+    y = 20 + 22
+  }

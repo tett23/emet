@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Prelude"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 19 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 20, end: 36 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Test", "Assert"]), items: Module, empty: false }, span: ByteRange { start: 37, end: 61 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "math"]), items: Module, empty: false }, span: ByteRange { start: 62, end: 82 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "io_helpers", "format"]), items: Module, empty: false }, span: ByteRange { start: 83, end: 117 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 127, end: 130 } } }, span: ByteRange { start: 119, end: 130 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 138, end: 139 } }), where_clauses: [] }), span: ByteRange { start: 131, end: 139 } }] })
+format: ok
+import std::Prelude
+import std::List
+import std::Test::Assert
+import package::math
+import package::io_helpers::format
+
+main :: Int
+main = 1

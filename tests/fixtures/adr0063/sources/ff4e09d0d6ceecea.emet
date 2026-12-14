@@ -1,0 +1,37 @@
+f1 :: Int -> Int
+f1 x = x + 1
+f2 :: Int -> Int
+f2 x = x + 2
+f3 :: Int -> Int
+f3 x = x + 3
+f4 :: Int -> Int
+f4 x = x + 4
+f5 :: Int -> Int
+f5 x = x + 5
+f6 :: Int -> Int
+f6 x = x + 6
+f7 :: Int -> Int
+f7 x = x + 7
+f8 :: Int -> Int
+f8 x = x + 8
+f9 :: Int -> Int
+f9 x = x + 9
+f10 :: Int -> Int
+f10 x = x + 10
+f11 :: Int -> Int
+f11 x = x + 11
+f12 :: Int -> Int
+f12 x = x + 12
+f13 :: Int -> Int
+f13 x = x + 13
+f14 :: Int -> Int
+f14 x = x + 14
+f15 :: Int -> Int
+f15 x = x + 15
+f16 :: Int -> Int
+f16 x = x + 16
+f17 :: Int -> Int
+f17 x = x + 17
+f18 :: Int -> Int
+f18 x = x + 18
+f19 :: Int -> Int

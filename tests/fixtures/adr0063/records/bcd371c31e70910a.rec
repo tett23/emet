@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "fa", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 28, end: 31 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 35, end: 38 } } }, span: ByteRange { start: 28, end: 38 } } }, span: ByteRange { start: 18, end: 38 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "fa", is_lazy: false, params: [Spanned { node: Var("unused"), span: ByteRange { start: 42, end: 48 } }], body: Simple(Spanned { node: App(Spanned { node: Var("fb"), span: ByteRange { start: 51, end: 53 } }, Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 54, end: 55 } }), span: ByteRange { start: 51, end: 55 } }), where_clauses: [] }), span: ByteRange { start: 39, end: 55 } }] })
+format: ok
+import package::b
+pub fa :: Int -> Int
+fa unused = fb 1

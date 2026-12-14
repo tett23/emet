@@ -1,0 +1,3 @@
+@import
+pub f :: Int
+f = 1

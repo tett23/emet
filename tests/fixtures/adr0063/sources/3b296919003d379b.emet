@@ -1,0 +1,5 @@
+-- | Doubles an integer.
+-- >>> doubleIt 6
+-- 12
+doubleIt :: Int -> Int
+doubleIt x = x * 2

@@ -1,0 +1,9 @@
+import package::helper ()
+import "rel.emet" ()
+import std::List
+
+main :: Int
+main = 1
+
+probe :: Int
+probe = hiddenFn

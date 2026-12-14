@@ -1,0 +1,13 @@
+import package::helper
+import std::List
+
+data Box = Box Int
+
+applyBox :: Box -> Int -> Int
+applyBox (Box v) unusedArg = helper v + v
+  where {
+    dead = 1
+  }
+
+pub main :: Int
+main = applyBox (Box 5) 0

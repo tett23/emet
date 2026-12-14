@@ -1,0 +1,2 @@
+pub @a f :: Int
+f = 1

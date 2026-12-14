@@ -1,0 +1,5 @@
+import package::parent::child::{for_super}
+import package::parent::sub::inner::{scoped_fn}
+
+ok_super :: Int
+ok_super = for_super + scoped_fn

@@ -1,0 +1,2 @@
+my_mul :: Int -> Int
+my_mul x = x * 3

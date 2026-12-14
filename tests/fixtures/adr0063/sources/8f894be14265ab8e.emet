@@ -1,0 +1,9 @@
+effect Ask {
+  ask :: Unit -> Int
+}
+
+pub main :: Int
+main = handle (perform ask ()) with {
+  return x -> x
+  ask () -> resume 42
+}

@@ -1,0 +1,10 @@
+data Stream = SCons Int Stream
+
+pub headPair :: Int -> Int
+headPair _x = case a of {
+  SCons h _ -> h
+}
+  where {
+    a = SCons 10 b
+    b = SCons 20 a
+  }

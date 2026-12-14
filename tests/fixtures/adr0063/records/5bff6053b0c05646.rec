@@ -1,0 +1,4 @@
+module: None
+diag: E01009 1:1 0..2
+diag: E01009 2:1 2..5
+format: err E01009 E01009

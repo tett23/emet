@@ -1,0 +1,8 @@
+helper :: Maybe Int -> <Fail> Int
+helper m = case m of {
+  Nothing -> 0
+  Just _ -> perform Fail.fail "boom"
+}
+
+pub main :: Int
+main = 1

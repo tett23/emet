@@ -1,0 +1,1 @@
+_std :: (Functor f, Contravariant f) => f a -> f b

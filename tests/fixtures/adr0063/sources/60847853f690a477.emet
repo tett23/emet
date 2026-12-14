@@ -1,0 +1,2 @@
+bad :: (Int -> e Int) -> Int -> Int
+bad f x = f x

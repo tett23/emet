@@ -1,0 +1,12 @@
+import package::a::*
+import package::b
+import package::c ()
+
+userId :: Int -> Int
+userId n = n + 1
+
+fmap :: Int -> Int
+fmap n = n + 2
+
+pub main :: Int
+main = shared + b.shared + userId 3 + fmap 4

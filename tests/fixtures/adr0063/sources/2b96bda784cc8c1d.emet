@@ -1,0 +1,6 @@
+import std::File
+
+main :: Unit -> <File> String
+main () = case File.write "out.txt" "saved" of {
+  () -> File.read "greeting.txt"
+}

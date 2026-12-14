@@ -279,11 +279,8 @@ fn adr0018_i2_non_shortest_indefinite_float_trailing_and_depth_257_rejected_with
         parse_cbor(&depth_257).is_err(),
         "depth 257 must be rejected"
     );
-    let depth_bag = decode_peg_cbor(&depth_257).expect_err("depth 257 rejected by decode_peg_cbor");
-    assert_eq!(
-        depth_bag.resolve()[0].code(),
-        DiagnosticCode::from_static("E01014")
-    );
+    // peg-hs parse results are decoded without a depth limit (Emet ADR 0068); see
+    // `adr0068_peg_hs_result_deeper_than_256_is_accepted` in tests/adr0068.rs.
 
     // Valid CBOR that violates peg-hs { cst, ast, errors } schema -> E01014.
     let bad_schema =

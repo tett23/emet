@@ -1,0 +1,5 @@
+import "broken.emet" ()
+import package::broken_mod ()
+
+pub main :: Int
+main = 1

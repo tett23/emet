@@ -1,0 +1,5 @@
+{-# LANGUAGE Foo #-}
+{-# INLINE f #-}
+#pragma once
+symVal :: Symbol
+symVal = {-# INLINE #-}:ok

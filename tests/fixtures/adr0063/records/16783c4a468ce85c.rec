@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: Var("main"), span: ByteRange { start: 26, end: 30 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 32 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    main
+)

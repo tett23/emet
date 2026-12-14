@@ -1,0 +1,3 @@
+import package::secret::{hidden}
+pub main :: Int
+main = hidden

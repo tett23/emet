@@ -1,0 +1,1 @@
+_std :: Applicative f => (a -> b -> <|e> c) -> f a -> f b -> <|e> f c

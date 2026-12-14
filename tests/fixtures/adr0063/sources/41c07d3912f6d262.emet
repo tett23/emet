@@ -1,0 +1,24 @@
+-- {-# LANGUAGE GADTs #-}
+-- #pragma once
+@pragma
+@pragma("a", count = 1)
+pub pragma :: Int -> Int
+pragma x = x
+
+msg1 :: String
+msg1 = "{-# LANGUAGE GADTs #-}"
+
+msg2 :: String
+msg2 = "#pragma once"
+
+sym1 :: Symbol
+sym1 = :"#pragma"
+
+sym2 :: Symbol
+sym2 = :pragma
+
+ch :: Char
+ch = '#'
+
+main :: Int
+main = pragma 42

@@ -1,0 +1,12 @@
+module: Some(Module { decls: [Spanned { node: Effect { annotations: [], vis: Private, name: "State", params: [TypeParam { name: "s", kind: None }], ops: [Spanned { node: EffectOpSig { name: "get", ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 26, end: 30 } }, effect: None, ret: Spanned { node: Var("s"), span: ByteRange { start: 34, end: 35 } } }, span: ByteRange { start: 26, end: 35 } } }, span: ByteRange { start: 19, end: 35 } }] }, span: ByteRange { start: 0, end: 37 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "bad", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 46, end: 49 } } }, span: ByteRange { start: 39, end: 49 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bad", is_lazy: false, params: [], body: Simple(Spanned { node: Handle { body: Spanned { node: Perform { effect: None, op: "get", args: [Spanned { node: Unit, span: ByteRange { start: 76, end: 78 } }] }, span: ByteRange { start: 64, end: 78 } }, return_clauses: [Spanned { node: HandleReturnClause { pat: Spanned { node: Var("x"), span: ByteRange { start: 96, end: 97 } }, body: Spanned { node: Var("x"), span: ByteRange { start: 101, end: 102 } } }, span: ByteRange { start: 89, end: 102 } }, Spanned { node: HandleReturnClause { pat: Spanned { node: Var("y"), span: ByteRange { start: 112, end: 113 } }, body: Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("y"), span: ByteRange { start: 117, end: 118 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 121, end: 122 } } }, span: ByteRange { start: 117, end: 122 } } }, span: ByteRange { start: 105, end: 122 } }], op_clauses: [Spanned { node: HandleOpClause { effect: None, op: "get", params: [Spanned { node: Unit, span: ByteRange { start: 129, end: 131 } }], body: Spanned { node: App(Spanned { node: Resume, span: ByteRange { start: 135, end: 141 } }, Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 142, end: 143 } }), span: ByteRange { start: 135, end: 143 } } }, span: ByteRange { start: 125, end: 143 } }] }, span: ByteRange { start: 56, end: 145 } }), where_clauses: [] }), span: ByteRange { start: 50, end: 145 } }] })
+format: ok
+effect State s {
+  get :: Unit -> s
+}
+
+bad :: Int
+bad = handle (perform get ()) with {
+  return x -> x
+  return y -> y + 1
+  get () -> resume 0
+}

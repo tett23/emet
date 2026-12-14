@@ -1,0 +1,7 @@
+import dep
+
+secret :: Int -> Int
+secret x = x + 9999
+
+pub main :: Int
+main = dep.useSecret 5 + secret 1

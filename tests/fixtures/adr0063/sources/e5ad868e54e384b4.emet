@@ -1,0 +1,3 @@
+import package::a
+pub fb :: Int
+fb = 2

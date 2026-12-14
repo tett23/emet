@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 25 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("src/rel.emet"), items: Module, empty: false }, span: ByteRange { start: 26, end: 47 } }] })
+format: ok
+import package::helper ()
+import "src/rel.emet"

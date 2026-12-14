@@ -1,0 +1,8 @@
+import helper
+my_add :: Int -> Int
+my_add x = x + 1
+my_mul :: Int -> Int
+my_mul x = x * 3
+__emet_repl_expr__ = (
+Console.print "blocked"
+)

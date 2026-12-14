@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "inc", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 21, end: 24 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 28, end: 31 } } }, span: ByteRange { start: 21, end: 31 } } }, span: ByteRange { start: 14, end: 31 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "inc", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 36, end: 37 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 40, end: 41 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 44, end: 45 } } }, span: ByteRange { start: 40, end: 45 } }), where_clauses: [] }), span: ByteRange { start: 32, end: 45 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("inc"), span: ByteRange { start: 69, end: 72 } }, Spanned { node: Nat(BigNat { limbs: [5] }), span: ByteRange { start: 73, end: 74 } }), span: ByteRange { start: 69, end: 74 } }), where_clauses: [] }), span: ByteRange { start: 46, end: 76 } }] })
+format: ok
+import helper
+inc :: Int -> Int
+inc x = x + 1
+__emet_repl_expr__ = (
+    inc 5
+)

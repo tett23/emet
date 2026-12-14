@@ -1,0 +1,2 @@
+f :: (p :: String) -> String -> <File p> Unit
+f p s = File.write p s

@@ -1,0 +1,33 @@
+effect E { op :: Unit -> Int }
+pub missingVar :: Int
+missingVar = noSuchIdent
+
+pub cycleThunk :: Int
+cycleThunk = a
+  where {
+    a = b + 1
+    b = a + 1
+  }
+
+pub nonExhaustive :: Int -> Int
+nonExhaustive 0 = 1
+
+pub badCase :: Int -> Int
+badCase x = case x of { 1 -> 10 }
+
+pub badReturnCount :: Int
+badReturnCount = handle 1 with {
+  return x -> x
+  return y -> y + 1
+}
+
+pub badHostHandle :: Int
+badHostHandle = handle 1 with {
+  Console.print s -> resume ()
+}
+
+pub badResume :: Int
+badResume = resume
+
+pub badUnhandled :: Int
+badUnhandled = perform E.op ()

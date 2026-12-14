@@ -1,0 +1,21 @@
+
+import std::Arrow
+other :: String -> String
+other _ = "ok"
+liftLeft :: Int -> Maybe String
+liftLeft n = Just (show n)
+liftRight :: String -> Maybe String
+liftRight _ = Nothing
+number :: Int
+number = (-1) + 4
+left :: Either Int String
+left = Left number
+right :: Either Int String
+right = Right "x"
+pub main :: (String, String, Maybe String, Maybe String)
+main = (
+  Arrow.fanin show other left,
+  Arrow.fanin show other right,
+  Arrow.runKleisli (Arrow.fanin (Kleisli liftLeft) (Kleisli liftRight)) left,
+  Arrow.runKleisli (Arrow.fanin (Kleisli liftLeft) (Kleisli liftRight)) right
+)

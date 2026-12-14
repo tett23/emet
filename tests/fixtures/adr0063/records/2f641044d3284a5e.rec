@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["helper"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: FieldAccess { target: Spanned { node: Var("helper"), span: ByteRange { start: 37, end: 43 } }, field: "offsetDouble" }, span: ByteRange { start: 37, end: 56 } }, Spanned { node: Nat(BigNat { limbs: [5] }), span: ByteRange { start: 57, end: 58 } }), span: ByteRange { start: 37, end: 58 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 60 } }] })
+format: ok
+import helper
+__emet_repl_expr__ = (
+    helper.offsetDouble 5
+)

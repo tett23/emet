@@ -1,0 +1,2 @@
+my_helper :: Unit -> Int
+my_helper () = 42

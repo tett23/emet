@@ -1,0 +1,10 @@
+import package::alpha::{secret, pkg_helper, Book}
+
+bad_ref :: Int
+bad_ref = secret
+
+ok_pkg :: Int
+ok_pkg = pkg_helper
+
+bad_book :: Book
+bad_book = Book { title = "Emet", pages = 100 }

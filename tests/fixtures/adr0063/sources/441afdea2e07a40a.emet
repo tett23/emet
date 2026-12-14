@@ -1,0 +1,5 @@
+import package::a
+import package::b
+
+pub(super) bad_root_super :: Int
+bad_root_super = 1

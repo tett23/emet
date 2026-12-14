@@ -1,0 +1,25 @@
+import package::helper::{buildGolemInline}
+import package::sub::{mkBox, Boxed}
+
+pub data Inline = Text String
+
+pub mkEntryInline :: String -> Inline
+mkEntryInline s = Text s
+
+pub mkSubBox :: Int -> Boxed
+mkSubBox n = mkBox n
+
+pub mkPartialAndWrap :: String -> Inline
+mkPartialAndWrap s = applyF Text s
+  where {
+    applyF f x = f x
+  }
+
+pub mkBuiltinMaybe :: Int -> Maybe Int
+mkBuiltinMaybe n = Just n
+
+pub echoEntryInline :: Inline -> Inline
+echoEntryInline x = x
+
+pub main :: Int
+main = 0

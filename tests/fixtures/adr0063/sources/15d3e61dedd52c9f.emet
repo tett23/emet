@@ -1,0 +1,4 @@
+unsafeHead :: Maybe Int -> Int
+unsafeHead x = case x of {
+  Just v -> v
+}

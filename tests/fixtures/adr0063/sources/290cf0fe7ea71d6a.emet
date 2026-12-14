@@ -1,0 +1,6 @@
+
+import std::Control::Arrow
+emptyList :: Kleisli List Int Int
+emptyList = Arrow.zeroArrow
+pub main :: (List Int, Maybe Int)
+main = (Arrow.runKleisli emptyList 3, Arrow.runKleisli Arrow.zeroArrow 3)

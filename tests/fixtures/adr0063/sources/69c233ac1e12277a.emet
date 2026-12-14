@@ -1,0 +1,4 @@
+import dep::live::*
+
+pub main :: Int
+main = depVal

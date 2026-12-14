@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "nope"]), items: Empty, empty: true }, span: ByteRange { start: 0, end: 23 } }, Spanned { node: Import { annotations: [], vis: Private, target: RelativePath("missing.emet"), items: Empty, empty: true }, span: ByteRange { start: 24, end: 48 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "NoSuchModule"]), items: Empty, empty: true }, span: ByteRange { start: 49, end: 76 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 90, end: 93 } } }, span: ByteRange { start: 78, end: 93 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [] }), span: ByteRange { start: 101, end: 102 } }), where_clauses: [] }), span: ByteRange { start: 94, end: 102 } }] })
+format: ok
+import package::nope ()
+import "missing.emet" ()
+import std::NoSuchModule ()
+
+pub main :: Int
+main = 0

@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Pub, name: "Traffic", params: [], ctors: [Spanned { node: DataCtor { name: "Red", kind: Positional([]) }, span: ByteRange { start: 19, end: 22 } }, Spanned { node: DataCtor { name: "Green", kind: Positional([]) }, span: ByteRange { start: 25, end: 30 } }], deriving: [] }, span: ByteRange { start: 0, end: 30 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "measure", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 46, end: 49 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 53, end: 56 } } }, span: ByteRange { start: 46, end: 56 } } }, span: ByteRange { start: 31, end: 56 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "measure", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 65, end: 66 } }], body: Simple(Spanned { node: Var("x"), span: ByteRange { start: 69, end: 70 } }), where_clauses: [] }), span: ByteRange { start: 57, end: 70 } }, Spanned { node: Effect { annotations: [], vis: Pub, name: "Ping", params: [], ops: [Spanned { node: EffectOpSig { name: "ping", ty: Spanned { node: Fun { param: Spanned { node: Unit, span: ByteRange { start: 99, end: 103 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 107, end: 110 } } }, span: ByteRange { start: 99, end: 110 } } }, span: ByteRange { start: 91, end: 110 } }] }, span: ByteRange { start: 71, end: 112 } }] })
+format: ok
+pub data Traffic = Red | Green
+pub measure :: Int -> Int
+measure x = x
+pub effect Ping {
+  ping :: Unit -> Int
+}

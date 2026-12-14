@@ -1,0 +1,2 @@
+pub badUse :: Color -> Int
+badUse c = tagOf c

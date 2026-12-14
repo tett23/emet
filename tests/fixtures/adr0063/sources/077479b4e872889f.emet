@@ -1,0 +1,3 @@
+@Upper
+pub f :: Int
+f = 1

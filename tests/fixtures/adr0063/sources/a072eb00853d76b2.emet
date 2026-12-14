@@ -1,0 +1,9 @@
+import ui::*
+import package::mid::{formatPair}
+
+pub classify :: Inline -> String
+classify x = case x of {
+  Text s -> formatPair (Text s) 0
+  Strong s -> formatPair (Strong s) 1
+  Em n -> formatPair (Em n) n
+}

@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 27, end: 30 } }, effect: Some(EffectRowExpr { effects: [Spanned { node: Con("Console"), span: ByteRange { start: 35, end: 42 } }, Spanned { node: Con("State"), span: ByteRange { start: 44, end: 49 } }], tail: None, bare_vars: [] }), ret: Spanned { node: Con("Int"), span: ByteRange { start: 51, end: 54 } } }, span: ByteRange { start: 27, end: 54 } } }, span: ByteRange { start: 18, end: 54 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 57, end: 58 } }], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("x"), span: ByteRange { start: 61, end: 62 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 65, end: 66 } } }, span: ByteRange { start: 61, end: 66 } }), where_clauses: [] }), span: ByteRange { start: 55, end: 66 } }] })
+format: ok
+-- Header comment
+pub f :: Int -> <Console, State> Int
+f x = x + 1

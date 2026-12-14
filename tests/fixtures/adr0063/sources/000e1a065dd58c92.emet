@@ -1,0 +1,38 @@
+effect Choice {
+  choose :: Unit -> Bool
+}
+
+pickSum :: Unit -> <Choice> Int
+pickSum () = (perform choose () ? 1 : 2) + (perform choose () ? 10 : 20)
+
+allChoices :: List Int
+allChoices = handle (pickSum ()) with {
+  return x -> [x]
+  choose () -> resume True ++ resume False
+}
+
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+counterProg :: Unit -> <State Int> Int
+counterProg () = incThenRead (perform put (perform get () + 5))
+  where {
+    incThenRead _ = perform get ()
+  }
+
+runState :: Int -> (Unit -> <State Int> Int) -> Int
+runState init act = (handle (act ()) with {
+  return x -> constFn x
+  get () -> getStep resume
+  put v -> putStep resume v
+}) init
+  where {
+    constFn x _ = x
+    getStep k s = k s s
+    putStep k v _ = k () v
+  }
+
+stateOut :: Int
+stateOut = runState 10 counterProg

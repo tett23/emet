@@ -1,0 +1,2 @@
+main :: Maybe Int
+main = alt Nothing (Just 7)

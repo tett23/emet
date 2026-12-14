@@ -1,0 +1,5 @@
+requirePos :: {n :: Int | n > 0} -> Int
+requirePos n = n
+
+main :: Int
+main = requirePos 5

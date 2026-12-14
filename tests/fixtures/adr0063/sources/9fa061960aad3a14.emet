@@ -1,0 +1,1 @@
+_std :: (Foldable t, MonadPlus m) => t (m a) -> m a

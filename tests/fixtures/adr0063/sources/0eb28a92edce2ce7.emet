@@ -1,0 +1,16 @@
+
+import std::Control::Arrow
+addOne :: Int -> Maybe Int
+addOne n = Just (n + 1)
+addTwo :: Int -> Maybe Int
+addTwo n = Just (n + 2)
+a :: Kleisli Maybe Int Int
+a = Kleisli addOne
+b :: Kleisli Maybe Int Int
+b = Kleisli addTwo
+first :: Int
+first = (-1) + 2
+second :: Int
+second = (-1) + 6
+pub main :: Maybe (Int, Int)
+main = Arrow.runKleisli (Arrow.splitA a b) (first, second)

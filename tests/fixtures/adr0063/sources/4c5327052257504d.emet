@@ -1,0 +1,5 @@
+pub(package) step :: Int -> Int
+step x = x + 1
+
+pub doubleStep :: Int -> Int
+doubleStep x = step (step x)

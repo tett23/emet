@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "name", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Symbol"), span: ByteRange { start: 12, end: 18 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 22, end: 28 } } }, span: ByteRange { start: 12, end: 28 } } }, span: ByteRange { start: 0, end: 28 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "fromString", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 48, end: 54 } }, effect: None, ret: Spanned { node: Con("Symbol"), span: ByteRange { start: 58, end: 64 } } }, span: ByteRange { start: 48, end: 64 } } }, span: ByteRange { start: 30, end: 64 } }] })
+format: ok
+pub name :: Symbol -> String
+
+pub fromString :: String -> Symbol

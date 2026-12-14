@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "badUse", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Color"), span: ByteRange { start: 14, end: 19 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 23, end: 26 } } }, span: ByteRange { start: 14, end: 26 } } }, span: ByteRange { start: 0, end: 26 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "badUse", is_lazy: false, params: [Spanned { node: Var("c"), span: ByteRange { start: 34, end: 35 } }], body: Simple(Spanned { node: App(Spanned { node: Var("tagOf"), span: ByteRange { start: 38, end: 43 } }, Spanned { node: Var("c"), span: ByteRange { start: 44, end: 45 } }), span: ByteRange { start: 38, end: 45 } }), where_clauses: [] }), span: ByteRange { start: 27, end: 45 } }] })
+format: ok
+pub badUse :: Color -> Int
+badUse c = tagOf c

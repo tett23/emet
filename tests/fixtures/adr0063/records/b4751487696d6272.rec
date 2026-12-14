@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "half", is_lazy: false, ty: Spanned { node: Con("Rat"), span: ByteRange { start: 8, end: 11 } } }, span: ByteRange { start: 0, end: 11 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "half", is_lazy: false, params: [], body: Simple(Spanned { node: Rat(BigRat { num: BigInt { neg: false, mag: BigNat { limbs: [1] } }, den: BigNat { limbs: [2] } }), span: ByteRange { start: 19, end: 22 } }), where_clauses: [] }), span: ByteRange { start: 12, end: 22 } }] })
+format: ok
+half :: Rat
+half = 0.5

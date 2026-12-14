@@ -139,16 +139,26 @@ fn format_and_verify(
     Ok(formatted)
 }
 
+/// Whether the tree has an error node, found with an explicit stack (Emet ADR 0068).
 fn cst_has_error(node: &CstNode) -> bool {
-    node.node_type == CstElementType::Error || node.children.iter().any(cst_has_error)
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.node_type == CstElementType::Error {
+            return true;
+        }
+        stack.extend(n.children.iter());
+    }
+    false
 }
 
+/// The tokens of the tree in order, collected with an explicit stack (Emet ADR 0068).
 fn collect_cst_leaves<'a>(node: &'a CstNode, out: &mut Vec<&'a CstNode>) {
-    if node.node_type == CstElementType::Token {
-        out.push(node);
-    } else {
-        for child in &node.children {
-            collect_cst_leaves(child, out);
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.node_type == CstElementType::Token {
+            out.push(n);
+        } else {
+            stack.extend(n.children.iter().rev());
         }
     }
 }

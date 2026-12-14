@@ -1,0 +1,4 @@
+import package::helper ()
+
+main :: Int
+main = helper::

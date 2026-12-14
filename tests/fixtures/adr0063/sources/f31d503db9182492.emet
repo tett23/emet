@@ -1,0 +1,2 @@
+pub relAdd :: Int -> Int
+relAdd x = x + 10

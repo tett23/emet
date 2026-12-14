@@ -1,0 +1,8 @@
+
+import std::Arrow
+inc :: Int -> Int
+inc n = n + 1
+number :: Int
+number = (-1) + 4
+pub main :: (Int, String)
+main = Arrow.fanout inc show number

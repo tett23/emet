@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Private, name: "V", params: [TypeParam { name: "n", kind: Some(Spanned { node: Value("Int"), span: ByteRange { start: 13, end: 16 } }) }], ctors: [Spanned { node: DataCtor { name: "V", kind: Positional([]) }, span: ByteRange { start: 20, end: 21 } }], deriving: [] }, span: ByteRange { start: 0, end: 21 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: App(Spanned { node: Con("V"), span: ByteRange { start: 27, end: 28 } }, Spanned { node: IntLit(BigInt { neg: false, mag: BigNat { limbs: [3] } }), span: ByteRange { start: 29, end: 30 } }), span: ByteRange { start: 27, end: 30 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 34, end: 37 } } }, span: ByteRange { start: 27, end: 37 } } }, span: ByteRange { start: 22, end: 37 } }] })
+format: ok
+data V (n::Int) = V
+f :: V 3 -> Int

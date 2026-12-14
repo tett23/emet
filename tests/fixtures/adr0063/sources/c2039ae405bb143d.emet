@@ -1,0 +1,51 @@
+import std::List
+import std::String
+
+effect Bump {
+  bumpChar :: Char -> Char
+}
+
+effect Step {
+  addStep :: Int -> Int
+}
+
+bumpFn :: Char -> <Bump> Char
+bumpFn c = perform bumpChar c
+
+foldFn :: Int -> Int -> <Step> Int
+foldFn acc x = perform addStep (acc + x)
+
+idChar :: Char -> Char
+idChar c = c
+
+sumStep :: Int -> Int -> Int
+sumStep acc x = acc + x
+
+mapEff :: String -> <Bump> String
+mapEff s = String.map bumpFn s
+
+foldEff :: List Int -> <Step> Int
+foldEff xs = List.foldl foldFn 0 xs
+
+pub main :: (Maybe String, Int, Bool, List Int, String, String, String, String, String, String, Maybe Nat, String, Int)
+main = (
+  List.at 1 ["a", "b"],
+  List.foldl sumStep 0 [1, 2, 3],
+  List.isEmpty [],
+  List.range 2 4,
+  String.fromChar 'あ',
+  String.fromInt (-42),
+  String.fromNat 0,
+  String.fromRat (1 / 3),
+  String.join ", " ["x", "y"],
+  String.map idChar "ab",
+  String.toNat "007",
+  handle (mapEff "ab") with {
+    return r -> r
+    bumpChar c -> resume (c == 'a' ? 'A' : c)
+  },
+  handle (foldEff [10, 20]) with {
+    return r -> r
+    addStep v -> resume (v + 1)
+  }
+)

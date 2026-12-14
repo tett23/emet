@@ -1,0 +1,6 @@
+
+import std::Data::Functor::Identity
+add :: Int -> Int -> Int
+add x y = x + y
+pub main :: Int
+main = Identity.runIdentity (liftA2 add (Identity 1) (Identity 2))

@@ -1,0 +1,2 @@
+pub add_one :: Int -> Int
+add_one x = x + 1

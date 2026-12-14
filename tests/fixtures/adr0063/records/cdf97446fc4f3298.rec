@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "bigNeg", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 10, end: 13 } } }, span: ByteRange { start: 0, end: 13 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "bigNeg", is_lazy: false, params: [], body: Simple(Spanned { node: Neg(Spanned { node: Nat(BigNat { limbs: [1, 2147483648] }), span: ByteRange { start: 24, end: 43 } }), span: ByteRange { start: 23, end: 43 } }), where_clauses: [] }), span: ByteRange { start: 14, end: 43 } }] })
+format: ok
+bigNeg :: Int
+bigNeg = -9223372036854775809

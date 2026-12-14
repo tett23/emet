@@ -41,16 +41,32 @@
 
 ソースコードの解析入力として、`tett23/peg-hs` rc8（`tett23/peg-hs ADR 0107` および `tett23/peg-hs ADR 0108`）が `peg-hs parse --format cbor` で出力する CBOR 形式の `{ cst, ast, errors }`、および既存の rc7 互換 `--format json` 出力を使用する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
 CBOR 復号器（`src/cbor.rs`）は外部クレートに依存しない純粋 Rust 実装とし、RFC 8949 第 4.1 節（Preferred Serialization）に適合する主の型 `0`（`u64`）、`1`（`i64` 範囲の負の整数）、`3`（有効な UTF-8 テキスト文字列）、`4`（定長配列）、`5`（メンバ順を保持する UTF-8 文字列鍵の定長写像）、および単純値 `0xf4`（`false`）、`0xf5`（`true`）、`0xf6`（`null`）のみを受理する。
-非最短の整数または長さ符号化、不定長（`info == 31`）、バイト列（主の型 `2`）、タグ（主の型 `6`）、浮動小数点数（`0xf9`、`0xfa`、`0xfb`）、単純値 `20..=22` 以外の単純値と予約 `info`（`28..=30`）、非文字列の写像鍵、不正 UTF-8、途中切れ EOF、先頭データ項目後の余剰バイト、ネスト深度上限 `DEFAULT_MAX_CBOR_DEPTH = 256` の超過、および `peg-hs` スキーマ違反はパニックせず診断コード `E01014` で拒否する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
+非最短の整数または長さ符号化、不定長（`info == 31`）、バイト列（主の型 `2`）、タグ（主の型 `6`）、浮動小数点数（`0xf9`、`0xfa`、`0xfb`）、単純値 `20..=22` 以外の単純値と予約 `info`（`28..=30`）、非文字列の写像鍵、不正 UTF-8、途中切れ EOF、先頭データ項目後の余剰バイト、ネスト深度上限 `DEFAULT_MAX_CBOR_DEPTH = 256` の超過（peg-hs の構文解析の結果を除く。この節の後の、深さを制限しない復号器の段落を参照）、および `peg-hs` スキーマ違反はパニックせず診断コード `E01014` で拒否する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
 外部 `peg-hs` CLI との連携（`PegHsConfig`、`resolve_peg_hs_bin`、`run_peg_hs_parse_cbor`）は `--peg-hs`、環境変数 `PEG_HS`、および `PATH` の順に実行ファイルを解決し、`peg-hs parse --format cbor`（必要時 `--interpret`、`--entry`、`--ghc-arg` を付与）を起動する。
 標準出力を固定容量のバッファを通して逐次復号し、標準エラーを並行して読み取る。
 CBOR データ項目を一つ復号した後に EOF と子プロセスの終了状態を確認する（[ADR 0056](adr/0056-read-peg-cbor-as-stream.md)）。
 解析結果は、`tett23/peg-hs ADR 0108` に従う開始規則配下の末尾 `ERROR` 子ノードを含む部分エラー CST と `ast: null` についても構造を損なわず `extract_doctests_from_cst` と診断報告へ接続する（[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）。
+
 さらに `tett23/peg-hs` rc10 の `libpeghs` C ABI（`peghs_grammar_load`、`peghs_grammar_free`、`peghs_parse`、`peghs_free`、`peghs_version`）によるインプロセス解析として、`src/peg_json.rs` に外部クレート非依存の `LibPegHs` と `LoadedPegGrammar`（`Send + Sync` および RAII 解放）、`PegHsConfig::libpeghs_path`、および `--libpeghs` フラグを備える（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md)）。
 既定の Unix 非 `musl` ビルドでは `dlopen`（`RTLD_LAZY | RTLD_LOCAL` かつ GHC RTS 常駐のための `RTLD_NODELETE`）と `dlsym` で実行時に動的ロードし、任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する。
 `run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
 外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `6643a4119444992d3e0ea0818041db06abeb0fe6` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)）。
+
+peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さを制限しない復号器 `parse_unbounded_cbor` と `parse_unbounded_cbor_reader`（`src/cbor.rs`）で復号する（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
+この復号器は、読みかけの配列と写像をヒープ上のスタックに積み、再帰を使わない。
+受理する形と `E01014` で拒否する形は、深さの上限が無いことを除いて `parse_cbor` と同じである。
+`decode_peg_cbor`、`decode_peg_payload`、`decode_peg_auto`、外部 CLI の逐次復号、libpeghs、およびホストの解析コールバックの経路がこの復号器を使う。
+復号した構文木の `CstNode` への変換、`cst_to_module` による変換、構文木を使う整形、および構文木の破棄も明示的なスタックでたどるので、解析のために大きなスタックを持つスレッドを作らない。
+深さの上限 `256` の復号器は、C ABI の要求など、peg-hs の構文解析の結果を除く CBOR の復号に使う。
+
+`grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）の結果は、ソースに構文の誤りがあるかで手書きの構文解析器（`src/syntax.rs`）との一致の範囲が変わる。
+ここで誤りのあるソースは、手書きの構文解析器が一つ以上の診断を出すソースであり、誤りのないソースは診断を出さないソースである。
+誤りのないソースでは、この経路は手書きの構文解析器と同じ `Module`、診断、および整形の結果を返す。
+誤りのあるソースでは、この経路は手書きの構文解析器と回復の細部を合わせない（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
+この経路は一つ以上の診断を出し、診断のコードの集合は手書きの構文解析器と等しく、最初の診断を手書きの構文解析器の最初の診断より後に置かない。
+2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、手書きの構文解析器と異なることがある。
+ただし、手書きの構文解析器が診断を出さずに入力を捨てるソース（`broken syntax ((((` だけのソースなど）では、この経路は `E01009` を出す。
 
 ### 文字コード、コメント、識別子、および予約語
 
@@ -83,6 +99,13 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 
 トークン種別と括弧の入れ子によって、改行を項目の区切り `SepNl` と空白 `Nl` に分類する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
 構文パーサには再帰深度上限（`256`）を設け、深いネスト入力に対してスタックオーバーフローを起こさず診断エラーを返す（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
+`grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）では、この上限を構文木の CBOR の段数でなく構文の入れ子の段数で数える（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
+構文の入れ子の段数は、手書きの構文解析器が `with_depth` か `enter_depth` で一段を数える構文に入るたびに一段増える。
+その構文は、式では括弧、タプル、リストの各要素、`? :` の二つの枝、`||`、`&&`、`++`、`:` の右の被演算子、単項 `-` の被演算子、`**` の右辺、`lazy` の後の項、`case`、`perform`、`handle` の全体、および `assume` の条件と本体である。
+型では括弧とタプルの各要素、`->` と `=>` の右辺、効果行の後の型（型別名の本体を含む）、依存関数型の引数と結果、精緻型の基底型と述語、型の `-` と `lazy` の後の型、および効果引数の括弧内の型である。
+パターンでは括弧、タプル、リストの各要素、`:` の尾、`lazy` の後のパターン、およびレコードパターンの `=` の後のパターンである。
+そのほかは、種の括弧の内側と `->` の右辺、注釈値のリストとタプルの各要素、および関数等式の各 `where` ブロックである。
+257 段目に入るときは、その構文の最初のトークンの位置に、メッセージ `syntax nesting depth exceeds maximum of 256` の `E01009` を一度だけ出す。
 
 - 最上位の宣言、`where { ... }` 内の束縛、および `case ... of { ... }` 内の選択肢は `SepNl` で区切る。
 - `( )`、`[ ]`、`{ }`、および型文脈の `< >` の内部の改行は常に空白 `Nl` として読む。
@@ -467,3 +490,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
 - [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
+- [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded-pending`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が置き換える）
+- [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted-pending`）

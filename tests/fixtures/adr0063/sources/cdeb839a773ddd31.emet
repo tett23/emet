@@ -1,0 +1,6 @@
+data Natural = S Natural | Z
+add :: Natural -> Natural -> Natural
+add first y = case first of {
+  S first -> S (add first y)
+  Z -> y
+}

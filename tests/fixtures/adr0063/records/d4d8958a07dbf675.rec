@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "api_fn", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 14, end: 17 } } }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "api_fn", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [10] }), span: ByteRange { start: 27, end: 29 } }), where_clauses: [] }), span: ByteRange { start: 18, end: 29 } }, Spanned { node: TypeSig { annotations: [], vis: PubPackage, name: "internal_pkg_fn", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 63, end: 66 } } }, span: ByteRange { start: 31, end: 66 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "internal_pkg_fn", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [20] }), span: ByteRange { start: 85, end: 87 } }), where_clauses: [] }), span: ByteRange { start: 67, end: 87 } }] })
+format: ok
+pub api_fn :: Int
+api_fn = 10
+
+pub(package) internal_pkg_fn :: Int
+internal_pkg_fn = 20

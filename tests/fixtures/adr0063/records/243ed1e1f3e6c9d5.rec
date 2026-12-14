@@ -1,0 +1,5 @@
+module: None
+diag: E01015 1:1 0..27
+diag: E01015 4:1 28..36
+diag: E01015 5:1 37..51
+format: err E01015 E01015 E01015

@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "greet", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Int"), span: ByteRange { start: 27, end: 30 } }, effect: None, ret: Spanned { node: Con("String"), span: ByteRange { start: 34, end: 40 } } }, span: ByteRange { start: 27, end: 40 } } }, span: ByteRange { start: 18, end: 40 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "greet", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 47, end: 48 } }], body: Simple(Spanned { node: BinOp { op: Concat, lhs: Spanned { node: String("😀"), span: ByteRange { start: 51, end: 57 } }, rhs: Spanned { node: App(Spanned { node: Var("show"), span: ByteRange { start: 61, end: 65 } }, Spanned { node: Var("x"), span: ByteRange { start: 66, end: 67 } }), span: ByteRange { start: 61, end: 67 } } }, span: ByteRange { start: 51, end: 67 } }), where_clauses: [] }), span: ByteRange { start: 41, end: 67 } }] })
+format: ok
+-- 😀あ header
+greet :: Int -> String
+greet x = "😀" ++ show x

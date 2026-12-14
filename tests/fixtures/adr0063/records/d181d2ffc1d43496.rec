@@ -1,0 +1,4 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "greet", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 13, end: 16 } } }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "greet", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [42] }), span: ByteRange { start: 25, end: 27 } }), where_clauses: [] }), span: ByteRange { start: 17, end: 27 } }] })
+format: ok
+pub greet :: Int
+greet = 42

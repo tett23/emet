@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Private, name: "_std", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("ByteString"), span: ByteRange { start: 8, end: 18 } }, effect: None, ret: Spanned { node: Fun { param: Spanned { node: Con("ByteString"), span: ByteRange { start: 22, end: 32 } }, effect: None, ret: Spanned { node: App(Spanned { node: Con("Maybe"), span: ByteRange { start: 36, end: 41 } }, Spanned { node: Con("ByteString"), span: ByteRange { start: 42, end: 52 } }), span: ByteRange { start: 36, end: 52 } } }, span: ByteRange { start: 22, end: 52 } } }, span: ByteRange { start: 8, end: 52 } } }, span: ByteRange { start: 0, end: 52 } }] })
+format: ok
+_std :: ByteString -> ByteString -> Maybe ByteString

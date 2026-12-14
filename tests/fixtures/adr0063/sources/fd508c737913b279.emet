@@ -1,0 +1,14 @@
+import std::Test::Spec
+import std::Test::Assert
+
+tA :: Unit -> <Fail> Unit
+tA () = assertBool "a" True
+
+tB :: Unit -> <Fail> Unit
+tB () = assertBool "b" True
+
+tests :: TestTree
+tests = describe "filt" [
+  it "alpha" tA,
+  it "beta" tB
+]

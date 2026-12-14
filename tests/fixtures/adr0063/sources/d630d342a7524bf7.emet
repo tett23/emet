@@ -1,0 +1,19 @@
+
+import std::Control::Applicative
+import std::Control::Monad
+import std::Data::Functor::Contravariant
+import std::String
+
+bigger :: Int -> Bool
+bigger n = n > 2
+
+main :: (Maybe Int, List Int, Maybe Unit, Maybe (Maybe Int), Maybe Int, List Int, Bool)
+main = (
+  Applicative.alt Nothing (Just 7),
+  Monad.mplus [1] [2],
+  Applicative.guard False,
+  Applicative.optional Nothing,
+  Applicative.asum [Nothing, Just 9, Just 10],
+  Monad.msum [[1], [], [2]],
+  Contravariant.getPredicate (Contravariant.contramap String.length (Predicate bigger)) "abc"
+)

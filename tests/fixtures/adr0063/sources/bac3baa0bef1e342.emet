@@ -1,0 +1,2 @@
+pub globDouble :: Int -> Int
+globDouble x = x * 2

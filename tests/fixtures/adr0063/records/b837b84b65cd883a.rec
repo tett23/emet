@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_repl_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["File", "read"]), span: ByteRange { start: 23, end: 32 } }, Spanned { node: String("secret.txt"), span: ByteRange { start: 33, end: 45 } }), span: ByteRange { start: 23, end: 45 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 47 } }] })
+format: ok
+__emet_repl_expr__ = (
+    File.read "secret.txt"
+)

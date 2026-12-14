@@ -1,0 +1,14 @@
+-- | Computes square of an integer.
+-- >>> square 4
+-- 15
+square :: Int -> Int
+square n = n * n
+
+-- | Multi-line doctest block.
+-- >>> :{
+-- square 3 +
+--   1
+-- :}
+-- 10
+bumpSquare :: Int -> Int
+bumpSquare n = square n + 1

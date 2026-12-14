@@ -1,0 +1,2 @@
+f :: List String -> <File "a"> List String
+f xs = map File.read xs

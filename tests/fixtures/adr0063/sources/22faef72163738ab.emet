@@ -1,0 +1,4 @@
+pub secretVal :: Int
+secretVal = 42
+
+pub data Box = Box Int

@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Private, name: "Box", params: [], ctors: [Spanned { node: DataCtor { name: "Box", kind: Positional([Spanned { node: Con("Int"), span: ByteRange { start: 15, end: 18 } }]) }, span: ByteRange { start: 11, end: 18 } }], deriving: [] }, span: ByteRange { start: 0, end: 18 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "f", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("Box"), span: ByteRange { start: 25, end: 28 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 32, end: 35 } } }, span: ByteRange { start: 25, end: 35 } } }, span: ByteRange { start: 20, end: 35 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "f", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 38, end: 39 } }], body: Simple(Spanned { node: Case { scrutinee: Spanned { node: Var("x"), span: ByteRange { start: 47, end: 48 } }, branches: [Spanned { node: CaseBranch { pat: Spanned { node: Con { name: "Box", args: [Spanned { node: Var("n"), span: ByteRange { start: 60, end: 61 } }] }, span: ByteRange { start: 56, end: 61 } }, body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("n"), span: ByteRange { start: 65, end: 66 } }, rhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 69, end: 70 } } }, span: ByteRange { start: 65, end: 70 } }) }, span: ByteRange { start: 56, end: 70 } }] }, span: ByteRange { start: 42, end: 72 } }), where_clauses: [] }), span: ByteRange { start: 36, end: 72 } }] })
+format: ok
+data Box = Box Int
+
+f :: Box -> Int
+f x = case x of {
+  Box n -> n + 1
+}

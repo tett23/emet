@@ -1,0 +1,3 @@
+import super::super::math::arith
+pub fmt_val :: Int -> Int
+fmt_val x = x

@@ -1,0 +1,9 @@
+import package::a::*
+
+x :: Int
+x = 20
+
+data Tag = LocalTag
+
+pub main :: Int
+main = x

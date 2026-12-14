@@ -1,0 +1,8 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Num"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 15 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Ord"]), items: Module, empty: false }, span: ByteRange { start: 16, end: 31 } }, Spanned { node: Class { annotations: [], vis: Pub, supers: [Spanned { node: TypeConstraint { class_name: "Num", args: [Spanned { node: Var("a"), span: ByteRange { start: 48, end: 49 } }] }, span: ByteRange { start: 44, end: 49 } }, Spanned { node: TypeConstraint { class_name: "Ord", args: [Spanned { node: Var("a"), span: ByteRange { start: 55, end: 56 } }] }, span: ByteRange { start: 51, end: 56 } }], name: "Real", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "toRational", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 92, end: 93 } }, effect: None, ret: Spanned { node: Con("Rat"), span: ByteRange { start: 97, end: 100 } } }, span: ByteRange { start: 92, end: 100 } } }, span: ByteRange { start: 78, end: 100 } }], defaults: [] }, span: ByteRange { start: 33, end: 102 } }] })
+format: ok
+import std::Num
+import std::Ord
+
+pub class (Num a, Ord a) => Real a where {
+  toRational :: a -> Rat
+}

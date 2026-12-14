@@ -1,0 +1,10 @@
+import std::Test::Spec
+
+badNetAction :: Unit -> <Net> Unit
+badNetAction () = ignoreNet (perform Net.fetch "https://example.com")
+  where {
+    ignoreNet _ = ()
+  }
+
+tests :: TestTree
+tests = it "raw net fails" badNetAction

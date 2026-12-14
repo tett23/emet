@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: Default { annotations: [], types: [Spanned { node: Con("String"), span: ByteRange { start: 9, end: 15 } }] }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "x", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 22, end: 25 } } }, span: ByteRange { start: 17, end: 25 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "x", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 30, end: 31 } }), where_clauses: [] }), span: ByteRange { start: 26, end: 31 } }] })
+format: ok
+default (String)
+x :: Int
+x = 1

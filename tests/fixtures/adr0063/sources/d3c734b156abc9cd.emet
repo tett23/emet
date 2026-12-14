@@ -1,0 +1,1 @@
+_std :: ArrowLoop k => k (a, d) (b, d) -> k a b

@@ -1,0 +1,9 @@
+pub effect State s {
+  get :: Unit -> s
+}
+
+pub counter :: Int -> <State Int> Int
+counter n = n
+
+pub reading :: (path :: String) -> <File path> String
+reading path = File.read path

@@ -1,0 +1,17 @@
+data Box a = Empty | Full a
+
+sumTupleAndList :: (Int, Int) -> List Int -> Bool -> String -> Int
+sumTupleAndList (a, b) [x, y] True "ok" = a + b + x + y + bonus
+sumTupleAndList (a, b) _ _ _ = a + b
+  where {
+    bonus = 10
+  }
+
+boundaryMin :: Int
+boundaryMin = -9223372036854775808
+
+boundaryMax :: Int
+boundaryMax = 9223372036854775807
+
+main :: Int
+main = sumTupleAndList (1, 2) [3, 4] True "ok"

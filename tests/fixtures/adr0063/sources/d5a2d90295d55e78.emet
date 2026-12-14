@@ -1,0 +1,2 @@
+pub identity :: ByteString -> ByteString
+identity x = x

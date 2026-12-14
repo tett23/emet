@@ -1,0 +1,16 @@
+module: Some(Module { decls: [Spanned { node: Class { annotations: [], vis: Private, supers: [], name: "Eq", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "eq", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 27, end: 28 } }, effect: None, ret: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 32, end: 33 } }, effect: None, ret: Spanned { node: Con("Bool"), span: ByteRange { start: 37, end: 41 } } }, span: ByteRange { start: 32, end: 41 } } }, span: ByteRange { start: 27, end: 41 } } }, span: ByteRange { start: 21, end: 41 } }], defaults: [] }, span: ByteRange { start: 0, end: 43 } }, Spanned { node: Class { annotations: [], vis: Private, supers: [Spanned { node: TypeConstraint { class_name: "Eq", args: [Spanned { node: Var("a"), span: ByteRange { start: 54, end: 55 } }] }, span: ByteRange { start: 51, end: 55 } }], name: "Ord", params: [TypeParam { name: "a", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "lt", ty: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 81, end: 82 } }, effect: None, ret: Spanned { node: Fun { param: Spanned { node: Var("a"), span: ByteRange { start: 86, end: 87 } }, effect: None, ret: Spanned { node: Con("Bool"), span: ByteRange { start: 91, end: 95 } } }, span: ByteRange { start: 86, end: 95 } } }, span: ByteRange { start: 81, end: 95 } } }, span: ByteRange { start: 75, end: 95 } }], defaults: [] }, span: ByteRange { start: 45, end: 97 } }, Spanned { node: Data { annotations: [], vis: Private, name: "Tag", params: [], ctors: [Spanned { node: DataCtor { name: "A", kind: Positional([]) }, span: ByteRange { start: 110, end: 111 } }, Spanned { node: DataCtor { name: "B", kind: Positional([]) }, span: ByteRange { start: 114, end: 115 } }], deriving: [] }, span: ByteRange { start: 99, end: 115 } }, Spanned { node: Instance { annotations: [], constraints: [], class_name: "Ord", args: [Spanned { node: Con("Tag"), span: ByteRange { start: 130, end: 133 } }], methods: [Spanned { node: FunEq { annotations: [], name: "lt", is_lazy: false, params: [Spanned { node: Con { name: "A", args: [] }, span: ByteRange { start: 147, end: 148 } }, Spanned { node: Con { name: "B", args: [] }, span: ByteRange { start: 149, end: 150 } }], body: Simple(Spanned { node: Con("True"), span: ByteRange { start: 153, end: 157 } }), where_clauses: [] }, span: ByteRange { start: 144, end: 157 } }, Spanned { node: FunEq { annotations: [], name: "lt", is_lazy: false, params: [Spanned { node: Wildcard, span: ByteRange { start: 163, end: 164 } }, Spanned { node: Wildcard, span: ByteRange { start: 165, end: 166 } }], body: Simple(Spanned { node: Con("False"), span: ByteRange { start: 169, end: 174 } }), where_clauses: [] }, span: ByteRange { start: 160, end: 174 } }] }, span: ByteRange { start: 117, end: 176 } }] })
+format: ok
+class Eq a where {
+  eq :: a -> a -> Bool
+}
+
+class Eq a => Ord a where {
+  lt :: a -> a -> Bool
+}
+
+data Tag = A | B
+
+instance Ord Tag where {
+  lt A B = True
+  lt _ _ = False
+}

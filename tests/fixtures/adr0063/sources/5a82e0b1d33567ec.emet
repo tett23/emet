@@ -1,0 +1,18 @@
+import std::Test::Spec
+import std::Test::Assert
+
+failOne :: Unit -> <Fail> Unit
+failOne () = assertEqual "first" 1 2
+
+passTwo :: Unit -> <Fail> Unit
+passTwo () = assertEqual "second" 4 4
+
+failThree :: Unit -> <Fail> Unit
+failThree () = assertBool "third" False
+
+tests :: TestTree
+tests = describe "multi" [
+  it "first" failOne,
+  it "second" passTwo,
+  it "third" failThree
+]

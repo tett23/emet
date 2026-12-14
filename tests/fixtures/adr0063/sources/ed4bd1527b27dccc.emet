@@ -1,0 +1,12 @@
+import std::List
+
+type Name = String
+
+class Pretty a where {
+  pp :: a -> String
+}
+
+effect Log {
+  info :: String -> Unit
+}
+

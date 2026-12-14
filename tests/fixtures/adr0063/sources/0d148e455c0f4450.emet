@@ -1,0 +1,10 @@
+effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+pureResult :: Int
+pureResult = handle (perform get ()) with {
+  return x -> x
+  get () -> resume 0
+}

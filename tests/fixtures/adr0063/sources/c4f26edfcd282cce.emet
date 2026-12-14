@@ -1,0 +1,5 @@
+pub helper :: Int -> Int
+helper x = x + 1
+
+pub hiddenFn :: Int
+hiddenFn = 10

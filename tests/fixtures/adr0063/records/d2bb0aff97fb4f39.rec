@@ -1,0 +1,3 @@
+module: None
+diag: E01008 4:5 51..76
+format: err E01008

@@ -1,0 +1,1 @@
+_std :: Category k => k a a

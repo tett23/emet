@@ -1,0 +1,2 @@
+module: Some(Module { decls: [] })
+format: ok

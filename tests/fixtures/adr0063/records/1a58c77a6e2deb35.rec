@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Semigroupoid"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 24 } }, Spanned { node: Class { annotations: [], vis: Pub, supers: [Spanned { node: TypeConstraint { class_name: "Semigroupoid", args: [Spanned { node: Var("k"), span: ByteRange { start: 48, end: 49 } }] }, span: ByteRange { start: 35, end: 49 } }], name: "Category", params: [TypeParam { name: "k", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "cid", ty: Spanned { node: App(Spanned { node: App(Spanned { node: Var("k"), span: ByteRange { start: 81, end: 82 } }, Spanned { node: Var("a"), span: ByteRange { start: 83, end: 84 } }), span: ByteRange { start: 81, end: 84 } }, Spanned { node: Var("a"), span: ByteRange { start: 85, end: 86 } }), span: ByteRange { start: 81, end: 86 } } }, span: ByteRange { start: 74, end: 86 } }], defaults: [] }, span: ByteRange { start: 25, end: 88 } }] })
+format: ok
+import std::Semigroupoid
+pub class Semigroupoid k => Category k where {
+  cid :: k a a
+}

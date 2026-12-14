@@ -1,0 +1,6 @@
+pub data Traffic = Red | Green
+pub measure :: Int -> Int
+measure x = x
+pub effect Ping {
+  ping :: Unit -> Int
+}

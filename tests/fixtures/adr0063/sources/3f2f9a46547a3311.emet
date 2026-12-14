@@ -1,0 +1,51 @@
+import std::Prelude
+import std::List
+import std::String
+import std::Symbol
+import std::Bytes
+import std::Map
+import std::Set
+
+inc :: Int -> Int
+inc x = x + 1
+
+isEven :: Int -> Bool
+isEven x = x % 2 == 0
+
+sumStep :: Int -> Int -> Int
+sumStep acc x = acc + x
+
+testList :: (Int, List Int, List Int, List Int)
+testList = (folded, mapped, selected, sorted)
+  where {
+    xs = [5, 2, 8, 1, 4]
+    folded = List.foldl' sumStep 0 xs
+    mapped = List.map inc xs
+    selected = List.select isEven xs
+    sorted = List.sort xs
+  }
+
+testStringAndSymbol :: (Int, List String, String)
+testStringAndSymbol = (String.length "emet", String.split "," "a,b,c", Symbol.name :hello)
+
+testBytes :: (Int, List Nat)
+testBytes = (Bytes.length bs, Bytes.toList bs)
+  where {
+    bs = Bytes.concat (Bytes.fromList [65, 66]) (Bytes.fromList [67])
+  }
+
+testMap :: (Maybe Int, Int, List (String, Int))
+testMap = (Map.lookup "b" m2, Map.size m2, Map.toList m2)
+  where {
+    m1 = Map.insert "b" 2 (Map.insert "a" 1 Map.empty)
+    m2 = Map.insert "c" 3 (Map.delete "a" m1)
+  }
+
+testSet :: (Bool, Int, List Int)
+testSet = (Set.member 3 s, Set.size s, Set.toList s)
+  where {
+    s = Set.union (Set.fromList [3, 1, 2]) (Set.fromList [2, 4])
+  }
+
+testPrelude :: (Int, Int, Int)
+testPrelude = (Prelude.fst (10, 20), Prelude.fromMaybe 99 Nothing, Prelude.id 7)

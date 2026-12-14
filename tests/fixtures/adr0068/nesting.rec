@@ -1,0 +1,27 @@
+paren 1: -
+paren 256: -
+paren 257: 1:262 261..262
+list 1: -
+list 256: -
+list 257: 1:262 261..262
+or-chain 1: -
+or-chain 256: -
+or-chain 257: 1:1290 1289..1290
+type-paren 1: -
+type-paren 256: -
+type-paren 257: 1:263 262..265
+type-arrow 1: -
+type-arrow 256: -
+type-arrow 257: 1:1805 1804..1807
+pattern-paren 1: -
+pattern-paren 256: -
+pattern-paren 257: 1:260 259..260
+pattern-cons 1: -
+pattern-cons 256: -
+pattern-cons 257: 1:1028 1027..1028
+kind-paren 1: -
+kind-paren 256: -
+kind-paren 257: 1:271 270..271
+kind-arrow 1: -
+kind-arrow 256: -
+kind-arrow 257: 1:1299 1298..1299

@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "List"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "String"]), items: Module, empty: false }, span: ByteRange { start: 17, end: 35 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "main", is_lazy: false, ty: Spanned { node: Con("String"), span: ByteRange { start: 45, end: 51 } } }, span: ByteRange { start: 37, end: 51 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Qualified(["String", "fromRat"]), span: ByteRange { start: 59, end: 73 } }, Spanned { node: BinOp { op: Div, lhs: Spanned { node: Nat(BigNat { limbs: [1] }), span: ByteRange { start: 75, end: 76 } }, rhs: Spanned { node: Nat(BigNat { limbs: [3] }), span: ByteRange { start: 79, end: 80 } } }, span: ByteRange { start: 75, end: 80 } }), span: ByteRange { start: 59, end: 80 } }), where_clauses: [] }), span: ByteRange { start: 52, end: 81 } }] })
+format: ok
+import std::List
+import std::String
+
+main :: String
+main = String.fromRat (1 / 3)

@@ -1,0 +1,4 @@
+
+import std::MonadPlus
+pub main :: List Bool
+main = MonadPlus.mplus [True] [False]

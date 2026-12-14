@@ -1,0 +1,5 @@
+module: Some(Module { decls: [Spanned { node: FunEq(FunEq { annotations: [], name: "__emet_doctest_expr__", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("testTailResumptive"), span: ByteRange { start: 26, end: 44 } }, rhs: Spanned { node: Var("main"), span: ByteRange { start: 47, end: 51 } } }, span: ByteRange { start: 26, end: 51 } }), where_clauses: [] }), span: ByteRange { start: 0, end: 53 } }] })
+format: ok
+__emet_doctest_expr__ = (
+    testTailResumptive + main
+)

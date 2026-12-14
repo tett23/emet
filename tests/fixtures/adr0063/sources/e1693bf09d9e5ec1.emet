@@ -1,0 +1,1 @@
+_std :: k -> v -> Map k v

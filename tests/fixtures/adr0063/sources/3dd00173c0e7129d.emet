@@ -1,0 +1,22 @@
+@inline
+@cmd("block", "price-table", title = "注意", "kebab-key" = True, count = 3, offset = -2, ratio = 1.5, tag = :block, ch = 'x', empty = (), items = [1, "two", ident], pair = (False, -7))
+pub f :: Int -> Int
+@impl_note("first")
+f 0 = 0
+@impl_note("second")
+f n = n
+
+inline :: Int -> Int
+inline x = x
+
+block :: String -> String
+block s = s
+
+filter :: Int -> Int
+filter x = x
+
+book :: Int -> Int
+book x = x
+
+fn :: Int -> Int
+fn x = x

@@ -1,0 +1,10 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["std", "Monad"]), items: Module, empty: false }, span: ByteRange { start: 0, end: 17 } }, Spanned { node: Class { annotations: [], vis: Pub, supers: [Spanned { node: TypeConstraint { class_name: "Monad", args: [Spanned { node: Var("m"), span: ByteRange { start: 35, end: 36 } }] }, span: ByteRange { start: 29, end: 36 } }], name: "MonadFail", params: [TypeParam { name: "m", kind: None }], methods: [Spanned { node: ClassMethodSig { name: "fail", ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 70, end: 76 } }, effect: None, ret: Spanned { node: App(Spanned { node: Var("m"), span: ByteRange { start: 80, end: 81 } }, Spanned { node: Var("a"), span: ByteRange { start: 82, end: 83 } }), span: ByteRange { start: 80, end: 83 } } }, span: ByteRange { start: 70, end: 83 } } }, span: ByteRange { start: 62, end: 83 } }], defaults: [] }, span: ByteRange { start: 19, end: 85 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "failMaybe", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 104, end: 110 } }, effect: None, ret: Spanned { node: App(Spanned { node: Con("Maybe"), span: ByteRange { start: 114, end: 119 } }, Spanned { node: Var("a"), span: ByteRange { start: 120, end: 121 } }), span: ByteRange { start: 114, end: 121 } } }, span: ByteRange { start: 104, end: 121 } } }, span: ByteRange { start: 87, end: 121 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "failMaybe", is_lazy: false, params: [Spanned { node: Wildcard, span: ByteRange { start: 132, end: 133 } }], body: Simple(Spanned { node: Con("Nothing"), span: ByteRange { start: 136, end: 143 } }), where_clauses: [] }), span: ByteRange { start: 122, end: 143 } }] })
+format: ok
+import std::Monad
+
+pub class Monad m => MonadFail m where {
+  fail :: String -> m a
+}
+
+pub failMaybe :: String -> Maybe a
+failMaybe _ = Nothing

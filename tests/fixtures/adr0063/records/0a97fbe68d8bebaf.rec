@@ -1,0 +1,6 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [Annotation { name: "totally_unknown", args: [AnnotationArg { key: None, key_quoted: false, value: Int(BigInt { neg: false, mag: BigNat { limbs: [1] } }) }, AnnotationArg { key: None, key_quoted: false, value: String("x") }, AnnotationArg { key: Some("nested"), key_quoted: false, value: List([Bool(true), Symbol("ok")]) }], span: ByteRange { start: 0, end: 46 } }, Annotation { name: "another_custom", args: [], span: ByteRange { start: 47, end: 62 } }], vis: Pub, name: "answer", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 77, end: 80 } } }, span: ByteRange { start: 0, end: 80 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "answer", is_lazy: false, params: [], body: Simple(Spanned { node: Nat(BigNat { limbs: [42] }), span: ByteRange { start: 90, end: 92 } }), where_clauses: [] }), span: ByteRange { start: 81, end: 92 } }] })
+format: ok
+@totally_unknown(1, "x", nested = [True, :ok])
+@another_custom
+pub answer :: Int
+answer = 42

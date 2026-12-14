@@ -1,0 +1,1 @@
+_std :: (Foldable t) => (a -> b -> <|e> b) -> b -> t a -> <|e> b

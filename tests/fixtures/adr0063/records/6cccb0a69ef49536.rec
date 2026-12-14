@@ -1,0 +1,7 @@
+module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "a"]), items: Named(["Box", "val"]), empty: false }, span: ByteRange { start: 0, end: 29 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "b"]), items: Named(["Box", "val"]), empty: false }, span: ByteRange { start: 30, end: 59 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 73, end: 76 } } }, span: ByteRange { start: 61, end: 76 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("val"), span: ByteRange { start: 84, end: 87 } }), where_clauses: [] }), span: ByteRange { start: 77, end: 87 } }] })
+format: ok
+import package::a::{ Box, val }
+import package::b::{ Box, val }
+
+pub main :: Int
+main = val

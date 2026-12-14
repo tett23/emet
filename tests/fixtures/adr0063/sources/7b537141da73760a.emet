@@ -1,0 +1,1 @@
+_std :: Profunctor p => (b -> c) -> p a b -> p a c

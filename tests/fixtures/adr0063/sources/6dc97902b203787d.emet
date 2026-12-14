@@ -1,0 +1,5 @@
+badDiv :: Int -> Rat
+badDiv x = 10 / x
+
+main :: Rat
+main = badDiv 0

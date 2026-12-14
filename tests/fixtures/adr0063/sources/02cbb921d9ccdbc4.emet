@@ -1,0 +1,5 @@
+import Golem::*
+import std::String
+
+pub transform :: String -> <Time> String
+transform s = String.map badCharEff s

@@ -1,0 +1,1 @@
+_std :: (Traversable t, Applicative f) => (a -> <|e> f b) -> t a -> <|e> f (t b)
