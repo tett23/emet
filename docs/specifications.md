@@ -522,10 +522,10 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 ## ADR 一覧
 
-- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`）
+- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える。実装を待つ）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
-- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`accepted`）
-- [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`accepted`）
+- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。どれも実装を待つ）
+- [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う。実装を待つ）
 - [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`superseded`）
 - [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`superseded`）
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`superseded`）

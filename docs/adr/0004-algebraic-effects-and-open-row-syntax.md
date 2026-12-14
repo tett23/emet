@@ -1,6 +1,6 @@
 # ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0077-row-kind-and-row-parameterized-types.md"],"kind":"supplement","note":"実装すること 2 に、括弧で囲んだ行を型の適用の引数に置けることを足す"}]
 
 ## 文脈
 
