@@ -1,6 +1,6 @@
 # ADR 0070: peg-hs を musl の CI とファジングに組み込む
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0066: musl ジョブの target のキャッシュを残し、保存を main への push に限る
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"rust-musl のジョブのキャッシュの段の数","by":["docs/adr/0070-fit-peg-hs-into-ci-and-fuzzing.md"],"kind":"supplement"}]
 
 ## 文脈
 

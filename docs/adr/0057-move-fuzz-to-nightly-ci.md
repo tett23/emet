@@ -1,6 +1,6 @@
 # ADR 0057: fuzz スモークを夜間の定期実行へ移す
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"I2 のターゲットの数","by":["docs/adr/0070-fit-peg-hs-into-ci-and-fuzzing.md"],"kind":"replace"}]
 
 ## 文脈
 
