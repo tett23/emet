@@ -1,25 +1,34 @@
 #!/bin/sh
 # Measure median LSP latency (ms) over 15 iterations (after 3 warmups)
-# against tests/fixtures/lsp_bench_202.emet (ADR 0030).
-# Usage: sh scripts/bench/lsp-budget.sh didChange|semanticTokens|hover|completion
+# against tests/fixtures/lsp_bench_202.emet (ADR 0030). With `syntax-error`,
+# the input is tests/fixtures/lsp_bench_202_syntax_error.txt, the same
+# document with one syntax error on line 102 (Emet ADR 0072 A2). It is not
+# named *.emet, since every *.emet under tests/ needs a record of Emet ADR 0063.
+# Usage: sh scripts/bench/lsp-budget.sh didChange|semanticTokens|hover|completion [normal|syntax-error]
 set -eu
 
 usage() {
-    printf 'usage: %s didChange|semanticTokens|hover|completion\n' "$0" >&2
+    printf 'usage: %s didChange|semanticTokens|hover|completion [normal|syntax-error]\n' "$0" >&2
     exit 2
 }
 
-[ "$#" -eq 1 ] || usage
+[ "$#" -eq 1 ] || [ "$#" -eq 2 ] || usage
 op=$1
 case "$op" in
     didChange | semanticTokens | hover | completion) ;;
+    *) usage ;;
+esac
+variant=${2:-normal}
+case "$variant" in
+    normal) fixture_name=lsp_bench_202.emet ;;
+    syntax-error) fixture_name=lsp_bench_202_syntax_error.txt ;;
     *) usage ;;
 esac
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
-fixture="$root/tests/fixtures/lsp_bench_202.emet"
+fixture="$root/tests/fixtures/$fixture_name"
 if [ ! -f "$fixture" ]; then
     printf 'lsp-budget: missing fixture %s\n' "$fixture" >&2
     exit 1

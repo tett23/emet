@@ -24,6 +24,7 @@ pub mod parser_backend;
 pub mod pattern;
 pub mod peg_json;
 pub mod profiler;
+pub mod reparse;
 pub mod repl;
 pub mod runtime;
 pub mod scope;
