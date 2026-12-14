@@ -744,35 +744,39 @@ impl LspServer {
         end_line: usize,
         end_char: usize,
     ) -> JsonValue {
-        let p = JsonValue::Object(vec![
+        let p = Self::text_doc_range_params(uri, start_line, start_char, end_line, end_char);
+        self.handle_code_action(Some(&p))
+    }
+
+    pub(crate) fn query_inlay_hints(
+        &self,
+        uri: &str,
+        start_line: usize,
+        start_char: usize,
+        end_line: usize,
+        end_char: usize,
+    ) -> JsonValue {
+        let p = Self::text_doc_range_params(uri, start_line, start_char, end_line, end_char);
+        self.handle_inlay_hint(Some(&p))
+    }
+
+    fn text_doc_range_params(
+        uri: &str,
+        start_line: usize,
+        start_char: usize,
+        end_line: usize,
+        end_char: usize,
+    ) -> JsonValue {
+        JsonValue::Object(vec![
             (
                 "textDocument".into(),
                 JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.to_owned()))]),
             ),
             (
                 "range".into(),
-                JsonValue::Object(vec![
-                    (
-                        "start".into(),
-                        JsonValue::Object(vec![
-                            ("line".into(), JsonValue::Number(start_line.to_string())),
-                            (
-                                "character".into(),
-                                JsonValue::Number(start_char.to_string()),
-                            ),
-                        ]),
-                    ),
-                    (
-                        "end".into(),
-                        JsonValue::Object(vec![
-                            ("line".into(), JsonValue::Number(end_line.to_string())),
-                            ("character".into(), JsonValue::Number(end_char.to_string())),
-                        ]),
-                    ),
-                ]),
+                lsp_range_json(start_line, start_char, end_line, end_char),
             ),
-        ]);
-        self.handle_code_action(Some(&p))
+        ])
     }
 
     /// Handles a single decoded JSON-RPC message and returns outgoing JSON-RPC messages.
@@ -860,6 +864,10 @@ impl LspServer {
             },
             "textDocument/codeAction" => {
                 let result = self.handle_code_action(params);
+                vec![json_response(id, result)]
+            }
+            "textDocument/inlayHint" => {
+                let result = self.handle_inlay_hint(params);
                 vec![json_response(id, result)]
             }
             _ => {
@@ -1388,6 +1396,7 @@ fn initialize_result() -> JsonValue {
                     JsonValue::Array(vec![JsonValue::String("quickfix".into())]),
                 )]),
             ),
+            ("inlayHintProvider".into(), JsonValue::Bool(true)),
         ]),
     )])
 }
@@ -5145,6 +5154,30 @@ fn collect_named_import_item_spans(
 // ============================================================================
 
 impl LspServer {
+    /// Returns inlay type hints of local binders in the requested range, both ends
+    /// included, only when the buffer is the type-checked text (Emet ADR 0080).
+    fn handle_inlay_hint(&self, params: Option<&JsonValue>) -> JsonValue {
+        let hints = extract_text_doc_range(params)
+            .and_then(|(uri, start, end)| {
+                let doc = self.docs.get(uri)?;
+                if doc.prefix.syntax_errors.has_errors(false) || !doc.has_fresh_snapshot() {
+                    return None;
+                }
+                let art = doc.last_checked_artifacts.as_ref()?;
+                let hints =
+                    crate::inlay::inlay_hint_sites(&doc.prefix.module, &doc.text, &art.local_types)
+                        .into_iter()
+                        .filter_map(|site| {
+                            let pos = doc.line_index.utf8_to_lsp_pos(&doc.text, site.offset);
+                            (start <= pos && pos <= end).then(|| inlay_hint_json(pos, site))
+                        })
+                        .collect();
+                Some(hints)
+            })
+            .unwrap_or_default();
+        JsonValue::Array(hints)
+    }
+
     fn handle_code_action(&self, params: Option<&JsonValue>) -> JsonValue {
         let Some(p) = params else {
             return JsonValue::Array(Vec::new());
@@ -5645,6 +5678,44 @@ fn extract_text_doc_pos(params: Option<&JsonValue>) -> Option<(&str, usize, usiz
     let line = usize::try_from(pos.get("line")?.as_u64()?).ok()?;
     let ch = usize::try_from(pos.get("character")?.as_u64()?).ok()?;
     Some((uri, line, ch))
+}
+
+type LspPos = (usize, usize);
+
+fn extract_lsp_pos(pos: &JsonValue) -> Option<LspPos> {
+    let line = usize::try_from(pos.get("line")?.as_u64()?).ok()?;
+    let ch = usize::try_from(pos.get("character")?.as_u64()?).ok()?;
+    Some((line, ch))
+}
+
+fn extract_text_doc_range(params: Option<&JsonValue>) -> Option<(&str, LspPos, LspPos)> {
+    let p = params?;
+    let uri = p.get("textDocument")?.get("uri")?.as_str()?;
+    let range = p.get("range")?;
+    Some((
+        uri,
+        extract_lsp_pos(range.get("start")?)?,
+        extract_lsp_pos(range.get("end")?)?,
+    ))
+}
+
+fn inlay_hint_json((line, ch): LspPos, site: crate::inlay::InlayHintSite) -> JsonValue {
+    let mut fields = vec![
+        (
+            "position".into(),
+            JsonValue::Object(vec![
+                ("line".into(), JsonValue::Number(line.to_string())),
+                ("character".into(), JsonValue::Number(ch.to_string())),
+            ]),
+        ),
+        ("label".into(), JsonValue::String(site.label)),
+        ("kind".into(), JsonValue::Number("1".into())),
+        ("paddingLeft".into(), JsonValue::Bool(true)),
+    ];
+    if let Some(tooltip) = site.tooltip {
+        fields.push(("tooltip".into(), JsonValue::String(tooltip)));
+    }
+    JsonValue::Object(fields)
 }
 
 const fn is_ident_byte(b: u8) -> bool {

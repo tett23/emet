@@ -1665,6 +1665,53 @@ pub fn code_actions_at(
         .unwrap_or_default()
 }
 
+/// Inlay type hint returned by [`inlay_hints_at`] (Emet ADR 0080).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdeInlayHint {
+    /// Zero-based line and UTF-16 character where the hint is drawn.
+    pub position: IdePosition,
+    /// `:: ` and the type, cut to 40 characters with `…` when longer.
+    pub label: String,
+    /// The label before cutting, present only when the label was cut.
+    pub tooltip: Option<String>,
+}
+
+/// Computes inlay type hints for local binders whose position lies in the given
+/// UTF-16 range, both ends included (Emet ADR 0080).
+#[must_use]
+pub fn inlay_hints_at(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    start_line: usize,
+    start_character: usize,
+    end_line: usize,
+    end_character: usize,
+) -> Vec<IdeInlayHint> {
+    let Some((server, uri)) = open_memory_lsp(files, file) else {
+        return Vec::new();
+    };
+    let val = server.query_inlay_hints(&uri, start_line, start_character, end_line, end_character);
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let position = parse_pos(item.get("position")?)?;
+                    let label = item.get("label").and_then(JsonValue::as_str)?.to_owned();
+                    let tooltip = item
+                        .get("tooltip")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned);
+                    Some(IdeInlayHint {
+                        position,
+                        label,
+                        tooltip,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn strip_mem_prefix(uri: &str) -> String {
     uri.strip_prefix("mem:///")
         .or_else(|| uri.strip_prefix("file://"))

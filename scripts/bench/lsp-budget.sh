@@ -4,18 +4,20 @@
 # the input is tests/fixtures/lsp_bench_202_syntax_error.txt, the same
 # document with one syntax error on line 102 (Emet ADR 0072 A2). It is not
 # named *.emet, since every *.emet under tests/ needs a record of Emet ADR 0063.
-# Usage: sh scripts/bench/lsp-budget.sh didChange|semanticTokens|hover|completion [normal|syntax-error]
+# `inlayHint` asks for the hints of the whole document; it is measured and
+# recorded, but has no budget (Emet ADR 0080).
+# Usage: sh scripts/bench/lsp-budget.sh didChange|semanticTokens|hover|completion|inlayHint [normal|syntax-error]
 set -eu
 
 usage() {
-    printf 'usage: %s didChange|semanticTokens|hover|completion [normal|syntax-error]\n' "$0" >&2
+    printf 'usage: %s didChange|semanticTokens|hover|completion|inlayHint [normal|syntax-error]\n' "$0" >&2
     exit 2
 }
 
 [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || usage
 op=$1
 case "$op" in
-    didChange | semanticTokens | hover | completion) ;;
+    didChange | semanticTokens | hover | completion | inlayHint) ;;
     *) usage ;;
 esac
 variant=${2:-normal}
@@ -148,6 +150,11 @@ for my $i (0 .. $total - 1) {
         send_frame($wtr, "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":$uri_json},\"position\":{\"line\":201,\"character\":13}}}");
         my $resp = read_frame($rdr);
         die "completion missing items\n" unless $resp =~ /"items":\[/;
+    } elsif ($op eq "inlayHint") {
+        $req_id++;
+        send_frame($wtr, "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":$uri_json},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":202,\"character\":0}}}}");
+        my $resp = read_frame($rdr);
+        die "inlayHint missing result array\n" unless $resp =~ /"result":\[/;
     }
     my $t1 = clock_gettime(CLOCK_MONOTONIC);
     if ($i >= $warmup) {
