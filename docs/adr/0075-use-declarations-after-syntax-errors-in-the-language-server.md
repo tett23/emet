@@ -1,6 +1,6 @@
 # ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
