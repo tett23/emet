@@ -45,6 +45,11 @@ jobs:
       - run: rustc --version && cargo fmt --version && cargo clippy --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The Ubuntu 24.04 runner image ships mikefarah yq (Emet ADR 0083).
+      - name: Test the CI failure workflow (Emet ADR 0083)
+        run: |
+          yq --version
+          sh scripts/ci/test-ci-failure-workflow.sh
 
   rust-test:
     needs: classify

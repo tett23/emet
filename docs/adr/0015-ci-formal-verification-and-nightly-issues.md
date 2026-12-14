@@ -1,6 +1,6 @@
 # ADR 0015: PR 時形式検証実行、夜間定期検証、および失敗時 Issue 自動起票の CI 運用
 
-Status: accepted
+Status: superseded [{"part":"夜間の失敗の Issue の起票 (I3)","by":["docs/adr/0083-report-scheduled-ci-failures-in-issues.md"],"kind":"replace"}]
 
 ## 文脈
 

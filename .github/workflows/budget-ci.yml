@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tett23/dotfiles
-          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          ref: 2bc52d88df74860db527b4cfb72a0356d15704e6
           path: .budget-tools
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -104,7 +104,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tett23/dotfiles
-          ref: 9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea
+          ref: 2bc52d88df74860db527b4cfb72a0356d15704e6
           path: .budget-tools
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

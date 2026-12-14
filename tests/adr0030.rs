@@ -1105,7 +1105,7 @@ fn adr0030_a2_budget_ci_workflow_split_permissions_and_dotfiles_pinned() {
     assert!(yml.contains("collect:"));
     assert!(yml.contains("measure:"));
     assert!(yml.contains("report:"));
-    assert!(yml.contains("9b9e3f3e339ab69e0baf942d7d4a73359d11c3ea"));
+    assert!(yml.contains("2bc52d88df74860db527b4cfb72a0356d15704e6"));
     assert!(yml.contains("tett23/dotfiles"));
     assert!(yml.contains("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
     assert!(yml.contains("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"));
