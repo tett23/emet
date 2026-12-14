@@ -26,6 +26,16 @@ README.ja.md はその日本語訳である。
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
 外部 `peg-hs` CLI を使うときは、子プロセスの標準出力を読みながら CBOR を復号する。
 
+Emet は、実行ファイルに埋め込んだ文法 [grammar/Emet.hpeg](grammar/Emet.hpeg) と peg-hs で `.emet` のソースを解析する。
+コマンド、埋め込みライブラリ、C ABI、整形器、LSP は、どれもこの方法で解析する。
+そのため、テストの実行と、ソースに対する Emet の実行には peg-hs が必要である。
+Emet は、プロセスで使える解析の手段のうち最初のものを使う。
+順に、ホストが C ABI（`emet_set_parser_callback`）で登録したコールバック、libpeghs、`PEG_HS` か `PATH` で見つけた外部の `peg-hs parse --interpret` である。
+静的リンクの musl のビルドは外部 CLI を使う。
+`wasm32-wasip1` のビルドは子プロセスを起動できず libpeghs も読めないので、ホストのコールバックでだけ解析する。
+どれも無いときは、解析は `E01014` を返す。
+詳しくは[仕様書](docs/specifications.md)と [Emet ADR 0063](docs/adr/0063-parse-sources-with-peg-hs.md) にある。
+
 Emet で検証する peg-hs を用意するには、まだ存在しない配置先をセットアップスクリプトに渡す。
 ビルドには Git、Cabal と、上流のプロジェクトが指定する GHC が必要である。
 Linux では `patchelf` も必要になる。
@@ -35,7 +45,8 @@ scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-6643a41"
 ```
 
 スクリプトは `6643a4119444992d3e0ea0818041db06abeb0fe6` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
-`emet::peg_json` を呼び出す環境で、`PEG_HS` に配置先の `bin/peg-hs`、または `LIBPEGHS` に `lib/shared/` にある共有ライブラリを指定する。使うパスは `PegHsConfig` でも選べる。
+`LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
+`emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
 また、コンパイラ停止性モデル（`formal/Termination.lean`）および並列テストスケジューラ仕様（`formal/TestScheduler.tla` および有界設定 `formal/TestScheduler.cfg`）を定義し、`lean-toolchain` で版を固定している。
 
@@ -132,11 +143,14 @@ Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4
 
 変更判定スクリプト（`scripts/ci/classify-changes.sh`）により、ルートの文書と標準の `docs/` 配下の文書だけを更新したときは Rust のビルドとテストを省略する。
 
-全テストスイートは次のコマンドで実行できる。
+全テストスイートは、[状態](#状態)の節のとおり `LIBPEGHS` か `PEG_HS` を設定して、次のコマンドで実行できる。
 
 ```sh
 cargo test --locked --all-targets
 ```
+
+CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予算検査のジョブと、Budget CI の計測のジョブは、`scripts/ci/peg-hs-env.sh` で固定した版の peg-hs を用意する。
+このスクリプトは、キャッシュに peg-hs が無いときだけビルドする。
 
 ## ライセンス
 

@@ -53,6 +53,27 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
 外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `6643a4119444992d3e0ea0818041db06abeb0fe6` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)）。
 
+`.emet` のソースは、実行ファイルに埋め込んだ文法 `grammar/Emet.hpeg` で peg-hs が解析し、`cst_to_module`（`src/cst.rs`）がその構文木を `Module` と診断に変える（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
+コマンド、埋め込みライブラリ、C ABI、標準ライブラリの読み込み、整形器、および LSP は、どれも同じ解析の手段（`src/parser_backend.rs`）で解析する。
+ソースから `Module` への変換は、自由関数 `parse_module` と、標準ライブラリの読み込みが使う `try_parse_module`（`src/cst.rs`）が受け持つ。
+手書きの字句解析器と構文解析器は持たない。
+解析の手段はプロセスに一つの設定であり、解析の呼び出しごとに、次の順で最初に使えるものを選ぶ。
+
+1. ホストが C ABI の `emet_set_parser_callback` で登録した解析のコールバック。コールバックは UTF-8 のソースを受け取り、`emet_grammar_source` が返す文法で解析した `{ cst, ast, errors }` の CBOR を返す。`emet_clear_parser_callback` で登録を外す。
+2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定し、失敗したときは `LIBPEGHS` を明示していても次の手段へ進む。`musl` と `wasm32` では使えない。
+3. 外部の `peg-hs parse --interpret --format cbor`。実行ファイルは環境変数 `PEG_HS`、次いで `PATH` から探す。埋め込んだ文法は、一時ディレクトリの `emet-grammar/Emet-<ハッシュ>.hpeg` に、一時名で書いてから `rename` で置く。同じ文法を使う並行のプロセスは、このファイルを共有する。
+
+使える手段が無いときは、解析は `E01014` の診断を返し、パニックしない。
+このとき `parsed_stdlib_modules` も `E01014` を含む診断を返して何も保持せず、後からコールバックを登録すれば次の呼び出しで解析をやり直す。
+静的リンクの `musl` のビルドは外部 CLI で解析する。
+`wasm32-wasip1` では子プロセスを起動できず libpeghs も使えないので、ホストがコールバックを登録したときだけ解析できる。
+整形器と LSP の字句は、構文木のトークンから得る。
+構文木は `%trivia` の規則で空白、改行、およびコメントのトークンを持ち、トークンのテキストをつなぐとソースに戻る。
+回復で読み飛ばした範囲（`TEXT`）と、拒否する字句（`Pragma`、`BadDot`、`BadByte`、`BadStr`）のトークンは、空白とタブで切った断片を種類のない字句とし、改行は改行の字句として残す。
+Emet のテストを動かすとき、またはソースを読むコマンドを使うときは、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs を用意し、`LIBPEGHS` に `<PREFIX>/lib/shared/libpeghs.so`（macOS では `libpeghs.dylib`）を、または `PEG_HS` に `<PREFIX>/bin/peg-hs` を設定する。
+CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予算検査、および Budget CI の計測のジョブは、`scripts/ci/peg-hs-env.sh` で peg-hs を用意する。
+このスクリプトは、キャッシュに固定した版が無いときだけ peg-hs をビルドする。
+
 peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さを制限しない復号器 `parse_unbounded_cbor` と `parse_unbounded_cbor_reader`（`src/cbor.rs`）で復号する（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
 この復号器は、読みかけの配列と写像をヒープ上のスタックに積み、再帰を使わない。
 受理する形と `E01014` で拒否する形は、深さの上限が無いことを除いて `parse_cbor` と同じである。
@@ -60,13 +81,14 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 復号した構文木の `CstNode` への変換、`cst_to_module` による変換、構文木を使う整形、および構文木の破棄も明示的なスタックでたどるので、解析のために大きなスタックを持つスレッドを作らない。
 深さの上限 `256` の復号器は、C ABI の要求など、peg-hs の構文解析の結果を除く CBOR の復号に使う。
 
-`grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）の結果は、ソースに構文の誤りがあるかで手書きの構文解析器（`src/syntax.rs`）との一致の範囲が変わる。
-ここで誤りのあるソースは、手書きの構文解析器が一つ以上の診断を出すソースであり、誤りのないソースは診断を出さないソースである。
-誤りのないソースでは、この経路は手書きの構文解析器と同じ `Module`、診断、および整形の結果を返す。
-誤りのあるソースでは、この経路は手書きの構文解析器と回復の細部を合わせない（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
-この経路は一つ以上の診断を出し、診断のコードの集合は手書きの構文解析器と等しく、最初の診断を手書きの構文解析器の最初の診断より後に置かない。
-2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、手書きの構文解析器と異なることがある。
-ただし、手書きの構文解析器が診断を出さずに入力を捨てるソース（`broken syntax ((((` だけのソースなど）では、この経路は `E01009` を出す。
+手書きの構文解析器を消す前（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md) の最初の段）に、手書きの構文解析器の結果を記録として `tests/fixtures/adr0063/records` に残した。
+今の解析の結果は、ソースに構文の誤りがあるかで記録との一致の範囲が変わる。
+ここで誤りのあるソースは、記録に一つ以上の診断があるソースであり、誤りのないソースは記録に診断が無いソースである。
+誤りのないソースでは、解析は記録と同じ `Module`、診断、および整形の結果を返す。
+誤りのあるソースでは、解析は手書きの構文解析器と回復の細部を合わせない（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
+解析は一つ以上の診断を出し、診断のコードの集合は記録と等しく、最初の診断を記録の最初の診断より後に置かない。
+2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、記録と異なることがある。
+ただし、手書きの構文解析器が診断を出さずに入力を捨てたソース（`broken syntax ((((` だけのソースなど）では、解析は `E01009` を出す。
 
 ### 文字コード、コメント、識別子、および予約語
 
@@ -100,7 +122,7 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 トークン種別と括弧の入れ子によって、改行を項目の区切り `SepNl` と空白 `Nl` に分類する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
 構文パーサには再帰深度上限（`256`）を設け、深いネスト入力に対してスタックオーバーフローを起こさず診断エラーを返す（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
 `grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）では、この上限を構文木の CBOR の段数でなく構文の入れ子の段数で数える（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
-構文の入れ子の段数は、手書きの構文解析器が `with_depth` か `enter_depth` で一段を数える構文に入るたびに一段増える。
+構文の入れ子の段数は、[ADR 0063](adr/0063-parse-sources-with-peg-hs.md) の基準の版の手書きの構文解析器が `with_depth` か `enter_depth` で一段を数えた構文に入るたびに一段増える。
 その構文は、式では括弧、タプル、リストの各要素、`? :` の二つの枝、`||`、`&&`、`++`、`:` の右の被演算子、単項 `-` の被演算子、`**` の右辺、`lazy` の後の項、`case`、`perform`、`handle` の全体、および `assume` の条件と本体である。
 型では括弧とタプルの各要素、`->` と `=>` の右辺、効果行の後の型（型別名の本体を含む）、依存関数型の引数と結果、精緻型の基底型と述語、型の `-` と `lazy` の後の型、および効果引数の括弧内の型である。
 パターンでは括弧、タプル、リストの各要素、`:` の尾、`lazy` の後のパターン、およびレコードパターンの `=` の後のパターンである。
@@ -264,7 +286,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、`--profile`、`--profile-json`、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
 | `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--profile`、`--profile-json`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
-| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | `src/syntax.rs` と共有した非欠落字句および `SepNl`/`Nl` 判定、修飾子 `::` と空の取り込み `import M ()` および `import "<path>" ()` の単一スペース整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証（`formatted == normalized` 時の検証短絡と変更時の既存トークン再利用）、冪等性、`--profile`、`--profile-json`（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md), [ADR 0028](adr/0028-empty-import-syntax-and-semantics.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
+| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | 構文木のトークンから得た非欠落字句（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）および `SepNl`/`Nl` 判定、修飾子 `::` と空の取り込み `import M ()` および `import "<path>" ()` の単一スペース整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証（`formatted == normalized` 時の検証短絡と変更時の既存トークン再利用）、冪等性、`--profile`、`--profile-json`（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md), [ADR 0028](adr/0028-empty-import-syntax-and-semantics.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
 | `emet lsp` | Language Server Protocol サーバーを起動する | `--stdio` JSON-RPC 2.0、`--profile`、`--profile-json`、`positionEncoding: "utf-16"`、増分 `textDocumentSync: 2`、`parsedPrefix` 部分復旧、`emet.toml` オーバーレイ、`semanticTokens/full`（現行リビジョンキャッシュ）、階層 `documentSymbol`、`formatting`、`completion`、`hover`、`definition`、`typeDefinition`、`references`、`prepareRename` とスコープ対応 `rename`、および `codeAction`（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
 | `emet explain [<CODE>...]` | 診断コードの一覧または詳細解説を表示する | 引数なし一覧、重複排除、未知および不正コード時終了コード 2（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)） |
 | `emet help [<SUBCOMMAND>]` | 全体または個別サブコマンドのヘルプを表示する | `emet --help` および `emet <subcommand> --help` と同価（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
