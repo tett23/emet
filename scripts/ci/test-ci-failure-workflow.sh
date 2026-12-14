@@ -78,9 +78,9 @@ check_i5() {
   writers=$(for f in "$dir"/*.yml; do
     base=$(basename "$f")
     [ "$base" = ci-failure.yml ] && continue
-    "$yq" '.permissions | select(tag == "!!str" or tag == "!!map") | select(. == "write-all" or .issues == "write") | "(workflow)"' "$f" |
-      sed "s|^|$base:|"
-    "$yq" '.jobs | to_entries[] | select(.value.permissions | select(tag == "!!str" or tag == "!!map") | (. == "write-all" or .issues == "write")) | .key' "$f" |
+    [ "$("$yq" '[.permissions, .permissions.issues] | map(select(. == "write-all" or . == "write")) | length' "$f")" = 0 ] ||
+      printf '%s:(workflow)\n' "$base"
+    "$yq" '.jobs | to_entries | .[] | select(.value.permissions.issues == "write" or .value.permissions == "write-all") | .key' "$f" |
       sed "s|^|$base:|"
   done | sort)
   [ "$writers" = budget-ci.yml:report ]
