@@ -785,10 +785,11 @@ broken x = (
         .and_then(|r| r.get("data"))
         .and_then(JsonValue::as_array)
         .expect("data4");
-    assert_eq!(
-        data4.len(),
-        data1.len(),
-        "recovered prefix must match f's tokens"
+    // The tokens of the broken line follow those of `f`, since semantic tokens cover the
+    // whole text of a document with a syntax error (Emet ADR 0075).
+    assert!(
+        data4.len() >= data1.len() && data4[..data1.len()] == data1[..],
+        "recovered prefix must keep f's tokens"
     );
 }
 
