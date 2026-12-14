@@ -1,6 +1,6 @@
 # ADR 0070: peg-hs を musl の CI とファジングに組み込む
 
-Status: accepted
+Status: superseded [{"part":"不変条件","by":["docs/adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md"],"kind":"supplement","note":"fuzz の対象 module_root を足したので、I4 と I6 の対象の数は 14 である"}]
 
 ## 文脈
 
