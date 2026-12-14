@@ -1,6 +1,6 @@
 # ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

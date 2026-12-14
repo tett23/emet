@@ -1,0 +1,811 @@
+# The grammar of Emet sources (Emet ADR 0063).
+#
+# This file is the source of truth for the syntax of `.emet`. Emet reads it
+# with the grammar interpreter of peg-hs (libpeghs or
+# `peg-hs parse --interpret`) and converts the lossless syntax tree into its
+# own syntax types (src/cst.rs). The grammar has no actions, no type
+# annotations, no rule arguments and no %import.
+#
+# Newlines. A newline separates the top-level declarations and the items of
+# the blocks `where { }`, `of { }`, `with { }` and the bodies of `class`,
+# `instance`, `effect` and `data ... where`. A newline is white space only
+# where the tokens show that the line goes on:
+#
+# - inside ( ), [ ], the { } of a record or a refinement, and the < > of an
+#   effect row. The rules there have the suffix _N, and every token in them
+#   reads the newlines before it (SpN);
+# - after a token that continues a line: - = :: , and the binary operators,
+#   -> => ? : (these tokens read the newlines after them, SpN);
+# - before a token that continues a line: | where -> => and the binary
+#   operators but - (these tokens read the newlines before them, SpN);
+# - after a completed declaration annotation.
+#
+# Elsewhere a token reads spaces, tabs, comments and pragmas before it (Sp),
+# and a newline is a separator (SepNl). The rules without the suffix _N are
+# those of the separated context; each rule with the suffix _N is the same
+# rule in the context inside brackets.
+#
+# The error labels are the lower-cased diagnostic codes of Emet.
+
+%module Emet.Grammar
+%syntax
+
+%token Ws
+%token Comment
+%token Pragma
+%token Nl
+%token SepNl
+%trivia Ws
+%trivia Comment
+%trivia Pragma
+%trivia Nl
+%token BadDot
+%token BadByte
+%token BadStr
+%trivia BadDot
+%trivia BadByte
+%trivia BadStr
+%inline Bad
+
+%token Lower
+%token Upper
+%token Wildcard
+%token Num
+%token StrLit
+%token CharLit
+%token SymQ
+%token SymId
+%token Unit
+%token CtxPackage
+%token CtxSuper
+%token CtxReturn
+%token DisallowedKw
+
+%token KwPub
+%token KwData
+%token KwType
+%token KwImport
+%token KwWhere
+%token KwCase
+%token KwOf
+%token KwOtherwise
+%token KwClass
+%token KwInstance
+%token KwDeriving
+%token KwDefault
+%token KwEffect
+%token KwPerform
+%token KwHandle
+%token KwWith
+%token KwResume
+%token KwAssume
+%token KwIn
+%token KwLazy
+
+%token LParen
+%token RParen
+%token LBracket
+%token RBracket
+%token LBrace
+%token RBrace
+%token ColonColon
+%token Arrow
+%token FatArrow
+%token Pow
+%token Concat
+%token EqEq
+%token Neq
+%token Le
+%token Ge
+%token AndAnd
+%token OrOr
+%token Plus
+%token Minus
+%token Star
+%token Slash
+%token Percent
+%token Colon
+%token Lt
+%token Gt
+%token Eq
+%token Pipe
+%token Comma
+%token Semi
+%token Question
+%token Dot
+%token At
+%token RowOpen
+%token RowClose
+
+%recover e01009 Recover
+%recover e01009_trailing SkipDecl
+%recover e01004_trailing SkipDecl
+%recover e01009_decl SkipDecl
+%recover e01004_kw Recover
+%recover e01010 Recover
+%recover e01007_chain SkipDecl
+%inline Item
+%inline Sp
+%inline SpN
+%inline SpN1
+%inline Seps
+%inline DeclBody
+%inline BlockSep
+%inline GadtSep
+%inline Atom
+%inline Atom_N
+%inline Simple
+%inline Simple_N
+%inline Type
+%inline Type_N
+%inline TAtom
+%inline TAtom_N
+%inline EffArg
+%inline PatAtom
+%inline PatAtom_N
+%inline ClassItem
+%inline WhereItem
+%inline HandleClause
+%inline CmpOp
+%inline CmpOp_N
+%inline ConsOp
+%inline ConsOp_N
+
+# --- module
+
+Module <- Seps? (Item (Seps Item)*)? Seps? Sp !.
+
+# Syntax errors. The labels carry the diagnostic codes of Emet in lower case. An
+# error inside a declaration is reported at the next token and the rest of the
+# declaration is skipped; a token left after a complete declaration is reported
+# by DeclEnd. This follows the recovery of the hand-written parser it replaced.
+Item <- TopDecl DeclEnd
+      / BadDecl
+
+DeclEnd <- Sp (&SepNl / &RBrace / !.)
+         / Sp &KwIn (Never ^e01004_trailing)
+         / Sp &DisallowedKw (Never ^e01004_trailing)
+         / Sp (Never ^e01009_trailing)
+
+BadDecl <- Sp &. (Never ^e01009_decl)
+
+Err <- Sp (Never ^e01009) DeclEnd
+
+Err_N <- SpN (Never ^e01009) DeclEnd
+
+Never <- !''
+
+Recover <- ''
+
+SkipDecl <- SkipItem*
+
+SkipItem <- !(Sp SepNl) !(Sp RBrace) !(Sp !.) Sp (SkipGroup / StrLit / CharLit / SkipAny)
+
+SkipGroup <- '(' SkipInner* (')' / !.)
+           / '[' SkipInner* (']' / !.)
+           / '{' SkipInner* ('}' / !.)
+
+SkipInner <- SkipGroup / StrLit / CharLit / Comment / ![)\]}] .
+
+SkipAny <- ![([{] .
+
+Seps <- (Sp SepNl)+
+
+TopDecl <- (Annotation SpN)* Vis? DeclBody
+
+DeclBody <- ImportDecl
+          / DataDecl
+          / TypeDecl
+          / ClassDecl
+          / EffectDecl
+          / InstanceDecl
+          / DefaultDecl
+          / TypeSig
+          / FunEq
+
+# --- declaration annotations
+
+Annotation <- Sp At Lower (SpN AnnArgs)?
+
+AnnArgs <- Unit
+         / LParen (AnnArg (SpN Comma AnnArg)*)? SpN RParen
+
+AnnArg <- SpN Lower SpN Eq AnnValue
+        / SpN StrLit SpN Eq AnnValue
+        / AnnValue
+
+AnnValue <- SpN Lower
+          / SpN Upper
+          / SpN Num
+          / SpN Minus SpN Num
+          / SpN StrLit
+          / SpN CharLit
+          / SpN SymQ
+          / SpN SymId
+          / SpN Unit
+          / SpN LBracket (AnnValue (SpN Comma AnnValue)*)? SpN RBracket
+          / SpN LParen SpN RParen
+          / SpN LParen AnnValue (SpN Comma AnnValue)* SpN RParen
+
+# --- visibility
+
+Vis <- Sp KwPub (Sp LParen SpN VisScope SpN RParen)?
+
+Vis_N <- SpN KwPub (SpN LParen SpN VisScope SpN RParen)?
+
+VisScope <- CtxPackage
+          / CtxSuper
+          / KwIn (SpN ModSeg (SpN ColonColon SpN ModSeg)*)?
+
+ModSeg <- Lower / Upper
+
+# --- import
+
+ImportDecl <- Sp KwImport (Sp StrLit ImportEmpty? / ImportPath)
+
+ImportPath <- Sp ModSeg (Sp ColonColon SpN ModSeg)* (Sp ColonColon SpN ImportItems / ImportEmpty)?
+
+ImportItems <- LBrace (SpN ModSeg / SpN Comma)* SpN RBrace
+             / Star
+
+ImportEmpty <- Sp Unit
+             / Sp LParen (SpN RParen / SpN (Never ^e01009_decl))
+
+# --- data
+
+DataDecl <- Sp KwData Sp Upper TypeParams (DataWhere / DataEq)? Deriving?
+
+TypeParams <- TypeParam*
+
+TypeParam <- Sp Lower
+           / Sp LParen SpN Lower SpN ColonColon Kind SpN RParen
+
+Kind <- KindAtom (SpN Arrow Kind)?
+
+KindAtom <- SpN Star
+          / SpN Upper
+          / SpN LParen Kind SpN RParen
+
+DataWhere <- (SpN KwWhere) Sp LBrace GadtSep* (GadtCtor GadtSep*)* Sp RBrace
+
+GadtSep <- Sp SepNl
+
+GadtCtor <- Sp Upper (Sp ColonColon SpN) Type
+
+DataEq <- (Sp Eq SpN) DataCtor ((SpN Pipe) DataCtor)*
+
+DataCtor <- Sp Upper CtorBody
+
+CtorBody <- (Sp ColonColon SpN) Type
+          / Sp LBrace SpN RBrace
+          / Sp LBrace RecFieldDecl (SpN Comma RecFieldDecl)* SpN RBrace
+          / TAtom*
+
+RecFieldDecl <- Vis_N? SpN Lower SpN ColonColon Type_N
+
+Deriving <- Sp KwDeriving DerivingClasses?
+
+DerivingClasses <- Sp LParen (SpN Upper (SpN Comma SpN Upper)*)? SpN RParen
+                 / Sp Upper
+
+# --- type aliases, classes, effects, instances, defaults
+
+TypeDecl <- Sp KwType Sp Upper TypeParams (Sp Eq SpN) TypeAliasBody
+
+TypeAliasBody <- EffectRow Type?
+               / Type
+
+ClassDecl <- Sp KwClass Constraints? Sp Upper TypeParams (SpN KwWhere)? (Sp LBrace ClassBody Sp RBrace)?
+
+Constraints <- TApp (SpN FatArrow SpN)
+
+ClassBody <- BlockSep* (ClassItem BlockSep*)*
+
+ClassItem <- MethodSig / FunEq
+
+MethodSig <- Sp Lower (Sp ColonColon SpN) (Type / Err)
+
+EffectDecl <- Sp KwEffect Sp Upper TypeParams (SpN KwWhere)? Sp LBrace EffectBody Sp RBrace
+
+EffectBody <- BlockSep* (EffectOp BlockSep*)*
+
+EffectOp <- Sp Lower (Sp ColonColon SpN) Type
+
+InstanceDecl <- Sp KwInstance Constraints? Sp Upper TAtom* (SpN KwWhere)? (Sp LBrace InstanceBody Sp RBrace)?
+
+InstanceBody <- BlockSep* (FunEq BlockSep*)*
+
+DefaultDecl <- Sp KwDefault DefaultTypes
+
+DefaultTypes <- Sp LParen (Type_N (SpN Comma Type_N)*)? SpN RParen
+              / Type
+
+BlockSep <- Sp SepNl / Sp Semi
+
+# --- signatures and equations
+
+TypeSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
+
+FunEq <- (Sp KwLazy)? Sp Lower Params (EqBody / Err) WhereClause*
+
+Params <- (!SymId PatAtom)*
+
+EqBody <- (Sp Eq SpN) (Expr / BadKw / Err)
+        / GuardEq+
+
+GuardEq <- (SpN Pipe) GuardCond (Sp Eq SpN) Expr
+
+GuardCond <- Sp KwOtherwise / Expr
+
+WhereClause <- (SpN KwWhere) Sp LBrace WhereBody Sp RBrace
+
+WhereBody <- BlockSep* (WhereItem BlockSep*)*
+
+WhereItem <- WhereSig / FunEq
+
+WhereSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
+
+# A reserved word of other languages where an expression goes: reported, then the
+# rest of the declaration is skipped as after any other error.
+BadKw <- Sp &DisallowedKw (Never ^e01004_kw) DisallowedKw DeclEnd
+
+# --- types
+
+Type <- EffType / DepFun / FunType / TypeHole
+
+Type_N <- EffType_N / DepFun_N / FunType_N / TypeHole
+
+TypeHole <- &(SpN !.)
+
+EffType <- EffectRow Type
+
+EffType_N <- EffectRow Type_N
+
+DepFun <- Sp LParen SpN Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type
+
+DepFun_N <- SpN LParen SpN Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type_N
+
+TightColonColon <- '::' ![ \t\n] !'--' !'{-#'
+
+FunType <- TBin ((SpN Arrow SpN) EffectRow? Type / (SpN FatArrow SpN) Type)?
+
+FunType_N <- TBin_N ((SpN Arrow SpN) EffectRow? Type_N / (SpN FatArrow SpN) Type_N)?
+
+TBin <- TMul (((SpN Plus SpN) / (Sp Minus SpN)) TMul)*
+
+TBin_N <- TMul_N (((SpN Plus SpN) / (SpN Minus SpN)) TMul_N)*
+
+TMul <- TApp ((SpN Star SpN) TApp)*
+
+TMul_N <- TApp_N ((SpN Star SpN) TApp_N)*
+
+TApp <- Sp Minus SpN TApp
+       / Sp KwLazy TApp
+       / TAtom TAtom*
+
+TApp_N <- SpN Minus SpN TApp_N
+       / SpN KwLazy TApp_N
+       / TAtom_N TAtom_N*
+
+TAtom <- TParen / Refinement / TUnit / TNum / TLit / TUpper / TLower
+
+TAtom_N <- TParen_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
+
+# A literal other than an integer is an error outside an effect row element.
+TLit <- Sp (StrLit / CharLit / SymQ / SymId)
+
+TLit_N <- SpN (StrLit / CharLit / SymQ / SymId)
+
+TUnit <- Sp Unit
+
+TUnit_N <- SpN Unit
+
+TNum <- Sp Num
+
+TNum_N <- SpN Num
+
+TUpper <- Sp Upper (Sp Dot Sp ModSeg)+
+         / Sp Upper (Sp ColonColon SpN ModSeg)+
+         / Sp Upper
+
+TUpper_N <- SpN Upper (SpN Dot SpN ModSeg)+
+         / SpN Upper (SpN ColonColon SpN ModSeg)+
+         / SpN Upper
+
+TLower <- Sp Lower (Sp ColonColon SpN ModSeg)+
+         / Sp Lower
+
+TLower_N <- SpN Lower (SpN ColonColon SpN ModSeg)+
+         / SpN Lower
+
+TParen <- Sp LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
+
+TParen_N <- SpN LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
+
+Refinement <- Sp LBrace SpN Lower SpN ColonColon Type_N SpN Pipe Expr_N SpN RBrace
+
+Refinement_N <- SpN LBrace SpN Lower SpN ColonColon Type_N SpN Pipe Expr_N SpN RBrace
+
+EffectRow <- SpN RowOpen RowItem* RowTail? SpN RowClose
+
+RowItem <- (RowEffect / RowBadLower / RowVar) (SpN Comma)?
+
+RowEffect <- &(SpN Upper) EffElem
+           / &(SpN Lower SpN ColonColon SpN ModSeg) TApp_N
+
+RowVar <- SpN Lower
+
+# An effect row element with literal arguments (Emet ADR 0064).
+EffElem <- TAtom_N EffArg*
+
+EffArg <- EffLit / EffParen / TAtom_N
+
+EffLit <- SpN (StrLit / CharLit / Num / SymQ / SymId)
+        / SpN Minus SpN Num
+
+EffParen <- SpN LParen EffParenElem (SpN Comma EffParenElem)* (SpN RParen / Err_N)
+
+EffParenElem <- EffLit &(SpN (Comma / RParen))
+              / Type_N
+
+RowBadLower <- SpN Lower &EffLit EffLit
+
+RowTail <- SpN Pipe SpN Lower
+
+# --- patterns
+
+Pat <- PatApp (!(SpN1 SymId) (SpN Colon SpN) Pat)?
+
+Pat_N <- PatApp_N (!(SpN1 SymId) (SpN Colon SpN) Pat_N)?
+
+PatApp <- Sp KwLazy PatAtom
+         / PatCon
+         / PatAtom
+
+PatApp_N <- SpN KwLazy PatAtom_N
+         / PatCon_N
+         / PatAtom_N
+
+PatCon <- Sp Upper RecordPat
+         / Sp Upper (!SymId PatAtom)*
+
+PatCon_N <- SpN Upper RecordPat_N
+         / SpN Upper (!SymId PatAtom_N)*
+
+PatAtom <- PWild / PVar / PLazy / PUpper / PLit / PNeg / PList / PParen
+
+PatAtom_N <- PWild_N / PVar_N / PLazy_N / PUpper_N / PLit_N / PNeg_N / PList_N / PParen_N
+
+PWild <- Sp Wildcard
+
+PWild_N <- SpN Wildcard
+
+PVar <- Sp Lower
+
+PVar_N <- SpN Lower
+
+PLazy <- Sp KwLazy PatAtom
+
+PLazy_N <- SpN KwLazy PatAtom_N
+
+PUpper <- Sp Upper RecordPat?
+
+PUpper_N <- SpN Upper RecordPat_N?
+
+PLit <- Sp Unit / Sp Num / Sp CharLit / Sp StrLit / Sp SymQ / Sp SymId
+
+PLit_N <- SpN Unit / SpN Num / SpN CharLit / SpN StrLit / SpN SymQ / SpN SymId
+
+PNeg <- Sp Minus SpN Num
+
+PNeg_N <- SpN Minus SpN Num
+
+PList <- Sp LBracket (Pat_N (SpN Comma Pat_N)*)? SpN RBracket
+
+PList_N <- SpN LBracket (Pat_N (SpN Comma Pat_N)*)? SpN RBracket
+
+PParen <- Sp LParen Pat_N (SpN Comma Pat_N)* SpN RParen
+
+PParen_N <- SpN LParen Pat_N (SpN Comma Pat_N)* SpN RParen
+
+RecordPat <- Sp LBrace SpN RBrace
+            / Sp LBrace RecordPatField (SpN Comma RecordPatField)* SpN RBrace
+
+RecordPat_N <- SpN LBrace SpN RBrace
+            / SpN LBrace RecordPatField (SpN Comma RecordPatField)* SpN RBrace
+
+RecordPatField <- SpN Lower (SpN Eq Pat_N)?
+
+# --- expressions
+
+Expr <- OrC ((SpN Question SpN) OrT ((SpN Colon SpN) Expr / NestedTern))?
+
+Expr_N <- OrC_N ((SpN Question SpN) OrT_N ((SpN Colon SpN) Expr_N / NestedTern_N))?
+
+# A ternary in the branch of a ternary, and a chain of comparisons, are errors.
+NestedTern <- Sp &Question (Never ^e01010) DeclEnd
+
+NestedTern_N <- SpN &Question (Never ^e01010) DeclEnd
+
+CmpChain <- Sp &CmpTok (Never ^e01007_chain)
+
+CmpChain_N <- SpN &CmpTok (Never ^e01007_chain)
+
+CmpTok <- EqEq / Neq / Le / Ge / Lt / Gt
+
+OrC <- AndC ((SpN OrOr SpN) OrC)?
+
+OrC_N <- AndC_N ((SpN OrOr SpN) OrC_N)?
+
+AndC <- CmpC ((SpN AndAnd SpN) AndC)?
+
+AndC_N <- CmpC_N ((SpN AndAnd SpN) AndC_N)?
+
+CmpC <- CatC (CmpOp CatC CmpChain?)?
+
+CmpC_N <- CatC_N (CmpOp_N CatC_N CmpChain_N?)?
+
+CatC <- Add (((SpN Concat SpN) / ConsOp) CatC)?
+
+CatC_N <- Add_N (((SpN Concat SpN) / ConsOp_N) CatC_N)?
+
+ConsOp <- !(SpN1 SymId) (SpN Colon SpN)
+
+ConsOp_N <- !(SpN1 SymId) (SpN Colon SpN)
+
+OrT <- AndT ((SpN OrOr SpN) OrT)?
+
+OrT_N <- AndT_N ((SpN OrOr SpN) OrT_N)?
+
+AndT <- CmpT ((SpN AndAnd SpN) AndT)?
+
+AndT_N <- CmpT_N ((SpN AndAnd SpN) AndT_N)?
+
+CmpT <- CatT (CmpOp CatT CmpChain?)?
+
+CmpT_N <- CatT_N (CmpOp_N CatT_N CmpChain_N?)?
+
+CatT <- Add ((SpN Concat SpN) CatT)?
+
+CatT_N <- Add_N ((SpN Concat SpN) CatT_N)?
+
+CmpOp <- (SpN EqEq SpN) / (SpN Neq SpN) / (SpN Le SpN) / (SpN Ge SpN) / (SpN Lt SpN) / (SpN Gt SpN)
+
+CmpOp_N <- (SpN EqEq SpN) / (SpN Neq SpN) / (SpN Le SpN) / (SpN Ge SpN) / (SpN Lt SpN) / (SpN Gt SpN)
+
+Add <- Mul (((SpN Plus SpN) / (Sp Minus SpN)) (Mul / BadKw / Err))*
+
+Add_N <- Mul_N (((SpN Plus SpN) / (SpN Minus SpN)) (Mul_N / BadKw / Err))*
+
+Mul <- Unary (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) (Unary / BadKw / Err))*
+
+Mul_N <- Unary_N (((SpN Star SpN) / (SpN Slash SpN) / (SpN Percent SpN)) (Unary_N / BadKw / Err))*
+
+Unary <- Sp Minus SpN Unary
+        / App ((SpN Pow SpN) Unary)?
+
+Unary_N <- SpN Minus SpN Unary_N
+        / App_N ((SpN Pow SpN) Unary_N)?
+
+App <- Atom (!SymId Atom)* BadKw?
+
+App_N <- Atom_N (!SymId Atom_N)* BadKw?
+
+Atom <- Case / Perform / Handle / Assume / LazyE / Postfix
+
+Atom_N <- Case_N / Perform_N / Handle_N / Assume_N / LazyE_N / Postfix_N
+
+LazyE <- Sp KwLazy Atom
+
+LazyE_N <- SpN KwLazy Atom_N
+
+Postfix <- Simple FieldSuffix*
+
+Postfix_N <- Simple_N FieldSuffix_N*
+
+FieldSuffix <- Sp Dot Sp Lower
+
+FieldSuffix_N <- SpN Dot SpN Lower
+
+Simple <- Paren / ListE / RecordE / QualE / ConE / VarE / LitE / ResumeE
+
+Simple_N <- Paren_N / ListE_N / RecordE_N / QualE_N / ConE_N / VarE_N / LitE_N / ResumeE_N
+
+Paren <- Sp LParen (Expr_N / BadKw / Err_N) (SpN Comma SpN Expr_N)* (SpN RParen / Err_N)
+
+Paren_N <- SpN LParen (Expr_N / BadKw / Err_N) (SpN Comma SpN Expr_N)* (SpN RParen / Err_N)
+
+ListE <- Sp LBracket (Expr_N (SpN Comma SpN Expr_N)*)? (SpN RBracket / Err_N)
+
+ListE_N <- SpN LBracket (Expr_N (SpN Comma SpN Expr_N)*)? (SpN RBracket / Err_N)
+
+RecordE <- Sp Upper Sp LBrace SpN RBrace
+          / Sp Upper Sp LBrace RecordField (SpN Comma RecordField)* SpN RBrace
+
+RecordE_N <- SpN Upper SpN LBrace SpN RBrace
+          / SpN Upper SpN LBrace RecordField (SpN Comma RecordField)* SpN RBrace
+
+RecordField <- SpN Lower SpN Eq SpN Expr_N
+
+QualE <- Sp Upper (Sp Dot Sp ModSeg)+
+        / Sp ModSeg (Sp ColonColon SpN ModSeg)+
+
+QualE_N <- SpN Upper (SpN Dot SpN ModSeg)+
+        / SpN ModSeg (SpN ColonColon SpN ModSeg)+
+
+ConE <- Sp Upper
+
+ConE_N <- SpN Upper
+
+VarE <- Sp Lower
+
+VarE_N <- SpN Lower
+
+LitE <- Sp Unit / Sp Num / Sp CharLit / Sp StrLit / Sp SymQ / Sp SymId
+
+LitE_N <- SpN Unit / SpN Num / SpN CharLit / SpN StrLit / SpN SymQ / SpN SymId
+
+ResumeE <- Sp KwResume
+
+ResumeE_N <- SpN KwResume
+
+Case <- Sp KwCase Expr Sp KwOf Sp LBrace CaseBody Sp RBrace
+
+Case_N <- SpN KwCase Expr_N SpN KwOf SpN LBrace CaseBody Sp RBrace
+
+CaseBody <- BlockSep* (CaseBranch BlockSep*)*
+
+CaseBranch <- Pat (CaseArrow / CaseGuard+) WhereClause?
+
+CaseArrow <- (SpN Arrow SpN) Expr
+
+CaseGuard <- (SpN Pipe) GuardCond (SpN Arrow SpN) Expr
+
+Perform <- Sp KwPerform (Sp Upper Sp Dot Sp Lower / Sp Lower) (!SymId Atom)*
+
+Perform_N <- SpN KwPerform (SpN Upper SpN Dot SpN Lower / SpN Lower) (!SymId Atom_N)*
+
+Handle <- Sp KwHandle Expr Sp KwWith Sp LBrace HandleBody Sp RBrace
+
+Handle_N <- SpN KwHandle Expr_N SpN KwWith SpN LBrace HandleBody Sp RBrace
+
+HandleBody <- BlockSep* (HandleClause BlockSep*)*
+
+HandleClause <- ReturnClause / OpClause
+
+ReturnClause <- Sp CtxReturn Pat (SpN Arrow SpN) Expr
+
+OpClause <- Sp Upper Sp Dot Sp Lower (!SymId PatAtom)* (SpN Arrow SpN) Expr
+          / Sp Lower (!SymId PatAtom)* (SpN Arrow SpN) Expr
+
+Assume <- Sp KwAssume Expr Sp KwIn Expr
+
+Assume_N <- SpN KwAssume Expr_N SpN KwIn Expr_N
+
+# --- tokens
+
+Sp <- (Ws / Comment / Pragma / Bad)*
+
+SpN <- (Ws / Comment / Pragma / Bad / Nl)*
+
+
+SpN1 <- (Ws / Comment / Pragma / Bad / Nl)+
+
+Ws <- [ \t]+
+
+Comment <- '--' (!'\n' .)*
+
+Pragma <- '{-#' (!'#-}' .)* '#-}'
+        / '{-#' (!'\n' .)*
+        / '#pragma' !IdentCont (!'\n' .)*
+
+Nl <- '\n'
+
+# Lexemes the hand-written lexer reported and dropped; src/cst.rs reports them.
+Bad <- BadDot / BadByte / BadStr
+
+BadDot <- '.' [0-9]+ IdentCont*
+
+BadByte <- '#' !('pragma' !IdentCont)
+        / ![\t\n\r -~] .
+
+BadStr <- '"' ('\\' !'\n' . / !["\n] .)* &('\n' / !.)
+
+SepNl <- '\n'
+
+IdentCont <- [A-Za-z0-9_']
+
+Reserved <- KwPub / KwData / KwType / KwImport / KwWhere / KwCase / KwOf / KwOtherwise
+          / KwClass / KwInstance / KwDeriving / KwDefault / KwEffect / KwPerform / KwHandle
+          / KwWith / KwResume / KwAssume / KwIn / KwLazy / DisallowedKw
+
+Lower <- !Reserved [a-z] IdentCont*
+       / '_' IdentCont+
+
+Upper <- [A-Z] IdentCont*
+
+Wildcard <- '_' !IdentCont
+
+CtxPackage <- 'package' !IdentCont
+
+CtxSuper <- 'super' !IdentCont
+
+CtxReturn <- 'return' !IdentCont
+
+DisallowedKw <- 'as' !IdentCont / 'if' !IdentCont / 'then' !IdentCont / 'else' !IdentCont
+              / 'for' !IdentCont / 'while' !IdentCont / 'let' !IdentCont
+
+KwPub <- 'pub' !IdentCont
+KwData <- 'data' !IdentCont
+KwType <- 'type' !IdentCont
+KwImport <- 'import' !IdentCont
+KwWhere <- 'where' !IdentCont
+KwCase <- 'case' !IdentCont
+KwOf <- 'of' !IdentCont
+KwOtherwise <- 'otherwise' !IdentCont
+KwClass <- 'class' !IdentCont
+KwInstance <- 'instance' !IdentCont
+KwDeriving <- 'deriving' !IdentCont
+KwDefault <- 'default' !IdentCont
+KwEffect <- 'effect' !IdentCont
+KwPerform <- 'perform' !IdentCont
+KwHandle <- 'handle' !IdentCont
+KwWith <- 'with' !IdentCont
+KwResume <- 'resume' !IdentCont
+KwAssume <- 'assume' !IdentCont
+KwIn <- 'in' !IdentCont
+KwLazy <- 'lazy' !IdentCont
+
+Num <- [0-9]+ ('.' [0-9]*)? ([eE] [+\-]? [0-9]*)? IdentCont*
+
+StrLit <- '"' StrChar* '"'
+
+StrChar <- '\\' !'\n' .
+         / !["\n\\] .
+
+CharLit <- '\'' CharChar* '\''
+
+CharChar <- '\\' !'\n' .
+          / !['\n\\] .
+
+SymQ <- ':"' StrChar* '"'
+
+SymId <- ':' [A-Za-z_] IdentCont*
+
+Unit <- '()'
+
+LParen <- '(' !')'
+RParen <- ')'
+LBracket <- '['
+RBracket <- ']'
+LBrace <- '{' !'-#'
+RBrace <- '}'
+ColonColon <- '::'
+Arrow <- '->'
+FatArrow <- '=>'
+Pow <- '**'
+Concat <- '++'
+EqEq <- '=='
+Neq <- '/='
+Le <- '<='
+Ge <- '>='
+AndAnd <- '&&'
+OrOr <- '||'
+Plus <- '+' !'+'
+Minus <- '-' ![\->]
+Star <- '*' !'*'
+Slash <- '/' !'='
+Percent <- '%'
+Colon <- ':' ![:"]
+Lt <- '<' !'='
+Gt <- '>' !'='
+Eq <- '=' ![=>]
+Pipe <- '|' !'|'
+Comma <- ','
+Semi <- ';'
+Question <- '?'
+Dot <- '.' ![0-9]
+At <- '@'
+RowOpen <- '<' !'='
+RowClose <- '>' !'='
+

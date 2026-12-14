@@ -181,15 +181,21 @@ SkipDecl <- SkipItem*
 
 SkipItem <- !(Sp SepNl) !(Sp RBrace) !(Sp !.) Sp (SkipGroup / StrLit / CharLit / SkipAny)
 
-SkipGroup <- '(' SkipInner* (')' / !.)
-           / '[' SkipInner* (']' / !.)
-           / '{' SkipInner* ('}' / !.)
+# A skipped group also closes before a closing bracket of another kind and leaves
+# it to the outer rules (Emet ADR 0074).
+SkipGroup <- '(' SkipInner* (')' / &[\]}] / !.)
+           / '[' SkipInner* (']' / &[)}] / !.)
+           / '{' SkipInner* ('}' / &[)\]] / !.)
 
 SkipInner <- SkipGroup / StrLit / CharLit / Comment / ![)\]}] .
 
 SkipAny <- ![([{] .
 
-Seps <- (Sp SepNl)+
+# A `}` left at the top level is a syntax error, so that Module never fails as a
+# whole (Emet ADR 0074).
+Seps <- (Sp (SepNl / StrayBrace))+
+
+StrayBrace <- &RBrace (Never ^e01009) RBrace
 
 TopDecl <- (Annotation SpN)* Vis? DeclBody
 

@@ -42,7 +42,7 @@ fn adr0070_i6_nightly_fuzz_runs_thirteen_targets_with_peg_hs() {
         .lines()
         .filter_map(|line| line.strip_prefix("          - "))
         .collect();
-    assert_eq!(assigned.len(), 13);
+    assert_eq!(assigned.len(), 14);
     assert!(assigned.contains(&"cst_fmt"));
     assert_eq!(assigned.into_iter().collect::<BTreeSet<_>>(), targets());
 

@@ -32,7 +32,7 @@ if [ "$seconds" -lt 1 ]; then
 fi
 
 case $target in
-    syntax_fmt | manifest_toml)
+    syntax_fmt | manifest_toml | module_root)
         dict=dict/syntax.dict
         ;;
     cbor_decode | json_decode | peg_payload | lsp_protocol | embed_cabi | cst_fmt)

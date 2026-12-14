@@ -133,7 +133,7 @@ Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P
 
 The Docs workflow checks documentation and ADRs.
 Formal CI checks Lean 4 proofs and TLC models on non-doc pull requests and nightly runs.
-Scheduled fuzzing builds and runs each of the 13 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
+Scheduled fuzzing builds and runs each of the 14 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
 Each target runs for 600 seconds, and the workflow records build and execution times in separate steps.
 Maintainers can also run the workflow manually for a selected ref. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
 
