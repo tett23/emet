@@ -435,7 +435,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   辞書は `syntax.dict` で、初期シードは `fuzz/seeds/module_root` の `.emet` のソースである。
 - [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
   手動実行では選択した ref を検査する。
-  全 13 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  全 14 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
   各 runner は、ビルドの前に peg-hs をキャッシュから用意し、`syntax_fmt` と `cst_fmt` が解析と整形を通るようにする（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
   各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
   プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
@@ -543,6 +543,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
 - [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が、「ファジング、CI、文書」の musl、ファジング、`wasm32-wasip1` の手順は [ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md) が置き換える）
 - [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted`）
-- [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`accepted`）
+- [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`superseded`）
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
