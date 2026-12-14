@@ -338,10 +338,10 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 先頭部分を作るときに、解析は走らない。
 
 構文エラーのある文書でも、言語サーバーは、文書の全体の構文木のうち誤りの節を含まない `TopDecl` のすべてを、文書のシンボル、意味のトークン、名前の解決、補完に使う（[Emet ADR 0075](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)）。
-これらの `TopDecl` を `cst_to_recovered_module` で変えた `Module` を、回復した `Module`（`ParsedPrefix` の `recovered`）と呼ぶ。
+これらの `TopDecl` を `cst_to_recovered_module` で変換した `Module` を、回復した `Module`（`ParsedPrefix` の `recovered`）と呼ぶ。
 回復した `Module` は、構文木の順に宣言を並べ、範囲は文書の全体のテキストに対するものである。
 構文エラーの無い文書では、回復した `Module` は先頭部分の `Module` と等しい。
-構文木の根が誤りの節の文書では、回復した `Module` は空である。
+構文木の根が誤りの節の文書では、回復した `Module` は空である（[ADR 0074](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md) の文法では、根は常に `Module` である）。
 `documentSymbol` は回復した `Module` の宣言から作る。
 文書のスコープは、文書の全体のテキストと回復した `Module` から解決し、`hover`、`definition`、`references`、`prepareRename`、`rename` はこのスコープを使う。
 `semanticTokens/full` は、文書の全体の字句と、回復した `Module` と、そのスコープから作る。
@@ -577,3 +577,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`superseded`）
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
+- [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
