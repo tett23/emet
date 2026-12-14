@@ -84,6 +84,9 @@ else
     set -- "$@" --
 fi
 
+# The GHC runtime in libpeghs keeps allocations until exit (Emet ADR 0070).
+LSAN_OPTIONS="suppressions=$fuzz_dir/lsan-ghc-rts.supp${LSAN_OPTIONS:+:$LSAN_OPTIONS}"
+export LSAN_OPTIONS
 nightly=$(tr -d '[:space:]' < nightly.txt)
 exec cargo +"$nightly" fuzz run "$target" "corpus/$target" "$@" \
     "-max_total_time=$seconds" -max_len=20000 \

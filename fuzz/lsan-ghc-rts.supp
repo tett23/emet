@@ -1,0 +1,4 @@
+# LeakSanitizer suppressions for fuzz/run.sh (Emet ADR 0070).
+# The GHC runtime inside libpeghs keeps allocations for the life of the process.
+leak:libHSghc-internal
+leak:libHSrts

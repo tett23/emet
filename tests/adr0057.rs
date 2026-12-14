@@ -90,3 +90,21 @@ fn adr0057_i4_failure_artifacts() {
     assert!(SCHEDULED.contains("          name: fuzz-artifacts-${{ matrix.target }}"));
     assert!(SCHEDULED.contains("          path: fuzz/artifacts/${{ matrix.target }}"));
 }
+
+#[test]
+fn adr0070_i6_fuzz_suppresses_only_ghc_runtime_leaks() {
+    // With peg-hs set up (ADR 0070), the GHC runtime in libpeghs keeps one
+    // allocation for the life of the process; LeakSanitizer must ignore only that.
+    let supp = include_str!("../fuzz/lsan-ghc-rts.supp");
+    let rules: Vec<_> = supp
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(rules, ["leak:libHSghc-internal", "leak:libHSrts"]);
+    let run_sh = include_str!("../fuzz/run.sh");
+    assert!(run_sh.contains(
+        r#"LSAN_OPTIONS="suppressions=$fuzz_dir/lsan-ghc-rts.supp${LSAN_OPTIONS:+:$LSAN_OPTIONS}""#
+    ));
+    assert!(run_sh.contains("export LSAN_OPTIONS"));
+}
