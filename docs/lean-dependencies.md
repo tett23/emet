@@ -1,11 +1,11 @@
-# Lean の依存関係: 再帰を使わない CBOR 復号器（Emet ADR 0068）
+# Lean の依存関係: 再帰を使わない CBOR 復号器（Emet [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）
 
 - 調べたコミット: この文書を含むコミット（親は `4ecffe4`）
 - Lean: `Lean (version 4.7.0, aarch64-apple-darwin, commit 6fce8f7d5cd1, Release)`
 - 範囲: `formal/Cbor.lean` のうち、[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) で足す宣言
 - 更新した日付: 2026-12-14
 
-この文書は、ADR 0068 の I9 を示す定理と、その証明に使う補題の依存関係をまとめる。
+この文書は、[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) の I9 を示す定理と、その証明に使う補題の依存関係をまとめる。
 設計のレビューで承認を受けた定義と命題を変えずに、`sorry` をすべて証明に置き換えた。
 `lean formal/Cbor.lean` は、誤りも警告も出さずに受理する。
 
@@ -114,7 +114,7 @@ private def MapRun (tokens : List CborToken) : Prop
 実線は参照（定理から定理）を、点線は、ほかの補題を経由せずに公理を入れる補題への公理依存を示す。
 実線をたどった先の定理も、同じ公理に依存する。
 定義（`Frame`、`deliver`、`step`、`runFrames`、`decodeUnbounded`、`stackAfter`、既存の `decodeCborFuel` など）への参照は、図を読みやすくするために省いた。
-ADR 0068 より前からある補題は、`nestArr_accepts` のように、使われたものだけを図に出す。
+[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) より前からある補題は、`nestArr_accepts` のように、使われたものだけを図に出す。
 `sorry` に感染した定理は無い。
 
 ```mermaid
