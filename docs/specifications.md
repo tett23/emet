@@ -328,6 +328,19 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 先頭部分は、最初のエラーの診断か構文エラーを含む要素より前の要素だけで組み立てた構文木であり、構文エラーを渡さずに `cst_to_module` で `Module` に変える。
 先頭部分を作るときに、解析は走らない。
 
+構文エラーのある文書でも、言語サーバーは、文書の全体の構文木のうち誤りの節を含まない `TopDecl` のすべてを、文書のシンボル、意味のトークン、名前の解決、補完に使う（[Emet ADR 0075](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)）。
+これらの `TopDecl` を `cst_to_recovered_module` で変えた `Module` を、回復した `Module`（`ParsedPrefix` の `recovered`）と呼ぶ。
+回復した `Module` は、構文木の順に宣言を並べ、範囲は文書の全体のテキストに対するものである。
+構文エラーの無い文書では、回復した `Module` は先頭部分の `Module` と等しい。
+構文木の根が誤りの節の文書では、回復した `Module` は空である。
+`documentSymbol` は回復した `Module` の宣言から作る。
+文書のスコープは、文書の全体のテキストと回復した `Module` から解決し、`hover`、`definition`、`references`、`prepareRename`、`rename` はこのスコープを使う。
+`semanticTokens/full` は、文書の全体の字句と、回復した `Module` と、そのスコープから作る。
+`completion` は、構文エラーのある文書でも解析し直さず、回復した `Module` とそのスコープから候補を作る。
+型検査の範囲は先頭部分の `Module` のままとし、構文エラーより後ろの宣言の型の誤りは報告しない。
+`hover` の局所の型は、構文エラーの無い版でだけ返す。
+ワークスペースの検査に渡す重ね書きは、構文エラーのある文書では先頭部分のテキスト（先頭部分が空なら文書の全体）である。
+
 ## 標準ライブラリと独立ランタイム基盤
 
 標準ライブラリは、API 層（Haskell 準拠）と低水準ランタイム層（Go 標準ライブラリ準拠の libc 非依存および OpenSSL 非依存）の二層で構成する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)）。
