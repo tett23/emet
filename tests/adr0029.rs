@@ -11,7 +11,7 @@ use emet::compiler::mcore_ir::{
     FrontendCoreModule, MAX_EXACT_INT_WORDS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION_V2,
     MCORE_MAX_EXPR_DEPTH, parse_frontend_core_binary,
 };
-use emet::cst::fuzz_cst_format;
+use emet::cst::{fuzz_cst_format, fuzz_module_root};
 use emet::diagnostic::DiagnosticBag;
 use emet::embed::lint_project;
 use emet::ffi::{
@@ -42,7 +42,7 @@ use emet::runtime::x509::{CertBuilderParams, CertPool, Certificate, build_test_c
 use emet::syntax::{check_literal, parse_module, validate_source_bytes};
 use emet::vfs::MemorySourceProvider;
 
-const FUZZ_TARGETS: [(&str, Option<&str>); 13] = [
+const FUZZ_TARGETS: [(&str, Option<&str>); 14] = [
     ("syntax_fmt", Some("syntax.dict")),
     ("manifest_toml", Some("syntax.dict")),
     ("cbor_decode", Some("json_cbor.dict")),
@@ -56,6 +56,7 @@ const FUZZ_TARGETS: [(&str, Option<&str>); 13] = [
     ("tls_record", Some("tls_x509.dict")),
     ("crypto_and_os", None),
     ("cst_fmt", Some("json_cbor.dict")),
+    ("module_root", Some("syntax.dict")),
 ];
 
 struct BoundedMemStream {
@@ -240,11 +241,14 @@ fn exercise_all_boundaries(bytes: &[u8], text: &str) {
 
     // 13. cst_fmt
     let _ = fuzz_cst_format(bytes);
+
+    // 14. module_root (Emet ADR 0074)
+    let _ = fuzz_module_root(bytes);
 }
 
 #[test]
 fn adr0029_i1_all_fuzz_targets_survive_empty_boundary_and_max_len_inputs() {
-    // Verify all 13 fuzz target files exist.
+    // Verify all 14 fuzz target files exist.
     for (target, _) in FUZZ_TARGETS {
         let path = repo_root()
             .join("fuzz/fuzz_targets")
@@ -746,8 +750,8 @@ fn adr0070_i4_thirteen_fuzz_targets_registered_with_dict_and_seeds() {
     let bin_blocks: Vec<&str> = fuzz_cargo.split("[[bin]]").skip(1).collect();
     assert_eq!(
         bin_blocks.len(),
-        13,
-        "fuzz/Cargo.toml must register exactly 13 [[bin]] targets"
+        14,
+        "fuzz/Cargo.toml must register exactly 14 [[bin]] targets"
     );
 
     for (target, expected_dict) in FUZZ_TARGETS {

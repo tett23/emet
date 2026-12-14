@@ -92,6 +92,15 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、記録と異なることがある。
 ただし、手書きの構文解析器が診断を出さずに入力を捨てたソース（`broken syntax ((((` だけのソースなど）では、解析は `E01009` を出す。
 
+構文エラーからの回復は、誤りを最上位の宣言ごとに閉じ込め、どのソースでも構文木の根を `Module` にする（[ADR 0074](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)）。
+構文エラーのある最上位の宣言は、括弧の外の次の改行か入力の終わりまで読み飛ばし、後ろの宣言から解析を続ける（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
+読み飛ばす範囲の括弧は、対応する閉じ括弧か入力の終わりで閉じるほか、別の種類の閉じ括弧の前でも閉じ、その閉じ括弧を外側に残す。
+外側に残った `)` と `]` は、読み飛ばしの続きとして読む。
+最上位に残った `}` は、その `}` の位置から始まる `E01009`（`syntax error`）の診断を一つ出して読む。
+`import std::List}` のように宣言の後ろに `}` が残っても、その宣言と後ろの宣言は誤りを含まない宣言として構文木に残る。
+ただし、閉じていない開き括弧は入力の終わりまで読むので、後ろの宣言は誤りのある宣言に含まれる。
+構文エラーの無いソースの構文木と構文エラーは、この二つの回復を足す前の文法の結果と等しい。
+
 ### 文字コード、コメント、識別子、および予約語
 
 - **文字コードと改行**：ソースファイルは BOM なしの UTF-8 とし、改行コードは LF のみを受理する。
@@ -414,12 +423,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 外部入力境界の堅牢性を継続的に検証するため、本体ワークスペースから隔離した `cargo-fuzz`（libFuzzer）基盤を `fuzz/` に配置している（[ADR 0029](adr/0029-untrusted-input-fuzzing-and-ci.md)）。
 
 - **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
-- **13 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、`crypto_and_os`、および `cst_fmt` の 13 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **14 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、`crypto_and_os`、`cst_fmt`、および `module_root` の 14 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
 - **構文木から整形までのターゲット**：`syntax_fmt` はソースの文字列から整形までを、`cst_fmt` は任意の構文木の CBOR から整形までを検査する（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
   `cst_fmt` の本体は公開関数 `emet::cst::fuzz_cst_format` で、通常のテストもこの関数を呼ぶ。
   この関数は、入力を `decode_peg_cbor` で復号し、構文木の葉のテキストをつないだソース、構文木、および構文エラーを `cst_to_module` に渡す。
   モジュールが得られ、`format_source_with_cst` が整形できたときは、その結果を `format_source` でもう一度整形し、同じ文字列になることを確かめる。
   辞書は `json_cbor.dict` で、初期シードは `tests/fixtures/adr0063/sources` の記録のソースから peg-hs で作った CBOR である。
+- **構文木の根のターゲット**：`module_root` は、任意のバイト列のうち `validate_source_bytes` が受け入れるソースを解析し、構文木の根が `Module` であることを確かめる（[Emet ADR 0074](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)）。
+  本体は公開関数 `emet::cst::fuzz_module_root` で、通常のテストもこの関数を呼ぶ。
+  この関数は既定の libpeghs と埋め込んだ文法で解析し、libpeghs が無い環境では何もしない。
+  辞書は `syntax.dict` で、初期シードは `fuzz/seeds/module_root` の `.emet` のソースである。
 - [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
   手動実行では選択した ref を検査する。
   全 13 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
