@@ -1213,8 +1213,10 @@ fn adr0043_i4_a1_a3_wasi_lsp_budget_and_docs_synced() {
         fs::read_to_string(root.join("docs/adr/0043-expand-prelude-from-haskell-and-std.md"))
             .expect("read ADR 0043");
     assert!(
-        adr0043.lines().any(|l| l.trim() == "Status: accepted"),
-        "ADR 0043 must have Status: accepted"
+        adr0043
+            .lines()
+            .any(|l| l.trim() == "Status: accepted" || l.starts_with("Status: superseded [")),
+        "ADR 0043 must have Status: accepted or superseded (Emet ADR 0073)"
     );
     let specs = fs::read_to_string(root.join("docs/specifications.md")).expect("read specs");
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");

@@ -589,8 +589,10 @@ fn adr0036_a2_docs_specs_lsp_budget_and_musl_preserved() {
     let readme_ja = fs::read_to_string(root.join("README.ja.md")).expect("read README.ja.md");
 
     assert!(
-        adr0036.lines().any(|l| l.trim() == "Status: accepted"),
-        "ADR 0036 must have Status: accepted"
+        adr0036
+            .lines()
+            .any(|l| l.trim() == "Status: accepted" || l.starts_with("Status: superseded [")),
+        "ADR 0036 must have Status: accepted or superseded (Emet ADR 0073)"
     );
     assert!(specs.contains("0036-golem-stdlib-list-and-string-functions.md"));
     assert!(specs.contains("E04108"));
