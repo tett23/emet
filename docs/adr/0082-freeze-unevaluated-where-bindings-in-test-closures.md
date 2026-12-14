@@ -1,6 +1,6 @@
 # ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

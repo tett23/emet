@@ -1,6 +1,6 @@
 # ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
