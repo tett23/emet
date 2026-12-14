@@ -71,8 +71,10 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 構文木は `%trivia` の規則で空白、改行、およびコメントのトークンを持ち、トークンのテキストをつなぐとソースに戻る。
 回復で読み飛ばした範囲（`TEXT`）と、拒否する字句（`Pragma`、`BadDot`、`BadByte`、`BadStr`）のトークンは、空白とタブで切った断片を種類のない字句とし、改行は改行の字句として残す。
 Emet のテストを動かすとき、またはソースを読むコマンドを使うときは、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs を用意し、`LIBPEGHS` に `<PREFIX>/lib/shared/libpeghs.so`（macOS では `libpeghs.dylib`）を、または `PEG_HS` に `<PREFIX>/bin/peg-hs` を設定する。
-CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予算検査、および Budget CI の計測のジョブは、`scripts/ci/peg-hs-env.sh` で peg-hs を用意する。
+CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予算検査、`musl` のテスト、および Budget CI の計測のジョブと、定期ファジングの各ターゲットのジョブは、`scripts/ci/peg-hs-env.sh` で peg-hs を用意する。
 このスクリプトは、キャッシュに固定した版が無いときだけ peg-hs をビルドする。
+`musl` のジョブは libpeghs を使えないので、引数 `cli` で `PEG_HS` だけを渡す。
+ほかのジョブは、引数 `all` で `PEG_HS` と `LIBPEGHS` を渡す（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
 
 peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さを制限しない復号器 `parse_unbounded_cbor` と `parse_unbounded_cbor_reader`（`src/cbor.rs`）で復号する（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
 この復号器は、読みかけの配列と写像をヒープ上のスタックに積み、再帰を使わない。
@@ -412,10 +414,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 外部入力境界の堅牢性を継続的に検証するため、本体ワークスペースから隔離した `cargo-fuzz`（libFuzzer）基盤を `fuzz/` に配置している（[ADR 0029](adr/0029-untrusted-input-fuzzing-and-ci.md)）。
 
 - **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
-- **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **13 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、`crypto_and_os`、および `cst_fmt` の 13 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **構文木から整形までのターゲット**：`syntax_fmt` はソースの文字列から整形までを、`cst_fmt` は任意の構文木の CBOR から整形までを検査する（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
+  `cst_fmt` の本体は公開関数 `emet::cst::fuzz_cst_format` で、通常のテストもこの関数を呼ぶ。
+  この関数は、入力を `decode_peg_cbor` で復号し、構文木の葉のテキストをつないだソース、構文木、および構文エラーを `cst_to_module` に渡す。
+  モジュールが得られ、`format_source_with_cst` が整形できたときは、その結果を `format_source` でもう一度整形し、同じ文字列になることを確かめる。
+  辞書は `json_cbor.dict` で、初期シードは `tests/fixtures/adr0063/sources` の記録のソースから peg-hs で作った CBOR である。
 - [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
   手動実行では選択した ref を検査する。
-  全 12 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  全 13 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  各 runner は、ビルドの前に peg-hs をキャッシュから用意し、`syntax_fmt` と `cst_fmt` が解析と整形を通るようにする（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
   各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
   プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
 
@@ -453,6 +461,9 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   `rust-musl` は Cargo レジストリ、Git 依存、`target` をキャッシュする。
   鍵は `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock` のハッシュだけから作る。
   プルリクエストでは `actions/cache/restore` で復元だけを行い、`main` への push ではジョブの最後に `actions/cache/save` で保存する（[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md)）。
+  `musl` 向けのテストはソースを解析するので、`rust-musl` はテストの前に、`actions/cache` でキャッシュした peg-hs の外部 CLI を用意する。
+  この peg-hs のキャッシュは Rust のキャッシュとは別で、[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の決まりの対象にしない。
+  `rust-musl` に、Rust のキャッシュの対象を持つ `actions/cache` の段は無い（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
 - `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
   このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
   模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
@@ -514,3 +525,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
 - [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が置き換える）
 - [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted-pending`）
+- [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`accepted`）

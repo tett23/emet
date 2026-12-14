@@ -137,7 +137,7 @@ Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s
 
 Docs ワークフローは文書と ADR を検査する。
 Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4 の証明と TLC のモデルを検査する。
-定期ファジングは毎日 03:23 JST に隔離された `fuzz/` ワークスペースの全 12 ターゲットをビルドして実行する。
+定期ファジングは毎日 03:23 JST に隔離された `fuzz/` ワークスペースの全 13 ターゲットをビルドして実行する。
 各ターゲットを 600 秒ずつ実行し、ビルドと実行の時間を別々のステップで記録する。
 メンテナーは対象の ref を選んで手動でも実行できる（[Docs ワークフロー](.github/workflows/docs.yml)、[Formal ワークフロー](.github/workflows/formal.yml)、[定期ファジングワークフロー](.github/workflows/fuzz-scheduled.yml)）。
 
