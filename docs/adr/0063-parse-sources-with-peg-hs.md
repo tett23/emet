@@ -1,6 +1,6 @@
 # ADR 0063: ソースの構文解析を peg-hs に置き換える
 
-Status: superseded-pending [{"part":"不変条件","by":["docs/adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md"],"kind":"replace","note":"I1、I2、I9 を置き換える"}]
+Status: superseded [{"part":"不変条件","by":["docs/adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md"],"kind":"replace","note":"I1、I2、I9 を置き換える"}]
 
 ## 文脈
 
