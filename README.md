@@ -26,6 +26,13 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 When using the external `peg-hs` CLI, Emet decodes CBOR while reading standard output from the child process.
 
+Emet parses `.emet` sources with peg-hs and the grammar in [grammar/Emet.hpeg](grammar/Emet.hpeg), which is embedded in the binary.
+Every command, the embedding library, the C ABI, the formatter and the LSP parse this way, so running the tests and running Emet on sources need peg-hs.
+Emet uses the first parser that is available in the process: a callback that the host registers through the C ABI (`emet_set_parser_callback`), libpeghs, and then the external `peg-hs parse --interpret` found through `PEG_HS` or `PATH`.
+Static musl builds use the external CLI. `wasm32-wasip1` builds cannot start processes or load libpeghs, so they parse only through a host callback.
+Without any of them, parsing reports `E01014`.
+The details are in the [specification](docs/specifications.md) and [Emet ADR 0063](docs/adr/0063-parse-sources-with-peg-hs.md).
+
 To build the peg-hs revision tested with Emet, run the setup script with a destination that does not exist yet.
 The build needs Git, Cabal and the GHC version selected by the upstream project.
 The Linux build also needs `patchelf`.
@@ -35,7 +42,8 @@ scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-6643a41"
 ```
 
 The script builds the CLI and libpeghs from `6643a4119444992d3e0ea0818041db06abeb0fe6` and records the commit in `REVISION`.
-For callers of `emet::peg_json`, set `PEG_HS` to the installed `bin/peg-hs` or `LIBPEGHS` to the shared library under `lib/shared/`. You can also select either path in `PegHsConfig`.
+Set `LIBPEGHS` to the shared library under `lib/shared/` (`libpeghs.so`, or `libpeghs.dylib` on macOS), or set `PEG_HS` to the installed `bin/peg-hs`.
+Callers of `emet::peg_json` can also select either path in `PegHsConfig`.
 
 Formal verification models are tracked in `formal/Termination.lean` (Lean 4 termination) and `formal/TestScheduler.tla` (TLA+ parallel test scheduling, with bounded configuration in `formal/TestScheduler.cfg`), pinned via `lean-toolchain`.
 
@@ -125,17 +133,19 @@ Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P
 
 The Docs workflow checks documentation and ADRs.
 Formal CI checks Lean 4 proofs and TLC models on non-doc pull requests and nightly runs.
-Scheduled fuzzing builds and runs each of the 12 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
+Scheduled fuzzing builds and runs each of the 13 targets in the isolated `fuzz/` workspace daily at 03:23 JST.
 Each target runs for 600 seconds, and the workflow records build and execution times in separate steps.
 Maintainers can also run the workflow manually for a selected ref. ([Docs workflow](.github/workflows/docs.yml), [Formal workflow](.github/workflows/formal.yml), [Scheduled fuzzing workflow](.github/workflows/fuzz-scheduled.yml))
 
 A change classifier (`scripts/ci/classify-changes.sh`) ensures that changes touching only root documentation files and standard `docs/` files skip Rust builds and tests.
 
-Run the full test suite with Cargo:
+Run the full test suite with Cargo, with `LIBPEGHS` or `PEG_HS` set as described in [Status](#status):
 
 ```sh
 cargo test --locked --all-targets
 ```
+
+The unit test, integration test, WASI regression test and LSP budget jobs, and the measuring job of Budget CI, set up the pinned peg-hs through `scripts/ci/peg-hs-env.sh`, which builds it only when the cache does not hold it.
 
 ## License
 

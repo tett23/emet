@@ -28,6 +28,7 @@ jobs:
           - x509_der_pem
           - tls_record
           - crypto_and_os
+          - cst_fmt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +38,12 @@ jobs:
           NIGHTLY=$(tr -d '[:space:]' < fuzz/nightly.txt)
           rustup toolchain install "$NIGHTLY" --profile minimal
           cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0070)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Build fuzz ${{ matrix.target }}
         working-directory: fuzz
         env:

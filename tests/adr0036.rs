@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use emet::check::check_module;
 use emet::compiler::BuildConfig;
@@ -590,8 +589,10 @@ fn adr0036_a2_docs_specs_lsp_budget_and_musl_preserved() {
     let readme_ja = fs::read_to_string(root.join("README.ja.md")).expect("read README.ja.md");
 
     assert!(
-        adr0036.lines().any(|l| l.trim() == "Status: accepted"),
-        "ADR 0036 must have Status: accepted"
+        adr0036
+            .lines()
+            .any(|l| l.trim() == "Status: accepted" || l.starts_with("Status: superseded [")),
+        "ADR 0036 must have Status: accepted or superseded (Emet ADR 0073)"
     );
     assert!(specs.contains("0036-golem-stdlib-list-and-string-functions.md"));
     assert!(specs.contains("E04108"));
@@ -621,7 +622,8 @@ fn adr0036_a2_docs_specs_lsp_budget_and_musl_preserved() {
         assert_eq!(key, "mimoid");
     }
 
-    // LSP 16ms hover budget check with warmed stdlib cache.
+    // LSP hover with warmed stdlib cache (latency is measured by the LSP budget
+    // job and Budget CI, Emet ADR 0073).
     let _ = parsed_stdlib_modules();
     let mut server = LspServer::new();
     let _ = server.handle_message(&JsonValue::Object(vec![
@@ -659,7 +661,6 @@ main = String.fromRat (1 / 3)
         ),
     ]));
 
-    let t0 = Instant::now();
     let _ = server.handle_message(&JsonValue::Object(vec![
         ("jsonrpc".into(), JsonValue::String("2.0".into())),
         ("id".into(), JsonValue::Number("2".into())),
@@ -684,9 +685,4 @@ main = String.fromRat (1 / 3)
             ]),
         ),
     ]));
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        elapsed_ms <= 16.0,
-        "LSP hover with ADR 0036 stdlib must remain <= 16 ms, got {elapsed_ms:.2} ms"
-    );
 }

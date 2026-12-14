@@ -1,5 +1,6 @@
 #!/bin/sh
-# Enforce release LSP budgets and check measurement plumbing with simulated CI data.
+# Measure release LSP budgets, warn on overruns (Emet ADR 0073), and check the
+# measurement plumbing with simulated CI data.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -42,8 +43,11 @@ LC_ALL=C awk -F "$(printf '\037')" '
                 fail("duplicate measurement: " command)
             }
             if (command in lsp) {
-                if ($5 != "16" || $8 + 0 > 16) {
-                    fail($2 " = " $8 " (expected <= 16 ms)")
+                if ($5 != "16") {
+                    fail($2 " limit = " $5 " (expected 16 ms)")
+                } else if ($8 + 0 > 16) {
+                    # Overruns warn without failing; Budget CI files the issue (Emet ADR 0073).
+                    printf "::warning::LSP budget exceeded: %s = %s ms (limit %s ms)\n", $2, $8, $5
                 }
             } else if (command == mock_ci) {
                 if ($5 != "300" || $8 + 0 != 300) {

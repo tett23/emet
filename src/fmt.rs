@@ -23,7 +23,7 @@ use crate::syntax::{
     CaseBranch, CtorKind, DataCtor, Decl, Delim, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch,
     GuardCond, HandleOpClause, HandleReturnClause, KindExpr, LayoutTokRole, LosslessTokKind,
     LosslessToken, Module, NewlineClassifier, NewlineKind, Pattern, RecordField, Spanned,
-    TypeConstraint, TypeExpr, TypeParam, WhereItem, parse_module, scan_lossless_tokens,
+    TypeConstraint, TypeExpr, TypeParam, WhereItem,
 };
 
 pub const FMT_HELP: &str = "\
@@ -52,7 +52,7 @@ pub struct FmtConfig {
 /// Formats an Emet source string losslessly.
 ///
 /// Strips UTF-8 BOM, normalizes CRLF/CR to LF, verifies the normalized input
-/// parses cleanly with [`parse_module`], applies deterministic 2-space
+/// parses cleanly with [`crate::syntax::parse_module`], applies deterministic 2-space
 /// `SepNl`/`Nl` formatting while preserving comments and single blank lines,
 /// and verifies normalized token and canonical AST invariance before returning.
 pub fn format_source(file: &str, source: &str) -> Result<String, DiagnosticBag> {
@@ -67,18 +67,18 @@ fn format_source_profiled(
     let normalized = normalize_source(source);
     let mut bag = DiagnosticBag::new();
     let parse_timer = profile.as_ref().map(|_| ProfileTimer::start());
-    let parsed = parse_module(file, &normalized, &mut bag);
+    let parsed = parse_with_tokens(file, &normalized, &mut bag);
     if let (Some(t), Some(p)) = (parse_timer, profile.as_deref_mut()) {
         p.parse_us = p.parse_us.saturating_add(t.elapsed_us());
     }
-    let Some(orig_module) = parsed else {
+    let Some((orig_module, tokens)) = parsed else {
         return Err(bag);
     };
     if normalized.trim().is_empty() {
         return Ok(String::new());
     }
     let fmt_timer = profile.as_ref().map(|_| ProfileTimer::start());
-    let raw_tokens = from_lossless_tokens(scan_lossless_tokens(&normalized));
+    let raw_tokens = from_lossless_tokens(tokens);
     let (formatted, sorted_orig_tokens) = format_token_stream_with_sorted(raw_tokens);
     if let (Some(t), Some(p)) = (fmt_timer, profile.as_deref_mut()) {
         p.format_us = p.format_us.saturating_add(t.elapsed_us());
@@ -115,14 +115,19 @@ pub fn format_source_with_cst(
 
     let normalized = normalize_source(source);
     let mut bag = DiagnosticBag::new();
-    let Some(orig_module) = parse_module(file, &normalized, &mut bag) else {
+    let Some((orig_module, source_tokens)) = parse_with_tokens(file, &normalized, &mut bag) else {
         return Err(bag);
     };
     if normalized.trim().is_empty() {
         return Ok(String::new());
     }
 
-    let raw_tokens = tokens_from_cst(&normalized, cst);
+    // A tree of another grammar, or one without code tokens (only comments or white
+    // space), does not give the tokens of the source; the tokens of the source parsed
+    // by this process are used instead.
+    let raw_tokens = tokens_from_cst(cst)
+        .filter(|given| given.iter().any(|t| !t.is_trivia()))
+        .unwrap_or_else(|| from_lossless_tokens(source_tokens));
     format_and_verify(file, &normalized, &orig_module, raw_tokens)
 }
 
@@ -151,91 +156,30 @@ fn cst_has_error(node: &CstNode) -> bool {
     false
 }
 
-/// The tokens of the tree in order, collected with an explicit stack (Emet ADR 0068).
-fn collect_cst_leaves<'a>(node: &'a CstNode, out: &mut Vec<&'a CstNode>) {
-    let mut stack = vec![node];
-    while let Some(n) = stack.pop() {
-        if n.node_type == CstElementType::Token {
-            out.push(n);
-        } else {
-            stack.extend(n.children.iter().rev());
-        }
-    }
+/// The tokens of a tree of `grammar/Emet.hpeg`, or `None` for a tree of another grammar.
+fn tokens_from_cst(cst: &CstNode) -> Option<Vec<FmtTok>> {
+    crate::cst::grammar_lossless_tokens(cst).map(from_lossless_tokens)
 }
 
-fn tokens_from_cst(normalized: &str, cst: &CstNode) -> Vec<FmtTok> {
-    let mut leaves = Vec::new();
-    collect_cst_leaves(cst, &mut leaves);
-    leaves.sort_by_key(|n| (n.range.start.offset, n.range.end.offset));
-
-    let has_code_tokens = leaves.iter().any(|n| {
-        let text = n.text.as_deref().unwrap_or("");
-        n.kind != "Comment"
-            && !text.starts_with("--")
-            && !text
-                .chars()
-                .all(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r')
-    });
-
-    if !has_code_tokens {
-        return from_lossless_tokens(scan_lossless_tokens(normalized));
+/// Parses `source` with the backend of this process and returns the module and the
+/// tokens of its syntax tree (Emet ADR 0063), or `None` with the diagnostics in `bag`.
+fn parse_with_tokens(
+    file: &str,
+    source: &str,
+    bag: &mut DiagnosticBag,
+) -> Option<(Module, Vec<LosslessToken>)> {
+    let out = match crate::parser_backend::parse_source(source) {
+        Ok(out) => out,
+        Err(errors) => {
+            bag.extend_bag(errors);
+            return None;
+        }
+    };
+    let module = crate::cst::cst_to_module(file, source, &out.cst, &out.errors, bag)?;
+    if bag.has_errors(false) {
+        return None;
     }
-
-    let mut out = Vec::new();
-    let mut cur_line = 1usize;
-
-    for leaf in leaves {
-        let text = leaf.text.as_deref().unwrap_or("");
-        let start_line = leaf.range.start.line.max(1);
-        while cur_line < start_line {
-            out.push(FmtTok {
-                kind: FmtTokKind::Newline,
-                span: ByteRange::new(leaf.range.start.offset, leaf.range.start.offset),
-            });
-            cur_line += 1;
-        }
-
-        if leaf.kind == "Newline" || text == "\n" || text == "\r\n" {
-            out.push(FmtTok {
-                kind: FmtTokKind::Newline,
-                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
-            });
-            cur_line += 1;
-            continue;
-        }
-
-        if leaf.kind == "Whitespace" || text.chars().all(|c| c == ' ' || c == '\t') {
-            continue;
-        }
-
-        if leaf.kind == "Comment" || text.starts_with("--") {
-            out.push(FmtTok {
-                kind: FmtTokKind::Comment(text.trim_end().to_owned()),
-                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
-            });
-            continue;
-        }
-
-        let base = leaf.range.start.offset;
-        let sub = scan_lossless_tokens(text);
-        if sub.is_empty() {
-            out.push(FmtTok {
-                kind: FmtTokKind::Other(text.to_owned()),
-                span: ByteRange::new(leaf.range.start.offset, leaf.range.end.offset),
-            });
-        } else {
-            for tok in sub {
-                if tok.kind == LosslessTokKind::Newline {
-                    cur_line += 1;
-                }
-                let shifted_span = ByteRange::new(base + tok.span.start, base + tok.span.end);
-                out.push(from_lossless_tok(tok.kind, shifted_span));
-            }
-        }
-        cur_line = cur_line.max(leaf.range.end.line.max(1));
-    }
-
-    out
+    Some((module, crate::cst::lossless_tokens(&out.cst)))
 }
 
 fn normalize_source(source: &str) -> String {
@@ -1257,7 +1201,7 @@ fn verify_formatted_output(
     formatted: &str,
 ) -> Result<(), DiagnosticBag> {
     let mut fmt_bag = DiagnosticBag::new();
-    let Some(fmt_module) = parse_module(file, formatted, &mut fmt_bag) else {
+    let Some((fmt_module, fmt_tokens)) = parse_with_tokens(file, formatted, &mut fmt_bag) else {
         fmt_bag.push(Diagnostic::error(
             DiagnosticCode::from_static("E01009"),
             Span::new(file, 1, 1, ByteRange::new(0, 0)),
@@ -1267,7 +1211,7 @@ fn verify_formatted_output(
     };
 
     let orig_non_trivia = extract_normalized_non_trivia_tokens(orig_sorted_tokens);
-    let fmt_non_trivia = normalized_non_trivia_tokens(formatted);
+    let fmt_non_trivia = normalized_non_trivia_tokens(fmt_tokens);
     if orig_non_trivia != fmt_non_trivia {
         let mut bag = DiagnosticBag::new();
         bag.push(Diagnostic::error(
@@ -1293,8 +1237,8 @@ fn verify_formatted_output(
     Ok(())
 }
 
-fn normalized_non_trivia_tokens(src: &str) -> Vec<FmtTokKind> {
-    let mut toks = from_lossless_tokens(scan_lossless_tokens(src));
+fn normalized_non_trivia_tokens(tokens: Vec<LosslessToken>) -> Vec<FmtTokKind> {
+    let mut toks = from_lossless_tokens(tokens);
     classify_colon_colon(&mut toks);
     let sorted = sort_effect_rows(toks);
     extract_normalized_non_trivia_tokens(&sorted)

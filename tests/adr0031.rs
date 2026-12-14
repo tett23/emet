@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use emet::check::check_module;
 use emet::compiler::BuildConfig;
@@ -611,7 +610,8 @@ fn adr0031_i4_stdlib_preserves_lsp_16ms_budget_and_static_musl_contract() {
         assert_eq!(key, "mimoid");
     }
 
-    // 2. Warm OnceLock stdlib cache and verify repeated LSP hover/completion stays <= 16 ms.
+    // 2. Warm OnceLock stdlib cache and run LSP hover (latency is measured by the
+    //    LSP budget job and Budget CI, Emet ADR 0073).
     let _ = parsed_stdlib_modules();
     let mut server = LspServer::new();
     let _ = server.handle_message(&JsonValue::Object(vec![
@@ -652,7 +652,6 @@ main = fmap inc (Just 41)
         ),
     ]));
 
-    let t0 = Instant::now();
     let _ = server.handle_message(&JsonValue::Object(vec![
         ("jsonrpc".into(), JsonValue::String("2.0".into())),
         ("id".into(), JsonValue::Number("2".into())),
@@ -677,11 +676,6 @@ main = fmap inc (Just 41)
             ]),
         ),
     ]));
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        elapsed_ms <= 16.0,
-        "LSP hover with embedded stdlib must remain <= 16 ms, got {elapsed_ms:.2} ms"
-    );
 }
 
 #[test]

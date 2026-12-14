@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::diagnostic::DiagnosticBag;
-use crate::syntax::{Module, parse_module};
+use crate::syntax::Module;
 
 /// Canonical exported signature metadata for a standard library item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5217,7 +5217,7 @@ pub fn parsed_stdlib_modules() -> Result<&'static BTreeMap<&'static str, Module>
     if let Some(map) = PARSED_STDLIB.get() {
         return Ok(map);
     }
-    let map = parse_stdlib_modules_with(|file, src, bag| Ok(parse_module(file, src, bag)))?;
+    let map = parse_stdlib_modules_with(crate::cst::try_parse_module)?;
     Ok(PARSED_STDLIB.get_or_init(|| map))
 }
 

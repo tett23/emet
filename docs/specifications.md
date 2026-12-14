@@ -53,6 +53,29 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
 外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `6643a4119444992d3e0ea0818041db06abeb0fe6` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)）。
 
+`.emet` のソースは、実行ファイルに埋め込んだ文法 `grammar/Emet.hpeg` で peg-hs が解析し、`cst_to_module`（`src/cst.rs`）がその構文木を `Module` と診断に変える（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
+コマンド、埋め込みライブラリ、C ABI、標準ライブラリの読み込み、整形器、および LSP は、どれも同じ解析の手段（`src/parser_backend.rs`）で解析する。
+ソースから `Module` への変換は、自由関数 `parse_module` と、標準ライブラリの読み込みが使う `try_parse_module`（`src/cst.rs`）が受け持つ。
+手書きの字句解析器と構文解析器は持たない。
+解析の手段はプロセスに一つの設定であり、解析の呼び出しごとに、次の順で最初に使えるものを選ぶ。
+
+1. ホストが C ABI の `emet_set_parser_callback` で登録した解析のコールバック。コールバックは UTF-8 のソースを受け取り、`emet_grammar_source` が返す文法で解析した `{ cst, ast, errors }` の CBOR を返す。`emet_clear_parser_callback` で登録を外す。
+2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定する。`LIBPEGHS` か `PEGHS_LIB_DIR` で明示した libpeghs の読み込みに失敗したときは、外部 CLI へ進まずに `E01014` を返す（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) I3）。どちらも設定せず libpeghs が見つからないときだけ、次の手段へ進む。`musl` と `wasm32` では libpeghs を使えないので、二つの環境変数を読まずに次の手段へ進む。
+3. 外部の `peg-hs parse --interpret --format cbor`。実行ファイルは環境変数 `PEG_HS`、次いで `PATH` から探す。埋め込んだ文法は、一時ディレクトリの `emet-grammar/Emet-<ハッシュ>.hpeg` に、一時名で書いてから `rename` で置く。同じ文法を使う並行のプロセスは、このファイルを共有する。
+
+使える手段が無いときは、解析は `E01014` の診断を返し、パニックしない。
+このとき `parsed_stdlib_modules` も `E01014` を含む診断を返して何も保持せず、後からコールバックを登録すれば次の呼び出しで解析をやり直す。
+静的リンクの `musl` のビルドは外部 CLI で解析する。
+`wasm32-wasip1` では子プロセスを起動できず libpeghs も使えないので、ホストがコールバックを登録したときだけ解析できる。
+整形器と LSP の字句は、構文木のトークンから得る。
+構文木は `%trivia` の規則で空白、改行、およびコメントのトークンを持ち、トークンのテキストをつなぐとソースに戻る。
+回復で読み飛ばした範囲（`TEXT`）と、拒否する字句（`Pragma`、`BadDot`、`BadByte`、`BadStr`）のトークンは、空白とタブで切った断片を種類のない字句とし、改行は改行の字句として残す。
+Emet のテストを動かすとき、またはソースを読むコマンドを使うときは、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs を用意し、`LIBPEGHS` に `<PREFIX>/lib/shared/libpeghs.so`（macOS では `libpeghs.dylib`）を、または `PEG_HS` に `<PREFIX>/bin/peg-hs` を設定する。
+CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予算検査、`musl` のテスト、および Budget CI の計測のジョブと、定期ファジングの各ターゲットのジョブは、`scripts/ci/peg-hs-env.sh` で peg-hs を用意する。
+このスクリプトは、キャッシュに固定した版が無いときだけ peg-hs をビルドする。
+`musl` のジョブは libpeghs を使えないので、引数 `cli` で `PEG_HS` だけを渡す。
+ほかのジョブは、引数 `all` で `PEG_HS` と `LIBPEGHS` を渡す（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
+
 peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さを制限しない復号器 `parse_unbounded_cbor` と `parse_unbounded_cbor_reader`（`src/cbor.rs`）で復号する（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
 この復号器は、読みかけの配列と写像をヒープ上のスタックに積み、再帰を使わない。
 受理する形と `E01014` で拒否する形は、深さの上限が無いことを除いて `parse_cbor` と同じである。
@@ -60,13 +83,14 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 復号した構文木の `CstNode` への変換、`cst_to_module` による変換、構文木を使う整形、および構文木の破棄も明示的なスタックでたどるので、解析のために大きなスタックを持つスレッドを作らない。
 深さの上限 `256` の復号器は、C ABI の要求など、peg-hs の構文解析の結果を除く CBOR の復号に使う。
 
-`grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）の結果は、ソースに構文の誤りがあるかで手書きの構文解析器（`src/syntax.rs`）との一致の範囲が変わる。
-ここで誤りのあるソースは、手書きの構文解析器が一つ以上の診断を出すソースであり、誤りのないソースは診断を出さないソースである。
-誤りのないソースでは、この経路は手書きの構文解析器と同じ `Module`、診断、および整形の結果を返す。
-誤りのあるソースでは、この経路は手書きの構文解析器と回復の細部を合わせない（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
-この経路は一つ以上の診断を出し、診断のコードの集合は手書きの構文解析器と等しく、最初の診断を手書きの構文解析器の最初の診断より後に置かない。
-2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、手書きの構文解析器と異なることがある。
-ただし、手書きの構文解析器が診断を出さずに入力を捨てるソース（`broken syntax ((((` だけのソースなど）では、この経路は `E01009` を出す。
+手書きの構文解析器を消す前（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md) の最初の段）に、手書きの構文解析器の結果を記録として `tests/fixtures/adr0063/records` に残した。
+今の解析の結果は、ソースに構文の誤りがあるかで記録との一致の範囲が変わる。
+ここで誤りのあるソースは、記録に一つ以上の診断があるソースであり、誤りのないソースは記録に診断が無いソースである。
+誤りのないソースでは、解析は記録と同じ `Module`、診断、および整形の結果を返す。
+誤りのあるソースでは、解析は手書きの構文解析器と回復の細部を合わせない（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
+解析は一つ以上の診断を出し、診断のコードの集合は記録と等しく、最初の診断を記録の最初の診断より後に置かない。
+2 つ目以降の診断の個数と位置、および回復の後の `Module` と整形の結果は、記録と異なることがある。
+ただし、手書きの構文解析器が診断を出さずに入力を捨てたソース（`broken syntax ((((` だけのソースなど）では、解析は `E01009` を出す。
 
 ### 文字コード、コメント、識別子、および予約語
 
@@ -100,7 +124,7 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 トークン種別と括弧の入れ子によって、改行を項目の区切り `SepNl` と空白 `Nl` に分類する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)）。
 構文パーサには再帰深度上限（`256`）を設け、深いネスト入力に対してスタックオーバーフローを起こさず診断エラーを返す（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
 `grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）では、この上限を構文木の CBOR の段数でなく構文の入れ子の段数で数える（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
-構文の入れ子の段数は、手書きの構文解析器が `with_depth` か `enter_depth` で一段を数える構文に入るたびに一段増える。
+構文の入れ子の段数は、[ADR 0063](adr/0063-parse-sources-with-peg-hs.md) の基準の版の手書きの構文解析器が `with_depth` か `enter_depth` で一段を数えた構文に入るたびに一段増える。
 その構文は、式では括弧、タプル、リストの各要素、`? :` の二つの枝、`||`、`&&`、`++`、`:` の右の被演算子、単項 `-` の被演算子、`**` の右辺、`lazy` の後の項、`case`、`perform`、`handle` の全体、および `assume` の条件と本体である。
 型では括弧とタプルの各要素、`->` と `=>` の右辺、効果行の後の型（型別名の本体を含む）、依存関数型の引数と結果、精緻型の基底型と述語、型の `-` と `lazy` の後の型、および効果引数の括弧内の型である。
 パターンでは括弧、タプル、リストの各要素、`:` の尾、`lazy` の後のパターン、およびレコードパターンの `=` の後のパターンである。
@@ -264,7 +288,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、`--profile`、`--profile-json`、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
 | `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--profile`、`--profile-json`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
-| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | `src/syntax.rs` と共有した非欠落字句および `SepNl`/`Nl` 判定、修飾子 `::` と空の取り込み `import M ()` および `import "<path>" ()` の単一スペース整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証（`formatted == normalized` 時の検証短絡と変更時の既存トークン再利用）、冪等性、`--profile`、`--profile-json`（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md), [ADR 0028](adr/0028-empty-import-syntax-and-semantics.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
+| `emet fmt` | ソースと `CstNode` を損失なく整形し `--check` で差分を検査する | 構文木のトークンから得た非欠落字句（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）および `SepNl`/`Nl` 判定、修飾子 `::` と空の取り込み `import M ()` および `import "<path>" ()` の単一スペース整形、ブロック `{`/`}` とガード `\|` の構造改行（空 `{}` とレコードを除く）、`case` 字下げ解除、`type` 別名含む効果行整列、`parse_module` と正規化トークン列および正規化 AST による出力自己検証（`formatted == normalized` 時の検証短絡と変更時の既存トークン再利用）、冪等性、`--profile`、`--profile-json`（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md), [ADR 0028](adr/0028-empty-import-syntax-and-semantics.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
 | `emet lsp` | Language Server Protocol サーバーを起動する | `--stdio` JSON-RPC 2.0、`--profile`、`--profile-json`、`positionEncoding: "utf-16"`、増分 `textDocumentSync: 2`、`parsedPrefix` 部分復旧、`emet.toml` オーバーレイ、`semanticTokens/full`（現行リビジョンキャッシュ）、階層 `documentSymbol`、`formatting`、`completion`、`hover`、`definition`、`typeDefinition`、`references`、`prepareRename` とスコープ対応 `rename`、および `codeAction`（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)） |
 | `emet explain [<CODE>...]` | 診断コードの一覧または詳細解説を表示する | 引数なし一覧、重複排除、未知および不正コード時終了コード 2（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)） |
 | `emet help [<SUBCOMMAND>]` | 全体または個別サブコマンドのヘルプを表示する | `emet --help` および `emet <subcommand> --help` と同価（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)） |
@@ -390,10 +414,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 外部入力境界の堅牢性を継続的に検証するため、本体ワークスペースから隔離した `cargo-fuzz`（libFuzzer）基盤を `fuzz/` に配置している（[ADR 0029](adr/0029-untrusted-input-fuzzing-and-ci.md)）。
 
 - **隔離ワークスペースとツールチェーン固定**：`fuzz/Cargo.toml` は `[workspace] members = ["."]` によりルートから切り離し、`[dependencies]` を `libfuzzer-sys`（`0.4.13`）と `emet`（`path = ".."`）のみに限定して専用の `fuzz/Cargo.lock` で依存を固定している。ツールチェーンは `fuzz/nightly.txt`（`nightly-2026-11-01`）と `cargo-fuzz` `0.13.2` に固定し、可変成果物（`fuzz/target/`、`fuzz/corpus/`、`fuzz/artifacts/`）は `fuzz/.gitignore` で追跡対象外としている。
-- **12 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、および `crypto_and_os` の 12 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **13 個のターゲットと共通実行上限**：`syntax_fmt`、`manifest_toml`、`cbor_decode`、`json_decode`、`peg_payload`、`mcor_decode`、`lsp_protocol`、`embed_cabi`、`dns_decode`、`x509_der_pem`、`tls_record`、`crypto_and_os`、および `cst_fmt` の 13 ターゲットを `fuzz/fuzz_targets/` に定義し、辞書（`fuzz/dict/`）と初期シード（`fuzz/seeds/`）を備えている。実行入口の `fuzz/run.sh` は第 1 コーパス引数に `fuzz/corpus/<target>` を渡し、全ターゲット共通の制限（`-max_len=20000 -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=256`）と `0` 秒以下の拒否を強制している。
+- **構文木から整形までのターゲット**：`syntax_fmt` はソースの文字列から整形までを、`cst_fmt` は任意の構文木の CBOR から整形までを検査する（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
+  `cst_fmt` の本体は公開関数 `emet::cst::fuzz_cst_format` で、通常のテストもこの関数を呼ぶ。
+  この関数は、入力を `decode_peg_cbor` で復号し、構文木の葉のテキストをつないだソース、構文木、および構文エラーを `cst_to_module` に渡す。
+  モジュールが得られ、`format_source_with_cst` が整形できたときは、その結果を `format_source` でもう一度整形し、同じ文字列になることを確かめる。
+  辞書は `json_cbor.dict` で、初期シードは `tests/fixtures/adr0063/sources` の記録のソースから peg-hs で作った CBOR である。
 - [定期ファジングワークフロー](../.github/workflows/fuzz-scheduled.yml) は毎日 03:23 JST（18:23 UTC）にデフォルトブランチの先頭を検査する。
   手動実行では選択した ref を検査する。
-  全 12 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  全 13 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
+  各 runner は、ビルドの前に peg-hs をキャッシュから用意し、`syntax_fmt` と `cst_fmt` が解析と整形を通るようにする（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
   各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
   プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
 
@@ -401,7 +431,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 `emet` の応答性と CI 待機時間を継続的に監視するため、性能予算の一覧を [docs/budgets.md](budgets.md) に定めている（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
 
-- **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
+- **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測する。
+  予算は各項目の中央値が `16` ms 以下であることとする。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl` を `classify` の後で並列実行する。
@@ -431,9 +462,16 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   `rust-musl` は Cargo レジストリ、Git 依存、`target` をキャッシュする。
   鍵は `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock` のハッシュだけから作る。
   プルリクエストでは `actions/cache/restore` で復元だけを行い、`main` への push ではジョブの最後に `actions/cache/save` で保存する（[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md)）。
+  `musl` 向けのテストはソースを解析するので、`rust-musl` はテストの前に、`actions/cache` でキャッシュした peg-hs の外部 CLI を用意する。
+  この peg-hs のキャッシュは Rust のキャッシュとは別で、[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の決まりの対象にしない。
+  `rust-musl` に、Rust のキャッシュの対象を持つ `actions/cache` の段は無い（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
 - `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
-  このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
-  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
+  このスクリプトは LSP の 4 項目の応答中央値を計測し、16 ms を超えた項目ごとに、項目の名前、計測の値、上限を GitHub Actions の警告の行（`::warning::`）に書く。
+  予算の超過では、ジョブは失敗しない。
+  計測の行の形が崩れているとき、上限が 16 でないとき、項目が欠けたり重なったりしているとき、値が数でないとき、想定外の計測の行があるときは、ジョブは失敗する。
+  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査し、値が違うときも失敗する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)、[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
+  PR CI の結合テストは LSP の応答時間を上限と比べない。
+  予算の超過を `budget-violation` Issue にするのは Budget CI だけで、[CI ワークフロー](../.github/workflows/ci.yml) は `issues: write` の権限を持たない（[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
@@ -468,7 +506,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0026: `peg-hs` rc10 ライブラリ（`libpeghs`）の C ABI 統合とインプロセス解析](adr/0026-peg-hs-rc10-libpeghs-integration.md)（`accepted`）
 - [ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md) により補足）
 - [ADR 0028: 空の取り込み構文 `import M ()` および `import "<path>" ()` の導入と解決および整形整合](adr/0028-empty-import-syntax-and-semantics.md)（`accepted`）
-- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`superseded`、PR と main プッシュ時の割り当てを [ADR 0055](adr/0055-share-pr-fuzz-builds.md) で更新し、[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) で夜間に移管）
+- [ADR 0029: 非信頼入力に対するファジング基盤の導入と境界検証](adr/0029-untrusted-input-fuzzing-and-ci.md)（`superseded`、PR と main プッシュ時の割り当てを [ADR 0055](adr/0055-share-pr-fuzz-builds.md) で更新し、[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) で夜間に移管し、対象の数を [ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md) で 13 に更新）
 - [ADR 0030: LSP 応答予算（16 ms）と PR CI 予算（300 s）の設定および非破壊高速化](adr/0030-lsp-and-ci-performance-budgets.md)（`superseded`、ネイティブ CI の割り当てを [ADR 0053](adr/0053-split-pr-ci-rust-jobs.md) で置換）
 - [ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化](adr/0031-complete-stdlib-and-unreserve-golem-types.md)（`accepted`）
 - [ADR 0032: ホスト公開種別宣言、キーワード引数、およびコマンド形式呼び出し API の導入](adr/0032-host-command-exports-and-keyword-args.md)（`superseded`、[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md) により置換）
@@ -490,5 +528,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
 - [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
-- [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded-pending`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が置き換える）
-- [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted-pending`）
+- [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が、「ファジング、CI、文書」の musl、ファジング、`wasm32-wasip1` の手順は [ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md) が置き換える）
+- [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted`）
+- [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`accepted`）
+- [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
