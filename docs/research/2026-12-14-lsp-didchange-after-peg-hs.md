@@ -98,6 +98,13 @@ AST の解析を外した試作の 2 行は [M6] による。
 編集した場所によらず、毎回文書の全体を解析し直している。
 [ADR 0030](../adr/0030-lsp-and-ci-performance-budgets.md) の計測入力（202 行）より長い文書では、この比例のとおり遅くなると見込む。
 
+### 構文エラーのある文書
+
+構文エラーのある文書では、`didChange` はさらに遅い。
+`recover_parsed_prefix`（`src/lsp.rs`）は、まず文書の全体を解析し、構文エラーがあると、最上位の宣言の境界で文書の先頭部分を二分探索して、境界ごとに先頭部分を解析し直す。
+`lsp_bench_202.emet` の 102 行目を `fn050 x = fn049 x + )` にした文書では、`libpeghs` の経路で `didChange` の中央値が `692.3` ms だった（構文エラーの無い同じ文書では `199.2` ms）[M7]。
+編集の途中の文書は構文エラーを含むことが多いので、エディタでの体感はこちらの値に近い可能性がある。
+
 ### プロファイラで見た内訳
 
 `sample` では、8 秒間のメインスレッドのサンプル 5,307 個のうち、5,291 個が `update_document` の下にあり、そのうち 5,104 個（96.2%）が `LoadedPegGrammar::parse_bytes` の中の `peghs_parse` の呼び出しの下だった [M3]。
@@ -188,6 +195,9 @@ D を入れれば、`didChange` の時間は編集した宣言の大きさで決
 E は、D の後でも全体の解析（ファイルを開いたとき、`emet` のコマンドでのコンパイル）が遅すぎる場合の選択肢として残す。
 emet のビルドと配布の作りを大きく変えるので、先に D の効果を確かめてから判断するのがよい。
 
+この文書を書いた後、リポジトリの持ち主は、E を GHC ではなく mimoid でコンパイルする形で進め、D も別に進めると決めた。
+決めた内容は、emet と peg-hs の ADR として提案している（2026-12-14 の時点でレビュー待ち）。
+
 ### 案 D の注意点
 
 D には、確かめていない前提が三つある。
@@ -213,6 +223,7 @@ D には、確かめていない前提が三つある。
 - [M4] 計測。`fnNNN :: Int -> Int` と `fnNNN x = fn(NNN-1) x + 1` を `n` 本並べた文書で、最終行の 1 文字を置き換えた `didChange` の中央値（15 回）。
 - [M5] 計測。`peg-hs parse --format cbor [--ghc-arg -O2 --ghc-arg -rtsopts] grammar/Emet.hpeg <入力>` が `$XDG_CACHE_HOME/peg-hs/parse/<hash>/parse-json` に作るパーサーを、`parse-json cbor <入力> +RTS [-A64m] -s` で直接動かした。
 - [M6] 計測。peg-hs `6643a41` の `packages/peg-clib/src/Peg/CLib.hs` の `parse` を、`interpretRecover` を呼んで `ast` を `null` にするよう書き換え、`scripts/build-peghs.sh` で作った `libpeghs.dylib` を [M1] と同じコマンドで 3 回ずつ測った（既定の RTS で `140.1`、`140.9`、`140.5` ms、`-A64m` で `95.4`、`95.8`、`98.2` ms）。表には 3 回の中央値を書いた。
+- [M7] 計測。`lsp_bench_202.emet` の 102 行目を `fn050 x = fn049 x + )` に書き換えた文書で、[M4] と同じく最終行の 1 文字を置き換えた `didChange` の中央値（15 回）。
 - [G1] プロファイル。peg-hs `6643a41` を `cabal build exe:peg-hs --enable-profiling --profiling-detail=toplevel-functions` でビルドし、`peg-hs parse --interpret --format cbor grammar/Emet.hpeg <入力> +RTS -p` で採った。入力は `lsp_bench_202.emet` と同じ形の 4,202 バイトと 16,802 バイトの文書。
 - [C1] peg-hs `6643a4119444992d3e0ea0818041db06abeb0fe6`、`packages/peg-grammar/src/Peg/Grammar/Interpret.hs` の `interpretValueRecoverWith`（CST の解析と AST の解析を別々に走らせる）と、`packages/peg-clib/src/Peg/CLib.hs` の `parse`（`interpretValueRecover` を呼ぶ）。
 - [C2] emet `07706e2`、`src/cst.rs` の `try_parse_module`（`out.cst` と `out.errors` だけを使う）とホストのコールバックの応答（`"ast"` に `null`）。
