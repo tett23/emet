@@ -15,7 +15,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
@@ -501,14 +502,99 @@ enum ListCell {
     Append(Rc<ListCell>, Rc<ListCell>),
 }
 
+/// State of a memo cell (Emet ADR 0081).
+///
+/// `Busy` keeps the spec so that a cell whose writer frame was dropped by a
+/// handler (its guard is gone) can be evaluated again from the start.
 #[derive(Debug)]
 enum ThunkState<P> {
     Pending(P),
-    Busy,
+    Busy {
+        spec: P,
+        owner: ThreadId,
+        guard: std::sync::Weak<ForceGuard>,
+    },
     Done(RuntimeVal),
 }
 
-type MemoCell<P> = Rc<RefCell<ThunkState<P>>>;
+#[derive(Debug)]
+struct MemoCellInner<P> {
+    state: Mutex<ThunkState<P>>,
+    ready: Condvar,
+}
+
+type MemoCell<P> = Arc<MemoCellInner<P>>;
+
+impl<P> MemoCellInner<P> {
+    // The evaluator still runs on one thread and `P` and `RuntimeVal` hold
+    // `Rc`, so the cell is not `Send`; Emet ADR 0081 puts the cell in `Arc`
+    // with a `Mutex` and `Condvar` now so that a later ADR that runs the
+    // evaluator on several threads does not have to rebuild it.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn new_cell(state: ThunkState<P>) -> MemoCell<P> {
+        Arc::new(Self {
+            state: Mutex::new(state),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ThunkState<P>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clones the value of a `Done` cell. The lock is released before the
+    /// caller looks into the value, because the value may refer to this cell.
+    fn done_value(&self) -> Option<RuntimeVal> {
+        match &*self.lock() {
+            ThunkState::Done(val) => Some(val.clone()),
+            ThunkState::Pending(_) | ThunkState::Busy { .. } => None,
+        }
+    }
+
+    fn complete(&self, val: RuntimeVal) {
+        let old = std::mem::replace(&mut *self.lock(), ThunkState::Done(val));
+        self.ready.notify_all();
+        // The previous state (an earlier `Done` value of a multi-shot resume)
+        // may own guards of this cell, so it is dropped after the lock.
+        drop(old);
+    }
+
+    fn wake(&self) {
+        drop(self.lock());
+        self.ready.notify_all();
+    }
+}
+
+/// Whether the guard of a `Busy` cell is alive. `strong_count` is used
+/// instead of `upgrade` so that checking never makes this thread drop the
+/// last strong reference (and run `ForceGuard::drop`) while it holds the lock.
+fn guard_alive(guard: &std::sync::Weak<ForceGuard>) -> bool {
+    guard.strong_count() > 0
+}
+
+/// Kept by `Frame::ForceThunk` while a memo cell is being evaluated. When the
+/// last frame holding it is dropped (the value was written, or a handler
+/// dropped the continuation), the cell's waiters are woken (Emet ADR 0081).
+#[derive(Debug)]
+struct ForceGuard {
+    cell: ThunkUpdate,
+}
+
+impl Drop for ForceGuard {
+    fn drop(&mut self) {
+        self.cell.wake();
+    }
+}
+
+/// Spec of a `lazy` memo cell. `Knot` is the feedback cell of a typeclass
+/// fixpoint (`loop`, `mfix`): it has no expression to evaluate, and only the
+/// typeclass continuation writes it, so requesting it before it is written is
+/// always `E04102`.
+#[derive(Debug)]
+enum LazySpec {
+    Expr(LazyExpr),
+    Knot,
+}
 
 #[derive(Debug)]
 struct LazyExpr {
@@ -518,7 +604,7 @@ struct LazyExpr {
 
 #[derive(Debug, Clone)]
 enum ResolvedThunk {
-    Lazy(MemoCell<LazyExpr>),
+    Lazy(MemoCell<LazySpec>),
     Local {
         cell: MemoCell<EvalWhereThunkSpec>,
         defining: Env,
@@ -527,87 +613,155 @@ enum ResolvedThunk {
 
 #[derive(Debug, Clone)]
 enum ThunkUpdate {
-    Lazy(MemoCell<LazyExpr>),
+    Lazy(MemoCell<LazySpec>),
     Local(MemoCell<EvalWhereThunkSpec>),
 }
 
-struct ThunkEval {
+struct ThunkCode {
     expr: EvalExprRef,
     env: Env,
     trace_name: Option<Rc<str>>,
     type_hint: Option<TypeHint>,
+}
+
+struct ThunkEval {
+    code: ThunkCode,
     update: ThunkUpdate,
+    guard: Arc<ForceGuard>,
+}
+
+/// Result of requesting a memo cell (Emet ADR 0081, steps 1 to 3).
+enum ThunkStart {
+    Done(RuntimeVal),
+    Cycle,
+    Eval(ThunkEval),
 }
 
 impl ResolvedThunk {
     fn lazy(expr: EvalExprRef, env: Env) -> Self {
-        Self::Lazy(Rc::new(RefCell::new(ThunkState::Pending(LazyExpr {
-            expr,
-            env,
-        }))))
+        Self::Lazy(MemoCellInner::new_cell(ThunkState::Pending(
+            LazySpec::Expr(LazyExpr { expr, env }),
+        )))
     }
 
-    fn start(&self) -> ThunkState<ThunkEval> {
-        fn start_cell<P, T>(cell: &MemoCell<P>, pending: impl FnOnce(P) -> T) -> ThunkState<T> {
-            let mut state = cell.borrow_mut();
-            match &*state {
-                ThunkState::Busy => ThunkState::Busy,
-                ThunkState::Done(val) => ThunkState::Done(val.clone()),
-                ThunkState::Pending(_) => {
-                    let ThunkState::Pending(spec) =
-                        std::mem::replace(&mut *state, ThunkState::Busy)
-                    else {
-                        unreachable!();
-                    };
-                    ThunkState::Pending(pending(spec))
+    fn start(&self) -> ThunkStart {
+        /// Judges a request in the order of Emet ADR 0081 while holding the
+        /// cell's lock. `eval` returns `None` for a spec that cannot be
+        /// evaluated (a typeclass knot), which is a cycle.
+        // `ForceGuard` holds the cell, whose spec holds `Rc`; see
+        // `MemoCellInner::new_cell`.
+        #[allow(clippy::arc_with_non_send_sync)]
+        fn start_cell<P>(
+            cell: &MemoCell<P>,
+            update: ThunkUpdate,
+            eval: impl FnOnce(&P) -> Option<ThunkCode>,
+        ) -> ThunkStart {
+            let me = thread::current().id();
+            let mut state = cell.lock();
+            loop {
+                match &*state {
+                    ThunkState::Done(val) => return ThunkStart::Done(val.clone()),
+                    ThunkState::Busy { owner, guard, .. } if guard_alive(guard) => {
+                        if *owner == me {
+                            return ThunkStart::Cycle;
+                        }
+                        // Step 4: another thread owns the evaluation, so wait
+                        // until it writes the value or drops its guard, then
+                        // judge again. The cells hold `Rc` and are not `Send`
+                        // yet, so no other thread can reach this branch; the
+                        // wait-chain check on `WaitGraph` is left to the ADR
+                        // that runs the evaluator on several threads.
+                        state = cell
+                            .ready
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    ThunkState::Pending(spec) | ThunkState::Busy { spec, .. } => {
+                        let Some(code) = eval(spec) else {
+                            return ThunkStart::Cycle;
+                        };
+                        let guard = Arc::new(ForceGuard {
+                            cell: update.clone(),
+                        });
+                        let weak = Arc::downgrade(&guard);
+                        let previous =
+                            std::mem::replace(&mut *state, ThunkState::Done(RuntimeVal::Unit));
+                        let (ThunkState::Pending(spec) | ThunkState::Busy { spec, .. }) = previous
+                        else {
+                            unreachable!("the state was matched as Pending or Busy above");
+                        };
+                        *state = ThunkState::Busy {
+                            spec,
+                            owner: me,
+                            guard: weak,
+                        };
+                        return ThunkStart::Eval(ThunkEval {
+                            code,
+                            update,
+                            guard,
+                        });
+                    }
                 }
             }
         }
 
         match self {
-            Self::Lazy(cell) => start_cell(cell, |lazy| ThunkEval {
-                expr: lazy.expr,
-                env: lazy.env,
-                trace_name: None,
-                type_hint: None,
-                update: ThunkUpdate::Lazy(Rc::clone(cell)),
-            }),
-            Self::Local { cell, defining } => start_cell(cell, |spec| ThunkEval {
-                expr: spec.expr,
-                env: defining.clone(),
-                trace_name: Some(spec.trace_name),
-                type_hint: spec.type_hint,
-                update: ThunkUpdate::Local(Rc::clone(cell)),
-            }),
+            Self::Lazy(cell) => {
+                start_cell(
+                    cell,
+                    ThunkUpdate::Lazy(Arc::clone(cell)),
+                    |spec| match spec {
+                        LazySpec::Expr(lazy) => Some(ThunkCode {
+                            expr: lazy.expr.clone(),
+                            env: lazy.env.clone(),
+                            trace_name: None,
+                            type_hint: None,
+                        }),
+                        LazySpec::Knot => None,
+                    },
+                )
+            }
+            Self::Local { cell, defining } => {
+                start_cell(cell, ThunkUpdate::Local(Arc::clone(cell)), |spec| {
+                    Some(ThunkCode {
+                        expr: spec.expr.clone(),
+                        env: defining.clone(),
+                        trace_name: Some(Rc::clone(&spec.trace_name)),
+                        type_hint: spec.type_hint.clone(),
+                    })
+                })
+            }
         }
     }
 
     fn map_done<T>(&self, map: impl FnOnce(&RuntimeVal) -> T) -> Option<T> {
-        fn map_state<P, T>(cell: &MemoCell<P>, map: impl FnOnce(&RuntimeVal) -> T) -> Option<T> {
-            match &*cell.borrow() {
-                ThunkState::Done(val) => Some(map(val)),
-                ThunkState::Pending(_) | ThunkState::Busy => None,
-            }
-        }
-        match self {
-            Self::Lazy(cell) => map_state(cell, map),
-            Self::Local { cell, .. } => map_state(cell, map),
-        }
+        let val = match self {
+            Self::Lazy(cell) => cell.done_value(),
+            Self::Local { cell, .. } => cell.done_value(),
+        };
+        val.as_ref().map(map)
     }
 }
 
 impl ThunkUpdate {
     fn identity(&self) -> usize {
         match self {
-            Self::Lazy(cell) => Rc::as_ptr(cell) as usize,
-            Self::Local(cell) => Rc::as_ptr(cell) as usize,
+            Self::Lazy(cell) => Arc::as_ptr(cell) as usize,
+            Self::Local(cell) => Arc::as_ptr(cell) as usize,
         }
     }
 
     fn complete(&self, val: RuntimeVal) {
         match self {
-            Self::Lazy(cell) => *cell.borrow_mut() = ThunkState::Done(val),
-            Self::Local(cell) => *cell.borrow_mut() = ThunkState::Done(val),
+            Self::Lazy(cell) => cell.complete(val),
+            Self::Local(cell) => cell.complete(val),
+        }
+    }
+
+    fn wake(&self) {
+        match self {
+            Self::Lazy(cell) => cell.wake(),
+            Self::Local(cell) => cell.wake(),
         }
     }
 }
@@ -749,7 +903,7 @@ impl Env {
                     args: Vec::new(),
                 },
                 LocalBinding::Delayed(cell) => RuntimeVal::Thunk(ResolvedThunk::Local {
-                    cell: Rc::clone(cell),
+                    cell: Arc::clone(cell),
                     defining: defining.clone(),
                 }),
             },
@@ -3287,6 +3441,7 @@ enum Frame {
     },
     ForceThunk {
         update: ThunkUpdate,
+        guard: Arc<ForceGuard>,
         saved_hint_len: usize,
         tail: bool,
     },
@@ -4260,24 +4415,28 @@ impl<'a> Machine<'a> {
     fn force_or_continue(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
         if let RuntimeVal::Thunk(thunk) = &val {
             match thunk.start() {
-                ThunkState::Done(v) => {
+                ThunkStart::Done(v) => {
                     if let Some(ref mut p) = self.profiler {
                         p.on_thunk_memo_hit();
                     }
                     return self.force_or_continue(v, tail);
                 }
-                ThunkState::Busy => {
+                ThunkStart::Cycle => {
                     return Err(Self::err(
                         "E04102",
                         "cyclic evaluation detected in `where` or `lazy` thunk",
                     ));
                 }
-                ThunkState::Pending(ThunkEval {
-                    trace_name,
-                    expr,
-                    env,
-                    type_hint,
+                ThunkStart::Eval(ThunkEval {
+                    code:
+                        ThunkCode {
+                            trace_name,
+                            expr,
+                            env,
+                            type_hint,
+                        },
                     update,
+                    guard,
                 }) => {
                     if let Some(ref mut p) = self.profiler {
                         p.on_thunk_force_start(update.identity());
@@ -4293,6 +4452,7 @@ impl<'a> Machine<'a> {
                     }
                     self.kont.push(Frame::ForceThunk {
                         update,
+                        guard,
                         saved_hint_len,
                         tail,
                     });
@@ -5472,7 +5632,7 @@ impl<'a> Machine<'a> {
             if let Some(ref mut p) = self.profiler {
                 p.on_thunk_created();
             }
-            let cell = Rc::new(RefCell::new(ThunkState::Pending(spec.clone())));
+            let cell = MemoCellInner::new_cell(ThunkState::Pending(spec.clone()));
             bindings.insert(spec.name.clone(), LocalBinding::Delayed(cell));
         }
         for spec in &tmpl.fns {
@@ -5693,12 +5853,14 @@ impl<'a> Machine<'a> {
             }
             Frame::ForceThunk {
                 update,
+                guard,
                 saved_hint_len,
                 tail: outer_tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::ForceThunk {
                         update,
+                        guard,
                         saved_hint_len,
                         tail: outer_tail,
                     });
@@ -5709,6 +5871,9 @@ impl<'a> Machine<'a> {
                     p.on_thunk_force_done(update.identity());
                 }
                 update.complete(val.clone());
+                // The writer frame is gone with the value written; dropping
+                // the guard wakes any waiter (Emet ADR 0081).
+                drop(guard);
                 Ok(StepResult::Next(Control::ApplyVal {
                     val,
                     tail: outer_tail,
@@ -14164,10 +14329,11 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                     .map(|(name, binding)| {
                         let frozen = match binding {
                             LocalBinding::Function(_) => FrozenVal::SelfWhereRef(name.clone()),
-                            LocalBinding::Delayed(cell) => match &*cell.borrow() {
-                                ThunkState::Done(val) => freeze_runtime_val(val, seen_envs),
-                                ThunkState::Pending(_) | ThunkState::Busy => FrozenVal::Unit,
-                            },
+                            // A `Busy` cell freezes to `Unit` whether or not its
+                            // guard is alive, the same as `Pending` (Emet ADR 0081).
+                            LocalBinding::Delayed(cell) => cell
+                                .done_value()
+                                .map_or(FrozenVal::Unit, |val| freeze_runtime_val(&val, seen_envs)),
                         };
                         (name.clone(), frozen)
                     })

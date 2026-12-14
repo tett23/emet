@@ -104,11 +104,11 @@ fn adr0049_i1_definition_edges() {
     let LocalBinding::Delayed(cell) = &bindings["base"] else {
         panic!("expected delayed binding");
     };
-    let (template, cell) = (Rc::clone(template), Rc::clone(cell));
+    let (template, cell) = (Rc::clone(template), Arc::clone(cell));
     drop(env);
     assert!(weak.upgrade().is_none());
     assert!(template.captured_env.is_none());
-    assert!(matches!(*cell.borrow(), ThunkState::Pending(_)));
+    assert!(matches!(*cell.lock(), ThunkState::Pending(_)));
 
     start_recording_frames();
     let closed = test_module("pub main :: Int\nmain = 11\n");
@@ -148,8 +148,8 @@ fn adr0049_i2_memo_cells() {
     else {
         panic!("expected local cells");
     };
-    assert!(Rc::ptr_eq(a_cell, b_cell));
-    assert!(!Rc::ptr_eq(a_cell, c_cell));
+    assert!(Arc::ptr_eq(a_cell, b_cell));
+    assert!(!Arc::ptr_eq(a_cell, c_cell));
     for cell in [a, b, c] {
         let result = machine.force_single_thunk(RuntimeVal::Thunk(cell)).unwrap();
         assert_eq!(runtime_to_value(&result), Value::Nat(BigNat::from_u64(8)));
@@ -255,6 +255,57 @@ fn assert_stats(stats: &EvalStats, steps: u64, tail_calls: u64, depth: usize, tr
 
 #[test]
 fn adr0049_i4_observations() {
+    check_where_observations();
+}
+
+/// Emet ADR 0081 I5: handlers that keep their continuations see the same
+/// values, steps, traces and frozen results as before the guards were added.
+#[test]
+fn adr0081_i5_observations() {
+    check_where_observations();
+}
+
+#[test]
+fn adr0081_i6_owner_recorded() {
+    let module = test_module(PARTIAL_SOURCE);
+    let program = Program::from_module(&module);
+    let config = EvalConfig::default();
+    let mut machine = Machine::new(&program, &config, None);
+    let env = machine.build_where_env(&program.functions["make"], program.top_env());
+    let Some(RuntimeVal::Thunk(thunk)) = env.lookup("base") else {
+        panic!("expected delayed binding");
+    };
+    let ResolvedThunk::Local { cell, .. } = &thunk else {
+        panic!("expected local cell");
+    };
+    let me = std::thread::current().id();
+    let busy_owner = |cell: &MemoCell<EvalWhereThunkSpec>| match &*cell.lock() {
+        ThunkState::Busy { owner, guard, .. } => Some((*owner, guard_alive(guard))),
+        ThunkState::Pending(_) | ThunkState::Done(_) => None,
+    };
+
+    let ThunkStart::Eval(first) = thunk.start() else {
+        panic!("expected the evaluation to start");
+    };
+    assert_eq!(busy_owner(cell), Some((me, true)));
+    assert!(matches!(thunk.start(), ThunkStart::Cycle));
+
+    drop(first);
+    assert_eq!(busy_owner(cell), Some((me, false)));
+    let ThunkStart::Eval(second) = thunk.start() else {
+        panic!("expected a released cell to start again");
+    };
+    assert_eq!(busy_owner(cell), Some((me, true)));
+
+    second.update.complete(RuntimeVal::Nat(BigNat::from_u64(8)));
+    drop(second);
+    assert!(matches!(
+        thunk.start(),
+        ThunkStart::Done(RuntimeVal::Nat(_))
+    ));
+}
+
+fn check_where_observations() {
     let config = EvalConfig {
         record_trace: true,
         ..EvalConfig::default()
