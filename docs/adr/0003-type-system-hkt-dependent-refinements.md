@@ -1,6 +1,6 @@
 # ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0076-add-rank-n-types-and-type-operators.md","docs/adr/0077-row-kind-and-row-parameterized-types.md","docs/adr/0078-prenex-kind-polymorphism.md"],"kind":"supplement","note":"実装すること 2 のカインド体系に、forall の束縛変数と型シノニムのカインド推論（0076）、行のカインド（0077）、カインドの変数とスキーム（0078）を足す"}]
 
 ## 文脈
 
