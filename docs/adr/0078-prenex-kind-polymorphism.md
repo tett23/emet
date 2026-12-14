@@ -1,6 +1,6 @@
 # ADR 0078: 宣言の先頭で量化するカインド多相
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
