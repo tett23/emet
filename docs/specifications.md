@@ -244,13 +244,17 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
 
 - **評価戦略と TCO**：関数引数は左から右へ正格に評価し、`&&` と `||` のみ短絡評価とする。
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
+  メモ化セルは、評価を始めたスレッドと、評価中のフレームが持つ見張りへの弱参照を記録する。
+  見張りが生きているセルを同じスレッドがもう一度要求したときだけ `E04102` とし、ハンドラが評価中のフレームを捨てて見張りが解放されたセルは、次の要求で式を最初から評価する。
+  セルと見張りは `Arc` と `Mutex` で持つ。別のスレッドが評価中のセルの要求は待ちとし、待ちの連鎖が自分に戻るときは `E04102` とする手順を決めてあるが、評価器は今は一つのスレッドで動く（[ADR 0081](adr/0081-release-busy-thunks-dropped-by-handlers.md)）。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する（[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)、[ADR 0041](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)）。
 内部表現では、`Program` 構築時と `thaw_frozen_val` 時に公開 AST を共有不変 IR（`EvalExprRef`、`EvalExpr`、`EvalPattern`、事前グループ化 `EvalWhereTemplate`、および末尾再開分類済み `EvalHandlerOp`）へ変換して継続フレームをスライス添字カーソル化し、空束縛時の親環境再利用、`Rc<str>` キーの上限 `8` 変数 `SmallScope`（`9` 変数以上は `BTreeMap` へフォールバック）、`Program::cached_top_env`、ならびに `is_local` 静的スコープ判定で複製と割り当てを省く。
 - **直接評価器の局所 `where` フレーム**：局所関数のテンプレートと未評価のサンクのセルは、所属するフレームを参照しない。
   名前を値として取り出すときに、その名前を見つけたフレームを値に保持させる。
   同じ呼び出しでは各サンクのセルを共有し、評価したサンクは結果をセルに保存する。
-  フレームを凍結するときは局所関数の定義を `SelfWhereRef` とし、サンクは評価済みの結果を使う。
-  未評価と評価中のサンクは凍結時に `Unit` とする（[ADR 0049](adr/0049-break-local-where-reference-cycles.md)）。
+  フレームを凍結するときは、局所関数を元の等式として、評価済みのサンクを値として、未評価のサンクと見張りの解放されたサンクを元の式として写し、式を評価しない。
+  見張りが生きているサンクは `Unit` とする。
+  復元は、一つの層を一つの局所フレームとして作り直し、未評価のサンクは復元した先で初めて要求されたときに一度だけ評価する（[ADR 0049](adr/0049-break-local-where-reference-cycles.md)、[ADR 0082](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)）。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON（および rc8 の CBOR 出力）を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
 - **バイナリ形式 `mcore-ir v1/v2`（`MCOR`）生成契約と `mimoid` バックエンド統合**：最適化コンパイラバックエンド `tett23/mimoid`（自身も `[dependencies]` が空の純粋 Rust クレート）との接続および直接呼び出しのため、`mcore-ir v1`/`v2`（`MCOR`）バイナリの生成と検証と復号を行う（[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md)）。
   バイナリは 8 バイト固定ヘッダ（`b"MCOR"`、`version = 1` かつ `flags = 0`、または `version = 2` かつ `flags & !0x001F == 0`）、重複排除済み UTF-8 文字列テーブル、`source_lang`（`Some("emet")`）、コンストラクタ宣言、組み込み宣言、v2 フラグ `0x0001` 時の `FrontendHostEffect` 表、および 30 種の式ノード（v1 タグ `0..=22`、v2 の `HostOpaqueLit` タグ `23` と最大 64 ワードの `BigIntLit` タグ `24`、ならびに v2 拡張の `LetRec` タグ `25`、`FloatLit` タグ `26`、`While` タグ `27`、`Throw` タグ `28`、`TryCatch` タグ `29`）と 59 種のプリミティブ演算（v1 タグ `0..=13`、v2 タグ `14..=58`）を持つ関数群で構成する。
@@ -584,7 +588,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0046: 標準ライブラリの使い方を Emet のテストで示す](adr/0046-executable-examples.md)（`accepted`）
 - [ADR 0047: emet test で人間向け表示と AI 向けの短い失敗報告を選ぶ](adr/0047-compact-test-output.md)（`accepted`）
 - [ADR 0048: 自然数上の関数モデルについて帰納法の証明を検査する](adr/0048-check-inductive-contracts.md)（`accepted`）
-- [ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ](adr/0049-break-local-where-reference-cycles.md)（`accepted`）
+- [ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ](adr/0049-break-local-where-reference-cycles.md)（`superseded`、「サンクの評価と凍結」の凍結の決定は [ADR 0082](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md) が置き換える）
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
 - [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
@@ -594,3 +598,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
+- [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
+- [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）

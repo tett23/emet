@@ -1,11 +1,11 @@
 use super::{
-    Control, EvalRes, Frame, LazyExpr, Machine, MemoCell, ResolvedThunk, RuntimeVal, StdHoState,
-    StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing, pack_non_empty,
+    Control, EvalRes, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk, RuntimeVal,
+    StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing, pack_non_empty,
     runtime_val_type_name, vec_to_list_val,
 };
 use super::{applicative_pure_for_head, extract_foldable_elems, list_uncons, type_expr_head_name};
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
     RuntimeVal::BuiltinFn {
@@ -44,10 +44,17 @@ fn compose(outer: RuntimeVal, inner: RuntimeVal) -> RuntimeVal {
     closure("Function.compose", vec![outer, inner], 1)
 }
 
-fn cycled_thunk() -> (MemoCell<LazyExpr>, RuntimeVal) {
-    let cell = Rc::new(RefCell::new(ThunkState::Busy));
+/// The feedback cell of a fixpoint. Only the typeclass continuation writes it,
+/// so it has no guard and no expression, and requesting it before it is
+/// written is `E04102` (Emet ADR 0081).
+fn cycled_thunk() -> (MemoCell<LazySpec>, RuntimeVal) {
+    let cell = MemoCellInner::new_cell(ThunkState::Busy {
+        spec: LazySpec::Knot,
+        owner: std::thread::current().id(),
+        guard: std::sync::Weak::new(),
+    });
     (
-        Rc::clone(&cell),
+        Arc::clone(&cell),
         RuntimeVal::Thunk(ResolvedThunk::Lazy(cell)),
     )
 }
@@ -108,7 +115,7 @@ pub(super) enum Continuation {
         constructor: &'static str,
     },
     Fix {
-        cell: MemoCell<LazyExpr>,
+        cell: MemoCell<LazySpec>,
         function: RuntimeVal,
         results: Vec<RuntimeVal>,
     },
@@ -117,17 +124,17 @@ pub(super) enum Continuation {
         discard: RuntimeVal,
     },
     Loop {
-        cell: MemoCell<LazyExpr>,
+        cell: MemoCell<LazySpec>,
     },
     LoopPair {
-        cell: MemoCell<LazyExpr>,
+        cell: MemoCell<LazySpec>,
     },
     ReaderBind {
         callback: RuntimeVal,
         environment: RuntimeVal,
     },
     KleisliLoop {
-        cell: MemoCell<LazyExpr>,
+        cell: MemoCell<LazySpec>,
         function: RuntimeVal,
         input: RuntimeVal,
         results: Vec<RuntimeVal>,
@@ -1012,7 +1019,7 @@ impl Machine<'_> {
 
     fn finish_kleisli_loop(
         &mut self,
-        cell: &MemoCell<LazyExpr>,
+        cell: &MemoCell<LazySpec>,
         val: RuntimeVal,
         function: RuntimeVal,
         input: RuntimeVal,
@@ -1088,7 +1095,7 @@ impl Machine<'_> {
                 RuntimeVal::List(list) => {
                     let items = list_cell_to_vec(list);
                     if let Some(value) = items.get(results.len()) {
-                        *cell.borrow_mut() = ThunkState::Done(value.clone());
+                        cell.complete(value.clone());
                         results.push(value.clone());
                         self.mfix_step(function, results, tail)
                     } else {
@@ -1100,7 +1107,7 @@ impl Machine<'_> {
                 {
                     let fixed = unary_field(&val)
                         .ok_or_else(|| Self::err("E02101", "mfix expects a monadic result"))?;
-                    *cell.borrow_mut() = ThunkState::Done(fixed);
+                    cell.complete(fixed);
                     return_value(val, tail)
                 }
                 reader if runtime_val_type_name(reader) == Some("__Fun") => {
@@ -1112,7 +1119,7 @@ impl Machine<'_> {
                 self.apply_saturated_ctrl(contramap, vec![discard, val], tail)
             }
             Continuation::Loop { cell } => {
-                *cell.borrow_mut() = ThunkState::Done(val.clone());
+                cell.complete(val.clone());
                 return_value(val, tail)
             }
             Continuation::LoopPair { cell } => return_value(complete_feedback(&cell, &val)?, tail),
@@ -1145,13 +1152,13 @@ impl Machine<'_> {
     }
 }
 
-fn complete_feedback(cell: &MemoCell<LazyExpr>, value: &RuntimeVal) -> EvalRes<RuntimeVal> {
+fn complete_feedback(cell: &MemoCell<LazySpec>, value: &RuntimeVal) -> EvalRes<RuntimeVal> {
     if let RuntimeVal::Tuple(items) = value
         && let [result, feedback] = items.as_slice()
     {
-        let self_reference = matches!(feedback, RuntimeVal::Thunk(ResolvedThunk::Lazy(original)) if Rc::ptr_eq(cell, original));
+        let self_reference = matches!(feedback, RuntimeVal::Thunk(ResolvedThunk::Lazy(original)) if Arc::ptr_eq(cell, original));
         if !self_reference {
-            *cell.borrow_mut() = ThunkState::Done(feedback.clone());
+            cell.complete(feedback.clone());
         }
         return Ok(result.clone());
     }

@@ -1,6 +1,6 @@
 # ADR 0049: 局所 where の定義と評価環境の強参照の循環を断つ
 
-Status: accepted
+Status: superseded [{"part":"サンクの評価と凍結","by":["docs/adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md"]}]
 
 ## 文脈
 
