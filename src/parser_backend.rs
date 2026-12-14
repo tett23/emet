@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::cst::{GRAMMAR_SOURCE, source_hash};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::peg_json::{
-    LibPegHs, LoadedPegGrammar, PegHsConfig, PegParseOutput, decode_peg_cst_cbor,
+    LibPegHs, LoadedPegGrammar, PegHsConfig, PegParseOutput, decode_peg_cbor,
     run_peg_hs_cli_on_file,
 };
 
@@ -70,7 +70,7 @@ impl HostParser {
         } else {
             let bytes = unsafe { std::slice::from_raw_parts(out, out_len) };
             match rc {
-                0 | 1 => decode_peg_cst_cbor(bytes),
+                0 | 1 => decode_peg_cbor(bytes),
                 other => Err(backend_error(format!(
                     "parser callback failed with status {other}"
                 ))),
@@ -96,7 +96,7 @@ impl ParserBackend {
     pub fn parse(&self, source: &str) -> Result<PegParseOutput, DiagnosticBag> {
         match self {
             Self::Callback(host) => host.parse(source),
-            Self::LibPegHs(grammar) => grammar.parse_cst_cbor(source.as_bytes()),
+            Self::LibPegHs(grammar) => grammar.parse_cbor_bytes(source.as_bytes()),
             Self::Cli(config) => parse_with_cli(config, source),
         }
     }
@@ -197,35 +197,6 @@ pub fn select_backend(discovery: &Discovery) -> Result<ParserBackend, Diagnostic
              or put `peg-hs` on PATH (Emet ADR 0063)",
         )
     })
-}
-
-/// The stack of the thread that decodes and converts a syntax tree. A tree of the 256
-/// nesting levels that `syntax.rs` accepts is thousands of nodes deep.
-#[cfg(not(target_arch = "wasm32"))]
-const PARSER_STACK: usize = 512 << 20;
-
-/// Runs `f` on a thread with a stack deep enough for the syntax trees of Emet sources.
-/// A thread that cannot be started is reported as `E01014`.
-pub fn with_parser_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, DiagnosticBag> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("emet-parser".to_owned())
-                .stack_size(PARSER_STACK)
-                .spawn_scoped(scope, f)
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .map_err(|e| backend_error(format!("cannot start the parser thread: {e}")))
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Ok(f())
-    }
 }
 
 /// Parses `source` with the backend of this process.

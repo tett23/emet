@@ -65,10 +65,48 @@ fn kind_is(n: &CstNode, kind: &str) -> bool {
     base_kind(&n.kind) == kind
 }
 
+/// The first token of a node that is not trivia, found without recursion.
+fn first_token(n: &CstNode) -> Option<&CstNode> {
+    let mut stack = vec![n];
+    while let Some(m) = stack.pop() {
+        if is_token(m) {
+            if !is_trivia(m) {
+                return Some(m);
+            }
+        } else {
+            stack.extend(m.children.iter().rev());
+        }
+    }
+    None
+}
+
 struct Cx<'a> {
     file: &'a str,
     source: &'a str,
     bag: &'a mut DiagnosticBag,
+    /// Conversions computed by [`precompute`], with the diagnostics they reported.
+    memo: Memo,
+}
+
+/// The conversions of the syntax tree that call each other through the nested syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Conv {
+    Expr,
+    Type,
+    Pattern,
+    Kind,
+    KindAtom,
+    AnnotationValue,
+    FunEq,
+    WhereClause,
+    CaseBranch,
+}
+
+/// A computed conversion: the result and the diagnostics reported while computing it.
+type Memo = std::collections::HashMap<(usize, Conv), (Box<dyn std::any::Any>, DiagnosticBag)>;
+
+fn node_key(n: &CstNode, conv: Conv) -> (usize, Conv) {
+    (std::ptr::from_ref(n) as usize, conv)
 }
 
 impl Cx<'_> {
@@ -114,17 +152,21 @@ impl Cx<'_> {
     }
 
     fn first_tok<'n>(&self, n: &'n CstNode) -> Option<&'n CstNode> {
-        if is_token(n) {
-            return (!is_trivia(n)).then_some(n);
-        }
-        n.children.iter().find_map(|c| self.first_tok(c))
+        first_token(n)
     }
 
     fn last_tok<'n>(&self, n: &'n CstNode) -> Option<&'n CstNode> {
-        if is_token(n) {
-            return (!is_trivia(n)).then_some(n);
+        let mut stack = vec![n];
+        while let Some(m) = stack.pop() {
+            if is_token(m) {
+                if !is_trivia(m) {
+                    return Some(m);
+                }
+            } else {
+                stack.extend(m.children.iter());
+            }
         }
-        n.children.iter().rev().find_map(|c| self.last_tok(c))
+        None
     }
 
     fn whole(&self, n: &CstNode) -> R<ByteRange> {
@@ -143,7 +185,12 @@ pub fn cst_to_module(
     errors: &[PegSyntaxError],
     bag: &mut DiagnosticBag,
 ) -> Option<Module> {
-    let mut cx = Cx { file, source, bag };
+    let mut cx = Cx {
+        file,
+        source,
+        bag,
+        memo: Memo::new(),
+    };
     if cst.node_type == CstElementType::Error && !errors.is_empty() {
         // An error that nothing recovered from covers the whole input; the syntax
         // errors carry the diagnostics.
@@ -159,10 +206,12 @@ pub fn cst_to_module(
             if deep {
                 malformed_silent()
             } else if errors.is_empty() {
+                precompute(&mut cx, cst);
                 convert_module(&mut cx, cst)
             } else {
                 // The declarations around a syntax error still report their own
                 // diagnostics; the module is dropped as `parse_module` drops it.
+                precompute(&mut cx, cst);
                 recovered_decls(&mut cx, cst);
                 malformed_silent()
             }
@@ -185,22 +234,8 @@ pub fn cst_to_module(
 /// Parses `source` with the backend of this process and converts the tree, as
 /// `syntax::parse_module_recover` does (Emet ADR 0063).
 pub fn parse_module_peg(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
-    let run = crate::parser_backend::with_parser_stack(|| {
-        let mut local = DiagnosticBag::new();
-        let module = match crate::parser_backend::parse_source(source) {
-            Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, &mut local),
-            Err(errors) => {
-                local.extend_bag(errors);
-                None
-            }
-        };
-        (module, local)
-    });
-    match run {
-        Ok((module, local)) => {
-            bag.extend_bag(local);
-            module
-        }
+    match crate::parser_backend::parse_source(source) {
+        Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, bag),
         Err(errors) => {
             bag.extend_bag(errors);
             None
@@ -218,9 +253,22 @@ pub fn output_to_module(
     cst_to_module(file, source, &out.cst, &out.errors, bag)
 }
 
-/// Diagnostics of the trivia tokens the hand-written lexer reported and dropped.
-fn lexical_diagnostics(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
-    if is_token(n) {
+/// Diagnostics of the trivia tokens the hand-written lexer reported and dropped, in the
+/// order of the source.
+fn lexical_diagnostics(cx: &mut Cx<'_>, root: &CstNode) -> R<()> {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if is_token(n) {
+            lexical_diagnostic(cx, n)?;
+        } else {
+            stack.extend(n.children.iter().rev());
+        }
+    }
+    Ok(())
+}
+
+fn lexical_diagnostic(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
+    {
         let r = cx.range(n)?;
         match n.kind.as_str() {
             "Pragma" => {
@@ -267,47 +315,103 @@ fn lexical_diagnostics(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
             }
             _ => {}
         }
-        return Ok(());
     }
-    n.children
-        .iter()
-        .try_for_each(|c| lexical_diagnostics(cx, c))
+    Ok(())
 }
 
-/// The nesting limit of `syntax.rs`: one level for each open bracket.
+/// The nesting limit of `syntax.rs`, counted in syntax levels (Emet ADR 0068).
 const MAX_SYNTAX_DEPTH: usize = crate::syntax::MAX_SYNTAX_DEPTH;
 
-/// Reports `E01009` at the token after the bracket that exceeds [`MAX_SYNTAX_DEPTH`],
-/// as the hand-written parser does, and returns whether it did.
+/// The syntax levels that a node of the tree opens for itself: `case`, `perform` and
+/// `handle`, which `parse_atom` of `syntax.rs` reads in `with_depth` from the keyword on.
+fn own_levels(n: &CstNode) -> usize {
+    usize::from(matches!(base_kind(&n.kind), "Case" | "Perform" | "Handle"))
+}
+
+/// The syntax levels that a node opens for each of its children `e` (trivia removed): one
+/// for each child that a function of `syntax.rs` reads in `with_depth` or after
+/// `enter_depth` (Emet ADR 0068, the table of functions).
+fn child_levels(n: &CstNode, e: &[&CstNode]) -> Vec<usize> {
+    let tok_at = |i: usize, kinds: &[&str]| {
+        e.get(i)
+            .is_some_and(|c| is_token(c) && kinds.contains(&c.kind.as_str()))
+    };
+    let at = |is: &[usize]| (0..e.len()).map(|i| usize::from(is.contains(&i))).collect();
+    let rules = |keep: &dyn Fn(&CstNode) -> bool| {
+        e.iter()
+            .map(|c| usize::from(!is_token(c) && keep(c)))
+            .collect()
+    };
+    match base_kind(&n.kind) {
+        // finish_ternary: the true and the false branch.
+        "Expr" => at(&[2, 4]),
+        // finish_binop: the right operand of `||`, `&&`, `++` and `:`.
+        "OrC" | "AndC" | "CatC" | "OrT" | "AndT" | "CatT" => at(&[2]),
+        // parse_neg_expr, finish_pow_expr.
+        "Unary" if tok_at(0, &["Minus"]) => at(&[1]),
+        "Unary" if tok_at(1, &["Pow"]) => at(&[2]),
+        // parse_lazy_app and the `lazy` of parse_atom.
+        "LazyE" => at(&[1]),
+        // parse_assume_expr: the condition and the body.
+        "Assume" => at(&[1, 3]),
+        // parse_paren_or_tuple_expr, finish_tuple_expr, parse_list_expr; parse_pat_atom
+        // for lists and tuples; parse_paren_or_tuple_type, finish_tuple_type;
+        // parse_refinement_type: the base type and the predicate.
+        "Paren" | "ListE" | "PList" | "PParen" | "TParen" | "Refinement" => rules(&|_| true),
+        // parse_type_alias: the type after an effect row.
+        "TypeAliasBody" if e.len() == 2 => at(&[1]),
+        // parse_effect_annotated_type.
+        "EffType" => at(&[1]),
+        // parse_dep_fun_type: the parameter and the result type.
+        "DepFun" => rules(&|c| !kind_is(c, "EffectRow")),
+        // finish_fun_type, finish_constrained_type: the type after `->` or `=>`.
+        "FunType" if e.len() >= 3 => at(&[e.len() - 1]),
+        // parse_type_neg, parse_type_lazy.
+        "TApp" if tok_at(0, &["Minus", "KwLazy"]) => at(&[1]),
+        // parse_effect_paren_arg: an element that is a type.
+        "EffParen" => rules(&|c| els(c).first().is_none_or(|f| !kind_is(f, "EffLit"))),
+        // parse_pat: the tail of `:`.
+        "Pat" if e.len() == 3 => at(&[2]),
+        // parse_pat_app and parse_pat_atom: the pattern after `lazy`.
+        "PatApp" | "PLazy" if tok_at(0, &["KwLazy"]) => at(&[1]),
+        // parse_record_pat: the pattern after `=`.
+        "RecordPatField" => at(&[2]),
+        // parse_kind_expr, parse_kind_atom.
+        "Kind" => at(&[2]),
+        "KindAtom" if e.len() == 3 => at(&[1]),
+        // parse_annotation_value: the elements of a list or a tuple.
+        "AnnValue" if tok_at(0, &["LBracket", "LParen"]) => rules(&|_| true),
+        // parse_fun_eq_after_name: each `where` block.
+        "FunEq" => rules(&|c| kind_is(c, "WhereClause")),
+        _ => vec![0; e.len()],
+    }
+}
+
+/// Reports `E01009` where `syntax.rs` exceeds [`MAX_SYNTAX_DEPTH`], at the first token of
+/// the syntax whose level exceeds it, and returns whether it did. The tree is walked in
+/// the order of the source with an explicit stack.
 fn nesting_depth(cx: &mut Cx<'_>, root: &CstNode) -> R<bool> {
-    let mut stack = vec![root];
-    let mut depth = 0usize;
-    let mut exceeded = false;
-    while let Some(n) = stack.pop() {
-        if !is_token(n) {
-            stack.extend(n.children.iter().rev());
+    let mut stack = vec![(root, 0usize)];
+    while let Some((n, outer)) = stack.pop() {
+        if is_token(n) {
             continue;
         }
-        if is_trivia(n) {
-            continue;
-        }
-        if exceeded {
-            let r = cx.range(n)?;
+        let depth = outer + own_levels(n);
+        if depth > MAX_SYNTAX_DEPTH {
+            let span = match first_token(n) {
+                Some(t) => cx.range(t)?,
+                None => error_span(cx.source, n.range.start.offset),
+            };
             cx.err(
                 "E01009",
-                r,
+                span,
                 format!("syntax nesting depth exceeds maximum of {MAX_SYNTAX_DEPTH}"),
             );
             return Ok(true);
         }
-        match n.kind.as_str() {
-            "LParen" | "LBracket" | "LBrace" => {
-                depth += 1;
-                exceeded = depth > MAX_SYNTAX_DEPTH;
-            }
-            "RParen" | "RBracket" | "RBrace" => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+        let e = els(n);
+        let levels = child_levels(n, &e);
+        stack.extend(e.iter().zip(levels).rev().map(|(c, l)| (*c, depth + l)));
     }
     Ok(false)
 }
@@ -578,6 +682,124 @@ fn tok(n: &CstNode, kind: &str) -> bool {
     is_token(n) && n.kind == kind
 }
 
+/// A conversion through [`Cx::memo`]: a node that [`precompute`] converted returns the
+/// stored result and reports the stored diagnostics, so a conversion calls at most one
+/// level of the nested syntax and the call depth does not grow with the nesting.
+fn memoized<T: 'static>(
+    cx: &mut Cx<'_>,
+    n: &CstNode,
+    conv: Conv,
+    raw: fn(&mut Cx<'_>, &CstNode) -> R<T>,
+) -> R<T> {
+    match cx.memo.remove(&node_key(n, conv)) {
+        Some((value, bag)) => match value.downcast::<R<T>>() {
+            Ok(result) => {
+                cx.bag.extend_bag(bag);
+                *result
+            }
+            Err(_) => raw(cx, n),
+        },
+        None => raw(cx, n),
+    }
+}
+
+fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
+    memoized(cx, n, Conv::Expr, expr_raw)
+}
+
+fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+    memoized(cx, n, Conv::Type, type_expr_raw)
+}
+
+fn pattern(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
+    memoized(cx, n, Conv::Pattern, pattern_raw)
+}
+
+fn kind_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+    memoized(cx, n, Conv::Kind, kind_expr_raw)
+}
+
+fn kind_atom(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+    memoized(cx, n, Conv::KindAtom, kind_atom_raw)
+}
+
+fn annotation_value(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationValue> {
+    memoized(cx, n, Conv::AnnotationValue, annotation_value_raw)
+}
+
+fn fun_eq(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
+    memoized(cx, n, Conv::FunEq, fun_eq_raw)
+}
+
+fn where_clause(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Vec<Spanned<WhereItem>>>> {
+    memoized(cx, n, Conv::WhereClause, where_clause_raw)
+}
+
+fn case_branch(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<CaseBranch>> {
+    memoized(cx, n, Conv::CaseBranch, case_branch_raw)
+}
+
+/// The conversions to compute for a node of `kind`, as the conversion of its parent will
+/// ask for them.
+fn conversions(kind: &str) -> &'static [Conv] {
+    match kind {
+        "Expr" | "OrC" | "AndC" | "CmpC" | "CatC" | "OrT" | "AndT" | "CmpT" | "CatT" | "Add"
+        | "Mul" | "Unary" | "App" | "LazyE" | "Postfix" | "Paren" | "ListE" | "RecordE"
+        | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
+        | "Assume" => &[Conv::Expr],
+        "TypeHole" | "EffType" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp" | "TParen"
+        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" => &[Conv::Type],
+        "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit" | "PNeg"
+        | "PList" | "PParen" => &[Conv::Pattern],
+        "Kind" => &[Conv::Kind],
+        "KindAtom" => &[Conv::KindAtom],
+        "AnnValue" => &[Conv::AnnotationValue],
+        "FunEq" => &[Conv::FunEq],
+        "WhereClause" => &[Conv::WhereClause],
+        "CaseBranch" => &[Conv::CaseBranch],
+        _ => &[],
+    }
+}
+
+fn compute(cx: &mut Cx<'_>, n: &CstNode, conv: Conv) -> Box<dyn std::any::Any> {
+    match conv {
+        Conv::Expr => Box::new(expr_raw(cx, n)),
+        Conv::Type => Box::new(type_expr_raw(cx, n)),
+        Conv::Pattern => Box::new(pattern_raw(cx, n)),
+        Conv::Kind => Box::new(kind_expr_raw(cx, n)),
+        Conv::KindAtom => Box::new(kind_atom_raw(cx, n)),
+        Conv::AnnotationValue => Box::new(annotation_value_raw(cx, n)),
+        Conv::FunEq => Box::new(fun_eq_raw(cx, n)),
+        Conv::WhereClause => Box::new(where_clause_raw(cx, n)),
+        Conv::CaseBranch => Box::new(case_branch_raw(cx, n)),
+    }
+}
+
+/// Converts the nodes of the nested syntax from the leaves up, with an explicit stack,
+/// and keeps each result in [`Cx::memo`] (Emet ADR 0068). The conversion of a node then
+/// finds the results of its children there, so converting the tree does not recurse as
+/// deep as the tree. The diagnostics of each conversion are kept with its result and
+/// reported when the result is used, in the order the recursive conversion reports them.
+fn precompute(cx: &mut Cx<'_>, root: &CstNode) {
+    let mut stack = vec![(root, false)];
+    while let Some((n, children_done)) = stack.pop() {
+        if is_token(n) {
+            continue;
+        }
+        if !children_done {
+            stack.push((n, true));
+            stack.extend(n.children.iter().rev().map(|c| (c, false)));
+            continue;
+        }
+        for &conv in conversions(base_kind(&n.kind)) {
+            let outer = std::mem::take(cx.bag);
+            let value = compute(cx, n, conv);
+            let reported = std::mem::replace(cx.bag, outer);
+            cx.memo.insert(node_key(n, conv), (value, reported));
+        }
+    }
+}
+
 fn convert_module(cx: &mut Cx<'_>, root: &CstNode) -> R<Module> {
     if root.kind != "Module" || is_token(root) {
         return malformed(format!("root `{}` is not `Module`", root.kind));
@@ -608,7 +830,14 @@ fn recovered_decls(cx: &mut Cx<'_>, root: &CstNode) {
 }
 
 fn has_error(n: &CstNode) -> bool {
-    n.node_type == CstElementType::Error || n.children.iter().any(has_error)
+    let mut stack = vec![n];
+    while let Some(m) = stack.pop() {
+        if m.node_type == CstElementType::Error {
+            return true;
+        }
+        stack.extend(m.children.iter());
+    }
+    false
 }
 
 fn top_decl(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<Decl>>> {
@@ -761,7 +990,7 @@ fn annotation_arg(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationArg> {
     }
 }
 
-fn annotation_value(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationValue> {
+fn annotation_value_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<AnnotationValue> {
     let e = els(n);
     let Some(first) = e.first() else {
         return malformed("empty annotation value");
@@ -943,7 +1172,7 @@ fn type_params(cx: &mut Cx<'_>, n: Option<&CstNode>) -> R<Vec<TypeParam>> {
         .collect()
 }
 
-fn kind_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+fn kind_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
     let e = els(n);
     match e.as_slice() {
         [atom] => kind_atom(cx, atom),
@@ -960,7 +1189,7 @@ fn kind_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
     }
 }
 
-fn kind_atom(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
+fn kind_atom_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
     let e = els(n);
     match e.as_slice() {
         [t] if tok(t, "Star") => Ok(Spanned::new(KindExpr::Star, cx.range(t)?)),
@@ -1359,7 +1588,7 @@ fn sig_parts(cx: &mut Cx<'_>, n: &CstNode) -> R<(String, bool, Option<Spanned<Ty
     }
 }
 
-fn fun_eq(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
+fn fun_eq_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
     let e = els(n);
     let is_lazy = e.first().is_some_and(|c| tok(c, "KwLazy"));
     let rest = if is_lazy { &e[1..] } else { &e[..] };
@@ -1442,7 +1671,7 @@ fn guard_branch(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<GuardBranch>> {
     ))
 }
 
-fn where_clause(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Vec<Spanned<WhereItem>>>> {
+fn where_clause_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Vec<Spanned<WhereItem>>>> {
     let span = cx.whole(n)?;
     let e = els(n);
     let Some(body) = find(&e, "WhereBody") else {
@@ -1478,7 +1707,7 @@ fn where_clause(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Vec<Spanned<WhereItem
 // --- types
 
 /// Converts a type node. `None` is a type the hand-written parser drops without a diagnostic.
-fn type_expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
+fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
     let e = els(n);
     let k = base_kind(&n.kind);
     let t = match k {
@@ -1904,7 +2133,7 @@ fn effect_row(cx: &mut Cx<'_>, n: &CstNode) -> R<EffectRowExpr> {
 
 // --- patterns
 
-fn pattern(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
+fn pattern_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
     let e = els(n);
     let span = cx.whole(n)?;
     let p = match base_kind(&n.kind) {
@@ -2073,7 +2302,7 @@ fn binary(op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>) -> Spanned<Expr> {
     )
 }
 
-fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
+fn expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
     let e = els(n);
     let k = base_kind(&n.kind);
     match k {
@@ -2384,7 +2613,7 @@ fn expr(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
     }
 }
 
-fn case_branch(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<CaseBranch>> {
+fn case_branch_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<CaseBranch>> {
     let span = cx.whole(n)?;
     let e = els(n);
     let Some((pat, rest)) = e.split_first() else {
@@ -2654,8 +2883,8 @@ pub(crate) mod record {
 
 #[cfg(test)]
 mod adr0063 {
-    //! The invariants of Emet ADR 0063. The corpus tests compare the peg-hs path with the
-    //! records of the hand-written parser in `tests/fixtures/adr0063/records`.
+    //! The invariants of Emet ADR 0063 that ADR 0068 keeps. The corpus comparison of
+    //! ADR 0063 I1, I2 and I9 is replaced by the tests of `adr0068`.
     //!
     //! They need `libpeghs` (`LIBPEGHS`) or `peg-hs` (`PEG_HS`); without either they print
     //! a note and pass, since the default entry points still use `syntax.rs` (first stage).
@@ -2685,7 +2914,7 @@ mod adr0063 {
             .map(PathBuf::from)
     }
 
-    fn lib_backend() -> Option<ParserBackend> {
+    pub(super) fn lib_backend() -> Option<ParserBackend> {
         static LOADED: OnceLock<Option<ParserBackend>> = OnceLock::new();
         LOADED
             .get_or_init(|| {
@@ -2696,7 +2925,7 @@ mod adr0063 {
             .clone()
     }
 
-    fn cli_backend() -> Option<ParserBackend> {
+    pub(super) fn cli_backend() -> Option<ParserBackend> {
         peg_hs_path().map(|bin| {
             ParserBackend::Cli(PegHsConfig {
                 peg_hs_path: Some(bin),
@@ -2706,20 +2935,12 @@ mod adr0063 {
         })
     }
 
-    fn any_backend() -> Option<ParserBackend> {
+    pub(super) fn any_backend() -> Option<ParserBackend> {
         lib_backend().or_else(cli_backend)
     }
 
     /// The record of the peg-hs path for one source, in the form of the hand-written one.
     pub(super) fn peg_record(
-        backend: &ParserBackend,
-        source: &str,
-    ) -> (Record, Option<PegParseOutput>) {
-        parser_backend::with_parser_stack(|| peg_record_inline(backend, source))
-            .expect("parser thread starts")
-    }
-
-    fn peg_record_inline(
         backend: &ParserBackend,
         source: &str,
     ) -> (Record, Option<PegParseOutput>) {
@@ -2771,129 +2992,6 @@ mod adr0063 {
             return Err(bag);
         }
         crate::fmt::format_source_with_cst("input.emet", &normalized, &out.cst)
-    }
-
-    fn debug_messages(backend: &ParserBackend, source: &str) -> String {
-        parser_backend::with_parser_stack(|| debug_messages_inline(backend, source))
-            .expect("parser thread starts")
-    }
-
-    fn debug_messages_inline(backend: &ParserBackend, source: &str) -> String {
-        let mut bag = DiagnosticBag::new();
-        if let Ok(out) = backend.parse(source) {
-            let _ = super::output_to_module("input.emet", source, &out, &mut bag);
-        }
-        bag.resolve()
-            .iter()
-            .map(|d| format!("msg: {} {}\n", d.code(), d.message()))
-            .collect()
-    }
-
-    fn token_text(n: &CstNode, out: &mut String) {
-        if n.node_type == CstElementType::Token {
-            out.push_str(n.text.as_deref().unwrap_or(""));
-        } else {
-            n.children.iter().for_each(|c| token_text(c, out));
-        }
-    }
-
-    /// Per corpus entry: whether the module, the diagnostics, and the lossless tokens and
-    /// the format agree with the record.
-    struct Outcome {
-        name: String,
-        module: bool,
-        diagnostics: bool,
-        lossless: bool,
-        format: bool,
-    }
-
-    fn outcomes() -> Option<&'static Vec<Outcome>> {
-        static OUTCOMES: OnceLock<Option<Vec<Outcome>>> = OnceLock::new();
-        OUTCOMES
-            .get_or_init(|| {
-                let backend = any_backend()?;
-                let report = std::env::var_os("EMET_ADR0063_REPORT").map(PathBuf::from);
-                if let Some(dir) = &report {
-                    std::fs::create_dir_all(dir).expect("create report dir");
-                }
-                let corpus = record::corpus();
-                let results = corpus
-                    .iter()
-                    .map(|entry| {
-                        let text = std::fs::read_to_string(record::record_path(&entry.source))
-                            .expect("record exists for every corpus entry");
-                        let want = record::parse(&text).expect("record parses");
-                        let (got, out) = peg_record(&backend, &entry.source);
-                        let lossless = out.as_ref().is_some_and(|o| {
-                            let mut s = String::new();
-                            token_text(&o.cst, &mut s);
-                            s == entry.source
-                        });
-                        let outcome = Outcome {
-                            name: entry.name.clone(),
-                            module: got.module == want.module,
-                            diagnostics: got.diagnostics == want.diagnostics,
-                            lossless,
-                            format: got.format == want.format,
-                        };
-                        if let Some(dir) = &report
-                            && !(outcome.module && outcome.diagnostics && outcome.format && lossless)
-                        {
-                            let name = format!("{:016x}", super::source_hash(&entry.source));
-                            let _ = std::fs::write(
-                                dir.join(format!("{name}.txt")),
-                                format!(
-                                    "name: {}\nmodule={} diagnostics={} lossless={} format={}\n--- want\n{}\n--- got\n{}\n",
-                                    entry.name,
-                                    outcome.module,
-                                    outcome.diagnostics,
-                                    lossless,
-                                    outcome.format,
-                                    record::render(&want),
-                                    record::render(&got),
-                                ) + &debug_messages(&backend, &entry.source),
-                            );
-                        }
-                        outcome
-                    })
-                    .collect();
-                Some(results)
-            })
-            .as_ref()
-    }
-
-    fn check(what: &str, ok: impl Fn(&Outcome) -> bool) {
-        let Some(outcomes) = outcomes() else {
-            eprintln!("adr0063: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); {what} not compared");
-            return;
-        };
-        let bad: Vec<&str> = outcomes
-            .iter()
-            .filter(|o| !ok(o))
-            .map(|o| o.name.as_str())
-            .collect();
-        assert!(
-            bad.is_empty(),
-            "{what}: {} of {} corpus sources differ, e.g. {:?}",
-            bad.len(),
-            outcomes.len(),
-            &bad[..bad.len().min(15)]
-        );
-    }
-
-    #[test]
-    fn adr0063_i1_modules_match_records() {
-        check("modules", |o| o.module);
-    }
-
-    #[test]
-    fn adr0063_i2_diagnostics_match_records() {
-        check("diagnostics", |o| o.diagnostics);
-    }
-
-    #[test]
-    fn adr0063_i9_lossless_tokens_and_format() {
-        check("lossless tokens and format", |o| o.lossless && o.format);
     }
 
     #[test]
@@ -3177,5 +3275,459 @@ mod adr0063 {
                 "status {status}, null {null}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod adr0068 {
+    //! The invariants of Emet ADR 0068. The corpus tests compare the peg-hs path with the
+    //! records of the hand-written parser in `tests/fixtures/adr0063/records`; the nesting
+    //! limit tests compare it with `tests/fixtures/adr0068/nesting.rec`.
+    //!
+    //! The tests that parse need `libpeghs` (`LIBPEGHS`) or `peg-hs` (`PEG_HS`); without
+    //! either they print a note and pass, since the default entry points still use
+    //! `syntax.rs` (first stage of ADR 0063).
+
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    use super::adr0063::{any_backend, peg_record};
+    use super::record::{self, Record};
+    use crate::cbor::{parse_cbor, parse_unbounded_cbor, parse_unbounded_cbor_reader};
+    use crate::diagnostic::DiagnosticBag;
+    use crate::json::JsonValue;
+    use crate::peg_json::{CstElementType, CstNode};
+
+    /// Sources on which the hand-written parser is defective: it drops input without a
+    /// diagnostic. The peg-hs path reports `E01009` on them, and they are not compared
+    /// with their records (I3).
+    const HAND_PARSER_DEFECTS: &[(&str, &str)] = &[(
+        "tests/fixtures/adr0063/sources/6aea4a46fefebfb1.emet",
+        "`broken syntax ((((` only: the hand-written parser drops the declaration \
+         without a diagnostic",
+    )];
+
+    const NESTING_MESSAGE: &str = "syntax nesting depth exceeds maximum of 256";
+
+    fn is_defect(name: &str) -> bool {
+        HAND_PARSER_DEFECTS.iter().any(|(n, _)| *n == name)
+    }
+
+    /// The tokens of a syntax tree concatenated in order, without recursion.
+    fn token_text(root: &CstNode) -> String {
+        let mut out = String::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if n.node_type == CstElementType::Token {
+                out.push_str(n.text.as_deref().unwrap_or(""));
+            } else {
+                stack.extend(n.children.iter().rev());
+            }
+        }
+        out
+    }
+
+    /// The code and start offset of each `diag:` line of a record.
+    fn diags(rendered: &str) -> Vec<(String, usize)> {
+        rendered
+            .lines()
+            .filter_map(|l| {
+                let mut words = l.strip_prefix("diag: ")?.split(' ');
+                let code = words.next()?.to_owned();
+                let range = words.nth(1)?;
+                let start = range.split_once("..")?.0.parse().ok()?;
+                Some((code, start))
+            })
+            .collect()
+    }
+
+    struct Outcome {
+        name: String,
+        want: Record,
+        got: Record,
+        lossless: bool,
+    }
+
+    impl Outcome {
+        fn error_free(&self) -> bool {
+            diags(&self.want.diagnostics).is_empty()
+        }
+
+        fn i1(&self) -> bool {
+            !self.error_free()
+                || is_defect(&self.name)
+                || (self.got.module == self.want.module
+                    && self.got.diagnostics == self.want.diagnostics
+                    && self.got.format == self.want.format)
+        }
+
+        fn i2(&self) -> bool {
+            if self.error_free() {
+                return true;
+            }
+            let want = diags(&self.want.diagnostics);
+            let got = diags(&self.got.diagnostics);
+            let codes =
+                |d: &[(String, usize)]| d.iter().map(|(c, _)| c.clone()).collect::<BTreeSet<_>>();
+            let first = |d: &[(String, usize)]| d.iter().map(|(_, s)| *s).min();
+            !got.is_empty() && codes(&got) == codes(&want) && first(&got) <= first(&want)
+        }
+
+        fn i3(&self) -> bool {
+            !is_defect(&self.name)
+                || diags(&self.got.diagnostics)
+                    .iter()
+                    .any(|(c, _)| c == "E01009")
+        }
+    }
+
+    fn outcomes() -> Option<&'static Vec<Outcome>> {
+        static OUTCOMES: OnceLock<Option<Vec<Outcome>>> = OnceLock::new();
+        OUTCOMES
+            .get_or_init(|| {
+                let backend = any_backend()?;
+                let report = std::env::var_os("EMET_ADR0068_REPORT").map(PathBuf::from);
+                if let Some(dir) = &report {
+                    std::fs::create_dir_all(dir).expect("create report dir");
+                }
+                let results = record::corpus()
+                    .into_iter()
+                    .map(|entry| {
+                        let text = std::fs::read_to_string(record::record_path(&entry.source))
+                            .expect("record exists for every corpus entry");
+                        let want = record::parse(&text).expect("record parses");
+                        let (got, out) = peg_record(&backend, &entry.source);
+                        let lossless = out
+                            .as_ref()
+                            .is_some_and(|o| token_text(&o.cst) == entry.source);
+                        let outcome = Outcome {
+                            name: entry.name,
+                            want,
+                            got,
+                            lossless,
+                        };
+                        if let Some(dir) = &report
+                            && !(outcome.i1() && outcome.i2() && outcome.i3() && lossless)
+                        {
+                            let _ = std::fs::write(
+                                dir.join(format!("{:016x}.txt", super::source_hash(&entry.source))),
+                                format!(
+                                    "name: {}\ni1={} i2={} i3={} i4={}\n--- want\n{}\n--- got\n{}\n",
+                                    outcome.name,
+                                    outcome.i1(),
+                                    outcome.i2(),
+                                    outcome.i3(),
+                                    lossless,
+                                    record::render(&outcome.want),
+                                    record::render(&outcome.got),
+                                ),
+                            );
+                        }
+                        outcome
+                    })
+                    .collect();
+                Some(results)
+            })
+            .as_ref()
+    }
+
+    fn check(what: &str, ok: impl Fn(&Outcome) -> bool) {
+        let Some(outcomes) = outcomes() else {
+            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); {what} not compared");
+            return;
+        };
+        let bad: Vec<&str> = outcomes
+            .iter()
+            .filter(|o| !ok(o))
+            .map(|o| o.name.as_str())
+            .collect();
+        eprintln!(
+            "adr0068: {what}: {} of {} corpus sources pass",
+            outcomes.len() - bad.len(),
+            outcomes.len()
+        );
+        assert!(
+            bad.is_empty(),
+            "{what}: {} of {} corpus sources differ, e.g. {:?}",
+            bad.len(),
+            outcomes.len(),
+            &bad[..bad.len().min(15)]
+        );
+    }
+
+    #[test]
+    fn adr0068_i1_error_free_sources_match_records() {
+        check("error-free sources", Outcome::i1);
+    }
+
+    #[test]
+    fn adr0068_i2_first_diagnostic_not_after_records() {
+        check("sources with errors", Outcome::i2);
+    }
+
+    #[test]
+    fn adr0068_i3_listed_hand_parser_defects_report_e01009() {
+        let corpus = record::corpus();
+        for (name, reason) in HAND_PARSER_DEFECTS {
+            assert!(
+                corpus.iter().any(|e| e.name == *name),
+                "listed defect {name} ({reason}) is in the corpus"
+            );
+        }
+        check("listed hand-written parser defects", |o| {
+            o.i3() && (!is_defect(&o.name) || o.error_free())
+        });
+    }
+
+    #[test]
+    fn adr0068_i4_tokens_concatenate_to_source() {
+        check("lossless tokens", |o| o.lossless);
+    }
+
+    /// The sources of the nesting limit tests: a name and the source with `n` syntax levels.
+    fn nesting_cases() -> Vec<(String, usize, String)> {
+        fn wrap(open: &str, inner: &str, close: &str, n: usize) -> String {
+            format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+        }
+        fn chain(item: &str, sep: &str, n: usize) -> String {
+            vec![item; n + 1].join(sep)
+        }
+        type Gen = fn(usize) -> String;
+        let gens: [(&str, Gen); 9] = [
+            ("paren", |n| format!("x = {}\n", wrap("(", "1", ")", n))),
+            ("list", |n| format!("x = {}\n", wrap("[", "1", "]", n))),
+            ("or-chain", |n| format!("x = {}\n", chain("a", " || ", n))),
+            ("type-paren", |n| {
+                format!("f :: {}\n", wrap("(", "Int", ")", n))
+            }),
+            ("type-arrow", |n| {
+                format!("f :: {}\n", chain("Int", " -> ", n))
+            }),
+            ("pattern-paren", |n| {
+                format!("f {} = 1\n", wrap("(", "x", ")", n))
+            }),
+            ("pattern-cons", |n| {
+                format!("f ({}) = 1\n", chain("a", " : ", n - 1))
+            }),
+            ("kind-paren", |n| {
+                format!("data T (a :: {}) = T\n", wrap("(", "*", ")", n))
+            }),
+            ("kind-arrow", |n| {
+                format!("data T (a :: {}) = T\n", chain("*", " -> ", n))
+            }),
+        ];
+        gens.iter()
+            .flat_map(|(name, g)| [1, 256, 257].map(|n| ((*name).to_owned(), n, g(n))))
+            .collect()
+    }
+
+    /// The nesting limit diagnostics of a bag as `line:column start..end`, or `-`.
+    fn render_nesting(bag: &DiagnosticBag) -> String {
+        let found: Vec<String> = bag
+            .resolve()
+            .iter()
+            .filter(|d| d.message() == NESTING_MESSAGE)
+            .map(|d| {
+                let s = d.span();
+                format!("{}:{} {}..{}", s.line, s.column, s.range.start, s.range.end)
+            })
+            .collect();
+        if found.is_empty() {
+            "-".to_owned()
+        } else {
+            found.join(", ")
+        }
+    }
+
+    fn nesting_record_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/adr0068/nesting.rec")
+    }
+
+    /// Writes the nesting limit diagnostics of the hand-written parser on the sources of
+    /// [`nesting_cases`]. Run once while `syntax.rs` exists:
+    /// `EMET_ADR0068_WRITE_RECORDS=1 cargo test --lib adr0068_write_nesting_records -- --ignored`.
+    #[test]
+    #[ignore = "writes the fixture of Emet ADR 0068; run by hand while syntax.rs exists"]
+    fn adr0068_write_nesting_records() {
+        if std::env::var_os("EMET_ADR0068_WRITE_RECORDS").is_none() {
+            return;
+        }
+        let text: String = nesting_cases()
+            .iter()
+            .map(|(name, n, source)| {
+                let mut bag = DiagnosticBag::new();
+                let _ = crate::syntax::parse_module("input.emet", source, &mut bag);
+                format!("{name} {n}: {}\n", render_nesting(&bag))
+            })
+            .collect();
+        let path = nesting_record_path();
+        std::fs::create_dir_all(path.parent().expect("fixture dir")).expect("create fixture dir");
+        std::fs::write(path, text).expect("write nesting records");
+    }
+
+    #[test]
+    fn adr0068_i5_nesting_limit_counts_syntax_levels() {
+        let records = std::fs::read_to_string(nesting_record_path()).expect("nesting records");
+        let Some(backend) = any_backend() else {
+            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); nesting not compared");
+            return;
+        };
+        let cases = nesting_cases();
+        assert_eq!(records.lines().count(), cases.len(), "one record per case");
+        let bad: Vec<String> = cases
+            .iter()
+            .zip(records.lines())
+            .filter_map(|((name, n, source), want)| {
+                let mut bag = DiagnosticBag::new();
+                match backend.parse(source) {
+                    Ok(out) => {
+                        let _ = super::output_to_module("input.emet", source, &out, &mut bag);
+                    }
+                    Err(errors) => bag.extend_bag(errors),
+                }
+                let got = format!("{name} {n}: {}", render_nesting(&bag));
+                // The premise of I5: 1 and 256 levels pass, 257 levels report once.
+                let premise = if *n == 257 {
+                    want.split(": ")
+                        .nth(1)
+                        .is_some_and(|d| d != "-" && !d.contains(','))
+                } else {
+                    want.ends_with(": -")
+                };
+                (got != want || !premise).then(|| format!("want `{want}`, got `{got}`"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn adr0068_i6_traversal_fits_small_stack() {
+        let Some(backend) = any_backend() else {
+            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); stack not checked");
+            return;
+        };
+        let cases: Vec<(String, usize, String)> = nesting_cases()
+            .into_iter()
+            .filter(|(_, n, _)| *n >= 256)
+            .collect();
+        std::thread::Builder::new()
+            .name("adr0068-i6".to_owned())
+            .stack_size(2 << 20)
+            .spawn(move || {
+                for (name, n, source) in &cases {
+                    let out = backend
+                        .parse(source)
+                        .unwrap_or_else(|e| panic!("{name} {n}: decode failed: {:?}", e.resolve()));
+                    let mut bag = DiagnosticBag::new();
+                    let module = super::output_to_module("input.emet", source, &out, &mut bag);
+                    assert_eq!(
+                        module.is_some(),
+                        *n == 256,
+                        "{name} {n}: {:?}",
+                        bag.resolve()
+                    );
+                    let _ = crate::fmt::format_source_with_cst("input.emet", source, &out.cst);
+                    drop(module);
+                    drop(out);
+                }
+            })
+            .expect("spawn the 2 MiB thread")
+            .join()
+            .expect("decoding, conversion and formatting fit in 2 MiB");
+    }
+
+    /// A CBOR item nested `depth` levels deep (the outermost item is level 1), alternating
+    /// maps and arrays, with scalars of every accepted form at the bottom.
+    fn nested_cbor(depth: usize) -> Vec<u8> {
+        let leaf = JsonValue::Array(vec![
+            JsonValue::Number("0".to_owned()),
+            JsonValue::Number("18446744073709551615".to_owned()),
+            JsonValue::Number("-9223372036854775808".to_owned()),
+            JsonValue::String("text \u{3042}".to_owned()),
+            JsonValue::Bool(true),
+            JsonValue::Bool(false),
+            JsonValue::Null,
+        ]);
+        let value = (1..depth).fold(leaf, |inner, level| {
+            if level % 2 == 0 {
+                JsonValue::Array(vec![JsonValue::Null, inner])
+            } else {
+                JsonValue::Object(vec![
+                    ("k".to_owned(), inner),
+                    ("n".to_owned(), JsonValue::Number(level.to_string())),
+                    ("e".to_owned(), JsonValue::Object(vec![])),
+                ])
+            }
+        });
+        let bytes = crate::cbor::encode_cbor_with_depth(&value, usize::MAX).expect("encode");
+        crate::cbor::drop_json_iteratively(value);
+        bytes
+    }
+
+    #[test]
+    fn adr0068_i7_decoders_agree_within_depth_256() {
+        let mut deep = nested_cbor(256);
+        let mut too_deep = vec![0x81];
+        too_deep.append(&mut deep.clone());
+        assert!(
+            parse_cbor(&deep).is_ok() && parse_cbor(&too_deep).is_err(),
+            "depth 256"
+        );
+        let mut inputs: Vec<Vec<u8>> = vec![vec![0x00], vec![0x80], nested_cbor(1)];
+        inputs.push(std::mem::take(&mut deep));
+        // Rejected forms: the same `CborError` from both decoders.
+        inputs.extend(
+            [
+                &[0x18, 0x01][..],
+                &[0x9f, 0xff],
+                &[0xf9, 0x00, 0x00],
+                &[0x40],
+                &[0xc0, 0x00],
+                &[0xa1, 0x01, 0x02],
+                &[0x62, 0xff, 0xfe],
+                &[0x82, 0x01],
+                &[0x01, 0x02],
+                &[0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                &[0xf7],
+                &[0x9a, 0xff, 0xff, 0xff, 0xff],
+                &[0xa1, 0x61, 0x61],
+                &[],
+            ]
+            .map(<[u8]>::to_vec),
+        );
+        for bytes in &inputs {
+            let bounded = parse_cbor(bytes);
+            assert_eq!(parse_unbounded_cbor(bytes), bounded, "{bytes:02x?}");
+            let mut reader = std::io::BufReader::with_capacity(1, &bytes[..]);
+            let streamed = parse_unbounded_cbor_reader(&mut reader);
+            let mut reader = std::io::BufReader::with_capacity(1, &bytes[..]);
+            assert_eq!(
+                streamed,
+                crate::cbor::parse_cbor_reader(&mut reader),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adr0068_i8_cbor_decoder_depth_unchanged() {
+        let mut depth_257 = vec![0x81; 257];
+        depth_257.push(0x00);
+        let err = parse_cbor(&depth_257).expect_err("src/cbor.rs rejects depth 257");
+        assert!(
+            err.message.contains("nesting depth exceeds maximum of 256"),
+            "{err}"
+        );
+        assert!(parse_unbounded_cbor(&depth_257).is_ok());
+        let mut deep = vec![0x81; 100_000];
+        deep.push(0x00);
+        let value = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse_unbounded_cbor(&deep).map(crate::cbor::drop_json_iteratively))
+            .expect("spawn")
+            .join()
+            .expect("no overflow");
+        assert_eq!(value, Ok(()));
     }
 }
