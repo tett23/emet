@@ -105,3 +105,10 @@ path = "fuzz_targets/cst_fmt.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "module_root"
+path = "fuzz_targets/module_root.rs"
+test = false
+doc = false
+bench = false

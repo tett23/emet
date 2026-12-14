@@ -469,6 +469,37 @@ pub fn fuzz_cst_format(bytes: &[u8]) -> Option<String> {
     Some(formatted)
 }
 
+/// The body of the `module_root` fuzz target: the root of the syntax tree of any source
+/// is `Module` (Emet ADR 0074 I2).
+///
+/// Validates `bytes` with [`crate::syntax::validate_source_bytes`] and parses the source
+/// with the default libpeghs and the embedded grammar. Returns `None` without parsing when
+/// the bytes are not a valid source or no libpeghs is loaded, and `Some(())` after the
+/// check.
+///
+/// # Panics
+///
+/// Panics when the root of the syntax tree is not a `Module` rule.
+pub fn fuzz_module_root(bytes: &[u8]) -> Option<()> {
+    use crate::parser_backend::{Discovery, ParserBackend, select_backend};
+    let source =
+        crate::syntax::validate_source_bytes("fuzz.emet", bytes, &mut DiagnosticBag::new())?;
+    let discovery = Discovery {
+        libpeghs: None,
+        peg_hs: Some(None),
+    };
+    let ParserBackend::LibPegHs(grammar) = select_backend(&discovery).ok()? else {
+        return None;
+    };
+    let out = grammar.parse_cbor_bytes(source.as_bytes()).ok()?;
+    assert!(
+        out.cst.node_type == CstElementType::Rule && out.cst.kind == "Module",
+        "the root of the syntax tree is `{}`, not `Module`",
+        out.cst.kind
+    );
+    Some(())
+}
+
 /// Diagnostics of the trivia tokens the hand-written lexer reported and dropped, in the
 /// order of the source.
 fn lexical_diagnostics(cx: &mut Cx<'_>, root: &CstNode) -> R<()> {
