@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tett23/dotfiles
-          ref: DOTFILES_REF_PLACEHOLDER
+          ref: 2bc52d88df74860db527b4cfb72a0356d15704e6
           path: .ci-tools
           persist-credentials: false
       - name: Report the failed fuzz jobs
