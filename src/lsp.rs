@@ -24,6 +24,7 @@ use crate::profiler::{
     LspProfile, ProfileMode, ProfileTimer, TypeCheckProfile, measure_opt_us, parse_profile_flag,
     write_profile_stderr,
 };
+use crate::reparse::{ElementTable, full_parse, reparse};
 use crate::scope::{
     BinderId, BinderKind, ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey,
     TopLevelKind, resolve_module_scope,
@@ -281,112 +282,123 @@ pub struct ParsedPrefix {
     pub syntax_errors: DiagnosticBag,
 }
 
-/// Recovers the longest valid declaration prefix before a syntax error
-/// by re-splitting at top-level non-indented declaration boundaries.
+/// Recovers the declarations before the first syntax error of a whole parse of `source`.
 #[must_use]
 pub fn recover_parsed_prefix(uri: &str, source: &str) -> ParsedPrefix {
-    let mut full_bag = DiagnosticBag::new();
-    if let Some(module) = parse_module(uri, source, &mut full_bag)
-        && !full_bag.has_errors(false)
-    {
-        return ParsedPrefix {
-            prefix_source: source.to_owned(),
-            module,
-            syntax_errors: full_bag,
-        };
-    }
+    parse_document(uri, source, None).0
+}
 
-    let boundaries: Vec<usize> = top_level_decl_boundaries(source)
-        .into_iter()
-        .filter(|&end_byte| end_byte > 0 && end_byte < source.len())
-        .collect();
-    let mut lo = 0usize;
-    let mut hi = boundaries.len();
-    let mut best: Option<(String, Module)> = None;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = &source[..boundaries[mid]];
-        let mut try_bag = DiagnosticBag::new();
-        if let Some(module) = parse_module(uri, candidate, &mut try_bag)
-            && !try_bag.has_errors(false)
-        {
-            best = Some((candidate.to_owned(), module));
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if let Some((prefix_source, module)) = best {
-        return ParsedPrefix {
-            prefix_source,
-            module,
-            syntax_errors: full_bag,
-        };
-    }
+/// The environment variable that makes the language server compare each reused parse
+/// with a parse of the whole document (Emet ADR 0072).
+pub const REPARSE_CHECK_ENV: &str = "EMET_LSP_REPARSE_CHECK";
 
+fn empty_prefix(syntax_errors: DiagnosticBag) -> ParsedPrefix {
     ParsedPrefix {
         prefix_source: String::new(),
         module: Module::default(),
-        syntax_errors: full_bag,
+        syntax_errors,
     }
 }
 
-fn top_level_decl_boundaries(source: &str) -> Vec<usize> {
-    let mut boundaries = Vec::new();
-    let mut offset = 0usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let starts_col0 = trimmed
-            .bytes()
-            .next()
-            .is_some_and(|b| b != b' ' && b != b'\t');
-        let is_comment = trimmed.starts_with("--");
-        if offset > 0 && starts_col0 && !is_comment && paren == 0 && bracket == 0 && brace == 0 {
-            boundaries.push(offset);
-        }
-
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q || b == b'\n' || b == b'\r' {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-                break;
-            }
-            if b == b'"' || b == b'\'' {
-                quote = Some(b);
-                i += 1;
-                continue;
-            }
-            match b {
-                b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
-                b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
-                b'{' => brace += 1,
-                b'}' => brace = brace.saturating_sub(1),
-                _ => {}
-            }
-            i += 1;
-        }
-        offset += line.len();
+/// Parses `source` for the language server, reusing the parse of the previous version
+/// when there is one (Emet ADR 0072), and recovers the declarations before the first
+/// syntax error. Returns the table to keep for the next version.
+fn parse_document(
+    uri: &str,
+    source: &str,
+    previous: Option<ElementTable>,
+) -> (ParsedPrefix, Option<ElementTable>) {
+    if source.starts_with('\u{FEFF}') || source.contains('\r') {
+        let mut bag = DiagnosticBag::new();
+        let _ = crate::syntax::validate_source_bytes(uri, source.as_bytes(), &mut bag);
+        return (empty_prefix(bag), None);
     }
-    boundaries
+    let backend =
+        match crate::parser_backend::select_backend(&crate::parser_backend::Discovery::default()) {
+            Ok(backend) => backend,
+            Err(bag) => return (empty_prefix(bag), None),
+        };
+    let parse = |text: &str| backend.parse(text);
+    let parsed = match previous {
+        Some(prev) => reparse(prev, source, &parse).map(|r| (r.table, true)),
+        None => full_parse(source, &parse).map(|table| (table, false)),
+    };
+    let mut table = match parsed {
+        Ok((table, false)) => table,
+        Ok((table, true)) => check_reparse(uri, table, &parse),
+        Err(bag) => return (empty_prefix(bag), None),
+    };
+    (parsed_prefix(uri, &mut table), Some(table))
+}
+
+/// With `EMET_LSP_REPARSE_CHECK=1`, compares a reused parse with a parse of the whole
+/// document, writes both summaries to the standard error when they differ, and keeps the
+/// whole parse (Emet ADR 0072).
+fn check_reparse(
+    uri: &str,
+    table: ElementTable,
+    parse: &crate::reparse::Parse<'_>,
+) -> ElementTable {
+    if std::env::var_os(REPARSE_CHECK_ENV).is_none_or(|v| v != "1") {
+        return table;
+    }
+    match full_parse(table.text(), parse) {
+        Ok(full) if !full.same_parse(&table) => {
+            eprintln!(
+                "{REPARSE_CHECK_ENV}: the reused parse of {uri} differs from a whole parse\n\
+                 --- reused ---\n{}--- whole ---\n{}",
+                table.summary(),
+                full.summary()
+            );
+            full
+        }
+        _ => table,
+    }
+}
+
+/// The diagnostics of the whole tree of `table` and the module to type-check: the whole
+/// module, or, when the document has errors, the module of the elements before the
+/// element of the first error, built without parsing (Emet ADR 0072).
+pub fn parsed_prefix(uri: &str, table: &mut ElementTable) -> ParsedPrefix {
+    let errors = table.errors();
+    let mut bag = DiagnosticBag::new();
+    let module = crate::cst::cst_to_module(uri, table.text(), table.cst(), &errors, &mut bag);
+    crate::cst::remember_tokens(table.text(), table.cst());
+    let resolved = bag.resolve();
+    let first_error = resolved
+        .iter()
+        .filter(|d| d.severity() == Severity::Error)
+        .map(|d| d.span().range.start)
+        .chain(errors.iter().map(|e| e.range.start.offset))
+        .min();
+    match (module, first_error) {
+        (Some(module), None) => ParsedPrefix {
+            prefix_source: table.text().to_owned(),
+            module,
+            syntax_errors: bag,
+        },
+        (_, first_error) => first_error
+            .and_then(|offset| table.element_at(offset))
+            .and_then(|index| {
+                table.with_prefix(index, |prefix, root| {
+                    let mut prefix_bag = DiagnosticBag::new();
+                    crate::cst::cst_to_module(uri, prefix, root, &[], &mut prefix_bag)
+                        .filter(|_| !prefix_bag.has_errors(false))
+                        .map(|module| {
+                            crate::cst::remember_tokens(prefix, root);
+                            (prefix.to_owned(), module)
+                        })
+                })
+            })
+            .map_or_else(
+                || empty_prefix(bag.clone()),
+                |(prefix_source, module)| ParsedPrefix {
+                    prefix_source,
+                    module,
+                    syntax_errors: bag.clone(),
+                },
+            ),
+    }
 }
 
 // ============================================================================
@@ -401,6 +413,8 @@ struct DocumentState {
     line_index: Utf16LineIndex,
     tokens: OnceCell<Vec<LosslessToken>>,
     prefix: ParsedPrefix,
+    /// The parse of this version by top-level element, reused for the next (Emet ADR 0072).
+    elements: Option<ElementTable>,
     scope: ScopeIndex,
     diagnostics: Vec<Diagnostic>,
     manifest_root: Option<PathBuf>,
@@ -551,7 +565,7 @@ impl LspServer {
             }
             let uri = format!("{}{}", self.uri_scheme, rel_path);
             let line_index = Utf16LineIndex::new(text);
-            let prefix = recover_parsed_prefix(&uri, text);
+            let (prefix, elements) = parse_document(&uri, text, None);
             let manifest_root = self.resolve_manifest_root_cached(&uri);
             let empty_scope = ScopeIndex::empty(ModuleId::root(PackageOrigin::Current));
             self.docs.insert(
@@ -563,6 +577,7 @@ impl LspServer {
                     line_index,
                     tokens: OnceCell::new(),
                     prefix,
+                    elements,
                     scope: empty_scope,
                     diagnostics: Vec::new(),
                     manifest_root: manifest_root.clone(),
@@ -959,9 +974,11 @@ impl LspServer {
         let line_index = measure_opt_us(self.enable_profiling.then_some(&mut utf16_us), || {
             Utf16LineIndex::new(text)
         });
-        let prefix = measure_opt_us(self.enable_profiling.then_some(&mut prefix_us), || {
-            recover_parsed_prefix(uri, text)
-        });
+        let previous = self.docs.get_mut(uri).and_then(|d| d.elements.take());
+        let (prefix, elements) =
+            measure_opt_us(self.enable_profiling.then_some(&mut prefix_us), || {
+                parse_document(uri, text, previous)
+            });
         if let Some(prof) = self.profile.as_mut() {
             prof.utf16_index_us = prof.utf16_index_us.saturating_add(utf16_us);
             prof.recover_prefix_us = prof.recover_prefix_us.saturating_add(prefix_us);
@@ -983,6 +1000,7 @@ impl LspServer {
                 line_index,
                 tokens: OnceCell::new(),
                 prefix,
+                elements,
                 scope: empty_scope,
                 diagnostics: Vec::new(),
                 manifest_root: manifest_root.clone(),
