@@ -1,6 +1,6 @@
 # ADR 0036: Golem 連携向け `List` および `String` 標準ライブラリ関数 11 種の完備
 
-Status: accepted
+Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"}]
 
 ## 文脈
 
