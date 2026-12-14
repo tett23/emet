@@ -265,7 +265,8 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
   一方で `mCore` から `mSSA` への VM 経路（`compile_and_run_compiled`）は差動検証と `Rat` 評価用に維持し、`LetRec` などの VM 未対応要素は構造化エラーで明示的に失敗させ、`65` ワード以上（`2^4096` 以上）の整数（`E09001`）、`Rat` リテラル（`E09002`）、未解決レコードフィールド（`E09003`）、不正ヘッダおよび旧 JSON（`E09004`）、途中切れ EOF と余剰バイト（`E09005`）、範囲外文字列索引と未知または v1 不正タグ（`E09006`）、ネスト深度 `4096` 超過（`E09007`）、ならびにモジュール構造不整合や空名・重複 `LetRec` 束縛（`E09008`）は専用診断コードで拒否する。
 - **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、ロスレス CST フォーマッタの連続空行圧縮と 2 スペース字下げと効果行整列の停止性および冪等性モデル（`formal/Fmt.lean`、[ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md)）、LSP の UTF-8 と UTF-16 位置変換の境界と単調性と往復対応モデル（`formal/LspUtf16.lean`、[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md)）、バイナリ `mcore-ir v1/v2` の ZigZag 往復単射と有界 unsigned LEB128 往復と `HandlerKind` 分類の網羅性および一意性と v2 ヘッダフラグ境界（マスク `31`、`0x001F`）および `ValType`/`PrimOp` タグ境界と 64 ワード上限定理と拡張式（タグ `0..=29`、`LetRec` 含む）深さ `4096` 上限停止性モデル（`formal/McoreIr.lean`、[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）、RFC 8949 最短ヘッダ符号化の往復一意性と深度上限 `256` 停止性モデル（`formal/Cbor.lean`、[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、インメモリ ELF64 vDSO 境界と検査付き時刻演算モデル（`formal/VdsoAndSyscall.lean`、[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）、DNS 圧縮名前復号の停止性および上限モデル（`formal/DnsName.lean`、[ADR 0011](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、TLS 1.2/1.3 ハンドシェイクおよび X.509 検証の安全性と停止性モデル（`formal/TlsHandshake.tla`、`formal/X509Verify.lean`、[ADR 0013](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)）、および並列テストスケジューラとタイムアウトおよび状態機械出力照合の安全性仕様（`formal/TestScheduler.tla`、`formal/TestTimeoutAndModel.tla`、[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）、`rust-toolchain.toml`（`1.100.0`、`rustfmt` および `clippy` 固定）、および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg`、`formal/TestTimeoutAndModel.cfg`、`formal/TlsHandshake.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
-夜間スケジュール実行が失敗した場合は、`formal-verification-failure` ラベルを持つ未解決 Issue の有無を確認し、既存 Issue があればコメントを追記し、無ければ新規 Issue を起票する。
+`formal.yml` 自身は Issue を書かず、`issues: write` の権限を持たない。
+夜間スケジュール実行と手動実行で失敗したジョブは、報告のワークフローが、題 `定期の CI の失敗: formal.yml/<ジョブの名前>` の `ci-failure` の Issue にする（「性能予算と CI 運用」の節、[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
 
 [ADR 0048](adr/0048-check-inductive-contracts.md) の帰納的契約検査は、型検査済みの純粋関数を自然数上の数学的モデルに写す試作である。
 対象の関数は、零と単項の後者だけで構成する再帰データ型を引数と戻り値に持つ。
@@ -468,6 +469,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   全 14 ターゲットを個別の runner でビルドし、ビルドと実行を別々に計測する。
   各 runner は、ビルドの前に peg-hs をキャッシュから用意し、`syntax_fmt` と `cst_fmt` が解析と整形を通るようにする（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
   各ターゲットはコーパスをキャッシュで引き継ぎ、`--seeds` 付きで 600 秒ずつ実行し、生成されたクラッシュ成果物は失敗時にターゲット別に保存する。
+  このワークフローは Issue を書かない。失敗したジョブは、報告のワークフローが、題 `定期の fuzz の失敗: <ジョブの名前>` の `ci-failure` の Issue にする（「性能予算と CI 運用」の節、[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)）。
   プルリクエストと `main` への push では、通常 CI の Rust 検査と回帰テストを実行する（[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md)）。
 
 ## 性能予算と CI 運用
@@ -517,6 +519,20 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   PR CI の結合テストは LSP の応答時間を上限と比べない。
   予算の超過を `budget-violation` Issue にするのは Budget CI だけで、[CI ワークフロー](../.github/workflows/ci.yml) は `issues: write` の権限を持たない（[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
+- **定期のワークフローの失敗の報告**：[報告のワークフロー](../.github/workflows/ci-failure.yml) は、定期のワークフローの失敗したジョブを、ラベル `ci-failure` の Issue にする（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
+  このワークフローは、`on.workflow_run` で、`on.schedule` を持つすべてのワークフロー（`Scheduled fuzzing` と `Formal`）の完了を受ける。
+  動くのは、見張るワークフローの実行が `main` の上の `schedule` か `workflow_dispatch` の実行で、結論が `cancelled` でないときだけである。プルリクエストの `Formal` の実行は報告しない。
+  ジョブの権限は `actions: read`、`contents: read`、`issues: write` だけで、打ち切りは 5 分である。
+  ジョブは、dotfiles を 40 桁のコミットに固定して `.ci-tools` にチェックアウトし、`Scheduled fuzzing` の実行では `bin/report-ci-failure --run <実行の番号> fuzz` を、`Formal` の実行では `bin/report-ci-failure --run <実行の番号> scheduled` を動かす。
+  このスクリプトは、実行の中で結論が `success`、`skipped`、`neutral` のどれでもないジョブごとに、Issue を作るか、同じ題の開いた Issue のうち番号の最も小さいものにコメントを足す。Issue は閉じない。
+  Emet のリポジトリはチェックアウトせず、ビルド、テスト、`cargo` は動かさない。
+  見張られるワークフローは書き込みの権限を持たず、このワークフローのほかに `issues: write` を持つジョブは Budget CI の `report` だけである。
+  Budget CI も、同じコミットの dotfiles を使う。
+  `scripts/ci/test-ci-failure-workflow.sh` が、通常 CI の `rust-lint` のジョブで、これらの性質を確かめる。
+- **CI で確かめる受けいれ条件の扱い**：CI で確かめる受けいれ条件は、結果を待たずに ADR を採択し、満たさないことを Issue で追う（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
+  数の条件は予算の一覧の行にし、Budget CI の `bin/budget-check` が `budget-violation` の Issue で追う。[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) の A3（クリティカルパスの第 95 百分位が 300 s 以下）は、予算の一覧の「プルリクエスト CI 所要時間」の行が追う。
+  定期のワークフローのジョブの成否で決まる条件は、上の `ci-failure` の Issue で追う。
+  CI の構成を何組か並べて比べる条件（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md) の A2 と A3、[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) の A1〜A6、[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の A3）は、まだこの仕組みにつないでおらず、その ADR は結果を待つ。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
 
