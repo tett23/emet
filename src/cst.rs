@@ -3222,6 +3222,49 @@ mod adr0063 {
         );
     }
 
+    /// ADR 0026 I3 on the parse path of ADR 0063: a libpeghs that is set explicitly and
+    /// fails to load reports `E01014` instead of falling back to the external CLI. Only a
+    /// libpeghs that is not set and not found falls back.
+    #[test]
+    fn adr0026_i3_explicit_libpeghs_failure_does_not_fall_back_to_cli() {
+        let _guard = GLOBAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        parser_backend::clear_parser_callback();
+        // Any existing file stands for the CLI: it is only selected, never run.
+        let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let missing = std::env::temp_dir().join("adr0026-i3-no-such-libpeghs.so");
+        let explicit = Discovery {
+            libpeghs: Some(Some(missing)),
+            peg_hs: Some(Some(cli.clone())),
+        };
+        let err = parser_backend::select_backend(&explicit)
+            .expect_err("an explicit libpeghs that fails does not fall back");
+        assert!(
+            err.resolve()
+                .iter()
+                .any(|d| d.code().to_string() == "E01014"),
+            "{:?}",
+            err.resolve()
+        );
+        let unset = Discovery {
+            libpeghs: Some(None),
+            peg_hs: Some(Some(cli)),
+        };
+        assert!(matches!(
+            parser_backend::select_backend(&unset),
+            Ok(ParserBackend::Cli(_))
+        ));
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(parser_backend::libpeghs_env_is_explicit(
+            os("/x/libpeghs.so"),
+            None
+        ));
+        assert!(parser_backend::libpeghs_env_is_explicit(None, os("/x")));
+        assert!(!parser_backend::libpeghs_env_is_explicit(os(""), os("")));
+        assert!(!parser_backend::libpeghs_env_is_explicit(None, None));
+    }
+
     fn pos(offset: usize) -> PegPos {
         PegPos {
             offset,

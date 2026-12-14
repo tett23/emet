@@ -60,7 +60,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 解析の手段はプロセスに一つの設定であり、解析の呼び出しごとに、次の順で最初に使えるものを選ぶ。
 
 1. ホストが C ABI の `emet_set_parser_callback` で登録した解析のコールバック。コールバックは UTF-8 のソースを受け取り、`emet_grammar_source` が返す文法で解析した `{ cst, ast, errors }` の CBOR を返す。`emet_clear_parser_callback` で登録を外す。
-2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定し、失敗したときは `LIBPEGHS` を明示していても次の手段へ進む。`musl` と `wasm32` では使えない。
+2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定する。`LIBPEGHS` か `PEGHS_LIB_DIR` で明示した libpeghs の読み込みに失敗したときは、外部 CLI へ進まずに `E01014` を返す（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) I3）。どちらも設定せず libpeghs が見つからないときだけ、次の手段へ進む。`musl` と `wasm32` では libpeghs を使えないので、二つの環境変数を読まずに次の手段へ進む。
 3. 外部の `peg-hs parse --interpret --format cbor`。実行ファイルは環境変数 `PEG_HS`、次いで `PATH` から探す。埋め込んだ文法は、一時ディレクトリの `emet-grammar/Emet-<ハッシュ>.hpeg` に、一時名で書いてから `rename` で置く。同じ文法を使う並行のプロセスは、このファイルを共有する。
 
 使える手段が無いときは、解析は `E01014` の診断を返し、パニックしない。

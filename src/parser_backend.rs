@@ -158,23 +158,60 @@ pub fn load_libpeghs(path: Option<&Path>) -> Result<LoadedPegGrammar, Diagnostic
     lib.load_grammar(GRAMMAR_SOURCE, None, &BTreeMap::new())
 }
 
+/// Whether `LIBPEGHS` or `PEGHS_LIB_DIR` names a libpeghs explicitly (Emet ADR 0026 I3).
+#[must_use]
+pub fn libpeghs_env_is_explicit(
+    libpeghs: Option<std::ffi::OsString>,
+    lib_dir: Option<std::ffi::OsString>,
+) -> bool {
+    [libpeghs, lib_dir]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_empty())
+}
+
 /// The embedded grammar loaded into the default `libpeghs`, once per process.
-fn default_libpeghs() -> Option<Arc<LoadedPegGrammar>> {
-    static LOADED: OnceLock<Option<Arc<LoadedPegGrammar>>> = OnceLock::new();
+///
+/// `Ok(None)` when no libpeghs is set and none is found, so that the CLI is tried next.
+/// A libpeghs set by `LIBPEGHS` or `PEGHS_LIB_DIR` that fails to load is an error and
+/// does not fall back (Emet ADR 0026 I3). The static musl and wasm32 builds cannot use
+/// libpeghs, so there the variables are not read and the CLI is tried next.
+fn default_libpeghs() -> Result<Option<Arc<LoadedPegGrammar>>, DiagnosticBag> {
+    static LOADED: OnceLock<Result<Option<Arc<LoadedPegGrammar>>, DiagnosticBag>> = OnceLock::new();
     LOADED
-        .get_or_init(|| load_libpeghs(None).ok().map(Arc::new))
+        .get_or_init(|| match load_libpeghs(None) {
+            Ok(grammar) => Ok(Some(Arc::new(grammar))),
+            Err(errors) if libpeghs_available() && explicit_libpeghs_env() => Err(errors),
+            Err(_) => Ok(None),
+        })
         .clone()
 }
 
+const fn libpeghs_available() -> bool {
+    cfg!(all(
+        unix,
+        not(target_env = "musl"),
+        not(target_arch = "wasm32")
+    ))
+}
+
+fn explicit_libpeghs_env() -> bool {
+    libpeghs_env_is_explicit(
+        std::env::var_os("LIBPEGHS"),
+        std::env::var_os("PEGHS_LIB_DIR"),
+    )
+}
+
 /// Chooses the backend for this process: callback, then `libpeghs`, then the CLI.
+/// A libpeghs that is set explicitly and fails to load is reported with `E01014`.
 pub fn select_backend(discovery: &Discovery) -> Result<ParserBackend, DiagnosticBag> {
     if let Some(host) = registered_callback() {
         return Ok(ParserBackend::Callback(host));
     }
     let lib = match &discovery.libpeghs {
-        None => default_libpeghs(),
+        None => default_libpeghs()?,
         Some(None) => None,
-        Some(Some(path)) => load_libpeghs(Some(path)).ok().map(Arc::new),
+        Some(Some(path)) => Some(Arc::new(load_libpeghs(Some(path))?)),
     };
     if let Some(grammar) = lib {
         return Ok(ParserBackend::LibPegHs(grammar));
