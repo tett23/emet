@@ -687,7 +687,7 @@ fn adr0065_i9_musl_library_reuse() {
 }
 
 #[test]
-fn adr0066_i1_i2_musl_cache_key_and_paths() {
+fn adr0070_i2_i3_musl_rust_cache_unchanged() {
     let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
     let musl = workflow_job(&ci_yml, "rust-musl");
     let steps = workflow_steps(&musl);
@@ -708,7 +708,51 @@ fn adr0066_i1_i2_musl_cache_key_and_paths() {
     let paths = "path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key:";
     assert!(restore.contains(paths));
     assert!(save.contains(paths));
-    assert!(!musl.contains("actions/cache@"));
+    // Emet ADR 0070 I3: the peg-hs cache step may use `actions/cache@`, but no
+    // `actions/cache@` step caches the Rust paths.
+    let rust_paths = [
+        "~/.cargo/registry",
+        "~/.cargo/git",
+        "\n            target\n",
+    ];
+    assert!(
+        steps
+            .iter()
+            .filter(|step| step.contains("actions/cache@"))
+            .all(|step| rust_paths.iter().all(|path| !step.contains(path))),
+        "{musl}"
+    );
+}
+
+#[test]
+fn adr0070_i1_musl_job_sets_up_peg_hs() {
+    let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let musl = workflow_job(&ci_yml, "rust-musl");
+    let steps = workflow_steps(&musl);
+    let cache = steps
+        .iter()
+        .position(|step| step.contains("actions/cache@") && step.contains("~/.cache/emet-peg-hs"))
+        .expect("peg-hs cache step");
+    assert!(steps[cache].contains(
+        "key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}"
+    ));
+    let setup = steps
+        .iter()
+        .position(|step| {
+            step.contains(
+                "run: sh scripts/ci/peg-hs-env.sh cli \"$HOME/.cache/emet-peg-hs\" >> \"$GITHUB_ENV\"",
+            )
+        })
+        .expect("peg-hs setup step");
+    assert!(cache < setup);
+    let tests: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.contains("cargo test"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(tests.len(), 2);
+    assert!(tests.iter().all(|t| setup < *t), "{musl}");
 }
 
 #[test]
