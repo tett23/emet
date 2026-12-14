@@ -175,6 +175,16 @@ impl Cx<'_> {
     }
 }
 
+/// What one conversion of a syntax tree gives.
+enum Converted {
+    /// The module of a tree without syntax errors.
+    Whole(Module),
+    /// The declarations without a syntax error of a tree with syntax errors.
+    Recovered(Vec<Spanned<Decl>>),
+    /// Nothing: the tree is not converted, and the diagnostics say why.
+    Nothing,
+}
+
 /// Converts the syntax tree and syntax errors of one parse into a [`Module`] and diagnostics.
 ///
 /// Returns the module as `parse_module_recover` does: `None` only when the tree cannot be
@@ -186,6 +196,40 @@ pub fn cst_to_module(
     errors: &[PegSyntaxError],
     bag: &mut DiagnosticBag,
 ) -> Option<Module> {
+    match convert_tree(file, source, cst, errors, bag) {
+        Converted::Whole(module) => Some(module),
+        Converted::Recovered(_) | Converted::Nothing => None,
+    }
+}
+
+/// Converts the declarations without a syntax error of one parse into a [`Module`]
+/// (Emet ADR 0075).
+///
+/// Pushes the diagnostics that [`cst_to_module`] pushes. For a tree without syntax errors
+/// it returns the module of [`cst_to_module`]; for a tree with syntax errors, the
+/// `TopDecl`s that contain no error node, in order; and an empty module when the root of
+/// the tree is an error node or the tree cannot be converted.
+pub fn cst_to_recovered_module(
+    file: &str,
+    source: &str,
+    cst: &CstNode,
+    errors: &[PegSyntaxError],
+    bag: &mut DiagnosticBag,
+) -> Module {
+    match convert_tree(file, source, cst, errors, bag) {
+        Converted::Whole(module) => module,
+        Converted::Recovered(decls) => Module { decls },
+        Converted::Nothing => Module::default(),
+    }
+}
+
+fn convert_tree(
+    file: &str,
+    source: &str,
+    cst: &CstNode,
+    errors: &[PegSyntaxError],
+    bag: &mut DiagnosticBag,
+) -> Converted {
     let mut cx = Cx {
         file,
         source,
@@ -195,10 +239,8 @@ pub fn cst_to_module(
     if cst.node_type == CstElementType::Error && !errors.is_empty() {
         // An error that nothing recovered from covers the whole input; the syntax
         // errors carry the diagnostics.
-        return lexical_diagnostics(&mut cx, cst)
-            .and_then(|()| syntax_errors(&mut cx, errors))
-            .ok()
-            .and(None);
+        let _ = lexical_diagnostics(&mut cx, cst).and_then(|()| syntax_errors(&mut cx, errors));
+        return Converted::Nothing;
     }
     let result = lexical_diagnostics(&mut cx, cst)
         .and_then(|()| syntax_errors(&mut cx, errors))
@@ -208,26 +250,26 @@ pub fn cst_to_module(
                 malformed_silent()
             } else if errors.is_empty() {
                 precompute(&mut cx, cst);
-                convert_module(&mut cx, cst)
+                convert_module(&mut cx, cst).map(Converted::Whole)
             } else {
                 // The declarations around a syntax error still report their own
-                // diagnostics; the module is dropped as `parse_module` drops it.
+                // diagnostics; `cst_to_module` drops them as `parse_module` drops the
+                // module.
                 precompute(&mut cx, cst);
-                recovered_decls(&mut cx, cst);
-                malformed_silent()
+                Ok(Converted::Recovered(recovered_decls(&mut cx, cst)))
             }
         });
     match result {
-        Ok(module) => Some(module),
-        Err(Malformed(msg)) if msg.is_empty() => None,
-        Err(_) if !errors.is_empty() => None,
+        Ok(converted) => converted,
+        Err(Malformed(msg)) if msg.is_empty() => Converted::Nothing,
+        Err(_) if !errors.is_empty() => Converted::Nothing,
         Err(Malformed(msg)) => {
             cx.bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E01014"),
                 Span::new(file, 1, 1, ByteRange::new(0, 0)),
                 format!("malformed peg-hs syntax tree: {msg}"),
             ));
-            None
+            Converted::Nothing
         }
     }
 }
@@ -1036,13 +1078,14 @@ fn convert_module(cx: &mut Cx<'_>, root: &CstNode) -> R<Module> {
     Ok(Module { decls })
 }
 
-/// Converts the declarations that parsed, for their diagnostics, around syntax errors.
-fn recovered_decls(cx: &mut Cx<'_>, root: &CstNode) {
-    for c in els(root) {
-        if kind_is(c, "TopDecl") && !has_error(c) {
-            let _ = top_decl(cx, c);
-        }
-    }
+/// Converts the declarations that contain no error node, around syntax errors. A
+/// declaration that fails to convert is left out; its diagnostics stay in the bag.
+fn recovered_decls(cx: &mut Cx<'_>, root: &CstNode) -> Vec<Spanned<Decl>> {
+    els(root)
+        .into_iter()
+        .filter(|c| kind_is(c, "TopDecl") && !has_error(c))
+        .filter_map(|c| top_decl(cx, c).ok().flatten())
+        .collect()
 }
 
 fn has_error(n: &CstNode) -> bool {
