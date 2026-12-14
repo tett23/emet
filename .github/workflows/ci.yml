@@ -60,6 +60,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - run: cargo test --locked --lib --bins --examples --benches
 
   rust-integration:
@@ -80,6 +86,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - run: sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}
 
   rust-wasi-core:
@@ -114,6 +126,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Install wasm32-wasip1 target
         run: rustup target add wasm32-wasip1
       - env:
@@ -136,6 +154,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Build release emet binary for LSP budget verification
         run: cargo build --release --locked --bin emet
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

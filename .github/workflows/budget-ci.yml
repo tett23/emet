@@ -67,6 +67,12 @@ jobs:
             ${{ runner.os }}-budget-release-
       - name: Build release emet binary
         run: cargo build --release --locked --bin emet
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Summarize CI latency and measure budgets without tokens
         id: measure
         env:
