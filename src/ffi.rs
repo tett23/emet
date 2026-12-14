@@ -15,10 +15,10 @@ use crate::embed::{
     AbiManifest, AnnotationInfo, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, ExportInfo,
     HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback, HostFunctionSpec,
     HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol,
-    IdeHover, IdeLocation, IdePosition, IdeRange, IdeTextEdit, LoadedProgram, MeteringMode,
-    MimoidValType, TrapMode, TypeStruct, code_actions_at, completions_at, definition_at,
-    document_symbols, format_text, hover_at, lint_project, references_at, rename_at,
-    semantic_tokens, type_definition_at,
+    IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeRange, IdeTextEdit, LoadedProgram,
+    MeteringMode, MimoidValType, TrapMode, TypeStruct, code_actions_at, completions_at,
+    definition_at, document_symbols, format_text, hover_at, inlay_hints_at, lint_project,
+    references_at, rename_at, semantic_tokens, type_definition_at,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
@@ -949,19 +949,17 @@ fn dispatch_ide_query(
                 .map_err(|bag| (1, "rename failed".to_owned(), Some(bag)))
         }
         "code_actions" => {
-            let end_line = req
-                .get("end_line")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(line);
-            let end_char = req
-                .get("end_character")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(character);
+            let (end_line, end_char) = range_end(req, line, character);
             let actions = code_actions_at(&files, file, line, character, end_line, end_char);
             Ok(JsonValue::Array(
                 actions.iter().map(code_action_to_json).collect(),
+            ))
+        }
+        "inlay_hints" => {
+            let (end_line, end_char) = range_end(req, line, character);
+            let hints = inlay_hints_at(&files, file, line, character, end_line, end_char);
+            Ok(JsonValue::Array(
+                hints.iter().map(inlay_hint_to_json).collect(),
             ))
         }
         "annotations" => {
@@ -1668,6 +1666,37 @@ fn changes_to_json(changes: &BTreeMap<String, Vec<IdeTextEdit>>) -> JsonValue {
             })
             .collect(),
     )
+}
+
+/// The `end_line` and `end_character` of a range query, defaulting to its start.
+fn range_end(req: &JsonValue, line: usize, character: usize) -> (usize, usize) {
+    let field = |key: &str| {
+        req.get(key)
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+    };
+    (
+        field("end_line").unwrap_or(line),
+        field("end_character").unwrap_or(character),
+    )
+}
+
+fn inlay_hint_to_json(h: &IdeInlayHint) -> JsonValue {
+    let mut entries = vec![
+        (
+            "line".into(),
+            JsonValue::Number(h.position.line.to_string()),
+        ),
+        (
+            "character".into(),
+            JsonValue::Number(h.position.character.to_string()),
+        ),
+        ("label".into(), JsonValue::String(h.label.clone())),
+    ];
+    if let Some(tooltip) = &h.tooltip {
+        entries.push(("tooltip".into(), JsonValue::String(tooltip.clone())));
+    }
+    JsonValue::Object(entries)
 }
 
 fn code_action_to_json(a: &IdeCodeAction) -> JsonValue {

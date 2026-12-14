@@ -13,6 +13,7 @@ pub mod ffi;
 pub mod fmt;
 #[cfg(test)]
 mod inductive;
+mod inlay;
 pub mod json;
 pub mod lint;
 pub mod lsp;
