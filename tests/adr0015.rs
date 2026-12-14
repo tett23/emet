@@ -1,6 +1,5 @@
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -70,30 +69,6 @@ fn extract_job_section(yaml: &str, job_name: &str) -> String {
         }
     }
     lines.join("\n")
-}
-
-fn extract_report_failure_run_script(yaml: &str) -> String {
-    let job = extract_job_section(yaml, "report-failure");
-    let mut lines = job.lines().peekable();
-    while let Some(line) = lines.next() {
-        if let Some(pos) = line.find("run: |") {
-            let base_indent = line[..pos].len() + 2;
-            let mut script_lines = Vec::new();
-            for body_line in lines {
-                if body_line.trim().is_empty() {
-                    script_lines.push("");
-                    continue;
-                }
-                let indent = body_line.len() - body_line.trim_start_matches(' ').len();
-                if indent < base_indent {
-                    break;
-                }
-                script_lines.push(&body_line[base_indent..]);
-            }
-            return script_lines.join("\n");
-        }
-    }
-    panic!("report-failure job must contain a `run: |` block");
 }
 
 fn contains_identifier(src: &str, ident: &str) -> bool {
@@ -208,7 +183,7 @@ fn adr0015_i2_pr_and_nightly_run_lean_sorry_check_and_all_tlc_models() {
 }
 
 #[test]
-fn adr0015_i3_nightly_failure_issue_checks_duplicates_and_comments() {
+fn adr0083_i5_formal_workflow_has_no_report_failure_job() {
     let yaml = read_workflow();
     let top_perms = extract_top_level_section(&yaml, "permissions");
     assert!(
@@ -216,34 +191,16 @@ fn adr0015_i3_nightly_failure_issue_checks_duplicates_and_comments() {
         "workflow permissions must specify contents: read"
     );
     assert!(
-        !top_perms.contains("issues: write"),
-        "workflow-level permissions must not grant issues: write"
-    );
-
-    let report_job = extract_job_section(&yaml, "report-failure");
-    assert!(
-        report_job.contains("needs: [lean, tlc]"),
-        "report-failure must depend on lean and tlc"
+        !yaml.contains("issues: write"),
+        "formal.yml must not grant issues: write; ci-failure.yml reports its failures"
     );
     assert!(
-        report_job.contains("if: failure() && github.event_name == 'schedule'"),
-        "report-failure must trigger only on failure during schedule"
+        extract_job_section(&yaml, "report-failure").is_empty(),
+        "formal.yml must not define a report-failure job"
     );
     assert!(
-        report_job.contains("contents: read") && report_job.contains("issues: write"),
-        "report-failure must grant contents: read and issues: write"
-    );
-    assert!(
-        report_job.contains("gh issue list") && report_job.contains("formal-verification-failure"),
-        "report-failure must search open formal-verification-failure issues"
-    );
-    assert!(
-        report_job.contains("gh issue comment"),
-        "report-failure must comment on existing open issue"
-    );
-    assert!(
-        report_job.contains("gh issue create"),
-        "report-failure must create an issue when none exists"
+        !yaml.contains("formal-verification-failure"),
+        "formal.yml must not write formal-verification-failure issues"
     );
 }
 
@@ -438,7 +395,7 @@ fn adr0015_a2_local_lean_checks_all_files_and_tlc_models_pass() {
 }
 
 #[test]
-fn adr0015_a3_issue_dedup_branch_and_docs_only_skip_classification() {
+fn adr0015_a3_docs_only_skip_classification() {
     let root = repo_root();
     let classify_script = root.join("scripts/ci/classify-changes.sh");
 
@@ -519,80 +476,4 @@ fn adr0015_a3_issue_dedup_branch_and_docs_only_skip_classification() {
         "docs_only=false"
     );
     let _ = fs::remove_dir_all(&git_dir);
-
-    let yaml = read_workflow();
-    let report_script = extract_report_failure_run_script(&yaml);
-    let mock_dir = unique_temp_dir("adr0015-mock-gh");
-    let bin_dir = mock_dir.join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let mock_gh = bin_dir.join("gh");
-    fs::write(
-        &mock_gh,
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$MOCK_GH_LOG"
-if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
-  printf '%s' "${MOCK_EXISTING_ISSUE:-}"
-fi
-exit 0
-"#,
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&mock_gh).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_gh, perms).unwrap();
-
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        env::var("PATH").unwrap_or_default()
-    );
-
-    let log_new = mock_dir.join("new.log");
-    let out_new = Command::new("sh")
-        .args(["-eu", "-c", &report_script])
-        .env("PATH", &path_env)
-        .env("MOCK_GH_LOG", &log_new)
-        .env("MOCK_EXISTING_ISSUE", "")
-        .env("GH_TOKEN", "dummy")
-        .env("GITHUB_REPOSITORY", "tett23/emet")
-        .env("GITHUB_SERVER_URL", "https://github.com")
-        .env("GITHUB_RUN_ID", "12345")
-        .env("GITHUB_SHA", "deadbeef")
-        .output()
-        .expect("run report script (no existing issue)");
-    assert!(
-        out_new.status.success(),
-        "report script failed: {}",
-        String::from_utf8_lossy(&out_new.stderr)
-    );
-    let log_new_text = fs::read_to_string(&log_new).unwrap();
-    assert!(log_new_text.contains("issue list"));
-    assert!(log_new_text.contains("label create"));
-    assert!(log_new_text.contains("issue create"));
-    assert!(!log_new_text.contains("issue comment"));
-
-    let log_dup = mock_dir.join("dup.log");
-    let out_dup = Command::new("sh")
-        .args(["-eu", "-c", &report_script])
-        .env("PATH", &path_env)
-        .env("MOCK_GH_LOG", &log_dup)
-        .env("MOCK_EXISTING_ISSUE", "42")
-        .env("GH_TOKEN", "dummy")
-        .env("GITHUB_REPOSITORY", "tett23/emet")
-        .env("GITHUB_SERVER_URL", "https://github.com")
-        .env("GITHUB_RUN_ID", "12345")
-        .env("GITHUB_SHA", "deadbeef")
-        .output()
-        .expect("run report script (existing issue)");
-    assert!(
-        out_dup.status.success(),
-        "report script failed: {}",
-        String::from_utf8_lossy(&out_dup.stderr)
-    );
-    let log_dup_text = fs::read_to_string(&log_dup).unwrap();
-    assert!(log_dup_text.contains("issue list"));
-    assert!(log_dup_text.contains("issue comment 42"));
-    assert!(!log_dup_text.contains("issue create"));
-
-    let _ = fs::remove_dir_all(&mock_dir);
 }
