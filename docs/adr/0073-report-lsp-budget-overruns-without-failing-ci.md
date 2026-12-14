@@ -1,6 +1,6 @@
 # ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

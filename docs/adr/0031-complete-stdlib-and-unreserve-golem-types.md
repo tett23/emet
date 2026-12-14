@@ -1,6 +1,6 @@
 # ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化
 
-Status: accepted
+Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"}]
 
 ## 文脈
 
