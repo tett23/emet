@@ -96,7 +96,7 @@ impl ParserBackend {
     pub fn parse(&self, source: &str) -> Result<PegParseOutput, DiagnosticBag> {
         match self {
             Self::Callback(host) => host.parse(source),
-            Self::LibPegHs(grammar) => grammar.parse_cbor_bytes(source.as_bytes()),
+            Self::LibPegHs(grammar) => grammar.parse_cst_cbor_bytes(source.as_bytes()),
             Self::Cli(config) => parse_with_cli(config, source),
         }
     }

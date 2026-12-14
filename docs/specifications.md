@@ -60,7 +60,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 解析の手段はプロセスに一つの設定であり、解析の呼び出しごとに、次の順で最初に使えるものを選ぶ。
 
 1. ホストが C ABI の `emet_set_parser_callback` で登録した解析のコールバック。コールバックは UTF-8 のソースを受け取り、`emet_grammar_source` が返す文法で解析した `{ cst, ast, errors }` の CBOR を返す。`emet_clear_parser_callback` で登録を外す。
-2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定する。`LIBPEGHS` か `PEGHS_LIB_DIR` で明示した libpeghs の読み込みに失敗したときは、外部 CLI へ進まずに `E01014` を返す（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) I3）。どちらも設定せず libpeghs が見つからないときだけ、次の手段へ進む。`musl` と `wasm32` では libpeghs を使えないので、二つの環境変数を読まずに次の手段へ進む。
+2. libpeghs。`run_peg_hs_parse_cbor` の段落に書いた `LibPegHs::open(None)` の順で探し、埋め込んだ文法をプロセスに一度だけ読む。読み込みの成否はプロセスで一度だけ判定する。`LIBPEGHS` か `PEGHS_LIB_DIR` で明示した libpeghs の読み込みに失敗したときは、外部 CLI へ進まずに `E01014` を返す（[ADR 0026](adr/0026-peg-hs-rc10-libpeghs-integration.md) I3）。どちらも設定せず libpeghs が見つからないときだけ、次の手段へ進む。`musl` と `wasm32` では libpeghs を使えないので、二つの環境変数を読まずに次の手段へ進む。`peghs_parse` は AST を作らない形式 `PEGHS_CBOR_CST`（3）で呼ぶ。-1 が返ったとき（この形式を持たない古い libpeghs）は、同じ入力を `PEGHS_CBOR` で呼び直し、以後その文法では `PEGHS_CBOR` を使う（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md)）。
 3. 外部の `peg-hs parse --interpret --format cbor`。実行ファイルは環境変数 `PEG_HS`、次いで `PATH` から探す。埋め込んだ文法は、一時ディレクトリの `emet-grammar/Emet-<ハッシュ>.hpeg` に、一時名で書いてから `rename` で置く。同じ文法を使う並行のプロセスは、このファイルを共有する。
 
 使える手段が無いときは、解析は `E01014` の診断を返し、パニックしない。
@@ -318,7 +318,24 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 `hover` による局所変数と `where` 束縛と推論型表示および `typeDefinition` ジャンプは、現行バッファと `last_checked_text` が一致するときだけ `TypeCheckArtifacts` を参照し、古いスナップショット上での推測返却を行わない。
 `prepareRename` と `rename` は組み込み名、キーワード、およびリテラルを拒否し、`src/scope.rs` を用いて局所スコープまたはインポート関連モジュール跨ぎの `WorkspaceEdit` を生成し、不正識別子や衝突（`E02104` / `E02108`）を `-32602` で拒否する。
 `formatting` は `format_source` へ接続して構文エラー時は編集を返さず、`codeAction` は要求範囲と `context.only` を尊重した上で `E07102` への衝突安全な `_<name>` 置換と `E07101` および `E02109` の行削除を返す（空の取り込み `import M ()` と `import "<path>" ()` は `E07101` クイックフィックス、補完、およびホバーの名前供給元から除外しつつアウトラインとリネームで保持する、[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
-内部表現では、各文書ごとに事前構築した `Utf16LineIndex`（`formal/LspUtf16.lean` と同値な UTF-8 と UTF-16 変換）、遅延構築の無損失字句列 `OnceCell<Vec<LosslessToken>>`、リビジョン単位の意味トークン列キャッシュ `OnceCell<Vec<u32>>`、および親ディレクトリ単位のマニフェスト探索キャッシュを保持し、`ScopeIndex` の開始位置二分探索索引、`OnceLock` 共有の標準型環境基盤、`recover_parsed_prefix` の宣言境界二分探索、および非ワークスペース経路の重複 `resolve_module_scope` 排除によって、`didChange`、`semanticTokens/full`、`hover`、および `completion` の応答中央値をすべて `16` ms 以下へ保つ（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)）。
+内部表現では、各文書ごとに事前構築した `Utf16LineIndex`（`formal/LspUtf16.lean` と同値な UTF-8 と UTF-16 変換）、遅延構築の無損失字句列 `OnceCell<Vec<LosslessToken>>`、リビジョン単位の意味トークン列キャッシュ `OnceCell<Vec<u32>>`、および親ディレクトリ単位のマニフェスト探索キャッシュを保持し、`ScopeIndex` の開始位置二分探索索引、`OnceLock` 共有の標準型環境基盤、最上位の要素ごとの解析の使い回し（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md)）、および非ワークスペース経路の重複 `resolve_module_scope` 排除によって、`didChange`、`semanticTokens/full`、`hover`、および `completion` の応答中央値をすべて `16` ms 以下へ保つ（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)）。
+
+言語サーバーは、文書の更新で、変わっていない最上位の要素の解析の結果を使い回す（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md)）。
+文書ごとに、前の版の解析の結果を要素の表（`src/reparse.rs` の `ElementTable`）として持つ。
+要素の表は `Module` の直下の子を、`Item`（`TopDecl` とその `DeclEnd`、または `BadDecl`）と、その間の区切りの並びに分けたもので、要素ごとにバイトの範囲と構文エラーを持つ。
+更新の後の全文と前の版の全文の共通の先頭と共通の末尾を除いた範囲を変わった範囲とし、`contentChanges` の範囲には頼らない。
+変わった範囲と重なるか接する `Item`（無いときは直前の `Item`）に、前の `Item` を一つと後ろの `Item`（錨）を一つ足した範囲のテキストを、文書の全体と同じ手段と規則 `Module` で解析する。
+結果の根が `Module` で、どの構文エラーもラベルを持ち、結果の最後の `Item` が錨と同じテキスト、種類、形の部分木であるときだけ、結果を使う。
+文書の終わりを含む範囲には錨が無く、錨の判定をしない。
+判定に失敗するたびに範囲の前と後ろに `Item` を一つずつ足し、範囲の解析が 3 回失敗したら文書の全体を 1 回解析する。
+使い回す要素のうち変わった範囲より後ろのものは、`offset` だけを長さの差だけずらし、行と列はずらさない。
+環境変数 `EMET_LSP_REPARSE_CHECK=1` のとき、言語サーバーは使い回しの結果を文書の全体の解析の結果と比べ、違えば標準エラーに両方の要約を書いて全体の解析の結果を使う。
+CLI（`emet check`、`emet build` など）の解析は使い回さない。
+`emet.toml` 配下の文書では、ワークスペースの検査（`lint_project_with_provider_and_overlay`）が、開いているバッファのテキストを改めて解析する。
+
+構文エラーのある文書では、構文木と構文エラーから作った診断を全体について報告し、型検査には先頭部分の `Module` を使う（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md)）。
+先頭部分は、最初のエラーの診断か構文エラーを含む要素より前の要素だけで組み立てた構文木であり、構文エラーを渡さずに `cst_to_module` で `Module` に変える。
+先頭部分を作るときに、解析は走らない。
 
 ## 標準ライブラリと独立ランタイム基盤
 
@@ -446,6 +463,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測する。
   予算は各項目の中央値が `16` ms 以下であることとする。
+  第 2 引数に `syntax-error` を渡すと、102 行目に構文エラーを一つ入れた `tests/fixtures/lsp_bench_202_syntax_error.txt` を計測する（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md) A2）。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl` を `classify` の後で並列実行する。

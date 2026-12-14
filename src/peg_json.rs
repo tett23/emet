@@ -195,6 +195,8 @@ pub struct PegHsConfig {
 
 const PEGHS_JSON: c_int = 0;
 const PEGHS_CBOR: c_int = 1;
+/// `PEGHS_CBOR` without the AST (`ast` is `null`), from peg-hs ADR 0135.
+const PEGHS_CBOR_CST: c_int = 3;
 
 #[repr(C)]
 struct RawPegHsGrammar {
@@ -278,6 +280,9 @@ pub struct LoadedPegGrammar {
     lib: Arc<LibPegHs>,
     raw: *mut RawPegHsGrammar,
     warnings: Vec<String>,
+    /// Set when `peghs_parse` rejected `PEGHS_CBOR_CST` with -1 (a libpeghs older than
+    /// peg-hs ADR 0135); `PEGHS_CBOR` is used for this grammar from then on.
+    cst_format_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for LoadedPegGrammar {
@@ -915,6 +920,7 @@ impl LibPegHs {
                     lib: Arc::new(self.clone()),
                     raw,
                     warnings,
+                    cst_format_rejected: std::sync::atomic::AtomicBool::new(false),
                 })
             }
             1 => Err(decode_load_errors(diag_bytes)),
@@ -935,6 +941,22 @@ impl LibPegHs {
     }
 }
 
+/// Why `peghs_parse` gave no value: -1 (invalid argument, which an older libpeghs also
+/// returns for an unknown format), or a failure with its diagnostics.
+enum Rejected {
+    InvalidArgument,
+    Bag(DiagnosticBag),
+}
+
+impl Rejected {
+    fn into_bag(self) -> DiagnosticBag {
+        match self {
+            Self::InvalidArgument => cbor_diag_bag(0, "peghs_parse failed: invalid argument (-1)"),
+            Self::Bag(bag) => bag,
+        }
+    }
+}
+
 impl LoadedPegGrammar {
     /// Returns any grammar-load warnings emitted when compiling this `.hpeg` grammar.
     #[must_use]
@@ -947,25 +969,68 @@ impl LoadedPegGrammar {
         self.parse_bytes(input, PegPayloadFormat::Cbor)
     }
 
+    /// Parses UTF-8 input bytes into `{ cst, ast: null, errors }` with `PEGHS_CBOR_CST`
+    /// (Emet ADR 0072). When `peghs_parse` returns -1 (a libpeghs older than peg-hs ADR
+    /// 0135), the input is parsed again with `PEGHS_CBOR`, and this grammar uses
+    /// `PEGHS_CBOR` from then on.
+    pub fn parse_cst_cbor_bytes(&self, input: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+        self.parse_cst_with(input, decode_peg_cbor)
+    }
+
+    /// Whether `peghs_parse` rejected `PEGHS_CBOR_CST` for this grammar, so that
+    /// [`Self::parse_cst_cbor_bytes`] uses `PEGHS_CBOR`.
+    #[must_use]
+    pub fn cst_format_rejected(&self) -> bool {
+        self.cst_format_rejected
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The CBOR payload that [`Self::parse_cst_cbor_bytes`] decodes, as bytes.
+    pub fn parse_cbor_payload(&self, input: &[u8]) -> Result<Vec<u8>, DiagnosticBag> {
+        self.parse_cst_with(input, |bytes| Ok(bytes.to_vec()))
+    }
+
+    fn parse_cst_with<T>(
+        &self,
+        input: &[u8],
+        decode: impl Fn(&[u8]) -> Result<T, DiagnosticBag>,
+    ) -> Result<T, DiagnosticBag> {
+        use std::sync::atomic::Ordering;
+        if !self.cst_format_rejected.load(Ordering::Relaxed) {
+            match self.parse_bytes_with(input, PEGHS_CBOR_CST, PegPayloadFormat::Cbor, &decode) {
+                Err(Rejected::InvalidArgument) => {
+                    self.cst_format_rejected.store(true, Ordering::Relaxed);
+                }
+                other => return other.map_err(Rejected::into_bag),
+            }
+        }
+        self.parse_bytes_with(input, PEGHS_CBOR, PegPayloadFormat::Cbor, &decode)
+            .map_err(Rejected::into_bag)
+    }
+
     /// Parses UTF-8 input bytes using the requested [`PegPayloadFormat`].
     pub fn parse_bytes(
         &self,
         input: &[u8],
         format: PegPayloadFormat,
     ) -> Result<PegParseOutput, DiagnosticBag> {
-        self.parse_bytes_with(input, format, |bytes| decode_peg_payload(bytes, format))
-    }
-
-    fn parse_bytes_with(
-        &self,
-        input: &[u8],
-        format: PegPayloadFormat,
-        decode: impl FnOnce(&[u8]) -> Result<PegParseOutput, DiagnosticBag>,
-    ) -> Result<PegParseOutput, DiagnosticBag> {
         let c_format = match format {
             PegPayloadFormat::Json => PEGHS_JSON,
             PegPayloadFormat::Cbor => PEGHS_CBOR,
         };
+        self.parse_bytes_with(input, c_format, format, &|bytes| {
+            decode_peg_payload(bytes, format)
+        })
+        .map_err(Rejected::into_bag)
+    }
+
+    fn parse_bytes_with<T>(
+        &self,
+        input: &[u8],
+        c_format: c_int,
+        format: PegPayloadFormat,
+        decode: &dyn Fn(&[u8]) -> Result<T, DiagnosticBag>,
+    ) -> Result<T, Rejected> {
         let in_ptr = if input.is_empty() {
             c"".as_ptr().cast::<u8>()
         } else {
@@ -998,26 +1063,25 @@ impl LoadedPegGrammar {
         match rc {
             0 | 1 => {
                 if out_ptr.is_null() || out_len == 0 {
-                    return Err(cbor_diag_bag(
+                    return Err(Rejected::Bag(cbor_diag_bag(
                         0,
                         format!("peghs_parse returned status {rc} with empty or null payload"),
-                    ));
+                    )));
                 }
-                decode(out_bytes)
+                decode(out_bytes).map_err(Rejected::Bag)
             }
-            2 => Err(decode_non_utf8_parse_error(out_bytes, format)),
-            -1 => Err(cbor_diag_bag(
-                0,
-                "peghs_parse failed: invalid argument (-1)",
-            )),
-            -2 => Err(cbor_diag_bag(
+            2 => Err(Rejected::Bag(decode_non_utf8_parse_error(
+                out_bytes, format,
+            ))),
+            -1 => Err(Rejected::InvalidArgument),
+            -2 => Err(Rejected::Bag(cbor_diag_bag(
                 0,
                 "peghs_parse failed: Haskell runtime exception (-2)",
-            )),
-            other => Err(cbor_diag_bag(
+            ))),
+            other => Err(Rejected::Bag(cbor_diag_bag(
                 0,
                 format!("peghs_parse failed with unexpected status {other}"),
-            )),
+            ))),
         }
     }
 

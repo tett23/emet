@@ -373,7 +373,7 @@ fn token_key(source: &str) -> (u64, usize) {
 
 /// Keeps the tokens of a parsed source, so that the formatter and the LSP do not parse
 /// the same text again for its tokens.
-fn remember_tokens(source: &str, cst: &CstNode) -> std::rc::Rc<Vec<LosslessToken>> {
+pub(crate) fn remember_tokens(source: &str, cst: &CstNode) -> std::rc::Rc<Vec<LosslessToken>> {
     const KEEP: usize = 4;
     let key = token_key(source);
     let tokens = std::rc::Rc::new(lossless_tokens(cst));
