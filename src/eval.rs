@@ -445,6 +445,10 @@ struct EvalWhereThunkSpec {
     trace_name: Rc<str>,
     expr: EvalExprRef,
     type_hint: Option<TypeHint>,
+    /// The source expression and type annotation, kept so that freezing can
+    /// copy an unevaluated binding (Emet ADR 0082).
+    raw_expr: Rc<Spanned<Expr>>,
+    raw_type: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -2342,6 +2346,8 @@ fn lower_where_template(
                 name: wname,
                 expr: lower_expr(body_expr, &where_locals, ctx),
                 type_hint: sig_ty.and_then(type_expr_hint_from),
+                raw_expr: Rc::new(body_expr.clone()),
+                raw_type: sig_ty.cloned(),
             });
         } else {
             let mut lazy_params = vec![false; arity];
@@ -13816,9 +13822,11 @@ pub enum FrozenVal {
         arity: usize,
         lazy_params: Vec<bool>,
         equations: Vec<FunEq>,
-        captured_layers: Vec<BTreeMap<String, FrozenVal>>,
+        captured_layers: Vec<FrozenLayer>,
         args: Vec<FrozenVal>,
     },
+    /// A function of a module `where` layer that refers back to the layer
+    /// (Emet ADR 0049). Local `where` layers use [`FrozenLocal`] instead.
     SelfWhereRef(String),
     PartialCtor {
         type_name: String,
@@ -13837,6 +13845,38 @@ pub enum FrozenVal {
         name: String,
         arity: usize,
         args: Vec<FrozenVal>,
+    },
+}
+
+/// One layer of the environment a frozen function captured.
+#[derive(Debug, Clone)]
+pub enum FrozenLayer {
+    /// A layer of values: a scope of arguments or pattern bindings, or a
+    /// module `where` layer.
+    Bindings(BTreeMap<String, FrozenVal>),
+    /// A local `where` layer. Restoring it builds one local frame again
+    /// (Emet ADR 0082).
+    Local(Vec<(String, FrozenLocal)>),
+}
+
+/// One binding of a frozen local `where` layer (Emet ADR 0082).
+#[derive(Debug, Clone)]
+pub enum FrozenLocal {
+    /// An evaluated binding, or `Unit` for one whose evaluation is still
+    /// running.
+    Value(FrozenVal),
+    /// A local function, restored with the names of its layer and the outer
+    /// layers as local names.
+    Function {
+        arity: usize,
+        lazy_params: Vec<bool>,
+        equations: Vec<FunEq>,
+        return_type: Option<TypeExpr>,
+    },
+    /// An unevaluated binding, evaluated at most once after restoring.
+    Deferred {
+        expr: Spanned<Expr>,
+        type_hint: Option<TypeExpr>,
     },
 }
 
@@ -14274,14 +14314,99 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
     }
 }
 
-fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String, FrozenVal>> {
+/// Freezes one binding of a local `where` layer without evaluating it
+/// (Emet ADR 0082).
+fn freeze_local_binding(binding: &LocalBinding, seen_envs: &mut BTreeSet<usize>) -> FrozenLocal {
+    enum CellView {
+        Done(RuntimeVal),
+        Running,
+        Deferred(Rc<Spanned<Expr>>, Option<TypeExpr>),
+    }
+    match binding {
+        LocalBinding::Function(fn_def) => FrozenLocal::Function {
+            arity: fn_def.arity,
+            lazy_params: fn_def.lazy_params.to_vec(),
+            equations: fn_def.raw_equations.to_vec(),
+            return_type: fn_def.return_type.clone(),
+        },
+        LocalBinding::Delayed(cell) => {
+            // The lock is released before a value is frozen, because the
+            // value may refer to this cell.
+            let view = match &*cell.lock() {
+                ThunkState::Done(val) => CellView::Done(val.clone()),
+                ThunkState::Busy { guard, .. } if guard_alive(guard) => CellView::Running,
+                ThunkState::Pending(spec) | ThunkState::Busy { spec, .. } => {
+                    CellView::Deferred(Rc::clone(&spec.raw_expr), spec.raw_type.clone())
+                }
+            };
+            match view {
+                CellView::Done(val) => FrozenLocal::Value(freeze_runtime_val(&val, seen_envs)),
+                CellView::Running => FrozenLocal::Value(FrozenVal::Unit),
+                CellView::Deferred(expr, type_hint) => FrozenLocal::Deferred {
+                    expr: (*expr).clone(),
+                    type_hint,
+                },
+            }
+        }
+    }
+}
+
+/// Restores one binding of a local `where` layer. `locals` holds the names of
+/// the layer and of the outer layers (Emet ADR 0082).
+fn thaw_local_binding(
+    name: &str,
+    local: &FrozenLocal,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+    program: &Program,
+) -> LocalBinding {
+    match local {
+        FrozenLocal::Value(val) => LocalBinding::Delayed(MemoCellInner::new_cell(
+            ThunkState::Done(thaw_frozen_val(val, program)),
+        )),
+        FrozenLocal::Function {
+            arity,
+            lazy_params,
+            equations,
+            return_type,
+        } => LocalBinding::Function(Rc::new(FnDef {
+            name: name.to_owned(),
+            arity: *arity,
+            lazy_params: Rc::from(lazy_params.as_slice()),
+            return_type_hint: return_type.as_ref().and_then(type_expr_hint_from),
+            return_type: return_type.clone(),
+            equations: lower_fun_eqs(equations, locals, ctx),
+            raw_equations: Rc::from(equations.as_slice()),
+            captured_env: None,
+        })),
+        FrozenLocal::Deferred { expr, type_hint } => LocalBinding::Delayed(
+            MemoCellInner::new_cell(ThunkState::Pending(EvalWhereThunkSpec {
+                name: name.to_owned(),
+                trace_name: Rc::from(format!("thunk:{name}")),
+                expr: lower_expr(expr, locals, ctx),
+                type_hint: type_hint.as_ref().and_then(type_expr_hint_from),
+                raw_expr: Rc::new(expr.clone()),
+                raw_type: type_hint.clone(),
+            })),
+        ),
+    }
+}
+
+/// Freezes the layers of `env`. `seen_envs` holds the frames being frozen
+/// further out, so that a value referring back to one of them stops there.
+/// The frames entered here leave `seen_envs` again on return, so that two
+/// functions of one `TestTree` that capture the same frame both keep it
+/// (Emet ADR 0082 I1).
+fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<FrozenLayer> {
     let mut layers = Vec::new();
+    let mut entered = Vec::new();
     let mut cur = Some(env);
     while let Some(node) = cur {
         let ptr = Rc::as_ptr(&node.0) as usize;
         if !seen_envs.insert(ptr) {
             break;
         }
+        entered.push(ptr);
         match &*node.0 {
             EnvNode::Scope {
                 bindings, parent, ..
@@ -14294,7 +14419,7 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                     .iter()
                     .map(|(k, v)| (k.clone(), freeze_runtime_val(v, seen_envs)))
                     .collect();
-                layers.push(frozen_map);
+                layers.push(FrozenLayer::Bindings(frozen_map));
                 cur = parent.as_ref();
             }
             EnvNode::SmallScope { bindings, parent } => {
@@ -14305,7 +14430,7 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                     .iter()
                     .map(|(k, v)| (k.as_ref().to_owned(), freeze_runtime_val(v, seen_envs)))
                     .collect();
-                layers.push(frozen_map);
+                layers.push(FrozenLayer::Bindings(frozen_map));
                 cur = parent.as_ref();
             }
             EnvNode::ModuleWhereFrame { bindings, parent } => {
@@ -14320,29 +14445,22 @@ fn freeze_env(env: &Env, seen_envs: &mut BTreeSet<usize>) -> Vec<BTreeMap<String
                         frozen_map.insert(k.clone(), freeze_runtime_val(v, seen_envs));
                     }
                 }
-                layers.push(frozen_map);
+                layers.push(FrozenLayer::Bindings(frozen_map));
                 cur = parent.as_ref();
             }
             EnvNode::LocalFrame { bindings, parent } => {
                 let layer = bindings
                     .iter()
-                    .map(|(name, binding)| {
-                        let frozen = match binding {
-                            LocalBinding::Function(_) => FrozenVal::SelfWhereRef(name.clone()),
-                            // A `Busy` cell freezes to `Unit` whether or not its
-                            // guard is alive, the same as `Pending` (Emet ADR 0081).
-                            LocalBinding::Delayed(cell) => cell
-                                .done_value()
-                                .map_or(FrozenVal::Unit, |val| freeze_runtime_val(&val, seen_envs)),
-                        };
-                        (name.clone(), frozen)
-                    })
+                    .map(|(name, binding)| (name.clone(), freeze_local_binding(binding, seen_envs)))
                     .collect();
-                layers.push(layer);
+                layers.push(FrozenLayer::Local(layer));
                 cur = Some(parent);
             }
             EnvNode::Evidence { parent, .. } => cur = Some(parent),
         }
+    }
+    for ptr in entered {
+        seen_envs.remove(&ptr);
     }
     layers
 }
@@ -14409,19 +14527,40 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
                     })
                 })
             } else {
+                let ctx = LowerCtx::from_program(program);
                 let mut env = program.top_env();
                 let mut captured_locals = BTreeSet::new();
                 for layer in captured_layers.iter().rev() {
-                    let mut map = BTreeMap::new();
-                    for (k, v) in layer {
-                        if !matches!(v, FrozenVal::SelfWhereRef(_)) {
-                            captured_locals.insert(k.clone());
-                            map.insert(k.clone(), thaw_frozen_val(v, program));
+                    env = match layer {
+                        FrozenLayer::Bindings(layer) => {
+                            let mut map = BTreeMap::new();
+                            for (k, v) in layer {
+                                if !matches!(v, FrozenVal::SelfWhereRef(_)) {
+                                    captured_locals.insert(k.clone());
+                                    map.insert(k.clone(), thaw_frozen_val(v, program));
+                                }
+                            }
+                            Env::scope(map, Some(env))
                         }
-                    }
-                    env = Env::scope(map, Some(env));
+                        FrozenLayer::Local(layer) => {
+                            captured_locals.extend(layer.iter().map(|(name, _)| name.clone()));
+                            let bindings = layer
+                                .iter()
+                                .map(|(name, local)| {
+                                    let binding = thaw_local_binding(
+                                        name,
+                                        local,
+                                        &captured_locals,
+                                        &ctx,
+                                        program,
+                                    );
+                                    (name.clone(), binding)
+                                })
+                                .collect();
+                            Env::local_frame(bindings, env)
+                        }
+                    };
                 }
-                let ctx = LowerCtx::from_program(program);
                 let lowered_eqs = lower_fun_eqs(equations, &captured_locals, &ctx);
                 Rc::new(FnDef {
                     name: name.clone(),

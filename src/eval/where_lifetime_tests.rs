@@ -253,8 +253,10 @@ fn assert_stats(stats: &EvalStats, steps: u64, tail_calls: u64, depth: usize, tr
     assert_eq!(stats.trace, trace);
 }
 
+/// Emet ADR 0049 I4 and ADR 0082 I1: frozen local `where` layers keep their
+/// functions and unevaluated bindings.
 #[test]
-fn adr0049_i4_observations() {
+fn adr0049_i4_adr0082_i1_observations() {
     check_where_observations();
 }
 
@@ -443,12 +445,30 @@ make = force ? add 2 : add 2
     else {
         panic!("expected frozen function");
     };
-    assert_eq!(captured_layers.len(), 1);
-    let layer = &captured_layers[0];
-    assert!(matches!(&layer["add"], FrozenVal::SelfWhereRef(name) if name == "add"));
-    assert!(matches!(layer["force"], FrozenVal::Bool(true)));
-    assert!(matches!(&layer["value"], FrozenVal::Nat(n) if *n == BigNat::from_u64(8)));
-    assert!(matches!(layer["unused"], FrozenVal::Unit));
+    let [FrozenLayer::Local(layer)] = captured_layers.as_slice() else {
+        panic!("expected one local layer, got {captured_layers:?}");
+    };
+    let layer: BTreeMap<&str, &FrozenLocal> = layer
+        .iter()
+        .map(|(name, local)| (name.as_str(), local))
+        .collect();
+    assert!(matches!(
+        layer["add"],
+        FrozenLocal::Function { arity: 2, equations, .. } if equations.len() == 1
+    ));
+    assert!(matches!(
+        layer["force"],
+        FrozenLocal::Value(FrozenVal::Bool(true))
+    ));
+    assert!(matches!(
+        layer["value"],
+        FrozenLocal::Value(FrozenVal::Nat(n)) if *n == BigNat::from_u64(8)
+    ));
+    assert!(matches!(
+        layer["unused"],
+        FrozenLocal::Deferred { expr, type_hint: None }
+            if matches!(&expr.node, Expr::Nat(n) if *n == BigNat::from_u64(100))
+    ));
     for _ in 0..2 {
         let (result, restored_stats) = invoke_frozen_callable(
             &frozen_src,
@@ -459,6 +479,182 @@ make = force ? add 2 : add 2
         )
         .unwrap();
         assert_eq!(show_frozen_val(&result).as_bytes(), b"11");
-        assert_stats(&restored_stats, 12, 0, 0, &["call:add"]);
+        // `value` is restored as an evaluated cell of the local frame, so
+        // reading it takes one step more than reading a plain scope binding
+        // did before Emet ADR 0082, the same as without freezing.
+        assert_stats(&restored_stats, 13, 0, 0, &["call:add"]);
     }
+}
+
+/// Collects the `SingleTest` bodies of a frozen `TestTree`, as `emet test`
+/// lowers them (Emet ADR 0008).
+fn frozen_single_tests(tree: &FrozenVal, out: &mut Vec<(String, FrozenVal)>) {
+    let FrozenVal::Data {
+        ctor_name, fields, ..
+    } = tree
+    else {
+        panic!("expected a TestTree, got {tree:?}");
+    };
+    match (ctor_name.as_str(), fields.as_slice()) {
+        ("Group", [FrozenVal::String(_), FrozenVal::List(children)]) => {
+            for child in children {
+                frozen_single_tests(child, out);
+            }
+        }
+        ("SingleTest", [FrozenVal::String(name), _, body]) => {
+            out.push((name.clone(), body.clone()));
+        }
+        (other, _) => panic!("unexpected TestTree node `{other}`"),
+    }
+}
+
+type FrozenRun = (String, Result<Vec<String>, String>);
+
+/// Freezes `tests` of `src` and runs each test body from the frozen value on
+/// another thread, the way `emet test` runs it. Returns the trace of the
+/// freezing evaluation and, for each test, the trace of its run or the
+/// message of its failure.
+fn run_frozen_tests(src: &str) -> (Vec<String>, Vec<FrozenRun>) {
+    let module = test_module(src);
+    let config = EvalConfig::default();
+    let (tree, freeze_stats) = eval_module_binding(&module, "tests", &config, |value| {
+        freeze_runtime_val(value, &mut BTreeSet::new())
+    })
+    .unwrap();
+    let mut bodies = Vec::new();
+    frozen_single_tests(&tree, &mut bodies);
+    let (module, config) = (&module, &config);
+    let runs = std::thread::scope(|scope| {
+        bodies
+            .into_iter()
+            .map(|(name, body)| {
+                let run = scope.spawn(move || {
+                    invoke_frozen_callable(module, &body, vec![FrozenVal::Unit], config, None)
+                        .map(|(_, stats)| stats.trace)
+                        .map_err(|diagnostic| diagnostic.message().to_owned())
+                });
+                (name, run.join().unwrap())
+            })
+            .collect()
+    });
+    (freeze_stats.trace, runs)
+}
+
+#[test]
+fn adr0082_a1_frozen_where_thunk() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+tests :: TestTree
+tests = describe \"frozen\" [it \"where-thunk\" check]
+  where {
+    expected :: Nat
+    expected = 4
+    check :: Unit -> <Fail> Unit
+    check () = assertEqual \"four\" 4 expected
+  }
+",
+    );
+    assert_eq!(runs, [("where-thunk".to_owned(), Ok(Vec::new()))]);
+}
+
+#[test]
+fn adr0082_a1_frozen_where_fn() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+tests :: TestTree
+tests = describe \"frozen\" [it \"where-fn\" check]
+  where {
+    double :: Nat -> Nat
+    double n = n + n
+    check :: Unit -> <Fail> Unit
+    check () = assertEqual \"four\" 4 (double 2)
+  }
+",
+    );
+    assert_eq!(runs, [("where-fn".to_owned(), Ok(Vec::new()))]);
+}
+
+/// Emet ADR 0082 I2 and I3: freezing does not evaluate the thunk, and the
+/// restored thunk is evaluated once even when the test requests it twice.
+#[test]
+fn adr0082_i2_i3_deferred_once() {
+    let (freeze_trace, runs) = run_frozen_tests(
+        "
+import std::Test
+
+tests :: TestTree
+tests = describe \"frozen\" [it \"deferred-once\" check]
+  where {
+    counted :: Nat
+    counted = case perform Trace.trace \"forced\" of { () -> 2 }
+    check :: Unit -> <Fail, Trace> Unit
+    check () = assertEqual \"four\" 4 (counted + counted)
+  }
+",
+    );
+    assert!(freeze_trace.is_empty(), "{freeze_trace:?}");
+    assert_eq!(
+        runs,
+        [("deferred-once".to_owned(), Ok(vec!["forced".to_owned()]))]
+    );
+}
+
+/// Emet ADR 0082 I4: a restored local function wins over a binding of the
+/// same name in an outer layer. A local `where` cannot nest, so the only
+/// layer outside it is the module scope.
+#[test]
+fn adr0082_i4_shadowed_sibling() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+double :: Nat -> Nat
+double n = n * 10
+
+tests :: TestTree
+tests = describe \"frozen\" [it \"shadowed\" check]
+  where {
+    double :: Nat -> Nat
+    double n = n + n
+    check :: Unit -> <Fail> Unit
+    check () = assertEqual \"four\" 4 (double 2)
+  }
+",
+    );
+    assert_eq!(runs, [("shadowed".to_owned(), Ok(Vec::new()))]);
+}
+
+/// Emet ADR 0082 I1: two tests whose functions capture the same `where`
+/// frame both keep its bindings after one `TestTree` is frozen.
+#[test]
+fn adr0082_i1_shared_frame() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+tests :: TestTree
+tests = describe \"frozen\" [it \"first\" first, it \"second\" second]
+  where {
+    expected :: Nat
+    expected = 4
+    double :: Nat -> Nat
+    double n = n + n
+    first :: Unit -> <Fail> Unit
+    first () = assertEqual \"four\" expected (double 2)
+    second :: Unit -> <Fail> Unit
+    second () = assertEqual \"four\" (double 2) expected
+  }
+",
+    );
+    assert_eq!(
+        runs,
+        [
+            ("first".to_owned(), Ok(Vec::new())),
+            ("second".to_owned(), Ok(Vec::new()))
+        ]
+    );
 }
