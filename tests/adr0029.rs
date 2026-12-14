@@ -11,6 +11,7 @@ use emet::compiler::mcore_ir::{
     FrontendCoreModule, MAX_EXACT_INT_WORDS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION_V2,
     MCORE_MAX_EXPR_DEPTH, parse_frontend_core_binary,
 };
+use emet::cst::fuzz_cst_format;
 use emet::diagnostic::DiagnosticBag;
 use emet::embed::lint_project;
 use emet::ffi::{
@@ -41,7 +42,7 @@ use emet::runtime::x509::{CertBuilderParams, CertPool, Certificate, build_test_c
 use emet::syntax::{check_literal, parse_module, validate_source_bytes};
 use emet::vfs::MemorySourceProvider;
 
-const FUZZ_TARGETS: [(&str, Option<&str>); 12] = [
+const FUZZ_TARGETS: [(&str, Option<&str>); 13] = [
     ("syntax_fmt", Some("syntax.dict")),
     ("manifest_toml", Some("syntax.dict")),
     ("cbor_decode", Some("json_cbor.dict")),
@@ -54,6 +55,7 @@ const FUZZ_TARGETS: [(&str, Option<&str>); 12] = [
     ("x509_der_pem", Some("tls_x509.dict")),
     ("tls_record", Some("tls_x509.dict")),
     ("crypto_and_os", None),
+    ("cst_fmt", Some("json_cbor.dict")),
 ];
 
 struct BoundedMemStream {
@@ -235,11 +237,14 @@ fn exercise_all_boundaries(bytes: &[u8], text: &str) {
     let _ = parse_elf64_vdso_symbol(bytes, "__vdso_gettimeofday", Some("LINUX_2.6"));
     let _ = validate_linux_openat_args(bytes);
     let _ = checked_timespec_nanos(i64::MAX, 0);
+
+    // 13. cst_fmt
+    let _ = fuzz_cst_format(bytes);
 }
 
 #[test]
 fn adr0029_i1_all_fuzz_targets_survive_empty_boundary_and_max_len_inputs() {
-    // Verify all 12 fuzz target files exist.
+    // Verify all 13 fuzz target files exist.
     for (target, _) in FUZZ_TARGETS {
         let path = repo_root()
             .join("fuzz/fuzz_targets")
@@ -710,7 +715,7 @@ fn adr0029_i4_fuzz_run_sh_validates_args_seeds_dict_and_limits() {
 }
 
 #[test]
-fn adr0029_a1_all_twelve_fuzz_targets_registered_with_dict_and_seeds() {
+fn adr0070_i4_thirteen_fuzz_targets_registered_with_dict_and_seeds() {
     let root = repo_root();
     let nightly = fs::read_to_string(root.join("fuzz/nightly.txt")).expect("read fuzz/nightly.txt");
     assert_eq!(nightly.trim(), "nightly-2026-11-01");
@@ -741,8 +746,8 @@ fn adr0029_a1_all_twelve_fuzz_targets_registered_with_dict_and_seeds() {
     let bin_blocks: Vec<&str> = fuzz_cargo.split("[[bin]]").skip(1).collect();
     assert_eq!(
         bin_blocks.len(),
-        12,
-        "fuzz/Cargo.toml must register exactly 12 [[bin]] targets"
+        13,
+        "fuzz/Cargo.toml must register exactly 13 [[bin]] targets"
     );
 
     for (target, expected_dict) in FUZZ_TARGETS {

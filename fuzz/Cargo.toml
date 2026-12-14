@@ -98,3 +98,10 @@ path = "fuzz_targets/crypto_and_os.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cst_fmt"
+path = "fuzz_targets/cst_fmt.rs"
+test = false
+doc = false
+bench = false

@@ -33,7 +33,7 @@ fn adr0057_i1_i5_regular_ci_keeps_regressions() {
 }
 
 #[test]
-fn adr0057_i2_i3_scheduled_fuzz_targets_and_ref() {
+fn adr0070_i6_nightly_fuzz_runs_thirteen_targets_with_peg_hs() {
     let (triggers, jobs) = SCHEDULED.split_once("\njobs:\n").expect("jobs");
     assert!(triggers.contains("  schedule:\n    - cron: '23 18 * * *'\n  workflow_dispatch:"));
     assert!(triggers.contains("permissions:\n  contents: read"));
@@ -42,7 +42,8 @@ fn adr0057_i2_i3_scheduled_fuzz_targets_and_ref() {
         .lines()
         .filter_map(|line| line.strip_prefix("          - "))
         .collect();
-    assert_eq!(assigned.len(), 12);
+    assert_eq!(assigned.len(), 13);
+    assert!(assigned.contains(&"cst_fmt"));
     assert_eq!(assigned.into_iter().collect::<BTreeSet<_>>(), targets());
 
     let (checkout, rest) = steps
@@ -54,9 +55,23 @@ fn adr0057_i2_i3_scheduled_fuzz_targets_and_ref() {
     let (before_smoke, smoke) = rest
         .split_once("      - name: Fuzz ")
         .expect("separate smoke step");
-    let (_, build) = before_smoke
+    let (install, build) = before_smoke
         .split_once("      - name: Build fuzz ")
         .expect("separate build step");
+    // Emet ADR 0070 I6: every target job caches and sets up peg-hs before the build.
+    let (_, peg_hs) = install
+        .split_once("      - uses: actions/cache@")
+        .expect("peg-hs cache step after the nightly install");
+    assert!(peg_hs.contains("          path: ~/.cache/emet-peg-hs\n"));
+    assert!(peg_hs.contains(
+        "key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}"
+    ));
+    let (_, setup) = peg_hs
+        .split_once("      - name: Set up the pinned peg-hs")
+        .expect("peg-hs setup step after the cache step");
+    assert!(setup.contains(
+        "run: sh scripts/ci/peg-hs-env.sh all \"$HOME/.cache/emet-peg-hs\" >> \"$GITHUB_ENV\""
+    ));
     assert!(build.contains("working-directory: fuzz"));
     assert!(build.contains("FUZZ_TARGET: ${{ matrix.target }}"));
     assert!(build.contains(

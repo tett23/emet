@@ -427,6 +427,48 @@ pub fn output_to_module(
     cst_to_module(file, source, &out.cst, &out.errors, bag)
 }
 
+/// The text of the leaves of a syntax tree concatenated in order, without recursion.
+fn leaf_text(root: &CstNode) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.children.is_empty() {
+            out.push_str(n.text.as_deref().unwrap_or(""));
+        } else {
+            stack.extend(n.children.iter().rev());
+        }
+    }
+    out
+}
+
+/// The body of the `cst_fmt` fuzz target: an arbitrary peg-hs CBOR output through
+/// [`cst_to_module`] and the formatter (Emet ADR 0070).
+///
+/// Decodes `bytes` with [`crate::peg_json::decode_peg_cbor`], rebuilds the source from the
+/// leaves of the tree, and converts the tree. When a module comes out and
+/// [`crate::fmt::format_source_with_cst`] formats the source, the formatted text is
+/// formatted again with [`crate::fmt::format_source`]. Returns the formatted text when that
+/// second formatting ran, and `None` when an earlier step stopped.
+///
+/// # Panics
+///
+/// Panics when formatting the formatted text again does not give the same text.
+pub fn fuzz_cst_format(bytes: &[u8]) -> Option<String> {
+    const FILE: &str = "fuzz.emet";
+    let out = crate::peg_json::decode_peg_cbor(bytes).ok()?;
+    let source = leaf_text(&out.cst);
+    let mut bag = DiagnosticBag::new();
+    cst_to_module(FILE, &source, &out.cst, &out.errors, &mut bag)?;
+    let formatted = crate::fmt::format_source_with_cst(FILE, &source, &out.cst).ok()?;
+    let reformatted = crate::fmt::format_source(FILE, &formatted).ok();
+    assert_eq!(
+        reformatted.as_deref(),
+        Some(formatted.as_str()),
+        "format_source must be idempotent on the output of format_source_with_cst"
+    );
+    Some(formatted)
+}
+
 /// Diagnostics of the trivia tokens the hand-written lexer reported and dropped, in the
 /// order of the source.
 fn lexical_diagnostics(cx: &mut Cx<'_>, root: &CstNode) -> R<()> {
@@ -3881,5 +3923,111 @@ mod adr0068 {
             .join()
             .expect("no overflow");
         assert_eq!(value, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod adr0070 {
+    //! The fuzz entry of the `cst_fmt` target (Emet ADR 0070 I5). The seeds are the CBOR
+    //! that peg-hs wrote for recorded sources of `tests/fixtures/adr0063/sources`; each
+    //! seed is named by the [`super::source_hash`] of its source.
+
+    use std::path::PathBuf;
+
+    use super::adr0063::backend;
+    use crate::cbor::encode_cbor_with_depth;
+    use crate::json::JsonValue;
+
+    fn seed_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/cst_fmt")
+    }
+
+    fn seeds() -> Vec<(String, Vec<u8>)> {
+        let mut seeds: Vec<(String, Vec<u8>)> = std::fs::read_dir(seed_dir())
+            .expect("fuzz/seeds/cst_fmt")
+            .map(|e| e.expect("seed entry").path())
+            .map(|p| {
+                let name = p
+                    .file_stem()
+                    .expect("seed name")
+                    .to_string_lossy()
+                    .into_owned();
+                (name, std::fs::read(&p).expect("read seed"))
+            })
+            .collect();
+        seeds.sort();
+        seeds
+    }
+
+    fn obj(members: Vec<(&str, JsonValue)>) -> JsonValue {
+        JsonValue::Object(
+            members
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
+    }
+
+    fn range(start: usize, end: usize) -> JsonValue {
+        let pos = |offset: usize| {
+            obj(vec![
+                ("offset", JsonValue::Number(offset.to_string())),
+                ("line", JsonValue::Number("1".to_owned())),
+                ("column", JsonValue::Number((offset + 1).to_string())),
+            ])
+        };
+        obj(vec![("start", pos(start)), ("end", pos(end))])
+    }
+
+    /// A peg-hs output whose syntax tree nests `depth` rule nodes around one token.
+    fn nested_output(depth: usize) -> Vec<u8> {
+        let token = obj(vec![
+            ("type", JsonValue::String("token".to_owned())),
+            ("kind", JsonValue::String("Num".to_owned())),
+            ("label", JsonValue::Null),
+            ("range", range(0, 1)),
+            ("text", JsonValue::String("1".to_owned())),
+        ]);
+        let cst = (0..depth).fold(token, |inner, _| {
+            obj(vec![
+                ("type", JsonValue::String("rule".to_owned())),
+                ("kind", JsonValue::String("Expr".to_owned())),
+                ("label", JsonValue::Null),
+                ("range", range(0, 1)),
+                ("children", JsonValue::Array(vec![inner])),
+            ])
+        });
+        let root = obj(vec![
+            ("cst", cst),
+            ("ast", JsonValue::Null),
+            ("errors", JsonValue::Array(Vec::new())),
+        ]);
+        encode_cbor_with_depth(&root, usize::MAX).expect("encode nested output")
+    }
+
+    #[test]
+    fn adr0070_i5_fuzz_cst_format_seeds() {
+        let _ = backend();
+        assert_eq!(super::fuzz_cst_format(&[]), None);
+
+        let seeds = seeds();
+        assert!(seeds.len() >= 3, "{} seeds", seeds.len());
+        seeds.iter().for_each(|(name, bytes)| {
+            let out = crate::peg_json::decode_peg_cbor(bytes).expect("seed decodes");
+            let source = super::leaf_text(&out.cst);
+            assert_eq!(format!("{:016x}", super::source_hash(&source)), *name);
+            let formatted = super::fuzz_cst_format(bytes)
+                .unwrap_or_else(|| panic!("seed {name} must reach the second formatting"));
+            assert_eq!(
+                crate::fmt::format_source("fuzz.emet", &formatted).ok(),
+                Some(formatted.clone()),
+                "seed {name}"
+            );
+        });
+
+        let mut deep_array = vec![0x81; 257];
+        deep_array.push(0x00);
+        assert_eq!(super::fuzz_cst_format(&deep_array), None);
+        let _ = super::fuzz_cst_format(&nested_output(257));
     }
 }
