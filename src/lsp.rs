@@ -35,7 +35,7 @@ use crate::stdlib::{
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl,
     EqBody, Expr, FunEq, GuardCond, ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern,
-    TypeExpr, WhereItem, parse_module,
+    TypeExpr, WhereItem,
 };
 use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts_profiled, format_scheme_for_hover,
@@ -277,8 +277,14 @@ impl Utf16LineIndex {
 /// Result of `parsedPrefix` syntax-error recovery for an editing buffer.
 #[derive(Debug, Clone)]
 pub struct ParsedPrefix {
+    /// The text of the declarations before the first syntax error (the whole text
+    /// when there is none). Type checking reads this text and `module`.
     pub prefix_source: String,
+    /// The declarations before the first syntax error.
     pub module: Module,
+    /// Every top-level declaration without a syntax error, with spans in the whole text
+    /// (Emet ADR 0075). Symbols, semantic tokens, name resolution and completion read it.
+    pub recovered: Module,
     pub syntax_errors: DiagnosticBag,
 }
 
@@ -296,6 +302,7 @@ fn empty_prefix(syntax_errors: DiagnosticBag) -> ParsedPrefix {
     ParsedPrefix {
         prefix_source: String::new(),
         module: Module::default(),
+        recovered: Module::default(),
         syntax_errors,
     }
 }
@@ -358,11 +365,22 @@ fn check_reparse(
 
 /// The diagnostics of the whole tree of `table` and the module to type-check: the whole
 /// module, or, when the document has errors, the module of the elements before the
-/// element of the first error, built without parsing (Emet ADR 0072).
+/// element of the first error, built without parsing (Emet ADR 0072). The declarations
+/// without a syntax error of the whole tree go to `recovered` (Emet ADR 0075).
 pub fn parsed_prefix(uri: &str, table: &mut ElementTable) -> ParsedPrefix {
     let errors = table.errors();
     let mut bag = DiagnosticBag::new();
-    let module = crate::cst::cst_to_module(uri, table.text(), table.cst(), &errors, &mut bag);
+    let (module, recovered) = if errors.is_empty() {
+        let module = crate::cst::cst_to_module(uri, table.text(), table.cst(), &errors, &mut bag);
+        let recovered = module.clone().unwrap_or_default();
+        (module, recovered)
+    } else {
+        // `cst_to_module` gives no module for a tree with syntax errors, and pushes the
+        // diagnostics that `cst_to_recovered_module` pushes.
+        let recovered =
+            crate::cst::cst_to_recovered_module(uri, table.text(), table.cst(), &errors, &mut bag);
+        (None, recovered)
+    };
     crate::cst::remember_tokens(table.text(), table.cst());
     let resolved = bag.resolve();
     let first_error = resolved
@@ -375,6 +393,7 @@ pub fn parsed_prefix(uri: &str, table: &mut ElementTable) -> ParsedPrefix {
         (Some(module), None) => ParsedPrefix {
             prefix_source: table.text().to_owned(),
             module,
+            recovered,
             syntax_errors: bag,
         },
         (_, first_error) => first_error
@@ -391,10 +410,14 @@ pub fn parsed_prefix(uri: &str, table: &mut ElementTable) -> ParsedPrefix {
                 })
             })
             .map_or_else(
-                || empty_prefix(bag.clone()),
+                || ParsedPrefix {
+                    recovered: recovered.clone(),
+                    ..empty_prefix(bag.clone())
+                },
                 |(prefix_source, module)| ParsedPrefix {
                     prefix_source,
                     module,
+                    recovered: recovered.clone(),
                     syntax_errors: bag.clone(),
                 },
             ),
@@ -1067,18 +1090,22 @@ impl LspServer {
                     &mut bag,
                     tc_prof.as_mut(),
                 );
-                let mod_id = ModuleId::root(PackageOrigin::Current);
-                let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
-                    resolve_module_scope(
-                        &mod_id,
-                        Some(&doc.prefix.prefix_source),
-                        &doc.prefix.module,
-                        &BTreeMap::new(),
-                    )
-                });
-                doc.set_scope(scope);
-                doc.module_id = Some(mod_id);
             }
+        }
+        if doc.prefix.syntax_errors.has_errors(false) {
+            // Names resolve against every declaration without a syntax error, while
+            // type checking stays on the declarations before the first (Emet ADR 0075).
+            let mod_id = ModuleId::root(PackageOrigin::Current);
+            let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
+                resolve_module_scope(
+                    &mod_id,
+                    Some(&doc.text),
+                    &doc.prefix.recovered,
+                    &BTreeMap::new(),
+                )
+            });
+            doc.set_scope(scope);
+            doc.module_id = Some(mod_id);
         }
         let diagnostics = bag.resolve();
         let notif = measure_opt_us(enable_prof.then_some(&mut diag_us), || {
@@ -1206,8 +1233,8 @@ impl LspServer {
                 let resolved_scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
                     crate::scope::resolve_module_scope_with_deps(
                         &mod_id,
-                        Some(&doc.prefix.prefix_source),
-                        &doc.prefix.module,
+                        Some(&doc.text),
+                        &doc.prefix.recovered,
                         &ext,
                         &declared_deps,
                     )
@@ -1442,25 +1469,14 @@ impl LspServer {
         };
 
         let data = doc.cached_semantic_tokens.get_or_init(|| {
-            let target_src = if doc.prefix.prefix_source.is_empty() {
-                ""
-            } else {
-                doc.prefix.prefix_source.as_str()
-            };
-            if target_src.is_empty() {
+            if doc.text.is_empty() {
                 return Vec::new();
             }
-            let owned_tokens;
-            let lex_toks: &[LosslessToken] = if target_src.len() == doc.text.len() {
-                doc.tokens()
-            } else {
-                owned_tokens = crate::cst::source_tokens(target_src).as_ref().clone();
-                &owned_tokens
-            };
+            let target_src = doc.text.as_str();
             let raw_tokens = collect_semantic_tokens_cached(
                 target_src,
-                lex_toks,
-                &doc.prefix.module,
+                doc.tokens(),
+                &doc.prefix.recovered,
                 &doc.scope,
             );
             encode_semantic_tokens_utf16_indexed(target_src, &raw_tokens, &doc.line_index)
@@ -1911,7 +1927,7 @@ impl LspServer {
 
 fn document_symbols_json(doc: &DocumentState) -> JsonValue {
     let text = &doc.text;
-    let decls = &doc.prefix.module.decls;
+    let decls = &doc.prefix.recovered.decls;
     let mut sig_by_fn: BTreeMap<&str, (&TypeExpr, ByteRange, &[Annotation])> = BTreeMap::new();
     let mut fn_has_eq: BTreeSet<&str> = BTreeSet::new();
     for d in decls {
@@ -2624,7 +2640,7 @@ fn compute_completions(
                     push_item(spec.op.to_owned(), 2, Some(format_builtin_op_sig(spec)));
                 }
             }
-            for decl in &doc.prefix.module.decls {
+            for decl in &doc.prefix.recovered.decls {
                 if let Decl::Effect { name, ops, .. } = &decl.node
                     && name == lhs_word
                 {
@@ -2665,35 +2681,9 @@ fn compute_completions(
         return items;
     }
 
-    // 4. General completion with partial AST recovery for cursor line
+    // 4. General completion over the declarations without a syntax error (Emet ADR 0075)
     let partial = trailing_ident_prefix(line_prefix);
-    let owned_recovered: Option<ParsedPrefix>;
-    let owned_scope: Option<ScopeIndex>;
-    let (active_module, active_scope): (&Module, &ScopeIndex) =
-        if !doc.prefix.syntax_errors.has_errors(false) {
-            (&doc.prefix.module, &doc.scope)
-        } else {
-            let recovered = recover_for_completion(&doc.uri, &doc.text, clamped);
-            if recovered.module.decls.len() >= doc.prefix.module.decls.len() {
-                owned_recovered = Some(recovered);
-                let rec_ref = owned_recovered.as_ref().expect("recovered");
-                let scope = resolve_module_scope(
-                    doc.module_id
-                        .as_ref()
-                        .unwrap_or(&ModuleId::root(PackageOrigin::Current)),
-                    Some(rec_ref.prefix_source.as_str()),
-                    &rec_ref.module,
-                    &BTreeMap::new(),
-                );
-                owned_scope = Some(scope);
-                (
-                    &owned_recovered.as_ref().expect("recovered").module,
-                    owned_scope.as_ref().expect("scope"),
-                )
-            } else {
-                (&doc.prefix.module, &doc.scope)
-            }
-        };
+    let (active_module, active_scope) = (&doc.prefix.recovered, &doc.scope);
 
     // Local binders & `where` bindings whose function/scope covers cursor
     for decl in &active_module.decls {
@@ -2865,37 +2855,6 @@ fn add_exported_completions(
     }
 }
 
-fn recover_for_completion(uri: &str, source: &str, cursor_byte: usize) -> ParsedPrefix {
-    let line_start = source[..cursor_byte].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = source[cursor_byte..]
-        .find('\n')
-        .map_or(source.len(), |i| cursor_byte + i);
-
-    // Try replacing the cursor line's trailing incomplete RHS with `_` or cutting the line.
-    let prefix_before_line = &source[..line_start];
-    let current_before_cursor = &source[line_start..cursor_byte];
-    if let Some(eq_idx) = current_before_cursor.find('=') {
-        let patched = format!(
-            "{prefix_before_line}{} _\n{}",
-            &current_before_cursor[..=eq_idx],
-            &source[line_end..]
-        );
-        let mut bag = DiagnosticBag::new();
-        if let Some(module) = parse_module(uri, &patched, &mut bag)
-            && !bag.has_errors(false)
-        {
-            return ParsedPrefix {
-                prefix_source: patched,
-                module,
-                syntax_errors: bag,
-            };
-        }
-    }
-
-    let cut = format!("{prefix_before_line}\n");
-    recover_parsed_prefix(uri, &cut)
-}
-
 fn trailing_ident_prefix(line_prefix: &str) -> &str {
     let bytes = line_prefix.as_bytes();
     let mut start = bytes.len();
@@ -3045,7 +3004,7 @@ impl LspServer {
                         && module_id == ModuleId::root(PackageOrigin::Current))
                 {
                     collect_module_decl_hover(
-                        &doc.prefix.module,
+                        &doc.prefix.recovered,
                         if doc.has_fresh_snapshot() {
                             doc.last_checked_artifacts.as_ref()
                         } else {
@@ -3322,7 +3281,7 @@ impl LspServer {
                     if include_declaration {
                         for sp in find_top_level_decl_spans(
                             &doc.text,
-                            &doc.prefix.module,
+                            &doc.prefix.recovered,
                             namespace,
                             &name,
                         ) {
@@ -3332,7 +3291,7 @@ impl LspServer {
                     collect_matching_top_refs(
                         uri,
                         &doc.text,
-                        &doc.prefix.module,
+                        &doc.prefix.recovered,
                         &doc.scope,
                         &module_id,
                         namespace,
@@ -3370,14 +3329,18 @@ impl LspServer {
             return Some((
                 current_doc.uri.clone(),
                 current_doc.text.as_str(),
-                &current_doc.prefix.module,
+                &current_doc.prefix.recovered,
             ));
         }
         let snap = ws?;
         let (label, src, ast) = snap.parsed.get(target_mod)?;
         let target_uri = self.uri_for_workspace_module(snap, target_mod, label)?;
         if let Some(open_doc) = self.docs.get(&target_uri) {
-            return Some((target_uri, open_doc.text.as_str(), &open_doc.prefix.module));
+            return Some((
+                target_uri,
+                open_doc.text.as_str(),
+                &open_doc.prefix.recovered,
+            ));
         }
         Some((target_uri, src.as_str(), ast))
     }
@@ -3412,7 +3375,7 @@ impl LspServer {
         for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
             let spans = find_top_level_decl_spans(
                 &current_doc.text,
-                &current_doc.prefix.module,
+                &current_doc.prefix.recovered,
                 ns,
                 type_name,
             );
@@ -3515,7 +3478,7 @@ fn resolve_symbol_at(
             b.span
         };
         if id_span.start <= offset && offset < id_span.end && b.name == ident {
-            let owner_decl = find_enclosing_top_level(&doc.prefix.module, id_span);
+            let owner_decl = find_enclosing_top_level(&doc.prefix.recovered, id_span);
             return Some((
                 id_span,
                 ResolvedTarget::Local {
@@ -3534,7 +3497,7 @@ fn resolve_symbol_at(
     if let Some(ns) = find_exact_top_level_decl_at_cached(
         &doc.text,
         doc_tokens,
-        &doc.prefix.module,
+        &doc.prefix.recovered,
         tok.span,
         ident,
     ) {
@@ -3552,7 +3515,7 @@ fn resolve_symbol_at(
     // 4. Check record field labels inside Record expressions/patterns
     if let Some(field_target) = find_record_field_at(
         &doc.text,
-        &doc.prefix.module,
+        &doc.prefix.recovered,
         &doc.scope,
         tok.span,
         ident,
@@ -3570,7 +3533,7 @@ fn resolve_symbol_at(
                     let owner_decl = r
                         .owner_decl
                         .clone()
-                        .or_else(|| find_enclosing_top_level(&doc.prefix.module, b.span));
+                        .or_else(|| find_enclosing_top_level(&doc.prefix.recovered, b.span));
                     return Some((
                         tok.span,
                         ResolvedTarget::Local {
@@ -4886,14 +4849,14 @@ impl LspServer {
                     let list = edits_by_uri.entry(uri.to_owned()).or_default();
                     list.extend(find_top_level_decl_spans(
                         &doc.text,
-                        &doc.prefix.module,
+                        &doc.prefix.recovered,
                         namespace,
                         &old_name,
                     ));
                     collect_matching_top_refs(
                         uri,
                         &doc.text,
-                        &doc.prefix.module,
+                        &doc.prefix.recovered,
                         &doc.scope,
                         &module_id,
                         namespace,
@@ -5004,7 +4967,7 @@ fn check_local_rename_collision(
         if other.id == binder_id || other.name != new_name {
             continue;
         }
-        let other_owner = find_enclosing_top_level(&doc.prefix.module, other.span);
+        let other_owner = find_enclosing_top_level(&doc.prefix.recovered, other.span);
         if owner_decl.is_some() && other_owner.as_ref() != owner_decl {
             continue;
         }
@@ -5031,7 +4994,8 @@ fn check_local_rename_collision(
         if other.scope_depth < target_binder.scope_depth
             && doc.scope.refs_to_binder(other.id).iter().any(|r| {
                 let in_where_or_fn = owner_decl.is_some()
-                    && find_enclosing_top_level(&doc.prefix.module, r.span).as_ref() == owner_decl;
+                    && find_enclosing_top_level(&doc.prefix.recovered, r.span).as_ref()
+                        == owner_decl;
                 in_where_or_fn && r.span.start >= target_binder.span.start
             })
         {
@@ -5246,12 +5210,13 @@ impl LspServer {
                 continue;
             }
             let prefixed = format!("_{}", binder.name);
-            if has_pattern_prefixed_collision(&doc.prefix.module, &doc.scope, binder, &prefixed) {
+            if has_pattern_prefixed_collision(&doc.prefix.recovered, &doc.scope, binder, &prefixed)
+            {
                 continue;
             }
             let new_text = if is_punned_record_field_pat(
                 &doc.text,
-                &doc.prefix.module,
+                &doc.prefix.recovered,
                 binder.span,
                 &binder.name,
             ) {
