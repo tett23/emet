@@ -1,6 +1,6 @@
 # ADR 0058: 通常の結合テストを実測時間で二つのジョブに配分する
 
-Status: superseded-pending [{"part":null,"by":["docs/adr/0065-shorten-pr-ci-critical-path-jobs.md"]}]
+Status: superseded [{"part":null,"by":["docs/adr/0065-shorten-pr-ci-critical-path-jobs.md"]}]
 
 ## 文脈
 
