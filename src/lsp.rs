@@ -34,7 +34,7 @@ use crate::stdlib::{
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl,
     EqBody, Expr, FunEq, GuardCond, ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern,
-    TypeExpr, WhereItem, parse_module, scan_lossless_tokens,
+    TypeExpr, WhereItem, parse_module,
 };
 use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts_profiled, format_scheme_for_hover,
@@ -417,7 +417,8 @@ impl DocumentState {
     }
 
     fn tokens(&self) -> &[LosslessToken] {
-        self.tokens.get_or_init(|| scan_lossless_tokens(&self.text))
+        self.tokens
+            .get_or_init(|| crate::cst::source_tokens(&self.text).as_ref().clone())
     }
 
     fn set_scope(&mut self, scope: ScopeIndex) {
@@ -1435,7 +1436,7 @@ impl LspServer {
             let lex_toks: &[LosslessToken] = if target_src.len() == doc.text.len() {
                 doc.tokens()
             } else {
-                owned_tokens = scan_lossless_tokens(target_src);
+                owned_tokens = crate::cst::source_tokens(target_src).as_ref().clone();
                 &owned_tokens
             };
             let raw_tokens = collect_semantic_tokens_cached(
@@ -2386,8 +2387,7 @@ fn make_doc_symbol(
 }
 
 fn find_import_target_span(source: &str, span: ByteRange) -> ByteRange {
-    let slice = source.get(span.start..span.end).unwrap_or("");
-    let toks = scan_lossless_tokens(slice);
+    let toks = crate::cst::tokens_in(source, span);
     let mut skip = PrefixSkipState::default();
     let mut first_start = None;
     let mut last_end = None;
@@ -4005,8 +4005,8 @@ fn find_record_label_span(
 ) -> Option<ByteRange> {
     let search_start = container.start.min(val_span.start);
     let search_end = val_span.end.min(src.len());
-    let slice = src.get(search_start..search_end)?;
-    let toks = scan_lossless_tokens(slice);
+    src.get(search_start..search_end)?;
+    let toks = crate::cst::tokens_in(src, ByteRange::new(search_start, search_end));
     // Walk backwards from `val_span.start` for the matching `Word(fname)` before `=` (or punned).
     for tok in toks.iter().rev() {
         let abs_start = search_start + tok.span.start;
@@ -4590,7 +4590,7 @@ fn exact_ident_span_for_ref(text: &str, span: ByteRange, ident: &str) -> ByteRan
     if slice == ident {
         return span;
     }
-    let toks = scan_lossless_tokens(slice);
+    let toks = crate::cst::tokens_in(text, span);
     for tok in toks {
         if let LosslessTokKind::Word(w) = tok.kind
             && w == ident
@@ -5144,7 +5144,7 @@ fn collect_named_import_item_spans(
         }
         let snippet = src.get(imp.span.start..imp.span.end).unwrap_or("");
         if snippet.contains("::{") {
-            for tok in scan_lossless_tokens(snippet) {
+            for tok in crate::cst::tokens_in(src, imp.span) {
                 if let LosslessTokKind::Word(w) = tok.kind
                     && w == sym_name
                 {
@@ -5793,7 +5793,7 @@ fn find_ident_span_in_tokens(
 
 fn find_ident_span_in(source: &str, container: ByteRange, ident: &str) -> ByteRange {
     let slice = source.get(container.start..container.end).unwrap_or("");
-    let toks = scan_lossless_tokens(slice);
+    let toks = crate::cst::tokens_in(source, container);
     find_ident_span_in_tokens(&toks, ByteRange::new(0, slice.len()), ident)
         .map_or(container, |rel| {
             ByteRange::new(container.start + rel.start, container.start + rel.end)

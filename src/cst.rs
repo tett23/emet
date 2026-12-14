@@ -15,6 +15,7 @@ use crate::syntax::{
     RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
     VisibilitySpec, WhereItem,
 };
+use crate::syntax::{LosslessTokKind, LosslessToken};
 
 /// The text of `grammar/Emet.hpeg`, embedded in the library.
 pub const GRAMMAR_SOURCE: &str = include_str!("../grammar/Emet.hpeg");
@@ -234,13 +235,186 @@ pub fn cst_to_module(
 /// Parses `source` with the backend of this process and converts the tree, as
 /// `syntax::parse_module_recover` does (Emet ADR 0063).
 pub fn parse_module_peg(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
-    match crate::parser_backend::parse_source(source) {
-        Ok(out) => cst_to_module(file, source, &out.cst, &out.errors, bag),
-        Err(errors) => {
-            bag.extend_bag(errors);
-            None
+    try_parse_module(file, source, bag).unwrap_or_else(|errors| {
+        bag.extend_bag(errors);
+        None
+    })
+}
+
+/// Parses `source` with the backend of this process and converts the tree.
+///
+/// Returns `Err` with the `E01014` diagnostics of the backend when no syntax tree could
+/// be obtained, so that callers can tell a missing parser from a syntax error.
+pub fn try_parse_module(
+    file: &str,
+    source: &str,
+    bag: &mut DiagnosticBag,
+) -> Result<Option<Module>, DiagnosticBag> {
+    let out = crate::parser_backend::parse_source(source)?;
+    remember_tokens(source, &out.cst);
+    Ok(cst_to_module(file, source, &out.cst, &out.errors, bag))
+}
+
+/// Token kinds of `grammar/Emet.hpeg` that only recovery and rejected lexemes produce;
+/// they stand for `Other` tokens. `TEXT` is the text that peg-hs skipped.
+const RECOVERY_KINDS: &[&str] = &["TEXT", "Pragma", "BadDot", "BadByte", "BadStr"];
+
+/// The kind of lossless token that a token of the syntax tree stands for: `Ok(None)` for
+/// white space, and `Err(())` for a kind that `grammar/Emet.hpeg` does not have.
+fn lossless_kind(kind: &str, text: &str) -> Result<Option<LosslessTokKind>, ()> {
+    Ok(Some(match kind {
+        "Ws" => return Ok(None),
+        "Nl" | "SepNl" => LosslessTokKind::Newline,
+        "Comment" => LosslessTokKind::Comment(text.trim_end().to_owned()),
+        "Lower" | "Upper" | "Wildcard" | "Unit" | "CtxPackage" | "CtxSuper" | "CtxReturn"
+        | "DisallowedKw" => LosslessTokKind::Word(text.to_owned()),
+        k if k.starts_with("Kw") => LosslessTokKind::Word(text.to_owned()),
+        "Num" => LosslessTokKind::Number(text.to_owned()),
+        "StrLit" | "CharLit" => LosslessTokKind::Quoted(text.to_owned()),
+        "SymQ" | "SymId" => LosslessTokKind::Symbol(text.to_owned()),
+        "LParen" => LosslessTokKind::LParen,
+        "RParen" => LosslessTokKind::RParen,
+        "LBracket" => LosslessTokKind::LBracket,
+        "RBracket" => LosslessTokKind::RBracket,
+        "LBrace" => LosslessTokKind::LBrace,
+        "RBrace" => LosslessTokKind::RBrace,
+        "Comma" => LosslessTokKind::Comma,
+        "Semi" => LosslessTokKind::Semi,
+        "Dot" => LosslessTokKind::Dot,
+        "At" => LosslessTokKind::At,
+        "ColonColon" | "Arrow" | "FatArrow" | "Pow" | "Concat" | "EqEq" | "Neq" | "Le" | "Ge"
+        | "AndAnd" | "OrOr" | "Plus" | "Minus" | "Star" | "Slash" | "Percent" | "Colon" | "Lt"
+        | "Gt" | "Eq" | "Pipe" | "Question" | "RowOpen" | "RowClose" => {
+            LosslessTokKind::Op(text.to_owned())
+        }
+        k if RECOVERY_KINDS.contains(&k) => LosslessTokKind::Other(text.to_owned()),
+        _ => return Err(()),
+    }))
+}
+
+/// Splits the text of a token that only recovery produces (`TEXT`, `Bad*`, `Pragma`) at
+/// newlines and white space, so that line-based readers still see its newlines.
+fn push_other_tokens(out: &mut Vec<LosslessToken>, text: &str, base: usize) {
+    let mut run: Option<usize> = None;
+    let flush = |out: &mut Vec<LosslessToken>, run: &mut Option<usize>, end: usize| {
+        if let Some(start) = run.take() {
+            out.push(LosslessToken {
+                kind: LosslessTokKind::Other(text[start..end].to_owned()),
+                span: ByteRange::new(base + start, base + end),
+            });
+        }
+    };
+    for (i, c) in text.char_indices() {
+        match c {
+            '\n' => {
+                flush(out, &mut run, i);
+                out.push(LosslessToken {
+                    kind: LosslessTokKind::Newline,
+                    span: ByteRange::new(base + i, base + i + 1),
+                });
+            }
+            ' ' | '\t' => flush(out, &mut run, i),
+            _ => {
+                run.get_or_insert(i);
+            }
         }
     }
+    flush(out, &mut run, text.len());
+}
+
+/// The tokens of a syntax tree in source order, as the formatter and the LSP read them
+/// (Emet ADR 0063). White space is left out; everything else of the source is kept.
+/// A token of a kind that `grammar/Emet.hpeg` does not have becomes `Other`.
+pub(crate) fn lossless_tokens(cst: &CstNode) -> Vec<LosslessToken> {
+    emet_lossless_tokens(cst, true).unwrap_or_default()
+}
+
+/// The tokens of a syntax tree of `grammar/Emet.hpeg`, or `None` when the tree has a token
+/// of another kind, such as a tree of another grammar.
+pub(crate) fn grammar_lossless_tokens(cst: &CstNode) -> Option<Vec<LosslessToken>> {
+    emet_lossless_tokens(cst, false)
+}
+
+/// The tree is walked with an explicit stack (Emet ADR 0068).
+fn emet_lossless_tokens(cst: &CstNode, lenient: bool) -> Option<Vec<LosslessToken>> {
+    let mut out = Vec::new();
+    let mut stack = vec![cst];
+    while let Some(n) = stack.pop() {
+        if !is_token(n) {
+            stack.extend(n.children.iter().rev());
+            continue;
+        }
+        let text = n.text.as_deref().unwrap_or("");
+        let start = n.range.start.offset;
+        match lossless_kind(base_kind(&n.kind), text) {
+            Ok(None) => {}
+            Ok(Some(LosslessTokKind::Other(_))) => push_other_tokens(&mut out, text, start),
+            Ok(Some(kind)) => out.push(LosslessToken {
+                kind,
+                span: ByteRange::new(start, start + text.len()),
+            }),
+            Err(()) if lenient => push_other_tokens(&mut out, text, start),
+            Err(()) => return None,
+        }
+    }
+    Some(out)
+}
+
+type TokenCache = Vec<(u64, usize, std::rc::Rc<Vec<LosslessToken>>)>;
+
+thread_local! {
+    /// The tokens of the last few sources parsed on this thread, newest last.
+    static TOKEN_CACHE: std::cell::RefCell<TokenCache> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn token_key(source: &str) -> (u64, usize) {
+    (source_hash(source), source.len())
+}
+
+/// Keeps the tokens of a parsed source, so that the formatter and the LSP do not parse
+/// the same text again for its tokens.
+fn remember_tokens(source: &str, cst: &CstNode) -> std::rc::Rc<Vec<LosslessToken>> {
+    const KEEP: usize = 4;
+    let key = token_key(source);
+    let tokens = std::rc::Rc::new(lossless_tokens(cst));
+    TOKEN_CACHE.with_borrow_mut(|c| {
+        c.retain(|(h, l, _)| (*h, *l) != key);
+        if c.len() >= KEEP {
+            c.remove(0);
+        }
+        c.push((key.0, key.1, tokens.clone()));
+    });
+    tokens
+}
+
+/// The tokens of `source` parsed with the backend of this process, or no tokens when no
+/// backend is available. The last few results are kept per thread, since the LSP asks
+/// for the tokens of the same document many times.
+pub(crate) fn source_tokens(source: &str) -> std::rc::Rc<Vec<LosslessToken>> {
+    let key = token_key(source);
+    if let Some(hit) = TOKEN_CACHE.with_borrow(|c| {
+        c.iter()
+            .find(|(h, l, _)| (*h, *l) == key)
+            .map(|(_, _, t)| t.clone())
+    }) {
+        return hit;
+    }
+    crate::parser_backend::parse_source(source).map_or_else(
+        |_| std::rc::Rc::new(Vec::new()),
+        |out| remember_tokens(source, &out.cst),
+    )
+}
+
+/// The tokens of `source` that lie inside `range`, with spans relative to `range.start`.
+pub(crate) fn tokens_in(source: &str, range: ByteRange) -> Vec<LosslessToken> {
+    source_tokens(source)
+        .iter()
+        .filter(|t| t.span.start >= range.start && t.span.end <= range.end)
+        .map(|t| LosslessToken {
+            kind: t.kind.clone(),
+            span: ByteRange::new(t.span.start - range.start, t.span.end - range.start),
+        })
+        .collect()
 }
 
 /// Converts one peg-hs output into a module and diagnostics.
@@ -2710,7 +2884,10 @@ fn symbol_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {
 
 #[cfg(test)]
 pub(crate) mod record {
-    //! Records of the hand-written parser and the corpus they cover (Emet ADR 0063, first stage).
+    //! Records of the hand-written parser and the corpus they cover (Emet ADR 0063).
+    //!
+    //! The records were written once by the hand-written parser in the first stage and
+    //! are fixed fixtures now that the parser is gone (second stage).
 
     use std::path::{Path, PathBuf};
 
@@ -2833,52 +3010,6 @@ pub(crate) mod record {
             format: rest[fmt_at..].to_owned(),
         })
     }
-
-    /// The record of the hand-written parser for one source.
-    pub(crate) fn hand_record(source: &str) -> Record {
-        let mut bag = DiagnosticBag::new();
-        let module = crate::syntax::parse_module("input.emet", source, &mut bag);
-        Record {
-            module: format!("{module:?}"),
-            diagnostics: render_diagnostics(&bag),
-            format: render_format(&crate::fmt::format_source("input.emet", source)),
-        }
-    }
-
-    /// Writes the records of the corpus, and copies the collected sources given by
-    /// `EMET_ADR0063_SOURCES` into the fixture directory. Run once, in the first stage:
-    /// `EMET_ADR0063_WRITE_RECORDS=1 cargo test --lib adr0063_write_records -- --ignored`.
-    #[test]
-    #[ignore = "writes the fixtures of Emet ADR 0063; run by hand in the first stage"]
-    fn adr0063_write_records() {
-        if std::env::var_os("EMET_ADR0063_WRITE_RECORDS").is_none() {
-            return;
-        }
-        let fixtures = root().join(FIXTURE_DIR);
-        let sources_dir = fixtures.join("sources");
-        std::fs::create_dir_all(&sources_dir).expect("create sources dir");
-        std::fs::create_dir_all(fixtures.join("records")).expect("create records dir");
-        let known: std::collections::BTreeSet<u64> = corpus()
-            .iter()
-            .map(|e| super::source_hash(&e.source))
-            .collect();
-        if let Some(dir) = std::env::var_os("EMET_ADR0063_SOURCES") {
-            let mut collected = Vec::new();
-            walk(Path::new(&dir), &mut collected);
-            for f in collected {
-                let source = std::fs::read_to_string(&f).expect("read collected source");
-                let hash = super::source_hash(&source);
-                if !known.contains(&hash) {
-                    std::fs::write(sources_dir.join(format!("{hash:016x}.emet")), &source)
-                        .expect("write collected source");
-                }
-            }
-        }
-        for entry in corpus() {
-            let record = hand_record(&entry.source);
-            std::fs::write(record_path(&entry.source), render(&record)).expect("write record");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2886,8 +3017,8 @@ mod adr0063 {
     //! The invariants of Emet ADR 0063 that ADR 0068 keeps. The corpus comparison of
     //! ADR 0063 I1, I2 and I9 is replaced by the tests of `adr0068`.
     //!
-    //! They need `libpeghs` (`LIBPEGHS`) or `peg-hs` (`PEG_HS`); without either they print
-    //! a note and pass, since the default entry points still use `syntax.rs` (first stage).
+    //! The tests that parse use `libpeghs` (`LIBPEGHS`), `peg-hs` (`PEG_HS`), or the backend
+    //! that the process finds. The tests that compare the two backends need both.
 
     use std::ffi::c_void;
     use std::path::PathBuf;
@@ -2936,7 +3067,17 @@ mod adr0063 {
     }
 
     pub(super) fn any_backend() -> Option<ParserBackend> {
-        lib_backend().or_else(cli_backend)
+        lib_backend()
+            .or_else(cli_backend)
+            .or_else(|| parser_backend::select_backend(&Discovery::default()).ok())
+    }
+
+    /// A backend, or a failure that says how to install one.
+    pub(super) fn backend() -> ParserBackend {
+        any_backend().expect(
+            "no Emet parser: install peg-hs with scripts/setup-peg-hs.sh and set LIBPEGHS \
+             or PEG_HS (Emet ADR 0063)",
+        )
     }
 
     /// The record of the peg-hs path for one source, in the form of the hand-written one.
@@ -3284,15 +3425,14 @@ mod adr0068 {
     //! records of the hand-written parser in `tests/fixtures/adr0063/records`; the nesting
     //! limit tests compare it with `tests/fixtures/adr0068/nesting.rec`.
     //!
-    //! The tests that parse need `libpeghs` (`LIBPEGHS`) or `peg-hs` (`PEG_HS`); without
-    //! either they print a note and pass, since the default entry points still use
-    //! `syntax.rs` (first stage of ADR 0063).
+    //! The tests that parse need `libpeghs` (`LIBPEGHS`), `peg-hs` (`PEG_HS`), or a backend
+    //! that the process finds, and fail without one (second stage of ADR 0063).
 
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::OnceLock;
 
-    use super::adr0063::{any_backend, peg_record};
+    use super::adr0063::{backend, peg_record};
     use super::record::{self, Record};
     use crate::cbor::{parse_cbor, parse_unbounded_cbor, parse_unbounded_cbor_reader};
     use crate::diagnostic::DiagnosticBag;
@@ -3386,7 +3526,7 @@ mod adr0068 {
         static OUTCOMES: OnceLock<Option<Vec<Outcome>>> = OnceLock::new();
         OUTCOMES
             .get_or_init(|| {
-                let backend = any_backend()?;
+                let backend = backend();
                 let report = std::env::var_os("EMET_ADR0068_REPORT").map(PathBuf::from);
                 if let Some(dir) = &report {
                     std::fs::create_dir_all(dir).expect("create report dir");
@@ -3433,10 +3573,7 @@ mod adr0068 {
     }
 
     fn check(what: &str, ok: impl Fn(&Outcome) -> bool) {
-        let Some(outcomes) = outcomes() else {
-            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); {what} not compared");
-            return;
-        };
+        let outcomes = outcomes().expect("corpus outcomes");
         let bad: Vec<&str> = outcomes
             .iter()
             .filter(|o| !ok(o))
@@ -3544,35 +3681,10 @@ mod adr0068 {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/adr0068/nesting.rec")
     }
 
-    /// Writes the nesting limit diagnostics of the hand-written parser on the sources of
-    /// [`nesting_cases`]. Run once while `syntax.rs` exists:
-    /// `EMET_ADR0068_WRITE_RECORDS=1 cargo test --lib adr0068_write_nesting_records -- --ignored`.
-    #[test]
-    #[ignore = "writes the fixture of Emet ADR 0068; run by hand while syntax.rs exists"]
-    fn adr0068_write_nesting_records() {
-        if std::env::var_os("EMET_ADR0068_WRITE_RECORDS").is_none() {
-            return;
-        }
-        let text: String = nesting_cases()
-            .iter()
-            .map(|(name, n, source)| {
-                let mut bag = DiagnosticBag::new();
-                let _ = crate::syntax::parse_module("input.emet", source, &mut bag);
-                format!("{name} {n}: {}\n", render_nesting(&bag))
-            })
-            .collect();
-        let path = nesting_record_path();
-        std::fs::create_dir_all(path.parent().expect("fixture dir")).expect("create fixture dir");
-        std::fs::write(path, text).expect("write nesting records");
-    }
-
     #[test]
     fn adr0068_i5_nesting_limit_counts_syntax_levels() {
         let records = std::fs::read_to_string(nesting_record_path()).expect("nesting records");
-        let Some(backend) = any_backend() else {
-            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); nesting not compared");
-            return;
-        };
+        let backend = backend();
         let cases = nesting_cases();
         assert_eq!(records.lines().count(), cases.len(), "one record per case");
         let bad: Vec<String> = cases
@@ -3603,10 +3715,7 @@ mod adr0068 {
 
     #[test]
     fn adr0068_i6_traversal_fits_small_stack() {
-        let Some(backend) = any_backend() else {
-            eprintln!("adr0068: no libpeghs (LIBPEGHS) or peg-hs (PEG_HS); stack not checked");
-            return;
-        };
+        let backend = backend();
         let cases: Vec<(String, usize, String)> = nesting_cases()
             .into_iter()
             .filter(|(_, n, _)| *n >= 256)
