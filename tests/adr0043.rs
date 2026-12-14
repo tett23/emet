@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use emet::check::check_module;
 use emet::compiler::BuildConfig;
@@ -1225,7 +1224,8 @@ fn adr0043_i4_a1_a3_wasi_lsp_budget_and_docs_synced() {
     assert!(readme.contains("124") || readme.contains("enumFromTo"));
     assert!(readme_ja.contains("124") || readme_ja.contains("enumFromTo"));
 
-    // 3. LSP 16 ms hover budget check with warmed OnceLock stdlib cache.
+    // 3. LSP hover with warmed OnceLock stdlib cache (latency is measured by the
+    //    LSP budget job and Budget CI, Emet ADR 0073).
     let _ = parsed_stdlib_modules();
     let mut server = LspServer::new();
     let _ = server.handle_message(&JsonValue::Object(vec![
@@ -1260,7 +1260,6 @@ main = (enumFromTo 1 3, minimum [3, 1, 2])
         ),
     ]));
 
-    let t0 = Instant::now();
     let _ = server.handle_message(&JsonValue::Object(vec![
         ("jsonrpc".into(), JsonValue::String("2.0".into())),
         ("id".into(), JsonValue::Number("2".into())),
@@ -1285,9 +1284,4 @@ main = (enumFromTo 1 3, minimum [3, 1, 2])
             ]),
         ),
     ]));
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        elapsed_ms <= 16.0,
-        "LSP hover with expanded Prelude must remain <= 16 ms, got {elapsed_ms:.2} ms"
-    );
 }

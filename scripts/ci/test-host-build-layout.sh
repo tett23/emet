@@ -28,7 +28,7 @@ adr0060_i2_native_regressions() {
     test "$(sh scripts/ci/native-test-targets.sh list wasi-core)" = adr0037
 }
 
-adr0060_i3_lsp_budget_results() {
+adr0073_i2_i3_lsp_budget_results() {
     cat > "$work/budget-check" <<'BUDGET'
 #!/bin/sh
 set -eu
@@ -42,6 +42,7 @@ row() {
 {
     printf 'budget-check-results-v1\n'
     for op in didChange semanticTokens hover completion; do
+        limit=16
         if [ "$op" = hover ]; then
             case "${TEST_RESULT:-}" in
                 missing) continue ;;
@@ -49,24 +50,58 @@ row() {
             esac
             value=${TEST_RESULT:-16}
             [ "$value" != duplicate ] || value=16
+            limit=${TEST_LIMIT:-16}
         else
             value=1
         fi
-        row "$op" 16 "sh scripts/bench/lsp-budget.sh $op" "$value"
+        row "$op" "$limit" "sh scripts/bench/lsp-budget.sh $op" "$value"
     done
+    if [ -n "${TEST_EXTRA:-}" ]; then
+        row extra 16 'sh scripts/bench/lsp-budget.sh extra' 1
+    fi
     row CI 300 'sh scripts/ci/ci-latency.sh p95' "${MOCK_CI_RESULT:-300}"
 } > "$2"
 BUDGET
-    EMET_BIN=/bin/sh sh scripts/ci/validate-budgets.sh "$work/budget-check"
-    for bad in 16.001 missing duplicate NaN; do
-        if TEST_RESULT="$bad" EMET_BIN=/bin/sh \
-            sh scripts/ci/validate-budgets.sh "$work/budget-check" > "$work/result" 2>&1; then
+    validate() {
+        env "$@" EMET_BIN=/bin/sh sh scripts/ci/validate-budgets.sh "$work/budget-check" > "$work/result" 2>&1
+    }
+    warnings() {
+        grep -c '^::warning::' "$work/result" || true
+    }
+
+    validate || { cat "$work/result" >&2; return 1; }
+    if [ "$(warnings)" != 0 ]; then
+        printf '%s\n' 'Expected no budget warning at exactly 16 ms' >&2
+        return 1
+    fi
+
+    validate TEST_RESULT=16.001 || {
+        cat "$work/result" >&2
+        printf '%s\n' 'Expected LSP validation to pass a 16.001 ms hover with a warning' >&2
+        return 1
+    }
+    if [ "$(warnings)" != 1 ] ||
+        ! grep -q '^::warning::.*hover.*16[.]001.*16' "$work/result"; then
+        cat "$work/result" >&2
+        printf '%s\n' 'Expected exactly one hover warning naming the value and the limit' >&2
+        return 1
+    fi
+
+    if validate TEST_LIMIT=15; then
+        printf '%s\n' 'Expected LSP validation to reject a limit other than 16' >&2
+        return 1
+    fi
+    for bad in missing duplicate NaN; do
+        if validate TEST_RESULT="$bad"; then
             printf 'Expected LSP validation to reject %s\n' "$bad" >&2
             return 1
         fi
     done
-    if MOCK_CI_RESULT=299 EMET_BIN=/bin/sh \
-        sh scripts/ci/validate-budgets.sh "$work/budget-check" > "$work/result" 2>&1; then
+    if validate TEST_EXTRA=1; then
+        printf '%s\n' 'Expected LSP validation to reject an unexpected measurement' >&2
+        return 1
+    fi
+    if validate MOCK_CI_RESULT=299; then
         printf '%s\n' 'Expected LSP validation to reject the wrong simulated CI result' >&2
         return 1
     fi
@@ -75,10 +110,10 @@ BUDGET
 case "${1-}" in
     wasi) adr0060_i1_wasi_core_without_host_library ;;
     native) adr0060_i2_native_regressions ;;
-    lsp) adr0060_i3_lsp_budget_results ;;
+    lsp) adr0073_i2_i3_lsp_budget_results ;;
     '')
         adr0060_i1_wasi_core_without_host_library
         adr0060_i2_native_regressions
-        adr0060_i3_lsp_budget_results ;;
+        adr0073_i2_i3_lsp_budget_results ;;
     *) exit 2 ;;
 esac
