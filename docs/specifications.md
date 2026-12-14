@@ -545,3 +545,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted`）
 - [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`accepted`）
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
+- [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
