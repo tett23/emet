@@ -49,7 +49,7 @@ fn deep_payload(nodes: usize) -> Vec<u8> {
 }
 
 #[test]
-fn adr0068_peg_hs_result_deeper_than_256_is_accepted() {
+fn adr0068_i8_peg_hs_result_deeper_than_256_is_accepted() {
     let payload = deep_payload(DEFAULT_MAX_CBOR_DEPTH / 2 + 1);
     assert!(
         parse_cbor(&payload).is_err(),
