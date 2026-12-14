@@ -1,6 +1,6 @@
 # ADR 0072: 言語サーバーで、最上位の要素ごとに構文解析の結果を使い回す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

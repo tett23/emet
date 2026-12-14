@@ -1,6 +1,6 @@
 # ADR 0071: mimoid でコンパイルした peg-hs のパーサーを組み込む
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
