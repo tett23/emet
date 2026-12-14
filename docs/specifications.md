@@ -431,7 +431,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 `emet` の応答性と CI 待機時間を継続的に監視するため、性能予算の一覧を [docs/budgets.md](budgets.md) に定めている（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)）。
 
-- **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測して `16` ms 以下を要求する。
+- **LSP 応答予算（16 ms）**：リリースバイナリを `tests/fixtures/lsp_bench_202.emet`（`202` 行、トップレベル関数 `100` 本）に対して起動し、`scripts/bench/lsp-budget.sh` で `didChange`、`semanticTokens`、`hover`、および `completion` の各 `15` 回（ウォームアップ `3` 回後）の中央値を計測する。
+  予算は各項目の中央値が `16` ms 以下であることとする。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl` を `classify` の後で並列実行する。
@@ -465,8 +466,12 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   この peg-hs のキャッシュは Rust のキャッシュとは別で、[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の決まりの対象にしない。
   `rust-musl` に、Rust のキャッシュの対象を持つ `actions/cache` の段は無い（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
 - `rust-lsp-budget` は同一チェックアウトのリリースバイナリの絶対パスを `scripts/ci/validate-budgets.sh` に渡す。
-  このスクリプトは LSP の各応答中央値を検査し、4 項目のいずれかが計測できないか 16 ms を超えた場合は失敗する。
-  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
+  このスクリプトは LSP の 4 項目の応答中央値を計測し、16 ms を超えた項目ごとに、項目の名前、計測の値、上限を GitHub Actions の警告の行（`::warning::`）に書く。
+  予算の超過では、ジョブは失敗しない。
+  計測の行の形が崩れているとき、上限が 16 でないとき、項目が欠けたり重なったりしているとき、値が数でないとき、想定外の計測の行があるときは、ジョブは失敗する。
+  模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査し、値が違うときも失敗する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)、[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
+  PR CI の結合テストは LSP の応答時間を上限と比べない。
+  予算の超過を `budget-violation` Issue にするのは Budget CI だけで、[CI ワークフロー](../.github/workflows/ci.yml) は `issues: write` の権限を持たない（[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
 - **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
@@ -526,3 +531,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が、「ファジング、CI、文書」の musl、ファジング、`wasm32-wasip1` の手順は [ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md) が置き換える）
 - [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted`）
 - [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`accepted`）
+- [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
