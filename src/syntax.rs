@@ -129,14 +129,17 @@ pub struct Module {
     pub decls: Vec<Spanned<Decl>>,
 }
 
-/// Kind expression AST (`*`, value kinds like `Int`, arrow kinds `* -> *`, and the row
-/// kind `Row` of Emet ADR 0077).
+/// Kind expression AST (`*`, value kinds like `Int`, arrow kinds `* -> *`, the row kind
+/// `Row` of Emet ADR 0077, and the kind variables `k` of Emet ADR 0078).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KindExpr {
     Star,
     Value(String),
     Arrow(Box<Spanned<KindExpr>>, Box<Spanned<KindExpr>>),
     Row,
+    /// A kind variable, quantified at the head of the declaration that writes it (Emet ADR
+    /// 0078).
+    Var(String),
 }
 
 /// Type or class parameter, optionally annotated with a kind (`a` or `(n :: Int)`).

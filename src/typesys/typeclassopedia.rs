@@ -1,6 +1,7 @@
 use super::{
-    BaseTypeEnv, ByteRange, ClassConstraint, ClassInfo, CtorDef, DataInfo, InstanceInfo, Kind, Ty,
-    TypeEnv, build_app_ty, build_arrow_kind, head_con_name, lower_type_expr_aliases,
+    BaseTypeEnv, ByteRange, ClassConstraint, ClassInfo, CtorDef, DataInfo, InstanceInfo, Kind,
+    KindScheme, Ty, TypeEnv, build_app_ty, build_arrow_kind, head_con_name,
+    lower_type_expr_aliases,
 };
 use crate::stdlib::{TYPECLASSOPEDIA_MODULES, normalize_module_name, parsed_stdlib_module};
 use crate::syntax::{CtorKind, Decl};
@@ -96,6 +97,7 @@ impl BaseTypeEnv {
                                     .iter()
                                     .map(|p| (p.name.clone(), kind.clone()))
                                     .collect(),
+                                kind_vars: Vec::new(),
                                 methods,
                                 defaults: defaults.iter().map(|d| d.node.name.clone()).collect(),
                             },
@@ -125,7 +127,7 @@ impl BaseTypeEnv {
                         data.types.insert(
                             name.clone(),
                             DataInfo {
-                                kind: build_arrow_kind(&params),
+                                kind: KindScheme::mono(build_arrow_kind(&params)),
                                 params,
                                 nonneg_indices: BTreeSet::new(),
                             },

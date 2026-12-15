@@ -563,9 +563,115 @@ impl fmt::Display for Kind {
                 Self::Arrow(_, _) => write!(f, "({a}) -> {b}"),
                 _ => write!(f, "{a} -> {b}"),
             },
-            Self::Var(id) => write!(f, "k{id}"),
+            Self::Var(id) => f.write_str(&kind_var_name(*id)),
             Self::Row => f.write_str("Row"),
         }
+    }
+}
+
+/// The name of the `i`-th kind variable in a diagnostic or a hover: `k`, `k1`, `k2`, …
+/// (Emet ADR 0078).
+fn kind_var_name(i: usize) -> String {
+    if i == 0 {
+        "k".to_owned()
+    } else {
+        format!("k{i}")
+    }
+}
+
+impl Kind {
+    /// The kind variables of `self`, in the order they first appear.
+    fn vars_in_order(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Var(id) => {
+                if !out.contains(id) {
+                    out.push(*id);
+                }
+            }
+            Self::Arrow(a, b) => {
+                a.vars_in_order(out);
+                b.vars_in_order(out);
+            }
+            _ => {}
+        }
+    }
+
+    /// `self` with its kind variables replaced by `map`.
+    fn subst(&self, map: &BTreeMap<usize, Self>) -> Self {
+        match self {
+            Self::Var(id) => map.get(id).cloned().unwrap_or(Self::Var(*id)),
+            Self::Arrow(a, b) => Self::Arrow(Box::new(a.subst(map)), Box::new(b.subst(map))),
+            other => other.clone(),
+        }
+    }
+}
+
+/// `kinds` with their kind variables numbered from 0 in the order they first appear, so
+/// that a diagnostic shows them as `k`, `k1`, `k2`, … (Emet ADR 0078).
+fn number_kind_vars(kinds: &[&Kind]) -> Vec<Kind> {
+    let mut vars = Vec::new();
+    for k in kinds {
+        k.vars_in_order(&mut vars);
+    }
+    let map: BTreeMap<usize, Kind> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (*v, Kind::Var(i)))
+        .collect();
+    kinds.iter().map(|k| k.subst(&map)).collect()
+}
+
+/// A kind scheme (Emet ADR 0078): `vars` are the quantified kind variables of `kind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindScheme {
+    vars: Vec<usize>,
+    kind: Kind,
+}
+
+impl KindScheme {
+    /// The kind `kind` without quantified variables.
+    #[must_use]
+    pub fn mono(kind: Kind) -> Self {
+        Self {
+            vars: Vec::new(),
+            kind,
+        }
+    }
+
+    /// The quantified kind variables.
+    #[must_use]
+    pub fn vars(&self) -> &[usize] {
+        &self.vars
+    }
+
+    /// The kind under the quantifier.
+    #[must_use]
+    pub fn kind(&self) -> &Kind {
+        &self.kind
+    }
+}
+
+/// `forall k k1. k -> k1 -> *`, the quantified variables named in the order they first
+/// appear in the kind (Emet ADR 0078).
+impl fmt::Display for KindScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.vars.is_empty() {
+            return write!(f, "{}", self.kind);
+        }
+        let mut order = Vec::new();
+        self.kind.vars_in_order(&mut order);
+        for v in &self.vars {
+            if !order.contains(v) {
+                order.push(*v);
+            }
+        }
+        let map: BTreeMap<usize, Kind> = order
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (*v, Kind::Var(i)))
+            .collect();
+        let names: Vec<String> = (0..order.len()).map(kind_var_name).collect();
+        write!(f, "forall {}. {}", names.join(" "), self.kind.subst(&map))
     }
 }
 
@@ -676,17 +782,20 @@ pub enum Ty {
     App(Box<Ty>, Box<Ty>),
     Var(String),
     /// A rigid type (Emet ADR 0076: with the level of the skolemization that made it and
-    /// its origin).
+    /// its origin), and its kind (Emet ADR 0078).
     Skolem {
         id: usize,
         name: String,
         level: usize,
         origin: SkolemOrigin,
+        kind: Kind,
     },
-    /// An inference variable and the level where it was made (Emet ADR 0076).
+    /// An inference variable, the level where it was made (Emet ADR 0076), and its kind
+    /// (Emet ADR 0078).
     Meta {
         id: usize,
         level: usize,
+        kind: Kind,
     },
     Refined {
         var: String,
@@ -820,7 +929,7 @@ pub fn format_effect_element(ty: &Ty, dep_params: &[String]) -> String {
         .join(" ")
 }
 
-fn head_con_name(ty: &Ty) -> Option<String> {
+pub(crate) fn head_con_name(ty: &Ty) -> Option<String> {
     match ty.strip_refined() {
         Ty::Nat => Some("Nat".to_owned()),
         Ty::Int => Some("Int".to_owned()),
@@ -995,15 +1104,35 @@ pub struct ClassConstraint {
     pub args: Vec<Ty>,
 }
 
+/// A type scheme. `var_kinds` are the kinds of the free type variables of `ty`, and
+/// `kind_vars` the kind variables generalized with them (Emet ADR 0078). A variable
+/// without an entry in `var_kinds` has a kind not known, a new kind variable when the
+/// scheme is instantiated.
 #[derive(Debug, Clone)]
 pub struct Scheme {
     pub constraints: Vec<ClassConstraint>,
+    pub var_kinds: BTreeMap<String, Kind>,
+    pub kind_vars: Vec<usize>,
     pub ty: Ty,
+}
+
+impl Scheme {
+    /// The scheme of `ty` under `constraints`, with the kinds of its variables not known.
+    #[must_use]
+    pub fn new(constraints: Vec<ClassConstraint>, ty: Ty) -> Self {
+        Self {
+            constraints,
+            var_kinds: BTreeMap::new(),
+            kind_vars: Vec::new(),
+            ty,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct DataInfo {
-    kind: Kind,
+    kind: KindScheme,
+    /// The kinds of the parameters, in which the quantified variables of `kind` appear.
     params: Vec<(String, Kind)>,
     /// Indices `idx` of `params` where every constructed value satisfies `param_idx >= 0`.
     nonneg_indices: BTreeSet<usize>,
@@ -1024,6 +1153,8 @@ struct CtorDef {
 struct ClassInfo {
     supers: Vec<ClassConstraint>,
     params: Vec<(String, Kind)>,
+    /// The quantified kind variables of the kinds of `params` (Emet ADR 0078).
+    kind_vars: Vec<usize>,
     methods: BTreeMap<String, Ty>,
     defaults: BTreeSet<String>,
 }
@@ -1044,6 +1175,8 @@ pub(crate) type ClassSite = BTreeMap<String, &'static str>;
 pub(crate) struct ResolvedClassSites {
     /// Method references whose standard instances are known concretely.
     pub(crate) concrete: BTreeMap<ByteRange, ClassSite>,
+    /// Method references whose class argument head constructor is known concretely.
+    pub(crate) instances: BTreeMap<ByteRange, BTreeMap<String, String>>,
     /// Method references whose class argument contains a skolem of the
     /// enclosing constrained function: class name to that argument.
     pub(crate) params: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
@@ -1054,13 +1187,35 @@ pub(crate) struct ResolvedClassSites {
 
 impl ResolvedClassSites {
     pub(crate) fn is_empty(&self) -> bool {
-        self.concrete.is_empty() && self.params.is_empty() && self.calls.is_empty()
+        self.concrete.is_empty()
+            && self.instances.is_empty()
+            && self.params.is_empty()
+            && self.calls.is_empty()
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.concrete.extend(other.concrete);
+        self.instances.extend(other.instances);
         self.params.extend(other.params);
         self.calls.extend(other.calls);
+    }
+
+    /// The head type constructor of the instance selected for `class_name` at `span`,
+    /// using `evidence` for the skolems of the enclosing constrained function.
+    pub(crate) fn instance_head(
+        &self,
+        span: ByteRange,
+        class_name: &str,
+        evidence: &BTreeMap<String, Ty>,
+    ) -> Option<String> {
+        if let Some(head) = self.instances.get(&span).and_then(|m| m.get(class_name)) {
+            return Some(head.clone());
+        }
+        let ty = self.params.get(&span)?.get(class_name)?;
+        if evidence.is_empty() {
+            return None;
+        }
+        head_con_name(&subst_evidence(ty, evidence))
     }
 
     /// The standard instances of the method reference at `span`, using
@@ -1230,7 +1385,16 @@ pub struct TypeCheckArtifacts {
     /// The kinds of the parameters of the local `data` and `type` declarations (Emet ADR
     /// 0077).
     pub type_param_kinds: BTreeMap<String, Vec<(String, Kind)>>,
+    /// The kind schemes of the local `data` and `type` declarations (Emet ADR 0078).
+    pub type_kind_schemes: BTreeMap<String, KindScheme>,
+    /// The quantified kind variables and the kinds of the parameters of the local
+    /// classes (Emet ADR 0078).
+    pub class_kind_schemes: BTreeMap<String, ClassKinds>,
 }
+
+/// The quantified kind variables of a class and the kinds of its parameters (Emet ADR
+/// 0078).
+pub type ClassKinds = (Vec<usize>, Vec<(String, Kind)>);
 
 /// Formats a [`Ty`] concisely for LSP hover and signature display.
 #[must_use]
@@ -1498,7 +1662,7 @@ impl BaseTypeEnv {
             env.types.insert(
                 prim.to_owned(),
                 DataInfo {
-                    kind: Kind::Star,
+                    kind: KindScheme::mono(Kind::Star),
                     params: Vec::new(),
                     nonneg_indices: BTreeSet::new(),
                 },
@@ -1516,7 +1680,7 @@ impl BaseTypeEnv {
             env.types.insert(
                 hkt.to_owned(),
                 DataInfo {
-                    kind: Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                    kind: KindScheme::mono(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
                     params: vec![("a".to_owned(), Kind::Star)],
                     nonneg_indices: BTreeSet::new(),
                 },
@@ -1526,10 +1690,10 @@ impl BaseTypeEnv {
             env.types.insert(
                 hkt2.to_owned(),
                 DataInfo {
-                    kind: Kind::Arrow(
+                    kind: KindScheme::mono(Kind::Arrow(
                         Box::new(Kind::Star),
                         Box::new(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
-                    ),
+                    )),
                     params: vec![("a".to_owned(), Kind::Star), ("b".to_owned(), Kind::Star)],
                     nonneg_indices: BTreeSet::new(),
                 },
@@ -1677,7 +1841,7 @@ impl BaseTypeEnv {
             env.types.insert(
                 name.to_owned(),
                 DataInfo {
-                    kind: build_arrow_kind(&params),
+                    kind: KindScheme::mono(build_arrow_kind(&params)),
                     params,
                     nonneg_indices: BTreeSet::new(),
                 },
@@ -1732,7 +1896,7 @@ impl TypeEnv {
                 self.types.insert(
                     opaque.name.clone(),
                     DataInfo {
-                        kind,
+                        kind: KindScheme::mono(kind),
                         params,
                         nonneg_indices: BTreeSet::new(),
                     },
@@ -1913,6 +2077,8 @@ impl BaseTypeEnv {
                 env.builtin_sigs.insert(
                     mname.to_owned(),
                     Scheme {
+                        var_kinds: BTreeMap::new(),
+                        kind_vars: Vec::new(),
                         constraints,
                         ty: mty,
                     },
@@ -1923,6 +2089,7 @@ impl BaseTypeEnv {
                 ClassInfo {
                     supers,
                     params: params.into_iter().map(|(n, k)| (n.to_owned(), k)).collect(),
+                    kind_vars: Vec::new(),
                     methods: method_map,
                     defaults: defaults.iter().map(|s| (*s).to_owned()).collect(),
                 },
@@ -2317,6 +2484,8 @@ impl BaseTypeEnv {
         self.builtin_sigs.insert(
             "not".to_owned(),
             Scheme {
+                var_kinds: BTreeMap::new(),
+                kind_vars: Vec::new(),
                 constraints: Vec::new(),
                 ty: fun_pure(Ty::Bool, Ty::Bool),
             },
@@ -2740,6 +2909,19 @@ struct KindChecker {
     /// the tail of an effect row has kind `Row`; the other variables of a signature are
     /// quantified apart as types and as rows.
     declared: Vec<String>,
+    /// The kind variables that unify with no other kind (Emet ADR 0078): those written in
+    /// the declaration being checked, and those of the kind schemes of the declarations
+    /// already checked.
+    rigid: BTreeSet<usize>,
+    /// The kind variables written in the declaration being checked, by name (Emet ADR
+    /// 0078).
+    kind_var_names: BTreeMap<String, Kind>,
+    /// The `data` and `type` declarations used without instantiating their kind schemes:
+    /// those of the strongly connected component being checked (Emet ADR 0078).
+    mono: BTreeSet<String>,
+    /// Kind variables instantiated or skolemized from a `Scheme` in this engine (Emet ADR
+    /// 0078).
+    from_scheme: BTreeSet<usize>,
 }
 
 impl KindChecker {
@@ -2747,6 +2929,10 @@ impl KindChecker {
         Self {
             bindings: Vec::new(),
             declared: Vec::new(),
+            rigid: BTreeSet::new(),
+            kind_var_names: BTreeMap::new(),
+            mono: BTreeSet::new(),
+            from_scheme: BTreeSet::new(),
         }
     }
 
@@ -2754,6 +2940,14 @@ impl KindChecker {
         let id = self.bindings.len();
         self.bindings.push(None);
         Kind::Var(id)
+    }
+
+    fn fresh_rigid(&mut self) -> Kind {
+        let k = self.fresh();
+        if let Kind::Var(id) = k {
+            self.rigid.insert(id);
+        }
+        k
     }
 
     fn resolve(&self, k: &Kind) -> Kind {
@@ -2767,14 +2961,59 @@ impl KindChecker {
         }
     }
 
-    fn default_star(&self, k: &Kind) -> Kind {
-        match self.resolve(k) {
-            Kind::Var(_) => Kind::Star,
-            Kind::Arrow(a, b) => Kind::Arrow(
-                Box::new(self.default_star(&a)),
-                Box::new(self.default_star(&b)),
-            ),
-            other => other,
+    /// Starts a declaration: the kind variables written in it are its own (Emet ADR 0078).
+    fn begin_kind_scope(&mut self) {
+        self.kind_var_names.clear();
+    }
+
+    /// The kind variables of the resolved kinds `kinds` that are not solved, in the order
+    /// they first appear.
+    fn free_vars(&self, kinds: &[&Kind]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for k in kinds {
+            self.resolve(k).vars_in_order(&mut out);
+        }
+        out
+    }
+
+    /// Generalizes the kind variables of `kinds` that are not solved (Emet ADR 0078): they
+    /// become rigid, so that a later use of the declaration through these kinds does not
+    /// solve them, and are returned as the quantified variables.
+    fn generalize(&mut self, kinds: &[&Kind]) -> Vec<usize> {
+        let vars = self.free_vars(kinds);
+        self.rigid.extend(vars.iter().copied());
+        vars
+    }
+
+    /// A map from the quantified kind variables `vars` to new kind variables.
+    fn instantiation(&mut self, vars: &[usize]) -> BTreeMap<usize, Kind> {
+        vars.iter().map(|v| (*v, self.fresh())).collect()
+    }
+
+    /// The kind scheme `scheme` with its quantified variables replaced by new kind
+    /// variables (Emet ADR 0078).
+    fn instantiate(&mut self, scheme: &KindScheme) -> Kind {
+        let map = self.instantiation(&scheme.vars);
+        scheme.kind.subst(&map)
+    }
+
+    /// The kind `k` of another declaration, whose kind variables are all quantified (the
+    /// kind of a synonym, or of a type of another module), with them replaced by new kind
+    /// variables (Emet ADR 0078).
+    fn instantiate_all(&mut self, k: &Kind) -> Kind {
+        let mut vars = Vec::new();
+        k.vars_in_order(&mut vars);
+        let map = self.instantiation(&vars);
+        k.subst(&map)
+    }
+
+    /// Solves the kind variables that the top-level declaration being checked left
+    /// unsolved and did not generalize to `*` (Emet ADR 0078).
+    fn default_unsolved_to_star(&mut self) {
+        for id in 0..self.bindings.len() {
+            if self.bindings[id].is_none() && !self.rigid.contains(&id) {
+                self.bindings[id] = Some(Kind::Star);
+            }
         }
     }
 
@@ -2786,7 +3025,16 @@ impl KindChecker {
         }
     }
 
+    /// Unifies `k1` with `k2`. A rigid kind variable unifies only with itself and with an
+    /// inference variable (Emet ADR 0078). The kinds of an error are numbered for display.
     fn unify(&mut self, k1: &Kind, k2: &Kind) -> Result<(), (Kind, Kind)> {
+        self.unify_resolved(k1, k2).map_err(|(a, b)| {
+            let numbered = number_kind_vars(&[&a, &b]);
+            (numbered[0].clone(), numbered[1].clone())
+        })
+    }
+
+    fn unify_resolved(&mut self, k1: &Kind, k2: &Kind) -> Result<(), (Kind, Kind)> {
         let r1 = self.resolve(k1);
         let r2 = self.resolve(k2);
         match (r1, r2) {
@@ -2799,6 +3047,19 @@ impl KindChecker {
                 Ok(())
             }
             (Kind::Var(a), Kind::Var(b)) if a == b => Ok(()),
+            (Kind::Var(a), Kind::Var(b)) => {
+                if !self.rigid.contains(&a) {
+                    self.bindings[a] = Some(Kind::Var(b));
+                    Ok(())
+                } else if !self.rigid.contains(&b) {
+                    self.bindings[b] = Some(Kind::Var(a));
+                    Ok(())
+                } else {
+                    Err((Kind::Var(a), Kind::Var(b)))
+                }
+            }
+            (Kind::Var(id), other) if self.rigid.contains(&id) => Err((Kind::Var(id), other)),
+            (other, Kind::Var(id)) if self.rigid.contains(&id) => Err((other, Kind::Var(id))),
             (Kind::Var(id), other) | (other, Kind::Var(id)) => {
                 if self.occurs(id, &other) {
                     Err((Kind::Var(id), other))
@@ -2808,14 +3069,16 @@ impl KindChecker {
                 }
             }
             (Kind::Arrow(a1, b1), Kind::Arrow(a2, b2)) => {
-                self.unify(&a1, &a2)?;
-                self.unify(&b1, &b2)
+                self.unify_resolved(&a1, &a2)?;
+                self.unify_resolved(&b1, &b2)
             }
             (a, b) => Err((a, b)),
         }
     }
 
-    fn lower_kind_expr(&self, ke: &KindExpr) -> Kind {
+    /// Lowers a kind annotation. A kind variable is the rigid kind variable of its name in
+    /// the declaration being checked (Emet ADR 0078).
+    fn lower_kind_expr(&mut self, ke: &KindExpr) -> Kind {
         match ke {
             KindExpr::Star => Kind::Star,
             KindExpr::Value(name) => Kind::Value(name.clone()),
@@ -2824,7 +3087,34 @@ impl KindChecker {
                 Box::new(self.lower_kind_expr(&r.node)),
             ),
             KindExpr::Row => Kind::Row,
+            KindExpr::Var(name) => {
+                if let Some(k) = self.kind_var_names.get(name) {
+                    return k.clone();
+                }
+                let k = self.fresh_rigid();
+                self.kind_var_names.insert(name.clone(), k.clone());
+                k
+            }
         }
+    }
+
+    /// The kind of the type constructor `name` at one of its uses: its kind scheme
+    /// instantiated, or as it is inside the strongly connected component being checked
+    /// (Emet ADR 0078).
+    fn con_kind(&mut self, name: &str, env: &TypeEnv) -> Option<Kind> {
+        if let Some(info) = env.get_type(name) {
+            return Some(if self.mono.contains(name) {
+                info.kind.kind.clone()
+            } else {
+                self.instantiate(&info.kind)
+            });
+        }
+        let syn = env.type_synonyms.get(name)?;
+        Some(if self.mono.contains(name) {
+            syn.kind.clone()
+        } else {
+            self.instantiate_all(&syn.kind)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2879,10 +3169,8 @@ impl KindChecker {
                     .clone(),
             ),
             TypeExpr::Con(name) => {
-                if let Some(info) = env.get_type(name) {
-                    Some(info.kind.clone())
-                } else if let Some(syn) = env.type_synonyms.get(name) {
-                    Some(syn.kind.clone())
+                if let Some(k) = self.con_kind(name, env) {
+                    Some(k)
                 } else {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
@@ -2893,9 +3181,10 @@ impl KindChecker {
                 }
             }
             // The kind of the definition in its module (Emet ADR 0076).
-            TypeExpr::QualifiedCon(segs) => {
-                Some(env.qualified_type_kind(segs).unwrap_or(Kind::Star))
-            }
+            TypeExpr::QualifiedCon(segs) => Some(
+                env.qualified_type_kind(segs)
+                    .map_or(Kind::Star, |k| self.instantiate_all(&k)),
+            ),
             TypeExpr::Forall { binders, ty } => {
                 self.check_forall_kind(file, source, binders, ty, env, var_kinds, bag, false)
             }
@@ -3212,7 +3501,11 @@ impl KindChecker {
             ));
             return;
         }
-        for (arg, (_, expected_k)) in c.node.args.iter().zip(cls.params.iter()) {
+        // The kinds of the parameters with the class's kind scheme instantiated (Emet ADR
+        // 0078).
+        let map = self.instantiation(&cls.kind_vars);
+        let expected: Vec<Kind> = cls.params.iter().map(|(_, k)| k.subst(&map)).collect();
+        for (arg, expected_k) in c.node.args.iter().zip(expected.iter()) {
             if let Some(actual_k) =
                 self.infer_type_expr_kind(file, source, &arg.node, arg.span, env, var_kinds, bag)
                 && let Err((a, b)) = self.unify(&actual_k, expected_k)
@@ -3348,7 +3641,7 @@ fn reject_row_kind(
     source: &str,
     what: &str,
     ke: &Spanned<KindExpr>,
-    kc: &KindChecker,
+    kc: &mut KindChecker,
     bag: &mut DiagnosticBag,
 ) -> Kind {
     let k = kc.lower_kind_expr(&ke.node);
@@ -3511,6 +3804,7 @@ struct LowerCx<'a> {
     type_synonyms: &'a BTreeMap<String, SynonymInfo>,
     env: Option<&'a TypeEnv>,
     row_vars: BTreeSet<String>,
+    kind_var_names: Option<&'a BTreeMap<String, Kind>>,
 }
 
 impl<'a> LowerCx<'a> {
@@ -3519,6 +3813,7 @@ impl<'a> LowerCx<'a> {
             type_synonyms,
             env: None,
             row_vars: BTreeSet::new(),
+            kind_var_names: None,
         }
     }
 
@@ -3527,6 +3822,7 @@ impl<'a> LowerCx<'a> {
             type_synonyms: &env.type_synonyms,
             env: Some(env),
             row_vars: BTreeSet::new(),
+            kind_var_names: None,
         }
     }
 
@@ -3550,7 +3846,7 @@ impl<'a> LowerCx<'a> {
                 .or_else(|| {
                     self.env
                         .and_then(|e| e.get_type(name))
-                        .map(|i| i.kind.clone())
+                        .map(|i| i.kind.kind.clone())
                 }),
             TypeExpr::QualifiedCon(segs) => self.env.and_then(|e| e.qualified_type_kind(segs)),
             _ => None,
@@ -3733,6 +4029,7 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 type_synonyms: cx.type_synonyms,
                 env: cx.env,
                 row_vars: cx.row_vars.clone(),
+                kind_var_names: cx.kind_var_names,
             };
             for b in binders {
                 if is_row(b) {
@@ -3742,13 +4039,17 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 }
             }
             let body = lower_ty(&ty.node, &inner_cx);
+            // Kind variables written in binder annotations share the enclosing signature's
+            // kind scope when present (`cx.kind_var_names`), and are otherwise numbered
+            // apart and instantiated where the `forall` is opened (Emet ADR 0078).
+            let mut kind_vars = BTreeMap::new();
             let mut bs: Vec<(String, Kind)> = binders
                 .iter()
                 .map(|b| {
                     let k = if b.kind.is_none() && is_row(b) {
                         Kind::Row
                     } else {
-                        forall_binder_kind(b, &ty.node, &body)
+                        forall_binder_kind(b, &ty.node, &body, cx.kind_var_names, &mut kind_vars)
                     };
                     (b.name.clone(), k)
                 })
@@ -3815,8 +4116,155 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
     }
 }
 
-fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
-    lower_scheme_cx(ty, &LowerCx::of_type(ty, env))
+/// Collects the free kind variables of `ty` (in `Ty::Forall`, `Ty::Skolem`, `Ty::Meta`,
+/// `Ty::Lam`) into `out` (Emet ADR 0078).
+fn collect_ty_kind_vars(ty: &Ty, out: &mut Vec<usize>) {
+    match ty {
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } | Ty::Eff(_, a) => {
+            collect_ty_kind_vars(a, out);
+        }
+        Ty::Tuple(xs) => {
+            for x in xs {
+                collect_ty_kind_vars(x, out);
+            }
+        }
+        Ty::App(f, a) => {
+            collect_ty_kind_vars(f, out);
+            collect_ty_kind_vars(a, out);
+        }
+        Ty::Fun { param, ret, .. } => {
+            collect_ty_kind_vars(param, out);
+            collect_ty_kind_vars(ret, out);
+        }
+        Ty::SynApp { args, .. } => {
+            for a in args {
+                collect_ty_kind_vars(a, out);
+            }
+        }
+        Ty::Forall { binders, body } => {
+            for (_, k) in binders {
+                k.vars_in_order(out);
+            }
+            collect_ty_kind_vars(body, out);
+        }
+        Ty::Lam { params, body } => {
+            for (_, k) in params {
+                k.vars_in_order(out);
+            }
+            collect_ty_kind_vars(body, out);
+        }
+        Ty::Skolem { kind, .. } | Ty::Meta { kind, .. } => kind.vars_in_order(out),
+        _ => {}
+    }
+}
+
+/// Replaces kind variables in `ty` according to `map` (Emet ADR 0078).
+fn subst_ty_kinds(ty: &Ty, map: &BTreeMap<usize, Kind>) -> Ty {
+    if map.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::List(a) => Ty::List(Box::new(subst_ty_kinds(a, map))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_ty_kinds(a, map))),
+        Ty::Lazy(a) => Ty::Lazy(Box::new(subst_ty_kinds(a, map))),
+        Ty::Refined { var, base, pred } => Ty::Refined {
+            var: var.clone(),
+            base: Box::new(subst_ty_kinds(base, map)),
+            pred: pred.clone(),
+        },
+        Ty::Eff(r, a) => Ty::Eff(r.clone(), Box::new(subst_ty_kinds(a, map))),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_ty_kinds(x, map)).collect()),
+        Ty::App(f, a) => Ty::App(
+            Box::new(subst_ty_kinds(f, map)),
+            Box::new(subst_ty_kinds(a, map)),
+        ),
+        Ty::Fun {
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            param_name: param_name.clone(),
+            param: Box::new(subst_ty_kinds(param, map)),
+            effect: effect.clone(),
+            ret: Box::new(subst_ty_kinds(ret, map)),
+        },
+        Ty::SynApp { name, args } => Ty::SynApp {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_kinds(a, map)).collect(),
+        },
+        Ty::Forall { binders, body } => Ty::Forall {
+            binders: binders
+                .iter()
+                .map(|(n, k)| (n.clone(), k.subst(map)))
+                .collect(),
+            body: Box::new(subst_ty_kinds(body, map)),
+        },
+        Ty::Lam { params, body } => Ty::Lam {
+            params: params
+                .iter()
+                .map(|(n, k)| (n.clone(), k.subst(map)))
+                .collect(),
+            body: Box::new(subst_ty_kinds(body, map)),
+        },
+        Ty::Skolem {
+            id,
+            name,
+            level,
+            origin,
+            kind,
+        } => Ty::Skolem {
+            id: *id,
+            name: name.clone(),
+            level: *level,
+            origin: *origin,
+            kind: kind.subst(map),
+        },
+        Ty::Meta { id, level, kind } => Ty::Meta {
+            id: *id,
+            level: *level,
+            kind: kind.subst(map),
+        },
+        other => other.clone(),
+    }
+}
+
+/// The scheme of the signature `ty`, whose variables have the kinds `var_kinds` that the
+/// kind checker `kc` inferred. The kind variables left open in them are generalized at the
+/// signature (Emet ADR 0078).
+fn signature_scheme(
+    kc: &KindChecker,
+    ty: &TypeExpr,
+    env: &TypeEnv,
+    var_kinds: &BTreeMap<String, Kind>,
+) -> Scheme {
+    let var_kinds: BTreeMap<String, Kind> = var_kinds
+        .iter()
+        .map(|(n, k)| (n.clone(), kc.resolve(k)))
+        .collect();
+    let cx = LowerCx {
+        kind_var_names: Some(&kc.kind_var_names),
+        ..LowerCx::of_type(ty, env)
+    };
+    let lowered = lower_scheme_cx(ty, &cx);
+    let mut kind_vars = kc.free_vars(&var_kinds.values().collect::<Vec<_>>());
+    collect_ty_kind_vars(&lowered.ty, &mut kind_vars);
+    for c in &lowered.constraints {
+        for a in &c.args {
+            collect_ty_kind_vars(a, &mut kind_vars);
+        }
+    }
+    let mut dedup = Vec::new();
+    for v in kind_vars {
+        if !dedup.contains(&v) {
+            dedup.push(v);
+        }
+    }
+    Scheme {
+        var_kinds,
+        kind_vars: dedup,
+        ..lowered
+    }
 }
 
 fn lower_scheme_aliases(ty: &TypeExpr, type_synonyms: &BTreeMap<String, SynonymInfo>) -> Scheme {
@@ -3840,6 +4288,8 @@ fn lower_scheme_cx(ty: &TypeExpr, cx: &LowerCx<'_>) -> Scheme {
         }
     }
     Scheme {
+        var_kinds: BTreeMap::new(),
+        kind_vars: Vec::new(),
         constraints,
         ty: lower_ty(cur, cx),
     }
@@ -3898,9 +4348,15 @@ fn app_ty(f: Ty, a: Ty) -> Ty {
 /// of the lowered body `lowered` (the tail of an effect row, or a row argument) and not a
 /// type there (Emet ADR 0077); else the arrow kind of `*`s for the most arguments the
 /// binder is applied to in `body` (Emet ADR 0076).
-fn forall_binder_kind(binder: &TypeParam, body: &TypeExpr, lowered: &Ty) -> Kind {
+fn forall_binder_kind(
+    binder: &TypeParam,
+    body: &TypeExpr,
+    lowered: &Ty,
+    shared_kind_vars: Option<&BTreeMap<String, Kind>>,
+    kind_vars: &mut BTreeMap<String, usize>,
+) -> Kind {
     if let Some(k) = &binder.kind {
-        return lower_kind_expr_static(&k.node);
+        return lower_kind_expr_with_shared(&k.node, shared_kind_vars, kind_vars);
     }
     let mut rows = BTreeSet::new();
     collect_free_row_vars(lowered, &mut rows);
@@ -3917,15 +4373,28 @@ fn forall_binder_kind(binder: &TypeParam, body: &TypeExpr, lowered: &Ty) -> Kind
     kind
 }
 
-fn lower_kind_expr_static(ke: &KindExpr) -> Kind {
+/// Lowers a kind annotation using `shared` kind variables from the enclosing signature when
+/// present, falling back to `kind_vars` (Emet ADR 0078).
+fn lower_kind_expr_with_shared(
+    ke: &KindExpr,
+    shared: Option<&BTreeMap<String, Kind>>,
+    kind_vars: &mut BTreeMap<String, usize>,
+) -> Kind {
     match ke {
         KindExpr::Star => Kind::Star,
         KindExpr::Value(name) => Kind::Value(name.clone()),
         KindExpr::Arrow(l, r) => Kind::Arrow(
-            Box::new(lower_kind_expr_static(&l.node)),
-            Box::new(lower_kind_expr_static(&r.node)),
+            Box::new(lower_kind_expr_with_shared(&l.node, shared, kind_vars)),
+            Box::new(lower_kind_expr_with_shared(&r.node, shared, kind_vars)),
         ),
         KindExpr::Row => Kind::Row,
+        KindExpr::Var(name) => {
+            if let Some(k) = shared.and_then(|s| s.get(name)) {
+                return k.clone();
+            }
+            let next = kind_vars.len();
+            Kind::Var(*kind_vars.entry(name.clone()).or_insert(next))
+        }
     }
 }
 
@@ -4057,6 +4526,8 @@ fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, Synonym
         return lower_scheme_aliases(&ty.node, type_synonyms);
     }
     Scheme {
+        var_kinds: BTreeMap::new(),
+        kind_vars: Vec::new(),
         constraints: Vec::new(),
         ty: Ty::Unit,
     }
@@ -4712,12 +5183,18 @@ struct TypeEngine<'a> {
     /// Set while the first-order rule is tried for a deferred application, and while the
     /// deferred applications are tried again at the end.
     no_defer: bool,
+    /// The kinds of the inference variables and skolems, shared with the kind checks of
+    /// the local signatures (Emet ADR 0078).
+    kinds: KindChecker,
+    /// The kind of each inference variable, by id (Emet ADR 0078).
+    meta_kinds: Vec<Kind>,
 }
 
 /// The state of the inference variables, to try a unification and undo it.
 struct MetaSnapshot {
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
+    kind_bindings: Vec<Option<Kind>>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -4747,6 +5224,8 @@ impl<'a> TypeEngine<'a> {
             pending_applications: Vec::new(),
             current_span: ByteRange::new(0, 0),
             no_defer: false,
+            kinds: KindChecker::new(),
+            meta_kinds: Vec::new(),
         }
     }
 
@@ -4754,6 +5233,7 @@ impl<'a> TypeEngine<'a> {
         MetaSnapshot {
             metas: self.metas.clone(),
             row_metas: self.row_metas.clone(),
+            kind_bindings: self.kinds.bindings.clone(),
         }
     }
 
@@ -4765,6 +5245,9 @@ impl<'a> TypeEngine<'a> {
         let rn = self.row_metas.len();
         self.row_metas = s.row_metas;
         self.row_metas.resize(rn, None);
+        let kn = self.kinds.bindings.len();
+        self.kinds.bindings = s.kind_bindings;
+        self.kinds.bindings.resize(kn, None);
     }
 
     /// Whether `ty` is a skolem of an inner `forall` (Emet ADR 0076). The skolems of the
@@ -4786,8 +5269,8 @@ impl<'a> TypeEngine<'a> {
     }
 
     /// A new skolem of `forall` at the current level (Emet ADR 0076).
-    fn fresh_forall_skolem(&mut self, name: &str) -> Ty {
-        self.fresh_skolem(name)
+    fn fresh_forall_skolem(&mut self, name: &str, kind: Kind) -> Ty {
+        self.fresh_skolem(name, kind)
     }
 
     fn fresh_forall_row_skolem(&mut self, name: &str) -> EffRow {
@@ -4799,21 +5282,48 @@ impl<'a> TypeEngine<'a> {
         &mut self,
         binders: &[(String, Kind)],
         body: &Ty,
-        mut ty_of: impl FnMut(&mut Self, &str) -> Ty,
+        mut ty_of: impl FnMut(&mut Self, &str, Kind) -> Ty,
         mut row_of: impl FnMut(&mut Self, &str) -> EffRow,
     ) -> Ty {
+        let kinds = self.forall_binder_kinds(binders);
         let mut map = BTreeMap::new();
         let mut row_map = BTreeMap::new();
-        for (name, kind) in binders {
+        for ((name, kind), k) in binders.iter().zip(kinds) {
             if *kind == Kind::Row {
                 let r = row_of(self, name);
                 row_map.insert(name.clone(), r);
             } else {
-                let t = ty_of(self, name);
+                let t = ty_of(self, name, k);
                 map.insert(name.clone(), t);
             }
         }
         subst_ty_with_rows(body, &map, &row_map)
+    }
+
+    /// The kinds of the binders of a `forall` in this engine (Emet ADR 0078): an annotated
+    /// binder has its annotation with the kind variables replaced by new ones, and the kind
+    /// of a binder without an annotation is a new kind variable, which the uses solve.
+    fn forall_binder_kinds(&mut self, binders: &[(String, Kind)]) -> Vec<Kind> {
+        let mut vars = Vec::new();
+        for (_, k) in binders {
+            k.vars_in_order(&mut vars);
+        }
+        vars.retain(|v| !self.kinds.from_scheme.contains(v) && !self.kinds.rigid.contains(v));
+        let map = self.kinds.instantiation(&vars);
+        binders
+            .iter()
+            .map(|(_, k)| {
+                let mut own = Vec::new();
+                k.vars_in_order(&mut own);
+                if own.is_empty() && matches!(k, Kind::Star | Kind::Arrow(..)) {
+                    // The arrow kinds of `*` that ADR 0076 gives a binder without an
+                    // annotation are not known to be its kind.
+                    self.kinds.fresh()
+                } else {
+                    k.subst(&map)
+                }
+            })
+            .collect()
     }
 
     /// Replaces the binders of the `forall` at the head of `ty` by new inference variables,
@@ -4824,7 +5334,7 @@ impl<'a> TypeEngine<'a> {
             cur = self.open_forall(
                 &binders,
                 &body,
-                |e, _| e.fresh_meta(),
+                |e, _, k| e.fresh_meta_of(k),
                 |e, _| e.fresh_row_meta(),
             );
         }
@@ -4847,14 +5357,21 @@ impl<'a> TypeEngine<'a> {
             .push((span, row.clone(), self.locally_handled_effects.clone()));
     }
 
+    /// A new inference variable whose kind is a new kind variable (Emet ADR 0078).
     fn fresh_meta(&mut self) -> Ty {
-        self.fresh_meta_at(self.level)
+        let kind = self.kinds.fresh();
+        self.fresh_meta_at(self.level, kind)
     }
 
-    fn fresh_meta_at(&mut self, level: usize) -> Ty {
+    fn fresh_meta_of(&mut self, kind: Kind) -> Ty {
+        self.fresh_meta_at(self.level, kind)
+    }
+
+    fn fresh_meta_at(&mut self, level: usize, kind: Kind) -> Ty {
         let id = self.metas.len();
         self.metas.push(None);
-        Ty::Meta { id, level }
+        self.meta_kinds.push(kind.clone());
+        Ty::Meta { id, level, kind }
     }
 
     fn fresh_row_tail_meta(&mut self) -> RowTail {
@@ -4876,11 +5393,17 @@ impl<'a> TypeEngine<'a> {
 
     /// A new skolem of a skolemization at the current level: of an inner `forall`, or of
     /// the head of a signature at level 0 (Emet ADR 0076).
-    fn fresh_skolem(&mut self, name: &str) -> Ty {
-        self.fresh_skolem_at(name, self.level, SkolemOrigin::Forall)
+    fn fresh_skolem(&mut self, name: &str, kind: Kind) -> Ty {
+        self.fresh_skolem_at(name, self.level, SkolemOrigin::Forall, kind)
     }
 
-    fn fresh_skolem_at(&mut self, name: &str, level: usize, origin: SkolemOrigin) -> Ty {
+    fn fresh_skolem_at(
+        &mut self,
+        name: &str,
+        level: usize,
+        origin: SkolemOrigin,
+        kind: Kind,
+    ) -> Ty {
         let id = self.next_skolem;
         self.next_skolem += 1;
         Ty::Skolem {
@@ -4888,6 +5411,7 @@ impl<'a> TypeEngine<'a> {
             name: name.to_owned(),
             level,
             origin,
+            kind,
         }
     }
 
@@ -5080,14 +5604,101 @@ impl<'a> TypeEngine<'a> {
     /// Solves the inference variable `id` to `ty` (Emet ADR 0076): `ty` has no `forall`
     /// (predicativity), and no skolem of `forall` of a level inside `id`'s (escape). The
     /// inference variables of `ty` of a level inside `id`'s move out to `id`'s level.
+    /// The kind of `id` and the kind of `ty` unify, or it is `E02110` (Emet ADR 0078).
     fn bind_meta(&mut self, id: usize, level: usize, ty: &Ty) -> Result<(), TypeErrKind> {
         let ty = self.resolve(ty);
+        let kind = self.meta_kinds[id].clone();
         if ty_has_forall(&ty) {
-            return Err(TypeErrKind::mismatch(ty, Ty::Meta { id, level }));
+            return Err(TypeErrKind::mismatch(ty, Ty::Meta { id, level, kind }));
+        }
+        if let Some(k) = self.kind_of(&ty)
+            && let Err((found, expected)) = self.kinds.unify(&k, &kind)
+        {
+            return Err(TypeErrKind::KindMismatch(Box::new((ty, found, expected))));
         }
         self.check_escape_ty(level, &ty)?;
         self.metas[id] = Some(ty);
         Ok(())
+    }
+
+    /// The kind of the type `ty` (Emet ADR 0078), from the kinds of the type constructors
+    /// (their kind schemes instantiated), of the inference variables and of the skolems.
+    /// `None` when a part of `ty` has no known kind, or the parts do not fit.
+    fn kind_of(&mut self, ty: &Ty) -> Option<Kind> {
+        self.kind_of_in(ty, &BTreeMap::new())
+    }
+
+    fn kind_of_in(&mut self, ty: &Ty, vars: &BTreeMap<String, Kind>) -> Option<Kind> {
+        match ty {
+            Ty::Nat
+            | Ty::Int
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Char
+            | Ty::String
+            | Ty::Symbol
+            | Ty::List(_)
+            | Ty::Maybe(_)
+            | Ty::Tuple(_)
+            | Ty::Fun { .. }
+            | Ty::Eff(..)
+            | Ty::Forall { .. } => Some(Kind::Star),
+            Ty::Lazy(inner) | Ty::Refined { base: inner, .. } => self.kind_of_in(inner, vars),
+            Ty::Meta { id, .. } => self.meta_kinds.get(*id).cloned(),
+            Ty::Skolem { kind, .. } => Some(kind.clone()),
+            Ty::Var(name) => vars.get(name).cloned(),
+            Ty::IntLit(_) | Ty::Arith(..) => Some(Kind::Value("Int".to_owned())),
+            Ty::Lit(l) => Some(Kind::Value(
+                match l {
+                    TypeLit::Str(_) => "String",
+                    TypeLit::Char(_) => "Char",
+                    TypeLit::Rat(_) => "Rat",
+                    TypeLit::Symbol(_) => "Symbol",
+                }
+                .to_owned(),
+            )),
+            Ty::Row(_) => Some(Kind::Row),
+            Ty::Con(name) => match name.as_str() {
+                "List" | "Maybe" => Some(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                _ if name.contains('.') => {
+                    let segs: Vec<String> = name.split('.').map(str::to_owned).collect();
+                    let k = self.env.qualified_type_kind(&segs)?;
+                    Some(self.kinds.instantiate_all(&k))
+                }
+                _ => self.kinds.con_kind(name, self.env),
+            },
+            Ty::App(f, a) => {
+                let fk = self.kind_of_in(f, vars)?;
+                let ak = self.kind_of_in(a, vars)?;
+                self.apply_kind(&fk, &ak)
+            }
+            Ty::SynApp { name, args } => {
+                let mut k = self.kinds.con_kind(name, self.env)?;
+                for a in args {
+                    let ak = self.kind_of_in(a, vars)?;
+                    k = self.apply_kind(&k, &ak)?;
+                }
+                Some(k)
+            }
+            Ty::Lam { params, body } => {
+                let mut inner = vars.clone();
+                inner.extend(params.iter().cloned());
+                let mut k = self.kind_of_in(body, &inner)?;
+                for (_, pk) in params.iter().rev() {
+                    k = Kind::Arrow(Box::new(pk.clone()), Box::new(k));
+                }
+                Some(k)
+            }
+        }
+    }
+
+    /// The kind of a type of kind `fk` applied to one of kind `ak`.
+    fn apply_kind(&mut self, fk: &Kind, ak: &Kind) -> Option<Kind> {
+        let res = self.kinds.fresh();
+        let arrow = Kind::Arrow(Box::new(ak.clone()), Box::new(res.clone()));
+        self.kinds.unify(fk, &arrow).ok()?;
+        Some(self.kinds.resolve(&res))
     }
 
     /// Solves the row inference variable `id` to `row`, as [`Self::bind_meta`] does.
@@ -5116,8 +5727,12 @@ impl<'a> TypeEngine<'a> {
             }
             // An inference variable of an inner level moves out by becoming a new
             // variable of `level`.
-            Ty::Meta { id: mid, level: l } if *l > level => {
-                let outer = self.fresh_meta_at(level);
+            Ty::Meta {
+                id: mid,
+                level: l,
+                kind,
+            } if *l > level => {
+                let outer = self.fresh_meta_at(level, kind.clone());
                 self.metas[*mid] = Some(outer);
                 Ok(())
             }
@@ -5170,6 +5785,42 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// A map from the generalized kind variables of `scheme` to new kind variables in this
+    /// engine (rigid when `rigid`), recorded in `self.kinds.from_scheme` (Emet ADR 0078).
+    fn scheme_kind_map(&mut self, scheme: &Scheme, rigid: bool) -> BTreeMap<usize, Kind> {
+        scheme
+            .kind_vars
+            .iter()
+            .map(|v| {
+                let k = if rigid {
+                    self.kinds.fresh_rigid()
+                } else {
+                    self.kinds.fresh()
+                };
+                if let Kind::Var(id) = k {
+                    self.kinds.from_scheme.insert(id);
+                }
+                (*v, k)
+            })
+            .collect()
+    }
+
+    /// The kinds of the variables `vars` of `scheme`, using `kmap` (Emet ADR 0078). A
+    /// variable without a known kind has a new kind variable.
+    fn scheme_var_kinds_with(
+        &mut self,
+        scheme: &Scheme,
+        vars: &BTreeSet<String>,
+        kmap: &BTreeMap<usize, Kind>,
+    ) -> Vec<Kind> {
+        vars.iter()
+            .map(|v| match scheme.var_kinds.get(v) {
+                Some(k) => k.subst(kmap),
+                None => self.kinds.fresh(),
+            })
+            .collect()
+    }
+
     fn instantiate_scheme(&mut self, scheme: &Scheme, span: ByteRange) -> Ty {
         let mut vars = BTreeSet::new();
         collect_free_vars(&scheme.ty, &mut vars);
@@ -5180,9 +5831,13 @@ impl<'a> TypeEngine<'a> {
         }
         let mut row_vars = BTreeSet::new();
         collect_free_row_vars(&scheme.ty, &mut row_vars);
+        // The inference variables have the kinds of the variables, with the generalized
+        // kind variables instantiated (Emet ADR 0078).
+        let kmap = self.scheme_kind_map(scheme, false);
+        let kinds = self.scheme_var_kinds_with(scheme, &vars, &kmap);
         let mut map = BTreeMap::new();
-        for v in vars {
-            map.insert(v, self.fresh_meta());
+        for (v, k) in vars.into_iter().zip(kinds) {
+            map.insert(v, self.fresh_meta_of(k));
         }
         let mut row_map = BTreeMap::new();
         for rv in row_vars {
@@ -5200,7 +5855,7 @@ impl<'a> TypeEngine<'a> {
         if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() {
             self.pending_calls.push((span, map.clone()));
         }
-        let inst = subst_ty_with_rows(&scheme.ty, &map, &row_map);
+        let inst = subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap);
         // A variable of a `forall` type, such as a rank-2 parameter, is instantiated
         // where it is used (Emet ADR 0076).
         let inst = self.instantiate_forall(&inst);
@@ -5271,9 +5926,13 @@ impl<'a> TypeEngine<'a> {
         }
         let mut row_vars = BTreeSet::new();
         collect_free_row_vars(&scheme.ty, &mut row_vars);
+        // The skolems have the kinds of the variables, and the generalized kind variables
+        // are rigid in the body (Emet ADR 0078).
+        let kmap = self.scheme_kind_map(scheme, true);
+        let kinds = self.scheme_var_kinds_with(scheme, &vars, &kmap);
         let mut map = BTreeMap::new();
-        for v in vars {
-            let sk = self.fresh_skolem(&v);
+        for (v, k) in vars.into_iter().zip(kinds) {
+            let sk = self.fresh_skolem(&v, k);
             map.insert(v, sk);
         }
         let mut row_map = BTreeMap::new();
@@ -5286,10 +5945,18 @@ impl<'a> TypeEngine<'a> {
             .iter()
             .map(|c| ClassConstraint {
                 class_name: c.class_name.clone(),
-                args: c.args.iter().map(|a| subst_ty(a, &map)).collect(),
+                args: c
+                    .args
+                    .iter()
+                    .map(|a| subst_ty_kinds(&subst_ty(a, &map), &kmap))
+                    .collect(),
             })
             .collect();
-        (assumed, subst_ty_with_rows(&scheme.ty, &map, &row_map), map)
+        (
+            assumed,
+            subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap),
+            map,
+        )
     }
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
@@ -5438,7 +6105,29 @@ impl<'a> TypeEngine<'a> {
             .map(|(idx, id)| (*id, RowTail::Var(format!("__re{idx}"))))
             .collect();
         let resolved = self.resolve(ty);
+        // The kinds of the generalized variables, and the kind variables left in them that
+        // no variable of the environment has, generalized with them (Emet ADR 0078 I10).
+        let var_kinds: BTreeMap<String, Kind> = map
+            .iter()
+            .filter_map(|(id, v)| match v {
+                Ty::Var(name) => Some((name.clone(), self.kinds.resolve(&self.meta_kinds[*id]))),
+                _ => None,
+            })
+            .collect();
+        let env_kinds: Vec<&Kind> = env_metas
+            .iter()
+            .filter_map(|id| self.meta_kinds.get(*id))
+            .collect();
+        let env_kind_vars = self.kinds.free_vars(&env_kinds);
+        let kind_vars: Vec<usize> = self
+            .kinds
+            .free_vars(&var_kinds.values().collect::<Vec<_>>())
+            .into_iter()
+            .filter(|v| !env_kind_vars.contains(v))
+            .collect();
         Scheme {
+            var_kinds,
+            kind_vars,
             constraints: Vec::new(),
             ty: replace_metas_with_vars_and_rows(&resolved, &map, &row_map),
         }
@@ -5506,7 +6195,7 @@ impl<'a> TypeEngine<'a> {
 
         match (&a, &e) {
             (Ty::Meta { id: id1, .. }, Ty::Meta { id: id2, .. }) if id1 == id2 => Ok(()),
-            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
+            (Ty::Meta { id, level, .. }, other) | (other, Ty::Meta { id, level, .. }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, e))
                 } else {
@@ -5660,7 +6349,7 @@ impl<'a> TypeEngine<'a> {
             return r;
         }
         match (&a, &b) {
-            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
+            (Ty::Meta { id, level, .. }, other) | (other, Ty::Meta { id, level, .. }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, b))
                 } else {
@@ -5733,7 +6422,15 @@ impl<'a> TypeEngine<'a> {
                     body: t2,
                 },
             ) => {
-                if b1.len() != b2.len() || b1.iter().zip(b2).any(|((_, s1), (_, s2))| s1 != s2) {
+                if b1.len() != b2.len()
+                    || b1.iter().zip(b2).any(|((_, s1), (_, s2))| {
+                        if *s1 == Kind::Row || *s2 == Kind::Row {
+                            s1 != s2
+                        } else {
+                            self.kinds.unify(s1, s2).is_err()
+                        }
+                    })
+                {
                     return Some(Err(TypeErrKind::mismatch(a.clone(), e.clone())));
                 }
                 self.level += 1;
@@ -5743,13 +6440,14 @@ impl<'a> TypeEngine<'a> {
                     BTreeMap::new(),
                     BTreeMap::new(),
                 );
-                for ((n1, k), (n2, _)) in b1.iter().zip(b2) {
+                let kinds = self.forall_binder_kinds(b1);
+                for (((n1, k), (n2, _)), sk_kind) in b1.iter().zip(b2).zip(kinds) {
                     if *k == Kind::Row {
                         let row = self.fresh_forall_row_skolem(n1);
                         r1.insert(n1.clone(), row.clone());
                         r2.insert(n2.clone(), row);
                     } else {
-                        let sk = self.fresh_forall_skolem(n1);
+                        let sk = self.fresh_forall_skolem(n1, sk_kind);
                         m1.insert(n1.clone(), sk.clone());
                         m2.insert(n2.clone(), sk);
                     }
@@ -5785,7 +6483,8 @@ impl<'a> TypeEngine<'a> {
             let mut ee = e.clone();
             for i in 0..n {
                 // Level 0: these skolems are never inner `forall` skolems.
-                let sk = self.fresh_skolem_at(&format!("t{i}"), 0, SkolemOrigin::Forall);
+                let kind = self.kinds.fresh();
+                let sk = self.fresh_skolem_at(&format!("t{i}"), 0, SkolemOrigin::Forall, kind);
                 aa = Ty::App(Box::new(aa), Box::new(sk.clone()));
                 ee = Ty::App(Box::new(ee), Box::new(sk));
             }
@@ -5802,6 +6501,7 @@ impl<'a> TypeEngine<'a> {
             let Ty::Meta {
                 id: fid,
                 level: flevel,
+                ..
             } = head
             else {
                 continue;
@@ -5844,7 +6544,10 @@ impl<'a> TypeEngine<'a> {
         let mut kinds = Vec::with_capacity(args.len());
         for t in args {
             let (id, kind) = match t {
-                Ty::Skolem { id, .. } if is_inner_forall_skolem(t, flevel) => (*id, Kind::Star),
+                // The parameter has the skolem's kind (Emet ADR 0078).
+                Ty::Skolem { id, kind, .. } if is_inner_forall_skolem(t, flevel) => {
+                    (*id, kind.clone())
+                }
                 Ty::Row(EffRow {
                     effects,
                     tail:
@@ -6117,6 +6820,16 @@ impl<'a> TypeEngine<'a> {
                     span_for(self.file, self.source, span),
                     format!(
                         "effect row is not polymorphic enough: expected `{expected}`, found `{found}`"
+                    ),
+                ));
+            }
+            TypeErrKind::KindMismatch(err) => {
+                let (ty, found, expected) = *err;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02110"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "kind mismatch: `{ty}` has kind `{found}`, but the inferred type needs kind `{expected}`"
                     ),
                 ));
             }
@@ -6812,8 +7525,8 @@ impl<'a> TypeEngine<'a> {
                     return self.fresh_meta();
                 };
                 let mut map = BTreeMap::new();
-                for q in &cdef.quantified_vars {
-                    map.insert(q.clone(), self.fresh_meta());
+                for (q, m) in self.ctor_metas(cdef) {
+                    map.insert(q, m);
                 }
                 let row_map = self.ctor_row_map(cdef);
                 let mut seen = BTreeSet::new();
@@ -6946,8 +7659,8 @@ impl<'a> TypeEngine<'a> {
                             && let Some(idx) = fnames.iter().position(|f| f == field)
                         {
                             let mut map = BTreeMap::new();
-                            for q in &cdef.quantified_vars {
-                                map.insert(q.clone(), self.fresh_meta());
+                            for (q, m) in self.ctor_metas(cdef) {
+                                map.insert(q, m);
                             }
                             let row_map = self.ctor_row_map(cdef);
                             let ret = subst_ty_with_rows(&cdef.ret_type, &map, &row_map);
@@ -8214,10 +8927,36 @@ impl<'a> TypeEngine<'a> {
             .collect()
     }
 
+    /// The kinds of the variables of the constructor `cdef` that are parameters of its
+    /// type, with the type's kind scheme instantiated (Emet ADR 0078).
+    fn ctor_var_kinds(&mut self, cdef: &CtorDef) -> BTreeMap<String, Kind> {
+        let Some(info) = self.env.get_type(&cdef.type_name) else {
+            return BTreeMap::new();
+        };
+        let map = self.kinds.instantiation(&info.kind.vars);
+        info.params
+            .iter()
+            .map(|(p, k)| (p.clone(), k.subst(&map)))
+            .collect()
+    }
+
+    /// New inference variables for the variables of the constructor `cdef`, of their kinds
+    /// (Emet ADR 0078).
+    fn ctor_metas(&mut self, cdef: &CtorDef) -> Vec<(String, Ty)> {
+        let mut kinds = self.ctor_var_kinds(cdef);
+        cdef.quantified_vars
+            .iter()
+            .map(|q| {
+                let kind = kinds.remove(q).unwrap_or_else(|| self.kinds.fresh());
+                (q.clone(), self.fresh_meta_of(kind))
+            })
+            .collect()
+    }
+
     fn instantiate_ctor_type(&mut self, cdef: &CtorDef) -> Ty {
         let mut map = BTreeMap::new();
-        for q in &cdef.quantified_vars {
-            map.insert(q.clone(), self.fresh_meta());
+        for (q, m) in self.ctor_metas(cdef) {
+            map.insert(q, m);
         }
         let row_map = self.ctor_row_map(cdef);
         let mut ty = subst_ty_with_rows(&cdef.ret_type, &map, &row_map);
@@ -8263,6 +9002,8 @@ impl<'a> TypeEngine<'a> {
                 scope.insert(
                     name.clone(),
                     Scheme {
+                        var_kinds: BTreeMap::new(),
+                        kind_vars: Vec::new(),
                         constraints: Vec::new(),
                         ty: bound_ty,
                     },
@@ -8523,9 +9264,11 @@ impl<'a> TypeEngine<'a> {
         local_eqs: &mut BTreeMap<usize, Ty>,
     ) -> Option<Vec<Ty>> {
         // Instantiate constructor quantified variables with fresh skolem-like pattern vars
+        let mut kinds = self.ctor_var_kinds(cdef);
         let mut map = BTreeMap::new();
         for q in &cdef.quantified_vars {
-            let sk = self.fresh_skolem_at(q, self.level, SkolemOrigin::Gadt);
+            let kind = kinds.remove(q).unwrap_or_else(|| self.kinds.fresh());
+            let sk = self.fresh_skolem_at(q, self.level, SkolemOrigin::Gadt, kind);
             map.insert(q.clone(), sk);
         }
         // The rows of the parameters of kind `Row` come from the scrutinee (Emet ADR 0077).
@@ -8653,12 +9396,18 @@ impl<'a> TypeEngine<'a> {
         // Default ambiguous numeric metas via module `default (...)` (default `Rat`).
         let num_ids: Vec<usize> = self.numeric_metas.iter().copied().collect();
         for id in num_ids {
-            if matches!(self.resolve(&Ty::Meta { id, level: 0 }), Ty::Meta { .. })
-                && let Some(def) = self
-                    .env
-                    .default_types
-                    .iter()
-                    .find(|t| t.numeric_tier().is_some())
+            if matches!(
+                self.resolve(&Ty::Meta {
+                    id,
+                    level: 0,
+                    kind: self.meta_kinds[id].clone(),
+                }),
+                Ty::Meta { .. }
+            ) && let Some(def) = self
+                .env
+                .default_types
+                .iter()
+                .find(|t| t.numeric_tier().is_some())
             {
                 self.metas[id] = Some(def.clone());
             }
@@ -8687,7 +9436,6 @@ impl<'a> TypeEngine<'a> {
                 continue;
             }
             if self.env.resolved_class_sites.is_some()
-                && is_lowered_standard_class(&c.class_name)
                 && let [ty] = c.args.as_slice()
             {
                 if ty_has_skolem(ty) {
@@ -8697,13 +9445,22 @@ impl<'a> TypeEngine<'a> {
                         .or_default()
                         .insert(c.class_name.clone(), ty.clone());
                 } else {
-                    let concrete = concretize(&c.class_name, ty);
-                    if !concrete.is_empty() {
+                    if let Some(head) = head_con_name(ty) {
                         self.resolved_class_sites
-                            .concrete
+                            .instances
                             .entry(ob.span)
                             .or_default()
-                            .extend(concrete);
+                            .insert(c.class_name.clone(), head);
+                    }
+                    if is_lowered_standard_class(&c.class_name) {
+                        let concrete = concretize(&c.class_name, ty);
+                        if !concrete.is_empty() {
+                            self.resolved_class_sites
+                                .concrete
+                                .entry(ob.span)
+                                .or_default()
+                                .extend(concrete);
+                        }
                     }
                 }
             }
@@ -8805,6 +9562,9 @@ enum TypeErrKind {
     EffectMismatch(Box<(EffRow, EffRow)>),
     /// The skolem of `forall` named here would leave its scope (Emet ADR 0076).
     Escape(String),
+    /// A type of the kind `found` for an inference variable of the kind `expected` (Emet
+    /// ADR 0078).
+    KindMismatch(Box<(Ty, Kind, Kind)>),
 }
 
 impl TypeErrKind {
@@ -9766,7 +10526,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
                             match &d.node {
                                 Decl::Data { vis, name, .. } if *vis != VisibilitySpec::Private => {
                                     if let Some(info) = dep_env.get_type(name) {
-                                        pub_kinds.insert(name.clone(), info.kind.clone());
+                                        pub_kinds.insert(name.clone(), info.kind.kind.clone());
                                     }
                                 }
                                 Decl::TypeAlias { vis, name, .. }
@@ -10125,8 +10885,10 @@ fn strongly_connected(
 /// synonym that refers to itself through synonyms is `E02120` and stays opaque; the other
 /// synonyms are lowered after the synonyms they use. The kinds of the declarations are
 /// inferred for each strongly connected component of their dependencies, and the kind
-/// variables that a component leaves open become `*`. The kind errors of the declarations
-/// are reported later, when their constructors and uses are checked.
+/// variables that a component leaves open are generalized (Emet ADR 0078). The kind errors
+/// of the declarations are reported later, when their constructors and uses are checked;
+/// for that, each declaration is returned with its component and the kind variables
+/// written in it.
 fn register_type_decls(
     file: &str,
     source: &str,
@@ -10134,7 +10896,8 @@ fn register_type_decls(
     env: &mut TypeEnv,
     kc: &mut KindChecker,
     bag: &mut DiagnosticBag,
-) {
+) -> BTreeMap<String, DeclKindScope> {
+    let mut scopes = BTreeMap::new();
     let mut decls: Vec<(String, LocalTypeDecl<'_>)> = Vec::new();
     let mut seen = BTreeSet::new();
     for decl in &module.decls {
@@ -10211,8 +10974,12 @@ fn register_type_decls(
     let mut scratch = DiagnosticBag::new();
     for scc in strongly_connected(&names, &edges) {
         let mut results: BTreeMap<String, DeclKinds> = BTreeMap::new();
+        let mut kind_var_names: BTreeMap<String, BTreeMap<String, Kind>> = BTreeMap::new();
+        // The declarations of the component are used as they are (Emet ADR 0078).
+        kc.mono = scc.iter().cloned().collect();
         for n in &scc {
             let d = by_name[n.as_str()];
+            kc.begin_kind_scope();
             let params: Vec<(String, Kind)> = d
                 .params()
                 .iter()
@@ -10224,12 +10991,13 @@ fn register_type_decls(
                     (p.name.clone(), k)
                 })
                 .collect();
+            kind_var_names.insert(n.clone(), kc.kind_var_names.clone());
             match d {
                 LocalTypeDecl::Data { .. } => {
                     env.types.insert(
                         n.clone(),
                         DataInfo {
-                            kind: build_arrow_kind(&params),
+                            kind: KindScheme::mono(build_arrow_kind(&params)),
                             params: params.clone(),
                             nonneg_indices: BTreeSet::new(),
                         },
@@ -10256,6 +11024,7 @@ fn register_type_decls(
             // kind `Row` (Emet ADR 0077).
             let declared = kc.declared.len();
             kc.declared.extend(params.iter().map(|(p, _)| p.clone()));
+            kc.kind_var_names = kind_var_names[n].clone();
             match by_name[n.as_str()] {
                 LocalTypeDecl::Data { ctors, .. } => {
                     for c in *ctors {
@@ -10303,31 +11072,44 @@ fn register_type_decls(
             }
             kc.declared.truncate(declared);
         }
+        // The kind variables left open are generalized, not defaulted to `*` (Emet ADR
+        // 0078 I1).
         for n in &scc {
             let (params, res) = &results[n];
             let params: Vec<(String, Kind)> = params
                 .iter()
-                .map(|(p, k)| (p.clone(), kc.default_star(k)))
+                .map(|(p, k)| (p.clone(), kc.resolve(k)))
                 .collect();
             match res {
                 None => {
+                    let kind = build_arrow_kind(&params);
+                    let vars = kc.generalize(&[&kind]);
                     if let Some(info) = env.types.get_mut(n) {
-                        info.kind = build_arrow_kind(&params);
+                        info.kind = KindScheme { vars, kind };
                         info.params = params;
                     }
                 }
                 Some(r) => {
-                    let kind = params.iter().rev().fold(kc.default_star(r), |acc, (_, k)| {
+                    let kind = params.iter().rev().fold(kc.resolve(r), |acc, (_, k)| {
                         Kind::Arrow(Box::new(k.clone()), Box::new(acc))
                     });
+                    let _ = kc.generalize(&[&kind]);
                     if let Some(syn) = env.type_synonyms.get_mut(n) {
                         syn.params = params;
                         syn.kind = kind;
                     }
                 }
             }
+            scopes.insert(
+                n.clone(),
+                DeclKindScope {
+                    component: scc.clone(),
+                    kind_var_names: kind_var_names[n].clone(),
+                },
+            );
         }
     }
+    kc.mono.clear();
     // The bodies of the synonyms, after the kinds of their parameters (Emet ADR 0077).
     for scc in strongly_connected(&syn_names, &syn_edges) {
         let cyclic = scc.len() > 1 || syn_edges[&scc[0]].contains(&scc[0]);
@@ -10361,6 +11143,14 @@ fn register_type_decls(
             }
         }
     }
+    scopes
+}
+
+/// A `data` or `type` declaration's strongly connected component and the kind variables
+/// written in it, to check its constructors again (Emet ADR 0078).
+struct DeclKindScope {
+    component: Vec<String>,
+    kind_var_names: BTreeMap<String, Kind>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10421,7 +11211,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             defined_types_here.insert(name.clone());
         }
     }
-    register_type_decls(file, source, module, env, &mut kc, bag);
+    let decl_scopes = register_type_decls(file, source, module, env, &mut kc, bag);
 
     // 1. Kind-check `data` constructors & infer parameter kinds, and register constructors
     for decl in &module.decls {
@@ -10446,9 +11236,15 @@ fn check_module_with_env_repl_allowed_and_profile(
                 .filter(|(_, k)| **k == Kind::Row)
                 .map(|(n, _)| n.clone())
                 .collect();
-            // The parameters are declared for the fields (Emet ADR 0077).
+            // The parameters are declared for the fields (Emet ADR 0077). The declarations
+            // of the component are used as they are, and the kind variables written in the
+            // declaration are its own (Emet ADR 0078).
             let declared = kc.declared.len();
             kc.declared.extend(param_map.keys().cloned());
+            if let Some(scope) = decl_scopes.get(name) {
+                kc.mono = scope.component.iter().cloned().collect();
+                kc.kind_var_names.clone_from(&scope.kind_var_names);
+            }
             for c in ctors {
                 let mut ctor_vk = param_map.clone();
                 let (field_names, field_types, ret_type, quantified_vars) = match &c.node.kind {
@@ -10588,17 +11384,13 @@ fn check_module_with_env_repl_allowed_and_profile(
             }
 
             kc.declared.truncate(declared);
+            kc.mono.clear();
+            kc.begin_kind_scope();
 
-            // Finalize DataInfo kind & inductive non-negative index invariants
+            // Inductive non-negative index invariants. The kinds are the kind schemes that
+            // the components generalized (Emet ADR 0078).
             let nonneg = infer_nonneg_indices(name, params.len(), &ctor_defs_for_type);
             if let Some(dinfo) = env.get_type_mut(name) {
-                let resolved_params: Vec<(String, Kind)> = dinfo
-                    .params
-                    .iter()
-                    .map(|(n, k)| (n.clone(), kc.default_star(k)))
-                    .collect();
-                dinfo.kind = build_arrow_kind(&resolved_params);
-                dinfo.params = resolved_params;
                 dinfo.nonneg_indices = nonneg;
             }
 
@@ -10637,7 +11429,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 .iter()
                 .map(|p| {
                     let k = match &p.kind {
-                        Some(ke) => reject_row_kind(file, source, "effect", ke, &kc, bag),
+                        Some(ke) => reject_row_kind(file, source, "effect", ke, &mut kc, bag),
                         None => Kind::Star,
                     };
                     (p.name.clone(), k)
@@ -10721,11 +11513,13 @@ fn check_module_with_env_repl_allowed_and_profile(
                     format!("duplicate type class `{name}`"),
                 ));
             }
+            // The kind variables written in the class are its own (Emet ADR 0078).
+            kc.begin_kind_scope();
             let mut param_kinds: Vec<(String, Kind)> = params
                 .iter()
                 .map(|p| {
                     let k = match &p.kind {
-                        Some(ke) => reject_row_kind(file, source, "class", ke, &kc, bag),
+                        Some(ke) => reject_row_kind(file, source, "class", ke, &mut kc, bag),
                         None => kc.fresh(),
                     };
                     (p.name.clone(), k)
@@ -10737,6 +11531,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             let temp_kind = build_arrow_kind(&param_kinds);
             let mut method_map = BTreeMap::new();
             let mut method_constraints = BTreeMap::new();
+            let mut method_var_kinds = BTreeMap::new();
             for m in methods {
                 let mut m_vk = class_vk.clone();
                 if let Err((a, b)) =
@@ -10757,7 +11552,12 @@ fn check_module_with_env_repl_allowed_and_profile(
                     }
                 }
                 class_vk = param_kinds.iter().cloned().collect();
-                let mscheme = lower_scheme(&m.node.ty.node, env);
+                method_var_kinds.insert(m.node.name.clone(), m_vk);
+                let cx = LowerCx {
+                    kind_var_names: Some(&kc.kind_var_names),
+                    ..LowerCx::of_type(&m.node.ty.node, env)
+                };
+                let mscheme = lower_scheme_cx(&m.node.ty.node, &cx);
                 method_map.insert(m.node.name.clone(), mscheme.ty);
                 method_constraints.insert(m.node.name.clone(), mscheme.constraints);
             }
@@ -10777,10 +11577,15 @@ fn check_module_with_env_repl_allowed_and_profile(
                         .collect(),
                 });
             }
+            // The kind variables left open are generalized, not defaulted to `*` (Emet ADR
+            // 0078).
             let resolved_params: Vec<(String, Kind)> = param_kinds
                 .iter()
-                .map(|(n, k)| (n.clone(), kc.default_star(k)))
+                .map(|(n, k)| (n.clone(), kc.resolve(k)))
                 .collect();
+            let class_kind_vars =
+                kc.generalize(&resolved_params.iter().map(|(_, k)| k).collect::<Vec<_>>());
+            kc.begin_kind_scope();
 
             let default_names: BTreeSet<String> =
                 defaults.iter().map(|d| d.node.name.clone()).collect();
@@ -10798,9 +11603,26 @@ fn check_module_with_env_repl_allowed_and_profile(
                 if let Some(extra) = method_constraints.get(mname) {
                     constraints.extend(extra.iter().cloned());
                 }
+                // The method's variables have the kinds of its signature, with the class's
+                // parameters (Emet ADR 0078).
+                let var_kinds: BTreeMap<String, Kind> = method_var_kinds
+                    .get(mname)
+                    .map(|vk| vk.iter().map(|(n, k)| (n.clone(), kc.resolve(k))).collect())
+                    .unwrap_or_default();
+                let mut kind_vars = kc.generalize(&var_kinds.values().collect::<Vec<_>>());
+                collect_ty_kind_vars(mty, &mut kind_vars);
+                kc.rigid.extend(kind_vars.iter().copied());
+                let mut dedup = Vec::new();
+                for v in kind_vars {
+                    if !dedup.contains(&v) {
+                        dedup.push(v);
+                    }
+                }
                 env.top_sigs.insert(
                     mname.clone(),
                     Scheme {
+                        var_kinds,
+                        kind_vars: dedup,
                         constraints,
                         ty: mty.clone(),
                     },
@@ -10814,6 +11636,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 ClassInfo {
                     supers: sup_constraints,
                     params: resolved_params,
+                    kind_vars: class_kind_vars,
                     methods: method_map,
                     defaults: default_names,
                 },
@@ -10889,7 +11712,12 @@ fn check_module_with_env_repl_allowed_and_profile(
                 ));
                 kind_ok = false;
             } else {
-                for (arg, (_, exp_k)) in args.iter().zip(cinfo.params.iter()) {
+                // The head is checked at the class's kind scheme instantiated (Emet ADR
+                // 0078 I5).
+                let kmap = kc.instantiation(&cinfo.kind_vars);
+                let expected: Vec<Kind> =
+                    cinfo.params.iter().map(|(_, k)| k.subst(&kmap)).collect();
+                for (arg, exp_k) in args.iter().zip(expected.iter()) {
                     if let Some(ak) = kc.infer_type_expr_kind(
                         file,
                         source,
@@ -11080,6 +11908,7 @@ fn check_module_with_env_repl_allowed_and_profile(
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
             let mut sig_vk = BTreeMap::new();
+            kc.begin_kind_scope();
             if let Err((a, b)) = kc.check_signature_kind(file, source, ty, env, &mut sig_vk, bag) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02110"),
@@ -11094,8 +11923,8 @@ fn check_module_with_env_repl_allowed_and_profile(
                     format!("duplicate type signature for `{name}`"),
                 ));
             } else {
-                env.top_sigs
-                    .insert(name.clone(), lower_scheme(&ty.node, env));
+                let scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
+                env.top_sigs.insert(name.clone(), scheme);
                 top_sig_exprs.insert(name.clone(), (ty.node.clone(), decl.span));
             }
         }
@@ -11128,6 +11957,8 @@ fn check_module_with_env_repl_allowed_and_profile(
         for (mname, group) in grouped {
             if let Some(mty) = cinfo.methods.get(&mname) {
                 let inst_scheme = Scheme {
+                    var_kinds: BTreeMap::new(),
+                    kind_vars: Vec::new(),
                     constraints: inst_constraints.clone(),
                     ty: subst_ty(mty, &param_map),
                 };
@@ -11349,16 +12180,39 @@ fn check_module_with_env_repl_allowed_and_profile(
     }
 
     let mut type_kinds = BTreeMap::new();
+    let mut type_kind_schemes = BTreeMap::new();
     let mut type_param_kinds = BTreeMap::new();
     for name in &defined_types_here {
         if let Some(info) = env.types.get(name) {
-            type_kinds.insert(name.clone(), info.kind.clone());
+            type_kinds.insert(name.clone(), info.kind.kind.clone());
+            type_kind_schemes.insert(name.clone(), info.kind.clone());
             type_param_kinds.insert(name.clone(), info.params.clone());
         } else if let Some(syn) = env.type_synonyms.get(name) {
             type_kinds.insert(name.clone(), syn.kind.clone());
+            let mut vars = Vec::new();
+            syn.kind.vars_in_order(&mut vars);
+            type_kind_schemes.insert(
+                name.clone(),
+                KindScheme {
+                    vars,
+                    kind: syn.kind.clone(),
+                },
+            );
             type_param_kinds.insert(name.clone(), syn.params.clone());
         }
     }
+    let class_kind_schemes = defined_classes_here
+        .iter()
+        .filter_map(|name| {
+            let info = env.classes.get(name)?;
+            let kinds = info
+                .params
+                .iter()
+                .map(|(n, k)| (n.clone(), k.clone()))
+                .collect();
+            Some((name.clone(), (info.kind_vars.clone(), kinds)))
+        })
+        .collect();
 
     TypeCheckArtifacts {
         case_scrutinee_types: all_case_scrutinees,
@@ -11368,6 +12222,8 @@ fn check_module_with_env_repl_allowed_and_profile(
         local_types,
         type_kinds,
         type_param_kinds,
+        type_kind_schemes,
+        class_kind_schemes,
     }
 }
 
@@ -11438,16 +12294,27 @@ fn check_fun_group_with_ambient_and_allowed(
     let mut where_zero_arg_spans: BTreeMap<String, ByteRange> = BTreeMap::new();
     let mut where_item_spans: Vec<(String, ByteRange)> = Vec::new();
     let mut where_eqs: Vec<(&FunEq, ByteRange)> = Vec::new();
-    let mut kc = KindChecker::new();
 
     for (eq, _) in group {
         for wc in &eq.where_clauses {
             for item in &wc.node {
                 match &item.node {
                     WhereItem::Sig { name, ty, .. } => {
+                        // The kinds are checked by the engine's kind checker, which the
+                        // inference variables share (Emet ADR 0078).
                         let mut vk = BTreeMap::new();
-                        let _ = kc.check_signature_kind(file, source, ty, env, &mut vk, engine.bag);
-                        let sc = lower_scheme(&ty.node, env);
+                        engine.kinds.begin_kind_scope();
+                        if let Err((a, b)) = engine
+                            .kinds
+                            .check_signature_kind(file, source, ty, env, &mut vk, engine.bag)
+                        {
+                            engine.bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E02110"),
+                                span_for(file, source, ty.span),
+                                format!("signature for `{name}` must have kind `{b}`, found `{a}`"),
+                            ));
+                        }
+                        let sc = signature_scheme(&engine.kinds, &ty.node, env, &vk);
                         where_sigs.insert(name.clone(), sc.clone());
                         where_sig_exprs.insert(name.clone(), ty.node.clone());
                         base_scope.insert(name.clone(), sc);
@@ -11473,6 +12340,8 @@ fn check_fun_group_with_ambient_and_allowed(
             base_scope.insert(
                 weq.name.clone(),
                 Scheme {
+                    var_kinds: BTreeMap::new(),
+                    kind_vars: Vec::new(),
                     constraints: Vec::new(),
                     ty: placeholder,
                 },
@@ -11613,6 +12482,8 @@ fn check_fun_group_with_ambient_and_allowed(
             }
             let gen_scheme = if weq_list.first().is_some_and(|(e, _)| e.params.is_empty()) {
                 Scheme {
+                    var_kinds: BTreeMap::new(),
+                    kind_vars: Vec::new(),
                     constraints: Vec::new(),
                     ty: engine.resolve(&inf_ty),
                 }
@@ -11787,6 +12658,8 @@ fn check_fun_group_with_ambient_and_allowed(
 
     let inferred_scheme = if sig.is_none() {
         inferred_top_fn_ty.map(|raw_fn| Scheme {
+            var_kinds: BTreeMap::new(),
+            kind_vars: Vec::new(),
             constraints: Vec::new(),
             ty: normalize_display_ty(&engine, &raw_fn),
         })
@@ -11811,6 +12684,9 @@ fn check_fun_group_with_ambient_and_allowed(
             .extend(engine.metas.iter().flatten().map(|t| engine.resolve(t)));
     });
 
+    // The kind variables left unsolved are in no generalized type: they become `*` (Emet
+    // ADR 0078).
+    engine.kinds.default_unsolved_to_star();
     let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
     FunGroupCheckOutput {
         resolved_class_sites: engine.resolved_class_sites,
@@ -12617,6 +13493,32 @@ mod tests {
         let mut bag = DiagnosticBag::new();
         let mut engine = TypeEngine::new("adr0077.emet", "", &env, &mut bag);
         f(&mut engine)
+    }
+
+    /// Emet ADR 0078 I4: an inference variable of kind `*` is not solved to `Maybe`, of
+    /// kind `* -> *`; one of a kind not known is, and its kind becomes `* -> *`.
+    #[test]
+    fn adr0078_i4_checks_meta_kinds() {
+        with_engine(|e| {
+            let none = BTreeMap::new();
+            let star = e.fresh_meta_of(Kind::Star);
+            let err = e.unify_exact(&star, &con("Maybe"), &[], &none);
+            assert!(
+                matches!(err, Err(TypeErrKind::KindMismatch(_))),
+                "{:?}",
+                err.err().map(|_| ())
+            );
+            assert!(matches!(e.resolve(&star), Ty::Meta { .. }));
+            let any = e.fresh_meta();
+            assert!(e.unify_exact(&any, &con("Maybe"), &[], &none).is_ok());
+            let Ty::Meta { kind, .. } = any else {
+                unreachable!("a new inference variable")
+            };
+            assert_eq!(
+                e.kinds.resolve(&kind),
+                Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))
+            );
+        });
     }
 
     #[test]

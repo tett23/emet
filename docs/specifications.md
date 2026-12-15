@@ -209,6 +209,7 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
 - **ランク N の全称型と型演算子**：型の内側に `forall` を書いて多相な関数を引数やフィールドに取り、引数のそろわない型シノニムを型演算子として高階の型の引数に渡せる（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)）。下の「ランク N の全称型と型演算子」の節に詳細を書く。
 - **行のカインドと行の引数**：エフェクト行にカインド `Row` を与え、`data Task e a = Task (Unit -> <|e> a)` のように行をパラメータに取る型を書け、型の適用の引数に括弧で囲んだ行 `(<E1, E2 | e>)` を渡せる（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。下の「行のカインドと行の引数」の節に詳細を書く。
+- **カインド多相**：カインドの注釈に小文字のカインド変数（`data Proxy (t :: k) = Proxy`）を書け、宣言の強連結成分の推論で決まらないカインドの変数を `*` に倒さず宣言の先頭で一般化する（[ADR 0078](adr/0078-prenex-kind-polymorphism.md)）。下の「カインド多相」の節に詳細を書く。
 
 ### ランク N の全称型と型演算子
 
@@ -252,7 +253,7 @@ GADT のパターン照合が作るスコーレムには、この二つの規則
 型レベルの関数は型検査器の中だけの表現であり、診断では `\a. T` と表示する。
 型レベルの関数のパラメータはカインドを持ち、行のスコーレムについて抽象したパラメータのカインドは `Row` である（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。
 
-`data` と `type` の宣言のカインドは、宣言の参照関係の強連結成分ごとに推論し、成分の中で決まらないカインドの変数を `*` に倒す。
+`data`、`type`、および `class` の宣言のカインドは、宣言の参照関係の強連結成分ごとに推論し、成分の中で決まらないカインドの変数を宣言の先頭で一般化する（[ADR 0078](adr/0078-prenex-kind-polymorphism.md)）。
 `class` の宣言は、同じモジュールのスーパークラスの後に検査し、パラメータのカインドをメソッドとスーパークラスの制約から推論する。
 そのため、宣言のカインドは宣言の順に依らない。
 修飾付きの型名 `m::T` のカインドは、`T` を定義したモジュールでのカインドである。
@@ -302,6 +303,22 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
 同じ名前の行の変数は、行の末尾と行の引数で同じ変数を指すので、`run :: Task e Int -> <|e> Int` を `Task (<Ask>) Int` に適用した結果の作用は `<Ask>` になる。
 型の推論変数と行の推論変数をまたいで循環する解は、occurs check で拒否する。
 インスタンスの頭に行の引数を置く（`instance Functor (Task e)`）と `E02123` になる。
+
+### カインド多相
+
+カインドの注釈には、小文字の名前のカインドの変数を書ける（`data Proxy (t :: k) = Proxy`、`data App (f :: k -> *) (a :: k) = App (f a)`、[ADR 0078](adr/0078-prenex-kind-polymorphism.md)）。
+カインドの変数は書いた宣言の中では剛体であり、外の宣言からは先頭で暗黙に量化したカインドのスキームとして見える。
+`forall (f :: k -> *).` のように `forall` の束縛変数の注釈に書いたカインドの変数も、そのシグネチャの先頭で暗黙に量化する。
+カインドの変数を明示して量化する構文（`forall k.`）と、型の内側でのカインドの量化は持たない。
+
+`data`、`type`、および `class` の宣言を強連結成分ごとに検査した後に決まらないカインドの推論変数は、`*` に倒さず一般化する。
+`effect` のパラメータのカインドは、注釈が無ければ `*` とする。
+成分の中の宣言どうしの使用は単相とし、カインドの多相な再帰は扱わない。
+カインドが多相な型構築子とクラスは使うたびにカインドのスキームを具体化し、シグネチャの無い局所束縛を汎化するときは型に残ったカインドの推論変数もあわせて一般化する。
+最上位の宣言の検査を終えたときに式の中だけに残ったカインドの推論変数は、`*` に倒す。
+型検査の推論変数はカインドを持ち、カインドの単一化できない型に解こうとした時点で `E02110` になる。
+一般化したカインドの変数は、診断とホバーで `k`、`k1`、`k2` の順に名前を付けて表示する。
+GADT の構築子はカインドが多相なパラメータを分岐ごとに精製せず、Typeclassopedia のクラスと型は固定のカインドを保つ。
 
 ## Algebraic Effect システム
 
@@ -668,7 +685,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
-- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
+- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う）
 - [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`superseded`）
 - [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`superseded`）
@@ -723,8 +740,9 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
-- [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
+- [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う）
 - [ADR 0077: 行のカインドと、行をパラメータに取る型](adr/0077-row-kind-and-row-parameterized-types.md)（`accepted-pending`、受けいれ条件 A2 の、作用を起こす行の引数を mCore から Wasm への経路で動かす確かめを待つ）
+- [ADR 0078: 宣言の先頭で量化するカインド多相](adr/0078-prenex-kind-polymorphism.md)（`accepted`）
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
