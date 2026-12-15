@@ -1035,8 +1035,8 @@ fn collect_eff_row_parts(
         }
     }
     match &row.tail {
-        RowTail::Closed | RowTail::Meta(_) => {}
-        RowTail::Var(v) | RowTail::Skolem(_, v) => {
+        RowTail::Closed | RowTail::Meta { .. } => {}
+        RowTail::Var(v) | RowTail::Skolem { name: v, .. } => {
             *open_row = Some(v.clone());
         }
     }
@@ -1175,8 +1175,8 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             elems: elems.iter().map(ty_to_type_struct).collect(),
         },
         Ty::Con(name) => split_dotted_con(name, Vec::new()),
-        Ty::Var(v) | Ty::Skolem(_, v) => TypeStruct::Var { name: v.clone() },
-        Ty::Meta(id) => TypeStruct::Var {
+        Ty::Var(v) | Ty::Skolem { name: v, .. } => TypeStruct::Var { name: v.clone() },
+        Ty::Meta { id, .. } => TypeStruct::Var {
             name: format!("?t{id}"),
         },
         Ty::Lazy(inner) | Ty::Refined { base: inner, .. } | Ty::Eff(_, inner) => {

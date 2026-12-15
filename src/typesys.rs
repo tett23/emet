@@ -571,8 +571,18 @@ impl fmt::Display for Kind {
 pub enum RowTail {
     Closed,
     Var(String),
-    Skolem(usize, String),
-    Meta(usize),
+    /// A rigid row variable (Emet ADR 0076: with its level and origin).
+    Skolem {
+        id: usize,
+        name: String,
+        level: usize,
+        origin: SkolemOrigin,
+    },
+    /// A row inference variable and the level where it was made (Emet ADR 0076).
+    Meta {
+        id: usize,
+        level: usize,
+    },
 }
 
 /// Koka-style algebraic effect row (`<>`, `<E1, E2>`, `<|e>`, `<E1 | e>`).
@@ -611,14 +621,14 @@ impl fmt::Display for EffRow {
         }
         match &self.tail {
             RowTail::Closed => {}
-            RowTail::Var(v) | RowTail::Skolem(_, v) => {
+            RowTail::Var(v) | RowTail::Skolem { name: v, .. } => {
                 if self.effects.is_empty() {
                     write!(f, "|{v}")?;
                 } else {
                     write!(f, " | {v}")?;
                 }
             }
-            RowTail::Meta(id) => {
+            RowTail::Meta { id, .. } => {
                 if self.effects.is_empty() {
                     write!(f, "|?e{id}")?;
                 } else {
@@ -654,8 +664,19 @@ pub enum Ty {
     Con(String),
     App(Box<Ty>, Box<Ty>),
     Var(String),
-    Skolem(usize, String),
-    Meta(usize),
+    /// A rigid type (Emet ADR 0076: with the level of the skolemization that made it and
+    /// its origin).
+    Skolem {
+        id: usize,
+        name: String,
+        level: usize,
+        origin: SkolemOrigin,
+    },
+    /// An inference variable and the level where it was made (Emet ADR 0076).
+    Meta {
+        id: usize,
+        level: usize,
+    },
     Refined {
         var: String,
         base: Box<Ty>,
@@ -696,9 +717,10 @@ pub enum BinderSort {
 
 /// Where a skolem of the type checker comes from (Emet ADR 0076). Only the skolems of
 /// `forall` are checked for escape and reported with `E02116`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkolemOrigin {
-    /// The skolemization of a `forall` type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkolemOrigin {
+    /// The skolemization of a `forall` type. The skolems of the head of a signature have
+    /// level 0, and only those of a level above 0 are checked for escape.
     Forall,
     /// The pattern match of a GADT constructor.
     Gadt,
@@ -797,8 +819,8 @@ fn head_con_name(ty: &Ty) -> Option<String> {
 
 fn has_unresolved_type_constructor(ty: &Ty) -> bool {
     let Ty::App(head, _) = ty else { return false };
-    matches!(head.as_ref(), Ty::Meta(_))
-        || matches!(head.as_ref(), Ty::App(base, _) if matches!(base.as_ref(), Ty::Meta(_)))
+    matches!(head.as_ref(), Ty::Meta { .. })
+        || matches!(head.as_ref(), Ty::App(base, _) if matches!(base.as_ref(), Ty::Meta { .. }))
 }
 
 fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
@@ -823,8 +845,8 @@ fn ty_to_lin_expr(ty: &Ty) -> Option<LinExpr> {
     match ty.strip_refined() {
         Ty::IntLit(n) => Some(LinExpr::constant(*n)),
         Ty::Var(v) => Some(LinExpr::var(v)),
-        Ty::Skolem(id, name) => Some(LinExpr::var(format!("__sk_{id}_{name}"))),
-        Ty::Meta(id) => Some(LinExpr::var(format!("__meta_{id}"))),
+        Ty::Skolem { id, name, .. } => Some(LinExpr::var(format!("__sk_{id}_{name}"))),
+        Ty::Meta { id, .. } => Some(LinExpr::var(format!("__meta_{id}"))),
         Ty::Arith(TypeArithOp::Add, l, r) => ty_to_lin_expr(l)?.add(&ty_to_lin_expr(r)?),
         Ty::Arith(TypeArithOp::Sub, l, r) => ty_to_lin_expr(l)?.sub(&ty_to_lin_expr(r)?),
         Ty::Arith(TypeArithOp::Mul, l, r) => {
@@ -894,8 +916,8 @@ impl fmt::Display for Ty {
             Self::Con(n) => f.write_str(n),
             Self::App(a, b) => write!(f, "({a} {b})"),
             Self::Var(v) => f.write_str(v),
-            Self::Skolem(_, v) => f.write_str(v),
-            Self::Meta(id) => write!(f, "?t{id}"),
+            Self::Skolem { name, .. } => f.write_str(name),
+            Self::Meta { id, .. } => write!(f, "?t{id}"),
             Self::Refined { var, base, .. } => write!(f, "{{{var} :: {base} | ...}}"),
             Self::IntLit(n) => write!(f, "{n}"),
             Self::Lit(TypeLit::Rat(r)) if r.to_integer().is_some() => {
@@ -1043,7 +1065,7 @@ impl ResolvedClassSites {
 /// Replaces skolems named in `evidence` by their instantiated types.
 pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
     match ty {
-        Ty::Skolem(_, name) | Ty::Var(name) => {
+        Ty::Skolem { name, .. } | Ty::Var(name) => {
             evidence.get(name).cloned().unwrap_or_else(|| ty.clone())
         }
         Ty::List(a) => Ty::List(Box::new(subst_evidence(a, evidence))),
@@ -1091,8 +1113,8 @@ pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
 /// Whether `ty` still mentions a skolem or a meta variable.
 pub(crate) fn ty_is_open(ty: &Ty) -> bool {
     match ty {
-        Ty::Skolem(..)
-        | Ty::Meta(_)
+        Ty::Skolem { .. }
+        | Ty::Meta { .. }
         | Ty::Var(_)
         | Ty::Forall { .. }
         | Ty::SynApp { .. }
@@ -1107,7 +1129,7 @@ pub(crate) fn ty_is_open(ty: &Ty) -> bool {
 
 fn ty_has_skolem(ty: &Ty) -> bool {
     match ty {
-        Ty::Skolem(..) | Ty::Forall { .. } | Ty::Lam { .. } => true,
+        Ty::Skolem { .. } | Ty::Forall { .. } | Ty::Lam { .. } => true,
         Ty::SynApp { args, .. } => args.iter().any(ty_has_skolem),
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_skolem(a),
         Ty::Tuple(xs) => xs.iter().any(ty_has_skolem),
@@ -3979,7 +4001,7 @@ fn subst_skolem_row(row: &EffRow, map: &BTreeMap<usize, Ty>) -> EffRow {
 
 fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
     match ty {
-        Ty::Skolem(id, _) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Skolem { id, .. } => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Ty::List(a) => Ty::List(Box::new(subst_skolem(a, map))),
         Ty::Maybe(a) => Ty::Maybe(Box::new(subst_skolem(a, map))),
         Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_skolem(x, map)).collect()),
@@ -4207,19 +4229,19 @@ impl<'a> ScopeEnv<'a> {
 
 fn ty_has_meta(ty: &Ty) -> bool {
     match ty {
-        Ty::Meta(_) => true,
+        Ty::Meta { .. } => true,
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_meta(a),
         Ty::Tuple(xs) => xs.iter().any(ty_has_meta),
         Ty::Fun {
             param, effect, ret, ..
         } => {
             ty_has_meta(param)
-                || matches!(effect.tail, RowTail::Meta(_))
+                || matches!(effect.tail, RowTail::Meta { .. })
                 || effect.effects.iter().any(ty_has_meta)
                 || ty_has_meta(ret)
         }
         Ty::Eff(eff, inner) => {
-            matches!(eff.tail, RowTail::Meta(_))
+            matches!(eff.tail, RowTail::Meta { .. })
                 || eff.effects.iter().any(ty_has_meta)
                 || ty_has_meta(inner)
         }
@@ -4274,6 +4296,18 @@ fn ty_has_type_operator(ty: &Ty) -> bool {
         Ty::Forall { body, .. } => ty_has_type_operator(body),
         _ => false,
     }
+}
+
+/// Whether `ty` is a skolem of `forall` made at a level greater than `level` (Emet ADR 0076).
+fn is_inner_forall_skolem(ty: &Ty, level: usize) -> bool {
+    matches!(
+        ty,
+        Ty::Skolem {
+            level: l,
+            origin: SkolemOrigin::Forall,
+            ..
+        } if *l > level
+    )
 }
 
 /// Whether `ty` has a `forall` type anywhere (Emet ADR 0076).
@@ -4360,11 +4394,6 @@ struct TypeEngine<'a> {
     /// The depth of the skolemizations of `forall` around the expression being checked
     /// (Emet ADR 0076).
     level: usize,
-    /// The level of each inference variable and row inference variable.
-    meta_levels: Vec<usize>,
-    row_meta_levels: Vec<usize>,
-    /// The level and the origin of the skolems of `forall` and of GADT patterns.
-    skolem_info: BTreeMap<usize, (usize, SkolemOrigin)>,
     /// Applications of inference variables to skolems of `forall` that neither the Miller
     /// rule nor the first-order rule solved, with the range being checked (Emet ADR 0076).
     pending_applications: Vec<(Ty, Ty, ByteRange)>,
@@ -4379,8 +4408,6 @@ struct TypeEngine<'a> {
 struct MetaSnapshot {
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
-    meta_levels: Vec<usize>,
-    row_meta_levels: Vec<usize>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -4407,9 +4434,6 @@ impl<'a> TypeEngine<'a> {
             effect_dep_labels: BTreeSet::new(),
             fresh_dep_labels: BTreeSet::new(),
             level: 0,
-            meta_levels: Vec::new(),
-            row_meta_levels: Vec::new(),
-            skolem_info: BTreeMap::new(),
             pending_applications: Vec::new(),
             current_span: ByteRange::new(0, 0),
             no_defer: false,
@@ -4420,8 +4444,6 @@ impl<'a> TypeEngine<'a> {
         MetaSnapshot {
             metas: self.metas.clone(),
             row_metas: self.row_metas.clone(),
-            meta_levels: self.meta_levels.clone(),
-            row_meta_levels: self.row_meta_levels.clone(),
         }
     }
 
@@ -4430,43 +4452,35 @@ impl<'a> TypeEngine<'a> {
         let n = self.metas.len();
         self.metas = s.metas;
         self.metas.resize(n, None);
-        self.meta_levels = s.meta_levels;
-        self.meta_levels.resize(n, self.level);
         let rn = self.row_metas.len();
         self.row_metas = s.row_metas;
         self.row_metas.resize(rn, None);
-        self.row_meta_levels = s.row_meta_levels;
-        self.row_meta_levels.resize(rn, self.level);
     }
 
-    /// Whether `ty` is a skolem of `forall` (Emet ADR 0076).
+    /// Whether `ty` is a skolem of an inner `forall` (Emet ADR 0076). The skolems of the
+    /// head of a signature have level 0 and are not.
     fn is_forall_skolem(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Skolem(id, _)
-            if matches!(self.skolem_info.get(id), Some((_, SkolemOrigin::Forall))))
+        is_inner_forall_skolem(ty, 0)
     }
 
     fn is_forall_row_tail(&self, tail: &RowTail) -> bool {
-        matches!(tail, RowTail::Skolem(id, _)
-            if matches!(self.skolem_info.get(id), Some((_, SkolemOrigin::Forall))))
+        matches!(
+            tail,
+            RowTail::Skolem {
+                level,
+                origin: SkolemOrigin::Forall,
+                ..
+            } if *level > 0
+        )
     }
 
     /// A new skolem of `forall` at the current level (Emet ADR 0076).
     fn fresh_forall_skolem(&mut self, name: &str) -> Ty {
-        let ty = self.fresh_skolem(name);
-        if let Ty::Skolem(id, _) = &ty {
-            self.skolem_info
-                .insert(*id, (self.level, SkolemOrigin::Forall));
-        }
-        ty
+        self.fresh_skolem(name)
     }
 
     fn fresh_forall_row_skolem(&mut self, name: &str) -> EffRow {
-        let row = self.fresh_row_skolem(name);
-        if let RowTail::Skolem(id, _) = &row.tail {
-            self.skolem_info
-                .insert(*id, (self.level, SkolemOrigin::Forall));
-        }
-        row
+        self.fresh_row_skolem(name)
     }
 
     /// The body of the `forall` type with its binders replaced by `binder`'s results.
@@ -4526,17 +4540,23 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn fresh_meta(&mut self) -> Ty {
+        self.fresh_meta_at(self.level)
+    }
+
+    fn fresh_meta_at(&mut self, level: usize) -> Ty {
         let id = self.metas.len();
         self.metas.push(None);
-        self.meta_levels.push(self.level);
-        Ty::Meta(id)
+        Ty::Meta { id, level }
     }
 
     fn fresh_row_tail_meta(&mut self) -> RowTail {
+        self.fresh_row_tail_meta_at(self.level)
+    }
+
+    fn fresh_row_tail_meta_at(&mut self, level: usize) -> RowTail {
         let id = self.row_metas.len();
         self.row_metas.push(None);
-        self.row_meta_levels.push(self.level);
-        RowTail::Meta(id)
+        RowTail::Meta { id, level }
     }
 
     fn fresh_row_meta(&mut self) -> EffRow {
@@ -4546,10 +4566,21 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// A new skolem of a skolemization at the current level: of an inner `forall`, or of
+    /// the head of a signature at level 0 (Emet ADR 0076).
     fn fresh_skolem(&mut self, name: &str) -> Ty {
+        self.fresh_skolem_at(name, self.level, SkolemOrigin::Forall)
+    }
+
+    fn fresh_skolem_at(&mut self, name: &str, level: usize, origin: SkolemOrigin) -> Ty {
         let id = self.next_skolem;
         self.next_skolem += 1;
-        Ty::Skolem(id, name.to_owned())
+        Ty::Skolem {
+            id,
+            name: name.to_owned(),
+            level,
+            origin,
+        }
     }
 
     fn fresh_row_skolem(&mut self, name: &str) -> EffRow {
@@ -4557,7 +4588,12 @@ impl<'a> TypeEngine<'a> {
         self.next_skolem += 1;
         EffRow {
             effects: Vec::new(),
-            tail: RowTail::Skolem(id, name.to_owned()),
+            tail: RowTail::Skolem {
+                id,
+                name: name.to_owned(),
+                level: self.level,
+                origin: SkolemOrigin::Forall,
+            },
         }
     }
 
@@ -4571,7 +4607,7 @@ impl<'a> TypeEngine<'a> {
             }
         }
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = cur_tail {
+        while let RowTail::Meta { id, .. } = cur_tail {
             if !visited.insert(id) {
                 break;
             }
@@ -4595,14 +4631,14 @@ impl<'a> TypeEngine<'a> {
 
     fn row_occurs(&self, id: usize, row: &EffRow) -> bool {
         let r = self.resolve_row(row);
-        matches!(r.tail, RowTail::Meta(other) if other == id)
+        matches!(r.tail, RowTail::Meta { id: other, .. } if other == id)
     }
 
     fn resolve(&self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+            Ty::Meta { id, .. } => match self.metas.get(*id).and_then(Option::as_ref) {
                 Some(bound) => self.resolve(bound),
-                None => Ty::Meta(*id),
+                None => ty.clone(),
             },
             Ty::List(a) => Ty::List(Box::new(self.resolve(a))),
             Ty::Maybe(a) => Ty::Maybe(Box::new(self.resolve(a))),
@@ -4707,7 +4743,7 @@ impl<'a> TypeEngine<'a> {
 
     fn occurs(&self, id: usize, ty: &Ty) -> bool {
         match self.resolve(ty) {
-            Ty::Meta(other) => id == other,
+            Ty::Meta { id: other, .. } => id == other,
             Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.occurs(id, &a),
             Ty::Tuple(xs) => xs.iter().any(|x| self.occurs(id, x)),
             Ty::Fun {
@@ -4731,20 +4767,18 @@ impl<'a> TypeEngine<'a> {
     /// Solves the inference variable `id` to `ty` (Emet ADR 0076): `ty` has no `forall`
     /// (predicativity), and no skolem of `forall` of a level inside `id`'s (escape). The
     /// inference variables of `ty` of a level inside `id`'s move out to `id`'s level.
-    fn bind_meta(&mut self, id: usize, ty: &Ty) -> Result<(), TypeErrKind> {
+    fn bind_meta(&mut self, id: usize, level: usize, ty: &Ty) -> Result<(), TypeErrKind> {
         let ty = self.resolve(ty);
         if ty_has_forall(&ty) {
-            return Err(TypeErrKind::mismatch(ty, Ty::Meta(id)));
+            return Err(TypeErrKind::mismatch(ty, Ty::Meta { id, level }));
         }
-        let level = self.meta_levels.get(id).copied().unwrap_or(0);
         self.check_escape_ty(level, &ty)?;
         self.metas[id] = Some(ty);
         Ok(())
     }
 
     /// Solves the row inference variable `id` to `row`, as [`Self::bind_meta`] does.
-    fn bind_row_meta(&mut self, id: usize, row: EffRow) -> Result<(), TypeErrKind> {
-        let level = self.row_meta_levels.get(id).copied().unwrap_or(0);
+    fn bind_row_meta(&mut self, id: usize, level: usize, row: EffRow) -> Result<(), TypeErrKind> {
         let resolved = self.resolve_row(&row);
         self.check_escape_row(level, &resolved)?;
         self.row_metas[id] = Some(row);
@@ -4753,18 +4787,14 @@ impl<'a> TypeEngine<'a> {
 
     fn check_escape_ty(&mut self, level: usize, ty: &Ty) -> Result<(), TypeErrKind> {
         match ty {
-            Ty::Skolem(sid, name) => match self.skolem_info.get(sid) {
-                Some((l, SkolemOrigin::Forall)) if *l > level => {
-                    Err(TypeErrKind::Escape(name.clone()))
-                }
-                _ => Ok(()),
-            },
-            Ty::Meta(mid) => {
-                if let Some(l) = self.meta_levels.get_mut(*mid)
-                    && *l > level
-                {
-                    *l = level;
-                }
+            Ty::Skolem { name, .. } if is_inner_forall_skolem(ty, level) => {
+                Err(TypeErrKind::Escape(name.clone()))
+            }
+            // An inference variable of an inner level moves out by becoming a new
+            // variable of `level`.
+            Ty::Meta { id: mid, level: l } if *l > level => {
+                let outer = self.fresh_meta_at(level);
+                self.metas[*mid] = Some(outer);
                 Ok(())
             }
             Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
@@ -4797,18 +4827,18 @@ impl<'a> TypeEngine<'a> {
             self.check_escape_ty(level, e)?;
         }
         match &row.tail {
-            RowTail::Skolem(sid, name) => match self.skolem_info.get(sid) {
-                Some((l, SkolemOrigin::Forall)) if *l > level => {
-                    Err(TypeErrKind::Escape(name.clone()))
-                }
-                _ => Ok(()),
-            },
-            RowTail::Meta(mid) => {
-                if let Some(l) = self.row_meta_levels.get_mut(*mid)
-                    && *l > level
-                {
-                    *l = level;
-                }
+            RowTail::Skolem {
+                name,
+                level: l,
+                origin: SkolemOrigin::Forall,
+                ..
+            } if *l > level => Err(TypeErrKind::Escape(name.clone())),
+            RowTail::Meta { id: mid, level: l } if *l > level => {
+                let outer = self.fresh_row_tail_meta_at(level);
+                self.row_metas[*mid] = Some(EffRow {
+                    effects: Vec::new(),
+                    tail: outer,
+                });
                 Ok(())
             }
             _ => Ok(()),
@@ -4939,7 +4969,7 @@ impl<'a> TypeEngine<'a> {
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
         match ty {
-            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+            Ty::Meta { id, .. } => match self.metas.get(*id).and_then(Option::as_ref) {
                 Some(bound) => self.collect_metas(bound, out),
                 None => {
                     out.insert(*id);
@@ -4983,7 +5013,7 @@ impl<'a> TypeEngine<'a> {
         }
         let mut cur_tail = &row.tail;
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = *cur_tail {
+        while let RowTail::Meta { id, .. } = *cur_tail {
             if !visited.insert(id) {
                 break;
             }
@@ -5000,7 +5030,7 @@ impl<'a> TypeEngine<'a> {
 
     fn collect_all_row_meta_ids(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
         match ty {
-            Ty::Meta(id) => {
+            Ty::Meta { id, .. } => {
                 if let Some(Some(bound)) = self.metas.get(*id) {
                     self.collect_all_row_meta_ids(bound, out);
                 }
@@ -5042,7 +5072,7 @@ impl<'a> TypeEngine<'a> {
     fn collect_row_meta_ids_in_row(&self, row: &EffRow, out: &mut BTreeSet<usize>) {
         let mut cur_tail = &row.tail;
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = *cur_tail {
+        while let RowTail::Meta { id, .. } = *cur_tail {
             if !visited.insert(id) {
                 out.insert(id);
                 return;
@@ -5102,7 +5132,7 @@ impl<'a> TypeEngine<'a> {
 
         // Handle integer index expressions (IntLit / Arith / Meta / value-kinded Vars)
         if is_index_ty(&a) || is_index_ty(&e) {
-            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &e) {
+            if let (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) = (&a, &e) {
                 if !self.occurs(*id, other) {
                     self.metas[*id] = Some(other.clone());
                 }
@@ -5143,12 +5173,12 @@ impl<'a> TypeEngine<'a> {
         }
 
         match (&a, &e) {
-            (Ty::Meta(id1), Ty::Meta(id2)) if id1 == id2 => Ok(()),
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id: id1, .. }, Ty::Meta { id: id2, .. }) if id1 == id2 => Ok(()),
+            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, e))
                 } else {
-                    self.bind_meta(*id, other)
+                    self.bind_meta(*id, *level, other)
                 }
             }
             // Numeric widening Nat <: Int <: Rat, plus Nat literal compatibility with fixed-width integers
@@ -5227,7 +5257,7 @@ impl<'a> TypeEngine<'a> {
             }
             (Ty::Con(n1), Ty::Con(n2)) if n1 == n2 => Ok(()),
             (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
-            (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
+            (Ty::Skolem { id: id1, .. }, Ty::Skolem { id: id2, .. }) if id1 == id2 => Ok(()),
             _ => {
                 let left_app = self.decompose_app_for_unify(&a, &e, assumptions, local_eqs)?;
                 let right_app = self.decompose_app_for_unify(&e, &a, assumptions, local_eqs)?;
@@ -5258,7 +5288,7 @@ impl<'a> TypeEngine<'a> {
             return Ok(());
         }
         if is_index_ty(&a) || is_index_ty(&b) {
-            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &b) {
+            if let (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) = (&a, &b) {
                 if !self.occurs(*id, other) {
                     self.metas[*id] = Some(other.clone());
                 }
@@ -5296,11 +5326,11 @@ impl<'a> TypeEngine<'a> {
             return r;
         }
         match (&a, &b) {
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, b))
                 } else {
-                    self.bind_meta(*id, other)
+                    self.bind_meta(*id, *level, other)
                 }
             }
             (Ty::List(x), Ty::List(y)) => self.unify_exact(x, y, assumptions, local_eqs),
@@ -5418,11 +5448,12 @@ impl<'a> TypeEngine<'a> {
             _ => 0,
         };
         let n = remaining(a).max(remaining(e));
-        if n > 0 && !matches!(a, Ty::Meta(_)) && !matches!(e, Ty::Meta(_)) {
+        if n > 0 && !matches!(a, Ty::Meta { .. }) && !matches!(e, Ty::Meta { .. }) {
             let mut aa = a.clone();
             let mut ee = e.clone();
             for i in 0..n {
-                let sk = self.fresh_skolem(&format!("t{i}"));
+                // Level 0: these skolems are never inner `forall` skolems.
+                let sk = self.fresh_skolem_at(&format!("t{i}"), 0, SkolemOrigin::Forall);
                 aa = Ty::App(Box::new(aa), Box::new(sk.clone()));
                 ee = Ty::App(Box::new(ee), Box::new(sk));
             }
@@ -5436,12 +5467,18 @@ impl<'a> TypeEngine<'a> {
         for lhs in [a, e] {
             let rhs = if std::ptr::eq(lhs, a) { e } else { a };
             let (head, args) = app_spine(lhs);
-            let Ty::Meta(fid) = head else { continue };
+            let Ty::Meta {
+                id: fid,
+                level: flevel,
+            } = head
+            else {
+                continue;
+            };
             if !args.iter().any(|t| self.is_forall_skolem(t)) {
                 continue;
             }
-            if let Some(sol) = self.miller_solution(*fid, &args, rhs) {
-                return Some(self.bind_meta(*fid, &sol));
+            if let Some(sol) = self.miller_solution(*fid, *flevel, &args, rhs) {
+                return Some(self.bind_meta(*fid, *flevel, &sol));
             }
             if self.no_defer {
                 return None;
@@ -5468,17 +5505,16 @@ impl<'a> TypeEngine<'a> {
     /// distinct skolems of `forall` of levels inside `?f`'s, `?f` does not occur in
     /// `rhs`, and every skolem of `forall` of a level inside `?f`'s in `rhs` is one of
     /// `args`, it is the η-reduced `\args. rhs`.
-    fn miller_solution(&self, fid: usize, args: &[&Ty], rhs: &Ty) -> Option<Ty> {
-        let flevel = self.meta_levels.get(fid).copied().unwrap_or(0);
+    fn miller_solution(&self, fid: usize, flevel: usize, args: &[&Ty], rhs: &Ty) -> Option<Ty> {
         let mut ids = Vec::with_capacity(args.len());
         for t in args {
-            let Ty::Skolem(id, _) = t else { return None };
-            match self.skolem_info.get(id) {
-                Some((l, SkolemOrigin::Forall)) if *l > flevel && !ids.contains(id) => {
-                    ids.push(*id);
-                }
-                _ => return None,
+            let Ty::Skolem { id, .. } = t else {
+                return None;
+            };
+            if !is_inner_forall_skolem(t, flevel) || ids.contains(id) {
+                return None;
             }
+            ids.push(*id);
         }
         let rhs = self.resolve(rhs);
         if self.occurs(fid, &rhs) || ty_has_forall(&rhs) {
@@ -5501,16 +5537,20 @@ impl<'a> TypeEngine<'a> {
     /// The skolems of `forall` (types and rows) of a level greater than `level` in `ty`.
     fn collect_inner_skolems(&self, level: usize, ty: &Ty, out: &mut BTreeSet<usize>) {
         let visit_tail = |tail: &RowTail, out: &mut BTreeSet<usize>| {
-            if let RowTail::Skolem(id, _) = tail
-                && matches!(self.skolem_info.get(id), Some((l, SkolemOrigin::Forall)) if *l > level)
+            if let RowTail::Skolem {
+                id,
+                level: l,
+                origin: SkolemOrigin::Forall,
+                ..
+            } = tail
+                && *l > level
             {
                 out.insert(*id);
             }
         };
         match ty {
-            Ty::Skolem(id, _) => {
-                if matches!(self.skolem_info.get(id), Some((l, SkolemOrigin::Forall)) if *l > level)
-                {
+            Ty::Skolem { id, .. } => {
+                if is_inner_forall_skolem(ty, level) {
                     out.insert(*id);
                 }
             }
@@ -5815,10 +5855,15 @@ impl<'a> TypeEngine<'a> {
         }
 
         if !missing_from_e.is_empty() {
-            if let RowTail::Meta(e_id) = e.tail {
+            if let RowTail::Meta {
+                id: e_id,
+                level: e_level,
+            } = e.tail
+            {
                 let tail = self.fresh_row_tail_meta();
                 self.bind_row_meta(
                     e_id,
+                    e_level,
                     EffRow {
                         effects: missing_from_e,
                         tail,
@@ -5832,13 +5877,16 @@ impl<'a> TypeEngine<'a> {
         let e2 = self.resolve_row(&e);
         match (&a.tail, &e2.tail) {
             (RowTail::Closed, _) => Ok(()),
-            (RowTail::Meta(id1), RowTail::Meta(id2)) if id1 == id2 => Ok(()),
-            (RowTail::Meta(id), RowTail::Closed) => self.bind_row_meta(*id, EffRow::pure()),
-            (RowTail::Meta(_), RowTail::Skolem(_, _) | RowTail::Var(_)) => Ok(()),
-            (RowTail::Meta(id1), RowTail::Meta(_)) => {
+            (RowTail::Meta { id: id1, .. }, RowTail::Meta { id: id2, .. }) if id1 == id2 => Ok(()),
+            (RowTail::Meta { id, level }, RowTail::Closed) => {
+                self.bind_row_meta(*id, *level, EffRow::pure())
+            }
+            (RowTail::Meta { .. }, RowTail::Skolem { .. } | RowTail::Var(_)) => Ok(()),
+            (RowTail::Meta { id: id1, level }, RowTail::Meta { .. }) => {
                 if !self.row_occurs(*id1, &e2) {
                     self.bind_row_meta(
                         *id1,
+                        *level,
                         EffRow {
                             effects: Vec::new(),
                             tail: e2.tail.clone(),
@@ -5847,15 +5895,15 @@ impl<'a> TypeEngine<'a> {
                 }
                 Ok(())
             }
-            (RowTail::Skolem(s1, _), RowTail::Skolem(s2, _)) if s1 == s2 => Ok(()),
+            (RowTail::Skolem { id: s1, .. }, RowTail::Skolem { id: s2, .. }) if s1 == s2 => Ok(()),
             (RowTail::Var(v1), RowTail::Var(v2)) if v1 == v2 => Ok(()),
-            (_, RowTail::Meta(e_id)) => {
+            (_, RowTail::Meta { id: e_id, level }) => {
                 let tail_row = EffRow {
                     effects: Vec::new(),
                     tail: a.tail.clone(),
                 };
                 if !self.row_occurs(*e_id, &tail_row) {
-                    self.bind_row_meta(*e_id, tail_row)
+                    self.bind_row_meta(*e_id, *level, tail_row)
                 } else {
                     Err(TypeErrKind::effect_mismatch(a, e2))
                 }
@@ -5904,12 +5952,13 @@ impl<'a> TypeEngine<'a> {
             .collect();
 
         if !only_a.is_empty() {
-            let RowTail::Meta(b_id) = b.tail else {
+            let RowTail::Meta { id: b_id, level } = b.tail else {
                 return Err(TypeErrKind::effect_mismatch(a, b));
             };
             let tail = self.fresh_row_tail_meta();
             self.bind_row_meta(
                 b_id,
+                level,
                 EffRow {
                     effects: only_a,
                     tail,
@@ -5917,12 +5966,13 @@ impl<'a> TypeEngine<'a> {
             )?;
         }
         if !only_b.is_empty() {
-            let RowTail::Meta(a_id) = a.tail else {
+            let RowTail::Meta { id: a_id, level } = a.tail else {
                 return Err(TypeErrKind::effect_mismatch(a, b));
             };
             let tail = self.fresh_row_tail_meta();
             self.bind_row_meta(
                 a_id,
+                level,
                 EffRow {
                     effects: only_b,
                     tail,
@@ -5934,13 +5984,13 @@ impl<'a> TypeEngine<'a> {
         let b2 = self.resolve_row(&b);
         match (&a2.tail, &b2.tail) {
             (t1, t2) if t1 == t2 => Ok(()),
-            (RowTail::Meta(id), other) | (other, RowTail::Meta(id)) => {
+            (RowTail::Meta { id, level }, other) | (other, RowTail::Meta { id, level }) => {
                 let row = EffRow {
                     effects: Vec::new(),
                     tail: other.clone(),
                 };
                 if !self.row_occurs(*id, &row) {
-                    self.bind_row_meta(*id, row)
+                    self.bind_row_meta(*id, *level, row)
                 } else {
                     Err(TypeErrKind::effect_mismatch(a2, b2))
                 }
@@ -6469,10 +6519,10 @@ impl<'a> TypeEngine<'a> {
                     }
                     None if matches!(
                         resolved.strip_refined(),
-                        Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_)
+                        Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_)
                     ) =>
                     {
-                        if let Ty::Meta(id) = resolved.strip_refined() {
+                        if let Ty::Meta { id, .. } = resolved.strip_refined() {
                             self.numeric_metas.insert(*id);
                         }
                         resolved
@@ -6902,7 +6952,8 @@ impl<'a> TypeEngine<'a> {
                 self.resolve(&final_ret)
             }
             inferred
-                if matches!(inferred, Ty::Meta(_)) || has_unresolved_type_constructor(inferred) =>
+                if matches!(inferred, Ty::Meta { .. })
+                    || has_unresolved_type_constructor(inferred) =>
             {
                 let aty = self.infer_expr(
                     &arg_e.node,
@@ -6982,7 +7033,7 @@ impl<'a> TypeEngine<'a> {
     fn require_pure_evaluation(&mut self, row: &EffRow, span: ByteRange) {
         let row = self.resolve_row(row);
         if row.effects.is_empty() {
-            if let RowTail::Meta(id) = row.tail {
+            if let RowTail::Meta { id, .. } = row.tail {
                 self.row_metas[id] = Some(EffRow::pure());
                 return;
             }
@@ -7013,7 +7064,7 @@ impl<'a> TypeEngine<'a> {
         let mut params = Vec::with_capacity(n);
         let mut cur = subst_skolem(&self.resolve(expected), local_eqs);
         loop {
-            if matches!(cur.strip_refined(), Ty::Meta(_)) {
+            if matches!(cur.strip_refined(), Ty::Meta { .. }) {
                 let arrow = Ty::Fun {
                     param_name: None,
                     param: Box::new(self.fresh_meta()),
@@ -7541,11 +7592,11 @@ impl<'a> TypeEngine<'a> {
                         .unwrap_or_else(|| (**a).clone());
                     Ty::List(Box::new(elem))
                 }
-                (Ty::Meta(_), _) => {
+                (Ty::Meta { .. }, _) => {
                     let _ = self.unify_sub(&l, &r, assumptions, local_eqs);
                     r
                 }
-                (_, Ty::Meta(_)) => {
+                (_, Ty::Meta { .. }) => {
                     let _ = self.unify_sub(&r, &l, assumptions, local_eqs);
                     l
                 }
@@ -7618,14 +7669,14 @@ impl<'a> TypeEngine<'a> {
                         }
                     }
                     _ => {
-                        if let Ty::Meta(id) = l {
+                        if let Ty::Meta { id, .. } = l {
                             self.numeric_metas.insert(id);
                         }
-                        if let Ty::Meta(id) = r {
+                        if let Ty::Meta { id, .. } = r {
                             self.numeric_metas.insert(id);
                         }
-                        if matches!(l, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
-                            || matches!(r, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
+                        if matches!(l, Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_))
+                            || matches!(r, Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_))
                         {
                             if let Err(err) = self.unify_sub(&l, &r, assumptions, local_eqs)
                                 && self.unify_sub(&r, &l, assumptions, local_eqs).is_err()
@@ -7996,11 +8047,7 @@ impl<'a> TypeEngine<'a> {
         // Instantiate constructor quantified variables with fresh skolem-like pattern vars
         let mut map = BTreeMap::new();
         for q in &cdef.quantified_vars {
-            let sk = self.fresh_skolem(q);
-            if let Ty::Skolem(id, _) = &sk {
-                self.skolem_info
-                    .insert(*id, (self.level, SkolemOrigin::Gadt));
-            }
+            let sk = self.fresh_skolem_at(q, self.level, SkolemOrigin::Gadt);
             map.insert(q.clone(), sk);
         }
         let ctor_ret = subst_ty(&cdef.ret_type, &map);
@@ -8056,15 +8103,15 @@ impl<'a> TypeEngine<'a> {
         }
 
         match (&cr, &st) {
-            (Ty::Skolem(id, _), other) => {
+            (Ty::Skolem { id, .. }, other) => {
                 local_eqs.insert(*id, other.clone());
                 true
             }
-            (other, Ty::Skolem(id, _)) => {
+            (other, Ty::Skolem { id, .. }) => {
                 local_eqs.insert(*id, other.clone());
                 true
             }
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) => {
                 if self.occurs(*id, other) {
                     false
                 } else {
@@ -8119,7 +8166,7 @@ impl<'a> TypeEngine<'a> {
         // Default ambiguous numeric metas via module `default (...)` (default `Rat`).
         let num_ids: Vec<usize> = self.numeric_metas.iter().copied().collect();
         for id in num_ids {
-            if matches!(self.resolve(&Ty::Meta(id)), Ty::Meta(_))
+            if matches!(self.resolve(&Ty::Meta { id, level: 0 }), Ty::Meta { .. })
                 && let Some(def) = self
                     .env
                     .default_types
@@ -8149,7 +8196,7 @@ impl<'a> TypeEngine<'a> {
                 args: resolved_args,
             };
             // Skip if any arg is still an unresolved meta (could be unconstrained phantom)
-            if c.args.iter().any(|a| matches!(a, Ty::Meta(_))) {
+            if c.args.iter().any(|a| matches!(a, Ty::Meta { .. })) {
                 continue;
             }
             if self.env.resolved_class_sites.is_some()
@@ -8433,7 +8480,7 @@ fn is_index_ty(ty: &Ty) -> bool {
 
 fn has_meta(ty: &Ty) -> bool {
     match ty {
-        Ty::Meta(_) => true,
+        Ty::Meta { .. } => true,
         Ty::Arith(_, l, r) | Ty::App(l, r) => has_meta(l) || has_meta(r),
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => has_meta(a),
         _ => false,
@@ -8443,7 +8490,7 @@ fn has_meta(ty: &Ty) -> bool {
 fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
     match lhs {
         Ty::Arith(TypeArithOp::Sub, l, r) => match (&**l, &**r) {
-            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Add,
@@ -8454,7 +8501,7 @@ fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
             _ => None,
         },
         Ty::Arith(TypeArithOp::Add, l, r) => match (&**l, &**r) {
-            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Sub,
@@ -8462,7 +8509,7 @@ fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
                     Box::new(offset.clone()),
                 ),
             )),
-            (offset, Ty::Meta(id)) if !has_meta(offset) => Some((
+            (offset, Ty::Meta { id, .. }) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Sub,
@@ -8537,7 +8584,7 @@ fn replace_metas_with_vars_and_rows(
     row_map: &BTreeMap<usize, RowTail>,
 ) -> Ty {
     match ty {
-        Ty::Meta(id) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Meta { id, .. } => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Ty::List(a) => Ty::List(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
         Ty::Maybe(a) => Ty::Maybe(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
         Ty::Tuple(xs) => Ty::Tuple(
@@ -8560,7 +8607,7 @@ fn replace_metas_with_vars_and_rows(
                     .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
                     .collect(),
                 tail: match &effect.tail {
-                    RowTail::Meta(id) => row_map
+                    RowTail::Meta { id, .. } => row_map
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| effect.tail.clone()),
@@ -8577,7 +8624,7 @@ fn replace_metas_with_vars_and_rows(
                     .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
                     .collect(),
                 tail: match &eff.tail {
-                    RowTail::Meta(id) => {
+                    RowTail::Meta { id, .. } => {
                         row_map.get(id).cloned().unwrap_or_else(|| eff.tail.clone())
                     }
                     other => other.clone(),
@@ -8733,7 +8780,7 @@ fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
             Some(TypeExpr::Tuple(items))
         }
         Ty::Con(n) => Some(TypeExpr::Con(n.clone())),
-        Ty::Var(v) | Ty::Skolem(_, v) => Some(TypeExpr::Var(v.clone())),
+        Ty::Var(v) | Ty::Skolem { name: v, .. } => Some(TypeExpr::Var(v.clone())),
         Ty::App(f, a) => Some(TypeExpr::App(
             Box::new(Spanned::new(ty_to_type_expr(f)?, sp)),
             Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
@@ -11949,10 +11996,7 @@ mod tests {
             let solutions = META_SOLUTIONS.with(|m| m.borrow().clone());
             solved += solutions.len();
             for ty in solutions {
-                assert!(
-                    !format!("{ty:?}").contains("Forall"),
-                    "{src}: a solution has `forall`: {ty}"
-                );
+                assert!(!ty_has_forall(&ty), "{src}: a solution has `forall`: {ty}");
             }
         }
         assert!(solved > 0, "inference variables are solved");
