@@ -74,14 +74,12 @@ fn assert_has_errors(src: &str) {
     assert!(!got.is_empty(), "{src}\nwant a type error");
 }
 
+/// The kinds of the parameters of each declaration.
+type ParamKinds = BTreeMap<String, Vec<(String, Kind)>>;
+
 /// The kinds of the local `data` and `type` declarations of `src`, and the kinds of their
 /// parameters, as the type checker inferred them.
-fn kinds_of(
-    src: &str,
-) -> (
-    BTreeMap<String, Kind>,
-    BTreeMap<String, Vec<(String, Kind)>>,
-) {
+fn kinds_of(src: &str) -> (BTreeMap<String, Kind>, ParamKinds) {
     let mut bag = DiagnosticBag::new();
     let module = parse_module("adr0077.emet", src, &mut bag).expect("parses");
     let artifacts = check_module_with_artifacts("adr0077.emet", src, &module, &mut bag);
