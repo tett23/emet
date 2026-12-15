@@ -1,6 +1,6 @@
 # ADR 0077: 行のカインドと、行をパラメータに取る型
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

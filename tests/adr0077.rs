@@ -336,8 +336,8 @@ fn int(n: i64) -> Value {
     Value::Int(BigInt::from_i64(n))
 }
 
-/// The rows I5 and I9 of the table without a user-defined effect at run time: the
-/// built-in Wasm backend and the mSSA VM do not run handlers of user-defined effects.
+/// The rows I5 and I9 of the table without a user-defined effect at run time (also run on
+/// the mSSA VM, which rejects user-defined effect handlers).
 const A2: &str = "\
 pureT :: Task (<>) Int
 pureT = Task (\\u -> 2)
@@ -351,7 +351,8 @@ main :: Int
 main = run (addT 40 pureT)
 ";
 
-/// The rows I5 and I9 with the effect `Ask`, run by the direct evaluator.
+/// The rows I5 and I9 with the effect `Ask`, run by both the direct evaluator and the
+/// mCore -> Wasm backend.
 const A2_ASK: &str = "\
 main :: Int
 main = handle (run mk) with {
@@ -360,6 +361,36 @@ main = handle (run mk) with {
 } + 2
 ";
 
+/// Runs `wasm` via `EMET_WASMTIME` or `wasmtime` on `PATH` when available, returning
+/// the stdout of `wasmtime run --invoke main`.
+fn run_wasm_main(wasm: &[u8]) -> Option<String> {
+    let bin = std::env::var_os("EMET_WASMTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("wasmtime"));
+    let dir = std::env::temp_dir().join(format!("emet-adr0077-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("a2.wasm");
+    fs::write(&path, wasm).expect("write wasm");
+    let out = std::process::Command::new(&bin)
+        .args(["run", "--invoke", "main"])
+        .arg(&path)
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+    let out = match out {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("run {}: {e}", bin.display()),
+    };
+    assert!(
+        out.status.success(),
+        "{} failed ({:?}): {}",
+        bin.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 #[test]
 fn adr0077_a2_row_parameterized_values_agree_across_backends() {
     let eval = |src: &str| {
@@ -367,16 +398,16 @@ fn adr0077_a2_row_parameterized_values_agree_across_backends() {
             .map(|r| r.value)
             .map_err(|bag| codes(&bag))
     };
-    let src = format!(
+    let pure_src = format!(
         "data Task e a = Task (Unit -> <|e> a)\n\n\
          run :: Task e Int -> <|e> Int\n\
          run t = case t of {{\n  Task f -> f ()\n}}\n\n{A2}"
     );
-    let direct = eval(&src);
-    assert_eq!(direct, Ok(int(42)));
+    let direct_pure = eval(&pure_src);
+    assert_eq!(direct_pure, Ok(int(42)));
     let compiled = compile_and_run_compiled(
         "adr0077.emet",
-        &src,
+        &pure_src,
         "main",
         vec![],
         &EvalConfig::default(),
@@ -384,14 +415,22 @@ fn adr0077_a2_row_parameterized_values_agree_across_backends() {
     )
     .map(|r| r.value)
     .map_err(|bag| codes(&bag));
-    assert_eq!(compiled, direct);
-    let mut bag = DiagnosticBag::new();
-    let module = parse_module("adr0077.emet", &src, &mut bag).expect("parses");
-    let artifacts =
-        compile_module_to_artifacts("adr0077.emet", &src, &module, &BuildConfig::default())
-            .unwrap_or_else(|bag| panic!("{:?}", codes(&bag)));
-    assert!(!artifacts.wasm.is_empty(), "a Wasm module");
-    assert_eq!(eval(&with_task(&format!("{RUN}\n{A2_ASK}"))), Ok(int(42)));
+    assert_eq!(compiled, direct_pure);
+
+    let ask_src = with_task(&format!("{RUN}\n{A2_ASK}"));
+    assert_eq!(eval(&ask_src), Ok(int(42)));
+
+    for src in [&pure_src, &ask_src] {
+        let mut bag = DiagnosticBag::new();
+        let module = parse_module("adr0077.emet", src, &mut bag).expect("parses");
+        let artifacts =
+            compile_module_to_artifacts("adr0077.emet", src, &module, &BuildConfig::default())
+                .unwrap_or_else(|bag| panic!("{:?}", codes(&bag)));
+        assert!(!artifacts.wasm.is_empty(), "a Wasm module");
+        if let Some(stdout) = run_wasm_main(&artifacts.wasm) {
+            assert_eq!(stdout, "42");
+        }
+    }
 }
 
 #[test]

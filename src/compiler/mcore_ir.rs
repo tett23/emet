@@ -1430,6 +1430,7 @@ pub fn lower_core_to_mcore_ir_with_options(
         return Err(ctx.bag);
     }
 
+    demote_escaped_tail_resumptive_handlers(&mut funcs);
     let host_effects = collect_declared_host_effects(&funcs, host_modules, &opaque_names);
     let mut module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION,
@@ -4845,5 +4846,715 @@ fn decode_expr(
         }
 
         return Ok(expr);
+    }
+}
+
+/// Demotes `TailResumptive` handlers to `GeneralCont` when the handled operation may be
+/// performed inside a function value that escapes into closures or constructors.
+///
+/// `mimoid`'s cross-function tail-resumptive lowering only passes evidence to direct `App`
+/// calls; effectful closures stored in data constructors (e.g. `Task asker` in ADR 0077)
+/// require the general continuation bounce runtime.
+fn demote_escaped_tail_resumptive_handlers(funcs: &mut [FrontendFunc]) {
+    if !funcs
+        .iter()
+        .any(|f| expr_has_tail_resumptive_handler(&f.body))
+    {
+        return;
+    }
+
+    let defined_funcs: BTreeSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
+    let mut reachable_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_escaped = BTreeSet::new();
+
+    for f in funcs.iter() {
+        let mut uncaught = BTreeSet::new();
+        let mut refs = BTreeSet::new();
+        let mut escaped = BTreeSet::new();
+        let mut caught = BTreeSet::new();
+        let mut shadowed: BTreeSet<String> = f.params.iter().cloned().collect();
+        collect_effect_escape_info(
+            &f.body,
+            &defined_funcs,
+            &mut caught,
+            &mut shadowed,
+            &mut uncaught,
+            &mut refs,
+            &mut escaped,
+        );
+        reachable_ops.insert(f.name.clone(), uncaught);
+        edges.insert(f.name.clone(), refs);
+        all_escaped.extend(escaped);
+    }
+
+    if all_escaped.is_empty() {
+        return;
+    }
+
+    loop {
+        let mut changed = false;
+        for (name, targets) in &edges {
+            let mut extra = BTreeSet::new();
+            for target in targets {
+                if let Some(ops) = reachable_ops.get(target) {
+                    extra.extend(ops.iter().cloned());
+                }
+            }
+            if let Some(entry) = reachable_ops.get_mut(name) {
+                for op in extra {
+                    if entry.insert(op) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut escaped_ops = BTreeSet::new();
+    for fn_name in &all_escaped {
+        if let Some(ops) = reachable_ops.get(fn_name) {
+            escaped_ops.extend(ops.iter().cloned());
+        }
+    }
+    if escaped_ops.is_empty() {
+        return;
+    }
+
+    for f in funcs.iter_mut() {
+        demote_handlers_in_expr(&mut f.body, &escaped_ops);
+    }
+}
+
+fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
+            | FrontendExpr::FloatLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+                stack.push(value);
+                stack.push(body);
+            }
+            FrontendExpr::LetRec { bindings, body } => {
+                for b in bindings {
+                    stack.push(&b.value);
+                }
+                stack.push(body);
+            }
+            FrontendExpr::Force(inner)
+            | FrontendExpr::Resume(inner)
+            | FrontendExpr::Throw(inner)
+            | FrontendExpr::Assume { body: inner, .. } => stack.push(inner),
+            FrontendExpr::Join { body, cont, .. } => {
+                stack.push(body);
+                stack.push(cont);
+            }
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::Perform { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::MakeCon { fields, .. } => {
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                stack.push(scrutinee);
+                for alt in alts {
+                    stack.push(&alt.body);
+                }
+                if let Some(d) = default {
+                    stack.push(d);
+                }
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(cond);
+                stack.push(then_br);
+                stack.push(else_br);
+            }
+            FrontendExpr::Closure { captures, .. } => {
+                for c in captures {
+                    stack.push(c);
+                }
+            }
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.push(closure);
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                if handlers
+                    .iter()
+                    .any(|h| h.kind == HandlerKind::TailResumptive)
+                {
+                    return true;
+                }
+                stack.push(body);
+                for h in handlers {
+                    stack.push(&h.body);
+                }
+                if let Some((_, rb)) = ret {
+                    stack.push(rb);
+                }
+            }
+            FrontendExpr::While { cond, body } => {
+                stack.push(cond);
+                stack.push(body);
+            }
+            FrontendExpr::TryCatch { body, handler, .. } => {
+                stack.push(body);
+                stack.push(handler);
+            }
+        }
+    }
+    false
+}
+
+fn collect_effect_escape_info(
+    expr: &FrontendExpr,
+    defined_funcs: &BTreeSet<String>,
+    caught: &mut BTreeSet<String>,
+    shadowed: &mut BTreeSet<String>,
+    uncaught: &mut BTreeSet<String>,
+    refs: &mut BTreeSet<String>,
+    escaped: &mut BTreeSet<String>,
+) {
+    match expr {
+        FrontendExpr::Var(name) => {
+            if defined_funcs.contains(name) && !shadowed.contains(name) {
+                refs.insert(name.clone());
+                escaped.insert(name.clone());
+            }
+        }
+        FrontendExpr::IntLit(_)
+        | FrontendExpr::BoolLit(_)
+        | FrontendExpr::StrLit(_)
+        | FrontendExpr::HostOpaqueLit { .. }
+        | FrontendExpr::BigIntLit { .. }
+        | FrontendExpr::FloatLit(_)
+        | FrontendExpr::UnitLit
+        | FrontendExpr::Erased => {}
+        FrontendExpr::Let {
+            name, value, body, ..
+        }
+        | FrontendExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            collect_effect_escape_info(
+                value,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            let newly_shadowed = shadowed.insert(name.clone());
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            if newly_shadowed {
+                shadowed.remove(name);
+            }
+        }
+        FrontendExpr::LetRec { bindings, body } => {
+            let mut added = Vec::new();
+            for b in bindings {
+                if shadowed.insert(b.name.clone()) {
+                    added.push(b.name.clone());
+                }
+            }
+            for b in bindings {
+                collect_effect_escape_info(
+                    &b.value,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            for name in added {
+                shadowed.remove(&name);
+            }
+        }
+        FrontendExpr::Force(inner)
+        | FrontendExpr::Resume(inner)
+        | FrontendExpr::Throw(inner)
+        | FrontendExpr::Assume { body: inner, .. } => {
+            collect_effect_escape_info(
+                inner,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+        }
+        FrontendExpr::Join {
+            params, body, cont, ..
+        } => {
+            collect_effect_escape_info(
+                cont,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            let mut added = Vec::new();
+            for p in params {
+                if shadowed.insert(p.clone()) {
+                    added.push(p.clone());
+                }
+            }
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            for p in added {
+                shadowed.remove(&p);
+            }
+        }
+        FrontendExpr::Jump { args, .. }
+        | FrontendExpr::Prim { args, .. }
+        | FrontendExpr::BuiltinCall { args, .. } => {
+            for a in args {
+                collect_effect_escape_info(
+                    a,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::MakeCon { fields, .. } => {
+            for f in fields {
+                collect_effect_escape_info(
+                    f,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            collect_effect_escape_info(
+                scrutinee,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            for alt in alts {
+                let mut added = Vec::new();
+                for b in &alt.bindings {
+                    if shadowed.insert(b.clone()) {
+                        added.push(b.clone());
+                    }
+                }
+                collect_effect_escape_info(
+                    &alt.body,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+                for b in added {
+                    shadowed.remove(&b);
+                }
+            }
+            if let Some(d) = default {
+                collect_effect_escape_info(
+                    d,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_effect_escape_info(
+                cond,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            collect_effect_escape_info(
+                then_br,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            collect_effect_escape_info(
+                else_br,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+        }
+        FrontendExpr::App { func, args, .. } => {
+            if defined_funcs.contains(func) {
+                refs.insert(func.clone());
+            }
+            for a in args {
+                collect_effect_escape_info(
+                    a,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::Closure { func, captures } => {
+            if defined_funcs.contains(func) {
+                refs.insert(func.clone());
+                escaped.insert(func.clone());
+            }
+            for c in captures {
+                collect_effect_escape_info(
+                    c,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::CallClosure { closure, args, .. } => {
+            collect_effect_escape_info(
+                closure,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            for a in args {
+                collect_effect_escape_info(
+                    a,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::Perform { op, args, .. } => {
+            if !caught.contains(op) {
+                uncaught.insert(op.clone());
+            }
+            for a in args {
+                collect_effect_escape_info(
+                    a,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
+        FrontendExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            let mut newly_caught = Vec::new();
+            for h in handlers {
+                if caught.insert(h.op.clone()) {
+                    newly_caught.push(h.op.clone());
+                }
+            }
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            for op in newly_caught {
+                caught.remove(&op);
+            }
+            for h in handlers {
+                let mut added = Vec::new();
+                for p in &h.params {
+                    if shadowed.insert(p.clone()) {
+                        added.push(p.clone());
+                    }
+                }
+                collect_effect_escape_info(
+                    &h.body,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+                for p in added {
+                    shadowed.remove(&p);
+                }
+            }
+            if let Some((v, rb)) = ret {
+                let newly_shadowed = shadowed.insert(v.clone());
+                collect_effect_escape_info(
+                    rb,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+                if newly_shadowed {
+                    shadowed.remove(v);
+                }
+            }
+        }
+        FrontendExpr::While { cond, body } => {
+            collect_effect_escape_info(
+                cond,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+        }
+        FrontendExpr::TryCatch {
+            body,
+            catch_var,
+            handler,
+        } => {
+            collect_effect_escape_info(
+                body,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            let newly_shadowed = shadowed.insert(catch_var.clone());
+            collect_effect_escape_info(
+                handler,
+                defined_funcs,
+                caught,
+                shadowed,
+                uncaught,
+                refs,
+                escaped,
+            );
+            if newly_shadowed {
+                shadowed.remove(catch_var);
+            }
+        }
+    }
+}
+
+fn demote_handlers_in_expr(expr: &mut FrontendExpr, escaped_ops: &BTreeSet<String>) {
+    match expr {
+        FrontendExpr::Var(_)
+        | FrontendExpr::IntLit(_)
+        | FrontendExpr::BoolLit(_)
+        | FrontendExpr::StrLit(_)
+        | FrontendExpr::HostOpaqueLit { .. }
+        | FrontendExpr::BigIntLit { .. }
+        | FrontendExpr::FloatLit(_)
+        | FrontendExpr::UnitLit
+        | FrontendExpr::Erased => {}
+        FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+            demote_handlers_in_expr(value, escaped_ops);
+            demote_handlers_in_expr(body, escaped_ops);
+        }
+        FrontendExpr::LetRec { bindings, body } => {
+            for b in bindings {
+                demote_handlers_in_expr(&mut b.value, escaped_ops);
+            }
+            demote_handlers_in_expr(body, escaped_ops);
+        }
+        FrontendExpr::Force(inner)
+        | FrontendExpr::Resume(inner)
+        | FrontendExpr::Throw(inner)
+        | FrontendExpr::Assume { body: inner, .. } => demote_handlers_in_expr(inner, escaped_ops),
+        FrontendExpr::Join { body, cont, .. } => {
+            demote_handlers_in_expr(body, escaped_ops);
+            demote_handlers_in_expr(cont, escaped_ops);
+        }
+        FrontendExpr::Jump { args, .. }
+        | FrontendExpr::Prim { args, .. }
+        | FrontendExpr::BuiltinCall { args, .. }
+        | FrontendExpr::App { args, .. }
+        | FrontendExpr::Perform { args, .. } => {
+            for a in args {
+                demote_handlers_in_expr(a, escaped_ops);
+            }
+        }
+        FrontendExpr::MakeCon { fields, .. } => {
+            for f in fields {
+                demote_handlers_in_expr(f, escaped_ops);
+            }
+        }
+        FrontendExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            demote_handlers_in_expr(scrutinee, escaped_ops);
+            for alt in alts {
+                demote_handlers_in_expr(&mut alt.body, escaped_ops);
+            }
+            if let Some(d) = default {
+                demote_handlers_in_expr(d, escaped_ops);
+            }
+        }
+        FrontendExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            demote_handlers_in_expr(cond, escaped_ops);
+            demote_handlers_in_expr(then_br, escaped_ops);
+            demote_handlers_in_expr(else_br, escaped_ops);
+        }
+        FrontendExpr::Closure { captures, .. } => {
+            for c in captures {
+                demote_handlers_in_expr(c, escaped_ops);
+            }
+        }
+        FrontendExpr::CallClosure { closure, args, .. } => {
+            demote_handlers_in_expr(closure, escaped_ops);
+            for a in args {
+                demote_handlers_in_expr(a, escaped_ops);
+            }
+        }
+        FrontendExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            demote_handlers_in_expr(body, escaped_ops);
+            for h in handlers {
+                if h.kind == HandlerKind::TailResumptive && escaped_ops.contains(&h.op) {
+                    h.kind = HandlerKind::GeneralCont;
+                }
+                demote_handlers_in_expr(&mut h.body, escaped_ops);
+            }
+            if let Some((_, rb)) = ret {
+                demote_handlers_in_expr(rb, escaped_ops);
+            }
+        }
+        FrontendExpr::While { cond, body } => {
+            demote_handlers_in_expr(cond, escaped_ops);
+            demote_handlers_in_expr(body, escaped_ops);
+        }
+        FrontendExpr::TryCatch { body, handler, .. } => {
+            demote_handlers_in_expr(body, escaped_ops);
+            demote_handlers_in_expr(handler, escaped_ops);
+        }
     }
 }

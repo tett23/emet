@@ -741,7 +741,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
 - [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う）
-- [ADR 0077: 行のカインドと、行をパラメータに取る型](adr/0077-row-kind-and-row-parameterized-types.md)（`accepted-pending`、受けいれ条件 A2 の、作用を起こす行の引数を mCore から Wasm への経路で動かす確かめを待つ）
+- [ADR 0077: 行のカインドと、行をパラメータに取る型](adr/0077-row-kind-and-row-parameterized-types.md)（`accepted`）
 - [ADR 0078: 宣言の先頭で量化するカインド多相](adr/0078-prenex-kind-polymorphism.md)（`accepted`）
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
