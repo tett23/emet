@@ -274,6 +274,33 @@ fn adr0077_i9_shares_row_variables() {
     );
 }
 
+/// `k` applies the variable `f` of kind `Row -> *` to `e`, which the kind checker infers
+/// to have kind `Row`, so `f e` and `<|e>` share the row variable `e`.
+const VAR_HEAD: &str = "\
+data Box e = Box (Unit -> <|e> Int)
+
+k :: forall (f :: Row -> *) e. f e -> Unit -> <|e> Int
+k x u = 0
+
+mkBox :: Box (<Ask>)
+mkBox = Box asker
+";
+
+#[test]
+fn adr0077_i9_shares_row_variables_under_variable_heads() {
+    let types = top_level_types_of(&with_task(VAR_HEAD));
+    assert!(types["k"].contains("(<|e>)"), "{types:?}");
+    assert_passes(&with_task(&format!(
+        "{VAR_HEAD}\ngo :: Unit -> <Ask> Int\ngo u = k mkBox u\n"
+    )));
+    assert_rejects(
+        &with_task(&format!(
+            "{VAR_HEAD}\ngo :: Unit -> Int\ngo u = k mkBox u\n"
+        )),
+        "E04001",
+    );
+}
+
 #[test]
 fn adr0077_i10_row_kind_annotation() {
     let (kinds, _) = kinds_of("data D (e :: Row) = D\n");
