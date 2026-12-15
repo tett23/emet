@@ -406,9 +406,15 @@ TApp_N <- SpN Minus SpN TApp_N
        / SpN KwLazy TApp_N
        / TAtom_N TAtom_N*
 
-TAtom <- TParen / Refinement / TUnit / TNum / TLit / TUpper / TLower
+TAtom <- TRowArg / TParen / Refinement / TUnit / TNum / TLit / TUpper / TLower
 
-TAtom_N <- TParen_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
+TAtom_N <- TRowArg_N / TParen_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
+
+# A row as the argument of a type application, `(<E1, E2 | e>)` or `(<>)` (Emet ADR
+# 0077). `(<E> T)` fails here, since no `)` follows the `>`, and is read by `TParen`.
+TRowArg <- Sp LParen EffectRow SpN RParen
+
+TRowArg_N <- SpN LParen EffectRow SpN RParen
 
 # A literal other than an integer is an error outside an effect row element.
 TLit <- Sp (StrLit / CharLit / SymQ / SymId)

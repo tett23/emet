@@ -1043,9 +1043,8 @@ fn conversions(kind: &str) -> &'static [Conv] {
         | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
         | "Assume" | "Lambda" => &[Conv::Expr],
         "TypeHole" | "EffType" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp" | "TParen"
-        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" | "ForallType" => {
-            &[Conv::Type]
-        }
+        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" | "ForallType"
+        | "TRowArg" => &[Conv::Type],
         "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit" | "PNeg"
         | "PList" | "PParen" => &[Conv::Pattern],
         "Kind" => &[Conv::Kind],
@@ -1491,6 +1490,10 @@ fn kind_atom_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
     let e = els(n);
     match e.as_slice() {
         [t] if tok(t, "Star") => Ok(Spanned::new(KindExpr::Star, cx.range(t)?)),
+        // `Row` is the kind of rows, not a value kind (Emet ADR 0077).
+        [t] if tok(t, "Upper") && cx.text(t)? == "Row" => {
+            Ok(Spanned::new(KindExpr::Row, cx.range(t)?))
+        }
         [t] if tok(t, "Upper") => Ok(Spanned::new(
             KindExpr::Value(cx.text(t)?.to_owned()),
             cx.range(t)?,
@@ -2219,6 +2222,13 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
             }
             [] => return malformed("empty type application"),
         },
+        // A row argument `(<E1, E2 | e>)` (Emet ADR 0077).
+        "TRowArg" => {
+            let Some(row) = find(&e, "EffectRow") else {
+                return malformed("row argument");
+            };
+            Spanned::new(TypeExpr::RowArg(effect_row(cx, row)?), cx.whole(n)?)
+        }
         "TParen" => {
             let items: Vec<&CstNode> = e.iter().copied().filter(|c| !is_token(c)).collect();
             let mut tys = Vec::with_capacity(items.len());

@@ -1719,6 +1719,8 @@ impl ScopeResolver {
                 self.resolve_effect_row(effect);
                 self.resolve_type_expr(&ty.node, ty.span, TypeContext::Type);
             }
+            // A row argument (Emet ADR 0077).
+            TypeExpr::RowArg(row) => self.resolve_effect_row(row),
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
                     self.resolve_constraint(&c.node, c.span);
@@ -2341,6 +2343,11 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
                 collect_type_expr_vars(&e.node, out);
             }
             collect_type_expr_vars(&ty.node, out);
+        }
+        TypeExpr::RowArg(row) => {
+            for e in &row.effects {
+                collect_type_expr_vars(&e.node, out);
+            }
         }
         TypeExpr::Constrained { constraints, ty } => {
             for c in constraints {

@@ -1543,6 +1543,7 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
             binders: binders.clone(),
             ty: Box::new(canonicalize_spanned_type(ty)),
         },
+        TypeExpr::RowArg(row) => TypeExpr::RowArg(canonicalize_effect_row(row)),
         TypeExpr::Refined { var, base, pred } => TypeExpr::Refined {
             var: var.clone(),
             base: Box::new(canonicalize_spanned_type(base)),
@@ -1604,6 +1605,15 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
             type_expr_sort_key(&ret.node)
         ),
         TypeExpr::EffectAnnotated { ty, .. } => type_expr_sort_key(&ty.node),
+        // Emet ADR 0077.
+        TypeExpr::RowArg(row) => format!(
+            "(<{}>)",
+            row.effects
+                .iter()
+                .map(|e| type_expr_sort_key(&e.node))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         TypeExpr::Constrained { ty, .. } => type_expr_sort_key(&ty.node),
         TypeExpr::Forall { binders, ty } => format!(
             "(forall {}. {})",

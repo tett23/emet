@@ -76,7 +76,12 @@ fn assert_has_errors(src: &str) {
 
 /// The kinds of the local `data` and `type` declarations of `src`, and the kinds of their
 /// parameters, as the type checker inferred them.
-fn kinds_of(src: &str) -> (BTreeMap<String, Kind>, BTreeMap<String, Vec<(String, Kind)>>) {
+fn kinds_of(
+    src: &str,
+) -> (
+    BTreeMap<String, Kind>,
+    BTreeMap<String, Vec<(String, Kind)>>,
+) {
     let mut bag = DiagnosticBag::new();
     let module = parse_module("adr0077.emet", src, &mut bag).expect("parses");
     let artifacts = check_module_with_artifacts("adr0077.emet", src, &module, &mut bag);
@@ -165,10 +170,7 @@ fn adr0077_i2_rejects_non_row_arguments() {
 
 #[test]
 fn adr0077_i3_rejects_row_arguments_in_type_positions() {
-    assert_rejects(
-        &with_task("x :: Maybe (<Ask>)\nx = Nothing\n"),
-        "E02110",
-    );
+    assert_rejects(&with_task("x :: Maybe (<Ask>)\nx = Nothing\n"), "E02110");
     assert_rejects(&with_task("x :: (<Ask>)\nx = 0\n"), "E02110");
 }
 
@@ -261,9 +263,10 @@ mk = Task asker
 
 #[test]
 fn adr0077_i9_shares_row_variables() {
-    let src = with_task(&format!("{RUN}\ngo u = run mk\n"));
+    // The result of `run mk` has the effect `<Ask>` of the row argument of `mk`.
+    let src = with_task(&format!("{RUN}\ngo :: Unit -> <Ask> Int\ngo u = run mk\n"));
     let types = top_level_types_of(&src);
-    assert_eq!(types["go"], "a -> <Ask> Int", "{types:?}");
+    assert_eq!(types["go"], "Unit -> <Ask> Int", "{types:?}");
     assert_passes(&with_task(&format!(
         "{RUN}\ngo :: Unit -> <Ask> Int\ngo u = run mk\n"
     )));
@@ -302,23 +305,43 @@ fn int(n: i64) -> Value {
     Value::Int(BigInt::from_i64(n))
 }
 
+/// The rows I5 and I9 of the table without a user-defined effect at run time: the
+/// built-in Wasm backend and the mSSA VM do not run handlers of user-defined effects.
 const A2: &str = "\
 pureT :: Task (<>) Int
 pureT = Task (\\u -> 2)
 
+addT :: Int -> Task e Int -> Task e Int
+addT n t = case t of {
+  Task f -> Task (\\u -> f u + n)
+}
+
+main :: Int
+main = run (addT 40 pureT)
+";
+
+/// The rows I5 and I9 with the effect `Ask`, run by the direct evaluator.
+const A2_ASK: &str = "\
 main :: Int
 main = handle (run mk) with {
   return x -> x
   ask () -> resume 40
-} + run pureT
+} + 2
 ";
 
 #[test]
 fn adr0077_a2_row_parameterized_values_agree_across_backends() {
-    let src = with_task(&format!("{RUN}\n{A2}"));
-    let direct = compile_and_eval("adr0077.emet", &src, "main", vec![], &EvalConfig::default())
-        .map(|r| r.value)
-        .map_err(|bag| codes(&bag));
+    let eval = |src: &str| {
+        compile_and_eval("adr0077.emet", src, "main", vec![], &EvalConfig::default())
+            .map(|r| r.value)
+            .map_err(|bag| codes(&bag))
+    };
+    let src = format!(
+        "data Task e a = Task (Unit -> <|e> a)\n\n\
+         run :: Task e Int -> <|e> Int\n\
+         run t = case t of {{\n  Task f -> f ()\n}}\n\n{A2}"
+    );
+    let direct = eval(&src);
     assert_eq!(direct, Ok(int(42)));
     let compiled = compile_and_run_compiled(
         "adr0077.emet",
@@ -337,6 +360,7 @@ fn adr0077_a2_row_parameterized_values_agree_across_backends() {
         compile_module_to_artifacts("adr0077.emet", &src, &module, &BuildConfig::default())
             .unwrap_or_else(|bag| panic!("{:?}", codes(&bag)));
     assert!(!artifacts.wasm.is_empty(), "a Wasm module");
+    assert_eq!(eval(&with_task(&format!("{RUN}\n{A2_ASK}"))), Ok(int(42)));
 }
 
 #[test]
