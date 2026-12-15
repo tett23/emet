@@ -9004,6 +9004,13 @@ fn check_module_with_env_repl_allowed_and_profile(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The solutions of the inference variables of each checked function group, for the
+    /// unit test of Emet ADR 0076 I2.
+    static META_SOLUTIONS: std::cell::RefCell<Vec<Ty>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct FunGroupCheckOutput {
     resolved_class_sites: ResolvedClassSites,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
@@ -9419,6 +9426,12 @@ fn check_fun_group_with_ambient_and_allowed(
             ));
         }
     }
+
+    #[cfg(test)]
+    META_SOLUTIONS.with(|m| {
+        m.borrow_mut()
+            .extend(engine.metas.iter().flatten().map(|t| engine.resolve(t)));
+    });
 
     let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
     FunGroupCheckOutput {
@@ -10142,5 +10155,40 @@ mod tests {
             effect_label_base(&file_path, &dep_labels),
             Some(&Ty::Con("File".to_owned()))
         );
+    }
+
+    /// The programs of the rows I1 to I7 of the table of Emet ADR 0076.
+    const ADR0076_ROWS: &[&str] = &[
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\nmain :: (Int, Bool)\nmain = pair id\n",
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\ninc :: Int -> Int\ninc x = x + 1\n\nmain :: (Int, Bool)\nmain = pair inc\n",
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\nmain :: (Int, Bool)\nmain = pair myId\n  where {\n    myId x = x\n  }\n",
+        "effPoly :: (forall e. (Int -> <|e> Int) -> <|e> Int) -> Int\neffPoly g = 0\n\nfixed :: (Int -> <Console> Int) -> <Console> Int\nfixed h = h 1\n\nmain :: Int\nmain = effPoly fixed\n",
+        "f :: Int -> (forall a. a -> a)\nf n = \\x -> x\n\ng :: (forall a. Int -> a -> a) -> Int\ng h = 0\n\nmain :: Int\nmain = g f\n",
+        "data Ref s = Ref Int\n\nrun :: (forall s. Ref s -> a) -> a\nrun k = k (Ref 0)\n\nleak :: Ref s -> Ref s\nleak r = r\n\nmain :: Ref Int\nmain = run leak\n",
+        "useEff :: (forall e. (Int -> <|e> Int) -> r) -> r\nuseEff k = k (\\x -> x)\n\nretFn :: (Int -> <|e> Int) -> (Int -> <|e> Int)\nretFn g = g\n\nmain :: Int -> Int\nmain = useEff retFn\n",
+        "type Pair a = (a, a)\n\nsame :: Pair Int -> (Int, Int)\nsame x = x\n",
+        "type Pair a = (a, a)\n\ndiff :: Pair Int -> (Int, Bool)\ndiff x = x\n",
+        "mk :: (forall a. a -> f a) -> f Int\nmk g = g 1\n\ndup :: b -> (b, b)\ndup x = (x, x)\n\nmain :: (Int, Int)\nmain = mk dup\n",
+        "mk2 :: Functor f => (forall a. a -> f a) -> f Int\nmk2 g = g 1\n\nmain :: Maybe Int\nmain = mk2 Just\n",
+    ];
+
+    #[test]
+    fn adr0076_i2_metas_stay_monomorphic() {
+        for src in ADR0076_ROWS {
+            let mut bag = DiagnosticBag::new();
+            let Some(module) = parse_module("adr0076.emet", src, &mut bag) else {
+                panic!("{src} parses: {:?}", bag.resolve());
+            };
+            META_SOLUTIONS.with(|m| m.borrow_mut().clear());
+            let _ = check_module_with_artifacts("adr0076.emet", src, &module, &mut bag);
+            let solutions = META_SOLUTIONS.with(|m| m.borrow().clone());
+            assert!(!solutions.is_empty(), "{src}: inference variables are solved");
+            for ty in solutions {
+                assert!(
+                    !format!("{ty:?}").contains("Forall"),
+                    "{src}: a solution has `forall`: {ty}"
+                );
+            }
+        }
     }
 }
