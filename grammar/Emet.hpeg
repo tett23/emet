@@ -112,6 +112,7 @@
 %token Comma
 %token Semi
 %token Question
+%token Backslash
 %token Dot
 %token At
 %token RowOpen
@@ -524,9 +525,15 @@ RecordPatField <- SpN Lower (SpN Eq Pat_N)?
 
 # --- expressions
 
-Expr <- OrC ((SpN Question SpN) OrT ((SpN Colon SpN) Expr / NestedTern))?
+Expr <- Lambda / OrC ((SpN Question SpN) OrT ((SpN Colon SpN) Expr / NestedTern))?
 
-Expr_N <- OrC_N ((SpN Question SpN) OrT_N ((SpN Colon SpN) Expr_N / NestedTern_N))?
+Expr_N <- Lambda_N / OrC_N ((SpN Question SpN) OrT_N ((SpN Colon SpN) Expr_N / NestedTern_N))?
+
+# A lambda (Emet ADR 0079) is the outermost form of an expression; its body extends
+# as far right as possible. Elsewhere a lambda needs parentheses.
+Lambda <- Sp Backslash (!SymId PatAtom)+ SpN Arrow SpN Expr
+
+Lambda_N <- SpN Backslash (!SymId PatAtom_N)+ SpN Arrow SpN Expr_N
 
 # A ternary in the branch of a ternary, and a chain of comparisons, are errors.
 NestedTern <- Sp &Question (Never ^e01010) DeclEnd
@@ -810,6 +817,7 @@ Pipe <- '|' !'|'
 Comma <- ','
 Semi <- ';'
 Question <- '?'
+Backslash <- '\\'
 Dot <- '.' ![0-9]
 At <- '@'
 RowOpen <- '<' !'='

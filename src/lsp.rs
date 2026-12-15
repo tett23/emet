@@ -2726,7 +2726,8 @@ fn compute_completions(
                 | BinderKind::FunParam
                 | BinderKind::CasePattern
                 | BinderKind::HandleReturnPattern
-                | BinderKind::HandleOpPattern => 6,
+                | BinderKind::HandleOpPattern
+                | BinderKind::LambdaParam => 6,
                 _ => continue,
             };
             push_item(b.name.clone(), kind, None);
@@ -3951,6 +3952,12 @@ fn find_record_field_in_expr(
             find_record_field_in_expr(&cond.node, cond.span, src, tok_span, ident, out_ctor);
             find_record_field_in_expr(&body.node, body.span, src, tok_span, ident, out_ctor);
         }
+        Expr::Lambda { params, body } => {
+            for p in params {
+                find_record_field_in_pat(&p.node, p.span, src, tok_span, ident, out_ctor);
+            }
+            find_record_field_in_expr(&body.node, body.span, src, tok_span, ident, out_ctor);
+        }
         Expr::Perform { args, .. } => {
             for a in args {
                 find_record_field_in_expr(&a.node, a.span, src, tok_span, ident, out_ctor);
@@ -4521,6 +4528,12 @@ fn collect_record_field_label_spans_in_expr(
         }
         Expr::Assume { cond, body } => {
             collect_record_field_label_spans_in_expr(&cond.node, cond.span, src, fname, out);
+            collect_record_field_label_spans_in_expr(&body.node, body.span, src, fname, out);
+        }
+        Expr::Lambda { params, body } => {
+            for p in params {
+                collect_record_field_label_spans_in_pat(&p.node, p.span, src, fname, out);
+            }
             collect_record_field_label_spans_in_expr(&body.node, body.span, src, fname, out);
         }
         Expr::Perform { args, .. } => {
@@ -5458,6 +5471,21 @@ fn check_pat_collision_in_expr(expr: &Expr, target: ByteRange, prefixed: &str, f
         }
         Expr::Assume { cond, body } => {
             check_pat_collision_in_expr(&cond.node, target, prefixed, found);
+            check_pat_collision_in_expr(&body.node, target, prefixed, found);
+        }
+        Expr::Lambda { params, body } => {
+            for p in params {
+                if pattern_contains_span(&p.node, p.span, target) {
+                    let mut names = Vec::new();
+                    for q in params {
+                        collect_pattern_var_names(&q.node, &mut |n| names.push(n.to_owned()));
+                    }
+                    if names.iter().any(|n| n == prefixed) {
+                        *found = true;
+                        return;
+                    }
+                }
+            }
             check_pat_collision_in_expr(&body.node, target, prefixed, found);
         }
         Expr::Tuple(xs) | Expr::List(xs) => {

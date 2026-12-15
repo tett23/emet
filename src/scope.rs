@@ -51,6 +51,8 @@ pub enum BinderKind {
     WhereBinding,
     HandleReturnPattern,
     HandleOpPattern,
+    /// A parameter pattern of a lambda (Emet ADR 0079).
+    LambdaParam,
     RefinementVar,
     TypeParam,
 }
@@ -61,7 +63,11 @@ impl BinderKind {
     pub const fn is_pattern_or_param(self) -> bool {
         matches!(
             self,
-            Self::FunParam | Self::CasePattern | Self::HandleReturnPattern | Self::HandleOpPattern
+            Self::FunParam
+                | Self::CasePattern
+                | Self::HandleReturnPattern
+                | Self::HandleOpPattern
+                | Self::LambdaParam
         )
     }
 }
@@ -1531,6 +1537,15 @@ impl ScopeResolver {
             Expr::Assume { cond, body } => {
                 self.resolve_expr(&cond.node, cond.span);
                 self.resolve_expr(&body.node, body.span);
+            }
+            Expr::Lambda { params, body } => {
+                let mut lambda_scope = BTreeMap::new();
+                for p in params {
+                    self.bind_pattern(&p.node, p.span, BinderKind::LambdaParam, &mut lambda_scope);
+                }
+                self.value_scopes.push(lambda_scope);
+                self.resolve_expr(&body.node, body.span);
+                self.value_scopes.pop();
             }
             Expr::Perform { effect, op, args } => {
                 self.resolve_effect_op_ref(effect.as_deref(), op, span);

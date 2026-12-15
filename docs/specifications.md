@@ -134,7 +134,7 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 構文パーサには再帰深度上限（`256`）を設け、深いネスト入力に対してスタックオーバーフローを起こさず診断エラーを返す（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
 `grammar/Emet.hpeg` で解析する経路（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）では、この上限を構文木の CBOR の段数でなく構文の入れ子の段数で数える（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
 構文の入れ子の段数は、[ADR 0063](adr/0063-parse-sources-with-peg-hs.md) の基準の版の手書きの構文解析器が `with_depth` か `enter_depth` で一段を数えた構文に入るたびに一段増える。
-その構文は、式では括弧、タプル、リストの各要素、`? :` の二つの枝、`||`、`&&`、`++`、`:` の右の被演算子、単項 `-` の被演算子、`**` の右辺、`lazy` の後の項、`case`、`perform`、`handle` の全体、および `assume` の条件と本体である。
+その構文は、式では括弧、タプル、リストの各要素、`? :` の二つの枝、`||`、`&&`、`++`、`:` の右の被演算子、単項 `-` の被演算子、`**` の右辺、`lazy` の後の項、`case`、`perform`、`handle` の全体、ラムダの全体（[ADR 0079](adr/0079-lambda-expressions.md)）、および `assume` の条件と本体である。
 型では括弧とタプルの各要素、`->` と `=>` の右辺、効果行の後の型（型別名の本体を含む）、依存関数型の引数と結果、精緻型の基底型と述語、型の `-` と `lazy` の後の型、および効果引数の括弧内の型である。
 パターンでは括弧、タプル、リストの各要素、`:` の尾、`lazy` の後のパターン、およびレコードパターンの `=` の後のパターンである。
 そのほかは、種の括弧の内側と `->` の右辺、注釈値のリストとタプルの各要素、および関数等式の各 `where` ブロックである。
@@ -154,9 +154,46 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
   型検査器および評価器は注釈の名前や引数を解釈せず、同一関数の `TypeSig` と `FunEq` 群の双方に注釈がある場合は `TypeSig` 側の後ろへ `FunEq` 側の注釈を出現順に結合してメタデータへ渡し、`fmt` は `@` と識別子と `(` の間に空白を入れず各注釈を宣言直前の独立行としてロスレスかつ冪等に整形する。
 - **`where` 局所束縛**：関数の最後の等式の末尾にのみ `where { ... }` を配置でき、同じ関数の全等式から可視である一方、等式引数のパターン変数は `where` スコープから不可視とする。
 0 引数束縛のうち全等式で未参照のものは情報診断の対象とする。
-- **分岐と網羅性**：`if` と無名ラムダ式を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
+- **分岐と網羅性**：`if` を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
 パターン網羅性と到達不能分岐は Maranget のベクトル有用性アルゴリズムで検査し、ガード列の末尾は後続無条件等式がない限り `otherwise` を必須とする。
 取り込んだ外部モジュールの `data` 型およびホストモジュール由来のデータ構成子定義も `PatternCheckContext` 経由で網羅性検査へ登録し、全網羅 `case` に対する誤診を防ぐ（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
+
+### ラムダ
+
+ラムダ `\p1 … pn -> e`（`n ≥ 1`）は、名前の無い 1 本の等式の関数を作る式である（[ADR 0079](adr/0079-lambda-expressions.md)）。
+`p1 … pn` は引数のパターンで、等式の引数と同じ形（`PatAtom`）を取り、`e` は本体である。
+本体はできるだけ右へ伸びるので、`\x -> x + 1 == 2` の `== 2` は本体に入る。
+引数の無い `\ -> e` は `E01009` である。
+
+ラムダは式の一番外側（文法の `Expr` と `Expr_N`）にだけ置ける。
+そのため、等式とガードの右辺、`case` の枝、ハンドラの節の右辺、`case`、`handle`、`assume` の対象、括弧、リストの要素、レコードのフィールドの値、および三項演算子の偽の枝には、括弧なしで書ける。
+一方、関数の引数、演算子の項、および三項演算子の真の枝に置くときは括弧で囲む。
+たとえば `map (\x -> x + 1) xs` と書き、括弧の無い `map \x -> x xs` は `E01009` である。
+
+ラムダの本体からは、ラムダを書いた場所で見える変数がすべて見える。
+これには、等式の引数のパターン変数、`case` の枝の変数、`where` の束縛、ハンドラの節の変数、および外側のラムダの引数が入る。
+引数の変数は、同じ名前の外側の変数を隠す。
+ただし、`where` の束縛から等式の引数が見えない規則は変わらないので、`where` の右辺のラムダも等式の引数を捕捉できない。
+
+ラムダの式の評価は関数の値を作るだけで本体を評価せず、その作用は `<>` である。
+関数の値を呼ぶと、引数を左から右へ正格に評価してパターンと照合し、本体を評価する。`lazy` を付けた引数のパターンは、等式の引数と同じく遅延評価する。
+引数が二つ以上のラムダは、等式と同じくすべての引数がそろってから照合し、それまでは部分適用できる。
+本体の末尾の呼び出しは、等式の本体と同じく末尾呼び出しの最適化を受ける。
+網羅しない引数のパターン（`\(Just x) -> x` など）は `E02103`、使わない引数の変数は `E07102` の警告である。
+
+型検査では、推論の向きのラムダの型を `?a1 -> … -> ?an -> <ε> τ` とする。
+ここで `τ` と `ε` は本体の型と作用で、内側の `n - 1` 個の矢印の作用は `<>` である。
+検査の向きでは、期待する型から矢印を `n` 個はがして各引数のパターンを対応する引数の型と照合し、本体を最後の矢印の結果の型と作用に対して検査する。
+はがす途中の推論変数は新しい推論変数どうしの矢印に解き、矢印でも推論変数でもない型は型の不一致として診断する。
+関数の適用で最後でない引数に置いたラムダは、ほかの引数の後に検査するので、`map (\x -> x + 1) xs` の `x` は `xs` の要素の型を受け取る。
+引数の型は単相の型だけである（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md) の ABS-check は未実装）。
+シグネチャの無い `where` の束縛 `g = \x -> x` は引数の無い束縛なので汎化しない。`g` を多相に使うときは、シグネチャを書くか `g x = x` と書く。
+
+直接評価器は、ラムダを、評価した場所の環境を持つ関数の値にする。
+mCore への降下は、ラムダを `__lambda_<囲む関数の名前>_<番号>` の関数に持ち上げ、捕捉した変数（型クラスの辞書を含む）をその先頭の引数にして、値を `Closure` で表す（[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
+mSSA VM は、関数の引数の数と異なる数の引数をクロージャに渡す呼び出しを、部分適用と、結果への残りの引数の適用として実行する。
+整形器はラムダを `\x y -> e` の形に整え、言語サーバーはラムダの引数を変数として扱い、ホバー、定義への移動、およびインレイヒントで型と定義を示す。
+[ADR 0048](adr/0048-check-inductive-contracts.md) の帰納的契約の検査は、ラムダを含む関数を対象から外す。
 
 ## 型システム
 
@@ -551,7 +588,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 ## ADR 一覧
 
-- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える。実装を待つ）
+- [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
 - [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。どれも実装を待つ）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う。実装を待つ）
@@ -607,5 +644,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
+- [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
