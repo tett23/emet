@@ -1498,6 +1498,11 @@ fn kind_atom_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<KindExpr>> {
             KindExpr::Value(cx.text(t)?.to_owned()),
             cx.range(t)?,
         )),
+        // A kind variable (Emet ADR 0078).
+        [t] if tok(t, "Lower") => Ok(Spanned::new(
+            KindExpr::Var(cx.text(t)?.to_owned()),
+            cx.range(t)?,
+        )),
         [_, inner, _] => kind_expr(cx, inner),
         _ => malformed("kind atom"),
     }

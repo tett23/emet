@@ -624,8 +624,7 @@ impl LowerCtx {
 
     /// The evidence recorded for the reference to the constrained function
     /// `fn_name` at `span`, resolved through the enclosing specialisation.
-    /// `None` unless every constraint is a standard class and every type is
-    /// closed (Emet ADR 0054).
+    /// `None` unless every type is closed (Emet ADR 0054, ADR 0078).
     fn call_evidence(
         &self,
         fn_name: &str,
@@ -633,13 +632,6 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<BTreeMap<String, Ty>> {
         let pending = self.constrained_fns.get(fn_name)?;
-        if pending
-            .constraints
-            .iter()
-            .any(|c| self.classes.contains_key(&c.class_name))
-        {
-            return None;
-        }
         let vars = self.class_sites.get(&scope.module_id)?.calls.get(&span?)?;
         let constrained = constraint_vars(&pending.constraints);
         let evidence: BTreeMap<String, Ty> = vars
@@ -2452,6 +2444,20 @@ fn lower_expr(
                 && let Some(spec_fn) = ctx.ensure_evidence_spec(&resolved, evidence, bag)
             {
                 resolved = spec_fn;
+            } else if let Some(cm) = ctx.method_to_class.get(&resolved).cloned()
+                && let Some(ty_key) = span.and_then(|sp| {
+                    ctx.class_sites.get(&scope.module_id)?.instance_head(
+                        sp,
+                        &cm.class_name,
+                        &scope.evidence,
+                    )
+                })
+                && let Some(inst_fn) = ctx
+                    .instance_methods
+                    .get(&(cm.class_name, ty_key, resolved.clone()))
+                    .cloned()
+            {
+                resolved = inst_fn;
             }
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
                 ctx.ensure_typeclass_builtin(&resolved);
@@ -3118,14 +3124,23 @@ fn lower_app_chain(
                 .cloned()
                 .unwrap_or_else(|| name.clone());
 
-            // 1. Class method call resolution (monomorphic spec or concrete argument inference or dictionary).
+            // 1. Class method call resolution (type-checker site, monomorphic spec, concrete argument inference, or dictionary).
             if let Some(cm) = ctx.method_to_class.get(&resolved).cloned() {
-                let inferred_ty = scope.spec_type_map.values().next().cloned().or_else(|| {
-                    let pos = cm.dispatch_arg_pos.unwrap_or(0);
-                    rev_args
-                        .get(pos)
-                        .and_then(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
+                let site_ty = head_span.and_then(|sp| {
+                    ctx.class_sites.get(&scope.module_id)?.instance_head(
+                        sp,
+                        &cm.class_name,
+                        &scope.evidence,
+                    )
                 });
+                let inferred_ty = site_ty
+                    .or_else(|| scope.spec_type_map.values().next().cloned())
+                    .or_else(|| {
+                        let pos = cm.dispatch_arg_pos.unwrap_or(0);
+                        rev_args
+                            .get(pos)
+                            .and_then(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
+                    });
                 if let Some(ty_key) = inferred_ty
                     && let Some(inst_fn) = ctx
                         .instance_methods

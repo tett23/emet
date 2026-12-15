@@ -6077,7 +6077,7 @@ fn render_kind_expr(k: &crate::syntax::KindExpr) -> String {
     match k {
         crate::syntax::KindExpr::Star => "*".to_owned(),
         crate::syntax::KindExpr::Row => "Row".to_owned(),
-        crate::syntax::KindExpr::Value(v) => v.clone(),
+        crate::syntax::KindExpr::Value(v) | crate::syntax::KindExpr::Var(v) => v.clone(),
         crate::syntax::KindExpr::Arrow(a, b) => match &a.node {
             crate::syntax::KindExpr::Arrow(..) => {
                 format!(

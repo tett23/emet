@@ -272,6 +272,7 @@ Kind <- KindAtom (SpN Arrow Kind)?
 
 KindAtom <- SpN Star
           / SpN Upper
+          / SpN Lower
           / SpN LParen Kind SpN RParen
 
 DataWhere <- (SpN KwWhere) Sp LBrace GadtSep* (GadtCtor GadtSep*)* Sp RBrace

@@ -37,7 +37,7 @@ use crate::syntax::{
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::typesys::{
-    ResolvedClassSites, Ty, check_module_for_lowering, concretize, subst_evidence,
+    ResolvedClassSites, Ty, check_module_for_lowering, concretize, head_con_name, subst_evidence,
 };
 
 /// Default deterministic evaluation step budget.
@@ -290,6 +290,20 @@ enum EvalExpr {
     EvidenceFn {
         fn_idx: usize,
         evidence: Rc<BTreeMap<String, Ty>>,
+    },
+    /// A class method whose instance head constructor was resolved by the type checker
+    /// (Emet ADR 0078).
+    ClassMethodInstance {
+        name: Rc<str>,
+        head: Rc<str>,
+        fallback: EvalExprRef,
+    },
+    /// A class method whose instance head constructor comes from the enclosing constrained
+    /// function's evidence (Emet ADR 0078).
+    ClassMethodEvidence {
+        name: Rc<str>,
+        ty: Ty,
+        fallback: EvalExprRef,
     },
     Con(Rc<str>),
     Tuple(Rc<[EvalExprRef]>),
@@ -1045,6 +1059,7 @@ struct Program {
     class_methods: BTreeMap<String, ClassMethodDispatch>,
     class_method_table: Vec<(Rc<str>, ClassMethodDispatch)>,
     class_method_indices: BTreeMap<String, usize>,
+    class_method_classes: BTreeMap<String, String>,
     op_to_effect: BTreeMap<String, Vec<String>>,
     std_unqualified: BTreeMap<String, (&'static str, usize)>,
     host_functions: BTreeMap<String, HostFnBinding>,
@@ -1086,6 +1101,7 @@ impl Program {
         let mut module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
+        let mut class_method_classes: BTreeMap<String, String> = BTreeMap::new();
         for &(mname, arity, dispatch_arg_pos, canonical) in [
             ("eq", 2usize, Some(0usize), "eq"),
             ("neq", 2, Some(0), "Eq.neq"),
@@ -1622,6 +1638,7 @@ impl Program {
                     }
                     Decl::Class {
                         vis,
+                        name: class_name,
                         params,
                         methods,
                         defaults,
@@ -1640,6 +1657,7 @@ impl Program {
                             let arity = count_type_arrows(&m.node.ty.node);
                             let dispatch_arg_pos =
                                 find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
+                            class_method_classes.insert(m.node.name.clone(), class_name.clone());
                             dep_pending_classes.push(PendingClassDecl {
                                 name: m.node.name.clone(),
                                 arity,
@@ -1692,6 +1710,7 @@ impl Program {
                 fn_indices: &dep_fn_indices,
                 dep_builtins: &dep_builtins,
                 class_method_indices: &empty_indices,
+                class_method_classes: &class_method_classes,
                 std_unqualified: &std_unqualified,
                 host_fn_indices: &empty_indices,
                 op_to_effect: &op_to_effect,
@@ -1880,6 +1899,7 @@ impl Program {
                     }
                 }
                 Decl::Class {
+                    name: class_name,
                     params,
                     methods,
                     defaults,
@@ -1898,6 +1918,7 @@ impl Program {
                         let arity = count_type_arrows(&m.node.ty.node);
                         let dispatch_arg_pos =
                             find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
+                        class_method_classes.insert(m.node.name.clone(), class_name.clone());
                         main_pending_classes.push((
                             m.node.name.clone(),
                             arity,
@@ -1980,6 +2001,7 @@ impl Program {
             fn_indices: &fn_indices,
             dep_builtins: &empty_dep_builtins,
             class_method_indices: &class_method_indices,
+            class_method_classes: &class_method_classes,
             std_unqualified: &std_unqualified,
             host_fn_indices: &host_fn_indices,
             op_to_effect: &op_to_effect,
@@ -2075,6 +2097,7 @@ impl Program {
             class_methods,
             class_method_table,
             class_method_indices,
+            class_method_classes,
             op_to_effect,
             std_unqualified,
             host_functions,
@@ -2121,6 +2144,7 @@ struct LowerCtx<'a> {
     fn_indices: &'a BTreeMap<String, usize>,
     dep_builtins: &'a BTreeMap<String, (String, usize)>,
     class_method_indices: &'a BTreeMap<String, usize>,
+    class_method_classes: &'a BTreeMap<String, String>,
     std_unqualified: &'a BTreeMap<String, (&'static str, usize)>,
     host_fn_indices: &'a BTreeMap<String, usize>,
     op_to_effect: &'a BTreeMap<String, Vec<String>>,
@@ -2137,6 +2161,7 @@ impl<'a> LowerCtx<'a> {
             fn_indices: &program.fn_indices,
             dep_builtins: EMPTY_DEP_BUILTINS.get_or_init(BTreeMap::new),
             class_method_indices: &program.class_method_indices,
+            class_method_classes: &program.class_method_classes,
             std_unqualified: &program.std_unqualified,
             host_fn_indices: &program.host_fn_indices,
             op_to_effect: &program.op_to_effect,
@@ -2515,6 +2540,30 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
                 fn_idx,
                 evidence: Rc::new(evidence.clone()),
             });
+        }
+        // A class method whose instance was resolved by the type checker (Emet ADR 0078).
+        if let Expr::Var(name) = &expr.node
+            && !locals.contains(name)
+            && let Some(class_name) = ctx.class_method_classes.get(name)
+        {
+            if let Some(head) = sites
+                .instances
+                .get(&expr.span)
+                .and_then(|m| m.get(class_name))
+            {
+                return EvalExprRef::new(EvalExpr::ClassMethodInstance {
+                    name: Rc::from(name.as_str()),
+                    head: Rc::from(head.as_str()),
+                    fallback: lower_expr_node(expr, locals, ctx),
+                });
+            }
+            if let Some(ty) = sites.params.get(&expr.span).and_then(|m| m.get(class_name)) {
+                return EvalExprRef::new(EvalExpr::ClassMethodEvidence {
+                    name: Rc::from(name.as_str()),
+                    ty: ty.clone(),
+                    fallback: lower_expr_node(expr, locals, ctx),
+                });
+            }
         }
     }
     lower_expr_node(expr, locals, ctx)
@@ -5131,6 +5180,44 @@ impl<'a> Machine<'a> {
                         },
                         tail,
                     }),
+                    None => Ok(Control::Eval {
+                        expr: fallback.clone(),
+                        env,
+                        tail,
+                    }),
+                }
+            }
+            EvalExpr::ClassMethodInstance {
+                name,
+                head,
+                fallback,
+            } => {
+                if let Some(disp) = self.program.class_methods.get(name.as_ref())
+                    && let Some(fn_def) = disp
+                        .instances
+                        .get(head.as_ref())
+                        .or(disp.default_fn.as_ref())
+                {
+                    self.invoke_or_partial_fn(Rc::clone(fn_def), tail)
+                } else {
+                    Ok(Control::Eval {
+                        expr: fallback.clone(),
+                        env,
+                        tail,
+                    })
+                }
+            }
+            EvalExpr::ClassMethodEvidence { name, ty, fallback } => {
+                let fn_def = env.evidence().and_then(|evidence| {
+                    let head = head_con_name(&subst_evidence(ty, evidence))?;
+                    let disp = self.program.class_methods.get(name.as_ref())?;
+                    disp.instances
+                        .get(&head)
+                        .or(disp.default_fn.as_ref())
+                        .cloned()
+                });
+                match fn_def {
+                    Some(fn_def) => self.invoke_or_partial_fn(fn_def, tail),
                     None => Ok(Control::Eval {
                         expr: fallback.clone(),
                         env,
