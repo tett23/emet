@@ -5585,7 +5585,7 @@ impl<'a> TypeEngine<'a> {
         refs: &mut BTreeSet<String>,
         ambient: &EffRow,
     ) -> Ty {
-        let f_resolved = subst_skolem(&self.resolve(&fty), local_eqs);
+        let f_resolved = subst_skolem(&self.resolve(fty), local_eqs);
         match f_resolved.unlazy() {
             Ty::Fun {
                 param_name,
