@@ -113,7 +113,7 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 小文字または `_` で始まる識別子は値、関数、型変数、およびエフェクト行変数を表し、大文字で始まる識別子は型、データコンストラクタ、およびエフェクト名を表す。
 一文字の `_` はパターンのワイルドカードとする。
 - **予約語**：
-  - 構文キーワード：`pub`, `data`, `type`, `import`, `where`, `case`, `of`, `otherwise`, `class`, `instance`, `deriving`, `default`, `effect`, `perform`, `handle`, `with`, `resume`, `assume`, `in`（`assume ... in` 構文の一部）, `lazy`（明示的遅延評価の指定）。
+  - 構文キーワード：`pub`, `data`, `type`, `import`, `where`, `case`, `of`, `otherwise`, `class`, `instance`, `deriving`, `default`, `effect`, `perform`, `handle`, `with`, `resume`, `assume`, `in`（`assume ... in` 構文の一部）, `lazy`（明示的遅延評価の指定）, `forall`（型の全称量化、[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)）。
 なお、`handle ... with` の `return` 節と `Monad` の衝突回避規則は型クラス細部仕様で確定する。
   - 非採用の予約語（診断対象）：`as`, `if`, `then`, `else`, `for`, `while`, `let`（および `assume ... in` 以外の文脈における単独の `in`）。
 誤って記述された場合は専用診断として報告する。
@@ -186,7 +186,8 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 検査の向きでは、期待する型から矢印を `n` 個はがして各引数のパターンを対応する引数の型と照合し、本体を最後の矢印の結果の型と作用に対して検査する。
 はがす途中の推論変数は新しい推論変数どうしの矢印に解き、矢印でも推論変数でもない型は型の不一致として診断する。
 関数の適用で最後でない引数に置いたラムダは、ほかの引数の後に検査するので、`map (\x -> x + 1) xs` の `x` は `xs` の要素の型を受け取る。
-引数の型は単相の型だけである（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md) の ABS-check は未実装）。
+期待する型が `forall` の型のときと、引数の型が `forall` の型のときは、[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md) の検査の向きの規則（ABS-check）に従う（「ランク N の全称型と型演算子」の節）。
+推論の向きのラムダの引数は、単相の型だけを受け取る。
 シグネチャの無い `where` の束縛 `g = \x -> x` は引数の無い束縛なので汎化しない。`g` を多相に使うときは、シグネチャを書くか `g x = x` と書く。
 
 直接評価器は、ラムダを、評価した場所の環境を持つ関数の値にする。
@@ -206,6 +207,53 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 基礎となる 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）の定義、多相メソッド、標準インスタンス、および固定幅数値型（`Int8`, `Int16`, `Int32`, `Int64`, `Word`, `Word8`, `Word16`, `Word32`, `Word64`, `Ratio`）を `OnceLock<BaseTypeEnv>` として一度だけ構築し、モジュールごとの追加および上書きだけをローカルオーバーレイへ保持する（[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)、[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)）。
 - **GADTs、依存型、精製型、および `assume`**：コンストラクタごとに明示的な結果型を定義できる GADTs（パターンマッチ時の局所型等式精製と型不整合による到達不能判定を含む）、値パラメータ `(n :: Int)`、インデックス付きデータ型（`Vec (n :: Int) a` 等）、依存関数型、および精製型（`{k :: Int | k > 0}`）を最初から言語核に組み込む。
 型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
+- **ランク N の全称型と型演算子**：型の内側に `forall` を書いて多相な関数を引数やフィールドに取り、引数のそろわない型シノニムを型演算子として高階の型の引数に渡せる（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)）。下の「ランク N の全称型と型演算子」の節に詳細を書く。
+
+### ランク N の全称型と型演算子
+
+型の内側の全称型は、`forall a (b :: κ). T` と書く（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)）。
+束縛変数は一つ以上で、無いときは構文エラーであり、カインドの注釈は `data` のパラメータと同じ形である。
+`forall` を置けるのは、シグネチャ全体、関数の矢印の引数と戻り値、構築子のフィールド、および `forall` の本体である。
+型の適用の引数とタプル型の要素に置くと `E02121` になる。
+束縛変数がエフェクト行の末尾（`<|e>`、`<E | e>`）に現れるときは行の変数であり、同じ変数を型の位置にも使うと `E02110` になる。
+シグネチャの先頭の `forall` は、`forall` の無いシグネチャの自由な型の変数と同じく、シグネチャの先頭での量化として扱う。
+内側の `forall` に型クラスの制約を付けると `E02119` になり、制約はシグネチャの先頭にだけ書ける。
+
+型検査は、シグネチャを手がかりにした双方向の検査である。
+期待する型が `forall` の型のときは、束縛変数を新しいスコーレムに置き換え、式を本体に対して検査する。
+推論した型や変数の型が `forall` の型のときは、束縛変数を新しい推論変数に置き換える。
+推論変数は `forall` を含まない型にだけ解く（可述的）。
+型の比較は単純な包摂であり、関数の矢印の内側の `forall` まで具体化する深い包摂と η 展開はしないので、`Int -> (forall a. a -> a)` の値を `forall a. Int -> a -> a` の位置に置くと `E02116` になる。
+二つの `forall` の型は、束縛変数の数と種類（型とそのカインド、または行）がそろい、両方の束縛変数を同じスコーレムに置き換えた本体が等しいときに等しい。
+スコーレムが具体の型や別のスコーレムと単一化されるとき（多相性が足りない）と、スコーレムを作った時点より外側で作った推論変数の解に入るとき（スコーレムの漏れ）は `E02116` であり、行のスコーレムにも同じ規則を当てる。
+GADT のパターン照合が作るスコーレムには、この二つの規則を当てない。
+
+ランク 2 以上の型を持つ変数は、注釈から型を受け取る。
+等式の引数は最上位シグネチャの対応する引数の型を、パターン照合の変数は構築子のフィールドの型を受け取る。
+検査の向きのラムダは、期待する型が `forall` の型なら先にスコーレム化してから矢印をはがし、変数の引数には、はがした引数の型を `forall` の型のまま与える。
+変数でも `_` でもない引数のパターンには、その型を具体化してから照合する。
+推論の向きのラムダの引数とシグネチャの無い局所束縛は、単相の型だけを受け取るので、本体で引数を多相に使う `w = \g -> (g 1, g True)` は型の不一致になる。
+スコーレム化して検査する式と、`forall` を含むシグネチャを持つ引数の無い `where` の束縛は、評価の作用が `<>` でなければならず、そうでなければ `E02122` になる。
+関数、ラムダ、および部分適用は、評価しても作用を起こさない。
+
+型シノニムは名前の付いた型演算子である。
+引数がそろった型シノニムは展開し、多すぎる引数は展開した結果に適用する。
+引数の足りない型シノニムは、そのまま型として高階の型の引数に渡せる。
+型シノニムのパラメータのカインドは本体から推論し、`type App (f :: * -> *) a = f a` のように注釈も書ける。
+自分自身を直接または間接に参照する型シノニムは `E02120` であり、インスタンスの頭に引数のそろわない型シノニムを置くと `E02118` になる。
+二つの型は、型シノニムの展開と型レベルの関数の適用（β）と η 簡約で正規化し、α 同値のときに等しい。
+
+推論変数 `?f` を、`?f` より内側で作った互いに異なる `forall` のスコーレム `a1 … an` に適用した `?f a1 … an ~ σ` は、`?f` を `\a1 … an. σ` の η 簡約形に解く（Miller パターン）。
+そのため、`(forall a. a -> f a) -> f Int` に `b -> (b, b)` を渡すと `f` は `\a. (a, a)` になり、`Just` を渡すと `f` は `Maybe` になる。
+そのほかの型の適用は、今までどおり頭と最後の引数に分けて解く。
+`forall` のスコーレムを含み、どちらの規則でも解けない型の適用の制約は、検査の終わりにもう一度解き、解けなければ `E02117` になる。
+型レベルの関数は型検査器の中だけの表現であり、診断では `\a. T` と表示する。
+
+`data` と `type` の宣言のカインドは、宣言の参照関係の強連結成分ごとに推論し、成分の中で決まらないカインドの変数を `*` に倒す。
+`class` の宣言は、同じモジュールのスーパークラスの後に検査し、パラメータのカインドをメソッドとスーパークラスの制約から推論する。
+そのため、宣言のカインドは宣言の順に依らない。
+修飾付きの型名 `m::T` のカインドは、`T` を定義したモジュールでのカインドである。
+`forall` と型演算子は型検査の後に消え、直接評価器、mCore、mSSA の降下は変わらない。
 
 [ADR 0044](adr/0044-typeclassopedia-hierarchy.md) は、標準環境に `Alternative`、`MonadPlus`、`MonadFix`、`Contravariant`、`Bifunctor`、`Profunctor`、`Comonad`、`Semigroupoid`、`Category`、`Arrow`、`ArrowZero`、`ArrowPlus`、`ArrowChoice`、`ArrowApply`、`ArrowLoop` を追加する。
 二要素タプルを内部コンストラクタ `__Tuple2`、純粋関数を `__Fun` として、高階型引数を取る標準インスタンスを解決する。
@@ -591,7 +639,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
-- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。どれも実装を待つ）
+- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
 - [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う。実装を待つ）
 - [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`superseded`）
 - [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`superseded`）
@@ -646,6 +694,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
+- [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。どちらも実装を待つ）
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）

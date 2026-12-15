@@ -1,6 +1,6 @@
 # ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる
 
-Status: superseded-pending [{"part":"実装すること","by":["docs/adr/0077-row-kind-and-row-parameterized-types.md"],"kind":"supplement","note":"実装すること 7 の束縛変数の種類の表し方と、行の変数のカインドの構文を補う"},{"part":"実装すること","by":["docs/adr/0078-prenex-kind-polymorphism.md"],"kind":"supplement","note":"実装すること 7 の決まらないカインドを * に倒す既定を、宣言の先頭での一般化に変える"},{"part":"実装しないこと","by":["docs/adr/0078-prenex-kind-polymorphism.md"],"kind":"supplement","note":"カインド多相のうち、宣言の先頭で量化するものを足す"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0077-row-kind-and-row-parameterized-types.md"],"kind":"supplement","note":"実装すること 7 の束縛変数の種類の表し方と、行の変数のカインドの構文を補う"},{"part":"実装すること","by":["docs/adr/0078-prenex-kind-polymorphism.md"],"kind":"supplement","note":"実装すること 7 の決まらないカインドを * に倒す既定を、宣言の先頭での一般化に変える"},{"part":"実装しないこと","by":["docs/adr/0078-prenex-kind-polymorphism.md"],"kind":"supplement","note":"カインド多相のうち、宣言の先頭で量化するものを足す"}]
 
 ## 文脈
 

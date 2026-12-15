@@ -657,6 +657,8 @@ fn child_levels(n: &CstNode, e: &[&CstNode]) -> Vec<usize> {
         "EffType" => at(&[1]),
         // parse_dep_fun_type: the parameter and the result type.
         "DepFun" => rules(&|c| !kind_is(c, "EffectRow")),
+        // The body of `forall binders. T` (Emet ADR 0076).
+        "ForallType" => at(&[e.len().saturating_sub(1)]),
         // finish_fun_type, finish_constrained_type: the type after `->` or `=>`.
         "FunType" if e.len() >= 3 => at(&[e.len() - 1]),
         // parse_type_neg, parse_type_lazy.
@@ -1041,7 +1043,9 @@ fn conversions(kind: &str) -> &'static [Conv] {
         | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
         | "Assume" | "Lambda" => &[Conv::Expr],
         "TypeHole" | "EffType" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp" | "TParen"
-        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" => &[Conv::Type],
+        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" | "ForallType" => {
+            &[Conv::Type]
+        }
         "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit" | "PNeg"
         | "PList" | "PParen" => &[Conv::Pattern],
         "Kind" => &[Conv::Kind],
@@ -2006,6 +2010,38 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
     let k = base_kind(&n.kind);
     let t = match k {
         "TypeHole" => return Ok(None),
+        "ForallType" => {
+            let start = cx.first_start(n)?;
+            let Some((body, rest)) = e.split_last() else {
+                return malformed("forall type");
+            };
+            let mut binders = Vec::new();
+            for b in rest.iter().filter(|c| kind_is(c, "ForallBinder")) {
+                let be = els(b);
+                binders.push(match be.as_slice() {
+                    [name] => TypeParam::unannotated(tok_text(cx, name, "Lower")?),
+                    [_, name, _, kind, _] => TypeParam {
+                        name: tok_text(cx, name, "Lower")?,
+                        kind: Some(kind_expr(cx, kind)?),
+                    },
+                    _ => return malformed("forall binder"),
+                });
+            }
+            if binders.is_empty() {
+                return malformed("forall without binders");
+            }
+            let Some(body) = type_expr(cx, body)? else {
+                return Ok(None);
+            };
+            let span = ByteRange::new(start, body.span.end);
+            Spanned::new(
+                TypeExpr::Forall {
+                    binders,
+                    ty: Box::new(body),
+                },
+                span,
+            )
+        }
         "EffType" => {
             let [row, inner] = e.as_slice() else {
                 return malformed("effect-annotated type");

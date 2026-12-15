@@ -18,8 +18,8 @@ use crate::pattern::{
 };
 use crate::profiler::TypeCheckProfile;
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget, KindExpr,
-    Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
+    BinOp, CtorKind, DataCtor, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget,
+    KindExpr, Module, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
     VisibilitySpec, WhereItem, is_effect_literal_arg, parse_module,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
@@ -571,8 +571,18 @@ impl fmt::Display for Kind {
 pub enum RowTail {
     Closed,
     Var(String),
-    Skolem(usize, String),
-    Meta(usize),
+    /// A rigid row variable (Emet ADR 0076: with its level and origin).
+    Skolem {
+        id: usize,
+        name: String,
+        level: usize,
+        origin: SkolemOrigin,
+    },
+    /// A row inference variable and the level where it was made (Emet ADR 0076).
+    Meta {
+        id: usize,
+        level: usize,
+    },
 }
 
 /// Koka-style algebraic effect row (`<>`, `<E1, E2>`, `<|e>`, `<E1 | e>`).
@@ -611,14 +621,14 @@ impl fmt::Display for EffRow {
         }
         match &self.tail {
             RowTail::Closed => {}
-            RowTail::Var(v) | RowTail::Skolem(_, v) => {
+            RowTail::Var(v) | RowTail::Skolem { name: v, .. } => {
                 if self.effects.is_empty() {
                     write!(f, "|{v}")?;
                 } else {
                     write!(f, " | {v}")?;
                 }
             }
-            RowTail::Meta(id) => {
+            RowTail::Meta { id, .. } => {
                 if self.effects.is_empty() {
                     write!(f, "|?e{id}")?;
                 } else {
@@ -654,8 +664,19 @@ pub enum Ty {
     Con(String),
     App(Box<Ty>, Box<Ty>),
     Var(String),
-    Skolem(usize, String),
-    Meta(usize),
+    /// A rigid type (Emet ADR 0076: with the level of the skolemization that made it and
+    /// its origin).
+    Skolem {
+        id: usize,
+        name: String,
+        level: usize,
+        origin: SkolemOrigin,
+    },
+    /// An inference variable and the level where it was made (Emet ADR 0076).
+    Meta {
+        id: usize,
+        level: usize,
+    },
     Refined {
         var: String,
         base: Box<Ty>,
@@ -666,6 +687,57 @@ pub enum Ty {
     /// Literal argument of an effect row element (ADR 0064). Numbers are
     /// normalized so that integral values are `IntLit` whenever they fit.
     Lit(TypeLit),
+    /// `forall a e. T` inside a type (Emet ADR 0076). A binder of sort `Type` is a
+    /// `Ty::Var` of the body, and a binder of sort `Row` is a `RowTail::Var`.
+    Forall {
+        binders: Vec<(String, BinderSort)>,
+        body: Box<Ty>,
+    },
+    /// The application of a type synonym to fewer arguments than its parameters
+    /// (Emet ADR 0076).
+    SynApp {
+        name: String,
+        args: Vec<Ty>,
+    },
+    /// A type-level function, the solution of a Miller pattern (Emet ADR 0076). It
+    /// exists only inside the type checker and prints as `\a. T`.
+    Lam {
+        params: Vec<String>,
+        body: Box<Ty>,
+    },
+}
+
+/// What a binder of `forall` quantifies (Emet ADR 0076): a type of a kind, or an
+/// effect row. A row is not a kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BinderSort {
+    Type(Kind),
+    Row,
+}
+
+/// Where a skolem of the type checker comes from (Emet ADR 0076). Only the skolems of
+/// `forall` are checked for escape and reported with `E02116`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkolemOrigin {
+    /// The skolemization of a `forall` type. The skolems of the head of a signature have
+    /// level 0, and only those of a level above 0 are checked for escape.
+    Forall,
+    /// The pattern match of a GADT constructor.
+    Gadt,
+}
+
+/// A type synonym (Emet ADR 0076): a named type operator whose parameters have kinds.
+#[derive(Debug, Clone)]
+struct SynonymInfo {
+    params: Vec<(String, Kind)>,
+    body: Ty,
+    kind: Kind,
+}
+
+impl SynonymInfo {
+    fn param_names(&self) -> Vec<String> {
+        self.params.iter().map(|(n, _)| n.clone()).collect()
+    }
 }
 
 impl Ty {
@@ -747,8 +819,8 @@ fn head_con_name(ty: &Ty) -> Option<String> {
 
 fn has_unresolved_type_constructor(ty: &Ty) -> bool {
     let Ty::App(head, _) = ty else { return false };
-    matches!(head.as_ref(), Ty::Meta(_))
-        || matches!(head.as_ref(), Ty::App(base, _) if matches!(base.as_ref(), Ty::Meta(_)))
+    matches!(head.as_ref(), Ty::Meta { .. })
+        || matches!(head.as_ref(), Ty::App(base, _) if matches!(base.as_ref(), Ty::Meta { .. }))
 }
 
 fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
@@ -773,8 +845,8 @@ fn ty_to_lin_expr(ty: &Ty) -> Option<LinExpr> {
     match ty.strip_refined() {
         Ty::IntLit(n) => Some(LinExpr::constant(*n)),
         Ty::Var(v) => Some(LinExpr::var(v)),
-        Ty::Skolem(id, name) => Some(LinExpr::var(format!("__sk_{id}_{name}"))),
-        Ty::Meta(id) => Some(LinExpr::var(format!("__meta_{id}"))),
+        Ty::Skolem { id, name, .. } => Some(LinExpr::var(format!("__sk_{id}_{name}"))),
+        Ty::Meta { id, .. } => Some(LinExpr::var(format!("__meta_{id}"))),
         Ty::Arith(TypeArithOp::Add, l, r) => ty_to_lin_expr(l)?.add(&ty_to_lin_expr(r)?),
         Ty::Arith(TypeArithOp::Sub, l, r) => ty_to_lin_expr(l)?.sub(&ty_to_lin_expr(r)?),
         Ty::Arith(TypeArithOp::Mul, l, r) => {
@@ -844,8 +916,8 @@ impl fmt::Display for Ty {
             Self::Con(n) => f.write_str(n),
             Self::App(a, b) => write!(f, "({a} {b})"),
             Self::Var(v) => f.write_str(v),
-            Self::Skolem(_, v) => f.write_str(v),
-            Self::Meta(id) => write!(f, "?t{id}"),
+            Self::Skolem { name, .. } => f.write_str(name),
+            Self::Meta { id, .. } => write!(f, "?t{id}"),
             Self::Refined { var, base, .. } => write!(f, "{{{var} :: {base} | ...}}"),
             Self::IntLit(n) => write!(f, "{n}"),
             Self::Lit(TypeLit::Rat(r)) if r.to_integer().is_some() => {
@@ -859,6 +931,32 @@ impl fmt::Display for Ty {
                     TypeArithOp::Mul => "*",
                 };
                 write!(f, "({l} {sym} {r})")
+            }
+            Self::Forall { binders, body } => {
+                f.write_str("(forall")?;
+                for (name, sort) in binders {
+                    match sort {
+                        BinderSort::Type(Kind::Star | Kind::Var(_)) | BinderSort::Row => {
+                            write!(f, " {name}")?;
+                        }
+                        BinderSort::Type(k) => write!(f, " ({name} :: {k})")?,
+                    }
+                }
+                write!(f, ". {body})")
+            }
+            Self::SynApp { name, args } => {
+                if args.is_empty() {
+                    return f.write_str(name);
+                }
+                f.write_str("(")?;
+                f.write_str(name)?;
+                for a in args {
+                    write!(f, " {a}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Lam { params, body } => {
+                write!(f, "(\\{}. {body})", params.join(" "))
             }
         }
     }
@@ -967,7 +1065,7 @@ impl ResolvedClassSites {
 /// Replaces skolems named in `evidence` by their instantiated types.
 pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
     match ty {
-        Ty::Skolem(_, name) | Ty::Var(name) => {
+        Ty::Skolem { name, .. } | Ty::Var(name) => {
             evidence.get(name).cloned().unwrap_or_else(|| ty.clone())
         }
         Ty::List(a) => Ty::List(Box::new(subst_evidence(a, evidence))),
@@ -994,6 +1092,20 @@ pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
             base: Box::new(subst_evidence(base, evidence)),
             pred: pred.clone(),
         },
+        Ty::Forall { binders, body } => {
+            let mut inner = evidence.clone();
+            for (b, _) in binders {
+                inner.remove(b);
+            }
+            Ty::Forall {
+                binders: binders.clone(),
+                body: Box::new(subst_evidence(body, &inner)),
+            }
+        }
+        Ty::SynApp { name, args } => Ty::SynApp {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_evidence(a, evidence)).collect(),
+        },
         other => other.clone(),
     }
 }
@@ -1001,7 +1113,12 @@ pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
 /// Whether `ty` still mentions a skolem or a meta variable.
 pub(crate) fn ty_is_open(ty: &Ty) -> bool {
     match ty {
-        Ty::Skolem(..) | Ty::Meta(_) | Ty::Var(_) => true,
+        Ty::Skolem { .. }
+        | Ty::Meta { .. }
+        | Ty::Var(_)
+        | Ty::Forall { .. }
+        | Ty::SynApp { .. }
+        | Ty::Lam { .. } => true,
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_is_open(a),
         Ty::Tuple(xs) => xs.iter().any(ty_is_open),
         Ty::App(f, a) => ty_is_open(f) || ty_is_open(a),
@@ -1012,7 +1129,8 @@ pub(crate) fn ty_is_open(ty: &Ty) -> bool {
 
 fn ty_has_skolem(ty: &Ty) -> bool {
     match ty {
-        Ty::Skolem(..) => true,
+        Ty::Skolem { .. } | Ty::Forall { .. } | Ty::Lam { .. } => true,
+        Ty::SynApp { args, .. } => args.iter().any(ty_has_skolem),
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_skolem(a),
         Ty::Tuple(xs) => xs.iter().any(ty_has_skolem),
         Ty::App(f, a) => ty_has_skolem(f) || ty_has_skolem(a),
@@ -1174,7 +1292,7 @@ struct TypeEnv {
     base: &'static BaseTypeEnv,
     current_module: Option<String>,
     types: BTreeMap<String, DataInfo>,
-    type_aliases: BTreeMap<String, (Vec<String>, Ty)>,
+    type_synonyms: BTreeMap<String, SynonymInfo>,
     ctors: BTreeMap<String, CtorDef>,
     classes: BTreeMap<String, ClassInfo>,
     instances: BTreeMap<String, Vec<InstanceInfo>>,
@@ -1183,6 +1301,9 @@ struct TypeEnv {
     builtin_sigs: BTreeMap<String, Scheme>,
     top_sigs: BTreeMap<String, Scheme>,
     qualified_sigs: BTreeMap<String, BTreeMap<String, Scheme>>,
+    /// The kinds of the public types of each imported module, by the qualifiers that
+    /// `qualified_sigs` uses (Emet ADR 0076).
+    qualified_type_kinds: BTreeMap<String, BTreeMap<String, Kind>>,
     qualified_private: BTreeMap<String, BTreeSet<String>>,
     default_types: Vec<Ty>,
     imported_typeclassopedia_data: BTreeSet<&'static str>,
@@ -1197,7 +1318,7 @@ impl TypeEnv {
             base,
             current_module: current_module.map(|m| m.to_string()),
             types: BTreeMap::new(),
-            type_aliases: BTreeMap::new(),
+            type_synonyms: BTreeMap::new(),
             ctors: BTreeMap::new(),
             classes: BTreeMap::new(),
             instances: BTreeMap::new(),
@@ -1206,10 +1327,23 @@ impl TypeEnv {
             builtin_sigs: BTreeMap::new(),
             top_sigs: BTreeMap::new(),
             qualified_sigs: BTreeMap::new(),
+            qualified_type_kinds: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
         }
+    }
+
+    /// The kind of the qualified type name `segs` in the module that defines it, when
+    /// that module is imported (Emet ADR 0076).
+    fn qualified_type_kind(&self, segs: &[String]) -> Option<Kind> {
+        let (name, quals) = segs.split_last()?;
+        let module = quals.join("::");
+        self.qualified_type_kinds
+            .get(&module)
+            .or_else(|| quals.last().and_then(|q| self.qualified_type_kinds.get(q)))
+            .and_then(|m| m.get(name))
+            .cloned()
     }
 
     fn get_type(&self, name: &str) -> Option<&DataInfo> {
@@ -1543,7 +1677,7 @@ impl TypeEnv {
         self.import_typeclassopedia_data(module_name);
         for sig in crate::stdlib::module_exports(module_name) {
             if !self.contains_builtin_sig(sig.name) {
-                let scheme = stdlib_scheme_aliases(sig.signature, &self.type_aliases);
+                let scheme = stdlib_scheme_aliases(sig.signature, &self.type_synonyms);
                 self.builtin_sigs.insert(sig.name.to_owned(), scheme);
             }
         }
@@ -1581,9 +1715,9 @@ impl TypeEnv {
                 let arg_tys: Vec<Ty> = op_spec
                     .args
                     .iter()
-                    .map(|a| stdlib_scheme_aliases(a, &self.type_aliases).ty)
+                    .map(|a| stdlib_scheme_aliases(a, &self.type_synonyms).ty)
                     .collect();
-                let ret_ty = stdlib_scheme_aliases(&op_spec.ret, &self.type_aliases).ty;
+                let ret_ty = stdlib_scheme_aliases(&op_spec.ret, &self.type_synonyms).ty;
                 let mut extra_vars = BTreeSet::new();
                 for at in &arg_tys {
                     collect_free_vars(at, &mut extra_vars);
@@ -1620,7 +1754,7 @@ impl TypeEnv {
 
         let mut mod_sigs = BTreeMap::new();
         for func in &spec.functions {
-            let mut scheme = stdlib_scheme_aliases(&func.signature, &self.type_aliases);
+            let mut scheme = stdlib_scheme_aliases(&func.signature, &self.type_synonyms);
             if let Some(req_eff) = &func.required_effect {
                 scheme.ty = attach_required_effect(scheme.ty, func.arity, req_eff);
             }
@@ -2511,8 +2645,8 @@ impl TypeEnv {
             if let Some(info) = self.get_type(tname) {
                 target.types.insert(tname.clone(), info.clone());
             }
-            if let Some(alias) = self.type_aliases.get(tname) {
-                target.type_aliases.insert(tname.clone(), alias.clone());
+            if let Some(alias) = self.type_synonyms.get(tname) {
+                target.type_synonyms.insert(tname.clone(), alias.clone());
             }
         }
         for (cname, cdef) in &self.ctors {
@@ -2709,12 +2843,8 @@ impl KindChecker {
             TypeExpr::Con(name) => {
                 if let Some(info) = env.get_type(name) {
                     Some(info.kind.clone())
-                } else if let Some((params, _)) = env.type_aliases.get(name) {
-                    let mut k = Kind::Star;
-                    for _ in params.iter().rev() {
-                        k = Kind::Arrow(Box::new(Kind::Star), Box::new(k));
-                    }
-                    Some(k)
+                } else if let Some(syn) = env.type_synonyms.get(name) {
+                    Some(syn.kind.clone())
                 } else {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02102"),
@@ -2724,7 +2854,13 @@ impl KindChecker {
                     None
                 }
             }
-            TypeExpr::QualifiedCon(_) => Some(Kind::Star),
+            // The kind of the definition in its module (Emet ADR 0076).
+            TypeExpr::QualifiedCon(segs) => {
+                Some(env.qualified_type_kind(segs).unwrap_or(Kind::Star))
+            }
+            TypeExpr::Forall { binders, ty } => {
+                self.check_forall_kind(file, source, binders, ty, env, var_kinds, bag, false)
+            }
             TypeExpr::Lazy(inner) => self.infer_type_expr_kind(
                 file,
                 source,
@@ -2736,6 +2872,7 @@ impl KindChecker {
             ),
             TypeExpr::Tuple(elems) => {
                 for e in elems {
+                    report_impredicative_arg(file, source, e, bag);
                     if let Some(ek) = self
                         .infer_type_expr_kind(file, source, &e.node, e.span, env, var_kinds, bag)
                         && let Err((a, b)) = self.unify(&ek, &Kind::Star)
@@ -2843,6 +2980,9 @@ impl KindChecker {
             TypeExpr::App(f, a) => {
                 let fk =
                     self.infer_type_expr_kind(file, source, &f.node, f.span, env, var_kinds, bag)?;
+                if report_impredicative_arg(file, source, a, bag) {
+                    return None;
+                }
                 let ak =
                     self.infer_type_expr_kind(file, source, &a.node, a.span, env, var_kinds, bag)?;
                 let param_k = self.fresh();
@@ -2868,6 +3008,133 @@ impl KindChecker {
                 }
                 Some(self.resolve(&res_k))
             }
+        }
+    }
+
+    /// Checks `forall binders. body` (Emet ADR 0076) and returns `*`. A binder that is the
+    /// tail of an effect row is a row; one used both as a row and as a type is `E02110`.
+    /// The body has kind `*`, and has no class constraints unless `allow_constraints`
+    /// (`E02119`). The binders are visible only in the body.
+    #[allow(clippy::too_many_arguments)]
+    fn check_forall_kind(
+        &mut self,
+        file: &str,
+        source: &str,
+        binders: &[TypeParam],
+        body: &Spanned<TypeExpr>,
+        env: &TypeEnv,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+        allow_constraints: bool,
+    ) -> Option<Kind> {
+        let saved: Vec<(String, Option<Kind>)> = binders
+            .iter()
+            .map(|b| (b.name.clone(), var_kinds.get(&b.name).cloned()))
+            .collect();
+        self.bind_forall_binders(file, source, binders, body, var_kinds, bag);
+        if !allow_constraints
+            && let TypeExpr::Constrained { constraints, .. } = strip_prenex_foralls(&body.node)
+        {
+            let at = constraints.first().map_or(body.span, |c| c.span);
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02119"),
+                span_for(file, source, at),
+                "a class constraint inside a `forall` type is not supported; constrain the signature instead",
+            ));
+        }
+        if let Some(k) =
+            self.infer_type_expr_kind(file, source, &body.node, body.span, env, var_kinds, bag)
+            && let Err((a, b)) = self.unify(&k, &Kind::Star)
+        {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02110"),
+                span_for(file, source, body.span),
+                format!("the body of a `forall` type must have kind `{b}`, found `{a}`"),
+            ));
+        }
+        for (name, prev) in saved {
+            match prev {
+                Some(k) => {
+                    var_kinds.insert(name, k);
+                }
+                None => {
+                    var_kinds.remove(&name);
+                }
+            }
+        }
+        Some(Kind::Star)
+    }
+
+    /// Gives the binders of a `forall` their kinds in `var_kinds` (Emet ADR 0076): the
+    /// annotation or a new kind variable for a type, nothing for a row. A binder used both
+    /// as a type and as a row is `E02110`.
+    fn bind_forall_binders(
+        &mut self,
+        file: &str,
+        source: &str,
+        binders: &[TypeParam],
+        body: &Spanned<TypeExpr>,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+    ) {
+        for b in binders {
+            let uses = binder_uses(&b.name, &body.node);
+            if uses.as_row && uses.as_type {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02110"),
+                    span_for(file, source, body.span),
+                    format!(
+                        "`forall` binder `{}` is used both as a type and as an effect row",
+                        b.name
+                    ),
+                ));
+            }
+            if uses.as_row && !uses.as_type {
+                var_kinds.remove(&b.name);
+                continue;
+            }
+            let k = match &b.kind {
+                Some(ke) => self.lower_kind_expr(&ke.node),
+                None => self.fresh(),
+            };
+            var_kinds.insert(b.name.clone(), k);
+        }
+    }
+
+    /// Checks the kind of a signature: the `forall`s and the class constraints at its
+    /// head, then the type under them, which must have kind `*` (Emet ADR 0076).
+    #[allow(clippy::too_many_arguments)]
+    fn check_signature_kind(
+        &mut self,
+        file: &str,
+        source: &str,
+        ty: &Spanned<TypeExpr>,
+        env: &TypeEnv,
+        var_kinds: &mut BTreeMap<String, Kind>,
+        bag: &mut DiagnosticBag,
+    ) -> Result<(), (Kind, Kind)> {
+        let mut cur = ty;
+        loop {
+            match &cur.node {
+                TypeExpr::Forall { binders, ty: inner } => {
+                    self.bind_forall_binders(file, source, binders, inner, var_kinds, bag);
+                    cur = inner;
+                }
+                TypeExpr::Constrained {
+                    constraints,
+                    ty: inner,
+                } => {
+                    for c in constraints {
+                        self.check_constraint_kind(file, source, c, env, var_kinds, bag);
+                    }
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        match self.infer_type_expr_kind(file, source, &cur.node, cur.span, env, var_kinds, bag) {
+            Some(k) => self.unify(&k, &Kind::Star),
+            None => Ok(()),
         }
     }
 
@@ -3011,6 +3278,25 @@ impl KindChecker {
     }
 }
 
+/// Reports `E02121` when the argument of a type application or an element of a tuple
+/// type is a `forall` type (Emet ADR 0076), and returns whether it did.
+fn report_impredicative_arg(
+    file: &str,
+    source: &str,
+    arg: &Spanned<TypeExpr>,
+    bag: &mut DiagnosticBag,
+) -> bool {
+    if !matches!(arg.node, TypeExpr::Forall { .. }) {
+        return false;
+    }
+    bag.push(Diagnostic::error(
+        DiagnosticCode::from_static("E02121"),
+        span_for(file, source, arg.span),
+        "a `forall` type cannot be the argument of a type application or an element of a tuple; inference variables take only monomorphic types",
+    ));
+    true
+}
+
 fn split_type_expr_head_args(mut ty: &TypeExpr) -> (Option<&str>, Vec<&Spanned<TypeExpr>>) {
     let mut args = Vec::new();
     while let TypeExpr::App(f, a) = ty {
@@ -3128,12 +3414,12 @@ fn expr_to_pred(expr: &Expr) -> Pred {
 
 fn lower_effect_row_aliases(
     row: &EffectRowExpr,
-    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
+    type_synonyms: &BTreeMap<String, SynonymInfo>,
 ) -> EffRow {
     let effects = row
         .effects
         .iter()
-        .map(|e| lower_type_expr_aliases(&e.node, type_aliases))
+        .map(|e| lower_type_expr_aliases(&e.node, type_synonyms))
         .collect();
     let tail = match &row.tail {
         Some(v) => RowTail::Var(v.node.clone()),
@@ -3152,27 +3438,25 @@ fn lower_int_lit(n: &BigInt) -> Ty {
 }
 
 fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
-    lower_type_expr_aliases(ty, &env.type_aliases)
+    lower_type_expr_aliases(ty, &env.type_synonyms)
 }
 
-fn lower_type_expr_aliases(
-    ty: &TypeExpr,
-    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
-) -> Ty {
+fn lower_type_expr_aliases(ty: &TypeExpr, type_synonyms: &BTreeMap<String, SynonymInfo>) -> Ty {
     match ty {
         TypeExpr::Unit => Ty::Unit,
         TypeExpr::Var(v) => Ty::Var(v.clone()),
-        TypeExpr::Lazy(inner) => {
-            Ty::Lazy(Box::new(lower_type_expr_aliases(&inner.node, type_aliases)))
-        }
+        TypeExpr::Lazy(inner) => Ty::Lazy(Box::new(lower_type_expr_aliases(
+            &inner.node,
+            type_synonyms,
+        ))),
         TypeExpr::Tuple(xs) => Ty::Tuple(
             xs.iter()
-                .map(|x| lower_type_expr_aliases(&x.node, type_aliases))
+                .map(|x| lower_type_expr_aliases(&x.node, type_synonyms))
                 .collect(),
         ),
         TypeExpr::EffectAnnotated { effect, ty } => {
-            let eff = lower_effect_row_aliases(effect, type_aliases);
-            let inner = lower_type_expr_aliases(&ty.node, type_aliases);
+            let eff = lower_effect_row_aliases(effect, type_synonyms);
+            let inner = lower_type_expr_aliases(&ty.node, type_synonyms);
             if eff.is_pure() {
                 inner
             } else {
@@ -3180,7 +3464,7 @@ fn lower_type_expr_aliases(
             }
         }
         TypeExpr::Fun { param, effect, ret } => {
-            let p_ty = lower_type_expr_aliases(&param.node, type_aliases);
+            let p_ty = lower_type_expr_aliases(&param.node, type_synonyms);
             let p_name = match &p_ty {
                 Ty::Refined { var, .. } => Some(var.clone()),
                 _ => None,
@@ -3190,8 +3474,8 @@ fn lower_type_expr_aliases(
                 param: Box::new(p_ty),
                 effect: effect
                     .as_ref()
-                    .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_aliases)),
-                ret: Box::new(lower_type_expr_aliases(&ret.node, type_aliases)),
+                    .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_synonyms)),
+                ret: Box::new(lower_type_expr_aliases(&ret.node, type_synonyms)),
             }
         }
         TypeExpr::DepFun {
@@ -3201,16 +3485,16 @@ fn lower_type_expr_aliases(
             ret,
         } => Ty::Fun {
             param_name: Some(param_name.clone()),
-            param: Box::new(lower_type_expr_aliases(&param.node, type_aliases)),
+            param: Box::new(lower_type_expr_aliases(&param.node, type_synonyms)),
             effect: effect
                 .as_ref()
-                .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_aliases)),
-            ret: Box::new(lower_type_expr_aliases(&ret.node, type_aliases)),
+                .map_or_else(EffRow::pure, |r| lower_effect_row_aliases(r, type_synonyms)),
+            ret: Box::new(lower_type_expr_aliases(&ret.node, type_synonyms)),
         },
-        TypeExpr::Constrained { ty, .. } => lower_type_expr_aliases(&ty.node, type_aliases),
+        TypeExpr::Constrained { ty, .. } => lower_type_expr_aliases(&ty.node, type_synonyms),
         TypeExpr::Refined { var, base, pred } => Ty::Refined {
             var: var.clone(),
-            base: Box::new(lower_type_expr_aliases(&base.node, type_aliases)),
+            base: Box::new(lower_type_expr_aliases(&base.node, type_synonyms)),
             pred: Box::new(expr_to_pred(&pred.node)),
         },
         TypeExpr::IntLit(n) => lower_int_lit(n),
@@ -3220,8 +3504,8 @@ fn lower_type_expr_aliases(
         TypeExpr::Lit(l) => Ty::Lit(l.clone()),
         TypeExpr::Arith { op, lhs, rhs } => Ty::Arith(
             *op,
-            Box::new(lower_type_expr_aliases(&lhs.node, type_aliases)),
-            Box::new(lower_type_expr_aliases(&rhs.node, type_aliases)),
+            Box::new(lower_type_expr_aliases(&lhs.node, type_synonyms)),
+            Box::new(lower_type_expr_aliases(&rhs.node, type_synonyms)),
         ),
         TypeExpr::QualifiedCon(segs) => Ty::Con(segs.join(".")),
         TypeExpr::Con(name) => match name.as_str() {
@@ -3233,20 +3517,43 @@ fn lower_type_expr_aliases(
             "Char" => Ty::Char,
             "String" => Ty::String,
             "Symbol" => Ty::Symbol,
-            _ => {
-                if let Some((params, target)) = type_aliases.get(name)
-                    && params.is_empty()
-                {
-                    return target.clone();
-                }
-                Ty::Con(name.clone())
-            }
+            _ => match type_synonyms.get(name) {
+                Some(syn) if syn.params.is_empty() => syn.body.clone(),
+                // A synonym without its arguments is a type operator (Emet ADR 0076).
+                Some(_) => Ty::SynApp {
+                    name: name.clone(),
+                    args: Vec::new(),
+                },
+                None => Ty::Con(name.clone()),
+            },
         },
+        TypeExpr::Forall { binders, ty } => {
+            let body = lower_type_expr_aliases(&ty.node, type_synonyms);
+            let mut bs: Vec<(String, BinderSort)> = binders
+                .iter()
+                .map(|b| (b.name.clone(), forall_binder_sort(b, &ty.node)))
+                .collect();
+            // `forall a. forall b. T` is `forall a b. T`.
+            let body = match body {
+                Ty::Forall {
+                    binders: inner,
+                    body,
+                } => {
+                    bs.extend(inner);
+                    *body
+                }
+                other => other,
+            };
+            Ty::Forall {
+                binders: bs,
+                body: Box::new(body),
+            }
+        }
         TypeExpr::App(f, a) => {
-            let mut args = vec![lower_type_expr_aliases(&a.node, type_aliases)];
+            let mut args = vec![lower_type_expr_aliases(&a.node, type_synonyms)];
             let mut head = &f.node;
             while let TypeExpr::App(inf, ina) = head {
-                args.push(lower_type_expr_aliases(&ina.node, type_aliases));
+                args.push(lower_type_expr_aliases(&ina.node, type_synonyms));
                 head = &inf.node;
             }
             args.reverse();
@@ -3258,11 +3565,8 @@ fn lower_type_expr_aliases(
                     Ty::Maybe(Box::new(args.remove(0)))
                 }
                 TypeExpr::Con(name) => {
-                    if let Some((params, target)) = type_aliases.get(name)
-                        && params.len() == args.len()
-                    {
-                        let map: BTreeMap<String, Ty> = params.iter().cloned().zip(args).collect();
-                        return subst_ty(target, &map);
+                    if let Some(syn) = type_synonyms.get(name) {
+                        return apply_synonym(name, syn, args);
                     }
                     let mut acc = Ty::Con(name.clone());
                     for arg in args {
@@ -3271,7 +3575,7 @@ fn lower_type_expr_aliases(
                     acc
                 }
                 _ => {
-                    let mut acc = lower_type_expr_aliases(head, type_aliases);
+                    let mut acc = lower_type_expr_aliases(head, type_synonyms);
                     for arg in args {
                         acc = Ty::App(Box::new(acc), Box::new(arg));
                     }
@@ -3283,20 +3587,18 @@ fn lower_type_expr_aliases(
 }
 
 fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
-    lower_scheme_aliases(ty, &env.type_aliases)
+    lower_scheme_aliases(ty, &env.type_synonyms)
 }
 
-fn lower_scheme_aliases(
-    ty: &TypeExpr,
-    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
-) -> Scheme {
+fn lower_scheme_aliases(ty: &TypeExpr, type_synonyms: &BTreeMap<String, SynonymInfo>) -> Scheme {
     let mut constraints = Vec::new();
-    let mut cur = ty;
+    let mut cur = strip_prenex_foralls(ty);
     while let TypeExpr::Constrained {
         constraints: cs,
         ty: inner,
     } = cur
     {
+        cur = strip_prenex_foralls(&inner.node);
         for c in cs {
             constraints.push(ClassConstraint {
                 class_name: c.node.class_name.clone(),
@@ -3304,26 +3606,194 @@ fn lower_scheme_aliases(
                     .node
                     .args
                     .iter()
-                    .map(|a| lower_type_expr_aliases(&a.node, type_aliases))
+                    .map(|a| lower_type_expr_aliases(&a.node, type_synonyms))
                     .collect(),
             });
         }
-        cur = &inner.node;
     }
     Scheme {
         constraints,
-        ty: lower_type_expr_aliases(cur, type_aliases),
+        ty: lower_type_expr_aliases(cur, type_synonyms),
+    }
+}
+
+/// The type under the `forall`s at the head of a signature (Emet ADR 0076). Their
+/// binders are quantified at the head of the scheme, as the free variables are.
+fn strip_prenex_foralls(mut ty: &TypeExpr) -> &TypeExpr {
+    while let TypeExpr::Forall { ty: inner, .. } = ty {
+        ty = &inner.node;
+    }
+    ty
+}
+
+/// Applies the synonym `name` to `args` (Emet ADR 0076): with all its arguments it
+/// expands, with more it expands and applies the result to the rest, and with fewer it
+/// is the type operator `Ty::SynApp`.
+fn apply_synonym(name: &str, syn: &SynonymInfo, mut args: Vec<Ty>) -> Ty {
+    let arity = syn.params.len();
+    if args.len() < arity {
+        return Ty::SynApp {
+            name: name.to_owned(),
+            args,
+        };
+    }
+    let rest = args.split_off(arity);
+    let map: BTreeMap<String, Ty> = syn.param_names().into_iter().zip(args).collect();
+    let mut acc = subst_ty(&syn.body, &map);
+    for arg in rest {
+        acc = app_ty(acc, arg);
+    }
+    acc
+}
+
+/// `f a`, in the normal form of the type checker: `List a`, `Maybe a`, `(x, a)` for
+/// `__Tuple2 x a` and `x -> a` for `__Fun x a`.
+fn app_ty(f: Ty, a: Ty) -> Ty {
+    match f {
+        Ty::Con(ref c) if c == "List" => Ty::List(Box::new(a)),
+        Ty::Con(ref c) if c == "Maybe" => Ty::Maybe(Box::new(a)),
+        Ty::App(head, first) => match head.as_ref() {
+            Ty::Con(c) if c == "__Fun" => Ty::Fun {
+                param_name: None,
+                param: first,
+                effect: EffRow::pure(),
+                ret: Box::new(a),
+            },
+            Ty::Con(c) if c == "__Tuple2" => Ty::Tuple(vec![*first, a]),
+            _ => Ty::App(Box::new(Ty::App(head, first)), Box::new(a)),
+        },
+        other => Ty::App(Box::new(other), Box::new(a)),
+    }
+}
+
+/// The sort of a binder of `forall` (Emet ADR 0076): a row when the binder is the tail
+/// of an effect row of `body`, else a type whose kind is the annotation, or the arrow
+/// kind of `*`s for the most arguments the binder is applied to in `body`.
+fn forall_binder_sort(binder: &TypeParam, body: &TypeExpr) -> BinderSort {
+    let uses = binder_uses(&binder.name, body);
+    if uses.as_row && !uses.as_type {
+        return BinderSort::Row;
+    }
+    if let Some(k) = &binder.kind {
+        return BinderSort::Type(lower_kind_expr_static(&k.node));
+    }
+    let mut kind = Kind::Star;
+    for _ in 0..uses.max_args {
+        kind = Kind::Arrow(Box::new(Kind::Star), Box::new(kind));
+    }
+    BinderSort::Type(kind)
+}
+
+fn lower_kind_expr_static(ke: &KindExpr) -> Kind {
+    match ke {
+        KindExpr::Star => Kind::Star,
+        KindExpr::Value(name) => Kind::Value(name.clone()),
+        KindExpr::Arrow(l, r) => Kind::Arrow(
+            Box::new(lower_kind_expr_static(&l.node)),
+            Box::new(lower_kind_expr_static(&r.node)),
+        ),
+    }
+}
+
+/// How the type variable `name` is used in `ty`, outside the binders that shadow it.
+#[derive(Default)]
+struct BinderUses {
+    as_type: bool,
+    as_row: bool,
+    max_args: usize,
+}
+
+fn binder_uses(name: &str, ty: &TypeExpr) -> BinderUses {
+    let mut uses = BinderUses::default();
+    collect_binder_uses(name, ty, &mut uses);
+    uses
+}
+
+fn collect_binder_uses_row(name: &str, row: &EffectRowExpr, uses: &mut BinderUses) {
+    if row.tail.as_ref().is_some_and(|t| t.node == name) {
+        uses.as_row = true;
+    }
+    for e in &row.effects {
+        collect_binder_uses(name, &e.node, uses);
+    }
+}
+
+fn collect_binder_uses(name: &str, ty: &TypeExpr, uses: &mut BinderUses) {
+    match ty {
+        TypeExpr::Var(v) if v == name => uses.as_type = true,
+        TypeExpr::App(..) => {
+            let (head, args) = {
+                let mut args = Vec::new();
+                let mut cur = ty;
+                while let TypeExpr::App(f, a) = cur {
+                    args.push(a.as_ref());
+                    cur = &f.node;
+                }
+                (cur, args)
+            };
+            if matches!(head, TypeExpr::Var(v) if v == name) {
+                uses.as_type = true;
+                uses.max_args = uses.max_args.max(args.len());
+            } else {
+                collect_binder_uses(name, head, uses);
+            }
+            for a in args {
+                collect_binder_uses(name, &a.node, uses);
+            }
+        }
+        TypeExpr::Tuple(xs) => {
+            for x in xs {
+                collect_binder_uses(name, &x.node, uses);
+            }
+        }
+        TypeExpr::Fun { param, effect, ret }
+        | TypeExpr::DepFun {
+            param, effect, ret, ..
+        } => {
+            collect_binder_uses(name, &param.node, uses);
+            if let Some(row) = effect {
+                collect_binder_uses_row(name, row, uses);
+            }
+            collect_binder_uses(name, &ret.node, uses);
+        }
+        TypeExpr::EffectAnnotated { effect, ty } => {
+            collect_binder_uses_row(name, effect, uses);
+            collect_binder_uses(name, &ty.node, uses);
+        }
+        TypeExpr::Constrained { constraints, ty } => {
+            for c in constraints {
+                for a in &c.node.args {
+                    collect_binder_uses(name, &a.node, uses);
+                }
+            }
+            collect_binder_uses(name, &ty.node, uses);
+        }
+        TypeExpr::Refined { base, .. } | TypeExpr::Lazy(base) => {
+            collect_binder_uses(name, &base.node, uses);
+        }
+        TypeExpr::Arith { lhs, rhs, .. } => {
+            collect_binder_uses(name, &lhs.node, uses);
+            collect_binder_uses(name, &rhs.node, uses);
+        }
+        TypeExpr::Forall { binders, ty } => {
+            if !binders.iter().any(|b| b.name == name) {
+                collect_binder_uses(name, &ty.node, uses);
+            }
+        }
+        TypeExpr::Unit
+        | TypeExpr::Con(_)
+        | TypeExpr::QualifiedCon(_)
+        | TypeExpr::Var(_)
+        | TypeExpr::IntLit(_)
+        | TypeExpr::Lit(_) => {}
     }
 }
 
 fn stdlib_scheme(sig_str: &str, env: &TypeEnv) -> Scheme {
-    stdlib_scheme_aliases(sig_str, &env.type_aliases)
+    stdlib_scheme_aliases(sig_str, &env.type_synonyms)
 }
 
-fn stdlib_scheme_aliases(
-    sig_str: &str,
-    type_aliases: &BTreeMap<String, (Vec<String>, Ty)>,
-) -> Scheme {
+fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, SynonymInfo>) -> Scheme {
     use std::sync::OnceLock;
     static PARSED_CACHE: OnceLock<BTreeMap<String, TypeExpr>> = OnceLock::new();
     let cache = PARSED_CACHE.get_or_init(|| {
@@ -3342,14 +3812,14 @@ fn stdlib_scheme_aliases(
         map
     });
     if let Some(ty_expr) = cache.get(sig_str) {
-        return lower_scheme_aliases(ty_expr, type_aliases);
+        return lower_scheme_aliases(ty_expr, type_synonyms);
     }
     let src = format!("_std :: {sig_str}\n");
     let mut bag = DiagnosticBag::new();
     if let Some(m) = parse_module("<stdlib>", &src, &mut bag)
         && let Some(Decl::TypeSig { ty, .. }) = m.decls.first().map(|d| &d.node)
     {
-        return lower_scheme_aliases(&ty.node, type_aliases);
+        return lower_scheme_aliases(&ty.node, type_synonyms);
     }
     Scheme {
         constraints: Vec::new(),
@@ -3435,8 +3905,87 @@ fn subst_ty_with_rows(
             Box::new(subst_ty_with_rows(l, map, row_map)),
             Box::new(subst_ty_with_rows(r, map, row_map)),
         ),
+        Ty::Forall { binders, body } => {
+            let names: Vec<String> = binders.iter().map(|(n, _)| n.clone()).collect();
+            let (names, body) = subst_under_binders(&names, body, map, row_map);
+            Ty::Forall {
+                binders: names
+                    .into_iter()
+                    .zip(binders.iter().map(|(_, s)| s.clone()))
+                    .collect(),
+                body: Box::new(body),
+            }
+        }
+        Ty::Lam { params, body } => {
+            let (params, body) = subst_under_binders(params, body, map, row_map);
+            Ty::Lam {
+                params,
+                body: Box::new(body),
+            }
+        }
+        Ty::SynApp { name, args } => Ty::SynApp {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_ty_with_rows(a, map, row_map))
+                .collect(),
+        },
         other => other.clone(),
     }
+}
+
+/// Substitutes `map` and `row_map` in `body` under the binders `names` (Emet ADR 0076):
+/// the bound names are not replaced, and a binder that a replacement mentions is renamed,
+/// so that no free variable of a replacement is captured. Returns the binders and the body.
+fn subst_under_binders(
+    names: &[String],
+    body: &Ty,
+    map: &BTreeMap<String, Ty>,
+    row_map: &BTreeMap<String, EffRow>,
+) -> (Vec<String>, Ty) {
+    let mut inner_map = map.clone();
+    let mut inner_rows = row_map.clone();
+    for n in names {
+        inner_map.remove(n);
+        inner_rows.remove(n);
+    }
+    if inner_map.is_empty() && inner_rows.is_empty() {
+        return (names.to_vec(), body.clone());
+    }
+    let mut free = BTreeSet::new();
+    for t in inner_map.values() {
+        collect_free_vars(t, &mut free);
+        collect_free_row_vars(t, &mut free);
+    }
+    for r in inner_rows.values() {
+        for e in &r.effects {
+            collect_free_vars(e, &mut free);
+        }
+        if let RowTail::Var(v) = &r.tail {
+            free.insert(v.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        if free.contains(n) {
+            let mut fresh = format!("{n}'");
+            while free.contains(&fresh) || names.contains(&fresh) {
+                fresh.push('\'');
+            }
+            inner_map.insert(n.clone(), Ty::Var(fresh.clone()));
+            inner_rows.insert(
+                n.clone(),
+                EffRow {
+                    effects: Vec::new(),
+                    tail: RowTail::Var(fresh.clone()),
+                },
+            );
+            out.push(fresh);
+        } else {
+            out.push(n.clone());
+        }
+    }
+    (out, subst_ty_with_rows(body, &inner_map, &inner_rows))
 }
 
 fn subst_ty(ty: &Ty, map: &BTreeMap<String, Ty>) -> Ty {
@@ -3452,7 +4001,7 @@ fn subst_skolem_row(row: &EffRow, map: &BTreeMap<usize, Ty>) -> EffRow {
 
 fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
     match ty {
-        Ty::Skolem(id, _) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Skolem { id, .. } => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Ty::List(a) => Ty::List(Box::new(subst_skolem(a, map))),
         Ty::Maybe(a) => Ty::Maybe(Box::new(subst_skolem(a, map))),
         Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_skolem(x, map)).collect()),
@@ -3486,6 +4035,18 @@ fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
             Box::new(subst_skolem(l, map)),
             Box::new(subst_skolem(r, map)),
         ),
+        Ty::Forall { binders, body } => Ty::Forall {
+            binders: binders.clone(),
+            body: Box::new(subst_skolem(body, map)),
+        },
+        Ty::Lam { params, body } => Ty::Lam {
+            params: params.clone(),
+            body: Box::new(subst_skolem(body, map)),
+        },
+        Ty::SynApp { name, args } => Ty::SynApp {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_skolem(a, map)).collect(),
+        },
         other => other.clone(),
     }
 }
@@ -3531,6 +4092,27 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             collect_free_vars(a, out);
         }
         Ty::Refined { base, .. } => collect_free_vars(base, out),
+        Ty::Forall { binders, body } => {
+            let mut inner = BTreeSet::new();
+            collect_free_vars(body, &mut inner);
+            for (b, _) in binders {
+                inner.remove(b);
+            }
+            out.extend(inner);
+        }
+        Ty::Lam { params, body } => {
+            let mut inner = BTreeSet::new();
+            collect_free_vars(body, &mut inner);
+            for p in params {
+                inner.remove(p);
+            }
+            out.extend(inner);
+        }
+        Ty::SynApp { args, .. } => {
+            for a in args {
+                collect_free_vars(a, out);
+            }
+        }
         _ => {}
     }
 }
@@ -3563,6 +4145,20 @@ fn collect_free_row_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             collect_free_row_vars(a, out);
         }
         Ty::Refined { base, .. } => collect_free_row_vars(base, out),
+        Ty::Forall { binders, body } => {
+            let mut inner = BTreeSet::new();
+            collect_free_row_vars(body, &mut inner);
+            for (b, _) in binders {
+                inner.remove(b);
+            }
+            out.extend(inner);
+        }
+        Ty::Lam { body, .. } => collect_free_row_vars(body, out),
+        Ty::SynApp { args, .. } => {
+            for a in args {
+                collect_free_row_vars(a, out);
+            }
+        }
         _ => {}
     }
 }
@@ -3633,24 +4229,141 @@ impl<'a> ScopeEnv<'a> {
 
 fn ty_has_meta(ty: &Ty) -> bool {
     match ty {
-        Ty::Meta(_) => true,
+        Ty::Meta { .. } => true,
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_meta(a),
         Ty::Tuple(xs) => xs.iter().any(ty_has_meta),
         Ty::Fun {
             param, effect, ret, ..
         } => {
             ty_has_meta(param)
-                || matches!(effect.tail, RowTail::Meta(_))
+                || matches!(effect.tail, RowTail::Meta { .. })
                 || effect.effects.iter().any(ty_has_meta)
                 || ty_has_meta(ret)
         }
         Ty::Eff(eff, inner) => {
-            matches!(eff.tail, RowTail::Meta(_))
+            matches!(eff.tail, RowTail::Meta { .. })
                 || eff.effects.iter().any(ty_has_meta)
                 || ty_has_meta(inner)
         }
         Ty::App(f, a) | Ty::Arith(_, f, a) => ty_has_meta(f) || ty_has_meta(a),
+        Ty::Forall { body, .. } | Ty::Lam { body, .. } => ty_has_meta(body),
+        Ty::SynApp { args, .. } => args.iter().any(ty_has_meta),
         _ => false,
+    }
+}
+
+/// Whether the type expression `ty` has `forall` anywhere (Emet ADR 0076).
+fn type_expr_has_forall(ty: &TypeExpr) -> bool {
+    let row = |r: &EffectRowExpr| r.effects.iter().any(|e| type_expr_has_forall(&e.node));
+    match ty {
+        TypeExpr::Forall { .. } => true,
+        TypeExpr::App(f, a) => type_expr_has_forall(&f.node) || type_expr_has_forall(&a.node),
+        TypeExpr::Tuple(xs) => xs.iter().any(|x| type_expr_has_forall(&x.node)),
+        TypeExpr::Fun { param, effect, ret }
+        | TypeExpr::DepFun {
+            param, effect, ret, ..
+        } => {
+            type_expr_has_forall(&param.node)
+                || effect.as_ref().is_some_and(row)
+                || type_expr_has_forall(&ret.node)
+        }
+        TypeExpr::EffectAnnotated { effect, ty } => row(effect) || type_expr_has_forall(&ty.node),
+        TypeExpr::Constrained { ty: t, .. }
+        | TypeExpr::Refined { base: t, .. }
+        | TypeExpr::Lazy(t) => type_expr_has_forall(&t.node),
+        TypeExpr::Arith { lhs, rhs, .. } => {
+            type_expr_has_forall(&lhs.node) || type_expr_has_forall(&rhs.node)
+        }
+        TypeExpr::Unit
+        | TypeExpr::Con(_)
+        | TypeExpr::QualifiedCon(_)
+        | TypeExpr::Var(_)
+        | TypeExpr::IntLit(_)
+        | TypeExpr::Lit(_) => false,
+    }
+}
+
+/// Whether `ty` has an unapplied synonym or a type-level function (Emet ADR 0076).
+fn ty_has_type_operator(ty: &Ty) -> bool {
+    match ty {
+        Ty::SynApp { .. } | Ty::Lam { .. } => true,
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+            ty_has_type_operator(a)
+        }
+        Ty::Tuple(xs) => xs.iter().any(ty_has_type_operator),
+        Ty::Fun { param, ret, .. } => ty_has_type_operator(param) || ty_has_type_operator(ret),
+        Ty::App(f, a) => ty_has_type_operator(f) || ty_has_type_operator(a),
+        Ty::Forall { body, .. } => ty_has_type_operator(body),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a skolem of `forall` made at a level greater than `level` (Emet ADR 0076).
+fn is_inner_forall_skolem(ty: &Ty, level: usize) -> bool {
+    matches!(
+        ty,
+        Ty::Skolem {
+            level: l,
+            origin: SkolemOrigin::Forall,
+            ..
+        } if *l > level
+    )
+}
+
+/// Whether `ty` has a `forall` type anywhere (Emet ADR 0076).
+fn ty_has_forall(ty: &Ty) -> bool {
+    match ty {
+        Ty::Forall { .. } => true,
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_forall(a),
+        Ty::Tuple(xs) => xs.iter().any(ty_has_forall),
+        Ty::Fun {
+            param, effect, ret, ..
+        } => ty_has_forall(param) || effect.effects.iter().any(ty_has_forall) || ty_has_forall(ret),
+        Ty::Eff(eff, inner) => eff.effects.iter().any(ty_has_forall) || ty_has_forall(inner),
+        Ty::App(f, a) | Ty::Arith(_, f, a) => ty_has_forall(f) || ty_has_forall(a),
+        Ty::Lam { body, .. } => ty_has_forall(body),
+        Ty::SynApp { args, .. } => args.iter().any(ty_has_forall),
+        _ => false,
+    }
+}
+
+/// The head and the arguments of the type application `ty`, from the first argument.
+fn app_spine(ty: &Ty) -> (&Ty, Vec<&Ty>) {
+    let mut args = Vec::new();
+    let mut cur = ty;
+    while let Ty::App(f, a) = cur {
+        args.push(a.as_ref());
+        cur = f;
+    }
+    args.reverse();
+    (cur, args)
+}
+
+/// The η-reduced form of `\params. body` (Emet ADR 0076): `\x. g x` is `g` when `x` is
+/// not free in `g`.
+fn eta_reduce_lam(mut params: Vec<String>, mut body: Ty) -> Ty {
+    while let Some(last) = params.last() {
+        let Some((head, arg)) = decompose_app(&body) else {
+            break;
+        };
+        if !matches!(&arg, Ty::Var(v) if v == last) {
+            break;
+        }
+        let mut free = BTreeSet::new();
+        collect_free_vars(&head, &mut free);
+        if free.contains(last) {
+            break;
+        }
+        params.pop();
+        body = head;
+    }
+    if params.is_empty() {
+        body
+    } else {
+        Ty::Lam {
+            params,
+            body: Box::new(body),
+        }
     }
 }
 
@@ -3678,6 +4391,23 @@ struct TypeEngine<'a> {
     effect_dep_labels: BTreeSet<String>,
     /// Fresh names given to dependent parameters of function values (ADR 0064 I4, ADR 0069).
     fresh_dep_labels: BTreeSet<String>,
+    /// The depth of the skolemizations of `forall` around the expression being checked
+    /// (Emet ADR 0076).
+    level: usize,
+    /// Applications of inference variables to skolems of `forall` that neither the Miller
+    /// rule nor the first-order rule solved, with the range being checked (Emet ADR 0076).
+    pending_applications: Vec<(Ty, Ty, ByteRange)>,
+    /// The range of the expression whose type is being compared.
+    current_span: ByteRange,
+    /// Set while the first-order rule is tried for a deferred application, and while the
+    /// deferred applications are tried again at the end.
+    no_defer: bool,
+}
+
+/// The state of the inference variables, to try a unification and undo it.
+struct MetaSnapshot {
+    metas: Vec<Option<Ty>>,
+    row_metas: Vec<Option<EffRow>>,
 }
 
 impl<'a> TypeEngine<'a> {
@@ -3703,7 +4433,105 @@ impl<'a> TypeEngine<'a> {
             all_handled_effects: BTreeSet::new(),
             effect_dep_labels: BTreeSet::new(),
             fresh_dep_labels: BTreeSet::new(),
+            level: 0,
+            pending_applications: Vec::new(),
+            current_span: ByteRange::new(0, 0),
+            no_defer: false,
         }
+    }
+
+    fn snapshot(&self) -> MetaSnapshot {
+        MetaSnapshot {
+            metas: self.metas.clone(),
+            row_metas: self.row_metas.clone(),
+        }
+    }
+
+    fn restore(&mut self, s: MetaSnapshot) {
+        // Variables made after the snapshot stay, unsolved, so that their ids stay valid.
+        let n = self.metas.len();
+        self.metas = s.metas;
+        self.metas.resize(n, None);
+        let rn = self.row_metas.len();
+        self.row_metas = s.row_metas;
+        self.row_metas.resize(rn, None);
+    }
+
+    /// Whether `ty` is a skolem of an inner `forall` (Emet ADR 0076). The skolems of the
+    /// head of a signature have level 0 and are not.
+    fn is_forall_skolem(&self, ty: &Ty) -> bool {
+        is_inner_forall_skolem(ty, 0)
+    }
+
+    fn is_forall_row_tail(&self, tail: &RowTail) -> bool {
+        matches!(
+            tail,
+            RowTail::Skolem {
+                level,
+                origin: SkolemOrigin::Forall,
+                ..
+            } if *level > 0
+        )
+    }
+
+    /// A new skolem of `forall` at the current level (Emet ADR 0076).
+    fn fresh_forall_skolem(&mut self, name: &str) -> Ty {
+        self.fresh_skolem(name)
+    }
+
+    fn fresh_forall_row_skolem(&mut self, name: &str) -> EffRow {
+        self.fresh_row_skolem(name)
+    }
+
+    /// The body of the `forall` type with its binders replaced by `binder`'s results.
+    fn open_forall(
+        &mut self,
+        binders: &[(String, BinderSort)],
+        body: &Ty,
+        mut ty_of: impl FnMut(&mut Self, &str) -> Ty,
+        mut row_of: impl FnMut(&mut Self, &str) -> EffRow,
+    ) -> Ty {
+        let mut map = BTreeMap::new();
+        let mut row_map = BTreeMap::new();
+        for (name, sort) in binders {
+            match sort {
+                BinderSort::Type(_) => {
+                    let t = ty_of(self, name);
+                    map.insert(name.clone(), t);
+                }
+                BinderSort::Row => {
+                    let r = row_of(self, name);
+                    row_map.insert(name.clone(), r);
+                }
+            }
+        }
+        subst_ty_with_rows(body, &map, &row_map)
+    }
+
+    /// Replaces the binders of the `forall` at the head of `ty` by new inference variables,
+    /// until the head is not a `forall` (Emet ADR 0076).
+    fn instantiate_forall(&mut self, ty: &Ty) -> Ty {
+        let mut cur = ty.clone();
+        while let Ty::Forall { binders, body } = cur {
+            cur = self.open_forall(
+                &binders,
+                &body,
+                |e, _| e.fresh_meta(),
+                |e, _| e.fresh_row_meta(),
+            );
+        }
+        cur
+    }
+
+    /// Replaces the binders of the `forall` `binders. body` by new skolems of the current
+    /// level (Emet ADR 0076).
+    fn skolemize_forall(&mut self, binders: &[(String, BinderSort)], body: &Ty) -> Ty {
+        self.open_forall(
+            binders,
+            body,
+            Self::fresh_forall_skolem,
+            Self::fresh_forall_row_skolem,
+        )
     }
 
     fn record_effect_site(&mut self, span: ByteRange, row: &EffRow) {
@@ -3712,15 +4540,23 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn fresh_meta(&mut self) -> Ty {
+        self.fresh_meta_at(self.level)
+    }
+
+    fn fresh_meta_at(&mut self, level: usize) -> Ty {
         let id = self.metas.len();
         self.metas.push(None);
-        Ty::Meta(id)
+        Ty::Meta { id, level }
     }
 
     fn fresh_row_tail_meta(&mut self) -> RowTail {
+        self.fresh_row_tail_meta_at(self.level)
+    }
+
+    fn fresh_row_tail_meta_at(&mut self, level: usize) -> RowTail {
         let id = self.row_metas.len();
         self.row_metas.push(None);
-        RowTail::Meta(id)
+        RowTail::Meta { id, level }
     }
 
     fn fresh_row_meta(&mut self) -> EffRow {
@@ -3730,10 +4566,21 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// A new skolem of a skolemization at the current level: of an inner `forall`, or of
+    /// the head of a signature at level 0 (Emet ADR 0076).
     fn fresh_skolem(&mut self, name: &str) -> Ty {
+        self.fresh_skolem_at(name, self.level, SkolemOrigin::Forall)
+    }
+
+    fn fresh_skolem_at(&mut self, name: &str, level: usize, origin: SkolemOrigin) -> Ty {
         let id = self.next_skolem;
         self.next_skolem += 1;
-        Ty::Skolem(id, name.to_owned())
+        Ty::Skolem {
+            id,
+            name: name.to_owned(),
+            level,
+            origin,
+        }
     }
 
     fn fresh_row_skolem(&mut self, name: &str) -> EffRow {
@@ -3741,7 +4588,12 @@ impl<'a> TypeEngine<'a> {
         self.next_skolem += 1;
         EffRow {
             effects: Vec::new(),
-            tail: RowTail::Skolem(id, name.to_owned()),
+            tail: RowTail::Skolem {
+                id,
+                name: name.to_owned(),
+                level: self.level,
+                origin: SkolemOrigin::Forall,
+            },
         }
     }
 
@@ -3755,7 +4607,7 @@ impl<'a> TypeEngine<'a> {
             }
         }
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = cur_tail {
+        while let RowTail::Meta { id, .. } = cur_tail {
             if !visited.insert(id) {
                 break;
             }
@@ -3779,14 +4631,14 @@ impl<'a> TypeEngine<'a> {
 
     fn row_occurs(&self, id: usize, row: &EffRow) -> bool {
         let r = self.resolve_row(row);
-        matches!(r.tail, RowTail::Meta(other) if other == id)
+        matches!(r.tail, RowTail::Meta { id: other, .. } if other == id)
     }
 
     fn resolve(&self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+            Ty::Meta { id, .. } => match self.metas.get(*id).and_then(Option::as_ref) {
                 Some(bound) => self.resolve(bound),
-                None => Ty::Meta(*id),
+                None => ty.clone(),
             },
             Ty::List(a) => Ty::List(Box::new(self.resolve(a))),
             Ty::Maybe(a) => Ty::Maybe(Box::new(self.resolve(a))),
@@ -3807,6 +4659,38 @@ impl<'a> TypeEngine<'a> {
             Ty::App(f, a) => {
                 let rf = self.resolve(f);
                 let ra = self.resolve(a);
+                // β: a type-level function or a synonym applied to its argument
+                // (Emet ADR 0076).
+                match rf {
+                    Ty::Lam { params, body } => {
+                        let Some((first, rest)) = params.split_first() else {
+                            return self.resolve(&Ty::App(body, Box::new(ra)));
+                        };
+                        let map = BTreeMap::from([(first.clone(), ra)]);
+                        let reduced = if rest.is_empty() {
+                            subst_ty(&body, &map)
+                        } else {
+                            subst_ty(
+                                &Ty::Lam {
+                                    params: rest.to_vec(),
+                                    body,
+                                },
+                                &map,
+                            )
+                        };
+                        return self.resolve(&reduced);
+                    }
+                    Ty::SynApp { name, mut args } => {
+                        args.push(ra);
+                        return match self.env.type_synonyms.get(&name) {
+                            Some(syn) if args.len() >= syn.params.len() => {
+                                self.resolve(&apply_synonym(&name, syn, args))
+                            }
+                            _ => Ty::SynApp { name, args },
+                        };
+                    }
+                    _ => {}
+                }
                 if let Ty::Con(ref cname) = rf {
                     if cname == "List" {
                         return Ty::List(Box::new(ra));
@@ -3841,13 +4725,25 @@ impl<'a> TypeEngine<'a> {
             Ty::Arith(op, l, r) => {
                 Ty::Arith(*op, Box::new(self.resolve(l)), Box::new(self.resolve(r)))
             }
+            Ty::Forall { binders, body } => Ty::Forall {
+                binders: binders.clone(),
+                body: Box::new(self.resolve(body)),
+            },
+            Ty::Lam { params, body } => Ty::Lam {
+                params: params.clone(),
+                body: Box::new(self.resolve(body)),
+            },
+            Ty::SynApp { name, args } => Ty::SynApp {
+                name: name.clone(),
+                args: args.iter().map(|a| self.resolve(a)).collect(),
+            },
             other => other.clone(),
         }
     }
 
     fn occurs(&self, id: usize, ty: &Ty) -> bool {
         match self.resolve(ty) {
-            Ty::Meta(other) => id == other,
+            Ty::Meta { id: other, .. } => id == other,
             Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => self.occurs(id, &a),
             Ty::Tuple(xs) => xs.iter().any(|x| self.occurs(id, x)),
             Ty::Fun {
@@ -3862,7 +4758,90 @@ impl<'a> TypeEngine<'a> {
             }
             Ty::App(f, a) | Ty::Arith(_, f, a) => self.occurs(id, &f) || self.occurs(id, &a),
             Ty::Refined { base, .. } => self.occurs(id, &base),
+            Ty::Forall { body, .. } | Ty::Lam { body, .. } => self.occurs(id, &body),
+            Ty::SynApp { args, .. } => args.iter().any(|a| self.occurs(id, a)),
             _ => false,
+        }
+    }
+
+    /// Solves the inference variable `id` to `ty` (Emet ADR 0076): `ty` has no `forall`
+    /// (predicativity), and no skolem of `forall` of a level inside `id`'s (escape). The
+    /// inference variables of `ty` of a level inside `id`'s move out to `id`'s level.
+    fn bind_meta(&mut self, id: usize, level: usize, ty: &Ty) -> Result<(), TypeErrKind> {
+        let ty = self.resolve(ty);
+        if ty_has_forall(&ty) {
+            return Err(TypeErrKind::mismatch(ty, Ty::Meta { id, level }));
+        }
+        self.check_escape_ty(level, &ty)?;
+        self.metas[id] = Some(ty);
+        Ok(())
+    }
+
+    /// Solves the row inference variable `id` to `row`, as [`Self::bind_meta`] does.
+    fn bind_row_meta(&mut self, id: usize, level: usize, row: EffRow) -> Result<(), TypeErrKind> {
+        let resolved = self.resolve_row(&row);
+        self.check_escape_row(level, &resolved)?;
+        self.row_metas[id] = Some(row);
+        Ok(())
+    }
+
+    fn check_escape_ty(&mut self, level: usize, ty: &Ty) -> Result<(), TypeErrKind> {
+        match ty {
+            Ty::Skolem { name, .. } if is_inner_forall_skolem(ty, level) => {
+                Err(TypeErrKind::Escape(name.clone()))
+            }
+            // An inference variable of an inner level moves out by becoming a new
+            // variable of `level`.
+            Ty::Meta { id: mid, level: l } if *l > level => {
+                let outer = self.fresh_meta_at(level);
+                self.metas[*mid] = Some(outer);
+                Ok(())
+            }
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+                self.check_escape_ty(level, a)
+            }
+            Ty::Tuple(xs) => xs.iter().try_for_each(|x| self.check_escape_ty(level, x)),
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
+                self.check_escape_ty(level, param)?;
+                self.check_escape_row(level, effect)?;
+                self.check_escape_ty(level, ret)
+            }
+            Ty::Eff(eff, inner) => {
+                self.check_escape_row(level, eff)?;
+                self.check_escape_ty(level, inner)
+            }
+            Ty::App(f, a) | Ty::Arith(_, f, a) => {
+                self.check_escape_ty(level, f)?;
+                self.check_escape_ty(level, a)
+            }
+            Ty::Forall { body, .. } | Ty::Lam { body, .. } => self.check_escape_ty(level, body),
+            Ty::SynApp { args, .. } => args.iter().try_for_each(|a| self.check_escape_ty(level, a)),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_escape_row(&mut self, level: usize, row: &EffRow) -> Result<(), TypeErrKind> {
+        for e in &row.effects {
+            self.check_escape_ty(level, e)?;
+        }
+        match &row.tail {
+            RowTail::Skolem {
+                name,
+                level: l,
+                origin: SkolemOrigin::Forall,
+                ..
+            } if *l > level => Err(TypeErrKind::Escape(name.clone())),
+            RowTail::Meta { id: mid, level: l } if *l > level => {
+                let outer = self.fresh_row_tail_meta_at(level);
+                self.row_metas[*mid] = Some(EffRow {
+                    effects: Vec::new(),
+                    tail: outer,
+                });
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -3897,6 +4876,9 @@ impl<'a> TypeEngine<'a> {
             self.pending_calls.push((span, map.clone()));
         }
         let inst = subst_ty_with_rows(&scheme.ty, &map, &row_map);
+        // A variable of a `forall` type, such as a rank-2 parameter, is instantiated
+        // where it is used (Emet ADR 0076).
+        let inst = self.instantiate_forall(&inst);
         self.freshen_dep_effect_labels(&inst)
     }
 
@@ -3987,7 +4969,7 @@ impl<'a> TypeEngine<'a> {
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
         match ty {
-            Ty::Meta(id) => match self.metas.get(*id).and_then(Option::as_ref) {
+            Ty::Meta { id, .. } => match self.metas.get(*id).and_then(Option::as_ref) {
                 Some(bound) => self.collect_metas(bound, out),
                 None => {
                     out.insert(*id);
@@ -4015,6 +4997,12 @@ impl<'a> TypeEngine<'a> {
                 self.collect_metas(a, out);
             }
             Ty::Refined { base, .. } => self.collect_metas(base, out),
+            Ty::Forall { body, .. } | Ty::Lam { body, .. } => self.collect_metas(body, out),
+            Ty::SynApp { args, .. } => {
+                for a in args {
+                    self.collect_metas(a, out);
+                }
+            }
             _ => {}
         }
     }
@@ -4025,7 +5013,7 @@ impl<'a> TypeEngine<'a> {
         }
         let mut cur_tail = &row.tail;
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = *cur_tail {
+        while let RowTail::Meta { id, .. } = *cur_tail {
             if !visited.insert(id) {
                 break;
             }
@@ -4042,7 +5030,7 @@ impl<'a> TypeEngine<'a> {
 
     fn collect_all_row_meta_ids(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
         match ty {
-            Ty::Meta(id) => {
+            Ty::Meta { id, .. } => {
                 if let Some(Some(bound)) = self.metas.get(*id) {
                     self.collect_all_row_meta_ids(bound, out);
                 }
@@ -4069,6 +5057,14 @@ impl<'a> TypeEngine<'a> {
                 self.collect_all_row_meta_ids(a, out);
             }
             Ty::Refined { base, .. } => self.collect_all_row_meta_ids(base, out),
+            Ty::Forall { body, .. } | Ty::Lam { body, .. } => {
+                self.collect_all_row_meta_ids(body, out);
+            }
+            Ty::SynApp { args, .. } => {
+                for a in args {
+                    self.collect_all_row_meta_ids(a, out);
+                }
+            }
             _ => {}
         }
     }
@@ -4076,7 +5072,7 @@ impl<'a> TypeEngine<'a> {
     fn collect_row_meta_ids_in_row(&self, row: &EffRow, out: &mut BTreeSet<usize>) {
         let mut cur_tail = &row.tail;
         let mut visited = BTreeSet::new();
-        while let RowTail::Meta(id) = *cur_tail {
+        while let RowTail::Meta { id, .. } = *cur_tail {
             if !visited.insert(id) {
                 out.insert(id);
                 return;
@@ -4136,7 +5132,7 @@ impl<'a> TypeEngine<'a> {
 
         // Handle integer index expressions (IntLit / Arith / Meta / value-kinded Vars)
         if is_index_ty(&a) || is_index_ty(&e) {
-            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &e) {
+            if let (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) = (&a, &e) {
                 if !self.occurs(*id, other) {
                     self.metas[*id] = Some(other.clone());
                 }
@@ -4172,14 +5168,17 @@ impl<'a> TypeEngine<'a> {
             }
         }
 
+        if let Some(r) = self.unify_higher(&a, &e, true, assumptions, local_eqs) {
+            return r;
+        }
+
         match (&a, &e) {
-            (Ty::Meta(id1), Ty::Meta(id2)) if id1 == id2 => Ok(()),
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id: id1, .. }, Ty::Meta { id: id2, .. }) if id1 == id2 => Ok(()),
+            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, e))
                 } else {
-                    self.metas[*id] = Some(other.clone());
-                    Ok(())
+                    self.bind_meta(*id, *level, other)
                 }
             }
             // Numeric widening Nat <: Int <: Rat, plus Nat literal compatibility with fixed-width integers
@@ -4258,7 +5257,7 @@ impl<'a> TypeEngine<'a> {
             }
             (Ty::Con(n1), Ty::Con(n2)) if n1 == n2 => Ok(()),
             (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
-            (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
+            (Ty::Skolem { id: id1, .. }, Ty::Skolem { id: id2, .. }) if id1 == id2 => Ok(()),
             _ => {
                 let left_app = self.decompose_app_for_unify(&a, &e, assumptions, local_eqs)?;
                 let right_app = self.decompose_app_for_unify(&e, &a, assumptions, local_eqs)?;
@@ -4289,7 +5288,7 @@ impl<'a> TypeEngine<'a> {
             return Ok(());
         }
         if is_index_ty(&a) || is_index_ty(&b) {
-            if let (Ty::Meta(id), other) | (other, Ty::Meta(id)) = (&a, &b) {
+            if let (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) = (&a, &b) {
                 if !self.occurs(*id, other) {
                     self.metas[*id] = Some(other.clone());
                 }
@@ -4323,13 +5322,15 @@ impl<'a> TypeEngine<'a> {
                 return Err(TypeErrKind::index_mismatch(a, b));
             }
         }
+        if let Some(r) = self.unify_higher(&a, &b, false, assumptions, local_eqs) {
+            return r;
+        }
         match (&a, &b) {
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id, level }, other) | (other, Ty::Meta { id, level }) => {
                 if self.occurs(*id, other) {
                     Err(TypeErrKind::mismatch(a, b))
                 } else {
-                    self.metas[*id] = Some(other.clone());
-                    Ok(())
+                    self.bind_meta(*id, *level, other)
                 }
             }
             (Ty::List(x), Ty::List(y)) => self.unify_exact(x, y, assumptions, local_eqs),
@@ -4369,6 +5370,249 @@ impl<'a> TypeEngine<'a> {
                 }
             }
         }
+    }
+
+    /// The rules of Emet ADR 0076 that come before the first-order rules, for the resolved
+    /// types `a` and `e`: two `forall` types are compared by giving their binders the same
+    /// new skolems; a `forall` type equals no other type; a type operator (an unapplied
+    /// synonym or `Ty::Lam`) is compared by applying both sides to new skolems (η); and
+    /// an inference variable applied to skolems of `forall` is solved by the Miller rule,
+    /// or else by the first-order rules, or else deferred. `None` leaves the pair to the
+    /// first-order rules. `sub` selects `unify_sub` for the parts.
+    fn unify_higher(
+        &mut self,
+        a: &Ty,
+        e: &Ty,
+        sub: bool,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Option<Result<(), TypeErrKind>> {
+        match (a, e) {
+            (
+                Ty::Forall {
+                    binders: b1,
+                    body: t1,
+                },
+                Ty::Forall {
+                    binders: b2,
+                    body: t2,
+                },
+            ) => {
+                if b1.len() != b2.len() || b1.iter().zip(b2).any(|((_, s1), (_, s2))| s1 != s2) {
+                    return Some(Err(TypeErrKind::mismatch(a.clone(), e.clone())));
+                }
+                self.level += 1;
+                let (mut m1, mut m2, mut r1, mut r2) = (
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
+                for ((n1, s), (n2, _)) in b1.iter().zip(b2) {
+                    match s {
+                        BinderSort::Type(_) => {
+                            let sk = self.fresh_forall_skolem(n1);
+                            m1.insert(n1.clone(), sk.clone());
+                            m2.insert(n2.clone(), sk);
+                        }
+                        BinderSort::Row => {
+                            let row = self.fresh_forall_row_skolem(n1);
+                            r1.insert(n1.clone(), row.clone());
+                            r2.insert(n2.clone(), row);
+                        }
+                    }
+                }
+                let o1 = subst_ty_with_rows(t1, &m1, &r1);
+                let o2 = subst_ty_with_rows(t2, &m2, &r2);
+                let r = if sub {
+                    self.unify_sub(&o1, &o2, assumptions, local_eqs)
+                } else {
+                    self.unify_exact(&o1, &o2, assumptions, local_eqs)
+                };
+                self.level -= 1;
+                return Some(r);
+            }
+            (Ty::Forall { .. }, _) | (_, Ty::Forall { .. }) => {
+                return Some(Err(TypeErrKind::mismatch(a.clone(), e.clone())));
+            }
+            _ => {}
+        }
+
+        let remaining = |t: &Ty| match t {
+            Ty::SynApp { name, args } => self
+                .env
+                .type_synonyms
+                .get(name)
+                .map_or(0, |s| s.params.len().saturating_sub(args.len())),
+            Ty::Lam { params, .. } => params.len(),
+            _ => 0,
+        };
+        let n = remaining(a).max(remaining(e));
+        if n > 0 && !matches!(a, Ty::Meta { .. }) && !matches!(e, Ty::Meta { .. }) {
+            let mut aa = a.clone();
+            let mut ee = e.clone();
+            for i in 0..n {
+                // Level 0: these skolems are never inner `forall` skolems.
+                let sk = self.fresh_skolem_at(&format!("t{i}"), 0, SkolemOrigin::Forall);
+                aa = Ty::App(Box::new(aa), Box::new(sk.clone()));
+                ee = Ty::App(Box::new(ee), Box::new(sk));
+            }
+            let (aa, ee) = (self.resolve(&aa), self.resolve(&ee));
+            if aa == a.clone() || ee == e.clone() {
+                return Some(Err(TypeErrKind::mismatch(a.clone(), e.clone())));
+            }
+            return Some(self.unify_exact(&aa, &ee, assumptions, local_eqs));
+        }
+
+        for lhs in [a, e] {
+            let rhs = if std::ptr::eq(lhs, a) { e } else { a };
+            let (head, args) = app_spine(lhs);
+            let Ty::Meta {
+                id: fid,
+                level: flevel,
+            } = head
+            else {
+                continue;
+            };
+            if !args.iter().any(|t| self.is_forall_skolem(t)) {
+                continue;
+            }
+            if let Some(sol) = self.miller_solution(*fid, *flevel, &args, rhs) {
+                return Some(self.bind_meta(*fid, *flevel, &sol));
+            }
+            if self.no_defer {
+                return None;
+            }
+            let snap = self.snapshot();
+            self.no_defer = true;
+            let r = if sub {
+                self.unify_sub(a, e, assumptions, local_eqs)
+            } else {
+                self.unify_exact(a, e, assumptions, local_eqs)
+            };
+            self.no_defer = false;
+            if r.is_err() {
+                self.restore(snap);
+                self.pending_applications
+                    .push((a.clone(), e.clone(), self.current_span));
+            }
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    /// The Miller-pattern solution of `?f args ~ rhs` (Emet ADR 0076): when `args` are
+    /// distinct skolems of `forall` of levels inside `?f`'s, `?f` does not occur in
+    /// `rhs`, and every skolem of `forall` of a level inside `?f`'s in `rhs` is one of
+    /// `args`, it is the η-reduced `\args. rhs`.
+    fn miller_solution(&self, fid: usize, flevel: usize, args: &[&Ty], rhs: &Ty) -> Option<Ty> {
+        let mut ids = Vec::with_capacity(args.len());
+        for t in args {
+            let Ty::Skolem { id, .. } = t else {
+                return None;
+            };
+            if !is_inner_forall_skolem(t, flevel) || ids.contains(id) {
+                return None;
+            }
+            ids.push(*id);
+        }
+        let rhs = self.resolve(rhs);
+        if self.occurs(fid, &rhs) || ty_has_forall(&rhs) {
+            return None;
+        }
+        let mut inner = BTreeSet::new();
+        self.collect_inner_skolems(flevel, &rhs, &mut inner);
+        if inner.iter().any(|id| !ids.contains(id)) {
+            return None;
+        }
+        let params: Vec<String> = (0..ids.len()).map(|i| format!("__l{i}")).collect();
+        let map: BTreeMap<usize, Ty> = ids
+            .iter()
+            .zip(&params)
+            .map(|(id, p)| (*id, Ty::Var(p.clone())))
+            .collect();
+        Some(eta_reduce_lam(params, subst_skolem(&rhs, &map)))
+    }
+
+    /// The skolems of `forall` (types and rows) of a level greater than `level` in `ty`.
+    fn collect_inner_skolems(&self, level: usize, ty: &Ty, out: &mut BTreeSet<usize>) {
+        let visit_tail = |tail: &RowTail, out: &mut BTreeSet<usize>| {
+            if let RowTail::Skolem {
+                id,
+                level: l,
+                origin: SkolemOrigin::Forall,
+                ..
+            } = tail
+                && *l > level
+            {
+                out.insert(*id);
+            }
+        };
+        match ty {
+            Ty::Skolem { id, .. } => {
+                if is_inner_forall_skolem(ty, level) {
+                    out.insert(*id);
+                }
+            }
+            Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+                self.collect_inner_skolems(level, a, out);
+            }
+            Ty::Tuple(xs) => {
+                for x in xs {
+                    self.collect_inner_skolems(level, x, out);
+                }
+            }
+            Ty::Fun {
+                param, effect, ret, ..
+            } => {
+                self.collect_inner_skolems(level, param, out);
+                for x in &effect.effects {
+                    self.collect_inner_skolems(level, x, out);
+                }
+                visit_tail(&effect.tail, out);
+                self.collect_inner_skolems(level, ret, out);
+            }
+            Ty::Eff(eff, inner) => {
+                for x in &eff.effects {
+                    self.collect_inner_skolems(level, x, out);
+                }
+                visit_tail(&eff.tail, out);
+                self.collect_inner_skolems(level, inner, out);
+            }
+            Ty::App(f, a) | Ty::Arith(_, f, a) => {
+                self.collect_inner_skolems(level, f, out);
+                self.collect_inner_skolems(level, a, out);
+            }
+            Ty::Forall { body, .. } | Ty::Lam { body, .. } => {
+                self.collect_inner_skolems(level, body, out);
+            }
+            Ty::SynApp { args, .. } => {
+                for x in args {
+                    self.collect_inner_skolems(level, x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Tries the deferred applications again (Emet ADR 0076); those that the first-order
+    /// rules still do not solve are `E02117`.
+    fn resolve_pending_applications(&mut self) {
+        let pending = std::mem::take(&mut self.pending_applications);
+        self.no_defer = true;
+        for (a, e, span) in pending {
+            if self.unify_exact(&a, &e, &[], &BTreeMap::new()).is_err() {
+                let (a, e) = (self.resolve(&a), self.resolve(&e));
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02117"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "cannot solve `{a}` ~ `{e}`: an inference variable is applied to a `forall`-bound type; add a type annotation here"
+                    ),
+                ));
+            }
+        }
+        self.no_defer = false;
     }
 
     fn decompose_app_for_unify(
@@ -4480,8 +5724,45 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// Whether a mismatch between `found` and `expected` is one of polymorphism (Emet ADR
+    /// 0076): one side is a `forall` type or a skolem of `forall`.
+    fn is_polymorphism_mismatch(&self, found: &Ty, expected: &Ty) -> bool {
+        let poly = |t: &Ty| matches!(t, Ty::Forall { .. }) || self.is_forall_skolem(t);
+        poly(found) || poly(expected)
+    }
+
     fn emit_type_err(&mut self, span: ByteRange, err: TypeErrKind) {
         match err {
+            TypeErrKind::Mismatch(pair) if self.is_polymorphism_mismatch(&pair.0, &pair.1) => {
+                let (found, expected) = *pair;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02116"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "type is not polymorphic enough: expected `{expected}`, found `{found}`"
+                    ),
+                ));
+            }
+            TypeErrKind::EffectMismatch(pair)
+                if self.is_forall_row_tail(&pair.0.tail)
+                    || self.is_forall_row_tail(&pair.1.tail) =>
+            {
+                let (found, expected) = *pair;
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02116"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "effect row is not polymorphic enough: expected `{expected}`, found `{found}`"
+                    ),
+                ));
+            }
+            TypeErrKind::Escape(name) => {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02116"),
+                    span_for(self.file, self.source, span),
+                    format!("the `forall`-bound type `{name}` would escape its scope"),
+                ));
+            }
             TypeErrKind::Mismatch(pair) => {
                 let (found, expected) = *pair;
                 self.bag.push(Diagnostic::error(
@@ -4574,12 +5855,20 @@ impl<'a> TypeEngine<'a> {
         }
 
         if !missing_from_e.is_empty() {
-            if let RowTail::Meta(e_id) = e.tail {
+            if let RowTail::Meta {
+                id: e_id,
+                level: e_level,
+            } = e.tail
+            {
                 let tail = self.fresh_row_tail_meta();
-                self.row_metas[e_id] = Some(EffRow {
-                    effects: missing_from_e,
-                    tail,
-                });
+                self.bind_row_meta(
+                    e_id,
+                    e_level,
+                    EffRow {
+                        effects: missing_from_e,
+                        tail,
+                    },
+                )?;
             } else {
                 return Err(TypeErrKind::effect_mismatch(a, e));
             }
@@ -4588,31 +5877,33 @@ impl<'a> TypeEngine<'a> {
         let e2 = self.resolve_row(&e);
         match (&a.tail, &e2.tail) {
             (RowTail::Closed, _) => Ok(()),
-            (RowTail::Meta(id1), RowTail::Meta(id2)) if id1 == id2 => Ok(()),
-            (RowTail::Meta(id), RowTail::Closed) => {
-                self.row_metas[*id] = Some(EffRow::pure());
-                Ok(())
+            (RowTail::Meta { id: id1, .. }, RowTail::Meta { id: id2, .. }) if id1 == id2 => Ok(()),
+            (RowTail::Meta { id, level }, RowTail::Closed) => {
+                self.bind_row_meta(*id, *level, EffRow::pure())
             }
-            (RowTail::Meta(_), RowTail::Skolem(_, _) | RowTail::Var(_)) => Ok(()),
-            (RowTail::Meta(id1), RowTail::Meta(_)) => {
+            (RowTail::Meta { .. }, RowTail::Skolem { .. } | RowTail::Var(_)) => Ok(()),
+            (RowTail::Meta { id: id1, level }, RowTail::Meta { .. }) => {
                 if !self.row_occurs(*id1, &e2) {
-                    self.row_metas[*id1] = Some(EffRow {
-                        effects: Vec::new(),
-                        tail: e2.tail.clone(),
-                    });
+                    self.bind_row_meta(
+                        *id1,
+                        *level,
+                        EffRow {
+                            effects: Vec::new(),
+                            tail: e2.tail.clone(),
+                        },
+                    )?;
                 }
                 Ok(())
             }
-            (RowTail::Skolem(s1, _), RowTail::Skolem(s2, _)) if s1 == s2 => Ok(()),
+            (RowTail::Skolem { id: s1, .. }, RowTail::Skolem { id: s2, .. }) if s1 == s2 => Ok(()),
             (RowTail::Var(v1), RowTail::Var(v2)) if v1 == v2 => Ok(()),
-            (_, RowTail::Meta(e_id)) => {
+            (_, RowTail::Meta { id: e_id, level }) => {
                 let tail_row = EffRow {
                     effects: Vec::new(),
                     tail: a.tail.clone(),
                 };
                 if !self.row_occurs(*e_id, &tail_row) {
-                    self.row_metas[*e_id] = Some(tail_row);
-                    Ok(())
+                    self.bind_row_meta(*e_id, *level, tail_row)
                 } else {
                     Err(TypeErrKind::effect_mismatch(a, e2))
                 }
@@ -4661,38 +5952,45 @@ impl<'a> TypeEngine<'a> {
             .collect();
 
         if !only_a.is_empty() {
-            let RowTail::Meta(b_id) = b.tail else {
+            let RowTail::Meta { id: b_id, level } = b.tail else {
                 return Err(TypeErrKind::effect_mismatch(a, b));
             };
             let tail = self.fresh_row_tail_meta();
-            self.row_metas[b_id] = Some(EffRow {
-                effects: only_a,
-                tail,
-            });
+            self.bind_row_meta(
+                b_id,
+                level,
+                EffRow {
+                    effects: only_a,
+                    tail,
+                },
+            )?;
         }
         if !only_b.is_empty() {
-            let RowTail::Meta(a_id) = a.tail else {
+            let RowTail::Meta { id: a_id, level } = a.tail else {
                 return Err(TypeErrKind::effect_mismatch(a, b));
             };
             let tail = self.fresh_row_tail_meta();
-            self.row_metas[a_id] = Some(EffRow {
-                effects: only_b,
-                tail,
-            });
+            self.bind_row_meta(
+                a_id,
+                level,
+                EffRow {
+                    effects: only_b,
+                    tail,
+                },
+            )?;
         }
 
         let a2 = self.resolve_row(&a);
         let b2 = self.resolve_row(&b);
         match (&a2.tail, &b2.tail) {
             (t1, t2) if t1 == t2 => Ok(()),
-            (RowTail::Meta(id), other) | (other, RowTail::Meta(id)) => {
+            (RowTail::Meta { id, level }, other) | (other, RowTail::Meta { id, level }) => {
                 let row = EffRow {
                     effects: Vec::new(),
                     tail: other.clone(),
                 };
                 if !self.row_occurs(*id, &row) {
-                    self.row_metas[*id] = Some(row);
-                    Ok(())
+                    self.bind_row_meta(*id, *level, row)
                 } else {
                     Err(TypeErrKind::effect_mismatch(a2, b2))
                 }
@@ -4714,6 +6012,19 @@ impl<'a> TypeEngine<'a> {
         ambient: &EffRow,
     ) -> Ty {
         let exp = subst_skolem(&self.resolve(expected), local_eqs);
+        if let Ty::Forall { binders, body } = &exp {
+            return self.check_against_forall(
+                expr,
+                span,
+                &exp,
+                binders,
+                body,
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+            );
+        }
         match expr {
             Expr::Lambda { params, body } => self.check_lambda(
                 params,
@@ -4867,6 +6178,9 @@ impl<'a> TypeEngine<'a> {
             _ => {
                 let inferred =
                     self.infer_expr(expr, span, scope, assumptions, local_eqs, refs, ambient);
+                // A `forall` type in an inferred position is instantiated (Emet ADR 0076).
+                let inferred = self.instantiate_forall(&self.resolve(&inferred));
+                self.current_span = span;
                 if let Err(err) = self.unify_sub(&inferred, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
                 } else {
@@ -5205,10 +6519,10 @@ impl<'a> TypeEngine<'a> {
                     }
                     None if matches!(
                         resolved.strip_refined(),
-                        Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_)
+                        Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_)
                     ) =>
                     {
-                        if let Ty::Meta(id) = resolved.strip_refined() {
+                        if let Ty::Meta { id, .. } = resolved.strip_refined() {
                             self.numeric_metas.insert(*id);
                         }
                         resolved
@@ -5586,6 +6900,7 @@ impl<'a> TypeEngine<'a> {
         ambient: &EffRow,
     ) -> Ty {
         let f_resolved = subst_skolem(&self.resolve(fty), local_eqs);
+        let f_resolved = self.instantiate_forall(&f_resolved);
         match f_resolved.unlazy() {
             Ty::Fun {
                 param_name,
@@ -5637,7 +6952,8 @@ impl<'a> TypeEngine<'a> {
                 self.resolve(&final_ret)
             }
             inferred
-                if matches!(inferred, Ty::Meta(_)) || has_unresolved_type_constructor(inferred) =>
+                if matches!(inferred, Ty::Meta { .. })
+                    || has_unresolved_type_constructor(inferred) =>
             {
                 let aty = self.infer_expr(
                     &arg_e.node,
@@ -5678,6 +6994,62 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// Checks `expr` against the `forall` type `exp` (Emet ADR 0076): its binders become
+    /// new skolems one level inside, and `expr` is checked against the body. Evaluating
+    /// `expr` must be pure (`E02122`), since the value is shared by every instantiation.
+    #[allow(clippy::too_many_arguments)]
+    fn check_against_forall(
+        &mut self,
+        expr: &Expr,
+        span: ByteRange,
+        exp: &Ty,
+        binders: &[(String, BinderSort)],
+        body: &Ty,
+        scope: &ScopeEnv<'_>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+    ) -> Ty {
+        self.level += 1;
+        let skolemized = self.skolemize_forall(binders, body);
+        let eval_row = self.fresh_row_meta();
+        let _ = self.check_expr(
+            expr,
+            span,
+            &skolemized,
+            scope,
+            assumptions,
+            local_eqs,
+            refs,
+            &eval_row,
+        );
+        self.level -= 1;
+        self.require_pure_evaluation(&eval_row, span);
+        exp.clone()
+    }
+
+    /// Reports `E02122` unless the row `row` of evaluating the expression at `span` is
+    /// pure; an open row without effects is closed (Emet ADR 0076).
+    fn require_pure_evaluation(&mut self, row: &EffRow, span: ByteRange) {
+        let row = self.resolve_row(row);
+        if row.effects.is_empty() {
+            if let RowTail::Meta { id, .. } = row.tail {
+                self.row_metas[id] = Some(EffRow::pure());
+                return;
+            }
+            if row.tail == RowTail::Closed {
+                return;
+            }
+        }
+        self.bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E02122"),
+            span_for(self.file, self.source, span),
+            format!(
+                "an expression checked against a `forall` type must be pure, but evaluating it has the effect `{row}`"
+            ),
+        ));
+    }
+
     /// The parameter types, the effect of the last arrow and the result type of the
     /// first `n` arrows of `expected`, or `None` when `expected` does not have `n` arrows.
     /// An inference variable met on the way is solved to an arrow of new inference
@@ -5692,7 +7064,7 @@ impl<'a> TypeEngine<'a> {
         let mut params = Vec::with_capacity(n);
         let mut cur = subst_skolem(&self.resolve(expected), local_eqs);
         loop {
-            if matches!(cur.strip_refined(), Ty::Meta(_)) {
+            if matches!(cur.strip_refined(), Ty::Meta { .. }) {
                 let arrow = Ty::Fun {
                     param_name: None,
                     param: Box::new(self.fresh_meta()),
@@ -6220,11 +7592,11 @@ impl<'a> TypeEngine<'a> {
                         .unwrap_or_else(|| (**a).clone());
                     Ty::List(Box::new(elem))
                 }
-                (Ty::Meta(_), _) => {
+                (Ty::Meta { .. }, _) => {
                     let _ = self.unify_sub(&l, &r, assumptions, local_eqs);
                     r
                 }
-                (_, Ty::Meta(_)) => {
+                (_, Ty::Meta { .. }) => {
                     let _ = self.unify_sub(&r, &l, assumptions, local_eqs);
                     l
                 }
@@ -6297,14 +7669,14 @@ impl<'a> TypeEngine<'a> {
                         }
                     }
                     _ => {
-                        if let Ty::Meta(id) = l {
+                        if let Ty::Meta { id, .. } = l {
                             self.numeric_metas.insert(id);
                         }
-                        if let Ty::Meta(id) = r {
+                        if let Ty::Meta { id, .. } = r {
                             self.numeric_metas.insert(id);
                         }
-                        if matches!(l, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
-                            || matches!(r, Ty::Meta(_) | Ty::Skolem(_, _) | Ty::Var(_))
+                        if matches!(l, Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_))
+                            || matches!(r, Ty::Meta { .. } | Ty::Skolem { .. } | Ty::Var(_))
                         {
                             if let Err(err) = self.unify_sub(&l, &r, assumptions, local_eqs)
                                 && self.unify_sub(&r, &l, assumptions, local_eqs).is_err()
@@ -6393,6 +7765,13 @@ impl<'a> TypeEngine<'a> {
         local_eqs: &mut BTreeMap<usize, Ty>,
     ) -> bool {
         let exp = subst_skolem(&self.resolve(expected), local_eqs);
+        // A variable receives a `forall` type as it is; another pattern matches an
+        // instance of it (Emet ADR 0076).
+        let exp = if matches!(pat, Pattern::Var(_) | Pattern::Wildcard | Pattern::Lazy(_)) {
+            exp
+        } else {
+            self.instantiate_forall(&exp)
+        };
         match pat {
             Pattern::Wildcard => {
                 self.add_value_type_assumptions(None, &exp, assumptions);
@@ -6668,7 +8047,7 @@ impl<'a> TypeEngine<'a> {
         // Instantiate constructor quantified variables with fresh skolem-like pattern vars
         let mut map = BTreeMap::new();
         for q in &cdef.quantified_vars {
-            let sk = self.fresh_skolem(q);
+            let sk = self.fresh_skolem_at(q, self.level, SkolemOrigin::Gadt);
             map.insert(q.clone(), sk);
         }
         let ctor_ret = subst_ty(&cdef.ret_type, &map);
@@ -6724,15 +8103,15 @@ impl<'a> TypeEngine<'a> {
         }
 
         match (&cr, &st) {
-            (Ty::Skolem(id, _), other) => {
+            (Ty::Skolem { id, .. }, other) => {
                 local_eqs.insert(*id, other.clone());
                 true
             }
-            (other, Ty::Skolem(id, _)) => {
+            (other, Ty::Skolem { id, .. }) => {
                 local_eqs.insert(*id, other.clone());
                 true
             }
-            (Ty::Meta(id), other) | (other, Ty::Meta(id)) => {
+            (Ty::Meta { id, .. }, other) | (other, Ty::Meta { id, .. }) => {
                 if self.occurs(*id, other) {
                     false
                 } else {
@@ -6787,7 +8166,7 @@ impl<'a> TypeEngine<'a> {
         // Default ambiguous numeric metas via module `default (...)` (default `Rat`).
         let num_ids: Vec<usize> = self.numeric_metas.iter().copied().collect();
         for id in num_ids {
-            if matches!(self.resolve(&Ty::Meta(id)), Ty::Meta(_))
+            if matches!(self.resolve(&Ty::Meta { id, level: 0 }), Ty::Meta { .. })
                 && let Some(def) = self
                     .env
                     .default_types
@@ -6817,7 +8196,7 @@ impl<'a> TypeEngine<'a> {
                 args: resolved_args,
             };
             // Skip if any arg is still an unresolved meta (could be unconstrained phantom)
-            if c.args.iter().any(|a| matches!(a, Ty::Meta(_))) {
+            if c.args.iter().any(|a| matches!(a, Ty::Meta { .. })) {
                 continue;
             }
             if self.env.resolved_class_sites.is_some()
@@ -6937,6 +8316,8 @@ enum TypeErrKind {
     Mismatch(Box<(Ty, Ty)>),
     IndexMismatch(Box<(Ty, Ty)>),
     EffectMismatch(Box<(EffRow, EffRow)>),
+    /// The skolem of `forall` named here would leave its scope (Emet ADR 0076).
+    Escape(String),
 }
 
 impl TypeErrKind {
@@ -7099,7 +8480,7 @@ fn is_index_ty(ty: &Ty) -> bool {
 
 fn has_meta(ty: &Ty) -> bool {
     match ty {
-        Ty::Meta(_) => true,
+        Ty::Meta { .. } => true,
         Ty::Arith(_, l, r) | Ty::App(l, r) => has_meta(l) || has_meta(r),
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) => has_meta(a),
         _ => false,
@@ -7109,7 +8490,7 @@ fn has_meta(ty: &Ty) -> bool {
 fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
     match lhs {
         Ty::Arith(TypeArithOp::Sub, l, r) => match (&**l, &**r) {
-            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Add,
@@ -7120,7 +8501,7 @@ fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
             _ => None,
         },
         Ty::Arith(TypeArithOp::Add, l, r) => match (&**l, &**r) {
-            (Ty::Meta(id), offset) if !has_meta(offset) => Some((
+            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Sub,
@@ -7128,7 +8509,7 @@ fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
                     Box::new(offset.clone()),
                 ),
             )),
-            (offset, Ty::Meta(id)) if !has_meta(offset) => Some((
+            (offset, Ty::Meta { id, .. }) if !has_meta(offset) => Some((
                 *id,
                 Ty::Arith(
                     TypeArithOp::Sub,
@@ -7203,7 +8584,7 @@ fn replace_metas_with_vars_and_rows(
     row_map: &BTreeMap<usize, RowTail>,
 ) -> Ty {
     match ty {
-        Ty::Meta(id) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Meta { id, .. } => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Ty::List(a) => Ty::List(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
         Ty::Maybe(a) => Ty::Maybe(Box::new(replace_metas_with_vars_and_rows(a, map, row_map))),
         Ty::Tuple(xs) => Ty::Tuple(
@@ -7226,7 +8607,7 @@ fn replace_metas_with_vars_and_rows(
                     .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
                     .collect(),
                 tail: match &effect.tail {
-                    RowTail::Meta(id) => row_map
+                    RowTail::Meta { id, .. } => row_map
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| effect.tail.clone()),
@@ -7243,7 +8624,7 @@ fn replace_metas_with_vars_and_rows(
                     .map(|e| replace_metas_with_vars_and_rows(e, map, row_map))
                     .collect(),
                 tail: match &eff.tail {
-                    RowTail::Meta(id) => {
+                    RowTail::Meta { id, .. } => {
                         row_map.get(id).cloned().unwrap_or_else(|| eff.tail.clone())
                     }
                     other => other.clone(),
@@ -7399,7 +8780,7 @@ fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
             Some(TypeExpr::Tuple(items))
         }
         Ty::Con(n) => Some(TypeExpr::Con(n.clone())),
-        Ty::Var(v) | Ty::Skolem(_, v) => Some(TypeExpr::Var(v.clone())),
+        Ty::Var(v) | Ty::Skolem { name: v, .. } => Some(TypeExpr::Var(v.clone())),
         Ty::App(f, a) => Some(TypeExpr::App(
             Box::new(Spanned::new(ty_to_type_expr(f)?, sp)),
             Box::new(Spanned::new(ty_to_type_expr(a)?, sp)),
@@ -7878,14 +9259,43 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
                                 pub_sigs.insert(name.clone(), sc.clone());
                             }
                         }
+                        let mut pub_kinds = BTreeMap::new();
+                        for d in &dep_mod.decls {
+                            match &d.node {
+                                Decl::Data { vis, name, .. } if *vis != VisibilitySpec::Private => {
+                                    if let Some(info) = dep_env.get_type(name) {
+                                        pub_kinds.insert(name.clone(), info.kind.clone());
+                                    }
+                                }
+                                Decl::TypeAlias { vis, name, .. }
+                                    if *vis != VisibilitySpec::Private =>
+                                {
+                                    if let Some(syn) = dep_env.type_synonyms.get(name) {
+                                        pub_kinds.insert(name.clone(), syn.kind.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         env.qualified_sigs
                             .entry(last_seg.clone())
                             .or_default()
                             .extend(pub_sigs.clone());
+                        env.qualified_type_kinds
+                            .entry(last_seg.clone())
+                            .or_default()
+                            .extend(pub_kinds.clone());
                         let mut chars = last_seg.chars();
                         if let Some(first) = chars.next() {
                             let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
-                            env.qualified_sigs.entry(cap).or_default().extend(pub_sigs);
+                            env.qualified_sigs
+                                .entry(cap.clone())
+                                .or_default()
+                                .extend(pub_sigs);
+                            env.qualified_type_kinds
+                                .entry(cap)
+                                .or_default()
+                                .extend(pub_kinds);
                         }
                     }
                 }
@@ -8005,6 +9415,434 @@ fn check_module_with_env_repl_and_allowed(
     )
 }
 
+/// The `class` declarations of `module`, each after the local classes that it names as
+/// superclasses (Emet ADR 0076); declarations of the same name keep their order.
+fn class_decls_in_dependency_order(module: &Module) -> Vec<&Spanned<Decl>> {
+    let classes: Vec<&Spanned<Decl>> = module
+        .decls
+        .iter()
+        .filter(|d| matches!(d.node, Decl::Class { .. }))
+        .collect();
+    let mut names = Vec::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for d in &classes {
+        if let Decl::Class { name, supers, .. } = &d.node
+            && !edges.contains_key(name)
+        {
+            names.push(name.clone());
+            edges.insert(
+                name.clone(),
+                supers.iter().map(|s| s.node.class_name.clone()).collect(),
+            );
+        }
+    }
+    for refs in edges.values_mut() {
+        refs.retain(|r| names.contains(r));
+    }
+    let order: Vec<String> = strongly_connected(&names, &edges)
+        .into_iter()
+        .flatten()
+        .collect();
+    let rank = |d: &Spanned<Decl>| match &d.node {
+        Decl::Class { name, .. } => order.iter().position(|n| n == name).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let mut sorted = classes;
+    sorted.sort_by_key(|d| rank(d));
+    sorted
+}
+
+/// The parameters of a declaration with their kinds, and the kind of a synonym's body.
+type DeclKinds = (Vec<(String, Kind)>, Option<Kind>);
+
+/// A local `data` or `type` declaration (Emet ADR 0076).
+enum LocalTypeDecl<'m> {
+    Data {
+        params: &'m [TypeParam],
+        ctors: &'m [Spanned<DataCtor>],
+    },
+    Synonym {
+        params: &'m [TypeParam],
+        body: &'m Spanned<TypeExpr>,
+        span: ByteRange,
+    },
+}
+
+impl LocalTypeDecl<'_> {
+    fn params(&self) -> &[TypeParam] {
+        match self {
+            Self::Data { params, .. } | Self::Synonym { params, .. } => params,
+        }
+    }
+
+    /// The type expressions of the declaration: the fields of its constructors, or the
+    /// body of the synonym.
+    fn type_exprs(&self) -> Vec<&Spanned<TypeExpr>> {
+        match self {
+            Self::Data { ctors, .. } => ctors
+                .iter()
+                .flat_map(|c| match &c.node.kind {
+                    CtorKind::Positional(tys) => tys.iter().collect::<Vec<_>>(),
+                    CtorKind::Record(fields) => fields.iter().map(|f| &f.node.ty).collect(),
+                    CtorKind::Gadt(ty) => vec![ty],
+                })
+                .collect(),
+            Self::Synonym { body, .. } => vec![body],
+        }
+    }
+}
+
+/// The names of the type constructors that `ty` mentions.
+fn collect_type_con_names(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+    let row = |r: &EffectRowExpr, out: &mut BTreeSet<String>| {
+        for e in &r.effects {
+            collect_type_con_names(&e.node, out);
+        }
+    };
+    match ty {
+        TypeExpr::Con(n) => {
+            out.insert(n.clone());
+        }
+        TypeExpr::App(f, a) => {
+            collect_type_con_names(&f.node, out);
+            collect_type_con_names(&a.node, out);
+        }
+        TypeExpr::Tuple(xs) => {
+            for x in xs {
+                collect_type_con_names(&x.node, out);
+            }
+        }
+        TypeExpr::Fun { param, effect, ret }
+        | TypeExpr::DepFun {
+            param, effect, ret, ..
+        } => {
+            collect_type_con_names(&param.node, out);
+            if let Some(r) = effect {
+                row(r, out);
+            }
+            collect_type_con_names(&ret.node, out);
+        }
+        TypeExpr::EffectAnnotated { effect, ty } => {
+            row(effect, out);
+            collect_type_con_names(&ty.node, out);
+        }
+        TypeExpr::Constrained { constraints, ty } => {
+            for c in constraints {
+                for a in &c.node.args {
+                    collect_type_con_names(&a.node, out);
+                }
+            }
+            collect_type_con_names(&ty.node, out);
+        }
+        TypeExpr::Refined { base: t, .. } | TypeExpr::Lazy(t) | TypeExpr::Forall { ty: t, .. } => {
+            collect_type_con_names(&t.node, out);
+        }
+        TypeExpr::Arith { lhs, rhs, .. } => {
+            collect_type_con_names(&lhs.node, out);
+            collect_type_con_names(&rhs.node, out);
+        }
+        TypeExpr::Unit
+        | TypeExpr::QualifiedCon(_)
+        | TypeExpr::Var(_)
+        | TypeExpr::IntLit(_)
+        | TypeExpr::Lit(_) => {}
+    }
+}
+
+/// The strongly connected components of the graph `edges` over `nodes`, each component
+/// after the components it depends on (Tarjan's algorithm).
+fn strongly_connected(
+    nodes: &[String],
+    edges: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<Vec<String>> {
+    struct Tarjan<'g> {
+        edges: &'g BTreeMap<String, BTreeSet<String>>,
+        index: BTreeMap<String, usize>,
+        low: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        out: Vec<Vec<String>>,
+    }
+    impl Tarjan<'_> {
+        fn visit(&mut self, v: &str) {
+            let i = self.index.len();
+            self.index.insert(v.to_owned(), i);
+            self.low.insert(v.to_owned(), i);
+            self.stack.push(v.to_owned());
+            self.on_stack.insert(v.to_owned());
+            let succs: Vec<String> = self
+                .edges
+                .get(v)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            for w in succs {
+                if !self.index.contains_key(&w) {
+                    self.visit(&w);
+                    let lw = self.low[&w];
+                    let lv = self.low.get_mut(v).expect("visited");
+                    *lv = (*lv).min(lw);
+                } else if self.on_stack.contains(&w) {
+                    let iw = self.index[&w];
+                    let lv = self.low.get_mut(v).expect("visited");
+                    *lv = (*lv).min(iw);
+                }
+            }
+            if self.low[v] == self.index[v] {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack.remove(&w);
+                    let done = w == v;
+                    comp.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                comp.reverse();
+                self.out.push(comp);
+            }
+        }
+    }
+    let mut t = Tarjan {
+        edges,
+        index: BTreeMap::new(),
+        low: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        out: Vec::new(),
+    };
+    for n in nodes {
+        if !t.index.contains_key(n) {
+            t.visit(n);
+        }
+    }
+    t.out
+}
+
+/// Registers the local `data` and `type` declarations of `module` (Emet ADR 0076). A
+/// synonym that refers to itself through synonyms is `E02120` and stays opaque; the other
+/// synonyms are lowered after the synonyms they use. The kinds of the declarations are
+/// inferred for each strongly connected component of their dependencies, and the kind
+/// variables that a component leaves open become `*`. The kind errors of the declarations
+/// are reported later, when their constructors and uses are checked.
+fn register_type_decls(
+    file: &str,
+    source: &str,
+    module: &Module,
+    env: &mut TypeEnv,
+    kc: &mut KindChecker,
+    bag: &mut DiagnosticBag,
+) {
+    let mut decls: Vec<(String, LocalTypeDecl<'_>)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::Data {
+                name,
+                params,
+                ctors,
+                ..
+            } if seen.insert(name.clone()) => {
+                decls.push((name.clone(), LocalTypeDecl::Data { params, ctors }))
+            }
+            Decl::TypeAlias {
+                name, params, ty, ..
+            } if seen.insert(name.clone()) => decls.push((
+                name.clone(),
+                LocalTypeDecl::Synonym {
+                    params,
+                    body: ty,
+                    span: decl.span,
+                },
+            )),
+            _ => {}
+        }
+    }
+    let by_name: BTreeMap<&str, &LocalTypeDecl<'_>> =
+        decls.iter().map(|(n, d)| (n.as_str(), d)).collect();
+    let names: Vec<String> = decls.iter().map(|(n, _)| n.clone()).collect();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, d) in &decls {
+        let mut refs = BTreeSet::new();
+        for te in d.type_exprs() {
+            collect_type_con_names(&te.node, &mut refs);
+        }
+        refs.retain(|r| by_name.contains_key(r.as_str()));
+        edges.insert(name.clone(), refs);
+    }
+
+    // Synonyms: placeholders, the cycles through synonyms only, and the bodies.
+    let syn_names: Vec<String> = decls
+        .iter()
+        .filter(|(_, d)| matches!(d, LocalTypeDecl::Synonym { .. }))
+        .map(|(n, _)| n.clone())
+        .collect();
+    for (name, d) in &decls {
+        if let LocalTypeDecl::Synonym { params, .. } = d {
+            let params: Vec<(String, Kind)> = params
+                .iter()
+                .map(|p| (p.name.clone(), Kind::Star))
+                .collect();
+            let kind = build_arrow_kind(&params);
+            env.type_synonyms.insert(
+                name.clone(),
+                SynonymInfo {
+                    params,
+                    body: Ty::Con(name.clone()),
+                    kind,
+                },
+            );
+        }
+    }
+    let syn_edges: BTreeMap<String, BTreeSet<String>> = syn_names
+        .iter()
+        .map(|n| {
+            let refs = edges[n]
+                .iter()
+                .filter(|r| syn_names.contains(r))
+                .cloned()
+                .collect();
+            (n.clone(), refs)
+        })
+        .collect();
+    for scc in strongly_connected(&syn_names, &syn_edges) {
+        let cyclic = scc.len() > 1 || syn_edges[&scc[0]].contains(&scc[0]);
+        for n in &scc {
+            let Some(LocalTypeDecl::Synonym { body, span, .. }) = by_name.get(n.as_str()) else {
+                continue;
+            };
+            if cyclic {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02120"),
+                    span_for(file, source, *span),
+                    format!("type synonym `{n}` refers to itself"),
+                ));
+            } else {
+                let lowered = lower_type_expr(&body.node, env);
+                if let Some(syn) = env.type_synonyms.get_mut(n) {
+                    syn.body = lowered;
+                }
+            }
+        }
+    }
+
+    // Kinds, by strongly connected component of all the declarations.
+    let mut scratch = DiagnosticBag::new();
+    for scc in strongly_connected(&names, &edges) {
+        let mut results: BTreeMap<String, DeclKinds> = BTreeMap::new();
+        for n in &scc {
+            let d = by_name[n.as_str()];
+            let params: Vec<(String, Kind)> = d
+                .params()
+                .iter()
+                .map(|p| {
+                    let k = match &p.kind {
+                        Some(ke) => kc.lower_kind_expr(&ke.node),
+                        None => kc.fresh(),
+                    };
+                    (p.name.clone(), k)
+                })
+                .collect();
+            match d {
+                LocalTypeDecl::Data { .. } => {
+                    env.types.insert(
+                        n.clone(),
+                        DataInfo {
+                            kind: build_arrow_kind(&params),
+                            params: params.clone(),
+                            nonneg_indices: BTreeSet::new(),
+                        },
+                    );
+                    results.insert(n.clone(), (params, None));
+                }
+                LocalTypeDecl::Synonym { .. } => {
+                    let res = kc.fresh();
+                    let kind = params.iter().rev().fold(res.clone(), |acc, (_, k)| {
+                        Kind::Arrow(Box::new(k.clone()), Box::new(acc))
+                    });
+                    if let Some(syn) = env.type_synonyms.get_mut(n) {
+                        syn.params.clone_from(&params);
+                        syn.kind = kind;
+                    }
+                    results.insert(n.clone(), (params, Some(res)));
+                }
+            }
+        }
+        for n in &scc {
+            let (params, res) = &results[n];
+            let param_map: BTreeMap<String, Kind> = params.iter().cloned().collect();
+            match by_name[n.as_str()] {
+                LocalTypeDecl::Data { ctors, .. } => {
+                    for c in *ctors {
+                        let (mut vk, tys): (BTreeMap<String, Kind>, Vec<&Spanned<TypeExpr>>) =
+                            match &c.node.kind {
+                                CtorKind::Positional(tys) => {
+                                    (param_map.clone(), tys.iter().collect())
+                                }
+                                CtorKind::Record(fields) => (
+                                    param_map.clone(),
+                                    fields.iter().map(|f| &f.node.ty).collect(),
+                                ),
+                                CtorKind::Gadt(ty) => (BTreeMap::new(), vec![ty]),
+                            };
+                        for t in tys {
+                            if let Some(k) = kc.infer_type_expr_kind(
+                                file,
+                                source,
+                                &t.node,
+                                t.span,
+                                env,
+                                &mut vk,
+                                &mut scratch,
+                            ) {
+                                let _ = kc.unify(&k, &Kind::Star);
+                            }
+                        }
+                    }
+                }
+                LocalTypeDecl::Synonym { body, .. } => {
+                    let mut vk = param_map;
+                    if let Some(k) = kc.infer_type_expr_kind(
+                        file,
+                        source,
+                        &body.node,
+                        body.span,
+                        env,
+                        &mut vk,
+                        &mut scratch,
+                    ) && let Some(r) = res
+                    {
+                        let _ = kc.unify(&k, r);
+                    }
+                }
+            }
+        }
+        for n in &scc {
+            let (params, res) = &results[n];
+            let params: Vec<(String, Kind)> = params
+                .iter()
+                .map(|(p, k)| (p.clone(), kc.default_star(k)))
+                .collect();
+            match res {
+                None => {
+                    if let Some(info) = env.types.get_mut(n) {
+                        info.kind = build_arrow_kind(&params);
+                        info.params = params;
+                    }
+                }
+                Some(r) => {
+                    let kind = params.iter().rev().fold(kc.default_star(r), |acc, (_, k)| {
+                        Kind::Arrow(Box::new(k.clone()), Box::new(acc))
+                    });
+                    if let Some(syn) = env.type_synonyms.get_mut(n) {
+                        syn.params = params;
+                        syn.kind = kind;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_module_with_env_repl_allowed_and_profile(
     file: &str,
@@ -8048,57 +9886,22 @@ fn check_module_with_env_repl_allowed_and_profile(
         pt.record(&mut p.std_imports_us);
     }
 
-    // Pre-register `data` and `type` names + kinds so recursive/mutually recursive types resolve cleanly
+    // Pre-register `data` and `type` names, lower the synonyms, and infer the kinds of
+    // both by strongly connected component (Emet ADR 0076)
     let mut seen_local_types = BTreeSet::new();
     for decl in &module.decls {
-        match &decl.node {
-            Decl::TypeAlias {
-                name, params, ty, ..
-            } => {
-                if !seen_local_types.insert(name.clone()) {
-                    bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02104"),
-                        span_for(file, source, decl.span),
-                        format!("duplicate type definition `{name}`"),
-                    ));
-                }
-                let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let resolved = lower_type_expr(&ty.node, env);
-                env.type_aliases.insert(name.clone(), (pnames, resolved));
-                defined_types_here.insert(name.clone());
+        if let Decl::TypeAlias { name, .. } | Decl::Data { name, .. } = &decl.node {
+            if !seen_local_types.insert(name.clone()) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02104"),
+                    span_for(file, source, decl.span),
+                    format!("duplicate type definition `{name}`"),
+                ));
             }
-            Decl::Data { name, params, .. } => {
-                if !seen_local_types.insert(name.clone()) {
-                    bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02104"),
-                        span_for(file, source, decl.span),
-                        format!("duplicate type definition `{name}`"),
-                    ));
-                }
-                let param_kinds: Vec<(String, Kind)> = params
-                    .iter()
-                    .map(|p| {
-                        let k = match &p.kind {
-                            Some(ke) => kc.lower_kind_expr(&ke.node),
-                            None => kc.fresh(),
-                        };
-                        (p.name.clone(), k)
-                    })
-                    .collect();
-                let full_kind = build_arrow_kind(&param_kinds);
-                env.types.insert(
-                    name.clone(),
-                    DataInfo {
-                        kind: full_kind,
-                        params: param_kinds,
-                        nonneg_indices: BTreeSet::new(),
-                    },
-                );
-                defined_types_here.insert(name.clone());
-            }
-            _ => {}
+            defined_types_here.insert(name.clone());
         }
     }
+    register_type_decls(file, source, module, env, &mut kc, bag);
 
     // 1. Kind-check `data` constructors & infer parameter kinds, and register constructors
     for decl in &module.decls {
@@ -8361,9 +10164,10 @@ fn check_module_with_env_repl_allowed_and_profile(
         }
     }
 
-    // 2b. Collect `class` declarations
+    // 2b. Collect `class` declarations, each after its local superclasses, so that the
+    // kinds do not depend on the order of the declarations (Emet ADR 0076)
     let mut seen_local_classes = BTreeSet::new();
-    for decl in &module.decls {
+    for decl in class_decls_in_dependency_order(module) {
         if let Decl::Class {
             supers,
             name,
@@ -8398,15 +10202,8 @@ fn check_module_with_env_repl_allowed_and_profile(
             let mut method_constraints = BTreeMap::new();
             for m in methods {
                 let mut m_vk = class_vk.clone();
-                if let Some(mk) = kc.infer_type_expr_kind(
-                    file,
-                    source,
-                    &m.node.ty.node,
-                    m.node.ty.span,
-                    env,
-                    &mut m_vk,
-                    bag,
-                ) && let Err((a, b)) = kc.unify(&mk, &Kind::Star)
+                if let Err((a, b)) =
+                    kc.check_signature_kind(file, source, &m.node.ty, env, &mut m_vk, bag)
                 {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02110"),
@@ -8428,12 +10225,9 @@ fn check_module_with_env_repl_allowed_and_profile(
                 method_constraints.insert(m.node.name.clone(), mscheme.constraints);
             }
 
-            let resolved_params: Vec<(String, Kind)> = param_kinds
-                .iter()
-                .map(|(n, k)| (n.clone(), kc.default_star(k)))
-                .collect();
+            // The superclass constraints take part in the kinds of the parameters.
             let mut sup_constraints = Vec::new();
-            let mut sup_vk = resolved_params.iter().cloned().collect();
+            let mut sup_vk: BTreeMap<String, Kind> = param_kinds.iter().cloned().collect();
             for s in supers {
                 kc.check_constraint_kind(file, source, s, env, &mut sup_vk, bag);
                 sup_constraints.push(ClassConstraint {
@@ -8446,6 +10240,10 @@ fn check_module_with_env_repl_allowed_and_profile(
                         .collect(),
                 });
             }
+            let resolved_params: Vec<(String, Kind)> = param_kinds
+                .iter()
+                .map(|(n, k)| (n.clone(), kc.default_star(k)))
+                .collect();
 
             let default_names: BTreeSet<String> =
                 defaults.iter().map(|d| d.node.name.clone()).collect();
@@ -8582,6 +10380,22 @@ fn check_module_with_env_repl_allowed_and_profile(
 
             let lowered_args: Vec<Ty> =
                 args.iter().map(|a| lower_type_expr(&a.node, env)).collect();
+            // The head of an instance is matched generatively, so a type operator that
+            // is not a constructor cannot be one (Emet ADR 0076).
+            if let Some((arg, _)) = args
+                .iter()
+                .zip(&lowered_args)
+                .find(|(_, t)| ty_has_type_operator(t))
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02118"),
+                    span_for(file, source, arg.span),
+                    format!(
+                        "the head of `instance {class_name}` has a type synonym without all its arguments"
+                    ),
+                ));
+                continue;
+            }
             let lowered_constraints: Vec<ClassConstraint> = constraints
                 .iter()
                 .map(|c| ClassConstraint {
@@ -8713,21 +10527,7 @@ fn check_module_with_env_repl_allowed_and_profile(
     for decl in &module.decls {
         if let Decl::TypeSig { name, ty, .. } = &decl.node {
             let mut sig_vk = BTreeMap::new();
-            let mut inner_ty = &ty.node;
-            while let TypeExpr::Constrained {
-                constraints,
-                ty: next,
-            } = inner_ty
-            {
-                for c in constraints {
-                    kc.check_constraint_kind(file, source, c, env, &mut sig_vk, bag);
-                }
-                inner_ty = &next.node;
-            }
-            if let Some(sk) =
-                kc.infer_type_expr_kind(file, source, inner_ty, ty.span, env, &mut sig_vk, bag)
-                && let Err((a, b)) = kc.unify(&sk, &Kind::Star)
-            {
+            if let Err((a, b)) = kc.check_signature_kind(file, source, ty, env, &mut sig_vk, bag) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02110"),
                     span_for(file, source, ty.span),
@@ -9004,6 +10804,13 @@ fn check_module_with_env_repl_allowed_and_profile(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The solutions of the inference variables of each checked function group, for the
+    /// unit test of Emet ADR 0076 I2.
+    static META_SOLUTIONS: std::cell::RefCell<Vec<Ty>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct FunGroupCheckOutput {
     resolved_class_sites: ResolvedClassSites,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
@@ -9072,9 +10879,7 @@ fn check_fun_group_with_ambient_and_allowed(
                 match &item.node {
                     WhereItem::Sig { name, ty, .. } => {
                         let mut vk = BTreeMap::new();
-                        let _ = kc.infer_type_expr_kind(
-                            file, source, &ty.node, ty.span, env, &mut vk, engine.bag,
-                        );
+                        let _ = kc.check_signature_kind(file, source, ty, env, &mut vk, engine.bag);
                         let sc = lower_scheme(&ty.node, env);
                         where_sigs.insert(name.clone(), sc.clone());
                         where_sig_exprs.insert(name.clone(), ty.node.clone());
@@ -9176,6 +10981,15 @@ fn check_fun_group_with_ambient_and_allowed(
                 Some(t) => bind_dep_effect_labels(t, &weq.params, &w_ambient, &mut local_scope),
                 None => w_ambient,
             };
+            // A binding without parameters whose signature has `forall` is generalized
+            // explicitly, so evaluating it must be pure (Emet ADR 0076).
+            let explicit_poly = weq.params.is_empty()
+                && where_sig_exprs.get(wname).is_some_and(type_expr_has_forall);
+            let w_ambient = if explicit_poly {
+                engine.fresh_row_meta()
+            } else {
+                w_ambient
+            };
             let mut refs = BTreeSet::new();
             let body_ty = engine.check_eq_body(
                 &weq.body,
@@ -9188,6 +11002,9 @@ fn check_fun_group_with_ambient_and_allowed(
                 &w_ambient,
             );
             where_refs_in_where.extend(refs);
+            if explicit_poly {
+                engine.require_pure_evaluation(&w_ambient, *span);
+            }
             if let Some(bt) = body_ty
                 && expected_rigid.is_none()
             {
@@ -9350,6 +11167,7 @@ fn check_fun_group_with_ambient_and_allowed(
     }
 
     // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
+    engine.resolve_pending_applications();
     engine.resolve_pending_indices();
     engine.resolve_class_constraints(&assumed_classes);
 
@@ -9419,6 +11237,12 @@ fn check_fun_group_with_ambient_and_allowed(
             ));
         }
     }
+
+    #[cfg(test)]
+    META_SOLUTIONS.with(|m| {
+        m.borrow_mut()
+            .extend(engine.metas.iter().flatten().map(|t| engine.resolve(t)));
+    });
 
     let resolved_ret_str = last_body_ty.map(|t| engine.resolve(&t).to_string());
     FunGroupCheckOutput {
@@ -10142,5 +11966,39 @@ mod tests {
             effect_label_base(&file_path, &dep_labels),
             Some(&Ty::Con("File".to_owned()))
         );
+    }
+
+    /// The programs of the rows I1 to I7 of the table of Emet ADR 0076.
+    const ADR0076_ROWS: &[&str] = &[
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\nmain :: (Int, Bool)\nmain = pair id\n",
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\ninc :: Int -> Int\ninc x = x + 1\n\nmain :: (Int, Bool)\nmain = pair inc\n",
+        "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\nmain :: (Int, Bool)\nmain = pair myId\n  where {\n    myId x = x\n  }\n",
+        "effPoly :: (forall e. (Int -> <|e> Int) -> <|e> Int) -> Int\neffPoly g = 0\n\nfixed :: (Int -> <Console> Int) -> <Console> Int\nfixed h = h 1\n\nmain :: Int\nmain = effPoly fixed\n",
+        "f :: Int -> (forall a. a -> a)\nf n = \\x -> x\n\ng :: (forall a. Int -> a -> a) -> Int\ng h = 0\n\nmain :: Int\nmain = g f\n",
+        "data Ref s = Ref Int\n\nrun :: (forall s. Ref s -> a) -> a\nrun k = k (Ref 0)\n\nleak :: Ref s -> Ref s\nleak r = r\n\nmain :: Ref Int\nmain = run leak\n",
+        "useEff :: (forall e. (Int -> <|e> Int) -> r) -> r\nuseEff k = k (\\x -> x)\n\nretFn :: (Int -> <|e> Int) -> (Int -> <|e> Int)\nretFn g = g\n\nmain :: Int -> Int\nmain = useEff retFn\n",
+        "type Pair a = (a, a)\n\nsame :: Pair Int -> (Int, Int)\nsame x = x\n",
+        "type Pair a = (a, a)\n\ndiff :: Pair Int -> (Int, Bool)\ndiff x = x\n",
+        "mk :: (forall a. a -> f a) -> f Int\nmk g = g 1\n\ndup :: b -> (b, b)\ndup x = (x, x)\n\nmain :: (Int, Int)\nmain = mk dup\n",
+        "mk2 :: Functor f => (forall a. a -> f a) -> f Int\nmk2 g = g 1\n\nmain :: Maybe Int\nmain = mk2 Just\n",
+    ];
+
+    #[test]
+    fn adr0076_i2_metas_stay_monomorphic() {
+        let mut solved = 0;
+        for src in ADR0076_ROWS {
+            let mut bag = DiagnosticBag::new();
+            let Some(module) = parse_module("adr0076.emet", src, &mut bag) else {
+                panic!("{src} parses: {:?}", bag.resolve());
+            };
+            META_SOLUTIONS.with(|m| m.borrow_mut().clear());
+            let _ = check_module_with_artifacts("adr0076.emet", src, &module, &mut bag);
+            let solutions = META_SOLUTIONS.with(|m| m.borrow().clone());
+            solved += solutions.len();
+            for ty in solutions {
+                assert!(!ty_has_forall(&ty), "{src}: a solution has `forall`: {ty}");
+            }
+        }
+        assert!(solved > 0, "inference variables are solved");
     }
 }
