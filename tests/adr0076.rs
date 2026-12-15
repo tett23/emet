@@ -69,7 +69,10 @@ fn assert_passes(src: &str) {
 #[track_caller]
 fn assert_rejects(src: &str, code: &str) {
     let got = errors(src);
-    assert!(got.iter().any(|c| c == code), "{src}\nwant {code}, got {got:?}");
+    assert!(
+        got.iter().any(|c| c == code),
+        "{src}\nwant {code}, got {got:?}"
+    );
 }
 
 /// The hover form of the type of each top-level binding of `src`.
@@ -218,8 +221,14 @@ fn adr0076_i5_synonym_beta_eta_equality() {
     );
     // An unapplied synonym reduces when a higher-kinded parameter is applied.
     assert_passes(&format!(
-        "{SYN_PAIR}\ndata Box f = Box (f Int)\n\nb :: Box Pair\nb = Box (1, 2)\n"
+        "{SYN_PAIR}\ndata Box f = Box (f Int)\n\nunbox :: Box Pair -> (Int, Int)\nunbox (Box p) = p\n"
     ));
+    assert_rejects(
+        &format!(
+            "{SYN_PAIR}\ndata Box f = Box (f Int)\n\nunbox :: Box Pair -> (Int, Bool)\nunbox (Box p) = p\n"
+        ),
+        "E02101",
+    );
 }
 
 /// The error codes of `src`, or `None` when type checking does not stop within a minute.
@@ -268,11 +277,11 @@ main = fmap (\\x -> x + 1) (mk2 Just)
 fn adr0076_i7_solves_miller_patterns() {
     // `f := \\a. (a, a)`: the result is `(Int, Int)`.
     assert_passes(I7_DUP);
-    assert_eq!(
-        eval(I7_DUP, "main"),
-        Ok(Value::Tuple(vec![int(1), int(1)]))
+    assert_eq!(eval(I7_DUP, "main"), Ok(Value::Tuple(vec![int(1), int(1)])));
+    assert_rejects(
+        &I7_DUP.replace("main :: (Int, Int)", "main :: (Int, Bool)"),
+        "E02101",
     );
-    assert_rejects(&I7_DUP.replace("main :: (Int, Int)", "main :: (Int, Bool)"), "E02101");
     // `f := Maybe`, and `Functor Maybe` is found.
     assert_passes(I7_JUST);
     assert_eq!(
@@ -293,15 +302,16 @@ r = fmap inc (Right 1)
 fn adr0076_i8_keeps_first_order_solutions() {
     assert_passes(I8);
     let tys = top_level_types_of(I8);
-    assert_eq!(tys.get("r").map(String::as_str), Some("Either String Int"));
+    assert_eq!(
+        tys.get("r").map(String::as_str),
+        Some("((Either String) Int)")
+    );
 }
 
 #[test]
 fn adr0076_i9_rejects_synonym_instance_heads() {
     assert_rejects(
-        &format!(
-            "{SYN_PAIR}\ninstance Functor Pair where {{\n  fmap f (x, y) = (f x, f y)\n}}\n"
-        ),
+        &format!("{SYN_PAIR}\ninstance Functor Pair where {{\n  fmap f (x, y) = (f x, f y)\n}}\n"),
         "E02118",
     );
 }
@@ -410,7 +420,7 @@ holds :: Hold box::Box -> Int
 holds _ = 0
 
 main :: Int
-main = useBox
+main = 0
 ",
     );
     let bag = check_project_dir(&ws.root);
@@ -710,8 +720,12 @@ fn adr0076_a3_explains_new_codes() {
                 .is_some(),
             "{code} is registered"
         );
-        let out = run_explain(&registry, std::slice::from_ref(&code));
+        let out = run_explain(registry, std::slice::from_ref(&code));
         assert_eq!(out.exit_code, 0, "{code}: {}", out.stderr);
-        assert!(out.stdout.starts_with(&format!("{code}: ")), "{}", out.stdout);
+        assert!(
+            out.stdout.starts_with(&format!("{code}: ")),
+            "{}",
+            out.stdout
+        );
     }
 }

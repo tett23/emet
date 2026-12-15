@@ -81,6 +81,7 @@
 %token KwAssume
 %token KwIn
 %token KwLazy
+%token KwForall
 
 %token LParen
 %token RParen
@@ -358,9 +359,20 @@ BadKw <- Sp &DisallowedKw (Never ^e01004_kw) DisallowedKw DeclEnd
 
 # --- types
 
-Type <- EffType / DepFun / FunType / TypeHole
+Type <- ForallType / EffType / DepFun / FunType / TypeHole
 
-Type_N <- EffType_N / DepFun_N / FunType_N / TypeHole
+Type_N <- ForallType_N / EffType_N / DepFun_N / FunType_N / TypeHole
+
+# `forall a (b :: k). T` (Emet ADR 0076). The body extends as far right as possible.
+ForallType <- Sp KwForall ForallBinder+ Sp Dot SpN Type
+
+ForallType_N <- SpN KwForall ForallBinder_N+ SpN Dot SpN Type_N
+
+ForallBinder <- Sp Lower
+              / Sp LParen SpN Lower SpN ColonColon Kind SpN RParen
+
+ForallBinder_N <- SpN Lower
+                / SpN LParen SpN Lower SpN ColonColon Kind SpN RParen
 
 TypeHole <- &(SpN !.)
 
@@ -730,7 +742,7 @@ IdentCont <- [A-Za-z0-9_']
 
 Reserved <- KwPub / KwData / KwType / KwImport / KwWhere / KwCase / KwOf / KwOtherwise
           / KwClass / KwInstance / KwDeriving / KwDefault / KwEffect / KwPerform / KwHandle
-          / KwWith / KwResume / KwAssume / KwIn / KwLazy / DisallowedKw
+          / KwWith / KwResume / KwAssume / KwIn / KwLazy / KwForall / DisallowedKw
 
 Lower <- !Reserved [a-z] IdentCont*
        / '_' IdentCont+
@@ -768,6 +780,7 @@ KwResume <- 'resume' !IdentCont
 KwAssume <- 'assume' !IdentCont
 KwIn <- 'in' !IdentCont
 KwLazy <- 'lazy' !IdentCont
+KwForall <- 'forall' !IdentCont
 
 Num <- [0-9]+ ('.' [0-9]*)? ([eE] [+\-]? [0-9]*)? IdentCont*
 

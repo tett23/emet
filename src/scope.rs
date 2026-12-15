@@ -1749,6 +1749,22 @@ impl ScopeResolver {
             TypeExpr::Var(name) => {
                 self.resolve_type_var(name, span);
             }
+            // The binders of `forall` scope over its body (Emet ADR 0076).
+            TypeExpr::Forall { binders, ty: inner } => {
+                let mut scope = BTreeMap::new();
+                for b in binders {
+                    let id = self.alloc_binder(
+                        b.name.clone(),
+                        BinderKind::TypeParam,
+                        Namespace::Type,
+                        span,
+                    );
+                    scope.insert(b.name.clone(), id);
+                }
+                self.type_var_scopes.push(scope);
+                self.resolve_type_expr(&inner.node, inner.span, TypeContext::Type);
+                self.type_var_scopes.pop();
+            }
             TypeExpr::Unit | TypeExpr::IntLit(_) | TypeExpr::Lit(_) => {}
         }
     }
@@ -2340,6 +2356,14 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
         TypeExpr::Arith { lhs, rhs, .. } => {
             collect_type_expr_vars(&lhs.node, out);
             collect_type_expr_vars(&rhs.node, out);
+        }
+        TypeExpr::Forall { binders, ty } => {
+            let mut inner = BTreeSet::new();
+            collect_type_expr_vars(&ty.node, &mut inner);
+            for b in binders {
+                inner.remove(&b.name);
+            }
+            out.extend(inner);
         }
         TypeExpr::Unit
         | TypeExpr::Con(_)

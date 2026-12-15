@@ -6038,7 +6038,43 @@ fn render_type_expr(ty: &TypeExpr) -> String {
             render_type_expr(&ret.node)
         ),
         TypeExpr::Lazy(inner) => format!("lazy {}", render_type_expr(&inner.node)),
+        // Emet ADR 0076.
+        TypeExpr::Forall { binders, ty } => {
+            let names: Vec<String> = binders
+                .iter()
+                .map(|b| match &b.kind {
+                    Some(k) => format!("({} :: {})", b.name, render_kind_expr(&k.node)),
+                    None => b.name.clone(),
+                })
+                .collect();
+            format!(
+                "(forall {}. {})",
+                names.join(" "),
+                render_type_expr(&ty.node)
+            )
+        }
         _ => "_".to_owned(),
+    }
+}
+
+fn render_kind_expr(k: &crate::syntax::KindExpr) -> String {
+    match k {
+        crate::syntax::KindExpr::Star => "*".to_owned(),
+        crate::syntax::KindExpr::Value(v) => v.clone(),
+        crate::syntax::KindExpr::Arrow(a, b) => match &a.node {
+            crate::syntax::KindExpr::Arrow(..) => {
+                format!(
+                    "({}) -> {}",
+                    render_kind_expr(&a.node),
+                    render_kind_expr(&b.node)
+                )
+            }
+            _ => format!(
+                "{} -> {}",
+                render_kind_expr(&a.node),
+                render_kind_expr(&b.node)
+            ),
+        },
     }
 }
 

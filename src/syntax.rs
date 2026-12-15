@@ -404,6 +404,11 @@ pub enum TypeExpr {
     Lazy(Box<Spanned<TypeExpr>>),
     /// Non-integer literal argument of an effect row element (ADR 0064).
     Lit(TypeLit),
+    /// `forall a (b :: k). T`, with at least one binder (Emet ADR 0076).
+    Forall {
+        binders: Vec<TypeParam>,
+        ty: Box<Spanned<TypeExpr>>,
+    },
 }
 
 /// Literal argument of an effect row element other than an integer (ADR 0064).
@@ -724,6 +729,7 @@ pub(crate) const CORE_KEYWORDS: &[&str] = &[
     "assume",
     "in",
     "lazy",
+    "forall",
 ];
 
 pub(crate) const DISALLOWED_KEYWORDS: &[&str] =

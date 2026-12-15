@@ -217,6 +217,8 @@ enum FmtTokKind {
     Comma,
     Semi,
     Dot,
+    /// The `.` that ends the binders of `forall` (Emet ADR 0076).
+    ForallDot,
     At,
     Other(String),
     Comment(String),
@@ -285,6 +287,7 @@ fn from_lossless_tokens(tokens: Vec<LosslessToken>) -> Vec<FmtTok> {
 
 fn format_token_stream_with_sorted(mut raw_tokens: Vec<FmtTok>) -> (String, Vec<FmtTok>) {
     classify_colon_colon(&mut raw_tokens);
+    classify_forall_dots(&mut raw_tokens);
     let sorted = sort_effect_rows(raw_tokens);
     let structured = insert_structural_newlines(&sorted);
     (layout_and_render(structured), sorted)
@@ -379,6 +382,28 @@ fn is_dep_fun_colon_at(tokens: &[FmtTok], lparen_idx: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+/// Marks the `.` that ends the binders of each `forall` (Emet ADR 0076), the first `.`
+/// after the keyword, and the `::` of the kind annotations of the binders.
+fn classify_forall_dots(tokens: &mut [FmtTok]) {
+    let mut in_binders = false;
+    for tok in tokens.iter_mut() {
+        match &tok.kind {
+            FmtTokKind::Word(w) if w == "forall" => in_binders = true,
+            FmtTokKind::Dot if in_binders => {
+                tok.kind = FmtTokKind::ForallDot;
+                in_binders = false;
+            }
+            FmtTokKind::Op(o) if in_binders && o == "::" => {
+                tok.kind = FmtTokKind::TypeColonColon;
+            }
+            FmtTokKind::QualColonColon if in_binders => {
+                tok.kind = FmtTokKind::TypeColonColon;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn classify_colon_colon(tokens: &mut [FmtTok]) {
@@ -1085,7 +1110,7 @@ fn render_line_tokens_with_angle(tokens: &[FmtTokKind], initial_angle_depth: usi
             FmtTokKind::RBrace => out.push('}'),
             FmtTokKind::Comma => out.push(','),
             FmtTokKind::Semi => out.push(';'),
-            FmtTokKind::Dot => out.push('.'),
+            FmtTokKind::Dot | FmtTokKind::ForallDot => out.push('.'),
             FmtTokKind::At => out.push('@'),
             FmtTokKind::Comment(c) => out.push_str(c),
             FmtTokKind::Newline => {}
@@ -1134,6 +1159,15 @@ fn needs_space(
     };
 
     if matches!(cur, FmtTokKind::Comment(_)) {
+        return true;
+    }
+
+    // `forall a. T`: no space before the `.` that ends the binders, one after it
+    // (Emet ADR 0076).
+    if matches!(cur, FmtTokKind::ForallDot) {
+        return false;
+    }
+    if matches!(prev, FmtTokKind::ForallDot) {
         return true;
     }
 
@@ -1257,6 +1291,7 @@ fn extract_normalized_non_trivia_tokens(sorted: &[FmtTok]) -> Vec<FmtTokKind> {
             FmtTokKind::QualColonColon | FmtTokKind::TypeColonColon => {
                 vec![FmtTokKind::Op("::".to_owned())]
             }
+            FmtTokKind::ForallDot => vec![FmtTokKind::Dot],
             FmtTokKind::Word(w) if w == "()" => {
                 vec![FmtTokKind::LParen, FmtTokKind::RParen]
             }
@@ -1504,6 +1539,10 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
                 .collect(),
             ty: Box::new(canonicalize_spanned_type(ty)),
         },
+        TypeExpr::Forall { binders, ty } => TypeExpr::Forall {
+            binders: binders.clone(),
+            ty: Box::new(canonicalize_spanned_type(ty)),
+        },
         TypeExpr::Refined { var, base, pred } => TypeExpr::Refined {
             var: var.clone(),
             base: Box::new(canonicalize_spanned_type(base)),
@@ -1566,6 +1605,15 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
         ),
         TypeExpr::EffectAnnotated { ty, .. } => type_expr_sort_key(&ty.node),
         TypeExpr::Constrained { ty, .. } => type_expr_sort_key(&ty.node),
+        TypeExpr::Forall { binders, ty } => format!(
+            "(forall {}. {})",
+            binders
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            type_expr_sort_key(&ty.node)
+        ),
         TypeExpr::Refined { var, base, .. } => {
             format!("{{{var} :: {}}}", type_expr_sort_key(&base.node))
         }

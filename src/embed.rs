@@ -1222,9 +1222,16 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
-        Ty::Lit(_) | Ty::Arith(..) => TypeStruct::Con {
+        Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } => TypeStruct::Con {
             name: ty.to_string(),
             args: Vec::new(),
+        },
+        // The quantifier of a `forall` type is erased, as the type checker erases it
+        // (Emet ADR 0076).
+        Ty::Forall { body, .. } => ty_to_type_struct(body),
+        Ty::SynApp { name, args } => TypeStruct::Con {
+            name: name.clone(),
+            args: args.iter().map(ty_to_type_struct).collect(),
         },
     }
 }
@@ -1316,6 +1323,7 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
         TypeExpr::Constrained { ty: inner, .. }
         | TypeExpr::EffectAnnotated { ty: inner, .. }
         | TypeExpr::Lazy(inner)
+        | TypeExpr::Forall { ty: inner, .. }
         | TypeExpr::Refined { base: inner, .. } => type_expr_to_type_struct(&inner.node),
         TypeExpr::IntLit(n) => TypeStruct::Con {
             name: n.to_string(),
