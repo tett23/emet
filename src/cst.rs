@@ -326,7 +326,7 @@ fn lossless_kind(kind: &str, text: &str) -> Result<Option<LosslessTokKind>, ()> 
         "At" => LosslessTokKind::At,
         "ColonColon" | "Arrow" | "FatArrow" | "Pow" | "Concat" | "EqEq" | "Neq" | "Le" | "Ge"
         | "AndAnd" | "OrOr" | "Plus" | "Minus" | "Star" | "Slash" | "Percent" | "Colon" | "Lt"
-        | "Gt" | "Eq" | "Pipe" | "Question" | "RowOpen" | "RowClose" => {
+        | "Gt" | "Eq" | "Pipe" | "Question" | "RowOpen" | "RowClose" | "Backslash" => {
             LosslessTokKind::Op(text.to_owned())
         }
         k if RECOVERY_KINDS.contains(&k) => LosslessTokKind::Other(text.to_owned()),
@@ -612,9 +612,13 @@ fn lexical_diagnostic(cx: &mut Cx<'_>, n: &CstNode) -> R<()> {
 const MAX_SYNTAX_DEPTH: usize = crate::syntax::MAX_SYNTAX_DEPTH;
 
 /// The syntax levels that a node of the tree opens for itself: `case`, `perform` and
-/// `handle`, which `parse_atom` of `syntax.rs` reads in `with_depth` from the keyword on.
+/// `handle`, which `parse_atom` of `syntax.rs` reads in `with_depth` from the keyword on,
+/// and a lambda, whose parameters and body are inside its level (Emet ADR 0079).
 fn own_levels(n: &CstNode) -> usize {
-    usize::from(matches!(base_kind(&n.kind), "Case" | "Perform" | "Handle"))
+    usize::from(matches!(
+        base_kind(&n.kind),
+        "Case" | "Perform" | "Handle" | "Lambda"
+    ))
 }
 
 /// The syntax levels that a node opens for each of its children `e` (trivia removed): one
@@ -1035,7 +1039,7 @@ fn conversions(kind: &str) -> &'static [Conv] {
         "Expr" | "OrC" | "AndC" | "CmpC" | "CatC" | "OrT" | "AndT" | "CmpT" | "CatT" | "Add"
         | "Mul" | "Unary" | "App" | "LazyE" | "Postfix" | "Paren" | "ListE" | "RecordE"
         | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
-        | "Assume" => &[Conv::Expr],
+        | "Assume" | "Lambda" => &[Conv::Expr],
         "TypeHole" | "EffType" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp" | "TParen"
         | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" => &[Conv::Type],
         "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit" | "PNeg"
@@ -2895,6 +2899,28 @@ fn expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
                 Expr::Assume {
                     cond: Box::new(c),
                     body: Box::new(b),
+                },
+                span,
+            ))
+        }
+        "Lambda" => {
+            let span = cx.whole(n)?;
+            let Some((body, rest)) = e.split_last() else {
+                return malformed("lambda");
+            };
+            let params: Vec<Spanned<Pattern>> = rest
+                .iter()
+                .filter(|p| !is_token(p))
+                .map(|p| pattern(cx, p))
+                .collect::<R<_>>()?;
+            if params.is_empty() {
+                return malformed("lambda without parameters");
+            }
+            let body = expr(cx, body)?;
+            Ok(Spanned::new(
+                Expr::Lambda {
+                    params,
+                    body: Box::new(body),
                 },
                 span,
             ))

@@ -354,6 +354,9 @@ enum EvalExpr {
         too_many_returns: bool,
     },
     Resume,
+    /// A lambda, an unnamed function of one equation whose value captures the
+    /// environment where the lambda is evaluated (Emet ADR 0079).
+    Lambda(Rc<FnDef>),
 }
 
 #[derive(Debug, Clone)]
@@ -2517,6 +2520,51 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
     lower_expr_node(expr, locals, ctx)
 }
 
+/// The function of one equation that a lambda stands for (Emet ADR 0079).
+fn lower_lambda(
+    params: &[Spanned<Pattern>],
+    body: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> Rc<FnDef> {
+    let mut lambda_locals = locals.clone();
+    let mut binding_hint = 0usize;
+    let patterns: Vec<EvalPattern> = params
+        .iter()
+        .map(|p| lower_pattern(&p.node, &mut lambda_locals, &mut binding_hint))
+        .collect();
+    let lazy_params: Vec<bool> = params
+        .iter()
+        .map(|p| matches!(p.node, Pattern::Lazy(_)))
+        .collect();
+    let raw = FunEq {
+        annotations: Vec::new(),
+        name: LAMBDA_NAME.to_owned(),
+        is_lazy: false,
+        params: params.to_vec(),
+        body: EqBody::Simple(body.clone()),
+        where_clauses: Vec::new(),
+    };
+    Rc::new(FnDef {
+        name: LAMBDA_NAME.to_owned(),
+        arity: params.len(),
+        lazy_params: Rc::from(lazy_params),
+        return_type: None,
+        return_type_hint: None,
+        equations: Rc::from([EvalFunEq {
+            params: Rc::from(patterns),
+            binding_hint,
+            body: EvalEqBody::Simple(lower_expr(body, &lambda_locals, ctx)),
+            where_template: None,
+        }]),
+        raw_equations: Rc::from([raw]),
+        captured_env: None,
+    })
+}
+
+/// The name of the function of a lambda in traces and runtime diagnostics.
+const LAMBDA_NAME: &str = "<lambda>";
+
 fn lower_expr_node(
     expr: &Spanned<Expr>,
     locals: &BTreeSet<String>,
@@ -2792,6 +2840,7 @@ fn lower_expr_node(
             }
         }
         Expr::Resume => EvalExpr::Resume,
+        Expr::Lambda { params, body } => EvalExpr::Lambda(lower_lambda(params, body, locals, ctx)),
     };
     EvalExprRef::new(lowered)
 }
@@ -5041,6 +5090,14 @@ impl<'a> Machine<'a> {
                     tail: true,
                 })
             }
+            EvalExpr::Lambda(fn_def) => Ok(Control::ApplyVal {
+                val: RuntimeVal::PartialFn {
+                    fn_def: Rc::clone(fn_def),
+                    defining: Some(env),
+                    args: Vec::new(),
+                },
+                tail,
+            }),
             EvalExpr::Resume => {
                 let Some(val) = env.lookup("__resume") else {
                     return Err(Self::err(

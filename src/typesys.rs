@@ -4715,6 +4715,16 @@ impl<'a> TypeEngine<'a> {
     ) -> Ty {
         let exp = subst_skolem(&self.resolve(expected), local_eqs);
         match expr {
+            Expr::Lambda { params, body } => self.check_lambda(
+                params,
+                body,
+                span,
+                Some(&exp),
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+            ),
             Expr::Assume { cond, body } => {
                 let cond_ty = self.infer_expr(
                     &cond.node,
@@ -5226,107 +5236,84 @@ impl<'a> TypeEngine<'a> {
                 Ty::Lazy(Box::new(t))
             }
             Expr::App(fun_e, arg_e) => {
-                let fty = self.infer_expr(
-                    &fun_e.node,
-                    fun_e.span,
+                // The arguments of the application, from the first, with the range of
+                // the application that each one completes.
+                let mut apps: Vec<(&Spanned<Expr>, ByteRange)> = vec![(arg_e, span)];
+                let mut head = fun_e.as_ref();
+                while let Expr::App(f, a) = &head.node {
+                    apps.push((a, head.span));
+                    head = f;
+                }
+                apps.reverse();
+                // A lambda before the last argument is checked after the other
+                // arguments, so that its parameters receive the types they fix
+                // (Emet ADR 0079): `map (\x -> x + 1) xs`.
+                let defer = apps.split_last().is_some_and(|(_, init)| {
+                    init.iter()
+                        .any(|(a, _)| matches!(a.node, Expr::Lambda { .. }))
+                });
+                if !defer {
+                    let fty = self.infer_expr(
+                        &fun_e.node,
+                        fun_e.span,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                    return self.apply_arg(
+                        &fty,
+                        fun_e.span,
+                        arg_e,
+                        span,
+                        None,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                }
+                let mut fty = self.infer_expr(
+                    &head.node,
+                    head.span,
                     scope,
                     assumptions,
                     local_eqs,
                     refs,
                     ambient,
                 );
-                let f_resolved = subst_skolem(&self.resolve(&fty), local_eqs);
-                match f_resolved.unlazy() {
-                    Ty::Fun {
-                        param_name,
-                        param,
-                        effect,
-                        ret,
-                    } => {
-                        let _ = self.check_expr(
-                            &arg_e.node,
-                            arg_e.span,
-                            param,
-                            scope,
-                            assumptions,
-                            local_eqs,
-                            refs,
-                            ambient,
-                        );
-                        let (effect, ret) = match param_name {
-                            Some(pname) => {
-                                let label = effect_label_of_arg(&arg_e.node, scope);
-                                (
-                                    subst_dep_effect_label_row(effect, pname, label.as_ref()),
-                                    subst_dep_effect_label(ret, pname, label.as_ref()),
-                                )
-                            }
-                            None => (effect.clone(), (**ret).clone()),
-                        };
-                        let effect = &effect;
-                        self.record_effect_site(span, effect);
-                        if let Err(err) =
-                            self.unify_effect_site(scope, effect, ambient, assumptions, local_eqs)
-                        {
-                            self.emit_type_err(span, err);
-                        }
-                        let mut final_ret = ret;
-                        if let Some(pname) = param_name
-                            && let Some(idx_ty) = expr_to_index_ty(&arg_e.node)
-                        {
-                            let mut map = BTreeMap::new();
-                            map.insert(pname.clone(), idx_ty);
-                            final_ret = subst_ty(&final_ret, &map);
-                        }
-                        self.resolve(&final_ret)
-                    }
-                    inferred
-                        if matches!(inferred, Ty::Meta(_))
-                            || has_unresolved_type_constructor(inferred) =>
-                    {
-                        let aty = self.infer_expr(
-                            &arg_e.node,
-                            arg_e.span,
-                            scope,
-                            assumptions,
-                            local_eqs,
-                            refs,
-                            ambient,
-                        );
-                        let eff_meta = self.fresh_row_meta();
-                        let rty = self.fresh_meta();
-                        let fun_ty = Ty::Fun {
-                            param_name: None,
-                            param: Box::new(aty),
-                            effect: eff_meta.clone(),
-                            ret: Box::new(rty.clone()),
-                        };
-                        if let Err(err) =
-                            self.unify_sub(&f_resolved, &fun_ty, assumptions, local_eqs)
-                        {
-                            self.emit_type_err(fun_e.span, err);
-                        }
-                        self.record_effect_site(span, &eff_meta);
-                        if let Err(err) = self.unify_effect_site(
-                            scope,
-                            &eff_meta,
-                            ambient,
-                            assumptions,
-                            local_eqs,
-                        ) {
-                            self.emit_type_err(span, err);
-                        }
-                        self.resolve(&rty)
-                    }
-                    other => {
-                        self.bag.push(Diagnostic::error(
-                            DiagnosticCode::from_static("E02101"),
-                            span_for(self.file, self.source, fun_e.span),
-                            format!("cannot apply non-function of type `{other}`"),
-                        ));
-                        self.fresh_meta()
-                    }
+                let mut fun_span = head.span;
+                let mut pending = Vec::new();
+                for (arg, app_span) in &apps {
+                    fty = self.apply_arg(
+                        &fty,
+                        fun_span,
+                        arg,
+                        *app_span,
+                        Some(&mut pending),
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                    fun_span = *app_span;
                 }
+                for (arg, param) in pending {
+                    let _ = self.check_expr(
+                        &arg.node,
+                        arg.span,
+                        &param,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                }
+                self.resolve(&fty)
             }
             Expr::BinOp { op, lhs, rhs } => {
                 let lt = self.infer_expr(
@@ -5473,6 +5460,16 @@ impl<'a> TypeEngine<'a> {
                     &body.node, body.span, scope, &next, local_eqs, refs, ambient,
                 )
             }
+            Expr::Lambda { params, body } => self.check_lambda(
+                params,
+                body,
+                span,
+                None,
+                scope,
+                assumptions,
+                local_eqs,
+                refs,
+            ),
             Expr::Perform { effect, op, args } => self.infer_perform_expr(
                 effect.as_deref(),
                 op,
@@ -5568,6 +5565,239 @@ impl<'a> TypeEngine<'a> {
                     None
                 }
             }
+        }
+    }
+
+    /// The type of applying a function of type `fty` (the expression at `fun_span`) to `arg_e`,
+    /// where `span` is the range of the application. With `deferred`, a lambda argument
+    /// is not checked here but added to `deferred` with its parameter type (Emet ADR 0079).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_arg<'e>(
+        &mut self,
+        fty: &Ty,
+        fun_span: ByteRange,
+        arg_e: &'e Spanned<Expr>,
+        span: ByteRange,
+        deferred: Option<&mut Vec<(&'e Spanned<Expr>, Ty)>>,
+        scope: &ScopeEnv<'_>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+        ambient: &EffRow,
+    ) -> Ty {
+        let f_resolved = subst_skolem(&self.resolve(fty), local_eqs);
+        match f_resolved.unlazy() {
+            Ty::Fun {
+                param_name,
+                param,
+                effect,
+                ret,
+            } => {
+                if let Some(pending) =
+                    deferred.filter(|_| matches!(arg_e.node, Expr::Lambda { .. }))
+                {
+                    pending.push((arg_e, (**param).clone()));
+                } else {
+                    let _ = self.check_expr(
+                        &arg_e.node,
+                        arg_e.span,
+                        param,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                }
+                let (effect, ret) = match param_name {
+                    Some(pname) => {
+                        let label = effect_label_of_arg(&arg_e.node, scope);
+                        (
+                            subst_dep_effect_label_row(effect, pname, label.as_ref()),
+                            subst_dep_effect_label(ret, pname, label.as_ref()),
+                        )
+                    }
+                    None => (effect.clone(), (**ret).clone()),
+                };
+                let effect = &effect;
+                self.record_effect_site(span, effect);
+                if let Err(err) =
+                    self.unify_effect_site(scope, effect, ambient, assumptions, local_eqs)
+                {
+                    self.emit_type_err(span, err);
+                }
+                let mut final_ret = ret;
+                if let Some(pname) = param_name
+                    && let Some(idx_ty) = expr_to_index_ty(&arg_e.node)
+                {
+                    let mut map = BTreeMap::new();
+                    map.insert(pname.clone(), idx_ty);
+                    final_ret = subst_ty(&final_ret, &map);
+                }
+                self.resolve(&final_ret)
+            }
+            inferred
+                if matches!(inferred, Ty::Meta(_)) || has_unresolved_type_constructor(inferred) =>
+            {
+                let aty = self.infer_expr(
+                    &arg_e.node,
+                    arg_e.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+                let eff_meta = self.fresh_row_meta();
+                let rty = self.fresh_meta();
+                let fun_ty = Ty::Fun {
+                    param_name: None,
+                    param: Box::new(aty),
+                    effect: eff_meta.clone(),
+                    ret: Box::new(rty.clone()),
+                };
+                if let Err(err) = self.unify_sub(&f_resolved, &fun_ty, assumptions, local_eqs) {
+                    self.emit_type_err(fun_span, err);
+                }
+                self.record_effect_site(span, &eff_meta);
+                if let Err(err) =
+                    self.unify_effect_site(scope, &eff_meta, ambient, assumptions, local_eqs)
+                {
+                    self.emit_type_err(span, err);
+                }
+                self.resolve(&rty)
+            }
+            other => {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02101"),
+                    span_for(self.file, self.source, fun_span),
+                    format!("cannot apply non-function of type `{other}`"),
+                ));
+                self.fresh_meta()
+            }
+        }
+    }
+
+    /// The parameter types, the effect of the last arrow and the result type of the
+    /// first `n` arrows of `expected`, or `None` when `expected` does not have `n` arrows.
+    /// An inference variable met on the way is solved to an arrow of new inference
+    /// variables (Emet ADR 0079).
+    fn peel_lambda_arrows(
+        &mut self,
+        expected: &Ty,
+        n: usize,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Option<(Vec<Ty>, EffRow, Ty)> {
+        let mut params = Vec::with_capacity(n);
+        let mut cur = subst_skolem(&self.resolve(expected), local_eqs);
+        loop {
+            if matches!(cur.strip_refined(), Ty::Meta(_)) {
+                let arrow = Ty::Fun {
+                    param_name: None,
+                    param: Box::new(self.fresh_meta()),
+                    effect: self.fresh_row_meta(),
+                    ret: Box::new(self.fresh_meta()),
+                };
+                self.unify_sub(&arrow, &cur, assumptions, local_eqs).ok()?;
+                cur = self.resolve(&cur);
+            }
+            let Ty::Fun {
+                param, effect, ret, ..
+            } = cur.strip_refined().clone()
+            else {
+                return None;
+            };
+            params.push(*param);
+            if params.len() == n {
+                return Some((params, effect, *ret));
+            }
+            cur = subst_skolem(&self.resolve(&ret), local_eqs);
+        }
+    }
+
+    /// Checks `\p1 … pn -> body` against `expected`, or infers its type without one
+    /// (Emet ADR 0079). The inner `n - 1` arrows are pure, and the effect of the body is
+    /// the effect of the last arrow.
+    #[allow(clippy::too_many_arguments)]
+    fn check_lambda(
+        &mut self,
+        params: &[Spanned<Pattern>],
+        body: &Spanned<Expr>,
+        span: ByteRange,
+        expected: Option<&Ty>,
+        scope: &ScopeEnv<'_>,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+        refs: &mut BTreeSet<String>,
+    ) -> Ty {
+        let peeled = expected
+            .and_then(|exp| self.peel_lambda_arrows(exp, params.len(), assumptions, local_eqs));
+        let (param_tys, lambda_ambient, ret) = match peeled {
+            Some((ps, eff, r)) => (ps, eff, Some(r)),
+            None => (
+                params.iter().map(|_| self.fresh_meta()).collect(),
+                self.fresh_row_meta(),
+                None,
+            ),
+        };
+        let mut lambda_scope = scope.clone();
+        let mut lambda_assumptions = assumptions.to_vec();
+        let mut lambda_eqs = local_eqs.clone();
+        for (p, ty) in params.iter().zip(&param_tys) {
+            self.bind_pattern(
+                &p.node,
+                p.span,
+                ty,
+                &mut lambda_scope,
+                &mut lambda_assumptions,
+                &mut lambda_eqs,
+            );
+        }
+        let body_ty = match &ret {
+            Some(r) => self.check_expr(
+                &body.node,
+                body.span,
+                r,
+                &lambda_scope,
+                &lambda_assumptions,
+                &lambda_eqs,
+                refs,
+                &lambda_ambient,
+            ),
+            None => self.infer_expr(
+                &body.node,
+                body.span,
+                &lambda_scope,
+                &lambda_assumptions,
+                &lambda_eqs,
+                refs,
+                &lambda_ambient,
+            ),
+        };
+        let last = param_tys.len().saturating_sub(1);
+        let mut ty = body_ty;
+        for (idx, p) in param_tys.iter().enumerate().rev() {
+            let effect = if idx == last {
+                self.resolve_row(&lambda_ambient)
+            } else {
+                EffRow::pure()
+            };
+            ty = Ty::Fun {
+                param_name: None,
+                param: Box::new(self.resolve(p)),
+                effect,
+                ret: Box::new(ty),
+            };
+        }
+        match expected {
+            Some(exp) => {
+                if let Err(err) = self.unify_sub(&ty, exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                }
+                self.resolve(exp)
+            }
+            None => ty,
         }
     }
 

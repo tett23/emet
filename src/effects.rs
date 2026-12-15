@@ -303,6 +303,8 @@ pub fn expr_mentions_resume(expr: &Expr) -> bool {
                     .any(|b| eq_body_mentions_resume(&b.node.body))
         }
         Expr::Perform { args, .. } => args.iter().any(|a| expr_mentions_resume(&a.node)),
+        // A lambda that calls `resume` keeps the continuation in its value (Emet ADR 0079).
+        Expr::Lambda { body, .. } => expr_mentions_resume(&body.node),
         Expr::Handle {
             body,
             return_clauses,

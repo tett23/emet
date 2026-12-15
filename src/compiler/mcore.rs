@@ -541,6 +541,8 @@ struct LowerCtx {
     extra_funcs: Vec<CoreFunc>,
     generated_typeclass_funcs: BTreeSet<String>,
     constructor_funcs: BTreeMap<(Option<String>, String), String>,
+    /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
+    current_fn: String,
 }
 
 impl LowerCtx {
@@ -859,6 +861,7 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
         extra_funcs: Vec::new(),
         generated_typeclass_funcs: BTreeSet::new(),
         constructor_funcs: BTreeMap::new(),
+        current_fn: String::new(),
     };
 
     let mut bag = DiagnosticBag::new();
@@ -1592,6 +1595,13 @@ fn collect_free_vars_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTree
                 collect_free_vars_expr(&a.node, bound, out);
             }
         }
+        Expr::Lambda { params, body } => {
+            let mut sub = bound.clone();
+            for p in params {
+                collect_pat_vars_syntax(&p.node, &mut sub);
+            }
+            collect_free_vars_expr(&body.node, &sub, out);
+        }
         Expr::Handle {
             body,
             return_clauses,
@@ -1689,7 +1699,32 @@ fn lower_function(
 ) -> Result<CoreFunc, DiagnosticBag> {
     let arity = eqs.first().map_or(0, |e| e.params.len());
     let params: Vec<String> = (0..arity).map(|i| format!("_arg_{i}")).collect();
+    let outer_fn = std::mem::replace(&mut ctx.current_fn, name.to_owned());
+    let lowered = lower_function_body(
+        ctx,
+        name,
+        is_pub,
+        return_type,
+        eqs,
+        params,
+        parent_scope,
+        bag,
+    );
+    ctx.current_fn = outer_fn;
+    lowered
+}
 
+#[allow(clippy::too_many_arguments)]
+fn lower_function_body(
+    ctx: &mut LowerCtx,
+    name: &str,
+    is_pub: bool,
+    return_type: Option<TypeExpr>,
+    eqs: &[FunEq],
+    params: Vec<String>,
+    parent_scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreFunc, DiagnosticBag> {
     // Collect where bindings from the last equation (visible across all equations).
     let mut where_thunks: Vec<(String, CoreExpr)> = Vec::new();
     let mut fn_scope = parent_scope.clone();
@@ -2781,6 +2816,166 @@ fn lower_expr(
             })
         }
         Expr::Resume => Ok(CoreExpr::Resume(Box::new(CoreExpr::Lit(CoreLit::Unit)))),
+        Expr::Lambda { params, body } => lower_lambda(ctx, params, body, scope, bag),
+    }
+}
+
+/// Lifts a lambda to the function `__lambda_<enclosing function>_<number>` whose first
+/// parameters are the variables the lambda captures, and returns the closure that holds
+/// them (Emet ADR 0079). Dictionary and `where` variables that the body uses are captured
+/// like any other free variable of the lowered body.
+fn lower_lambda(
+    ctx: &mut LowerCtx,
+    params: &[crate::syntax::Spanned<Pattern>],
+    body: &crate::syntax::Spanned<Expr>,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    let id = ctx.next_id;
+    ctx.next_id += 1;
+    let lifted_name = format!("__lambda_{}_{id}", ctx.current_fn);
+    let arg_names: Vec<String> = (0..params.len())
+        .map(|i| format!("_larg_{id}_{i}"))
+        .collect();
+    let mut body_scope = scope.clone();
+    let mut param_vars = BTreeSet::new();
+    for p in params {
+        collect_pat_vars_syntax(&p.node, &mut param_vars);
+    }
+    for v in &param_vars {
+        body_scope.var_types.remove(v);
+        body_scope.where_fns.remove(v);
+    }
+    let on_match = lower_spanned_expr(ctx, body, &body_scope, true, bag)?;
+    let pairs: Vec<(CoreExpr, &Pattern)> = arg_names
+        .iter()
+        .zip(params)
+        .map(|(a, p)| (CoreExpr::Var(a.clone()), &p.node))
+        .collect();
+    let lifted_body = compile_pattern_sequence(ctx, &pairs, on_match, CoreExpr::MatchFail, bag)?;
+    let mut free = BTreeSet::new();
+    collect_core_free_vars(&lifted_body, &BTreeSet::new(), &mut free);
+    for a in &arg_names {
+        free.remove(a);
+    }
+    let captures: Vec<String> = free.into_iter().collect();
+    let mut lifted_params = captures.clone();
+    lifted_params.extend(arg_names);
+    ctx.fn_arities
+        .insert(lifted_name.clone(), lifted_params.len());
+    let purity = lifted_body.purity();
+    ctx.extra_funcs.push(CoreFunc {
+        name: lifted_name.clone(),
+        is_pub: false,
+        params: lifted_params,
+        return_type: None,
+        purity,
+        body: lifted_body,
+    });
+    Ok(CoreExpr::Closure {
+        func: lifted_name,
+        captures: captures.into_iter().map(CoreExpr::Var).collect(),
+    })
+}
+
+/// The variables that `expr` uses and does not bind. Function names of calls and
+/// closures are not variables.
+fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    let with = |names: &[String]| {
+        let mut b = bound.clone();
+        b.extend(names.iter().cloned());
+        b
+    };
+    match expr {
+        CoreExpr::Var(v) => {
+            if !bound.contains(v) {
+                out.insert(v.clone());
+            }
+        }
+        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            collect_core_free_vars(e, bound, out);
+        }
+        CoreExpr::Let {
+            name, value, body, ..
+        }
+        | CoreExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            collect_core_free_vars(value, bound, out);
+            collect_core_free_vars(body, &with(std::slice::from_ref(name)), out);
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let names: Vec<String> = bindings.iter().map(|b| b.name.clone()).collect();
+            let inner = with(&names);
+            for b in bindings {
+                collect_core_free_vars(&b.value, &inner, out);
+            }
+            collect_core_free_vars(body, &inner, out);
+        }
+        CoreExpr::Join {
+            params, body, cont, ..
+        } => {
+            collect_core_free_vars(body, &with(params), out);
+            collect_core_free_vars(cont, bound, out);
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::Perform { args, .. }
+        | CoreExpr::App { args, .. }
+        | CoreExpr::Closure { captures: args, .. } => {
+            for a in args {
+                collect_core_free_vars(a, bound, out);
+            }
+        }
+        CoreExpr::CallClosure { callee, args, .. } => {
+            collect_core_free_vars(callee, bound, out);
+            for a in args {
+                collect_core_free_vars(a, bound, out);
+            }
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_core_free_vars(cond, bound, out);
+            collect_core_free_vars(then_br, bound, out);
+            collect_core_free_vars(else_br, bound, out);
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            collect_core_free_vars(scrutinee, bound, out);
+            for alt in alts {
+                collect_core_free_vars(&alt.body, &with(&alt.bindings), out);
+            }
+            if let Some(d) = default {
+                collect_core_free_vars(d, bound, out);
+            }
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            collect_core_free_vars(body, bound, out);
+            for h in handlers {
+                collect_core_free_vars(&h.body, &with(&h.params), out);
+            }
+            if let Some((v, rb)) = ret {
+                collect_core_free_vars(rb, &with(std::slice::from_ref(v)), out);
+            }
+        }
+        CoreExpr::Assume { cond, body } => {
+            collect_core_free_vars(cond, bound, out);
+            collect_core_free_vars(body, bound, out);
+        }
     }
 }
 

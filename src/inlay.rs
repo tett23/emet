@@ -215,6 +215,11 @@ fn expr_binders(expr: &Spanned<Expr>, out: &mut Vec<Binder>) {
             expr_binders(cond, out);
             expr_binders(body, out);
         }
+        // The parameters of a lambda (Emet ADR 0080, Emet ADR 0079).
+        Expr::Lambda { params, body } => {
+            params.iter().for_each(|p| pattern_binders(p, out));
+            expr_binders(body, out);
+        }
         Expr::Var(_)
         | Expr::Qualified(_)
         | Expr::Con(_)

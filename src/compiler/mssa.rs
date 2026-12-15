@@ -1123,6 +1123,20 @@ enum VmCallTarget<'a> {
     Intrinsic(VmIntrinsic),
 }
 
+/// The number of arguments that a call target takes.
+fn call_target_arity(target: &VmCallTarget<'_>) -> usize {
+    match target {
+        VmCallTarget::Function(function) => function.params.len(),
+        VmCallTarget::PackedBuiltin(_, arity) => *arity,
+        VmCallTarget::Intrinsic(intrinsic) => intrinsic.arity(),
+        VmCallTarget::BytesBuiltin(name) => {
+            crate::stdlib::lookup_by_canonical(name)
+                .expect("resolved Bytes builtin has a standard library signature")
+                .arity
+        }
+    }
+}
+
 struct Vm<'a> {
     funcs: BTreeMap<String, &'a SsaFunc>,
     ctor_order: BTreeMap<String, usize>,
@@ -1252,16 +1266,7 @@ impl<'a> Vm<'a> {
             self.step()?;
             let (name, mut supplied) = resolve_closure_target(self.force(callee, depth)?)?;
             let target = self.resolve_call_target(&name)?;
-            let arity = match target {
-                VmCallTarget::Function(function) => function.params.len(),
-                VmCallTarget::PackedBuiltin(_, arity) => arity,
-                VmCallTarget::Intrinsic(intrinsic) => intrinsic.arity(),
-                VmCallTarget::BytesBuiltin(name) => {
-                    crate::stdlib::lookup_by_canonical(name)
-                        .expect("resolved Bytes builtin has a standard library signature")
-                        .arity
-                }
-            };
+            let arity = call_target_arity(&target);
             let missing = arity.saturating_sub(supplied.len());
             let remaining = args.split_off(missing.min(args.len()));
             for arg in args {
@@ -1696,10 +1701,17 @@ impl<'a> Vm<'a> {
                             args: call_args,
                         } => {
                             let cval = self.force(regs[*callee].clone(), depth)?;
-                            let (target_name, mut cvals) = resolve_closure_target(cval)?;
+                            let (target_name, mut cvals) = resolve_closure_target(cval.clone())?;
                             let target = self.resolve_call_target(&target_name)?;
-                            self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
-                            regs[*dst] = self.dispatch_call(target, cvals, depth + 1)?;
+                            if cvals.len() + call_args.len() == call_target_arity(&target) {
+                                self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
+                                regs[*dst] = self.dispatch_call(target, cvals, depth + 1)?;
+                            } else {
+                                // A closure applied to fewer or more arguments than its
+                                // function takes, such as a curried lambda (Emet ADR 0079).
+                                let args = call_args.iter().map(|r| regs[*r].clone()).collect();
+                                regs[*dst] = self.call_packed_callback(cval, args, depth + 1)?;
+                            }
                         }
                         SsaInst::AllocThunk { dst, .. } => {
                             regs[*dst] = VmVal::Thunk(Rc::new(RefCell::new(VmThunkState::Uninit)));

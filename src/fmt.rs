@@ -1175,6 +1175,11 @@ fn needs_space(
         return false;
     }
 
+    // A lambda's `\` stays tight to its first parameter: `\x y -> e` (Emet ADR 0079).
+    if matches!(prev, FmtTokKind::Op(o) if o == "\\") {
+        return false;
+    }
+
     // Tight delimiters
     if matches!(prev, FmtTokKind::LParen | FmtTokKind::LBracket) {
         return false;
@@ -1721,6 +1726,10 @@ fn canonicalize_expr(expr: &Expr) -> Expr {
         },
         Expr::Assume { cond, body } => Expr::Assume {
             cond: Box::new(canonicalize_spanned_expr(cond)),
+            body: Box::new(canonicalize_spanned_expr(body)),
+        },
+        Expr::Lambda { params, body } => Expr::Lambda {
+            params: params.iter().map(canonicalize_spanned_pat).collect(),
             body: Box::new(canonicalize_spanned_expr(body)),
         },
         Expr::Perform { effect, op, args } => Expr::Perform {

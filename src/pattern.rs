@@ -980,6 +980,19 @@ fn check_cases_in_expr(
                 check_cases_in_expr(file, source, &a.node, a.span, env, ctx, assumptions, bag);
             }
         }
+        Expr::Lambda { params, body } => {
+            check_lambda_params(file, source, expr_span, params, env, assumptions, bag);
+            check_cases_in_expr(
+                file,
+                source,
+                &body.node,
+                body.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+        }
         Expr::Handle {
             body,
             return_clauses,
@@ -1056,6 +1069,37 @@ fn check_cases_in_expr(
             );
         }
         _ => {}
+    }
+}
+
+/// Checks the parameter patterns of a lambda as the one equation of a function
+/// (Emet ADR 0079).
+fn check_lambda_params(
+    file: &str,
+    source: &str,
+    lambda_span: ByteRange,
+    params: &[Spanned<Pattern>],
+    env: &PatternEnv,
+    assumptions: &[Pred],
+    bag: &mut DiagnosticBag,
+) {
+    let row: Vec<NormPat> = params
+        .iter()
+        .map(|p| NormPat::from_ast(&p.node, env))
+        .collect();
+    let col_types = vec![None; params.len()];
+    if let Some(witness) =
+        find_missing_witness_with_gadt(&[row], params.len(), &col_types, assumptions, env)
+    {
+        let witness_str: Vec<String> = witness.iter().map(NormPat::format_witness).collect();
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E02103"),
+            span_for(file, source, lambda_span),
+            format!(
+                "non-exhaustive patterns in a lambda: missing case `{}`",
+                witness_str.join(" ")
+            ),
+        ));
     }
 }
 

@@ -610,6 +610,11 @@ pub enum Expr {
         op_clauses: Vec<Spanned<HandleOpClause>>,
     },
     Resume,
+    /// `\p1 … pn -> body` with one or more parameter patterns (Emet ADR 0079).
+    Lambda {
+        params: Vec<Spanned<Pattern>>,
+        body: Box<Spanned<Expr>>,
+    },
 }
 
 /// Branch inside `case expr of { ... }`.

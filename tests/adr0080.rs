@@ -191,6 +191,21 @@ pureResult = handle (perform get ()) with {
     assert_matches_hover(src, &hints, x);
 }
 
+/// The lambda parameters that Emet ADR 0079 added get hints like the other pattern
+/// variables.
+#[test]
+fn adr0080_i1_lambda_parameter_gets_hover_type() {
+    let src = "\
+incAll :: List Int -> List Int
+incAll xs = map (\\n -> n + 1) xs
+";
+    let hints = all_hints(src);
+    let n = end_of(src, "\\n");
+    assert_eq!(positions(&hints), vec![n]);
+    assert_matches_hover(src, &hints, n);
+    assert_eq!(hint_at(&hints, n).label, ":: Int");
+}
+
 #[test]
 fn adr0080_i2_type_and_refinement_variables_get_no_hints() {
     let src = "\
