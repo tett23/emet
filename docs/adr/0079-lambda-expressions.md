@@ -1,6 +1,6 @@
 # ADR 0079: 式のラムダ
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
