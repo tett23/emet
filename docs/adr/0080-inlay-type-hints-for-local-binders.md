@@ -1,6 +1,6 @@
 # ADR 0080: 言語サーバーと IDE の問い合わせで、局所の束縛の型をインレイヒントとして返す
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
