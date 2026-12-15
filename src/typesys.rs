@@ -3341,6 +3341,36 @@ impl KindChecker {
     }
 }
 
+/// The kind `ke` of a parameter of a `class` or an `effect`, which cannot be or contain
+/// `Row` (Emet ADR 0077): such a kind is `E02110` and becomes `*`.
+fn reject_row_kind(
+    file: &str,
+    source: &str,
+    what: &str,
+    ke: &Spanned<KindExpr>,
+    kc: &KindChecker,
+    bag: &mut DiagnosticBag,
+) -> Kind {
+    let k = kc.lower_kind_expr(&ke.node);
+    if !kind_has_row(&k) {
+        return k;
+    }
+    bag.push(Diagnostic::error(
+        DiagnosticCode::from_static("E02110"),
+        span_for(file, source, ke.span),
+        format!("a parameter of `{what}` cannot have the kind `{k}`; only `data`, `type` and `forall` take rows"),
+    ));
+    Kind::Star
+}
+
+fn kind_has_row(k: &Kind) -> bool {
+    match k {
+        Kind::Row => true,
+        Kind::Arrow(a, b) => kind_has_row(a) || kind_has_row(b),
+        _ => false,
+    }
+}
+
 /// Reports `E02121` when the argument of a type application or an element of a tuple
 /// type is a `forall` type (Emet ADR 0076), and returns whether it did.
 fn report_impredicative_arg(
@@ -10558,7 +10588,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 .iter()
                 .map(|p| {
                     let k = match &p.kind {
-                        Some(ke) => kc.lower_kind_expr(&ke.node),
+                        Some(ke) => reject_row_kind(file, source, "effect", ke, &kc, bag),
                         None => Kind::Star,
                     };
                     (p.name.clone(), k)
@@ -10646,7 +10676,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 .iter()
                 .map(|p| {
                     let k = match &p.kind {
-                        Some(ke) => kc.lower_kind_expr(&ke.node),
+                        Some(ke) => reject_row_kind(file, source, "class", ke, &kc, bag),
                         None => kc.fresh(),
                     };
                     (p.name.clone(), k)

@@ -281,6 +281,12 @@ fn adr0077_i10_row_kind_annotation() {
     let (kinds, _) = kinds_of("data D (e :: Row) = D\n");
     assert_eq!(kinds["D"], arrow(row(), star()));
     assert_rejects("data D (e :: Row) = D\n\nx :: D Int\nx = D\n", "E02110");
+    // A `class` or an `effect` parameter cannot have kind `Row`.
+    assert_rejects("class C (e :: Row)\n", "E02110");
+    assert_rejects(
+        "effect Lift (e :: Row) {\n  lift :: Unit -> Int\n}\n",
+        "E02110",
+    );
     // `forall` binders take the annotation too.
     assert_passes(&with_task(
         "f :: (forall (e :: Row). Task e Int -> Int) -> Int\nf g = 0\n",
