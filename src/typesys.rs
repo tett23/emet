@@ -3327,7 +3327,7 @@ impl KindChecker {
                 ));
             }
 
-            let lowered = lower_type_expr(&eff_expr.node, env);
+            let lowered = lower_ty(&eff_expr.node, &LowerCx::of_env(env));
             if seen.contains(&lowered) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04003"),
@@ -3530,6 +3530,16 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// The context of the type `ty`, with the kinds that the kind checker infers for its
+    /// variables (Emet ADR 0077).
+    fn of_type(ty: &TypeExpr, env: &'a TypeEnv) -> Self {
+        let spanned = Spanned::new(ty.clone(), ByteRange::new(0, 0));
+        Self {
+            row_vars: row_kinded_vars(&spanned, env, &[], &BTreeSet::new()),
+            ..Self::of_env(env)
+        }
+    }
+
     /// The kind of the type constructor `head`, when it is known.
     fn head_kind(&self, head: &TypeExpr) -> Option<Kind> {
         match head {
@@ -3577,8 +3587,31 @@ fn lower_int_lit(n: &BigInt) -> Ty {
     )
 }
 
+/// Lowers `ty`, where the variables that the kind checker infers to have kind `Row` are
+/// rows (Emet ADR 0077).
 fn lower_type_expr(ty: &TypeExpr, env: &TypeEnv) -> Ty {
-    lower_ty(ty, &LowerCx::of_env(env))
+    lower_ty(ty, &LowerCx::of_type(ty, env))
+}
+
+/// The variables of `ty` that the kind checker infers to have kind `Row`, with `binders`
+/// declared around `ty` and the variables `rows` of kind `Row` (Emet ADR 0077): the free
+/// variables of `ty`, the binders of the `forall`s at its head, and `binders`. The kind
+/// errors are reported where `ty` is kind checked, not here.
+fn row_kinded_vars(
+    ty: &Spanned<TypeExpr>,
+    env: &TypeEnv,
+    binders: &[TypeParam],
+    rows: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut kc = KindChecker::new();
+    let mut vk: BTreeMap<String, Kind> = rows.iter().map(|r| (r.clone(), Kind::Row)).collect();
+    kc.bind_forall_binders(binders, &mut vk);
+    let mut scratch = DiagnosticBag::new();
+    let _ = kc.check_signature_kind("", "", ty, env, &mut vk, &mut scratch);
+    vk.iter()
+        .filter(|(_, k)| kc.resolve(k) == Kind::Row)
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 /// Lowers `ty` where the variables `row_vars` have kind `Row` (Emet ADR 0077): the
@@ -3686,14 +3719,23 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             },
         },
         TypeExpr::Forall { binders, ty } => {
-            // A binder written with kind `Row` is a row in the body (Emet ADR 0077).
+            // A binder written with kind `Row`, or whose kind the kind checker infers to
+            // be `Row`, is a row in the body (Emet ADR 0077).
+            let inferred = cx
+                .env
+                .map(|env| row_kinded_vars(ty, env, binders, &cx.row_vars))
+                .unwrap_or_default();
+            let is_row = |b: &TypeParam| {
+                b.kind.as_ref().is_some_and(|k| k.node == KindExpr::Row)
+                    || inferred.contains(&b.name)
+            };
             let mut inner_cx = LowerCx {
                 type_synonyms: cx.type_synonyms,
                 env: cx.env,
                 row_vars: cx.row_vars.clone(),
             };
             for b in binders {
-                if b.kind.as_ref().is_some_and(|k| k.node == KindExpr::Row) {
+                if is_row(b) {
                     inner_cx.row_vars.insert(b.name.clone());
                 } else {
                     inner_cx.row_vars.remove(&b.name);
@@ -3702,7 +3744,14 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             let body = lower_ty(&ty.node, &inner_cx);
             let mut bs: Vec<(String, Kind)> = binders
                 .iter()
-                .map(|b| (b.name.clone(), forall_binder_kind(b, &ty.node, &body)))
+                .map(|b| {
+                    let k = if b.kind.is_none() && is_row(b) {
+                        Kind::Row
+                    } else {
+                        forall_binder_kind(b, &ty.node, &body)
+                    };
+                    (b.name.clone(), k)
+                })
                 .collect();
             // `forall a. forall b. T` is `forall a b. T`.
             let body = match body {
@@ -3767,7 +3816,7 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
 }
 
 fn lower_scheme(ty: &TypeExpr, env: &TypeEnv) -> Scheme {
-    lower_scheme_cx(ty, &LowerCx::of_env(env))
+    lower_scheme_cx(ty, &LowerCx::of_type(ty, env))
 }
 
 fn lower_scheme_aliases(ty: &TypeExpr, type_synonyms: &BTreeMap<String, SynonymInfo>) -> Scheme {
