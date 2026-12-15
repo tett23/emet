@@ -129,12 +129,14 @@ pub struct Module {
     pub decls: Vec<Spanned<Decl>>,
 }
 
-/// Kind expression AST (`*`, value kinds like `Int`, and arrow kinds `* -> *`).
+/// Kind expression AST (`*`, value kinds like `Int`, arrow kinds `* -> *`, and the row
+/// kind `Row` of Emet ADR 0077).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KindExpr {
     Star,
     Value(String),
     Arrow(Box<Spanned<KindExpr>>, Box<Spanned<KindExpr>>),
+    Row,
 }
 
 /// Type or class parameter, optionally annotated with a kind (`a` or `(n :: Int)`).
@@ -409,6 +411,9 @@ pub enum TypeExpr {
         binders: Vec<TypeParam>,
         ty: Box<Spanned<TypeExpr>>,
     },
+    /// A row as the argument of a type application, `(<E1, E2 | e>)` or `(<>)` (Emet ADR
+    /// 0077).
+    RowArg(EffectRowExpr),
 }
 
 /// Literal argument of an effect row element other than an integer (ADR 0064).

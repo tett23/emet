@@ -460,6 +460,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "pair :: (forall a. a -> a) -> (Int, Bool)\npair f = (f 1, f True)\n\nmain :: (Int, Bool)\nmain = pair (\\x -> x)",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02123"),
+        title: "Row argument in an instance head",
+        cause: "The head of an `instance` applies a type constructor to an effect row, such as `instance Functor (Task e)` where the first parameter of `Task` has kind `Row`",
+        explanation: "An instance head is matched by the names of its type variables, which does not reorder the elements of a row, so a row argument cannot appear there. Write functions over the row-parameterized type instead of an instance (Emet ADR 0077).",
+        example: "data Task e a = Task (Unit -> <|e> a)\n\ninstance Functor (Task e) where {\n  fmap f t = t\n}",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E03001"),
         title: "Cyclic module dependency",
         cause: "Module import graph contains a self-import or multi-module cycle",

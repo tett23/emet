@@ -64,6 +64,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   ラムダ `\x y -> e` は、書いた場所で見える変数を捕捉し、本体はできるだけ右へ伸びる。関数の引数や演算子の項に置くときは、`map (\x -> x + 1) xs` のように括弧で囲む。
 - **静的型検査、Hindley-Milner 型推論、高階カインド、GADTs、および依存精製型**：最上位の型シグネチャを必須としつつ局所束縛の型を推論し、34 の標準型クラス、高階カインド多相（HKT）、および GADTs を採用するとともに、依存型、精製型、および `assume` を最初から導入する。
   型の内側でも `forall` で量化できる。`(forall a. a -> a) -> (Int, Bool)` のようなランク N の型（型とエフェクト行を束縛できる）はシグネチャを手がかりに双方向で検査し、深い包摂はしない。引数のそろわない型シノニムは型演算子として、高階の型の引数に渡せる。
+  エフェクト行はカインド `Row` を持つので、`data Task e a = Task (Unit -> <|e> a)` のように行をパラメータに取る型を書け、`Task (<Ask>) Int` のように括弧で囲んだ行を型の適用の引数に渡せる。
 - **埋め込み `.emet` 標準ライブラリと固定幅数値演算**：70 モジュールの `.emet` 標準ライブラリ実体（`stdlib/`）を `OnceLock` 解析済みキャッシュ付きでバイナリへ埋め込み、外部ファイル非依存の `MemorySourceProvider` 解決、124 個の無修飾 `Prelude` 関数（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`、`lines`、`unlines`、`words`、`unwords`、`apply`、`until`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanr`、`splitAt`、`span`、`break`、`lookup`、`zip3`、`unzip3`、全域 `Maybe` 返却の `minimum` と `maximum`、および `mapM`、`sequence`、`mapM_`、`sequence_` を含む）、`Int8`..`Int64` と `Word8`..`Word64` と `Ratio` の固定幅演算、Golem 連携向けの `List` および `String` 関数群（`List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、`String.toNat`）、および `Inline` や `Block` などのホスト固有型を予約しない汎用名前空間を提供する。
   `Bytes.slice` は直接評価器と mSSA VM で元のバイトバッファを共有する。
   不変バイト列には `ByteString` を使い、Unicode スカラ値で数える UTF-8 テキストには `Text` を使う。

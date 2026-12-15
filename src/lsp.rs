@@ -6053,13 +6053,30 @@ fn render_type_expr(ty: &TypeExpr) -> String {
                 render_type_expr(&ty.node)
             )
         }
+        // Emet ADR 0077.
+        TypeExpr::RowArg(row) => format!("({})", render_effect_row(row)),
         _ => "_".to_owned(),
+    }
+}
+
+/// `<E1, E2 | e>`, `<|e>` or `<>`.
+fn render_effect_row(row: &crate::syntax::EffectRowExpr) -> String {
+    let items: Vec<String> = row
+        .effects
+        .iter()
+        .map(|e| render_type_expr(&e.node))
+        .collect();
+    match &row.tail {
+        Some(t) if items.is_empty() => format!("<|{}>", t.node),
+        Some(t) => format!("<{} | {}>", items.join(", "), t.node),
+        None => format!("<{}>", items.join(", ")),
     }
 }
 
 fn render_kind_expr(k: &crate::syntax::KindExpr) -> String {
     match k {
         crate::syntax::KindExpr::Star => "*".to_owned(),
+        crate::syntax::KindExpr::Row => "Row".to_owned(),
         crate::syntax::KindExpr::Value(v) => v.clone(),
         crate::syntax::KindExpr::Arrow(a, b) => match &a.node {
             crate::syntax::KindExpr::Arrow(..) => {

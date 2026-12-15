@@ -1222,7 +1222,7 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
-        Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } => TypeStruct::Con {
+        Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } | Ty::Row(_) => TypeStruct::Con {
             name: ty.to_string(),
             args: Vec::new(),
         },
@@ -1333,7 +1333,7 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
             name: l.to_string(),
             args: Vec::new(),
         },
-        TypeExpr::Arith { .. } => TypeStruct::Con {
+        TypeExpr::Arith { .. } | TypeExpr::RowArg(_) => TypeStruct::Con {
             name: format_type_expr_fallback(ty),
             args: Vec::new(),
         },
@@ -1378,6 +1378,19 @@ fn format_type_expr_fallback(ty: &TypeExpr) -> String {
         ),
         TypeExpr::IntLit(n) => n.to_string(),
         TypeExpr::Lit(l) => l.to_string(),
+        // A row argument (Emet ADR 0077).
+        TypeExpr::RowArg(row) => {
+            let items: Vec<String> = row
+                .effects
+                .iter()
+                .map(|e| format_type_expr_fallback(&e.node))
+                .collect();
+            match &row.tail {
+                Some(t) if items.is_empty() => format!("(<|{}>)", t.node),
+                Some(t) => format!("(<{} | {}>)", items.join(", "), t.node),
+                None => format!("(<{}>)", items.join(", ")),
+            }
+        }
         _ => "<type>".to_owned(),
     }
 }

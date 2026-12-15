@@ -208,6 +208,7 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 - **GADTs、依存型、精製型、および `assume`**：コンストラクタごとに明示的な結果型を定義できる GADTs（パターンマッチ時の局所型等式精製と型不整合による到達不能判定を含む）、値パラメータ `(n :: Int)`、インデックス付きデータ型（`Vec (n :: Int) a` 等）、依存関数型、および精製型（`{k :: Int | k > 0}`）を最初から言語核に組み込む。
 型検査の停止性を保つため型レベル演算と述語検証は線形整数算術（`+`, `-`, `*` および比較）等の決定可能フラグメントを主軸とし、型システムが直接証明できない不変条件を明示する構文として `assume p in e`（`p :: Bool` 必須）を提供する。
 - **ランク N の全称型と型演算子**：型の内側に `forall` を書いて多相な関数を引数やフィールドに取り、引数のそろわない型シノニムを型演算子として高階の型の引数に渡せる（[ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)）。下の「ランク N の全称型と型演算子」の節に詳細を書く。
+- **行のカインドと行の引数**：エフェクト行にカインド `Row` を与え、`data Task e a = Task (Unit -> <|e> a)` のように行をパラメータに取る型を書け、型の適用の引数に括弧で囲んだ行 `(<E1, E2 | e>)` を渡せる（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。下の「行のカインドと行の引数」の節に詳細を書く。
 
 ### ランク N の全称型と型演算子
 
@@ -215,7 +216,8 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 束縛変数は一つ以上で、無いときは構文エラーであり、カインドの注釈は `data` のパラメータと同じ形である。
 `forall` を置けるのは、シグネチャ全体、関数の矢印の引数と戻り値、構築子のフィールド、および `forall` の本体である。
 型の適用の引数とタプル型の要素に置くと `E02121` になる。
-束縛変数がエフェクト行の末尾（`<|e>`、`<E | e>`）に現れるときは行の変数であり、同じ変数を型の位置にも使うと `E02110` になる。
+束縛変数がエフェクト行の末尾（`<|e>`、`<E | e>`）に現れるときは、カインドが `Row` の行の変数であり、同じ変数を型の位置にも使うと `E02110` になる（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。
+`forall (e :: Row).` のように、行のカインドを注釈にも書ける。
 シグネチャの先頭の `forall` は、`forall` の無いシグネチャの自由な型の変数と同じく、シグネチャの先頭での量化として扱う。
 内側の `forall` に型クラスの制約を付けると `E02119` になり、制約はシグネチャの先頭にだけ書ける。
 
@@ -224,7 +226,7 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 推論した型や変数の型が `forall` の型のときは、束縛変数を新しい推論変数に置き換える。
 推論変数は `forall` を含まない型にだけ解く（可述的）。
 型の比較は単純な包摂であり、関数の矢印の内側の `forall` まで具体化する深い包摂と η 展開はしないので、`Int -> (forall a. a -> a)` の値を `forall a. Int -> a -> a` の位置に置くと `E02116` になる。
-二つの `forall` の型は、束縛変数の数と種類（型とそのカインド、または行）がそろい、両方の束縛変数を同じスコーレムに置き換えた本体が等しいときに等しい。
+二つの `forall` の型は、束縛変数の数とカインド（行の変数のカインドは `Row`）がそろい、両方の束縛変数を同じスコーレムに置き換えた本体が等しいときに等しい。
 スコーレムが具体の型や別のスコーレムと単一化されるとき（多相性が足りない）と、スコーレムを作った時点より外側で作った推論変数の解に入るとき（スコーレムの漏れ）は `E02116` であり、行のスコーレムにも同じ規則を当てる。
 GADT のパターン照合が作るスコーレムには、この二つの規則を当てない。
 
@@ -248,6 +250,7 @@ GADT のパターン照合が作るスコーレムには、この二つの規則
 そのほかの型の適用は、今までどおり頭と最後の引数に分けて解く。
 `forall` のスコーレムを含み、どちらの規則でも解けない型の適用の制約は、検査の終わりにもう一度解き、解けなければ `E02117` になる。
 型レベルの関数は型検査器の中だけの表現であり、診断では `\a. T` と表示する。
+型レベルの関数のパラメータはカインドを持ち、行のスコーレムについて抽象したパラメータのカインドは `Row` である（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。
 
 `data` と `type` の宣言のカインドは、宣言の参照関係の強連結成分ごとに推論し、成分の中で決まらないカインドの変数を `*` に倒す。
 `class` の宣言は、同じモジュールのスーパークラスの後に検査し、パラメータのカインドをメソッドとスーパークラスの制約から推論する。
@@ -275,6 +278,31 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
 部分適用した値と本体で作った関数値は呼び出し環境を保持するため、作った時点の型でメソッドを選ぶ。
 利用者が定義した型クラスの制約を持つ関数は、従来どおり辞書引数と単相化で降下する。
 
+### 行のカインドと行の引数
+
+カインドには、`*`、値種別、矢印のほかに、エフェクト行のカインド `Row` がある（[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。
+カインドの注釈の `Row` は行のカインドであり、値種別にはならないので、`Row` という名前の型を値種別に使うことはできない。
+行のカインドを持てるのは、`data` のパラメータ、`type` のパラメータ、および `forall` の束縛変数である。
+`class` と `effect` のパラメータに `Row` を含むカインドを注釈すると `E02110` になる。
+
+これらの変数をエフェクト行の末尾に使うと、注釈が無くても、そのカインドは `Row` になる。
+そのため、`data Task e a = Task (Unit -> <|e> a)` の `Task` のカインドは `Row -> * -> *` であり、`type Eff e a = Unit -> <|e> a` の `e` のカインドも `Row` である。
+同じ変数を型の位置とエフェクト行の末尾の両方に使うと、`data Bad e = Bad e (Unit -> <|e> Int)` のように `E02110` になる。
+シグネチャで暗黙に量化する変数は、今までどおり型の変数と行の変数を別に扱うので、`f :: e -> Unit -> <|e> Int` は通る。
+
+型の適用の引数には、括弧で囲んだ行 `(<E1, E2 | e>)` を渡せ、空の行は `(<>)` と書く。
+カインドが `Row` の変数は、`Task e Int` のように括弧と山括弧を付けずに渡してもよい。
+`(<Ask> Int)` のように `>` の後に `)` が続かない括弧は、今までどおり作用の注釈を付けた型として読む。
+カインドが `Row` の位置に行でない型を渡したとき（`Task Int Int`）と、行の引数をカインドが `Row` でない位置に渡したとき（`Maybe (<Ask>)`、`x :: (<Ask>)`）は `E02110` になる。
+
+型検査は、行の引数の要素をラベルの名前の順に並べ、ラベルが同じ要素は書いた順を保つ。
+そのため、`Task (<Ask, Console>) Int` と `Task (<Console, Ask>) Int` は同じ型である。
+行の引数は不変であり、行の包摂を使わないので、`Task (<Ask>) Int` の値を `Task (<Ask, Console>) Int` の位置に置くと型エラーになる。
+行の引数の単一化は、ラベルが同じ要素どうしを書いた順に組にし、残った要素を相手の行の推論変数の末尾に渡す。
+同じ名前の行の変数は、行の末尾と行の引数で同じ変数を指すので、`run :: Task e Int -> <|e> Int` を `Task (<Ask>) Int` に適用した結果の作用は `<Ask>` になる。
+型の推論変数と行の推論変数をまたいで循環する解は、occurs check で拒否する。
+インスタンスの頭に行の引数を置く（`instance Functor (Task e)`）と `E02123` になる。
+
 ## Algebraic Effect システム
 
 `emet` は `IO` モナドおよび `unsafePerformIO` を持たず、すべての作用を Koka 風の行多相 Algebraic Effect として型表現する（[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)）。
@@ -284,6 +312,7 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
   - **閉鎖エフェクト集合**：`a -> <E1, E2> b`。
   - **開放エフェクト行変数のみ**：先頭縦棒を伴う `a -> <|e> b`（例：`map :: (a -> <|e> b) -> List a -> <|e> List b`）。
   - **具体エフェクトと行変数の合成**：`a -> <E1, E2 | e> b`。
+  - **型の適用の引数としての行**：括弧で囲んだ `(<E1, E2 | e>)` を、カインドが `Row` のパラメータを持つ型構築子に渡す（`Task (<Ask>) Int`、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)）。括弧で囲むので、`<E> T` が作用の注釈であることは変わらない。
 - **宣言、発生、および捕捉**：`effect Name param* { op :: ArgTy -> RetTy ... }` でエフェクトを宣言し、`perform Name.op arg...`（一意解決時は `perform op arg...`）で作用を発行し、`handle expr with { return pat -> ... ; op pat... -> ... }` と限定継続 `resume` で捕捉（Effect Masking）する。
 `handle` 内の `return` 節は多くても 1 個に限る。
 - **エフェクト配置と未処理エフェクトのコンパイル時エラー**：等式引数数 `n` に対する `n` 番目の矢印より前の部分適用位置にはエフェクトを記述できず、またエントリポイントおよび閉鎖境界で対応ハンドラが定義されていないエフェクトが残る場合はコンパイル時エラーとする。
@@ -639,8 +668,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 
 - [ADR 0001: 言語核と構文および数値と評価モデルの確定](adr/0001-language-core-syntax-and-evaluation.md)（`superseded`、無名ラムダ式を実装しないことを [ADR 0079](adr/0079-lambda-expressions.md) が置き換える）
 - [ADR 0002: `emet.toml` と Rust 準拠のモジュール解決規則](adr/0002-project-manifest-and-module-resolution.md)（`superseded`）
-- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
-- [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う。実装を待つ）
+- [ADR 0003: 型クラス、高階カインド、GADTs、依存型、精製型、および `assume` の型システム](adr/0003-type-system-hkt-dependent-refinements.md)（`superseded`、カインド体系を [ADR 0076](adr/0076-add-rank-n-types-and-type-operators.md)、[ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md)、[ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
+- [ADR 0004: Koka 風 Algebraic Effect と開放行変数明示記法および未処理エフェクト検査](adr/0004-algebraic-effects-and-open-row-syntax.md)（`superseded`、行を型の適用の引数に置けることを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) が補う）
 - [ADR 0005: 診断設計原則と `E` と 5 桁のコード体系および `emet explain`](adr/0005-diagnostic-principles-and-explain.md)（`superseded`）
 - [ADR 0006: 木構造評価器からコンパイル基盤への段階移行、CLI 体系、および形式検証計画](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)（`superseded`）
 - [ADR 0007: Haskell 準拠の標準ライブラリと libc および OpenSSL 非依存のランタイム基盤](adr/0007-standard-library-and-independent-runtime.md)（`superseded`）
@@ -694,7 +723,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0073: LSP の予算の超過で PR の CI を落とさず、issue で知らせる](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)（`accepted`）
 - [ADR 0074: 構文エラーからの回復が、モジュールの全体の失敗にならないようにする](adr/0074-keep-syntax-recovery-from-failing-the-whole-module.md)（`accepted`）
 - [ADR 0075: 言語サーバーで、構文エラーより後ろの宣言もシンボルと名前の解決に使う](adr/0075-use-declarations-after-syntax-errors-in-the-language-server.md)（`accepted`）
-- [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。どちらも実装を待つ）
+- [ADR 0076: System Fω の型（ランク N の全称型と型演算子）を入れる](adr/0076-add-rank-n-types-and-type-operators.md)（`superseded`、実装すること 7 のカインドの扱いを [ADR 0077](adr/0077-row-kind-and-row-parameterized-types.md) と [ADR 0078](adr/0078-prenex-kind-polymorphism.md) が補う。[ADR 0078](adr/0078-prenex-kind-polymorphism.md) は実装を待つ）
+- [ADR 0077: 行のカインドと、行をパラメータに取る型](adr/0077-row-kind-and-row-parameterized-types.md)（`accepted-pending`、受けいれ条件 A2 の、作用を起こす行の引数を mCore から Wasm への経路で動かす確かめを待つ）
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
