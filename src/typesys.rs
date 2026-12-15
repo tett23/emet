@@ -12001,4 +12001,122 @@ mod tests {
         }
         assert!(solved > 0, "inference variables are solved");
     }
+
+    fn con(name: &str) -> Ty {
+        Ty::Con(name.to_owned())
+    }
+
+    fn app(f: Ty, a: Ty) -> Ty {
+        Ty::App(Box::new(f), Box::new(a))
+    }
+
+    /// `Task row Int`.
+    fn task(row: EffRow) -> Ty {
+        app(app(con("Task"), Ty::row(row)), Ty::Int)
+    }
+
+    fn closed(effects: Vec<Ty>) -> EffRow {
+        EffRow {
+            effects,
+            tail: RowTail::Closed,
+        }
+    }
+
+    fn state(t: Ty) -> Ty {
+        app(con("State"), t)
+    }
+
+    /// Runs `f` with a type engine over the empty environment.
+    fn with_engine<T>(f: impl FnOnce(&mut TypeEngine<'_>) -> T) -> T {
+        let env = TypeEnv::new(None);
+        let mut bag = DiagnosticBag::new();
+        let mut engine = TypeEngine::new("adr0077.emet", "", &env, &mut bag);
+        f(&mut engine)
+    }
+
+    #[test]
+    fn adr0077_i6_row_arguments_ignore_order() {
+        let ask_console = closed(vec![con("Ask"), con("Console")]);
+        let console_ask = closed(vec![con("Console"), con("Ask")]);
+        // The values are equal as structures.
+        assert_eq!(Ty::row(ask_console.clone()), Ty::row(console_ask.clone()));
+        assert_eq!(task(ask_console.clone()), task(console_ask.clone()));
+        with_engine(|e| {
+            let none = BTreeMap::new();
+            // Rows that are the same up to the order unify, both exactly and as subtypes.
+            let a = Ty::Row(ask_console.clone());
+            let b = Ty::Row(console_ask.clone());
+            assert!(e.unify_exact(&a, &b, &[], &none).is_ok());
+            assert!(e.unify_sub(&a, &b, &[], &none).is_ok());
+            // Other rows do not.
+            let ask = Ty::row(closed(vec![con("Ask")]));
+            assert!(e.unify_exact(&ask, &a, &[], &none).is_err());
+            assert!(e.unify_sub(&ask, &a, &[], &none).is_err());
+            assert!(
+                e.unify_exact(&task(closed(vec![con("Ask")])), &task(ask_console), &[], &none)
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn adr0077_i7_same_labels_pair_in_order() {
+        // `<State ?a, Ask, State Int>` ~ `<Ask, State Bool, State Int>`, with the elements
+        // of other labels in each order: `?a := Bool`.
+        for left_ask_first in [false, true] {
+            for right_ask_first in [false, true] {
+                with_engine(|e| {
+                    let none = BTreeMap::new();
+                    let m = e.fresh_meta();
+                    let left = if left_ask_first {
+                        vec![con("Ask"), state(m.clone()), state(Ty::Int)]
+                    } else {
+                        vec![state(m.clone()), con("Ask"), state(Ty::Int)]
+                    };
+                    let right = if right_ask_first {
+                        vec![con("Ask"), state(Ty::Bool), state(Ty::Int)]
+                    } else {
+                        vec![state(Ty::Bool), state(Ty::Int), con("Ask")]
+                    };
+                    let r = e.unify_exact(&task(closed(left)), &task(closed(right)), &[], &none);
+                    assert!(r.is_ok(), "{r:?}");
+                    assert_eq!(e.resolve(&m), Ty::Bool);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn adr0077_i12_occurs_check_crosses_rows() {
+        // `?x := Task (<|?r>) Int`, then `?r := <State ?x>`.
+        with_engine(|e| {
+            let none = BTreeMap::new();
+            let x = e.fresh_meta();
+            let r = e.fresh_row_meta();
+            assert!(e.unify_exact(&x, &task(r.clone()), &[], &none).is_ok());
+            let res = e.unify_exact(
+                &Ty::Row(r),
+                &Ty::Row(closed(vec![state(x)])),
+                &[],
+                &none,
+            );
+            assert!(res.is_err(), "a cycle through a row");
+        });
+        // The other order: `?r := <State ?x>`, then `?x := Task (<|?r>) Int`.
+        with_engine(|e| {
+            let none = BTreeMap::new();
+            let x = e.fresh_meta();
+            let r = e.fresh_row_meta();
+            assert!(
+                e.unify_exact(
+                    &Ty::Row(r.clone()),
+                    &Ty::Row(closed(vec![state(x.clone())])),
+                    &[],
+                    &none,
+                )
+                .is_ok()
+            );
+            assert!(e.unify_exact(&x, &task(r), &[], &none).is_err(), "a cycle");
+        });
+    }
 }
