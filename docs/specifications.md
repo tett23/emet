@@ -657,9 +657,10 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   Budget CI も、同じコミットの dotfiles を使う。
   `scripts/ci/test-ci-failure-workflow.sh` が、通常 CI の `rust-lint` のジョブで、これらの性質を確かめる。
 - **CI で確かめる受けいれ条件の扱い**：CI で確かめる受けいれ条件は、結果を待たずに ADR を採択し、満たさないことを Issue で追う（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
-  数の条件は予算の一覧の行にし、Budget CI の `bin/budget-check` が `budget-violation` の Issue で追う。[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) の A3（クリティカルパスの第 95 百分位が 300 s 以下）は、予算の一覧の「プルリクエスト CI 所要時間」の行が追う。
+  数の条件は予算の一覧の行にし、Budget CI の `bin/budget-check` が `budget-violation` の Issue で追う。[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) の A3、[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md) の A4、[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) の A8（いずれもクリティカルパスの第 95 百分位が 300 s 以下）は、予算の一覧の「プルリクエスト CI 所要時間」の行が追う。
   定期のワークフローのジョブの成否で決まる条件は、上の `ci-failure` の Issue で追う。
-  CI の構成を何組か並べて比べる条件（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md) の A2 と A3、[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) の A1〜A6、[Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の A3）は、まだこの仕組みにつないでおらず、その ADR は結果を待つ。
+  CI の構成を何組か並べて比べる条件のうち、[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md) の A2 と A3 は、[3組の比較](research/2026-12-13-pr-ci-split-and-rust-profiling.md#wasi-と-lsp-のホストビルド削減)で確かめた。
+  [Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) の A1〜A6 と [Emet ADR 0066](adr/0066-keep-the-musl-target-cache-and-save-it-only-on-main.md) の A3 は、比べるワークフローと判定のスクリプトを ADR で決めておらず、この二つの ADR は結果を待つ。
 
 文書検査の `adr` ジョブは、adr-guard v0.14.0 を使う（[ADR 0042](adr/0042-update-adr-guard-to-v0.14.0.md)）。
 
@@ -715,6 +716,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0050: コンパイラプラグマ構文の禁止と診断コード E01015 の定義](adr/0050-disallow-compiler-pragmas.md)（`accepted`）
 - [ADR 0051: Bytes と ByteString の不変バッファを共有する](adr/0051-share-bytes-and-bytestring-storage.md)（`accepted`）
 - [ADR 0052: 遅延して関数を適用する型クラスのコールバックを純粋にする](adr/0052-pure-typeclass-adapter-callbacks.md)（`accepted`）
+- [ADR 0060: WASI と LSP の専用ジョブから重複するホストビルドを除く](adr/0060-remove-redundant-host-builds-from-ci.md)（`superseded`、LSP の予算の超過で失敗させる判定は [ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md) が置き換える）
 - [ADR 0063: ソースの構文解析を peg-hs に置き換える](adr/0063-parse-sources-with-peg-hs.md)（`superseded`、不変条件 I1、I2、I9 は [ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md) が、「ファジング、CI、文書」の musl、ファジング、`wasm32-wasip1` の手順は [ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md) が置き換える）
 - [ADR 0068: 回復の一致をゆるめ、構文木を再帰なしでたどる](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)（`accepted`）
 - [ADR 0070: peg-hs を musl の CI とファジングに組み込む](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)（`superseded`）
