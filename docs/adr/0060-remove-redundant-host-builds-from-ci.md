@@ -1,6 +1,6 @@
 # ADR 0060: WASI と LSP の専用ジョブから重複するホストビルドを除く
 
-Status: superseded-pending [{"part":"LSP の予算の超過で失敗させる判定","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace","note":"I3、節の 50〜51 行、テスト設計の判定の試験"}]
+Status: superseded [{"part":"LSP の予算の超過で失敗させる判定","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace","note":"I3、節の 50〜51 行、テスト設計の判定の試験"}]
 
 ## 文脈
 
