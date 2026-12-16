@@ -25,3 +25,35 @@ pub elems :: Map k v -> List v
 pub map :: (v -> <|e> w) -> Map k v -> <|e> Map k w
 
 pub union :: Ord k => Map k v -> Map k v -> Map k v
+
+pub unionWith :: Ord k => (v -> v -> v) -> Map k v -> Map k v -> Map k v
+
+pub intersection :: Ord k => Map k v -> Map k w -> Map k v
+
+pub intersectionWith :: Ord k => (v -> w -> x) -> Map k v -> Map k w -> Map k x
+
+pub difference :: Ord k => Map k v -> Map k w -> Map k v
+
+pub filter :: (v -> Bool) -> Map k v -> Map k v
+
+pub filterWithKey :: (k -> v -> Bool) -> Map k v -> Map k v
+
+pub mapWithKey :: (k -> v -> w) -> Map k v -> Map k w
+
+pub foldlWithKey :: (a -> k -> v -> a) -> a -> Map k v -> a
+
+pub foldrWithKey :: (k -> v -> a -> a) -> a -> Map k v -> a
+
+pub adjust :: Ord k => (v -> v) -> k -> Map k v -> Map k v
+
+pub update :: Ord k => (v -> Maybe v) -> k -> Map k v -> Map k v
+
+pub alter :: Ord k => (Maybe v -> Maybe v) -> k -> Map k v -> Map k v
+
+pub findWithDefault :: Ord k => v -> k -> Map k v -> v
+
+pub lookupMin :: Map k v -> Maybe (k, v)
+
+pub lookupMax :: Map k v -> Maybe (k, v)
+
+pub mapMaybe :: (v -> Maybe w) -> Map k v -> Map k w

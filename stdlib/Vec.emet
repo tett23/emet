@@ -1,0 +1,20 @@
+import std::Fin
+
+pub data Vec (n :: Int) a where {
+  Nil :: Vec 0 a
+  Cons :: a -> Vec n a -> Vec (n + 1) a
+}
+
+pub head :: Vec (n + 1) a -> a
+
+pub tail :: Vec (n + 1) a -> Vec n a
+
+pub append :: Vec m a -> Vec n a -> Vec (m + n) a
+
+pub zipWith :: (a -> b -> c) -> Vec n a -> Vec n b -> Vec n c
+
+pub index :: Vec n a -> Fin n -> a
+
+pub toList :: Vec n a -> List a
+
+pub length :: Vec n a -> Int

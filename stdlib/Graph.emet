@@ -1,0 +1,19 @@
+pub type Vertex = Int
+
+pub type Edge = (Int, Int)
+
+pub type Bounds = (Int, Int)
+
+pub buildG :: Bounds -> List Edge -> Graph
+
+pub vertices :: Graph -> List Vertex
+
+pub edges :: Graph -> List Edge
+
+pub topSort :: Graph -> List Vertex
+
+pub scc :: Graph -> List (List Vertex)
+
+pub reachable :: Graph -> Vertex -> List Vertex
+
+pub path :: Graph -> Vertex -> Vertex -> Bool

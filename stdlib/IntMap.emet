@@ -1,0 +1,29 @@
+pub empty :: IntMap a
+
+pub singleton :: Int -> a -> IntMap a
+
+pub insert :: Int -> a -> IntMap a -> IntMap a
+
+pub lookup :: Int -> IntMap a -> Maybe a
+
+pub delete :: Int -> IntMap a -> IntMap a
+
+pub member :: Int -> IntMap a -> Bool
+
+pub size :: IntMap a -> Int
+
+pub null :: IntMap a -> Bool
+
+pub union :: IntMap a -> IntMap a -> IntMap a
+
+pub unionWith :: (a -> a -> a) -> IntMap a -> IntMap a -> IntMap a
+
+pub intersection :: IntMap a -> IntMap b -> IntMap a
+
+pub difference :: IntMap a -> IntMap b -> IntMap a
+
+pub foldlWithKey :: (b -> Int -> a -> b) -> b -> IntMap a -> b
+
+pub toList :: IntMap a -> List (Int, a)
+
+pub fromList :: List (Int, a) -> IntMap a

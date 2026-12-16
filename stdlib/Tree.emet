@@ -1,0 +1,15 @@
+pub data Tree a = Node a (List (Tree a))
+
+pub type Forest a = List (Tree a)
+
+pub rootLabel :: Tree a -> a
+
+pub subForest :: Tree a -> Forest a
+
+pub flatten :: Tree a -> List a
+
+pub levels :: Tree a -> List (List a)
+
+pub unfoldTree :: (b -> (a, List b)) -> b -> Tree a
+
+pub unfoldForest :: (b -> (a, List b)) -> List b -> Forest a

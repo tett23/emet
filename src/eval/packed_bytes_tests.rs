@@ -23,7 +23,7 @@ fn public_bytes(bytes: &[u8]) -> Value {
 fn adr0051_i2_freeze_and_slice() {
     let program = Program::from_module(&Module::default());
     let config = EvalConfig::default();
-    let machine = Machine::new(&program, &config, None);
+    let mut machine = Machine::new(&program, &config, None);
     let input: Vec<u8> = (0..(1 << 20)).map(|i| i as u8).collect();
     let base = pack_bytes(input.as_slice());
     let selected = machine
@@ -59,7 +59,7 @@ fn adr0051_i2_freeze_and_slice() {
 fn adr0051_i3_a2_public_round_trip() {
     let program = Program::from_module(&Module::default());
     let config = EvalConfig::default();
-    let machine = Machine::new(&program, &config, None);
+    let mut machine = Machine::new(&program, &config, None);
     for raw in [vec![], vec![255], vec![0, 1, 2, 3]] {
         let public = public_bytes(&raw);
         let packed = value_to_runtime(public.clone());
