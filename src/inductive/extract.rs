@@ -400,7 +400,7 @@ type Branch<'a> = (
 fn simple(body: &EqBody, span: ByteRange) -> Result<&Spanned<Expr>, ByteRange> {
     match body {
         EqBody::Simple(expr) => Ok(expr),
-        EqBody::Guarded(_) => Err(span),
+        EqBody::Guarded(_) | EqBody::With { .. } => Err(span),
     }
 }
 

@@ -18,9 +18,9 @@ use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
     DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
-    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Pattern,
-    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam, VisibilitySpec,
-    WhereItem,
+    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Multiplicity,
+    Pattern, RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeParam,
+    VisibilitySpec, WhereItem,
 };
 
 /// Source coordinate in `peg-hs` JSON (`offset` 0-based UTF-8 bytes, 1-based line/column).
@@ -2715,6 +2715,7 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
                 Some(ev) => Some(convert_effect_row(ev)?),
             };
             Ok(TypeExpr::Fun {
+                multiplicity: Multiplicity::Many,
                 param: Box::new(Spanned::new(p, zero_span())),
                 effect,
                 ret: Box::new(Spanned::new(r, zero_span())),
@@ -2730,6 +2731,7 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
                 Some(ev) => Some(convert_effect_row(ev)?),
             };
             Ok(TypeExpr::DepFun {
+                multiplicity: Multiplicity::Many,
                 param_name,
                 param: Box::new(Spanned::new(p, zero_span())),
                 effect,

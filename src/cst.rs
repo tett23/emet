@@ -11,8 +11,8 @@ use crate::peg_json::{CstElementType, CstNode, PegSyntaxError};
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
     DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
-    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Pattern,
-    RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
+    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Multiplicity,
+    Pattern, RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
     VisibilitySpec, WhereItem,
 };
 use crate::syntax::{LosslessTokKind, LosslessToken};
@@ -656,7 +656,7 @@ fn child_levels(n: &CstNode, e: &[&CstNode]) -> Vec<usize> {
         // parse_effect_annotated_type.
         "EffType" => at(&[1]),
         // parse_dep_fun_type: the parameter and the result type.
-        "DepFun" => rules(&|c| !kind_is(c, "EffectRow")),
+        "DepFun" | "QttDepFun" => rules(&|c| !kind_is(c, "EffectRow")),
         // The body of `forall binders. T` (Emet ADR 0076).
         "ForallType" => at(&[e.len().saturating_sub(1)]),
         // finish_fun_type, finish_constrained_type: the type after `->` or `=>`.
@@ -1042,11 +1042,11 @@ fn conversions(kind: &str) -> &'static [Conv] {
         | "Mul" | "Unary" | "App" | "LazyE" | "Postfix" | "Paren" | "ListE" | "RecordE"
         | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
         | "Assume" | "Lambda" => &[Conv::Expr],
-        "TypeHole" | "EffType" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp" | "TParen"
-        | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower" | "ForallType"
-        | "TRowArg" => &[Conv::Type],
-        "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit" | "PNeg"
-        | "PList" | "PParen" => &[Conv::Pattern],
+        "TypeHole" | "EffType" | "QttDepFun" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp"
+        | "TParen" | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower"
+        | "ForallType" | "TRowArg" => &[Conv::Type],
+        "OrPat" | "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit"
+        | "PNeg" | "PList" | "PParen" => &[Conv::Pattern],
         "Kind" => &[Conv::Kind],
         "KindAtom" => &[Conv::KindAtom],
         "AnnValue" => &[Conv::AnnotationValue],
@@ -1894,6 +1894,42 @@ fn sig_parts(cx: &mut Cx<'_>, n: &CstNode) -> R<(String, bool, Option<Spanned<Ty
     }
 }
 
+fn parse_mult_lit(cx: &Cx<'_>, n: &CstNode) -> R<Multiplicity> {
+    let r = cx.range(n)?;
+    let text = cx.source[r.start..r.end].trim();
+    match text {
+        "0" => Ok(Multiplicity::Zero),
+        "1" => Ok(Multiplicity::One),
+        "ω" | "w" => Ok(Multiplicity::Many),
+        other => malformed(format!("unknown multiplicity `{other}`")),
+    }
+}
+
+fn with_body(cx: &mut Cx<'_>, n: &CstNode) -> R<EqBody> {
+    let e = els(n);
+    let mut scrutinee = None;
+    let mut branches = Vec::new();
+    for c in e {
+        if is_token(c) {
+            continue;
+        }
+        if kind_is(c, "CaseBody") {
+            for b in els(c).into_iter().filter(|x| kind_is(x, "CaseBranch")) {
+                branches.push(case_branch(cx, b)?);
+            }
+        } else if scrutinee.is_none() {
+            scrutinee = Some(expr(cx, c)?);
+        }
+    }
+    let Some(scrutinee) = scrutinee else {
+        return malformed("`with` abstraction without scrutinee");
+    };
+    Ok(EqBody::With {
+        scrutinee: Box::new(scrutinee),
+        branches,
+    })
+}
+
 fn fun_eq_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
     let e = els(n);
     let is_lazy = e.first().is_some_and(|c| tok(c, "KwLazy"));
@@ -1913,6 +1949,7 @@ fn fun_eq_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<FunEq> {
                 }
             }
             "EqBody" => body = Some(eq_body(cx, c, "Eq")?),
+            "WithBody" => body = Some(with_body(cx, c)?),
             "WhereClause" => where_clauses.push(where_clause(cx, c)?),
             other => return malformed(format!("unexpected `{other}` in equation")),
         }
@@ -2068,25 +2105,76 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                 span,
             )
         }
-        "DepFun" => {
+        "QttDepFun" => {
             let start = cx.first_start(n)?;
-            let name = tok_text(
+            let mult = parse_mult_lit(
                 cx,
                 e.get(1)
+                    .copied()
+                    .map_or_else(|| malformed("QTT multiplicity"), Ok)?,
+            )?;
+            let name = tok_text(
+                cx,
+                e.get(2)
                     .copied()
                     .map_or_else(|| malformed("dependent parameter"), Ok)?,
                 "Lower",
             )?;
             let Some(param) = type_expr(
                 cx,
-                e.get(3)
+                e.get(4)
                     .copied()
                     .map_or_else(|| malformed("dependent parameter type"), Ok)?,
             )?
             else {
                 return Ok(None);
             };
-            let (effect, ret) = match &e[6..] {
+            let (effect, ret) = match &e[7..] {
+                [row, ret] => (Some(effect_row(cx, row)?), *ret),
+                [ret] => (None, *ret),
+                _ => return malformed("QTT dependent function type"),
+            };
+            let Some(ret) = type_expr(cx, ret)? else {
+                return Ok(None);
+            };
+            let span = ByteRange::new(start, ret.span.end);
+            Spanned::new(
+                TypeExpr::DepFun {
+                    multiplicity: mult,
+                    param_name: name,
+                    param: Box::new(param),
+                    effect,
+                    ret: Box::new(ret),
+                },
+                span,
+            )
+        }
+        "DepFun" => {
+            let start = cx.first_start(n)?;
+            let has_mult = e.get(1).is_some_and(|c| kind_is(c, "MultLit"));
+            let mult = if has_mult {
+                parse_mult_lit(cx, e[1])?
+            } else {
+                Multiplicity::Many
+            };
+            let off = usize::from(has_mult);
+            let name = tok_text(
+                cx,
+                e.get(1 + off)
+                    .copied()
+                    .map_or_else(|| malformed("dependent parameter"), Ok)?,
+                "Lower",
+            )?;
+            let Some(param) = type_expr(
+                cx,
+                e.get(3 + off)
+                    .copied()
+                    .map_or_else(|| malformed("dependent parameter type"), Ok)?,
+            )?
+            else {
+                return Ok(None);
+            };
+            let (effect, ret) = match &e[6 + off..] {
                 [row, ret] => (Some(effect_row(cx, row)?), *ret),
                 [ret] => (None, *ret),
                 _ => return malformed("dependent function type"),
@@ -2097,6 +2185,7 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
             let span = ByteRange::new(start, ret.span.end);
             Spanned::new(
                 TypeExpr::DepFun {
+                    multiplicity: mult,
                     param_name: name,
                     param: Box::new(param),
                     effect,
@@ -2131,6 +2220,15 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                         span,
                     )
                 } else {
+                    let multiplicity = if kind_is(op, "MultArrow") {
+                        if let Some(m) = els(op).into_iter().find(|c| kind_is(c, "MultLit")) {
+                            parse_mult_lit(cx, m)?
+                        } else {
+                            Multiplicity::Many
+                        }
+                    } else {
+                        Multiplicity::Many
+                    };
                     let (effect, rhs) = match rest {
                         [row, rhs] => (Some(effect_row(cx, row)?), *rhs),
                         [rhs] => (None, *rhs),
@@ -2143,6 +2241,7 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                     let span = ByteRange::new(lhs.span.start, rhs.span.end);
                     Spanned::new(
                         TypeExpr::Fun {
+                            multiplicity,
                             param: Box::new(lhs),
                             effect,
                             ret: Box::new(rhs),
@@ -2482,6 +2581,20 @@ fn pattern_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
     let e = els(n);
     let span = cx.whole(n)?;
     let p = match base_kind(&n.kind) {
+        "OrPat" => {
+            let items: Vec<Spanned<Pattern>> = e
+                .iter()
+                .filter(|c| !is_token(c))
+                .map(|c| pattern(cx, c))
+                .collect::<R<_>>()?;
+            if items.len() == 1 {
+                return items
+                    .into_iter()
+                    .next()
+                    .map_or_else(|| malformed("empty or-pattern"), Ok);
+            }
+            Pattern::Or(items)
+        }
         "Pat" => match e.as_slice() {
             [p] => return pattern(cx, p),
             [h, _, t] => {
@@ -2992,6 +3105,7 @@ fn case_branch_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<CaseBranch>> {
     for c in rest {
         match base_kind(&c.kind) {
             "CaseArrow" => body = Some(eq_body(cx, c, "Arrow")?),
+            "WithBody" => body = Some(with_body(cx, c)?),
             "CaseGuard" => guards.push(guard_branch(cx, c)?),
             "WhereClause" => {
                 let wspan = cx.whole(c)?;
