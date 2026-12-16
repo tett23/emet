@@ -81,7 +81,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   戻り値として渡した局所関数は、後の呼び出しに必要な束縛を保持する。
 - **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印上の明示的エフェクト行（`<|e>` や `<E1 | e>`）で表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
 - **引数つきのエフェクト行の要素**：要素は、リテラル、リテラルのタプル、依存関数の引数のどれかを引数に一つ取れる（`<File "data/words.tsv">`、`<Http ("GET", "example.com", 443)>`、`(path :: String) -> <File path> String`）。引数なしの `File` は `File` と `File "s"` の両方の要求を満たし、`File "s"` は `File "s"` の要求だけを満たす。同じラベルの重複は `E04003` とする。`ExportInfo` と C ABI は、この要素を `File "a"` の形の文字列で渡す。
-- **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
+- **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し（`absurd` パターン `()`、`OrPatterns`、`with` 抽象を含む）、QTT 数量（`0` 消去、`1` 線形性、`ω`、[ADR 0087](docs/adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)）、行多相レコード `{ x :: Int | r }` と `DerivingVia` / `Generic`（[ADR 0086](docs/adr/0086-row-polymorphic-records-and-deriving-via.md)）、ならびに Generalized Evidence Passing と Perceus 参照カウント再利用最適化（[ADR 0088](docs/adr/0088-evidence-passing-effects-and-perceus-reuse.md)）を備え、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
 
 [Typeclassopedia のモジュール](docs/adr/0044-typeclassopedia-hierarchy.md)は、選択やコモナドやアローの標準コンビネータを提供する。
 コンビネータやラッパ型は、対応するモジュールを取り込んで使う。

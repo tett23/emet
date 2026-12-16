@@ -1,6 +1,6 @@
 # ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
