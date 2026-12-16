@@ -1,0 +1,29 @@
+import std::Ix
+
+pub array :: Ix i => (i, i) -> List (i, e) -> Maybe (Array i e)
+
+pub listArray :: Ix i => (i, i) -> List e -> Maybe (Array i e)
+
+pub bounds :: Array i e -> (i, i)
+
+pub at :: Ix i => Array i e -> i -> Maybe e
+
+pub elems :: Array i e -> List e
+
+pub indices :: Ix i => Array i e -> List i
+
+pub assocs :: Ix i => Array i e -> List (i, e)
+
+pub accumArray :: Ix i => (e -> a -> e) -> e -> (i, i) -> List (i, a) -> Maybe (Array i e)
+
+pub ixmap :: (Ix i, Ix j) => (i, i) -> (i -> j) -> Array j e -> Maybe (Array i e)
+
+pub denseFromList :: List a -> DenseArray a
+
+pub denseToList :: DenseArray a -> List a
+
+pub denseLength :: DenseArray a -> Int
+
+pub denseAt :: DenseArray a -> Int -> Maybe a
+
+pub denseSlice :: Int -> Int -> DenseArray a -> DenseArray a

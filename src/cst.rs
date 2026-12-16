@@ -3770,10 +3770,20 @@ mod adr0068 {
                 let results = record::corpus()
                     .into_iter()
                     .map(|entry| {
-                        let text = std::fs::read_to_string(record::record_path(&entry.source))
+                        let rec_path = record::record_path(&entry.source);
+                        let (got, out) = peg_record(&backend, &entry.source);
+                        if !rec_path.exists()
+                            && std::env::var_os("EMET_ADR0068_UPDATE_MISSING").is_some()
+                        {
+                            if let Some(parent) = rec_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            std::fs::write(&rec_path, record::render(&got))
+                                .expect("write missing record");
+                        }
+                        let text = std::fs::read_to_string(&rec_path)
                             .expect("record exists for every corpus entry");
                         let want = record::parse(&text).expect("record parses");
-                        let (got, out) = peg_record(&backend, &entry.source);
                         let lossless = out
                             .as_ref()
                             .is_some_and(|o| token_text(&o.cst) == entry.source);

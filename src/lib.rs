@@ -3,6 +3,7 @@
 pub mod cbor;
 pub mod check;
 pub mod compiler;
+pub mod containers;
 pub mod cst;
 pub mod diagnostic;
 pub mod effects;

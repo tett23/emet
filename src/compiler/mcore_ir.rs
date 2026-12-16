@@ -1766,6 +1766,10 @@ impl<'a> LowerIrCtx<'a> {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
                 if !self.defined_funcs.contains(func)
+                    && let Some(prim) = lower_mutable_prim(func, &lowered_args)
+                {
+                    prim
+                } else if !self.defined_funcs.contains(func)
                     && let Some(arity) = builtin_arity(func)
                 {
                     self.ensure_builtin(func, arity, BuiltinKind::Stub);
@@ -2127,6 +2131,23 @@ fn bigint_to_i64(n: &BigInt) -> Option<i64> {
     } else {
         i64::try_from(mag).ok()
     }
+}
+
+fn lower_mutable_prim(func: &str, args: &[FrontendExpr]) -> Option<FrontendExpr> {
+    let op = match (func, args.len()) {
+        ("ST.newSTRef" | "Mut.newMutRef", 1) => FrontendPrimOp::RefNew,
+        ("ST.readSTRef" | "Mut.readMutRef", 1) => FrontendPrimOp::RefGet,
+        ("ST.writeSTRef" | "Mut.writeMutRef", 2) => FrontendPrimOp::RefSet,
+        ("ST.newSTArray" | "Mut.newMutArray", 2) => FrontendPrimOp::ArrayNew,
+        ("Array.denseLength", 1) => FrontendPrimOp::ArrayLen,
+        ("ST.readSTArray" | "Mut.readMutArray", 2) => FrontendPrimOp::ArrayGet,
+        ("ST.writeSTArray" | "Mut.writeMutArray", 3) => FrontendPrimOp::ArraySet,
+        _ => return None,
+    };
+    Some(FrontendExpr::Prim {
+        op,
+        args: args.to_vec(),
+    })
 }
 
 fn is_zero_lit(expr: &CoreExpr) -> bool {

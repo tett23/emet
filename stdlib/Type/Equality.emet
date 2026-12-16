@@ -1,0 +1,9 @@
+pub data EqType (a :: k) (b :: k) where {
+  Refl :: EqType a a
+}
+
+pub sym :: EqType a b -> EqType b a
+
+pub trans :: EqType a b -> EqType b c -> EqType a c
+
+pub castWith :: EqType a b -> a -> b

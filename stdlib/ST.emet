@@ -1,0 +1,24 @@
+import std::Ix
+import std::Array
+
+pub runST :: forall a (e :: Row). (forall s. Unit -> <ST s | e> a) -> <|e> a
+
+pub newSTRef :: a -> <ST s> (STRef s a)
+
+pub readSTRef :: STRef s a -> <ST s> a
+
+pub writeSTRef :: STRef s a -> a -> <ST s> Unit
+
+pub modifySTRef :: STRef s a -> (a -> a) -> <ST s> Unit
+
+pub newSTArray :: Ix i => (i, i) -> e -> <ST s> (STArray s i e)
+
+pub readSTArray :: Ix i => STArray s i e -> i -> <ST s> (Maybe e)
+
+pub writeSTArray :: Ix i => STArray s i e -> i -> e -> <ST s> Bool
+
+pub boundsSTArray :: STArray s i e -> <ST s> (i, i)
+
+pub freeze :: STArray s i e -> <ST s> (Array i e)
+
+pub thaw :: Array i e -> <ST s> (STArray s i e)

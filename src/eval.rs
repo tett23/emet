@@ -180,6 +180,16 @@ enum RuntimeVal {
     Bytes(ByteSlice),
     ByteString(ByteSlice),
     Text(TextSlice),
+    MapTree(Rc<crate::containers::AvlMapNode<RuntimeVal, RuntimeVal>>),
+    SetTree(Rc<crate::containers::AvlSetNode<RuntimeVal>>),
+    IntMapTree(Rc<crate::containers::AvlMapNode<i64, RuntimeVal>>),
+    IntSetTree(Rc<crate::containers::AvlSetNode<i64>>),
+    SeqTree(Rc<crate::containers::AvlSeqNode<RuntimeVal>>),
+    GraphVal(Rc<crate::containers::GraphData>),
+    ArrayVal(Rc<ArrayData>),
+    DenseArrayVal(Rc<[RuntimeVal]>),
+    MutRefVal(Rc<std::cell::RefCell<RuntimeVal>>),
+    MutArrayVal(Rc<std::cell::RefCell<MutArrayData>>),
     Data {
         type_name: String,
         ctor_name: String,
@@ -1336,6 +1346,36 @@ impl Program {
             },
         );
         ctor_order.insert("NonEmpty".to_owned(), 0);
+        for (idx, (cname, tname, arity)) in [
+            ("EmptyL", "ViewL", 0),
+            ("ConsL", "ViewL", 2),
+            ("EmptyR", "ViewR", 0),
+            ("SnocR", "ViewR", 2),
+            ("Node", "Tree", 2),
+            ("Proxy", "Proxy", 0),
+            ("Refl", "EqType", 0),
+            ("FZ", "Fin", 0),
+            ("FS", "Fin", 1),
+            ("Nil", "Vec", 0),
+            ("Cons", "Vec", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctor_order.insert(cname.to_owned(), idx % 2);
+            ctors.insert(
+                cname.to_owned(),
+                CtorDef {
+                    type_name: tname.to_owned(),
+                    ctor_name: cname.to_owned(),
+                    type_module: None,
+                    arity,
+                    field_names: None,
+                    type_params: vec!["a".to_owned()],
+                    field_types: Vec::new(),
+                },
+            );
+        }
         for name in crate::stdlib::TYPECLASSOPEDIA_MODULES {
             let Some(module) = crate::stdlib::parsed_stdlib_module(name) else {
                 continue;
@@ -2655,6 +2695,12 @@ fn lower_expr_node(
                     canonical: Rc::from(spec.canonical),
                     arity: spec.arity,
                 })
+            } else if segs.len() >= 2
+                && let Some(sym) = segs.last()
+                && crate::stdlib::is_std_module(&segs[..segs.len() - 1])
+                && sym.chars().next().is_some_and(char::is_uppercase)
+            {
+                EvalExpr::Con(Rc::from(sym.as_str()))
             } else {
                 let len = segs.len();
                 let mod_full: Rc<str> = if len >= 2 {
@@ -3446,6 +3492,132 @@ fn runtime_to_value(val: &RuntimeVal) -> Value {
         RuntimeVal::Bytes(bytes) => crate::runtime::bytes_to_value(bytes.as_slice()),
         RuntimeVal::ByteString(bytes) => Value::ByteString(bytes.as_slice().to_vec()),
         RuntimeVal::Text(text) => Value::Text(text.as_str().to_owned()),
+        RuntimeVal::MapTree(tree) => {
+            let pairs = tree
+                .to_vec()
+                .into_iter()
+                .map(|(k, v)| Value::Tuple(vec![runtime_to_value(&k), runtime_to_value(&v)]))
+                .collect();
+            Value::Data {
+                type_name: "Map".to_owned(),
+                ctor_name: "Map".to_owned(),
+                type_module: None,
+                fields: vec![Value::List(pairs)],
+                field_names: None,
+            }
+        }
+        RuntimeVal::SetTree(tree) => {
+            let items = tree.to_vec().iter().map(runtime_to_value).collect();
+            Value::Data {
+                type_name: "Set".to_owned(),
+                ctor_name: "Set".to_owned(),
+                type_module: None,
+                fields: vec![Value::List(items)],
+                field_names: None,
+            }
+        }
+        RuntimeVal::IntMapTree(tree) => {
+            let pairs = tree
+                .to_vec()
+                .into_iter()
+                .map(|(k, v)| {
+                    Value::Tuple(vec![Value::Int(BigInt::from_i64(k)), runtime_to_value(&v)])
+                })
+                .collect();
+            Value::Data {
+                type_name: "IntMap".to_owned(),
+                ctor_name: "IntMap".to_owned(),
+                type_module: None,
+                fields: vec![Value::List(pairs)],
+                field_names: None,
+            }
+        }
+        RuntimeVal::IntSetTree(tree) => {
+            let items = tree
+                .to_vec()
+                .into_iter()
+                .map(|x| Value::Int(BigInt::from_i64(x)))
+                .collect();
+            Value::Data {
+                type_name: "IntSet".to_owned(),
+                ctor_name: "IntSet".to_owned(),
+                type_module: None,
+                fields: vec![Value::List(items)],
+                field_names: None,
+            }
+        }
+        RuntimeVal::SeqTree(tree) => {
+            let items = tree.to_vec().iter().map(runtime_to_value).collect();
+            Value::Data {
+                type_name: "Seq".to_owned(),
+                ctor_name: "Seq".to_owned(),
+                type_module: None,
+                fields: vec![Value::List(items)],
+                field_names: None,
+            }
+        }
+        RuntimeVal::GraphVal(g) => {
+            let edges = g
+                .edge_list
+                .iter()
+                .map(|&(u, v)| {
+                    Value::Tuple(vec![
+                        Value::Int(BigInt::from_i64(u)),
+                        Value::Int(BigInt::from_i64(v)),
+                    ])
+                })
+                .collect();
+            Value::Data {
+                type_name: "Graph".to_owned(),
+                ctor_name: "Graph".to_owned(),
+                type_module: None,
+                fields: vec![
+                    Value::Tuple(vec![
+                        Value::Int(BigInt::from_i64(g.bounds.0)),
+                        Value::Int(BigInt::from_i64(g.bounds.1)),
+                    ]),
+                    Value::List(edges),
+                ],
+                field_names: None,
+            }
+        }
+        RuntimeVal::ArrayVal(arr) => Value::Data {
+            type_name: "Array".to_owned(),
+            ctor_name: "Array".to_owned(),
+            type_module: None,
+            fields: vec![
+                Value::Tuple(vec![runtime_to_value(&arr.lo), runtime_to_value(&arr.hi)]),
+                Value::List(arr.elems.iter().map(runtime_to_value).collect()),
+            ],
+            field_names: None,
+        },
+        RuntimeVal::DenseArrayVal(elems) => Value::Data {
+            type_name: "DenseArray".to_owned(),
+            ctor_name: "DenseArray".to_owned(),
+            type_module: None,
+            fields: vec![Value::List(elems.iter().map(runtime_to_value).collect())],
+            field_names: None,
+        },
+        RuntimeVal::MutRefVal(cell) => Value::Data {
+            type_name: "MutRef".to_owned(),
+            ctor_name: "MutRef".to_owned(),
+            type_module: None,
+            fields: vec![runtime_to_value(&cell.borrow())],
+            field_names: None,
+        },
+        RuntimeVal::MutArrayVal(arr) => {
+            let arr = arr.borrow();
+            Value::Data {
+                type_name: "MutArray".to_owned(),
+                ctor_name: "MutArray".to_owned(),
+                type_module: None,
+                fields: vec![
+                    Value::Tuple(vec![runtime_to_value(&arr.lo), runtime_to_value(&arr.hi)]),
+                    Value::List(arr.elems.iter().map(runtime_to_value).collect()),
+                ],
+                field_names: None,
+            }
+        }
         RuntimeVal::Unit => Value::Unit,
         RuntimeVal::Bool(b) => Value::Bool(*b),
         RuntimeVal::Nat(n) => Value::Nat(n.clone()),
@@ -3714,6 +3886,22 @@ enum TraverseKind {
     NonEmpty,
     EitherRight,
     Map(Vec<RuntimeVal>),
+    Array(Box<(RuntimeVal, RuntimeVal)>),
+    DenseArray,
+}
+
+#[derive(Debug, Clone)]
+struct ArrayData {
+    lo: RuntimeVal,
+    hi: RuntimeVal,
+    elems: Rc<[RuntimeVal]>,
+}
+
+#[derive(Debug, Clone)]
+struct MutArrayData {
+    lo: RuntimeVal,
+    hi: RuntimeVal,
+    elems: Vec<RuntimeVal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6943,6 +7131,33 @@ impl<'a> Machine<'a> {
         res
     }
 
+    fn eval_unfold_tree(&mut self, f: RuntimeVal, seed: RuntimeVal) -> EvalRes<RuntimeVal> {
+        let pair = self.eval_pure_subcall(f.clone(), vec![seed])?;
+        let RuntimeVal::Tuple(mut elems) = pair else {
+            return Err(Self::err("E02101", "Tree.unfoldTree expects (a, List b)"));
+        };
+        if elems.len() != 2 {
+            return Err(Self::err("E02101", "Tree.unfoldTree expects 2-tuple"));
+        }
+        let seeds_val = elems.pop().unwrap();
+        let label = elems.pop().unwrap();
+        let RuntimeVal::List(cell) = seeds_val else {
+            return Err(Self::err("E02101", "Tree.unfoldTree expects List b"));
+        };
+        let mut children = Vec::new();
+        for s in list_cell_to_vec(&cell) {
+            children.push(self.eval_unfold_tree(f.clone(), s)?);
+        }
+        Ok(RuntimeVal::Data {
+            type_name: "Tree".to_owned(),
+            ctor_name: "Node".to_owned(),
+            type_module: None,
+            fields: vec![label, vec_to_list_val(children)],
+            field_names: None,
+            test_registration: None,
+        })
+    }
+
     fn eval_pure_subcall(
         &mut self,
         fn_val: RuntimeVal,
@@ -7465,6 +7680,9 @@ impl<'a> Machine<'a> {
                 match x {
                     RuntimeVal::List(_) => {
                         self.eval_builtin_fn_control("List.map", vec![f, x], tail)
+                    }
+                    RuntimeVal::MapTree(_) => {
+                        self.eval_builtin_fn_control("Map.map", vec![f, x], tail)
                     }
                     RuntimeVal::Data { ref type_name, .. } if type_name == "Map" => {
                         self.eval_builtin_fn_control("Map.map", vec![f, x], tail)
@@ -8656,6 +8874,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
+            ("ST.runST", [_]) | ("Mut.runMut", [_]) => {
+                let f = args.pop().unwrap();
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], tail)
+            }
             ("Map.map", [_, _]) => {
                 let m = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -9597,7 +9819,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn eval_builtin_fn(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
+    fn eval_builtin_fn(&mut self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
         match (name, args) {
             ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
@@ -10419,46 +10641,51 @@ impl<'a> Machine<'a> {
                 let digest = crate::runtime::crypto::Sha256::digest(&bytes);
                 Ok(pack_bytes(digest.as_slice()))
             }
-            ("Map.empty", []) => Ok(pack_map_entries(Vec::new())),
-            ("Map.singleton", [k, v]) => Ok(pack_map_entries(vec![(k.clone(), v.clone())])),
+            ("Map.empty", []) => Ok(RuntimeVal::MapTree(crate::containers::AvlMapNode::empty())),
+            ("Map.singleton", [k, v]) => Ok(RuntimeVal::MapTree(
+                crate::containers::AvlMapNode::singleton(k.clone(), v.clone()),
+            )),
             ("Map.insert", [k, v, m]) => {
-                let entries = unpack_map_entries(m)?;
-                let updated =
-                    map_insert_sorted(entries, k.clone(), v.clone(), &self.program.ctor_order)?;
-                Ok(pack_map_entries(updated))
+                let tree = unpack_map_tree(m)?;
+                let updated = crate::containers::AvlMapNode::insert(
+                    &tree,
+                    k.clone(),
+                    v.clone(),
+                    &mut |x, y| compare_vals(x, y, &self.program.ctor_order),
+                )?;
+                Ok(RuntimeVal::MapTree(updated))
             }
             ("Map.lookup", [k, m]) => {
-                for (ek, ev) in unpack_map_entries(m)? {
-                    if compare_vals(k, &ek, &self.program.ctor_order)? == Ordering::Equal {
-                        return Ok(make_just(ev));
-                    }
+                let tree = unpack_map_tree(m)?;
+                match crate::containers::AvlMapNode::lookup(&tree, k, &mut |x, y| {
+                    compare_vals(x, y, &self.program.ctor_order)
+                })? {
+                    Some(v) => Ok(make_just(v)),
+                    None => Ok(make_nothing()),
                 }
-                Ok(make_nothing())
             }
             ("Map.delete", [k, m]) => {
-                let mut kept = Vec::new();
-                for (ek, ev) in unpack_map_entries(m)? {
-                    if compare_vals(k, &ek, &self.program.ctor_order)? != Ordering::Equal {
-                        kept.push((ek, ev));
-                    }
-                }
-                Ok(pack_map_entries(kept))
+                let tree = unpack_map_tree(m)?;
+                let updated = crate::containers::AvlMapNode::delete(&tree, k, &mut |x, y| {
+                    compare_vals(x, y, &self.program.ctor_order)
+                })?;
+                Ok(RuntimeVal::MapTree(updated))
             }
             ("Map.member", [k, m]) => {
-                for (ek, _) in unpack_map_entries(m)? {
-                    if compare_vals(k, &ek, &self.program.ctor_order)? == Ordering::Equal {
-                        return Ok(RuntimeVal::Bool(true));
-                    }
-                }
-                Ok(RuntimeVal::Bool(false))
+                let tree = unpack_map_tree(m)?;
+                let found = crate::containers::AvlMapNode::lookup(&tree, k, &mut |x, y| {
+                    compare_vals(x, y, &self.program.ctor_order)
+                })?
+                .is_some();
+                Ok(RuntimeVal::Bool(found))
             }
             ("Map.size", [m]) => {
-                let n = unpack_map_entries(m)?.len() as i64;
+                let n = unpack_map_tree(m)?.len() as i64;
                 Ok(RuntimeVal::Int(BigInt::from_i64(n)))
             }
-            ("Map.null", [m]) => Ok(RuntimeVal::Bool(unpack_map_entries(m)?.is_empty())),
+            ("Map.null", [m]) => Ok(RuntimeVal::Bool(unpack_map_tree(m)?.is_empty())),
             ("Map.fromList", [RuntimeVal::List(c)]) => {
-                let mut acc = Vec::new();
+                let mut tree = crate::containers::AvlMapNode::empty();
                 for item in list_cell_to_vec(c) {
                     let RuntimeVal::Tuple(mut pair) = item else {
                         return Err(Self::err("E02101", "Map.fromList expects (k, v) tuples"));
@@ -10468,124 +10695,1519 @@ impl<'a> Machine<'a> {
                     }
                     let v = pair.pop().unwrap();
                     let k = pair.pop().unwrap();
-                    acc = map_insert_sorted(acc, k, v, &self.program.ctor_order)?;
+                    tree = crate::containers::AvlMapNode::insert(&tree, k, v, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })?;
                 }
-                Ok(pack_map_entries(acc))
+                Ok(RuntimeVal::MapTree(tree))
             }
             ("Map.toList", [m]) => {
-                let pairs = unpack_map_entries(m)?
+                let pairs = unpack_map_tree(m)?
+                    .to_vec()
                     .into_iter()
                     .map(|(k, v)| RuntimeVal::Tuple(vec![k, v]))
                     .collect();
                 Ok(vec_to_list_val(pairs))
             }
             ("Map.keys", [m]) => {
-                let ks = unpack_map_entries(m)?.into_iter().map(|(k, _)| k).collect();
+                let ks = unpack_map_tree(m)?
+                    .to_vec()
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
                 Ok(vec_to_list_val(ks))
             }
             ("Map.elems", [m]) => {
-                let vs = unpack_map_entries(m)?.into_iter().map(|(_, v)| v).collect();
+                let vs = unpack_map_tree(m)?
+                    .to_vec()
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect();
                 Ok(vec_to_list_val(vs))
             }
             ("Map.union", [a, b]) => {
-                let mut acc = unpack_map_entries(b)?;
-                for (k, v) in unpack_map_entries(a)? {
-                    acc = map_insert_sorted(acc, k, v, &self.program.ctor_order)?;
+                let ta = unpack_map_tree(a)?;
+                let mut acc = unpack_map_tree(b)?;
+                for (k, v) in ta.to_vec() {
+                    acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })?;
                 }
-                Ok(pack_map_entries(acc))
+                Ok(RuntimeVal::MapTree(acc))
             }
-            ("Set.empty", []) => Ok(pack_set_items(Vec::new())),
-            ("Set.singleton", [x]) => Ok(pack_set_items(vec![x.clone()])),
+            ("Map.unionWith", [f, a, b]) => {
+                let ta = unpack_map_tree(a)?;
+                let mut acc = unpack_map_tree(b)?;
+                let ctor_order = self.program.ctor_order.clone();
+                for (k, va) in ta.to_vec() {
+                    let existing = crate::containers::AvlMapNode::lookup(&acc, &k, &mut |x, y| {
+                        compare_vals(x, y, &ctor_order)
+                    })?;
+                    let new_v = match existing {
+                        Some(vb) => self.eval_pure_subcall(f.clone(), vec![va, vb])?,
+                        None => va,
+                    };
+                    acc = crate::containers::AvlMapNode::insert(&acc, k, new_v, &mut |x, y| {
+                        compare_vals(x, y, &ctor_order)
+                    })?;
+                }
+                Ok(RuntimeVal::MapTree(acc))
+            }
+            ("Map.intersection", [a, b]) => {
+                let ta = unpack_map_tree(a)?;
+                let tb = unpack_map_tree(b)?;
+                let mut out = Vec::new();
+                for (k, v) in ta.to_vec() {
+                    if crate::containers::AvlMapNode::lookup(&tb, &k, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })?
+                    .is_some()
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.intersectionWith", [f, a, b]) => {
+                let ta = unpack_map_tree(a)?;
+                let tb = unpack_map_tree(b)?;
+                let ctor_order = self.program.ctor_order.clone();
+                let mut out = Vec::new();
+                for (k, va) in ta.to_vec() {
+                    if let Some(vb) =
+                        crate::containers::AvlMapNode::lookup(&tb, &k, &mut |x, y| {
+                            compare_vals(x, y, &ctor_order)
+                        })?
+                    {
+                        let vc = self.eval_pure_subcall(f.clone(), vec![va, vb])?;
+                        out.push((k, vc));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.difference", [a, b]) => {
+                let ta = unpack_map_tree(a)?;
+                let tb = unpack_map_tree(b)?;
+                let mut out = Vec::new();
+                for (k, v) in ta.to_vec() {
+                    if crate::containers::AvlMapNode::lookup(&tb, &k, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })?
+                    .is_none()
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.filter", [p, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut out = Vec::new();
+                for (k, v) in tm.to_vec() {
+                    if let RuntimeVal::Bool(true) =
+                        self.eval_pure_subcall(p.clone(), vec![v.clone()])?
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.filterWithKey", [p, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut out = Vec::new();
+                for (k, v) in tm.to_vec() {
+                    if let RuntimeVal::Bool(true) =
+                        self.eval_pure_subcall(p.clone(), vec![k.clone(), v.clone()])?
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.mapWithKey", [f, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut out = Vec::new();
+                for (k, v) in tm.to_vec() {
+                    let nv = self.eval_pure_subcall(f.clone(), vec![k.clone(), v])?;
+                    out.push((k, nv));
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Map.foldlWithKey", [f, z, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut acc = z.clone();
+                for (k, v) in tm.to_vec() {
+                    acc = self.eval_pure_subcall(f.clone(), vec![acc, k, v])?;
+                }
+                Ok(acc)
+            }
+            ("Map.foldrWithKey", [f, z, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut acc = z.clone();
+                for (k, v) in tm.to_vec().into_iter().rev() {
+                    acc = self.eval_pure_subcall(f.clone(), vec![k, v, acc])?;
+                }
+                Ok(acc)
+            }
+            ("Map.adjust", [f, k, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let ctor_order = self.program.ctor_order.clone();
+                if let Some(v) = crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
+                    compare_vals(x, y, &ctor_order)
+                })? {
+                    let nv = self.eval_pure_subcall(f.clone(), vec![v])?;
+                    let updated =
+                        crate::containers::AvlMapNode::insert(&tm, k.clone(), nv, &mut |x, y| {
+                            compare_vals(x, y, &ctor_order)
+                        })?;
+                    Ok(RuntimeVal::MapTree(updated))
+                } else {
+                    Ok(RuntimeVal::MapTree(tm))
+                }
+            }
+            ("Map.update", [f, k, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let ctor_order = self.program.ctor_order.clone();
+                if let Some(v) = crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
+                    compare_vals(x, y, &ctor_order)
+                })? {
+                    let res = self.eval_pure_subcall(f.clone(), vec![v])?;
+                    let updated = match res {
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Just" && fields.len() == 1 => {
+                            crate::containers::AvlMapNode::insert(
+                                &tm,
+                                k.clone(),
+                                fields.pop().unwrap(),
+                                &mut |x, y| compare_vals(x, y, &ctor_order),
+                            )?
+                        }
+                        _ => crate::containers::AvlMapNode::delete(&tm, k, &mut |x, y| {
+                            compare_vals(x, y, &ctor_order)
+                        })?,
+                    };
+                    Ok(RuntimeVal::MapTree(updated))
+                } else {
+                    Ok(RuntimeVal::MapTree(tm))
+                }
+            }
+            ("Map.alter", [f, k, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let ctor_order = self.program.ctor_order.clone();
+                let arg = match crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
+                    compare_vals(x, y, &ctor_order)
+                })? {
+                    Some(v) => make_just(v),
+                    None => make_nothing(),
+                };
+                let res = self.eval_pure_subcall(f.clone(), vec![arg])?;
+                let updated = match res {
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        crate::containers::AvlMapNode::insert(
+                            &tm,
+                            k.clone(),
+                            fields.pop().unwrap(),
+                            &mut |x, y| compare_vals(x, y, &ctor_order),
+                        )?
+                    }
+                    _ => crate::containers::AvlMapNode::delete(&tm, k, &mut |x, y| {
+                        compare_vals(x, y, &ctor_order)
+                    })?,
+                };
+                Ok(RuntimeVal::MapTree(updated))
+            }
+            ("Map.findWithDefault", [def, k, m]) => {
+                let tm = unpack_map_tree(m)?;
+                match crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
+                    compare_vals(x, y, &self.program.ctor_order)
+                })? {
+                    Some(v) => Ok(v),
+                    None => Ok(def.clone()),
+                }
+            }
+            ("Map.lookupMin", [m]) => {
+                let tm = unpack_map_tree(m)?;
+                match crate::containers::AvlMapNode::lookup_min(&tm) {
+                    Some((k, v)) => Ok(make_just(RuntimeVal::Tuple(vec![k, v]))),
+                    None => Ok(make_nothing()),
+                }
+            }
+            ("Map.lookupMax", [m]) => {
+                let tm = unpack_map_tree(m)?;
+                match crate::containers::AvlMapNode::lookup_max(&tm) {
+                    Some((k, v)) => Ok(make_just(RuntimeVal::Tuple(vec![k, v]))),
+                    None => Ok(make_nothing()),
+                }
+            }
+            ("Map.mapMaybe", [f, m]) => {
+                let tm = unpack_map_tree(m)?;
+                let mut out = Vec::new();
+                for (k, v) in tm.to_vec() {
+                    if let RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } = self.eval_pure_subcall(f.clone(), vec![v])?
+                        && ctor_name == "Just"
+                        && fields.len() == 1
+                    {
+                        out.push((k, fields.pop().unwrap()));
+                    }
+                }
+                Ok(RuntimeVal::MapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Set.empty", []) => Ok(RuntimeVal::SetTree(crate::containers::AvlSetNode::empty())),
+            ("Set.singleton", [x]) => Ok(RuntimeVal::SetTree(
+                crate::containers::AvlSetNode::singleton(x.clone()),
+            )),
             ("Set.insert", [x, s]) => {
-                let items = unpack_set_items(s)?;
-                let updated = set_insert_sorted(items, x.clone(), &self.program.ctor_order)?;
-                Ok(pack_set_items(updated))
+                let ts = unpack_set_tree(s)?;
+                let updated =
+                    crate::containers::AvlSetNode::insert(&ts, x.clone(), &mut |a, b| {
+                        compare_vals(a, b, &self.program.ctor_order)
+                    })?;
+                Ok(RuntimeVal::SetTree(updated))
             }
             ("Set.delete", [x, s]) => {
-                let mut out = Vec::new();
-                for item in unpack_set_items(s)? {
-                    if compare_vals(x, &item, &self.program.ctor_order)? != Ordering::Equal {
-                        out.push(item);
-                    }
-                }
-                Ok(pack_set_items(out))
+                let ts = unpack_set_tree(s)?;
+                let updated = crate::containers::AvlSetNode::delete(&ts, x, &mut |a, b| {
+                    compare_vals(a, b, &self.program.ctor_order)
+                })?;
+                Ok(RuntimeVal::SetTree(updated))
             }
             ("Set.member", [x, s]) => {
-                for item in unpack_set_items(s)? {
-                    if compare_vals(x, &item, &self.program.ctor_order)? == Ordering::Equal {
-                        return Ok(RuntimeVal::Bool(true));
-                    }
-                }
-                Ok(RuntimeVal::Bool(false))
+                let ts = unpack_set_tree(s)?;
+                let found = crate::containers::AvlSetNode::member(&ts, x, &mut |a, b| {
+                    compare_vals(a, b, &self.program.ctor_order)
+                })?;
+                Ok(RuntimeVal::Bool(found))
             }
             ("Set.size", [s]) => Ok(RuntimeVal::Int(BigInt::from_i64(
-                unpack_set_items(s)?.len() as i64,
+                unpack_set_tree(s)?.len() as i64
             ))),
-            ("Set.null", [s]) => Ok(RuntimeVal::Bool(unpack_set_items(s)?.is_empty())),
+            ("Set.null", [s]) => Ok(RuntimeVal::Bool(unpack_set_tree(s)?.is_empty())),
             ("Set.fromList", [RuntimeVal::List(c)]) => {
-                let mut acc = Vec::new();
+                let mut acc = crate::containers::AvlSetNode::empty();
                 for item in list_cell_to_vec(c) {
-                    acc = set_insert_sorted(acc, item, &self.program.ctor_order)?;
+                    acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |a, b| {
+                        compare_vals(a, b, &self.program.ctor_order)
+                    })?;
                 }
-                Ok(pack_set_items(acc))
+                Ok(RuntimeVal::SetTree(acc))
             }
-            ("Set.toList", [s]) => Ok(vec_to_list_val(unpack_set_items(s)?)),
+            ("Set.toList", [s]) => Ok(vec_to_list_val(unpack_set_tree(s)?.to_vec())),
             ("Set.union", [a, b]) => {
-                let mut acc = unpack_set_items(a)?;
-                for item in unpack_set_items(b)? {
-                    acc = set_insert_sorted(acc, item, &self.program.ctor_order)?;
+                let ta = unpack_set_tree(a)?;
+                let mut acc = unpack_set_tree(b)?;
+                for item in ta.to_vec() {
+                    acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })?;
                 }
-                Ok(pack_set_items(acc))
+                Ok(RuntimeVal::SetTree(acc))
             }
             ("Set.intersection", [a, b]) => {
-                let bs = unpack_set_items(b)?;
+                let ta = unpack_set_tree(a)?;
+                let tb = unpack_set_tree(b)?;
                 let mut out = Vec::new();
-                for item in unpack_set_items(a)? {
-                    for b_item in &bs {
-                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
-                        {
-                            out.push(item);
-                            break;
-                        }
-                    }
-                }
-                Ok(pack_set_items(out))
-            }
-            ("Set.difference", [a, b]) => {
-                let bs = unpack_set_items(b)?;
-                let mut out = Vec::new();
-                for item in unpack_set_items(a)? {
-                    let mut in_b = false;
-                    for b_item in &bs {
-                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
-                        {
-                            in_b = true;
-                            break;
-                        }
-                    }
-                    if !in_b {
+                for item in ta.to_vec() {
+                    if crate::containers::AvlSetNode::member(&tb, &item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })? {
                         out.push(item);
                     }
                 }
-                Ok(pack_set_items(out))
+                Ok(RuntimeVal::SetTree(
+                    crate::containers::AvlSetNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Set.difference", [a, b]) => {
+                let ta = unpack_set_tree(a)?;
+                let tb = unpack_set_tree(b)?;
+                let mut out = Vec::new();
+                for item in ta.to_vec() {
+                    if !crate::containers::AvlSetNode::member(&tb, &item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })? {
+                        out.push(item);
+                    }
+                }
+                Ok(RuntimeVal::SetTree(
+                    crate::containers::AvlSetNode::from_sorted_slice(&out),
+                ))
             }
             ("Set.isSubsetOf", [a, b]) => {
-                let bs = unpack_set_items(b)?;
-                for item in unpack_set_items(a)? {
-                    let mut found = false;
-                    for b_item in &bs {
-                        if compare_vals(&item, b_item, &self.program.ctor_order)? == Ordering::Equal
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
+                let ta = unpack_set_tree(a)?;
+                let tb = unpack_set_tree(b)?;
+                if ta.len() > tb.len() {
+                    return Ok(RuntimeVal::Bool(false));
+                }
+                for item in ta.to_vec() {
+                    if !crate::containers::AvlSetNode::member(&tb, &item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })? {
                         return Ok(RuntimeVal::Bool(false));
                     }
                 }
                 Ok(RuntimeVal::Bool(true))
             }
+            ("Set.filter", [p, s]) => {
+                let ts = unpack_set_tree(s)?;
+                let mut out = Vec::new();
+                for item in ts.to_vec() {
+                    if let RuntimeVal::Bool(true) =
+                        self.eval_pure_subcall(p.clone(), vec![item.clone()])?
+                    {
+                        out.push(item);
+                    }
+                }
+                Ok(RuntimeVal::SetTree(
+                    crate::containers::AvlSetNode::from_sorted_slice(&out),
+                ))
+            }
+            ("Set.map", [f, s]) => {
+                let ts = unpack_set_tree(s)?;
+                let mut acc = crate::containers::AvlSetNode::empty();
+                let ctor_order = self.program.ctor_order.clone();
+                for item in ts.to_vec() {
+                    let mapped = self.eval_pure_subcall(f.clone(), vec![item])?;
+                    acc = crate::containers::AvlSetNode::insert(&acc, mapped, &mut |x, y| {
+                        compare_vals(x, y, &ctor_order)
+                    })?;
+                }
+                Ok(RuntimeVal::SetTree(acc))
+            }
+            ("Set.foldl'", [f, z, s]) => {
+                let ts = unpack_set_tree(s)?;
+                let mut acc = z.clone();
+                for item in ts.to_vec() {
+                    acc = self.eval_pure_subcall(f.clone(), vec![acc, item])?;
+                }
+                Ok(acc)
+            }
+            ("Set.foldr", [f, z, s]) => {
+                let ts = unpack_set_tree(s)?;
+                let mut acc = z.clone();
+                for item in ts.to_vec().into_iter().rev() {
+                    acc = self.eval_pure_subcall(f.clone(), vec![item, acc])?;
+                }
+                Ok(acc)
+            }
+            ("Set.disjoint", [a, b]) => {
+                let ta = unpack_set_tree(a)?;
+                let tb = unpack_set_tree(b)?;
+                for item in ta.to_vec() {
+                    if crate::containers::AvlSetNode::member(&tb, &item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })? {
+                        return Ok(RuntimeVal::Bool(false));
+                    }
+                }
+                Ok(RuntimeVal::Bool(true))
+            }
+            ("Set.isProperSubsetOf", [a, b]) => {
+                let ta = unpack_set_tree(a)?;
+                let tb = unpack_set_tree(b)?;
+                if ta.len() >= tb.len() {
+                    return Ok(RuntimeVal::Bool(false));
+                }
+                for item in ta.to_vec() {
+                    if !crate::containers::AvlSetNode::member(&tb, &item, &mut |x, y| {
+                        compare_vals(x, y, &self.program.ctor_order)
+                    })? {
+                        return Ok(RuntimeVal::Bool(false));
+                    }
+                }
+                Ok(RuntimeVal::Bool(true))
+            }
+            ("Set.unions", [RuntimeVal::List(c)]) => {
+                let mut acc = crate::containers::AvlSetNode::empty();
+                for s in list_cell_to_vec(c) {
+                    let ts = unpack_set_tree(&s)?;
+                    for item in ts.to_vec() {
+                        acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |x, y| {
+                            compare_vals(x, y, &self.program.ctor_order)
+                        })?;
+                    }
+                }
+                Ok(RuntimeVal::SetTree(acc))
+            }
+            ("Set.lookupMin", [s]) => {
+                let ts = unpack_set_tree(s)?;
+                Ok(match crate::containers::AvlSetNode::lookup_min(&ts) {
+                    Some(v) => make_just(v),
+                    None => make_nothing(),
+                })
+            }
+            ("Set.lookupMax", [s]) => {
+                let ts = unpack_set_tree(s)?;
+                Ok(match crate::containers::AvlSetNode::lookup_max(&ts) {
+                    Some(v) => make_just(v),
+                    None => make_nothing(),
+                })
+            }
+            // ---- IntMap ----
+            ("IntMap.empty", []) => Ok(RuntimeVal::IntMapTree(
+                crate::containers::AvlMapNode::empty(),
+            )),
+            ("IntMap.singleton", [k, v]) => {
+                let key = runtime_int_to_i64(k)
+                    .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                Ok(RuntimeVal::IntMapTree(
+                    crate::containers::AvlMapNode::singleton(key, v.clone()),
+                ))
+            }
+            ("IntMap.insert", [k, v, RuntimeVal::IntMapTree(tree)]) => {
+                let key = runtime_int_to_i64(k)
+                    .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                let updated =
+                    crate::containers::AvlMapNode::insert(tree, key, v.clone(), &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?;
+                Ok(RuntimeVal::IntMapTree(updated))
+            }
+            ("IntMap.lookup", [k, RuntimeVal::IntMapTree(tree)]) => {
+                let key = runtime_int_to_i64(k)
+                    .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                match crate::containers::AvlMapNode::lookup(tree, &key, &mut |x, y| {
+                    Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                })? {
+                    Some(v) => Ok(make_just(v)),
+                    None => Ok(make_nothing()),
+                }
+            }
+            ("IntMap.delete", [k, RuntimeVal::IntMapTree(tree)]) => {
+                let key = runtime_int_to_i64(k)
+                    .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                let updated = crate::containers::AvlMapNode::delete(tree, &key, &mut |x, y| {
+                    Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                })?;
+                Ok(RuntimeVal::IntMapTree(updated))
+            }
+            ("IntMap.member", [k, RuntimeVal::IntMapTree(tree)]) => {
+                let key = runtime_int_to_i64(k)
+                    .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                let found = crate::containers::AvlMapNode::lookup(tree, &key, &mut |x, y| {
+                    Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                })?
+                .is_some();
+                Ok(RuntimeVal::Bool(found))
+            }
+            ("IntMap.size", [RuntimeVal::IntMapTree(tree)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
+            }
+            ("IntMap.null", [RuntimeVal::IntMapTree(tree)]) => {
+                Ok(RuntimeVal::Bool(tree.is_empty()))
+            }
+            ("IntMap.union", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+                let mut acc = Rc::clone(b);
+                for (k, v) in a.to_vec() {
+                    acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?;
+                }
+                Ok(RuntimeVal::IntMapTree(acc))
+            }
+            ("IntMap.unionWith", [f, RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+                let mut acc = Rc::clone(b);
+                for (k, va) in a.to_vec() {
+                    let existing = crate::containers::AvlMapNode::lookup(&acc, &k, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?;
+                    let new_v = match existing {
+                        Some(vb) => self.eval_pure_subcall(f.clone(), vec![va, vb])?,
+                        None => va,
+                    };
+                    acc = crate::containers::AvlMapNode::insert(&acc, k, new_v, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?;
+                }
+                Ok(RuntimeVal::IntMapTree(acc))
+            }
+            ("IntMap.intersection", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+                let mut out = Vec::new();
+                for (k, v) in a.to_vec() {
+                    if crate::containers::AvlMapNode::lookup(b, &k, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?
+                    .is_some()
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::IntMapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("IntMap.difference", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+                let mut out = Vec::new();
+                for (k, v) in a.to_vec() {
+                    if crate::containers::AvlMapNode::lookup(b, &k, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?
+                    .is_none()
+                    {
+                        out.push((k, v));
+                    }
+                }
+                Ok(RuntimeVal::IntMapTree(
+                    crate::containers::AvlMapNode::from_sorted_slice(&out),
+                ))
+            }
+            ("IntMap.foldlWithKey", [f, z, RuntimeVal::IntMapTree(tree)]) => {
+                let mut acc = z.clone();
+                for (k, v) in tree.to_vec() {
+                    acc = self.eval_pure_subcall(
+                        f.clone(),
+                        vec![acc, RuntimeVal::Int(BigInt::from_i64(k)), v],
+                    )?;
+                }
+                Ok(acc)
+            }
+            ("IntMap.toList", [RuntimeVal::IntMapTree(tree)]) => {
+                let pairs = tree
+                    .to_vec()
+                    .into_iter()
+                    .map(|(k, v)| RuntimeVal::Tuple(vec![RuntimeVal::Int(BigInt::from_i64(k)), v]))
+                    .collect();
+                Ok(vec_to_list_val(pairs))
+            }
+            ("IntMap.fromList", [RuntimeVal::List(c)]) => {
+                let mut tree = crate::containers::AvlMapNode::empty();
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Tuple(mut pair) = item else {
+                        return Err(Self::err(
+                            "E02101",
+                            "IntMap.fromList expects (Int, a) tuples",
+                        ));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "IntMap.fromList expects 2-tuples"));
+                    }
+                    let v = pair.pop().unwrap();
+                    let k = pair.pop().unwrap();
+                    let key = runtime_int_to_i64(&k)
+                        .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
+                    tree = crate::containers::AvlMapNode::insert(&tree, key, v, &mut |x, y| {
+                        Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                    })?;
+                }
+                Ok(RuntimeVal::IntMapTree(tree))
+            }
+            // ---- IntSet ----
+            ("IntSet.empty", []) => Ok(RuntimeVal::IntSetTree(
+                crate::containers::AvlSetNode::empty(),
+            )),
+            ("IntSet.singleton", [x]) => {
+                let val = runtime_int_to_i64(x)
+                    .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
+                Ok(RuntimeVal::IntSetTree(
+                    crate::containers::AvlSetNode::singleton(val),
+                ))
+            }
+            ("IntSet.insert", [x, RuntimeVal::IntSetTree(tree)]) => {
+                let val = runtime_int_to_i64(x)
+                    .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
+                let updated = crate::containers::AvlSetNode::insert(tree, val, &mut |a, b| {
+                    Ok::<_, Box<Diagnostic>>(a.cmp(b))
+                })?;
+                Ok(RuntimeVal::IntSetTree(updated))
+            }
+            ("IntSet.delete", [x, RuntimeVal::IntSetTree(tree)]) => {
+                let val = runtime_int_to_i64(x)
+                    .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
+                let updated = crate::containers::AvlSetNode::delete(tree, &val, &mut |a, b| {
+                    Ok::<_, Box<Diagnostic>>(a.cmp(b))
+                })?;
+                Ok(RuntimeVal::IntSetTree(updated))
+            }
+            ("IntSet.member", [x, RuntimeVal::IntSetTree(tree)]) => {
+                let val = runtime_int_to_i64(x)
+                    .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
+                let found = crate::containers::AvlSetNode::member(tree, &val, &mut |a, b| {
+                    Ok::<_, Box<Diagnostic>>(a.cmp(b))
+                })?;
+                Ok(RuntimeVal::Bool(found))
+            }
+            ("IntSet.size", [RuntimeVal::IntSetTree(tree)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
+            }
+            ("IntSet.null", [RuntimeVal::IntSetTree(tree)]) => {
+                Ok(RuntimeVal::Bool(tree.is_empty()))
+            }
+            ("IntSet.union", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+                let mut acc = Rc::clone(b);
+                for x in a.to_vec() {
+                    acc = crate::containers::AvlSetNode::insert(&acc, x, &mut |p, q| {
+                        Ok::<_, Box<Diagnostic>>(p.cmp(q))
+                    })?;
+                }
+                Ok(RuntimeVal::IntSetTree(acc))
+            }
+            ("IntSet.intersection", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+                let mut out = Vec::new();
+                for x in a.to_vec() {
+                    if crate::containers::AvlSetNode::member(b, &x, &mut |p, q| {
+                        Ok::<_, Box<Diagnostic>>(p.cmp(q))
+                    })? {
+                        out.push(x);
+                    }
+                }
+                Ok(RuntimeVal::IntSetTree(
+                    crate::containers::AvlSetNode::from_sorted_slice(&out),
+                ))
+            }
+            ("IntSet.difference", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+                let mut out = Vec::new();
+                for x in a.to_vec() {
+                    if !crate::containers::AvlSetNode::member(b, &x, &mut |p, q| {
+                        Ok::<_, Box<Diagnostic>>(p.cmp(q))
+                    })? {
+                        out.push(x);
+                    }
+                }
+                Ok(RuntimeVal::IntSetTree(
+                    crate::containers::AvlSetNode::from_sorted_slice(&out),
+                ))
+            }
+            ("IntSet.isSubsetOf", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+                if a.len() > b.len() {
+                    return Ok(RuntimeVal::Bool(false));
+                }
+                for x in a.to_vec() {
+                    if !crate::containers::AvlSetNode::member(b, &x, &mut |p, q| {
+                        Ok::<_, Box<Diagnostic>>(p.cmp(q))
+                    })? {
+                        return Ok(RuntimeVal::Bool(false));
+                    }
+                }
+                Ok(RuntimeVal::Bool(true))
+            }
+            ("IntSet.toList", [RuntimeVal::IntSetTree(tree)]) => {
+                let items = tree
+                    .to_vec()
+                    .into_iter()
+                    .map(|x| RuntimeVal::Int(BigInt::from_i64(x)))
+                    .collect();
+                Ok(vec_to_list_val(items))
+            }
+            ("IntSet.fromList", [RuntimeVal::List(c)]) => {
+                let mut tree = crate::containers::AvlSetNode::empty();
+                for item in list_cell_to_vec(c) {
+                    let val = runtime_int_to_i64(&item)
+                        .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
+                    tree = crate::containers::AvlSetNode::insert(&tree, val, &mut |p, q| {
+                        Ok::<_, Box<Diagnostic>>(p.cmp(q))
+                    })?;
+                }
+                Ok(RuntimeVal::IntSetTree(tree))
+            }
+            // ---- Sequence ----
+            ("Sequence.empty", []) => {
+                Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()))
+            }
+            ("Sequence.singleton", [x]) => Ok(RuntimeVal::SeqTree(
+                crate::containers::AvlSeqNode::singleton(x.clone()),
+            )),
+            ("Sequence.cons", [x, RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::SeqTree(
+                crate::containers::AvlSeqNode::cons(x.clone(), tree),
+            )),
+            ("Sequence.snoc", [RuntimeVal::SeqTree(tree), x]) => Ok(RuntimeVal::SeqTree(
+                crate::containers::AvlSeqNode::snoc(tree, x.clone()),
+            )),
+            ("Sequence.append", [RuntimeVal::SeqTree(a), RuntimeVal::SeqTree(b)]) => Ok(
+                RuntimeVal::SeqTree(crate::containers::AvlSeqNode::append(a, b)),
+            ),
+            ("Sequence.length", [RuntimeVal::SeqTree(tree)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
+            }
+            ("Sequence.null", [RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::Bool(tree.is_empty())),
+            ("Sequence.viewl", [RuntimeVal::SeqTree(tree)]) => {
+                match crate::containers::AvlSeqNode::view_l(tree) {
+                    Some((head, tail)) => Ok(RuntimeVal::Data {
+                        type_name: "ViewL".to_owned(),
+                        ctor_name: "ConsL".to_owned(),
+                        type_module: None,
+                        fields: vec![head, RuntimeVal::SeqTree(tail)],
+                        field_names: None,
+                        test_registration: None,
+                    }),
+                    None => Ok(RuntimeVal::Data {
+                        type_name: "ViewL".to_owned(),
+                        ctor_name: "EmptyL".to_owned(),
+                        type_module: None,
+                        fields: Vec::new(),
+                        field_names: None,
+                        test_registration: None,
+                    }),
+                }
+            }
+            ("Sequence.viewr", [RuntimeVal::SeqTree(tree)]) => {
+                match crate::containers::AvlSeqNode::view_r(tree) {
+                    Some((init, last)) => Ok(RuntimeVal::Data {
+                        type_name: "ViewR".to_owned(),
+                        ctor_name: "SnocR".to_owned(),
+                        type_module: None,
+                        fields: vec![RuntimeVal::SeqTree(init), last],
+                        field_names: None,
+                        test_registration: None,
+                    }),
+                    None => Ok(RuntimeVal::Data {
+                        type_name: "ViewR".to_owned(),
+                        ctor_name: "EmptyR".to_owned(),
+                        type_module: None,
+                        fields: Vec::new(),
+                        field_names: None,
+                        test_registration: None,
+                    }),
+                }
+            }
+            ("Sequence.index", [RuntimeVal::SeqTree(tree), idx]) => {
+                let Some(i) = runtime_int_to_i64(idx) else {
+                    return Ok(make_nothing());
+                };
+                if i < 0 || (i as usize) >= tree.len() {
+                    Ok(make_nothing())
+                } else {
+                    match tree.get(i as usize) {
+                        Some(v) => Ok(make_just(v)),
+                        None => Ok(make_nothing()),
+                    }
+                }
+            }
+            ("Sequence.update", [idx, x, RuntimeVal::SeqTree(tree)]) => {
+                let Some(i) = runtime_int_to_i64(idx) else {
+                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
+                };
+                if i < 0 || (i as usize) >= tree.len() {
+                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
+                } else {
+                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::update(
+                        tree,
+                        i as usize,
+                        x.clone(),
+                    )))
+                }
+            }
+            ("Sequence.adjust", [f, idx, RuntimeVal::SeqTree(tree)]) => {
+                let Some(i) = runtime_int_to_i64(idx) else {
+                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
+                };
+                if i < 0 || (i as usize) >= tree.len() {
+                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
+                } else if let Some(cur) = tree.get(i as usize) {
+                    let nv = self.eval_pure_subcall(f.clone(), vec![cur])?;
+                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::update(
+                        tree, i as usize, nv,
+                    )))
+                } else {
+                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
+                }
+            }
+            ("Sequence.take", [n, RuntimeVal::SeqTree(tree)]) => {
+                let Some(i) = runtime_int_to_i64(n) else {
+                    return Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()));
+                };
+                if i <= 0 {
+                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()))
+                } else {
+                    let (l, _) = crate::containers::AvlSeqNode::split_at(tree, i as usize);
+                    Ok(RuntimeVal::SeqTree(l))
+                }
+            }
+            ("Sequence.drop", [n, RuntimeVal::SeqTree(tree)]) => {
+                let Some(i) = runtime_int_to_i64(n) else {
+                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
+                };
+                if i <= 0 {
+                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
+                } else {
+                    let (_, r) = crate::containers::AvlSeqNode::split_at(tree, i as usize);
+                    Ok(RuntimeVal::SeqTree(r))
+                }
+            }
+            ("Sequence.splitAt", [n, RuntimeVal::SeqTree(tree)]) => {
+                let i = runtime_int_to_i64(n).unwrap_or(0);
+                let (l, r) = if i <= 0 {
+                    (crate::containers::AvlSeqNode::empty(), Rc::clone(tree))
+                } else {
+                    crate::containers::AvlSeqNode::split_at(tree, i as usize)
+                };
+                Ok(RuntimeVal::Tuple(vec![
+                    RuntimeVal::SeqTree(l),
+                    RuntimeVal::SeqTree(r),
+                ]))
+            }
+            ("Sequence.reverse", [RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::SeqTree(
+                crate::containers::AvlSeqNode::reverse(tree),
+            )),
+            ("Sequence.fromList", [RuntimeVal::List(c)]) => {
+                let items = list_cell_to_vec(c);
+                Ok(RuntimeVal::SeqTree(
+                    crate::containers::AvlSeqNode::from_slice(&items),
+                ))
+            }
+            ("Sequence.toList", [RuntimeVal::SeqTree(tree)]) => Ok(vec_to_list_val(tree.to_vec())),
+            // ---- Tree ----
+            (
+                "Tree.rootLabel",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "Node" && fields.len() == 2 => Ok(fields[0].clone()),
+            (
+                "Tree.subForest",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "Node" && fields.len() == 2 => Ok(fields[1].clone()),
+            ("Tree.flatten", [t]) => {
+                fn go(val: &RuntimeVal, out: &mut Vec<RuntimeVal>) -> EvalRes<()> {
+                    let RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } = val
+                    else {
+                        return Err(Machine::err("E02101", "Tree.flatten expects Tree"));
+                    };
+                    if ctor_name != "Node" || fields.len() != 2 {
+                        return Err(Machine::err("E02101", "Tree.flatten expects Node"));
+                    }
+                    out.push(fields[0].clone());
+                    let RuntimeVal::List(cell) = &fields[1] else {
+                        return Err(Machine::err("E02101", "corrupt Tree forest"));
+                    };
+                    for child in list_cell_to_vec(cell) {
+                        go(&child, out)?;
+                    }
+                    Ok(())
+                }
+                let mut out = Vec::new();
+                go(t, &mut out)?;
+                Ok(vec_to_list_val(out))
+            }
+            ("Tree.levels", [t]) => {
+                let mut result = Vec::new();
+                let mut queue = vec![t.clone()];
+                while !queue.is_empty() {
+                    let mut level = Vec::with_capacity(queue.len());
+                    let mut next = Vec::new();
+                    for node in queue {
+                        let RuntimeVal::Data {
+                            ctor_name, fields, ..
+                        } = node
+                        else {
+                            return Err(Machine::err("E02101", "Tree.levels expects Tree"));
+                        };
+                        if ctor_name != "Node" || fields.len() != 2 {
+                            return Err(Machine::err("E02101", "Tree.levels expects Node"));
+                        }
+                        level.push(fields[0].clone());
+                        if let RuntimeVal::List(cell) = &fields[1] {
+                            next.extend(list_cell_to_vec(cell));
+                        }
+                    }
+                    result.push(vec_to_list_val(level));
+                    queue = next;
+                }
+                Ok(vec_to_list_val(result))
+            }
+            ("Tree.unfoldTree", [f, seed]) => self.eval_unfold_tree(f.clone(), seed.clone()),
+            ("Tree.unfoldForest", [f, RuntimeVal::List(c)]) => {
+                let mut out = Vec::new();
+                for seed in list_cell_to_vec(c) {
+                    out.push(self.eval_unfold_tree(f.clone(), seed)?);
+                }
+                Ok(vec_to_list_val(out))
+            }
+            // ---- Graph ----
+            ("Graph.buildG", [RuntimeVal::Tuple(bounds), RuntimeVal::List(edges_cell)])
+                if bounds.len() == 2 =>
+            {
+                let lo = runtime_int_to_i64(&bounds[0])
+                    .ok_or_else(|| Self::err("E02101", "Graph.buildG bounds must be Int"))?;
+                let hi = runtime_int_to_i64(&bounds[1])
+                    .ok_or_else(|| Self::err("E02101", "Graph.buildG bounds must be Int"))?;
+                let mut raw_edges = Vec::new();
+                for item in list_cell_to_vec(edges_cell) {
+                    let RuntimeVal::Tuple(pair) = item else {
+                        return Err(Self::err("E02101", "Graph.buildG edges must be (Int, Int)"));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "Graph.buildG edges must be 2-tuples"));
+                    }
+                    let u = runtime_int_to_i64(&pair[0])
+                        .ok_or_else(|| Self::err("E02101", "Graph vertex must be Int"))?;
+                    let v = runtime_int_to_i64(&pair[1])
+                        .ok_or_else(|| Self::err("E02101", "Graph vertex must be Int"))?;
+                    raw_edges.push((u, v));
+                }
+                Ok(RuntimeVal::GraphVal(Rc::new(
+                    crate::containers::GraphData::build((lo, hi), raw_edges),
+                )))
+            }
+            ("Graph.vertices", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+                g.vertices()
+                    .into_iter()
+                    .map(|v| RuntimeVal::Int(BigInt::from_i64(v)))
+                    .collect(),
+            )),
+            ("Graph.edges", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+                g.edge_list
+                    .iter()
+                    .map(|&(u, v)| {
+                        RuntimeVal::Tuple(vec![
+                            RuntimeVal::Int(BigInt::from_i64(u)),
+                            RuntimeVal::Int(BigInt::from_i64(v)),
+                        ])
+                    })
+                    .collect(),
+            )),
+            ("Graph.topSort", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+                g.top_sort()
+                    .into_iter()
+                    .map(|v| RuntimeVal::Int(BigInt::from_i64(v)))
+                    .collect(),
+            )),
+            ("Graph.scc", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+                g.scc()
+                    .into_iter()
+                    .map(|comp| {
+                        vec_to_list_val(
+                            comp.into_iter()
+                                .map(|v| RuntimeVal::Int(BigInt::from_i64(v)))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )),
+            ("Graph.reachable", [RuntimeVal::GraphVal(g), v]) => {
+                let start = runtime_int_to_i64(v)
+                    .ok_or_else(|| Self::err("E02101", "Graph.reachable vertex must be Int"))?;
+                Ok(vec_to_list_val(
+                    g.reachable(start)
+                        .into_iter()
+                        .map(|u| RuntimeVal::Int(BigInt::from_i64(u)))
+                        .collect(),
+                ))
+            }
+            ("Graph.path", [RuntimeVal::GraphVal(g), u, v]) => {
+                let start = runtime_int_to_i64(u)
+                    .ok_or_else(|| Self::err("E02101", "Graph.path vertex must be Int"))?;
+                let goal = runtime_int_to_i64(v)
+                    .ok_or_else(|| Self::err("E02101", "Graph.path vertex must be Int"))?;
+                Ok(RuntimeVal::Bool(g.path(start, goal)))
+            }
+            // ---- Ix ----
+            ("Ix.range", [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
+                let xs = ix_range(&bounds[0], &bounds[1])?;
+                Ok(vec_to_list_val(xs))
+            }
+            ("Ix.index", [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
+                let idx = ix_index(&bounds[0], &bounds[1], i)?;
+                Ok(RuntimeVal::Int(BigInt::from_i64(idx)))
+            }
+            ("Ix.inRange", [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
+                Ok(RuntimeVal::Bool(ix_in_range(&bounds[0], &bounds[1], i)?))
+            }
+            ("Ix.rangeSize", [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
+                let sz = ix_range_size(&bounds[0], &bounds[1])?;
+                Ok(RuntimeVal::Int(BigInt::from_i64(sz)))
+            }
+            // ---- Array ----
+            ("Array.array", [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
+                if bounds.len() == 2 =>
+            {
+                let lo = bounds[0].clone();
+                let hi = bounds[1].clone();
+                let sz = ix_range_size(&lo, &hi)?;
+                let mut slots: Vec<Option<RuntimeVal>> = vec![None; sz.max(0) as usize];
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Tuple(mut pair) = item else {
+                        return Err(Self::err("E02101", "Array.array expects (i, e) tuples"));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "Array.array expects 2-tuples"));
+                    }
+                    let val = pair.pop().unwrap();
+                    let key = pair.pop().unwrap();
+                    if !ix_in_range(&lo, &hi, &key)? {
+                        return Ok(make_nothing());
+                    }
+                    let idx = ix_index(&lo, &hi, &key)?;
+                    if idx < 0 || (idx as usize) >= slots.len() {
+                        return Ok(make_nothing());
+                    }
+                    slots[idx as usize] = Some(val);
+                }
+                let mut elems = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let Some(v) = slot else {
+                        return Ok(make_nothing());
+                    };
+                    elems.push(v);
+                }
+                Ok(make_just(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo,
+                    hi,
+                    elems: Rc::from(elems),
+                }))))
+            }
+            ("Array.listArray", [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
+                if bounds.len() == 2 =>
+            {
+                let lo = bounds[0].clone();
+                let hi = bounds[1].clone();
+                let sz = ix_range_size(&lo, &hi)?;
+                let xs = list_cell_to_vec(c);
+                let need = sz.max(0) as usize;
+                if xs.len() < need {
+                    return Ok(make_nothing());
+                }
+                let elems: Rc<[RuntimeVal]> =
+                    Rc::from(xs.into_iter().take(need).collect::<Vec<_>>());
+                Ok(make_just(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo,
+                    hi,
+                    elems,
+                }))))
+            }
+            ("Array.bounds", [RuntimeVal::ArrayVal(arr)]) => {
+                Ok(RuntimeVal::Tuple(vec![arr.lo.clone(), arr.hi.clone()]))
+            }
+            ("Array.at", [RuntimeVal::ArrayVal(arr), key]) => {
+                if !ix_in_range(&arr.lo, &arr.hi, key)? {
+                    return Ok(make_nothing());
+                }
+                let idx = ix_index(&arr.lo, &arr.hi, key)?;
+                if idx < 0 || (idx as usize) >= arr.elems.len() {
+                    Ok(make_nothing())
+                } else {
+                    Ok(make_just(arr.elems[idx as usize].clone()))
+                }
+            }
+            ("Array.elems", [RuntimeVal::ArrayVal(arr)]) => Ok(vec_to_list_val(arr.elems.to_vec())),
+            ("Array.indices", [RuntimeVal::ArrayVal(arr)]) => {
+                Ok(vec_to_list_val(ix_range(&arr.lo, &arr.hi)?))
+            }
+            ("Array.assocs", [RuntimeVal::ArrayVal(arr)]) => {
+                let idxs = ix_range(&arr.lo, &arr.hi)?;
+                let pairs = idxs
+                    .into_iter()
+                    .zip(arr.elems.iter().cloned())
+                    .map(|(i, e)| RuntimeVal::Tuple(vec![i, e]))
+                    .collect();
+                Ok(vec_to_list_val(pairs))
+            }
+            ("Array.accumArray", [f, init, RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
+                if bounds.len() == 2 =>
+            {
+                let lo = bounds[0].clone();
+                let hi = bounds[1].clone();
+                let sz = ix_range_size(&lo, &hi)?;
+                let mut acc = vec![init.clone(); sz.max(0) as usize];
+                for item in list_cell_to_vec(c) {
+                    let RuntimeVal::Tuple(mut pair) = item else {
+                        return Err(Self::err(
+                            "E02101",
+                            "Array.accumArray expects (i, a) tuples",
+                        ));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Self::err("E02101", "Array.accumArray expects 2-tuples"));
+                    }
+                    let a_val = pair.pop().unwrap();
+                    let key = pair.pop().unwrap();
+                    if !ix_in_range(&lo, &hi, &key)? {
+                        return Ok(make_nothing());
+                    }
+                    let idx = ix_index(&lo, &hi, &key)?;
+                    if idx < 0 || (idx as usize) >= acc.len() {
+                        return Ok(make_nothing());
+                    }
+                    let cur = acc[idx as usize].clone();
+                    acc[idx as usize] = self.eval_pure_subcall(f.clone(), vec![cur, a_val])?;
+                }
+                Ok(make_just(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo,
+                    hi,
+                    elems: Rc::from(acc),
+                }))))
+            }
+            ("Array.ixmap", [RuntimeVal::Tuple(bounds), f, RuntimeVal::ArrayVal(arr)])
+                if bounds.len() == 2 =>
+            {
+                let lo = bounds[0].clone();
+                let hi = bounds[1].clone();
+                let new_indices = ix_range(&lo, &hi)?;
+                let mut elems = Vec::with_capacity(new_indices.len());
+                for i in new_indices {
+                    let mapped = self.eval_pure_subcall(f.clone(), vec![i])?;
+                    if !ix_in_range(&arr.lo, &arr.hi, &mapped)? {
+                        return Ok(make_nothing());
+                    }
+                    let idx = ix_index(&arr.lo, &arr.hi, &mapped)?;
+                    if idx < 0 || (idx as usize) >= arr.elems.len() {
+                        return Ok(make_nothing());
+                    }
+                    elems.push(arr.elems[idx as usize].clone());
+                }
+                Ok(make_just(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo,
+                    hi,
+                    elems: Rc::from(elems),
+                }))))
+            }
+            ("Array.denseFromList", [RuntimeVal::List(c)]) => {
+                Ok(RuntimeVal::DenseArrayVal(Rc::from(list_cell_to_vec(c))))
+            }
+            ("Array.denseToList", [RuntimeVal::DenseArrayVal(elems)]) => {
+                Ok(vec_to_list_val(elems.to_vec()))
+            }
+            ("Array.denseLength", [RuntimeVal::DenseArrayVal(elems)]) => {
+                Ok(RuntimeVal::Int(BigInt::from_i64(elems.len() as i64)))
+            }
+            ("Array.denseAt", [RuntimeVal::DenseArrayVal(elems), idx]) => {
+                let Some(i) = runtime_int_to_i64(idx) else {
+                    return Ok(make_nothing());
+                };
+                if i < 0 || (i as usize) >= elems.len() {
+                    Ok(make_nothing())
+                } else {
+                    Ok(make_just(elems[i as usize].clone()))
+                }
+            }
+            ("Array.denseSlice", [start, end, RuntimeVal::DenseArrayVal(elems)]) => {
+                let len = elems.len() as i64;
+                let s = runtime_int_to_i64(start).unwrap_or(0).clamp(0, len) as usize;
+                let e = runtime_int_to_i64(end).unwrap_or(0).clamp(s as i64, len) as usize;
+                Ok(RuntimeVal::DenseArrayVal(Rc::from(elems[s..e].to_vec())))
+            }
+            // ---- ST / Mut ----
+            ("ST.newSTRef", [v]) | ("Mut.newMutRef", [v]) => Ok(RuntimeVal::MutRefVal(Rc::new(
+                std::cell::RefCell::new(v.clone()),
+            ))),
+            ("ST.readSTRef", [RuntimeVal::MutRefVal(cell)])
+            | ("Mut.readMutRef", [RuntimeVal::MutRefVal(cell)]) => Ok(cell.borrow().clone()),
+            ("ST.writeSTRef", [RuntimeVal::MutRefVal(cell), v])
+            | ("Mut.writeMutRef", [RuntimeVal::MutRefVal(cell), v]) => {
+                *cell.borrow_mut() = v.clone();
+                Ok(RuntimeVal::Unit)
+            }
+            ("ST.modifySTRef", [RuntimeVal::MutRefVal(cell), f])
+            | ("Mut.modifyMutRef", [RuntimeVal::MutRefVal(cell), f]) => {
+                let cur = cell.borrow().clone();
+                let next = self.eval_pure_subcall(f.clone(), vec![cur])?;
+                *cell.borrow_mut() = next;
+                Ok(RuntimeVal::Unit)
+            }
+            ("ST.newSTArray", [RuntimeVal::Tuple(bounds), init])
+            | ("Mut.newMutArray", [RuntimeVal::Tuple(bounds), init])
+                if bounds.len() == 2 =>
+            {
+                let lo = bounds[0].clone();
+                let hi = bounds[1].clone();
+                let sz = ix_range_size(&lo, &hi)?;
+                let elems = vec![init.clone(); sz.max(0) as usize];
+                Ok(RuntimeVal::MutArrayVal(Rc::new(std::cell::RefCell::new(
+                    MutArrayData { lo, hi, elems },
+                ))))
+            }
+            ("ST.readSTArray", [RuntimeVal::MutArrayVal(arr), key])
+            | ("Mut.readMutArray", [RuntimeVal::MutArrayVal(arr), key]) => {
+                let arr = arr.borrow();
+                if !ix_in_range(&arr.lo, &arr.hi, key)? {
+                    return Ok(make_nothing());
+                }
+                let idx = ix_index(&arr.lo, &arr.hi, key)?;
+                if idx < 0 || (idx as usize) >= arr.elems.len() {
+                    Ok(make_nothing())
+                } else {
+                    Ok(make_just(arr.elems[idx as usize].clone()))
+                }
+            }
+            ("ST.writeSTArray", [RuntimeVal::MutArrayVal(arr), key, val])
+            | ("Mut.writeMutArray", [RuntimeVal::MutArrayVal(arr), key, val]) => {
+                let mut arr = arr.borrow_mut();
+                if !ix_in_range(&arr.lo, &arr.hi, key)? {
+                    return Ok(RuntimeVal::Bool(false));
+                }
+                let idx = ix_index(&arr.lo, &arr.hi, key)?;
+                if idx < 0 || (idx as usize) >= arr.elems.len() {
+                    Ok(RuntimeVal::Bool(false))
+                } else {
+                    arr.elems[idx as usize] = val.clone();
+                    Ok(RuntimeVal::Bool(true))
+                }
+            }
+            ("ST.boundsSTArray", [RuntimeVal::MutArrayVal(arr)])
+            | ("Mut.boundsMutArray", [RuntimeVal::MutArrayVal(arr)]) => {
+                let arr = arr.borrow();
+                Ok(RuntimeVal::Tuple(vec![arr.lo.clone(), arr.hi.clone()]))
+            }
+            ("ST.freeze", [RuntimeVal::MutArrayVal(arr)])
+            | ("Mut.freezeMutArray", [RuntimeVal::MutArrayVal(arr)]) => {
+                let arr = arr.borrow();
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: arr.lo.clone(),
+                    hi: arr.hi.clone(),
+                    elems: Rc::from(arr.elems.clone()),
+                })))
+            }
+            ("ST.thaw", [RuntimeVal::ArrayVal(arr)]) => Ok(RuntimeVal::MutArrayVal(Rc::new(
+                std::cell::RefCell::new(MutArrayData {
+                    lo: arr.lo.clone(),
+                    hi: arr.hi.clone(),
+                    elems: arr.elems.to_vec(),
+                }),
+            ))),
+            // ---- Vec / Fin / Type.Equality ----
+            (
+                "Vec.head",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "Cons" && fields.len() == 2 => Ok(fields[0].clone()),
+            (
+                "Vec.tail",
+                [
+                    RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    },
+                ],
+            ) if ctor_name == "Cons" && fields.len() == 2 => Ok(fields[1].clone()),
+            ("Vec.append", [xs, ys]) => {
+                fn go(xs: &RuntimeVal, ys: &RuntimeVal) -> EvalRes<RuntimeVal> {
+                    match xs {
+                        RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nil" => Ok(ys.clone()),
+                        RuntimeVal::Data {
+                            ctor_name, fields, ..
+                        } if ctor_name == "Cons" && fields.len() == 2 => {
+                            let rest = go(&fields[1], ys)?;
+                            Ok(RuntimeVal::Data {
+                                type_name: "Vec".to_owned(),
+                                ctor_name: "Cons".to_owned(),
+                                type_module: None,
+                                fields: vec![fields[0].clone(), rest],
+                                field_names: None,
+                                test_registration: None,
+                            })
+                        }
+                        _ => Err(Machine::err("E02101", "Vec.append expects Vec")),
+                    }
+                }
+                go(xs, ys)
+            }
+            ("Vec.zipWith", [f, xs, ys]) => {
+                let mut x_vec = Vec::new();
+                let mut cur_x = xs.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur_x
+                {
+                    if ctor_name == "Cons" && fields.len() == 2 {
+                        x_vec.push(fields[0].clone());
+                        cur_x = fields[1].clone();
+                    } else {
+                        break;
+                    }
+                }
+                let mut y_vec = Vec::new();
+                let mut cur_y = ys.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur_y
+                {
+                    if ctor_name == "Cons" && fields.len() == 2 {
+                        y_vec.push(fields[0].clone());
+                        cur_y = fields[1].clone();
+                    } else {
+                        break;
+                    }
+                }
+                let mut acc = RuntimeVal::Data {
+                    type_name: "Vec".to_owned(),
+                    ctor_name: "Nil".to_owned(),
+                    type_module: None,
+                    fields: Vec::new(),
+                    field_names: None,
+                    test_registration: None,
+                };
+                let mut zipped = Vec::new();
+                for (xv, yv) in x_vec.into_iter().zip(y_vec) {
+                    zipped.push(self.eval_pure_subcall(f.clone(), vec![xv, yv])?);
+                }
+                for zv in zipped.into_iter().rev() {
+                    acc = RuntimeVal::Data {
+                        type_name: "Vec".to_owned(),
+                        ctor_name: "Cons".to_owned(),
+                        type_module: None,
+                        fields: vec![zv, acc],
+                        field_names: None,
+                        test_registration: None,
+                    };
+                }
+                Ok(acc)
+            }
+            ("Vec.index", [xs, fin]) => {
+                let mut idx = 0usize;
+                let mut cur_f = fin.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur_f
+                {
+                    if ctor_name == "FS" && fields.len() == 1 {
+                        idx += 1;
+                        cur_f = fields[0].clone();
+                    } else {
+                        break;
+                    }
+                }
+                let mut cur_x = xs.clone();
+                for _ in 0..idx {
+                    if let RuntimeVal::Data {
+                        ctor_name, fields, ..
+                    } = cur_x
+                        && ctor_name == "Cons"
+                        && fields.len() == 2
+                    {
+                        cur_x = fields[1].clone();
+                    } else {
+                        return Err(Self::err("E02101", "Vec.index out of bounds"));
+                    }
+                }
+                if let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur_x
+                    && ctor_name == "Cons"
+                    && fields.len() == 2
+                {
+                    Ok(fields[0].clone())
+                } else {
+                    Err(Self::err("E02101", "Vec.index out of bounds"))
+                }
+            }
+            ("Vec.toList", [xs]) => {
+                let mut out = Vec::new();
+                let mut cur = xs.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur
+                {
+                    if ctor_name == "Cons" && fields.len() == 2 {
+                        out.push(fields[0].clone());
+                        cur = fields[1].clone();
+                    } else {
+                        break;
+                    }
+                }
+                Ok(vec_to_list_val(out))
+            }
+            ("Vec.length", [xs]) => {
+                let mut len = 0i64;
+                let mut cur = xs.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur
+                {
+                    if ctor_name == "Cons" && fields.len() == 2 {
+                        len += 1;
+                        cur = fields[1].clone();
+                    } else {
+                        break;
+                    }
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(len)))
+            }
+            ("Fin.toInt", [fin]) => {
+                let mut idx = 0i64;
+                let mut cur = fin.clone();
+                while let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = cur
+                {
+                    if ctor_name == "FS" && fields.len() == 1 {
+                        idx += 1;
+                        cur = fields[0].clone();
+                    } else {
+                        break;
+                    }
+                }
+                Ok(RuntimeVal::Int(BigInt::from_i64(idx)))
+            }
+            ("Fin.fromInt", [bound, val]) => {
+                let Some(b) = runtime_int_to_i64(bound) else {
+                    return Ok(make_nothing());
+                };
+                let Some(v) = runtime_int_to_i64(val) else {
+                    return Ok(make_nothing());
+                };
+                if v < 0 || v >= b {
+                    return Ok(make_nothing());
+                }
+                let mut acc = RuntimeVal::Data {
+                    type_name: "Fin".to_owned(),
+                    ctor_name: "FZ".to_owned(),
+                    type_module: None,
+                    fields: Vec::new(),
+                    field_names: None,
+                    test_registration: None,
+                };
+                for _ in 0..v {
+                    acc = RuntimeVal::Data {
+                        type_name: "Fin".to_owned(),
+                        ctor_name: "FS".to_owned(),
+                        type_module: None,
+                        fields: vec![acc],
+                        field_names: None,
+                        test_registration: None,
+                    };
+                }
+                Ok(make_just(acc))
+            }
+            ("Type.Equality.sym", [_refl]) => Ok(RuntimeVal::Data {
+                type_name: "EqType".to_owned(),
+                ctor_name: "Refl".to_owned(),
+                type_module: None,
+                fields: Vec::new(),
+                field_names: None,
+                test_registration: None,
+            }),
+            ("Type.Equality.trans", [_r1, _r2]) => Ok(RuntimeVal::Data {
+                type_name: "EqType".to_owned(),
+                ctor_name: "Refl".to_owned(),
+                type_module: None,
+                fields: Vec::new(),
+                field_names: None,
+                test_registration: None,
+            }),
+            ("Type.Equality.castWith", [_refl, x]) => Ok(x.clone()),
             ("Read.read", [RuntimeVal::String(s)]) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(read_for_type_expr(s, hint))
@@ -11297,6 +12919,41 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
                 test_registration: None,
             })
         }
+        RuntimeVal::MapTree(_) => {
+            let entries = unpack_map_entries(fb)?;
+            Ok(pack_map_entries(
+                entries.into_iter().map(|(k, _)| (k, a.clone())).collect(),
+            ))
+        }
+        RuntimeVal::IntMapTree(tree) => {
+            let pairs = tree
+                .to_vec()
+                .into_iter()
+                .map(|(k, _)| (k, a.clone()))
+                .collect::<Vec<_>>();
+            Ok(RuntimeVal::IntMapTree(
+                crate::containers::AvlMapNode::from_sorted_slice(&pairs),
+            ))
+        }
+        RuntimeVal::SeqTree(tree) => {
+            let items = vec![a.clone(); tree.len()];
+            Ok(RuntimeVal::SeqTree(
+                crate::containers::AvlSeqNode::from_slice(&items),
+            ))
+        }
+        RuntimeVal::ArrayVal(arr) => {
+            let elems: Rc<[RuntimeVal]> = Rc::from(vec![a.clone(); arr.elems.len()]);
+            Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                lo: arr.lo.clone(),
+                hi: arr.hi.clone(),
+                elems,
+            })))
+        }
+        RuntimeVal::DenseArrayVal(elems) => Ok(RuntimeVal::DenseArrayVal(Rc::from(vec![
+            a.clone();
+            elems
+                .len()
+        ]))),
         RuntimeVal::Data { type_name, .. } if type_name == "Map" => {
             let entries = unpack_map_entries(fb)?;
             Ok(pack_map_entries(
@@ -11361,6 +13018,12 @@ fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
             ctor_name, fields, ..
         } if ctor_name == "Right" && fields.len() == 1 => Ok(vec![fields[0].clone()]),
         RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty" => unpack_non_empty(val),
+        RuntimeVal::SetTree(tree) => Ok(tree.to_vec()),
+        RuntimeVal::MapTree(tree) => Ok(tree.to_vec().into_iter().map(|(_, v)| v).collect()),
+        RuntimeVal::IntMapTree(tree) => Ok(tree.to_vec().into_iter().map(|(_, v)| v).collect()),
+        RuntimeVal::SeqTree(tree) => Ok(tree.to_vec()),
+        RuntimeVal::ArrayVal(arr) => Ok(arr.elems.to_vec()),
+        RuntimeVal::DenseArrayVal(elems) => Ok(elems.to_vec()),
         RuntimeVal::Data { type_name, .. } if type_name == "Set" => unpack_set_items(val),
         RuntimeVal::Data { type_name, .. } if type_name == "Map" => Ok(unpack_map_entries(val)?
             .into_iter()
@@ -11392,6 +13055,16 @@ fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal
         RuntimeVal::Data { type_name, .. } if type_name == "NonEmpty" => {
             Ok((TraverseKind::NonEmpty, unpack_non_empty(val)?))
         }
+        RuntimeVal::MapTree(tree) => {
+            let entries = tree.to_vec();
+            let mut keys = Vec::with_capacity(entries.len());
+            let mut vals = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                keys.push(k);
+                vals.push(v);
+            }
+            Ok((TraverseKind::Map(keys), vals))
+        }
         RuntimeVal::Data { type_name, .. } if type_name == "Map" => {
             let entries = unpack_map_entries(val)?;
             let mut keys = Vec::with_capacity(entries.len());
@@ -11402,6 +13075,11 @@ fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal
             }
             Ok((TraverseKind::Map(keys), vals))
         }
+        RuntimeVal::ArrayVal(arr) => Ok((
+            TraverseKind::Array(Box::new((arr.lo.clone(), arr.hi.clone()))),
+            arr.elems.to_vec(),
+        )),
+        RuntimeVal::DenseArrayVal(elems) => Ok((TraverseKind::DenseArray, elems.to_vec())),
         _ => Err(Machine::err(
             "E02114",
             "no Traversable instance for runtime value",
@@ -11437,6 +13115,12 @@ fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> Eva
             })
         }
         TraverseKind::Map(keys) => Ok(pack_map_entries(keys.iter().cloned().zip(vals).collect())),
+        TraverseKind::Array(bounds) => Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+            lo: bounds.0.clone(),
+            hi: bounds.1.clone(),
+            elems: Rc::from(vals),
+        }))),
+        TraverseKind::DenseArray => Ok(RuntimeVal::DenseArrayVal(Rc::from(vals))),
     }
 }
 
@@ -11699,6 +13383,45 @@ fn semigroup_append_vals(
             _ => Ok(b_val.clone()),
         },
         (ref a, ref b) if is_bytes(a) && is_bytes(b) => concat_bytes(a, b),
+        (RuntimeVal::SetTree(a), RuntimeVal::SetTree(b)) => {
+            let mut acc = Rc::clone(&a);
+            for item in b.to_vec() {
+                acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |x, y| {
+                    compare_vals(x, y, ctor_order)
+                })?;
+            }
+            Ok(RuntimeVal::SetTree(acc))
+        }
+        (RuntimeVal::MapTree(a), RuntimeVal::MapTree(b)) => {
+            let mut acc = Rc::clone(&b);
+            for (k, v) in a.to_vec() {
+                acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
+                    compare_vals(x, y, ctor_order)
+                })?;
+            }
+            Ok(RuntimeVal::MapTree(acc))
+        }
+        (RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)) => {
+            let mut acc = Rc::clone(&a);
+            for item in b.to_vec() {
+                acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |x, y| {
+                    Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                })?;
+            }
+            Ok(RuntimeVal::IntSetTree(acc))
+        }
+        (RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)) => {
+            let mut acc = Rc::clone(&b);
+            for (k, v) in a.to_vec() {
+                acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
+                    Ok::<_, Box<Diagnostic>>(x.cmp(y))
+                })?;
+            }
+            Ok(RuntimeVal::IntMapTree(acc))
+        }
+        (RuntimeVal::SeqTree(a), RuntimeVal::SeqTree(b)) => Ok(RuntimeVal::SeqTree(
+            crate::containers::AvlSeqNode::append(&a, &b),
+        )),
         (
             ref a_val @ RuntimeVal::Data {
                 type_name: ref ta, ..
@@ -11789,10 +13512,21 @@ fn mempty_for_type_expr(ty: Option<&TypeExpr>) -> RuntimeVal {
         TypeExpr::Con(n) if n == "Text" => RuntimeVal::Text(TextSlice::new("")),
         TypeExpr::Con(n) if n == "Set" => pack_set_items(Vec::new()),
         TypeExpr::Con(n) if n == "Map" => pack_map_entries(Vec::new()),
+        TypeExpr::Con(n) if n == "IntSet" => {
+            RuntimeVal::IntSetTree(crate::containers::AvlSetNode::empty())
+        }
+        TypeExpr::Con(n) if n == "IntMap" => {
+            RuntimeVal::IntMapTree(crate::containers::AvlMapNode::empty())
+        }
+        TypeExpr::Con(n) if n == "Seq" => {
+            RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty())
+        }
         TypeExpr::App(f, _) => match type_expr_head_name(&f.node).as_deref() {
             Some("Maybe") => make_nothing(),
             Some("Set") => pack_set_items(Vec::new()),
             Some("Map") => pack_map_entries(Vec::new()),
+            Some("IntMap") => RuntimeVal::IntMapTree(crate::containers::AvlMapNode::empty()),
+            Some("Seq") => RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()),
             _ => vec_to_list_val(Vec::new()),
         },
         TypeExpr::Tuple(ts) => RuntimeVal::Tuple(
@@ -12536,21 +14270,28 @@ fn bytes_value_spread(bytes: &ByteSlice) -> u64 {
 }
 
 fn pack_map_entries(pairs: Vec<(RuntimeVal, RuntimeVal)>) -> RuntimeVal {
-    let tuples = pairs
-        .into_iter()
-        .map(|(k, v)| RuntimeVal::Tuple(vec![k, v]))
-        .collect();
-    RuntimeVal::Data {
-        type_name: "Map".to_owned(),
-        ctor_name: "Map".to_owned(),
-        type_module: None,
-        fields: vec![vec_to_list_val(tuples)],
-        field_names: None,
-        test_registration: None,
+    RuntimeVal::MapTree(crate::containers::AvlMapNode::from_sorted_slice(&pairs))
+}
+
+fn unpack_map_tree(
+    val: &RuntimeVal,
+) -> EvalRes<Rc<crate::containers::AvlMapNode<RuntimeVal, RuntimeVal>>> {
+    match val {
+        RuntimeVal::MapTree(tree) => Ok(Rc::clone(tree)),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if type_name == "Map" && fields.len() == 1 => {
+            let pairs = unpack_map_entries(val)?;
+            Ok(crate::containers::AvlMapNode::from_sorted_slice(&pairs))
+        }
+        _ => Err(Machine::err("E02101", "expected Map")),
     }
 }
 
 fn unpack_map_entries(val: &RuntimeVal) -> EvalRes<Vec<(RuntimeVal, RuntimeVal)>> {
+    if let RuntimeVal::MapTree(tree) = val {
+        return Ok(tree.to_vec());
+    }
     let RuntimeVal::Data {
         type_name, fields, ..
     } = val
@@ -12613,17 +14354,26 @@ fn map_insert_sorted(
 }
 
 fn pack_set_items(items: Vec<RuntimeVal>) -> RuntimeVal {
-    RuntimeVal::Data {
-        type_name: "Set".to_owned(),
-        ctor_name: "Set".to_owned(),
-        type_module: None,
-        fields: vec![vec_to_list_val(items)],
-        field_names: None,
-        test_registration: None,
+    RuntimeVal::SetTree(crate::containers::AvlSetNode::from_sorted_slice(&items))
+}
+
+fn unpack_set_tree(val: &RuntimeVal) -> EvalRes<Rc<crate::containers::AvlSetNode<RuntimeVal>>> {
+    match val {
+        RuntimeVal::SetTree(tree) => Ok(Rc::clone(tree)),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if type_name == "Set" && fields.len() == 1 => {
+            let items = unpack_set_items(val)?;
+            Ok(crate::containers::AvlSetNode::from_sorted_slice(&items))
+        }
+        _ => Err(Machine::err("E02101", "expected Set")),
     }
 }
 
 fn unpack_set_items(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    if let RuntimeVal::SetTree(tree) = val {
+        return Ok(tree.to_vec());
+    }
     let RuntimeVal::Data {
         type_name, fields, ..
     } = val
@@ -12692,6 +14442,16 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
         RuntimeVal::Bytes(_) => Some("Bytes"),
         RuntimeVal::ByteString(_) => Some("ByteString"),
         RuntimeVal::Text(_) => Some("Text"),
+        RuntimeVal::MapTree(_) => Some("Map"),
+        RuntimeVal::SetTree(_) => Some("Set"),
+        RuntimeVal::IntMapTree(_) => Some("IntMap"),
+        RuntimeVal::IntSetTree(_) => Some("IntSet"),
+        RuntimeVal::SeqTree(_) => Some("Seq"),
+        RuntimeVal::GraphVal(_) => Some("Graph"),
+        RuntimeVal::ArrayVal(_) => Some("Array"),
+        RuntimeVal::DenseArrayVal(_) => Some("DenseArray"),
+        RuntimeVal::MutRefVal(_) => Some("MutRef"),
+        RuntimeVal::MutArrayVal(_) => Some("MutArray"),
         RuntimeVal::Data { type_name, .. } => Some(type_name.as_str()),
         RuntimeVal::HostOpaque { type_tag, .. } => Some(type_tag.as_str()),
         _ => None,
@@ -12713,6 +14473,29 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
         RuntimeVal::Bytes(bytes) => format!("Bytes {:?}", bytes.as_slice()),
         RuntimeVal::ByteString(bytes) => show_bytes(bytes),
         RuntimeVal::Text(text) => show_text(text),
+        RuntimeVal::MapTree(tree) => format!("Map {:?}", tree.to_vec().len()),
+        RuntimeVal::SetTree(tree) => format!("Set {:?}", tree.to_vec().len()),
+        RuntimeVal::IntMapTree(tree) => format!("IntMap {:?}", tree.to_vec().len()),
+        RuntimeVal::IntSetTree(tree) => format!("IntSet {:?}", tree.to_vec().len()),
+        RuntimeVal::SeqTree(tree) => format!("Seq {:?}", tree.to_vec().len()),
+        RuntimeVal::GraphVal(g) => format!("Graph {:?}", g.bounds),
+        RuntimeVal::ArrayVal(arr) => format!(
+            "Array ({}, {}) {:?}",
+            show_runtime_val(&arr.lo),
+            show_runtime_val(&arr.hi),
+            arr.elems.len()
+        ),
+        RuntimeVal::DenseArrayVal(elems) => format!("DenseArray {:?}", elems.len()),
+        RuntimeVal::MutRefVal(cell) => format!("MutRef ({})", show_runtime_val(&cell.borrow())),
+        RuntimeVal::MutArrayVal(arr) => {
+            let arr = arr.borrow();
+            format!(
+                "MutArray ({}, {}) {:?}",
+                show_runtime_val(&arr.lo),
+                show_runtime_val(&arr.hi),
+                arr.elems.len()
+            )
+        }
         RuntimeVal::Tuple(xs) => {
             let parts: Vec<String> = xs.iter().map(show_runtime_val).collect();
             format!("({})", parts.join(", "))
@@ -12971,6 +14754,88 @@ fn compare_vals(
             Ok(x.as_slice().cmp(y.as_slice()))
         }
         (RuntimeVal::Text(x), RuntimeVal::Text(y)) => Ok(x.as_str().cmp(y.as_str())),
+        (RuntimeVal::MapTree(a), RuntimeVal::MapTree(b)) => {
+            let av = a.to_vec();
+            let bv = b.to_vec();
+            for ((ak, av_v), (bk, bv_v)) in av.iter().zip(bv.iter()) {
+                let kc = compare_vals(ak, bk, ctor_order)?;
+                if kc != Ordering::Equal {
+                    return Ok(kc);
+                }
+                let vc = compare_vals(av_v, bv_v, ctor_order)?;
+                if vc != Ordering::Equal {
+                    return Ok(vc);
+                }
+            }
+            Ok(av.len().cmp(&bv.len()))
+        }
+        (RuntimeVal::SetTree(a), RuntimeVal::SetTree(b)) => {
+            let av = a.to_vec();
+            let bv = b.to_vec();
+            for (x, y) in av.iter().zip(bv.iter()) {
+                let c = compare_vals(x, y, ctor_order)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            Ok(av.len().cmp(&bv.len()))
+        }
+        (RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)) => {
+            let av = a.to_vec();
+            let bv = b.to_vec();
+            for ((ak, av_v), (bk, bv_v)) in av.iter().zip(bv.iter()) {
+                let kc = ak.cmp(bk);
+                if kc != Ordering::Equal {
+                    return Ok(kc);
+                }
+                let vc = compare_vals(av_v, bv_v, ctor_order)?;
+                if vc != Ordering::Equal {
+                    return Ok(vc);
+                }
+            }
+            Ok(av.len().cmp(&bv.len()))
+        }
+        (RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)) => Ok(a.to_vec().cmp(&b.to_vec())),
+        (RuntimeVal::SeqTree(a), RuntimeVal::SeqTree(b)) => {
+            let av = a.to_vec();
+            let bv = b.to_vec();
+            for (x, y) in av.iter().zip(bv.iter()) {
+                let c = compare_vals(x, y, ctor_order)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            Ok(av.len().cmp(&bv.len()))
+        }
+        (RuntimeVal::GraphVal(a), RuntimeVal::GraphVal(b)) => {
+            Ok((a.bounds, &a.edge_list).cmp(&(b.bounds, &b.edge_list)))
+        }
+        (RuntimeVal::ArrayVal(a), RuntimeVal::ArrayVal(b)) => {
+            let c1 = compare_vals(&a.lo, &b.lo, ctor_order)?;
+            if c1 != Ordering::Equal {
+                return Ok(c1);
+            }
+            let c2 = compare_vals(&a.hi, &b.hi, ctor_order)?;
+            if c2 != Ordering::Equal {
+                return Ok(c2);
+            }
+            for (x, y) in a.elems.iter().zip(b.elems.iter()) {
+                let c = compare_vals(x, y, ctor_order)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            Ok(a.elems.len().cmp(&b.elems.len()))
+        }
+        (RuntimeVal::DenseArrayVal(a), RuntimeVal::DenseArrayVal(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let c = compare_vals(x, y, ctor_order)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            Ok(a.len().cmp(&b.len()))
+        }
         (RuntimeVal::Bytes(x), RuntimeVal::Data { type_name, .. }) if type_name == "Bytes" => {
             compare_vals(&bytes_runtime_data(x), b, ctor_order)
         }
@@ -13382,6 +15247,51 @@ impl<'a> Machine<'a> {
                 ),
                 tail,
             }),
+            ("Test.dependentTestGroup", [name, children]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "DependentGroup",
+                    vec![name.clone(), children.clone()],
+                ),
+                tail,
+            }),
+            ("Test.inOrderTestGroup", [name, children]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "InOrderGroup",
+                    vec![name.clone(), children.clone()],
+                ),
+                tail,
+            }),
+            ("Test.afterAwk", [dep_type, expr, inner]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "AfterAwk",
+                    vec![dep_type.clone(), expr.clone(), inner.clone()],
+                ),
+                tail,
+            }),
+            ("Test.localOption", [key, val, inner]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "LocalOption",
+                    vec![key.clone(), val.clone(), inner.clone()],
+                ),
+                tail,
+            }),
+            ("Test.withPolyProp", [pname, generator, prop_fn]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "Prop",
+                    vec![
+                        RuntimeVal::Nat(BigNat::from_u64(100)),
+                        pname.clone(),
+                        generator.clone(),
+                        prop_fn.clone(),
+                    ],
+                ),
+                tail,
+            }),
             ("Test.Prop.constant", [x]) => Ok(Control::ApplyVal {
                 val: test_data("Range", "Constant", vec![x.clone(), x.clone(), x.clone()]),
                 tail,
@@ -13404,6 +15314,38 @@ impl<'a> Machine<'a> {
                     "LinearFrom",
                     vec![o.clone(), lo.clone(), hi.clone()],
                 ),
+                tail,
+            }),
+            ("Test.Prop.uniform", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Uniform", vec![lo.clone(), lo.clone(), hi.clone()]),
+                tail,
+            }),
+            ("Test.Prop.inclusive", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "Inclusive",
+                    vec![RuntimeVal::Int(BigInt::from_i64(0)), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.withOrigin", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "WithOrigin",
+                    vec![o.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.skewedBy", [skew, _o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "SkewedBy",
+                    vec![skew.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.towards", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Towards", vec![o.clone(), lo.clone(), hi.clone()]),
                 tail,
             }),
             ("Test.Prop.origin", [RuntimeVal::Data { fields, .. }]) if fields.len() == 3 => {
@@ -13478,6 +15420,45 @@ impl<'a> Machine<'a> {
                 val: test_data("Gen", "Filter", vec![p.clone(), g.clone()]),
                 tail,
             }),
+            ("Test.Prop.branch", [c, t, f]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Branch", vec![c.clone(), t.clone(), f.clone()]),
+                tail,
+            }),
+            ("Test.Prop.perturb", [k, g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Perturb", vec![k.clone(), g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.bindIntegral", [g, f]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "BindIntegral", vec![g.clone(), f.clone()]),
+                tail,
+            }),
+            ("Test.Prop.funGen", [cod]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Fun", vec![cod.clone()]),
+                tail,
+            }),
+            ("Test.Prop.applyFun", [fun_val, arg]) => {
+                if let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = fun_val
+                    && ctor_name == "Fun"
+                    && fields.len() == 2
+                    && let RuntimeVal::List(entries) = &fields[0]
+                {
+                    let mut out = fields[1].clone();
+                    for entry in list_cell_to_vec(entries) {
+                        if let RuntimeVal::Tuple(pair) = entry
+                            && pair.len() == 2
+                            && show_runtime_val(&pair[0]) == show_runtime_val(arg)
+                        {
+                            out = pair[1].clone();
+                            break;
+                        }
+                    }
+                    Ok(Control::ApplyVal { val: out, tail })
+                } else {
+                    Err(Self::err("E02101", "expected Fun value"))
+                }
+            }
             ("Test.Prop.prop", [pname, generator, prop_fn]) => Ok(Control::ApplyVal {
                 val: test_data(
                     "TestTree",
@@ -13954,6 +15935,24 @@ pub enum FrozenVal {
     Bytes(ByteSlice),
     ByteString(ByteSlice),
     Text(TextSlice),
+    MapEntries(Vec<(FrozenVal, FrozenVal)>),
+    SetItems(Vec<FrozenVal>),
+    IntMapEntries(Vec<(i64, FrozenVal)>),
+    IntSetItems(Vec<i64>),
+    SeqItems(Vec<FrozenVal>),
+    GraphVal(crate::containers::GraphData),
+    ArrayVal {
+        lo: Box<FrozenVal>,
+        hi: Box<FrozenVal>,
+        elems: Vec<FrozenVal>,
+    },
+    DenseArrayVal(Vec<FrozenVal>),
+    MutRefVal(Box<FrozenVal>),
+    MutArrayVal {
+        lo: Box<FrozenVal>,
+        hi: Box<FrozenVal>,
+        elems: Vec<FrozenVal>,
+    },
     Data {
         type_name: String,
         ctor_name: String,
@@ -14363,6 +16362,67 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
         RuntimeVal::Bytes(bytes) => FrozenVal::Bytes(bytes.clone()),
         RuntimeVal::ByteString(bytes) => FrozenVal::ByteString(bytes.clone()),
         RuntimeVal::Text(text) => FrozenVal::Text(text.clone()),
+        RuntimeVal::MapTree(tree) => FrozenVal::MapEntries(
+            tree.to_vec()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        freeze_runtime_val(k, seen_envs),
+                        freeze_runtime_val(v, seen_envs),
+                    )
+                })
+                .collect(),
+        ),
+        RuntimeVal::SetTree(tree) => FrozenVal::SetItems(
+            tree.to_vec()
+                .iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        ),
+        RuntimeVal::IntMapTree(tree) => FrozenVal::IntMapEntries(
+            tree.to_vec()
+                .iter()
+                .map(|(k, v)| (*k, freeze_runtime_val(v, seen_envs)))
+                .collect(),
+        ),
+        RuntimeVal::IntSetTree(tree) => FrozenVal::IntSetItems(tree.to_vec()),
+        RuntimeVal::SeqTree(tree) => FrozenVal::SeqItems(
+            tree.to_vec()
+                .iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        ),
+        RuntimeVal::GraphVal(g) => FrozenVal::GraphVal((**g).clone()),
+        RuntimeVal::ArrayVal(arr) => FrozenVal::ArrayVal {
+            lo: Box::new(freeze_runtime_val(&arr.lo, seen_envs)),
+            hi: Box::new(freeze_runtime_val(&arr.hi, seen_envs)),
+            elems: arr
+                .elems
+                .iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        },
+        RuntimeVal::DenseArrayVal(elems) => FrozenVal::DenseArrayVal(
+            elems
+                .iter()
+                .map(|x| freeze_runtime_val(x, seen_envs))
+                .collect(),
+        ),
+        RuntimeVal::MutRefVal(cell) => {
+            FrozenVal::MutRefVal(Box::new(freeze_runtime_val(&cell.borrow(), seen_envs)))
+        }
+        RuntimeVal::MutArrayVal(arr) => {
+            let arr = arr.borrow();
+            FrozenVal::MutArrayVal {
+                lo: Box::new(freeze_runtime_val(&arr.lo, seen_envs)),
+                hi: Box::new(freeze_runtime_val(&arr.hi, seen_envs)),
+                elems: arr
+                    .elems
+                    .iter()
+                    .map(|x| freeze_runtime_val(x, seen_envs))
+                    .collect(),
+            }
+        }
         RuntimeVal::Symbol(s) => FrozenVal::Symbol(s.clone()),
         RuntimeVal::HostOpaque { type_tag, handle } => FrozenVal::HostOpaque {
             type_tag: type_tag.clone(),
@@ -14621,6 +16681,68 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
         FrozenVal::Bytes(bytes) => RuntimeVal::Bytes(bytes.clone()),
         FrozenVal::ByteString(bytes) => RuntimeVal::ByteString(bytes.clone()),
         FrozenVal::Text(text) => RuntimeVal::Text(text.clone()),
+        FrozenVal::MapEntries(entries) => {
+            RuntimeVal::MapTree(crate::containers::AvlMapNode::from_sorted_slice(
+                &entries
+                    .iter()
+                    .map(|(k, v)| (thaw_frozen_val(k, program), thaw_frozen_val(v, program)))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        FrozenVal::SetItems(items) => {
+            RuntimeVal::SetTree(crate::containers::AvlSetNode::from_sorted_slice(
+                &items
+                    .iter()
+                    .map(|x| thaw_frozen_val(x, program))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        FrozenVal::IntMapEntries(entries) => {
+            RuntimeVal::IntMapTree(crate::containers::AvlMapNode::from_sorted_slice(
+                &entries
+                    .iter()
+                    .map(|(k, v)| (*k, thaw_frozen_val(v, program)))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        FrozenVal::IntSetItems(items) => {
+            RuntimeVal::IntSetTree(crate::containers::AvlSetNode::from_sorted_slice(items))
+        }
+        FrozenVal::SeqItems(items) => {
+            RuntimeVal::SeqTree(crate::containers::AvlSeqNode::from_slice(
+                &items
+                    .iter()
+                    .map(|x| thaw_frozen_val(x, program))
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        FrozenVal::GraphVal(g) => RuntimeVal::GraphVal(Rc::new(g.clone())),
+        FrozenVal::ArrayVal { lo, hi, elems } => RuntimeVal::ArrayVal(Rc::new(ArrayData {
+            lo: thaw_frozen_val(lo, program),
+            hi: thaw_frozen_val(hi, program),
+            elems: Rc::from(
+                elems
+                    .iter()
+                    .map(|x| thaw_frozen_val(x, program))
+                    .collect::<Vec<_>>(),
+            ),
+        })),
+        FrozenVal::DenseArrayVal(elems) => RuntimeVal::DenseArrayVal(Rc::from(
+            elems
+                .iter()
+                .map(|x| thaw_frozen_val(x, program))
+                .collect::<Vec<_>>(),
+        )),
+        FrozenVal::MutRefVal(inner) => RuntimeVal::MutRefVal(Rc::new(std::cell::RefCell::new(
+            thaw_frozen_val(inner, program),
+        ))),
+        FrozenVal::MutArrayVal { lo, hi, elems } => {
+            RuntimeVal::MutArrayVal(Rc::new(std::cell::RefCell::new(MutArrayData {
+                lo: thaw_frozen_val(lo, program),
+                hi: thaw_frozen_val(hi, program),
+                elems: elems.iter().map(|x| thaw_frozen_val(x, program)).collect(),
+            })))
+        }
         FrozenVal::Symbol(s) => RuntimeVal::Symbol(s.clone()),
         FrozenVal::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque {
             type_tag: type_tag.clone(),
@@ -14748,6 +16870,127 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
             name: name.clone(),
             arity: *arity,
             args: args.iter().map(|a| thaw_frozen_val(a, program)).collect(),
+        },
+    }
+}
+
+fn ix_in_range(lo: &RuntimeVal, hi: &RuntimeVal, idx: &RuntimeVal) -> EvalRes<bool> {
+    match (lo, hi, idx) {
+        (RuntimeVal::Unit, RuntimeVal::Unit, RuntimeVal::Unit) => Ok(true),
+        (RuntimeVal::Bool(l), RuntimeVal::Bool(h), RuntimeVal::Bool(x)) => Ok(l <= x && x <= h),
+        (RuntimeVal::Char(l), RuntimeVal::Char(h), RuntimeVal::Char(x)) => Ok(l <= x && x <= h),
+        (RuntimeVal::Tuple(ls), RuntimeVal::Tuple(hs), RuntimeVal::Tuple(xs))
+            if ls.len() == 2 && hs.len() == 2 && xs.len() == 2 =>
+        {
+            Ok(ix_in_range(&ls[0], &hs[0], &xs[0])? && ix_in_range(&ls[1], &hs[1], &xs[1])?)
+        }
+        _ => match (
+            runtime_int_to_i64(lo),
+            runtime_int_to_i64(hi),
+            runtime_int_to_i64(idx),
+        ) {
+            (Some(l), Some(h), Some(x)) => Ok(l <= x && x <= h),
+            _ => Err(Machine::err("E02101", "invalid Ix values in inRange")),
+        },
+    }
+}
+
+fn ix_range_size(lo: &RuntimeVal, hi: &RuntimeVal) -> EvalRes<i64> {
+    match (lo, hi) {
+        (RuntimeVal::Unit, RuntimeVal::Unit) => Ok(1),
+        (RuntimeVal::Bool(l), RuntimeVal::Bool(h)) => {
+            let li = i64::from(*l);
+            let hi_i = i64::from(*h);
+            Ok((hi_i - li + 1).max(0))
+        }
+        (RuntimeVal::Char(l), RuntimeVal::Char(h)) => {
+            let li = i64::from(*l as u32);
+            let hi_i = i64::from(*h as u32);
+            Ok((hi_i - li + 1).max(0))
+        }
+        (RuntimeVal::Tuple(ls), RuntimeVal::Tuple(hs)) if ls.len() == 2 && hs.len() == 2 => {
+            let s0 = ix_range_size(&ls[0], &hs[0])?;
+            let s1 = ix_range_size(&ls[1], &hs[1])?;
+            Ok(s0.saturating_mul(s1))
+        }
+        _ => match (runtime_int_to_i64(lo), runtime_int_to_i64(hi)) {
+            (Some(l), Some(h)) => Ok((h - l + 1).max(0)),
+            _ => Err(Machine::err("E02101", "invalid Ix bounds in rangeSize")),
+        },
+    }
+}
+
+fn ix_index(lo: &RuntimeVal, hi: &RuntimeVal, idx: &RuntimeVal) -> EvalRes<i64> {
+    match (lo, hi, idx) {
+        (RuntimeVal::Unit, RuntimeVal::Unit, RuntimeVal::Unit) => Ok(0),
+        (RuntimeVal::Bool(l), RuntimeVal::Bool(_), RuntimeVal::Bool(x)) => {
+            Ok(i64::from(*x) - i64::from(*l))
+        }
+        (RuntimeVal::Char(l), RuntimeVal::Char(_), RuntimeVal::Char(x)) => {
+            Ok(i64::from(*x as u32) - i64::from(*l as u32))
+        }
+        (RuntimeVal::Tuple(ls), RuntimeVal::Tuple(hs), RuntimeVal::Tuple(xs))
+            if ls.len() == 2 && hs.len() == 2 && xs.len() == 2 =>
+        {
+            let i0 = ix_index(&ls[0], &hs[0], &xs[0])?;
+            let i1 = ix_index(&ls[1], &hs[1], &xs[1])?;
+            let s1 = ix_range_size(&ls[1], &hs[1])?;
+            Ok(i0 * s1 + i1)
+        }
+        _ => match (runtime_int_to_i64(lo), runtime_int_to_i64(idx)) {
+            (Some(l), Some(x)) => Ok(x - l),
+            _ => Err(Machine::err("E02101", "invalid Ix values in index")),
+        },
+    }
+}
+
+fn ix_range(lo: &RuntimeVal, hi: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    match (lo, hi) {
+        (RuntimeVal::Unit, RuntimeVal::Unit) => Ok(vec![RuntimeVal::Unit]),
+        (RuntimeVal::Bool(l), RuntimeVal::Bool(h)) => {
+            let mut out = Vec::new();
+            for b in [false, true] {
+                if *l <= b && b <= *h {
+                    out.push(RuntimeVal::Bool(b));
+                }
+            }
+            Ok(out)
+        }
+        (RuntimeVal::Char(l), RuntimeVal::Char(h)) => {
+            let mut out = Vec::new();
+            for code in (*l as u32)..=(*h as u32) {
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(RuntimeVal::Char(ch));
+                }
+            }
+            Ok(out)
+        }
+        (RuntimeVal::Tuple(ls), RuntimeVal::Tuple(hs)) if ls.len() == 2 && hs.len() == 2 => {
+            let r0 = ix_range(&ls[0], &hs[0])?;
+            let r1 = ix_range(&ls[1], &hs[1])?;
+            let mut out = Vec::with_capacity(r0.len() * r1.len());
+            for a in r0 {
+                for b in &r1 {
+                    out.push(RuntimeVal::Tuple(vec![a.clone(), b.clone()]));
+                }
+            }
+            Ok(out)
+        }
+        (RuntimeVal::Nat(_), _) | (_, RuntimeVal::Nat(_)) => {
+            match (runtime_int_to_i64(lo), runtime_int_to_i64(hi)) {
+                (Some(l), Some(h)) if l <= h => Ok((l..=h)
+                    .map(|n| RuntimeVal::Nat(BigNat::from_u64(n.max(0) as u64)))
+                    .collect()),
+                (Some(_), Some(_)) => Ok(Vec::new()),
+                _ => Err(Machine::err("E02101", "invalid Ix bounds in range")),
+            }
+        }
+        _ => match (runtime_int_to_i64(lo), runtime_int_to_i64(hi)) {
+            (Some(l), Some(h)) if l <= h => Ok((l..=h)
+                .map(|n| RuntimeVal::Int(BigInt::from_i64(n)))
+                .collect()),
+            (Some(_), Some(_)) => Ok(Vec::new()),
+            _ => Err(Machine::err("E02101", "invalid Ix bounds in range")),
         },
     }
 }

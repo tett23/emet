@@ -531,6 +531,10 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   公開 Rust API では `Value::ByteString` と `Value::Text` を使い、C ABI では `$bytestring` と `$text` を使う。
   `$bytestring` は小文字16進数で符号化する。
   `Bytes` は従来どおり公開 Rust API の `Value::Data` と C ABI の `$data` に範囲内のバイトを `List Nat` フィールドとして渡す。
+- **平衡木コンテナ、配列、エフェクトベース可変配列、および依存型コレクション**（[ADR 0085](adr/0085-containers-arrays-and-effectful-mutable-collections.md)）：`Map` と `Set` の内部表現を永続平衡木（AVL 木）へ置換して `unionWith`, `intersection`, `difference`, `filter`, `adjust`, `alter`, `findWithDefault`, `lookupMin`, `lookupMax`, `mapMaybe`, `disjoint`, `isProperSubsetOf`, `unions` 等を備え、さらに `IntMap`, `IntSet`, `Sequence`, `Tree`, および `Graph` を提供する。
+  添字付き不変配列 `Array i e`（`Ix` 型クラスおよび 0 始まり `DenseArray a` を含む）は範囲外アクセスで例外を起こさず `Maybe` を返す全域操作を提供する。
+  `IO` モナドを持たない Emet の可変配列として、ランク N 型と `Row` 多相による局所状態エフェクト `ST s`（`STRef s a`, `STArray s i e`, およびスコーレム `s` 脱出を静的に拒否する `runST`）と開いた可変領域エフェクト `Mut`（`MutRef a`, `MutArray i e`, `runMut`）を備え、`mcore-ir` の可変プリミティブへ降下接続する。
+  あわせて、依存型およびカインド多相向け標準データ型として `Vec`, `Fin`, `Proxy`, および `EqType`（`Refl`, `sym`, `trans`, `castWith`）を提供する。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
@@ -571,6 +575,9 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 テスト内の標準出力は報告から除く。
 前処理の診断と指定されたプロファイルは標準エラー出力に送る。
 `--list` と `--format ai` を併用した場合、終了コードは 2 になる。
+- **`tasty` および `falsify` 準拠の統合型 PBT とテストツリー基盤**（[ADR 0084](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）：`SampleTree` 上の `Gen`, `Selective`, `perturb` / `bindIntegral` による内部統合縮小、任意型 `Range a`（`uniform`, `inclusive`, `withOrigin`, `skewedBy`, `towards`）、GADT 表現 `Fun a b`（`:->`）による高階関数生成、`Property` エフェクト行（`discard`, `maxRatio`, `label`, `collect`, `runDeterministic`, `ShrinkExplanation`, `--falsify-replay`）を備える。
+  さらに、LIA 精製型からの静的境界抽出と非線形述語への `Discard` フィルタ合成、GADT 到達可能コンストラクタ単一化による生成器および `Exhaustive` の `Tiers` 導出を行う。
+  テストツリー層には `IsTest`, `Ingredient`（`TestReporter` / `TestManager`）, `OptionSet`（`localOption`, `adjustOption`, `askOption`, `EMET_TEST_*`, `--timeout`）, フィルタ後遅延確保 `WithResource`（`NotCreated -> BeingCreated -> Created` と全 `Finalizer` 待機）, `Row` 多相テスト, AWK/ERE `After` と複数 `-p` の `And` 結合, `Golden --accept` / `--no-create`, および `.emet` ブリッジからの `StateMachine` 並列線形化検査統合を備える。
 
 ## 組み込みライブラリ API と C ABI
 
@@ -746,3 +753,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
 - [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
+- [ADR 0084: `tasty` および `falsify` 準拠と依存型、精製型、`Row` カインド統合型テスト基盤の拡充](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)（`accepted`）
+- [ADR 0085: `containers` 平衡木化、`Array` / `Ix`、エフェクトベース可変配列、依存型コレクションの拡充](adr/0085-containers-arrays-and-effectful-mutable-collections.md)（`accepted`）

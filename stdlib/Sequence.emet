@@ -1,0 +1,39 @@
+pub data ViewL a = EmptyL | ConsL a (Seq a)
+
+pub data ViewR a = EmptyR | SnocR (Seq a) a
+
+pub empty :: Seq a
+
+pub singleton :: a -> Seq a
+
+pub cons :: a -> Seq a -> Seq a
+
+pub snoc :: Seq a -> a -> Seq a
+
+pub append :: Seq a -> Seq a -> Seq a
+
+pub length :: Seq a -> Int
+
+pub null :: Seq a -> Bool
+
+pub viewl :: Seq a -> ViewL a
+
+pub viewr :: Seq a -> ViewR a
+
+pub index :: Seq a -> Int -> Maybe a
+
+pub update :: Int -> a -> Seq a -> Seq a
+
+pub adjust :: (a -> a) -> Int -> Seq a -> Seq a
+
+pub take :: Int -> Seq a -> Seq a
+
+pub drop :: Int -> Seq a -> Seq a
+
+pub splitAt :: Int -> Seq a -> (Seq a, Seq a)
+
+pub reverse :: Seq a -> Seq a
+
+pub fromList :: List a -> Seq a
+
+pub toList :: Seq a -> List a

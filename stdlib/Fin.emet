@@ -1,0 +1,8 @@
+pub data Fin (n :: Int) where {
+  FZ :: Fin (n + 1)
+  FS :: Fin n -> Fin (n + 1)
+}
+
+pub toInt :: Fin n -> Int
+
+pub fromInt :: Int -> Int -> Maybe (Fin n)

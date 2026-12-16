@@ -1,0 +1,25 @@
+pub empty :: IntSet
+
+pub singleton :: Int -> IntSet
+
+pub insert :: Int -> IntSet -> IntSet
+
+pub delete :: Int -> IntSet -> IntSet
+
+pub member :: Int -> IntSet -> Bool
+
+pub size :: IntSet -> Int
+
+pub null :: IntSet -> Bool
+
+pub union :: IntSet -> IntSet -> IntSet
+
+pub intersection :: IntSet -> IntSet -> IntSet
+
+pub difference :: IntSet -> IntSet -> IntSet
+
+pub isSubsetOf :: IntSet -> IntSet -> Bool
+
+pub toList :: IntSet -> List Int
+
+pub fromList :: List Int -> IntSet

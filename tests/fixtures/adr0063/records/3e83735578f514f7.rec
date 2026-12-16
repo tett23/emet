@@ -1,0 +1,3 @@
+module: Some(Module { decls: [Spanned { node: Data { annotations: [], vis: Pub, name: "Proxy", params: [TypeParam { name: "t", kind: Some(Spanned { node: Var("k"), span: ByteRange { start: 21, end: 22 } }) }], ctors: [Spanned { node: DataCtor { name: "Proxy", kind: Positional([]) }, span: ByteRange { start: 26, end: 31 } }], deriving: [] }, span: ByteRange { start: 0, end: 31 } }] })
+format: ok
+pub data Proxy (t::k) = Proxy

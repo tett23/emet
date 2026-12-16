@@ -155,6 +155,170 @@ fn div_ceil_i128(a: i128, b: i128) -> i128 {
     if a >= 0 { (a + b - 1) / b } else { -((-a) / b) }
 }
 
+fn div_floor_i128(a: i128, b: i128) -> i128 {
+    debug_assert!(b > 0);
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+/// Static domain extracted from a linear integer arithmetic (LIA) refinement predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefinedDomain {
+    BoundedInt { lo: i64, hi: i64 },
+    BoundedNat { lo: u64, hi: u64 },
+    LowerBoundedInt { lo: i64 },
+    UpperBoundedInt { hi: i64 },
+    PredicateFallback,
+}
+
+/// Extracts static integer bounds from a refinement type `{ var :: base | pred }` when
+/// `pred` is a conjunction of univariate LIA constraints over `var` (ADR 0084).
+#[must_use]
+pub fn extract_lia_domain(var: &str, base: &Ty, pred: &Pred) -> RefinedDomain {
+    let is_nat = matches!(base.strip_refined(), Ty::Nat);
+    let mut lo: Option<i128> = if is_nat { Some(0) } else { None };
+    let mut hi: Option<i128> = None;
+
+    fn collect_conjuncts(
+        var: &str,
+        pred: &Pred,
+        lo: &mut Option<i128>,
+        hi: &mut Option<i128>,
+    ) -> bool {
+        match pred {
+            Pred::True => true,
+            Pred::False => false,
+            Pred::And(a, b) => {
+                collect_conjuncts(var, a, lo, hi) && collect_conjuncts(var, b, lo, hi)
+            }
+            Pred::Or(_, _) => false,
+            Pred::LeZero(expr) => {
+                // Only univariate linear constraints `coeff * var + constant <= 0` yield direct bounds.
+                if expr.coeffs.len() > 1 {
+                    return false;
+                }
+                let coeff = expr.coeffs.get(var).copied().unwrap_or(0);
+                if coeff == 0 {
+                    return expr.coeffs.is_empty() && expr.constant <= 0;
+                }
+                if coeff > 0 {
+                    // coeff * var <= -constant => var <= floor(-constant / coeff)
+                    let bound = div_floor_i128(-expr.constant, coeff);
+                    *hi = Some(hi.map_or(bound, |prev| prev.min(bound)));
+                } else {
+                    // (-coeff) * var >= constant => var >= ceil(constant / -coeff)
+                    let bound = div_ceil_i128(expr.constant, -coeff);
+                    *lo = Some(lo.map_or(bound, |prev| prev.max(bound)));
+                }
+                true
+            }
+        }
+    }
+
+    if !collect_conjuncts(var, pred, &mut lo, &mut hi) {
+        return RefinedDomain::PredicateFallback;
+    }
+
+    match (lo, hi) {
+        (Some(l), Some(h)) => {
+            if is_nat {
+                let l_u = l.max(0).min(i128::from(u64::MAX)) as u64;
+                let h_u = h.max(0).min(i128::from(u64::MAX)) as u64;
+                RefinedDomain::BoundedNat { lo: l_u, hi: h_u }
+            } else {
+                RefinedDomain::BoundedInt {
+                    lo: l.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                    hi: h.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                }
+            }
+        }
+        (Some(l), None) => RefinedDomain::LowerBoundedInt {
+            lo: l.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        },
+        (None, Some(h)) => RefinedDomain::UpperBoundedInt {
+            hi: h.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        },
+        (None, None) => RefinedDomain::PredicateFallback,
+    }
+}
+
+/// Returns the names of constructors in `source` whose return type can unify with `target`
+/// (pruning unreachable GADT branches such as `VNil` for `Vec 3 Int`).
+#[must_use]
+pub fn reachable_gadt_ctors_in_source(file: &str, source: &str, target: &Ty) -> Vec<String> {
+    let mut bag = DiagnosticBag::new();
+    let Some(module) = crate::syntax::parse_module(file, source, &mut bag) else {
+        return Vec::new();
+    };
+    let mut env = TypeEnv::new(None);
+    let _ = check_module_with_env_repl_allowed_and_profile(
+        file, source, &module, &mut env, &mut bag, None, None, None,
+    );
+    reachable_gadt_ctors(&env, target)
+}
+
+fn reachable_gadt_ctors(env: &TypeEnv, target: &Ty) -> Vec<String> {
+    fn head_and_args(ty: &Ty) -> (&Ty, Vec<&Ty>) {
+        let mut args = Vec::new();
+        let mut cur = ty;
+        while let Ty::App(f, a) = cur {
+            args.push(a.as_ref());
+            cur = f.as_ref();
+        }
+        args.reverse();
+        (cur, args)
+    }
+
+    fn simple_index_compatible(pat: &Ty, target: &Ty) -> bool {
+        match (pat.strip_refined(), target.strip_refined()) {
+            (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Meta { .. }, _) | (_, Ty::Meta { .. }) => true,
+            (Ty::IntLit(a), Ty::IntLit(b)) => a == b,
+            (Ty::Con(a), Ty::Con(b)) => a == b,
+            (Ty::Int, Ty::Int)
+            | (Ty::Nat, Ty::Nat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String) => true,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                simple_index_compatible(f1, f2) && simple_index_compatible(a1, a2)
+            }
+            (Ty::Arith(TypeArithOp::Add, a1, b1), Ty::IntLit(n)) => {
+                if let (Ty::IntLit(x), Ty::IntLit(y)) = (a1.as_ref(), b1.as_ref()) {
+                    x + y == *n
+                } else if let Ty::IntLit(k) = b1.as_ref() {
+                    *n >= *k
+                } else if let Ty::IntLit(k) = a1.as_ref() {
+                    *n >= *k
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    }
+
+    let (head, target_args) = head_and_args(target);
+    let Ty::Con(type_name) = head else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (ctor_name, cdef) in &env.ctors {
+        if &cdef.type_name != type_name {
+            continue;
+        }
+        let (_, ctor_args) = head_and_args(&cdef.ret_type);
+        if ctor_args.len() != target_args.len() {
+            continue;
+        }
+        if ctor_args
+            .iter()
+            .zip(target_args.iter())
+            .all(|(p, t)| simple_index_compatible(p, t))
+        {
+            out.push(ctor_name.clone());
+        }
+    }
+    out
+}
+
 /// Presburger / quantifier-free LIA predicate in negation-normal form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pred {
@@ -1658,6 +1822,10 @@ impl BaseTypeEnv {
             "TestTree",
             "DependencyType",
             "DeleteOutput",
+            "Sample",
+            "SampleTree",
+            "OptionSet",
+            "TestOpt",
         ] {
             env.types.insert(
                 prim.to_owned(),
@@ -1686,7 +1854,7 @@ impl BaseTypeEnv {
                 },
             );
         }
-        for hkt2 in ["Either", "Map"] {
+        for hkt2 in ["Either", "Map", "Fun", ":->"] {
             env.types.insert(
                 hkt2.to_owned(),
                 DataInfo {
@@ -1868,8 +2036,428 @@ impl BaseTypeEnv {
 }
 
 impl TypeEnv {
+    fn register_adr0085_std_module(&mut self, module_name: &str) {
+        let star1 = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+        let star2 = Kind::Arrow(Box::new(Kind::Star), Box::new(star1.clone()));
+        let star3 = Kind::Arrow(Box::new(Kind::Star), Box::new(star2.clone()));
+        let mut q_a = BTreeSet::new();
+        q_a.insert("a".to_owned());
+        match module_name {
+            "IntMap" => {
+                self.types.insert(
+                    "IntMap".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star1),
+                        params: vec![("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "IntSet" => {
+                self.types.insert(
+                    "IntSet".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(Kind::Star),
+                        params: Vec::new(),
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "Sequence" => {
+                for t in ["Seq", "ViewL", "ViewR"] {
+                    self.types.insert(
+                        t.to_owned(),
+                        DataInfo {
+                            kind: KindScheme::mono(star1.clone()),
+                            params: vec![("a".to_owned(), Kind::Star)],
+                            nonneg_indices: BTreeSet::new(),
+                        },
+                    );
+                }
+                let seq_a = Ty::App(
+                    Box::new(Ty::Con("Seq".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                let viewl_a = Ty::App(
+                    Box::new(Ty::Con("ViewL".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                let viewr_a = Ty::App(
+                    Box::new(Ty::Con("ViewR".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                self.ctors.insert(
+                    "EmptyL".to_owned(),
+                    CtorDef {
+                        type_name: "ViewL".to_owned(),
+                        type_module: None,
+                        quantified_vars: q_a.clone(),
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: viewl_a.clone(),
+                    },
+                );
+                self.ctors.insert(
+                    "ConsL".to_owned(),
+                    CtorDef {
+                        type_name: "ViewL".to_owned(),
+                        type_module: None,
+                        quantified_vars: q_a.clone(),
+                        field_names: None,
+                        field_types: vec![Ty::Var("a".to_owned()), seq_a.clone()],
+                        ret_type: viewl_a,
+                    },
+                );
+                self.ctors.insert(
+                    "EmptyR".to_owned(),
+                    CtorDef {
+                        type_name: "ViewR".to_owned(),
+                        type_module: None,
+                        quantified_vars: q_a.clone(),
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: viewr_a.clone(),
+                    },
+                );
+                self.ctors.insert(
+                    "SnocR".to_owned(),
+                    CtorDef {
+                        type_name: "ViewR".to_owned(),
+                        type_module: None,
+                        quantified_vars: q_a,
+                        field_names: None,
+                        field_types: vec![seq_a, Ty::Var("a".to_owned())],
+                        ret_type: viewr_a,
+                    },
+                );
+            }
+            "Tree" => {
+                self.types.insert(
+                    "Tree".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star1),
+                        params: vec![("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                let tree_a = Ty::App(
+                    Box::new(Ty::Con("Tree".to_owned())),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                self.ctors.insert(
+                    "Node".to_owned(),
+                    CtorDef {
+                        type_name: "Tree".to_owned(),
+                        type_module: None,
+                        quantified_vars: q_a,
+                        field_names: None,
+                        field_types: vec![
+                            Ty::Var("a".to_owned()),
+                            Ty::List(Box::new(tree_a.clone())),
+                        ],
+                        ret_type: tree_a,
+                    },
+                );
+            }
+            "Graph" => {
+                self.types.insert(
+                    "Graph".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(Kind::Star),
+                        params: Vec::new(),
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "Array" => {
+                self.types.insert(
+                    "Array".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star2),
+                        params: vec![("i".to_owned(), Kind::Star), ("e".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                self.types.insert(
+                    "DenseArray".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star1),
+                        params: vec![("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "ST" => {
+                self.register_adr0085_std_module("Array");
+                self.types.insert(
+                    "STRef".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star2),
+                        params: vec![("s".to_owned(), Kind::Star), ("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                self.types.insert(
+                    "STArray".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star3),
+                        params: vec![
+                            ("s".to_owned(), Kind::Star),
+                            ("i".to_owned(), Kind::Star),
+                            ("e".to_owned(), Kind::Star),
+                        ],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "Mut" => {
+                self.register_adr0085_std_module("Array");
+                self.types.insert(
+                    "MutRef".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star1),
+                        params: vec![("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                self.types.insert(
+                    "MutArray".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(star2),
+                        params: vec![("i".to_owned(), Kind::Star), ("e".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            "Proxy" => {
+                let k_var0 = Kind::Var(0);
+                self.types.insert(
+                    "Proxy".to_owned(),
+                    DataInfo {
+                        kind: KindScheme {
+                            vars: vec![0],
+                            kind: Kind::Arrow(Box::new(k_var0.clone()), Box::new(Kind::Star)),
+                        },
+                        params: vec![("t".to_owned(), k_var0)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                let mut proxy_q = BTreeSet::new();
+                proxy_q.insert("t".to_owned());
+                self.ctors.insert(
+                    "Proxy".to_owned(),
+                    CtorDef {
+                        type_name: "Proxy".to_owned(),
+                        type_module: None,
+                        quantified_vars: proxy_q,
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: Ty::App(
+                            Box::new(Ty::Con("Proxy".to_owned())),
+                            Box::new(Ty::Var("t".to_owned())),
+                        ),
+                    },
+                );
+            }
+            "Type.Equality" => {
+                let k_var0 = Kind::Var(0);
+                self.types.insert(
+                    "EqType".to_owned(),
+                    DataInfo {
+                        kind: KindScheme {
+                            vars: vec![0],
+                            kind: Kind::Arrow(
+                                Box::new(k_var0.clone()),
+                                Box::new(Kind::Arrow(
+                                    Box::new(k_var0.clone()),
+                                    Box::new(Kind::Star),
+                                )),
+                            ),
+                        },
+                        params: vec![("a".to_owned(), k_var0.clone()), ("b".to_owned(), k_var0)],
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+                let mut eq_q = BTreeSet::new();
+                eq_q.insert("a".to_owned());
+                self.ctors.insert(
+                    "Refl".to_owned(),
+                    CtorDef {
+                        type_name: "EqType".to_owned(),
+                        type_module: None,
+                        quantified_vars: eq_q,
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con("EqType".to_owned())),
+                                Box::new(Ty::Var("a".to_owned())),
+                            )),
+                            Box::new(Ty::Var("a".to_owned())),
+                        ),
+                    },
+                );
+            }
+            "Fin" => {
+                let k_int = Kind::Value("Int".to_owned());
+                self.types.insert(
+                    "Fin".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(Kind::Arrow(
+                            Box::new(k_int.clone()),
+                            Box::new(Kind::Star),
+                        )),
+                        params: vec![("n".to_owned(), k_int)],
+                        nonneg_indices: BTreeSet::from([0]),
+                    },
+                );
+                let n_plus_1 = Ty::Arith(
+                    TypeArithOp::Add,
+                    Box::new(Ty::Var("n".to_owned())),
+                    Box::new(Ty::IntLit(1)),
+                );
+                let mut fin_q = BTreeSet::new();
+                fin_q.insert("n".to_owned());
+                let fin_n = Ty::App(
+                    Box::new(Ty::Con("Fin".to_owned())),
+                    Box::new(Ty::Var("n".to_owned())),
+                );
+                let fin_n1 = Ty::App(Box::new(Ty::Con("Fin".to_owned())), Box::new(n_plus_1));
+                self.ctors.insert(
+                    "FZ".to_owned(),
+                    CtorDef {
+                        type_name: "Fin".to_owned(),
+                        type_module: None,
+                        quantified_vars: fin_q.clone(),
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: fin_n1.clone(),
+                    },
+                );
+                self.ctors.insert(
+                    "FS".to_owned(),
+                    CtorDef {
+                        type_name: "Fin".to_owned(),
+                        type_module: None,
+                        quantified_vars: fin_q,
+                        field_names: None,
+                        field_types: vec![fin_n],
+                        ret_type: fin_n1,
+                    },
+                );
+            }
+            "Vec" => {
+                self.register_adr0085_std_module("Fin");
+                let k_int = Kind::Value("Int".to_owned());
+                self.types.insert(
+                    "Vec".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(Kind::Arrow(
+                            Box::new(k_int.clone()),
+                            Box::new(star1),
+                        )),
+                        params: vec![("n".to_owned(), k_int), ("a".to_owned(), Kind::Star)],
+                        nonneg_indices: BTreeSet::from([0]),
+                    },
+                );
+                let n_plus_1 = Ty::Arith(
+                    TypeArithOp::Add,
+                    Box::new(Ty::Var("n".to_owned())),
+                    Box::new(Ty::IntLit(1)),
+                );
+                let mut nil_q = BTreeSet::new();
+                nil_q.insert("a".to_owned());
+                self.ctors.insert(
+                    "Nil".to_owned(),
+                    CtorDef {
+                        type_name: "Vec".to_owned(),
+                        type_module: None,
+                        quantified_vars: nil_q,
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: Ty::App(
+                            Box::new(Ty::App(
+                                Box::new(Ty::Con("Vec".to_owned())),
+                                Box::new(Ty::IntLit(0)),
+                            )),
+                            Box::new(Ty::Var("a".to_owned())),
+                        ),
+                    },
+                );
+                let mut cons_q = BTreeSet::new();
+                cons_q.insert("n".to_owned());
+                cons_q.insert("a".to_owned());
+                let vec_n_a = Ty::App(
+                    Box::new(Ty::App(
+                        Box::new(Ty::Con("Vec".to_owned())),
+                        Box::new(Ty::Var("n".to_owned())),
+                    )),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                let vec_n1_a = Ty::App(
+                    Box::new(Ty::App(
+                        Box::new(Ty::Con("Vec".to_owned())),
+                        Box::new(n_plus_1),
+                    )),
+                    Box::new(Ty::Var("a".to_owned())),
+                );
+                self.ctors.insert(
+                    "Cons".to_owned(),
+                    CtorDef {
+                        type_name: "Vec".to_owned(),
+                        type_module: None,
+                        quantified_vars: cons_q,
+                        field_names: None,
+                        field_types: vec![Ty::Var("a".to_owned()), vec_n_a],
+                        ret_type: vec_n1_a,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn load_std_module_imports(&mut self, module_name: &str) {
         self.import_typeclassopedia_data(module_name);
+        self.register_adr0085_std_module(module_name);
+        if module_name == "Tree" {
+            self.type_synonyms.insert(
+                "Forest".to_owned(),
+                SynonymInfo {
+                    params: vec![("a".to_owned(), Kind::Star)],
+                    body: Ty::List(Box::new(Ty::App(
+                        Box::new(Ty::Con("Tree".to_owned())),
+                        Box::new(Ty::Var("a".to_owned())),
+                    ))),
+                    kind: Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
+                },
+            );
+        } else if module_name == "Graph" {
+            self.type_synonyms.insert(
+                "Vertex".to_owned(),
+                SynonymInfo {
+                    params: Vec::new(),
+                    body: Ty::Int,
+                    kind: Kind::Star,
+                },
+            );
+            self.type_synonyms.insert(
+                "Edge".to_owned(),
+                SynonymInfo {
+                    params: Vec::new(),
+                    body: Ty::Tuple(vec![Ty::Int, Ty::Int]),
+                    kind: Kind::Star,
+                },
+            );
+            self.type_synonyms.insert(
+                "Bounds".to_owned(),
+                SynonymInfo {
+                    params: Vec::new(),
+                    body: Ty::Tuple(vec![Ty::Int, Ty::Int]),
+                    kind: Kind::Star,
+                },
+            );
+        }
         for sig in crate::stdlib::module_exports(module_name) {
             if !self.contains_builtin_sig(sig.name) {
                 let scheme = stdlib_scheme_aliases(sig.signature, &self.type_synonyms);
@@ -1978,6 +2566,24 @@ impl TypeEnv {
 
 impl BaseTypeEnv {
     fn register_builtin_host_effects(&mut self) {
+        self.effects.insert(
+            "ST".to_owned(),
+            EffectInfo {
+                name: "ST".to_owned(),
+                params: vec![("s".to_owned(), Kind::Star)],
+                is_host: false,
+                ops: BTreeMap::new(),
+            },
+        );
+        self.effects.insert(
+            "Mut".to_owned(),
+            EffectInfo {
+                name: "Mut".to_owned(),
+                params: Vec::new(),
+                is_host: false,
+                ops: BTreeMap::new(),
+            },
+        );
         let host_ty = |s: &str| match s {
             "String" => Ty::String,
             "Unit" => Ty::Unit,
@@ -2129,6 +2735,34 @@ impl BaseTypeEnv {
                 ("max", Vec::new(), minmax_ty),
             ],
             &["ordering", "min", "max"],
+        );
+
+        // 2b. Ord a => Ix a
+        let tuple_aa = Ty::Tuple(vec![var_a.clone(), var_a.clone()]);
+        register_cls(
+            self,
+            "Ix",
+            vec![cc("Ord", vec![var_a.clone()])],
+            vec![("a", Kind::Star)],
+            vec![
+                (
+                    "range",
+                    Vec::new(),
+                    fun_pure(tuple_aa.clone(), Ty::List(Box::new(var_a.clone()))),
+                ),
+                (
+                    "index",
+                    Vec::new(),
+                    fun_pure(tuple_aa.clone(), fun_pure(var_a.clone(), Ty::Int)),
+                ),
+                (
+                    "inRange",
+                    Vec::new(),
+                    fun_pure(tuple_aa.clone(), fun_pure(var_a.clone(), Ty::Bool)),
+                ),
+                ("rangeSize", Vec::new(), fun_pure(tuple_aa, Ty::Int)),
+            ],
+            &[],
         );
 
         // 3. Show a
@@ -2562,6 +3196,37 @@ impl BaseTypeEnv {
                 vec![cc(cls, vec![var_a.clone()])],
                 app_con1("Set", var_a.clone()),
             );
+            add_inst(self, cls, Vec::new(), Ty::Con("IntSet".to_owned()));
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("IntMap", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("Seq", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("Tree", var_a.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()]), cc(cls, vec![var_b.clone()])],
+                app_con2("Array", var_a.clone(), var_b.clone()),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc(cls, vec![var_a.clone()])],
+                app_con1("DenseArray", var_a.clone()),
+            );
             add_inst(
                 self,
                 cls,
@@ -2725,6 +3390,9 @@ impl BaseTypeEnv {
         }
         for cls in ["Semigroup", "Monoid"] {
             add_inst(self, cls, Vec::new(), Ty::List(Box::new(var_a.clone())));
+            add_inst(self, cls, Vec::new(), Ty::Con("IntSet".to_owned()));
+            add_inst(self, cls, Vec::new(), app_con1("IntMap", var_a.clone()));
+            add_inst(self, cls, Vec::new(), app_con1("Seq", var_a.clone()));
             add_inst(
                 self,
                 cls,
@@ -2773,11 +3441,27 @@ impl BaseTypeEnv {
             app_con2("Either", var_a.clone(), var_b.clone()),
         );
 
+        // Ix instances: Int, Nat, Char, Bool, Unit, (a, b)
+        for prim in [Ty::Int, Ty::Nat, Ty::Char, Ty::Bool, Ty::Unit] {
+            add_inst(self, "Ix", Vec::new(), prim);
+        }
+        add_inst(
+            self,
+            "Ix",
+            vec![cc("Ix", vec![var_a.clone()]), cc("Ix", vec![var_b.clone()])],
+            Ty::Tuple(vec![var_a.clone(), var_b.clone()]),
+        );
+
         // Functor / Applicative / Monad / MonadFail / Foldable / Traversable
         let unary_list = Ty::Con("List".to_owned());
         let unary_maybe = Ty::Con("Maybe".to_owned());
         let unary_ne = Ty::Con("NonEmpty".to_owned());
         let unary_set = Ty::Con("Set".to_owned());
+        let unary_intmap = Ty::Con("IntMap".to_owned());
+        let unary_seq = Ty::Con("Seq".to_owned());
+        let unary_tree = Ty::Con("Tree".to_owned());
+        let unary_dense = Ty::Con("DenseArray".to_owned());
+        let unary_array_i = app_con1("Array", Ty::Var("i".to_owned()));
         let unary_gen = Ty::Con("Gen".to_owned());
         let unary_either_a = app_con1("Either", var_a.clone());
         let unary_map_k = app_con1("Map", var_k);
@@ -2789,11 +3473,17 @@ impl BaseTypeEnv {
                 unary_ne.clone(),
                 unary_either_a.clone(),
                 unary_gen.clone(),
+                unary_seq.clone(),
+                unary_tree.clone(),
             ] {
                 add_inst(self, cls, Vec::new(), t);
             }
         }
+        add_inst(self, "Alternative", Vec::new(), unary_seq.clone());
         add_inst(self, "Functor", Vec::new(), unary_map_k.clone());
+        add_inst(self, "Functor", Vec::new(), unary_intmap.clone());
+        add_inst(self, "Functor", Vec::new(), unary_dense.clone());
+        add_inst(self, "Functor", Vec::new(), unary_array_i.clone());
 
         add_inst(self, "MonadFail", Vec::new(), unary_list.clone());
         add_inst(self, "MonadFail", Vec::new(), unary_maybe.clone());
@@ -2805,6 +3495,11 @@ impl BaseTypeEnv {
                 unary_ne.clone(),
                 unary_either_a.clone(),
                 unary_map_k.clone(),
+                unary_seq.clone(),
+                unary_tree.clone(),
+                unary_intmap.clone(),
+                unary_dense.clone(),
+                unary_array_i.clone(),
             ] {
                 add_inst(self, cls, Vec::new(), t);
             }
@@ -6159,15 +6854,16 @@ impl<'a> TypeEngine<'a> {
                 }
                 return Ok(());
             }
-            if let Some((id, solved)) = solve_linear_meta(&a, &e)
+            if let Some((id, solved)) =
+                solve_linear_meta(&a, &e).or_else(|| solve_linear_meta(&e, &a))
                 && !self.occurs(id, &solved)
             {
-                self.metas[id] = Some(solved);
-                return Ok(());
-            }
-            if let Some((id, solved)) = solve_linear_meta(&e, &a)
-                && !self.occurs(id, &solved)
-            {
+                if let Some(lin) = ty_to_lin_expr(&solved)
+                    && lin.coeffs.is_empty()
+                    && lin.constant < 0
+                {
+                    return Err(TypeErrKind::index_mismatch(a, e));
+                }
                 self.metas[id] = Some(solved);
                 return Ok(());
             }
@@ -6317,15 +7013,16 @@ impl<'a> TypeEngine<'a> {
                 }
                 return Ok(());
             }
-            if let Some((id, solved)) = solve_linear_meta(&a, &b)
+            if let Some((id, solved)) =
+                solve_linear_meta(&a, &b).or_else(|| solve_linear_meta(&b, &a))
                 && !self.occurs(id, &solved)
             {
-                self.metas[id] = Some(solved);
-                return Ok(());
-            }
-            if let Some((id, solved)) = solve_linear_meta(&b, &a)
-                && !self.occurs(id, &solved)
-            {
+                if let Some(lin) = ty_to_lin_expr(&solved)
+                    && lin.coeffs.is_empty()
+                    && lin.constant < 0
+                {
+                    return Err(TypeErrKind::index_mismatch(a, b));
+                }
                 self.metas[id] = Some(solved);
                 return Ok(());
             }
@@ -7423,24 +8120,38 @@ impl<'a> TypeEngine<'a> {
                 }
                 if segs.len() >= 2
                     && let Some(sym) = segs.last()
+                    && crate::stdlib::is_std_module(&segs[..segs.len() - 1])
+                    && sym.chars().next().is_some_and(char::is_uppercase)
+                    && let Some(cdef) = self.env.get_ctor(sym)
+                {
+                    return self.instantiate_ctor_type(cdef);
+                }
+                if segs.len() >= 2
+                    && let Some(sym) = segs.last()
                     && let Some(mod_map) = self
                         .env
                         .qualified_sigs
                         .get(&segs[..segs.len() - 1].join("::"))
                         .or_else(|| self.env.qualified_sigs.get(&segs[0]))
-                    && let Some(scheme) = mod_map.get(sym)
                 {
-                    let inst = self.instantiate_scheme(scheme, span);
-                    if let Ty::Eff(eff, inner) = inst {
-                        self.record_effect_site(span, &eff);
-                        if let Err(err) =
-                            self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
-                        {
-                            self.emit_type_err(span, err);
+                    if let Some(scheme) = mod_map.get(sym) {
+                        let inst = self.instantiate_scheme(scheme, span);
+                        if let Ty::Eff(eff, inner) = inst {
+                            self.record_effect_site(span, &eff);
+                            if let Err(err) =
+                                self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
+                            {
+                                self.emit_type_err(span, err);
+                            }
+                            return *inner;
                         }
-                        return *inner;
+                        return inst;
                     }
-                    return inst;
+                    if sym.chars().next().is_some_and(char::is_uppercase)
+                        && let Some(cdef) = self.env.get_ctor(sym)
+                    {
+                        return self.instantiate_ctor_type(cdef);
+                    }
                 }
                 self.bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02102"),
@@ -7619,6 +8330,11 @@ impl<'a> TypeEngine<'a> {
                                 return *inner;
                             }
                             return inst;
+                        }
+                        if field.chars().next().is_some_and(char::is_uppercase)
+                            && let Some(cdef) = self.env.get_ctor(field)
+                        {
+                            return self.instantiate_ctor_type(cdef);
                         }
                         if self
                             .env
@@ -9737,38 +10453,47 @@ fn has_meta(ty: &Ty) -> bool {
 }
 
 fn solve_linear_meta(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
-    match lhs {
-        Ty::Arith(TypeArithOp::Sub, l, r) => match (&**l, &**r) {
-            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
-                *id,
-                Ty::Arith(
+    fn go(lhs: &Ty, rhs: &Ty) -> Option<(usize, Ty)> {
+        match lhs {
+            Ty::Meta { id, .. } => Some((*id, rhs.clone())),
+            Ty::Arith(TypeArithOp::Sub, l, r) if !has_meta(r) => go(
+                l,
+                &Ty::Arith(
                     TypeArithOp::Add,
                     Box::new(rhs.clone()),
-                    Box::new(offset.clone()),
+                    Box::new((**r).clone()),
                 ),
-            )),
+            ),
+            Ty::Arith(TypeArithOp::Add, l, r) => {
+                if !has_meta(r) {
+                    go(
+                        l,
+                        &Ty::Arith(
+                            TypeArithOp::Sub,
+                            Box::new(rhs.clone()),
+                            Box::new((**r).clone()),
+                        ),
+                    )
+                } else if !has_meta(l) {
+                    go(
+                        r,
+                        &Ty::Arith(
+                            TypeArithOp::Sub,
+                            Box::new(rhs.clone()),
+                            Box::new((**l).clone()),
+                        ),
+                    )
+                } else {
+                    None
+                }
+            }
             _ => None,
-        },
-        Ty::Arith(TypeArithOp::Add, l, r) => match (&**l, &**r) {
-            (Ty::Meta { id, .. }, offset) if !has_meta(offset) => Some((
-                *id,
-                Ty::Arith(
-                    TypeArithOp::Sub,
-                    Box::new(rhs.clone()),
-                    Box::new(offset.clone()),
-                ),
-            )),
-            (offset, Ty::Meta { id, .. }) if !has_meta(offset) => Some((
-                *id,
-                Ty::Arith(
-                    TypeArithOp::Sub,
-                    Box::new(rhs.clone()),
-                    Box::new(offset.clone()),
-                ),
-            )),
-            _ => None,
-        },
-        _ => None,
+        }
+    }
+    if matches!(lhs, Ty::Arith(..)) {
+        go(lhs, rhs)
+    } else {
+        None
     }
 }
 

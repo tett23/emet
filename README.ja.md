@@ -22,6 +22,7 @@ README.ja.md はその日本語訳である。
 - [標準テストライブラリの仕様調査（Haskell テストライブラリ群の統合と過去ログ最適化並列ランナー）](docs/research/testing-library-specification.md)
 
 - [形式検証対象モデルの境界と実装対応](docs/research/formal-verification-models.md)
+- [`tasty` と `falsify` および依存型前提テスト基盤の比較調査](docs/research/2026-12-16-tasty-falsify-dependent-pbt-and-test-libraries.md)
 
 CST と AST の取得では [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON と rc8 CBOR の復号に加え、rc10 の `libpeghs` C ABI によるインプロセス解析（`--libpeghs`、`LIBPEGHS`、`PEGHS_LIB_DIR`、および任意の `--features peghs`、crates.io 依存追加なし）に対応し、Rust 製の木構造評価器と `mCore`、`mSSA`、WebAssembly への段階的コンパイル基盤（差動比較テスト付き）を実装している。
 外部 `peg-hs` CLI を使うときは、子プロセスの標準出力を読みながら CBOR を復号する。
@@ -72,6 +73,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   文字列リテラルは `Text.pack` で変換し、UTF-8 の符号化と復号には `Text.Encoding` を使う。
   `ByteString.fromBytes` と `ByteString.toBytes` は変換前のバイトバッファを共有する。
   `ByteString.Char8` は Latin-1 の文字を受け付ける。
+  標準コンテナおよび配列として、永続 AVL 木ベースの `Map`、`Set`、`IntMap`、`IntSet`、`Sequence`、`Tree`、`Graph`、`Ix` 付き全域 `Array` / `DenseArray`、ランク N 型 `runST` で領域脱出を静的に防ぐ `ST` / `STArray`、開いた可変領域 `Mut` / `MutArray`、および依存型およびカインド多相向けの `Vec`、`Fin`、`Proxy`、`EqType` を備える（[ADR 0085](docs/adr/0085-containers-arrays-and-effectful-mutable-collections.md)）。
 - **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、明示的非修飾取り込みの衝突診断（`E03011`, `E03012`）、閉包限定解決 `closure_only`、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。
@@ -91,7 +93,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
 - `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
-- `emet test`：標準テスト、ゴールデンテスト、プロパティテスト、および `-- >>>` ドキュメントテストをバイナリ実行履歴最適化付きのマルチスレッドで実行し、`emet test timings` で人間可読形式および JSON 形式で確認できる。
+- `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する（[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
 - `emet fmt`：ソースコードを損失なく整形する（`--check` に対応）。

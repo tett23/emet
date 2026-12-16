@@ -14,8 +14,8 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::testing::golden::GoldenOptions;
 use crate::testing::sandbox::TestRng;
 use crate::testing::tree::{
-    AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter, TestContext,
-    TestFailure, TestMetadata, TestTree, flatten_test_tree,
+    DependencyType, FlattenedSuite, FlattenedTest, OptionSet, PatternFilter, TestContext,
+    TestFailure, TestMetadata, TestTree, flatten_test_tree_with_options,
 };
 use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_epoch_secs};
 
@@ -44,12 +44,68 @@ impl TestOutputFormat {
     }
 }
 
+/// Pluggable output reporter (`tasty` `TestReporter`).
+pub trait TestReporter: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn report(&self, report: &TestReport) -> String;
+}
+
+/// Human-readable `TestReporter`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HumanReporter;
+
+impl TestReporter for HumanReporter {
+    fn name(&self) -> &'static str {
+        "human"
+    }
+
+    fn report(&self, report: &TestReport) -> String {
+        report.render(TestOutputFormat::Human)
+    }
+}
+
+/// JSON `TestReporter`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsonReporter;
+
+impl TestReporter for JsonReporter {
+    fn name(&self) -> &'static str {
+        "json"
+    }
+
+    fn report(&self, report: &TestReport) -> String {
+        report.render(TestOutputFormat::Json)
+    }
+}
+
+/// AI JSONL `TestReporter`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AiReporter;
+
+impl TestReporter for AiReporter {
+    fn name(&self) -> &'static str {
+        "ai"
+    }
+
+    fn report(&self, report: &TestReport) -> String {
+        report.render(TestOutputFormat::Ai)
+    }
+}
+
+/// `tasty`-style `Ingredient` separating reporters and test managers.
+#[derive(Clone)]
+pub enum Ingredient {
+    Reporter(Arc<dyn TestReporter>),
+    Manager(String),
+}
+
 /// Configuration for executing a [`TestTree`].
 #[derive(Debug, Clone)]
 pub struct TestConfig {
     pub jobs: usize,
     pub seed: u64,
     pub pattern: Option<PatternFilter>,
+    pub patterns: Vec<PatternFilter>,
     pub timings_file: PathBuf,
     pub no_history: bool,
     pub timings_read_only: bool,
@@ -57,6 +113,7 @@ pub struct TestConfig {
     pub format: TestOutputFormat,
     pub golden: GoldenOptions,
     pub timeout_ms: Option<u64>,
+    pub options: OptionSet,
     pub profile: bool,
     pub profile_json: bool,
 }
@@ -70,6 +127,7 @@ impl Default for TestConfig {
             jobs: cpus.max(1),
             seed: 1,
             pattern: None,
+            patterns: Vec::new(),
             timings_file: PathBuf::from(TIMINGS_DEFAULT_PATH),
             no_history: false,
             timings_read_only: false,
@@ -77,6 +135,7 @@ impl Default for TestConfig {
             format: TestOutputFormat::Human,
             golden: GoldenOptions::default(),
             timeout_ms: None,
+            options: OptionSet::default(),
             profile: false,
             profile_json: false,
         }
@@ -346,7 +405,11 @@ pub(crate) fn run_test_tree_with_metadata(
         TimingsStore::load(&config.timings_file).map_err(|d| DiagnosticBag::new().with(*d))?
     };
 
-    let suite = flatten_test_tree(tree, config.pattern.as_ref());
+    let mut all_patterns = config.patterns.clone();
+    if let Some(p) = &config.pattern {
+        all_patterns.push(p.clone());
+    }
+    let suite = flatten_test_tree_with_options(tree, &all_patterns, &config.options);
     if config.list_only {
         let results = suite
             .tests
@@ -421,9 +484,8 @@ fn build_dag(tests: &[FlattenedTest]) -> Result<DagInfo, DiagnosticBag> {
 
     for (idx, t) in tests.iter().enumerate() {
         for req in &t.deps {
-            let AfterScope::Pattern(pat) = &req.scope;
             for (cand_idx, cand) in tests.iter().enumerate() {
-                let matches = cand.test_id == *pat || cand.test_id.contains(pat.as_str());
+                let matches = req.scope.matches(&cand.test_id);
                 if matches {
                     if cand_idx == idx {
                         return Err(cycle_error(&t.test_id));
@@ -485,6 +547,7 @@ struct SchedulerState {
     results: Vec<Option<TestCaseResult>>,
     remaining_tests: usize,
     resource_remaining: Vec<usize>,
+    lazy_remaining: Vec<usize>,
     done: bool,
 }
 
@@ -506,9 +569,13 @@ fn execute_dag(
 
     let jobs = config.jobs.clamp(1, n);
     let mut resource_remaining = vec![0usize; suite.resources.len()];
-    for t in &suite.tests {
+    let mut lazy_remaining = vec![0usize; suite.lazy_slots.len()];
+    for (t, lazy_scopes) in suite.tests.iter().zip(suite.lazy_scopes_by_test.iter()) {
         for &sc in &t.resource_scopes {
             resource_remaining[sc] += 1;
+        }
+        for &sc in lazy_scopes {
+            lazy_remaining[sc] += 1;
         }
     }
 
@@ -535,6 +602,7 @@ fn execute_dag(
             results: vec![None; n],
             remaining_tests: n,
             resource_remaining,
+            lazy_remaining,
             done: false,
         }),
         Condvar::new(),
@@ -623,11 +691,13 @@ fn worker_loop(
                 message: Some(reason),
             }
         } else {
-            run_single_test(idx, test, estimates[idx], config, metadata)
+            let test_opts = suite.options_by_test.get(idx).cloned().unwrap_or_default();
+            run_single_test(idx, test, estimates[idx], config, &test_opts, metadata)
         };
 
-        // Release any `WithResource` scopes whose last test just finished.
+        // Release any `WithResource` / `WithResourceLazy` scopes whose last test just finished.
         let mut to_release = Vec::new();
+        let mut to_release_lazy = Vec::new();
         {
             let mut st = lock.lock().expect("scheduler lock");
             st.results[idx] = Some(result);
@@ -637,6 +707,14 @@ fn worker_loop(
                 st.resource_remaining[sc] -= 1;
                 if st.resource_remaining[sc] == 0 {
                     to_release.push(sc);
+                }
+            }
+            if let Some(lazy_scopes) = suite.lazy_scopes_by_test.get(idx) {
+                for &sc in lazy_scopes {
+                    st.lazy_remaining[sc] -= 1;
+                    if st.lazy_remaining[sc] == 0 {
+                        to_release_lazy.push(sc);
+                    }
                 }
             }
 
@@ -664,6 +742,9 @@ fn worker_loop(
             let dummy = Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>;
             (suite.resources[sc].release)(dummy);
         }
+        for sc in to_release_lazy.into_iter().rev() {
+            suite.lazy_slots[sc].release_if_created();
+        }
     }
 }
 
@@ -686,10 +767,12 @@ fn run_single_test(
     test: &FlattenedTest,
     estimated_us: u64,
     config: &TestConfig,
+    test_opts: &OptionSet,
     metadata: Option<&TestMetadata>,
 ) -> TestCaseResult {
-    let rng = TestRng::for_test(config.seed, &test.test_id);
-    let seed = crate::testing::sandbox::derive_test_seed(config.seed, &test.test_id);
+    let effective_seed = test_opts.seed().unwrap_or(config.seed);
+    let rng = TestRng::for_test(effective_seed, &test.test_id);
+    let seed = crate::testing::sandbox::derive_test_seed(effective_seed, &test.test_id);
     let cancelled = Arc::new(AtomicBool::new(false));
     let ctx = TestContext {
         test_id: test.test_id.clone(),
@@ -697,9 +780,11 @@ fn run_single_test(
         rng,
         effect_class: test.effect_class,
         cancelled: Arc::clone(&cancelled),
+        options: test_opts.clone(),
     };
 
-    let (outcome_res, duration_us, timed_out) = match config.timeout_ms {
+    let effective_timeout = test_opts.timeout_ms().or(config.timeout_ms);
+    let (outcome_res, duration_us, timed_out) = match effective_timeout {
         None => {
             let start = Instant::now();
             let res = (test.body)(&ctx);
