@@ -155,6 +155,170 @@ fn div_ceil_i128(a: i128, b: i128) -> i128 {
     if a >= 0 { (a + b - 1) / b } else { -((-a) / b) }
 }
 
+fn div_floor_i128(a: i128, b: i128) -> i128 {
+    debug_assert!(b > 0);
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+/// Static domain extracted from a linear integer arithmetic (LIA) refinement predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefinedDomain {
+    BoundedInt { lo: i64, hi: i64 },
+    BoundedNat { lo: u64, hi: u64 },
+    LowerBoundedInt { lo: i64 },
+    UpperBoundedInt { hi: i64 },
+    PredicateFallback,
+}
+
+/// Extracts static integer bounds from a refinement type `{ var :: base | pred }` when
+/// `pred` is a conjunction of univariate LIA constraints over `var` (ADR 0084).
+#[must_use]
+pub fn extract_lia_domain(var: &str, base: &Ty, pred: &Pred) -> RefinedDomain {
+    let is_nat = matches!(base.strip_refined(), Ty::Nat);
+    let mut lo: Option<i128> = if is_nat { Some(0) } else { None };
+    let mut hi: Option<i128> = None;
+
+    fn collect_conjuncts(
+        var: &str,
+        pred: &Pred,
+        lo: &mut Option<i128>,
+        hi: &mut Option<i128>,
+    ) -> bool {
+        match pred {
+            Pred::True => true,
+            Pred::False => false,
+            Pred::And(a, b) => {
+                collect_conjuncts(var, a, lo, hi) && collect_conjuncts(var, b, lo, hi)
+            }
+            Pred::Or(_, _) => false,
+            Pred::LeZero(expr) => {
+                // Only univariate linear constraints `coeff * var + constant <= 0` yield direct bounds.
+                if expr.coeffs.len() > 1 {
+                    return false;
+                }
+                let coeff = expr.coeffs.get(var).copied().unwrap_or(0);
+                if coeff == 0 {
+                    return expr.coeffs.is_empty() && expr.constant <= 0;
+                }
+                if coeff > 0 {
+                    // coeff * var <= -constant => var <= floor(-constant / coeff)
+                    let bound = div_floor_i128(-expr.constant, coeff);
+                    *hi = Some(hi.map_or(bound, |prev| prev.min(bound)));
+                } else {
+                    // (-coeff) * var >= constant => var >= ceil(constant / -coeff)
+                    let bound = div_ceil_i128(expr.constant, -coeff);
+                    *lo = Some(lo.map_or(bound, |prev| prev.max(bound)));
+                }
+                true
+            }
+        }
+    }
+
+    if !collect_conjuncts(var, pred, &mut lo, &mut hi) {
+        return RefinedDomain::PredicateFallback;
+    }
+
+    match (lo, hi) {
+        (Some(l), Some(h)) => {
+            if is_nat {
+                let l_u = l.max(0).min(i128::from(u64::MAX)) as u64;
+                let h_u = h.max(0).min(i128::from(u64::MAX)) as u64;
+                RefinedDomain::BoundedNat { lo: l_u, hi: h_u }
+            } else {
+                RefinedDomain::BoundedInt {
+                    lo: l.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                    hi: h.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                }
+            }
+        }
+        (Some(l), None) => RefinedDomain::LowerBoundedInt {
+            lo: l.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        },
+        (None, Some(h)) => RefinedDomain::UpperBoundedInt {
+            hi: h.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        },
+        (None, None) => RefinedDomain::PredicateFallback,
+    }
+}
+
+/// Returns the names of constructors in `source` whose return type can unify with `target`
+/// (pruning unreachable GADT branches such as `VNil` for `Vec 3 Int`).
+#[must_use]
+pub fn reachable_gadt_ctors_in_source(file: &str, source: &str, target: &Ty) -> Vec<String> {
+    let mut bag = DiagnosticBag::new();
+    let Some(module) = crate::syntax::parse_module(file, source, &mut bag) else {
+        return Vec::new();
+    };
+    let mut env = TypeEnv::new(None);
+    let _ = check_module_with_env_repl_allowed_and_profile(
+        file, source, &module, &mut env, &mut bag, None, None, None,
+    );
+    reachable_gadt_ctors(&env, target)
+}
+
+fn reachable_gadt_ctors(env: &TypeEnv, target: &Ty) -> Vec<String> {
+    fn head_and_args(ty: &Ty) -> (&Ty, Vec<&Ty>) {
+        let mut args = Vec::new();
+        let mut cur = ty;
+        while let Ty::App(f, a) = cur {
+            args.push(a.as_ref());
+            cur = f.as_ref();
+        }
+        args.reverse();
+        (cur, args)
+    }
+
+    fn simple_index_compatible(pat: &Ty, target: &Ty) -> bool {
+        match (pat.strip_refined(), target.strip_refined()) {
+            (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Meta { .. }, _) | (_, Ty::Meta { .. }) => true,
+            (Ty::IntLit(a), Ty::IntLit(b)) => a == b,
+            (Ty::Con(a), Ty::Con(b)) => a == b,
+            (Ty::Int, Ty::Int)
+            | (Ty::Nat, Ty::Nat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String) => true,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                simple_index_compatible(f1, f2) && simple_index_compatible(a1, a2)
+            }
+            (Ty::Arith(TypeArithOp::Add, a1, b1), Ty::IntLit(n)) => {
+                if let (Ty::IntLit(x), Ty::IntLit(y)) = (a1.as_ref(), b1.as_ref()) {
+                    x + y == *n
+                } else if let Ty::IntLit(k) = b1.as_ref() {
+                    *n >= *k
+                } else if let Ty::IntLit(k) = a1.as_ref() {
+                    *n >= *k
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    }
+
+    let (head, target_args) = head_and_args(target);
+    let Ty::Con(type_name) = head else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (ctor_name, cdef) in &env.ctors {
+        if &cdef.type_name != type_name {
+            continue;
+        }
+        let (_, ctor_args) = head_and_args(&cdef.ret_type);
+        if ctor_args.len() != target_args.len() {
+            continue;
+        }
+        if ctor_args
+            .iter()
+            .zip(target_args.iter())
+            .all(|(p, t)| simple_index_compatible(p, t))
+        {
+            out.push(ctor_name.clone());
+        }
+    }
+    out
+}
+
 /// Presburger / quantifier-free LIA predicate in negation-normal form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pred {
@@ -1658,6 +1822,10 @@ impl BaseTypeEnv {
             "TestTree",
             "DependencyType",
             "DeleteOutput",
+            "Sample",
+            "SampleTree",
+            "OptionSet",
+            "TestOpt",
         ] {
             env.types.insert(
                 prim.to_owned(),
@@ -1686,7 +1854,7 @@ impl BaseTypeEnv {
                 },
             );
         }
-        for hkt2 in ["Either", "Map"] {
+        for hkt2 in ["Either", "Map", "Fun", ":->"] {
             env.types.insert(
                 hkt2.to_owned(),
                 DataInfo {
