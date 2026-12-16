@@ -1,6 +1,6 @@
 # ADR 0084: `tasty` および `falsify` 準拠と依存型、精製型、`Row` カインド統合型テスト基盤の拡充
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
