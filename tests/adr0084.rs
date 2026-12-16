@@ -544,18 +544,29 @@ fn adr0084_a1_a3_docs_specs_wasi_build_and_lsp_budget_preserved() {
     assert!(help_str.contains("--timeout"));
     assert!(help_str.contains("--falsify-replay"));
 
-    // 2. wasm32-wasip1 library check passes
+    // 2. wasm32-wasip1 library check passes when target is installed
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wasi = Command::new("cargo")
-        .args(["check", "--target", "wasm32-wasip1", "--lib", "--locked"])
-        .current_dir(&root)
+    let has_wasi = Command::new("rustup")
+        .args(["target", "list", "--installed"])
         .output()
-        .expect("run cargo check wasm32-wasip1");
-    assert!(
-        wasi.status.success(),
-        "wasm32-wasip1 check failed:\n{}",
-        String::from_utf8_lossy(&wasi.stderr)
-    );
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim() == "wasm32-wasip1")
+        });
+    if has_wasi {
+        let wasi = Command::new("cargo")
+            .args(["check", "--target", "wasm32-wasip1", "--lib", "--locked"])
+            .current_dir(&root)
+            .output()
+            .expect("run cargo check wasm32-wasip1");
+        assert!(
+            wasi.status.success(),
+            "wasm32-wasip1 check failed:\n{}",
+            String::from_utf8_lossy(&wasi.stderr)
+        );
+    }
 
     // 3. Row-polymorphic TestTree (`withPolyProp`) typechecks cleanly
     let row_src = "\
