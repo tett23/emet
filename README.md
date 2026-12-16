@@ -22,6 +22,7 @@ Remaining milestones and open items are tracked in [docs/roadmap.md](docs/roadma
 - [Standard testing library specification survey (integrating Haskell test libraries and timing-optimized parallel runner)](docs/research/testing-library-specification.md) (in Japanese)
 
 - [Formal verification models and traceability boundaries](docs/research/formal-verification-models.md) (in Japanese)
+- [Comparison survey of `tasty`, `falsify`, and dependent-type-aware PBT](docs/research/2026-12-16-tasty-falsify-dependent-pbt-and-test-libraries.md) (in Japanese)
 
 CST and AST decoding supports [tett23/peg-hs](https://github.com/tett23/peg-hs) rc7 JSON, rc8 CBOR, and rc10 in-process `libpeghs` C ABI (`--libpeghs`, `LIBPEGHS`, `PEGHS_LIB_DIR`, and optional `--features peghs` without adding crates.io dependencies), alongside a pure-Rust tree-walking evaluator and the progressive `mCore` / `mSSA` / WebAssembly compiler pipeline with differential testing.
 When using the external `peg-hs` CLI, Emet decodes CBOR while reading standard output from the child process.
@@ -69,6 +70,7 @@ Key characteristics inherited from the initial Emet specification include:
   Convert a string literal with `Text.pack`, and use `Text.Encoding` to encode or decode UTF-8.
   `ByteString.fromBytes` and `ByteString.toBytes` share the byte buffer.
   `ByteString.Char8` accepts Latin-1 characters.
+  Standard containers and arrays include persistent AVL-backed `Map`, `Set`, `IntMap`, `IntSet`, `Sequence`, `Tree`, `Graph`, total `Array` / `DenseArray` with `Ix`, effectful `ST` / `STArray` (with rank-N `runST` preventing region escape) and `Mut` / `MutArray`, and dependent/kind-polymorphic `Vec`, `Fin`, `Proxy`, and `EqType` ([ADR 0085](docs/adr/0085-containers-arrays-and-effectful-mutable-collections.md)).
 - **Rust-style project, visibility, and module resolution**: configures packages with `emet.toml`, follows Rust module and `pub` visibility rules, supports relative imports (`import "<path>"`) and validation-only empty imports (`import M ()`, `import "<path>" ()`) with duplicate/conflict checks (`E03009`, `E03010`) and explicit unqualified import collision checks (`E03011`, `E03012`), supports `closure_only` closure-based discovery, and rejects cyclic module dependencies at compile time.
 - **Deterministic, single-pass diagnostics (`tett23/golem` principles)**: assigns one unique error code per distinct cause, guarantees deterministic diagnostic output regardless of worker count or environment, and collects all independent errors in a single run without cascading false positives ("no whack-a-mole debugging").
 - **Strict evaluation by default with explicit `lazy`**: evaluates function arguments eagerly from left to right, memoizes zero-argument `where` bindings on demand, and uses the explicit `lazy` keyword whenever call-by-need laziness is desired (with cycle detection).
@@ -88,7 +90,7 @@ An imported module can also be addressed by its shorter name, such as `std::Arro
 The `emet` command follows a Rust-toolchain-style subcommand layout with project configuration in `emet.toml`, providing the following subcommands (see [the CLI specification proposal](docs/research/cli-specification-proposal.md)):
 
 - `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries) or an optional external driver (`--mimoid` / `--emetc`).
-- `emet test`: runs standard library, golden, property, and `-- >>>` doc tests in parallel using a binary timing cache for load splitting, with `emet test timings` to inspect timings in human-readable or JSON formats.
+- `emet test`: runs standard library, golden (`--accept` / `--no-create`), property (`SampleTree` internal shrinking, `Selective`, `Fun`, LIA refinement and GADT derivation, `--falsify-replay`), `StateMachine` parallel linearizability, and `-- >>>` doc tests in parallel with `IsTest` / `Ingredient` / `localOption` / lazy `WithResource` and a binary timing cache (`--timeout`, `emet test timings`) ([ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)).
 - `emet repl`: starts an interactive evaluation session.
 - `emet lint`: runs static lint checks.
 - `emet fmt`: formats source files losslessly (with `--check` support).

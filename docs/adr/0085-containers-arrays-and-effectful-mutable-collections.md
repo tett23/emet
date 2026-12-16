@@ -1,6 +1,6 @@
 # ADR 0085: `containers` 平衡木化、`Array` / `Ix`、エフェクトベース可変配列、依存型コレクションの拡充
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
