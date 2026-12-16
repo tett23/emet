@@ -1723,6 +1723,8 @@ stdlib/Contravariant.emet	getPredicate	(Predicate a) -> a -> Bool
 stdlib/Contravariant.emet	phantom	(Functor f, Contravariant f) => (f a) -> (f b)
 stdlib/Enum.emet	enumFromThenTo	Enum a => a -> a -> a -> List a
 stdlib/Enum.emet	enumFromTo	Enum a => a -> a -> List a
+stdlib/Fin.emet	fromInt	Int -> Int -> Maybe (Fin n)
+stdlib/Fin.emet	toInt	(Fin n) -> Int
 stdlib/Foldable.emet	mapM_	(Foldable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m Unit)
 stdlib/Foldable.emet	sequence_	(Foldable t, Monad m) => (t (m a)) -> (m Unit)
 stdlib/Fractional.emet	realToFrac	(Real a, Fractional b) => a -> b
@@ -1771,20 +1773,36 @@ stdlib/Integral.emet	divMod	Integral a => a -> a -> (a, a)
 stdlib/Integral.emet	gcd	Integral a => a -> a -> a
 stdlib/Integral.emet	lcm	Integral a => a -> a -> a
 stdlib/Integral.emet	quotRem	Integral a => a -> a -> (a, a)
+stdlib/Map.emet	adjust	Ord k => (v -> v) -> k -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	alter	Ord k => (Maybe v -> Maybe v) -> k -> ((Map k) v) -> ((Map k) v)
 stdlib/Map.emet	delete	Ord k => k -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	difference	Ord k => ((Map k) v) -> ((Map k) w) -> ((Map k) v)
 stdlib/Map.emet	elems	((Map k) v) -> List v
 stdlib/Map.emet	empty	((Map k) v)
+stdlib/Map.emet	filter	(v -> Bool) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	filterWithKey	(k -> (v -> Bool)) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	findWithDefault	Ord k => v -> k -> ((Map k) v) -> v
+stdlib/Map.emet	foldlWithKey	(a -> (k -> (v -> a))) -> a -> ((Map k) v) -> a
+stdlib/Map.emet	foldrWithKey	(k -> (v -> (a -> a))) -> a -> ((Map k) v) -> a
 stdlib/Map.emet	fromList	Ord k => List (k, v) -> ((Map k) v)
 stdlib/Map.emet	insert	Ord k => k -> v -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	intersection	Ord k => ((Map k) v) -> ((Map k) w) -> ((Map k) v)
+stdlib/Map.emet	intersectionWith	Ord k => (v -> (w -> x)) -> ((Map k) v) -> ((Map k) w) -> ((Map k) x)
 stdlib/Map.emet	keys	((Map k) v) -> List k
 stdlib/Map.emet	lookup	Ord k => k -> ((Map k) v) -> Maybe v
+stdlib/Map.emet	lookupMax	((Map k) v) -> Maybe (k, v)
+stdlib/Map.emet	lookupMin	((Map k) v) -> Maybe (k, v)
 stdlib/Map.emet	map	(v -> <|e> w) -> ((Map k) v) -> <|e> ((Map k) w)
+stdlib/Map.emet	mapMaybe	(v -> Maybe w) -> ((Map k) v) -> ((Map k) w)
+stdlib/Map.emet	mapWithKey	(k -> (v -> w)) -> ((Map k) v) -> ((Map k) w)
 stdlib/Map.emet	member	Ord k => k -> ((Map k) v) -> Bool
 stdlib/Map.emet	null	((Map k) v) -> Bool
 stdlib/Map.emet	singleton	k -> v -> ((Map k) v)
 stdlib/Map.emet	size	((Map k) v) -> Int
 stdlib/Map.emet	toList	((Map k) v) -> List (k, v)
 stdlib/Map.emet	union	Ord k => ((Map k) v) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	unionWith	Ord k => (v -> (v -> v)) -> ((Map k) v) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	update	Ord k => (v -> Maybe v) -> k -> ((Map k) v) -> ((Map k) v)
 stdlib/Monad.emet	bindMaybe	Maybe a -> (a -> <|e> Maybe b) -> <|e> Maybe b
 stdlib/MonadFail.emet	failMaybe	String -> Maybe a
 stdlib/MonadPlus.emet	msum	(Foldable t, MonadPlus m) => (t (m a)) -> (m a)
@@ -1808,17 +1826,26 @@ stdlib/Ratio.emet	sub	Rat -> Rat -> Rat
 stdlib/Ratio.emet	truncate	Rat -> Int
 stdlib/Set.emet	delete	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	difference	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	disjoint	Ord a => (Set a) -> (Set a) -> Bool
 stdlib/Set.emet	empty	(Set a)
+stdlib/Set.emet	filter	(a -> Bool) -> (Set a) -> (Set a)
+stdlib/Set.emet	foldl'	(b -> (a -> b)) -> b -> (Set a) -> b
+stdlib/Set.emet	foldr	(a -> (b -> b)) -> b -> (Set a) -> b
 stdlib/Set.emet	fromList	Ord a => List a -> (Set a)
 stdlib/Set.emet	insert	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	intersection	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	isProperSubsetOf	Ord a => (Set a) -> (Set a) -> Bool
 stdlib/Set.emet	isSubsetOf	Ord a => (Set a) -> (Set a) -> Bool
+stdlib/Set.emet	lookupMax	(Set a) -> Maybe a
+stdlib/Set.emet	lookupMin	(Set a) -> Maybe a
+stdlib/Set.emet	map	Ord b => (a -> b) -> (Set a) -> (Set b)
 stdlib/Set.emet	member	Ord a => a -> (Set a) -> Bool
 stdlib/Set.emet	null	(Set a) -> Bool
 stdlib/Set.emet	singleton	a -> (Set a)
 stdlib/Set.emet	size	(Set a) -> Int
 stdlib/Set.emet	toList	(Set a) -> List a
 stdlib/Set.emet	union	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	unions	Ord a => List (Set a) -> (Set a)
 stdlib/String.emet	append	String -> String -> String
 stdlib/String.emet	chars	String -> List Char
 stdlib/String.emet	concat	List String -> String
@@ -1999,11 +2026,27 @@ stdlib/Text.emet	words	Text -> List Text
 stdlib/Traversable.emet	mapM	(Traversable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m (t b))
 stdlib/Traversable.emet	mapMaybe	(a -> <|e> b) -> Maybe a -> <|e> Maybe b
 stdlib/Traversable.emet	sequence	(Traversable t, Monad m) => (t (m a)) -> (m (t a))
+stdlib/Tree.emet	flatten	(Tree a) -> List a
+stdlib/Tree.emet	levels	(Tree a) -> List List a
+stdlib/Tree.emet	rootLabel	(Tree a) -> a
+stdlib/Tree.emet	subForest	(Tree a) -> List (Tree a)
+stdlib/Tree.emet	unfoldForest	(b -> (a, List b)) -> List b -> List (Tree a)
+stdlib/Tree.emet	unfoldTree	(b -> (a, List b)) -> b -> (Tree a)
 stdlib/Tuple.emet	curry	((a, b) -> c) -> a -> b -> c
 stdlib/Tuple.emet	fst	(a, b) -> a
 stdlib/Tuple.emet	snd	(a, b) -> b
 stdlib/Tuple.emet	swap	(a, b) -> (b, a)
 stdlib/Tuple.emet	uncurry	(a -> (b -> c)) -> (a, b) -> c
+stdlib/Type/Equality.emet	castWith	((EqType a) b) -> a -> b
+stdlib/Type/Equality.emet	sym	((EqType a) b) -> ((EqType b) a)
+stdlib/Type/Equality.emet	trans	((EqType a) b) -> ((EqType b) c) -> ((EqType a) c)
+stdlib/Vec.emet	append	((Vec m) a) -> ((Vec n) a) -> ((Vec (m + n)) a)
+stdlib/Vec.emet	head	((Vec (n + 1)) a) -> a
+stdlib/Vec.emet	index	((Vec n) a) -> (Fin n) -> a
+stdlib/Vec.emet	length	((Vec n) a) -> Int
+stdlib/Vec.emet	tail	((Vec (n + 1)) a) -> ((Vec n) a)
+stdlib/Vec.emet	toList	((Vec n) a) -> List a
+stdlib/Vec.emet	zipWith	(a -> (b -> c)) -> ((Vec n) a) -> ((Vec n) b) -> ((Vec n) c)
 stdlib/Word.emet	add16	Nat -> Nat -> Nat
 stdlib/Word.emet	add32	Nat -> Nat -> Nat
 stdlib/Word.emet	add64	Int -> Int -> Int
