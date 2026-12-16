@@ -93,6 +93,7 @@ pub struct EvalStats {
     pub max_non_tail_depth: usize,
     pub trace: Vec<String>,
     pub profile: Option<EvalProfile>,
+    pub live_heap_cells: usize,
 }
 
 /// Forced public runtime value returned by evaluation.

@@ -381,6 +381,7 @@ fn compile_lowered_to_artifacts(
     let ssa = lower_mcore_to_mssa(&core).unwrap_or_else(|_| SsaProgram {
         funcs: Vec::new(),
         ctors: core.ctors.clone(),
+        perceus_stats: Default::default(),
     });
     Ok(CompiledArtifacts {
         core,

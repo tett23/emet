@@ -20,6 +20,7 @@ fn adr0045_i4_vm_packed_round_trip() {
             num_vregs: 1,
         }],
         ctors: BTreeMap::new(),
+        perceus_stats: PerceusStats::default(),
     };
     let result = exec_ssa_program(
         &program,
@@ -36,6 +37,7 @@ fn adr0051_i1_a1_shared_buffer() {
     let program = SsaProgram {
         funcs: vec![],
         ctors: BTreeMap::new(),
+        perceus_stats: PerceusStats::default(),
     };
     let config = EvalConfig::default();
     let mut vm = Vm::new(&program, &config);
