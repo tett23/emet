@@ -135,7 +135,9 @@ fn pattern_binders(pat: &Spanned<Pattern>, out: &mut Vec<Binder>) {
             pattern_binders(h, out);
             pattern_binders(t, out);
         }
-        Pattern::Record { fields, .. } => fields.iter().for_each(|(_, p)| pattern_binders(p, out)),
+        Pattern::Record { fields, .. } | Pattern::AnonRecord { fields, .. } => {
+            fields.iter().for_each(|(_, p)| pattern_binders(p, out));
+        }
         Pattern::Wildcard
         | Pattern::Unit
         | Pattern::Bool(_)
@@ -219,6 +221,13 @@ fn expr_binders(expr: &Spanned<Expr>, out: &mut Vec<Binder>) {
         Expr::Lambda { params, body } => {
             params.iter().for_each(|p| pattern_binders(p, out));
             expr_binders(body, out);
+        }
+        Expr::AnonRecord { fields } => {
+            fields.iter().for_each(|(_, e)| expr_binders(e, out));
+        }
+        Expr::RecordUpdate { base, ops } => {
+            expr_binders(base, out);
+            ops.iter().for_each(|op| expr_binders(&op.value, out));
         }
         Expr::Var(_)
         | Expr::Qualified(_)

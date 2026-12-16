@@ -1332,6 +1332,8 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
             params,
             ctors,
             deriving,
+            deriving_via,
+            is_newtype,
         } => Decl::Data {
             annotations: annotations.clone(),
             vis: vis.clone(),
@@ -1342,6 +1344,8 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
                 .map(|c| Spanned::new(canonicalize_data_ctor(&c.node), c.span))
                 .collect(),
             deriving: deriving.clone(),
+            deriving_via: deriving_via.clone(),
+            is_newtype: *is_newtype,
         },
         Decl::TypeAlias {
             annotations,
@@ -1544,6 +1548,17 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
             ty: Box::new(canonicalize_spanned_type(ty)),
         },
         TypeExpr::RowArg(row) => TypeExpr::RowArg(canonicalize_effect_row(row)),
+        TypeExpr::Record { fields, tail } => {
+            let mut sorted: Vec<(String, Spanned<TypeExpr>)> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_spanned_type(v)))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            TypeExpr::Record {
+                fields: sorted,
+                tail: tail.clone(),
+            }
+        }
         TypeExpr::Refined { var, base, pred } => TypeExpr::Refined {
             var: var.clone(),
             base: Box::new(canonicalize_spanned_type(base)),
@@ -1631,6 +1646,15 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
             "({} op {})",
             type_expr_sort_key(&lhs.node),
             type_expr_sort_key(&rhs.node)
+        ),
+        TypeExpr::Record { fields, tail } => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}::{}", type_expr_sort_key(&v.node)))
+                .chain(tail.iter().map(|t| format!("|{}", t.node)))
+                .collect::<Vec<_>>()
+                .join(",")
         ),
     }
 }

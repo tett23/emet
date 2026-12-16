@@ -292,7 +292,13 @@ pub fn expr_mentions_resume(expr: &Expr) -> bool {
                 || expr_mentions_resume(&else_br.node)
         }
         Expr::Tuple(xs) | Expr::List(xs) => xs.iter().any(|e| expr_mentions_resume(&e.node)),
-        Expr::Record { fields, .. } => fields.iter().any(|(_, e)| expr_mentions_resume(&e.node)),
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            fields.iter().any(|(_, e)| expr_mentions_resume(&e.node))
+        }
+        Expr::RecordUpdate { base, ops } => {
+            expr_mentions_resume(&base.node)
+                || ops.iter().any(|op| expr_mentions_resume(&op.value.node))
+        }
         Expr::Case {
             scrutinee,
             branches,

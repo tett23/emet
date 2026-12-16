@@ -407,7 +407,7 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E02115"),
         title: "Invalid deriving or default declaration",
         cause: "A deriving clause names an unsupported or unsatisfiable class, or a default declaration lists non-numeric types",
-        explanation: "`deriving` supports `Eq`, `Ord`, and `Show` when all constructor fields satisfy the derived class, and `default (...)` accepts numeric types (`Nat`, `Int`, `Rat`).",
+        explanation: "`deriving` supports `Eq`, `Ord`, `Show`, `Generic`, `Functor`, `Foldable`, `Traversable`, as well as `deriving (...) via ...` when the types are `Coercible`; `default (...)` accepts numeric types (`Nat`, `Int`, `Rat`).",
         example: "default (Rat)\ndata Color = Red | Green | Blue deriving (Eq, Ord, Show)",
     },
     DiagnosticEntry {
