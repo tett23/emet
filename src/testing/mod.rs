@@ -26,15 +26,17 @@ pub use exhaustive::{
 pub use golden::{DeleteOutput, GoldenOptions, check_golden_bytes};
 pub use prop::{Gen, PropOutcome, Range, Rose, check_prop};
 pub use runner::{
-    TestCaseResult, TestConfig, TestOutcomeKind, TestOutputFormat, TestReport, run_test_tree,
+    AiReporter, HumanReporter, Ingredient, JsonReporter, TestCaseResult, TestConfig,
+    TestOutcomeKind, TestOutputFormat, TestReport, TestReporter, run_test_tree,
 };
 pub use sandbox::{DeterministicSandbox, TestRng, derive_test_seed, splitmix64};
 pub use state_machine::{
     StateCommand, check_state_machine_parallel, check_state_machine_sequential,
 };
 pub use tree::{
-    AfterRequirement, AfterScope, DependencyType, FlattenedSuite, FlattenedTest, PatternFilter,
-    ResourceSpec, TestContext, TestEffectClass, TestTree, flatten_test_tree,
+    AfterRequirement, AfterScope, DependencyType, FlattenedSuite, FlattenedTest, IsTest, OptionSet,
+    PatternFilter, ResourceHandle, ResourceSpec, ResourceState, TestContext, TestEffectClass,
+    TestOption, TestTree, flatten_test_tree, flatten_test_tree_with_options,
 };
 
 use crate::diagnostic::OutputFormat;
@@ -48,9 +50,11 @@ Usage:
   emet test timings [--timings-file <PATH>] [--format human|json]
 
 Options:
-  -p, --pattern <PATTERN>     Filter tests by substring or glob pattern
+  -p, --pattern <PATTERN>     Filter tests by substring or glob pattern (repeatable, AND-combined)
   -j, --jobs <N>              Number of parallel worker threads
       --seed <SEED>           Root PRNG seed for deterministic property tests
+      --falsify-replay <SEED> Replay a falsify counterexample using the recorded seed
+      --timeout <MS>          Per-test timeout in milliseconds
       --timings-file <PATH>   Path to binary test timings cache (default: target/emet/test-timings.bin)
       --no-history            Disable reading and writing test timings history
       --timings-read-only     Read timings for LPT scheduling without updating cache
@@ -84,7 +88,28 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
     }
 
     let mut paths = Vec::new();
-    let mut cfg = TestConfig::default();
+    let mut cfg = TestConfig {
+        options: OptionSet::from_env(),
+        ..TestConfig::default()
+    };
+    if let Some(s) = cfg.options.seed() {
+        cfg.seed = s;
+    }
+    if let Some(t) = cfg.options.timeout_ms() {
+        cfg.timeout_ms = Some(t);
+    }
+    if cfg.options.golden_accept() {
+        cfg.golden.accept = true;
+    }
+    if cfg.options.golden_no_create() {
+        cfg.golden.no_create = true;
+    }
+    if let Ok(env_pat) = std::env::var("EMET_TEST_PATTERN")
+        && !env_pat.trim().is_empty()
+        && let Ok(pat) = PatternFilter::parse(&env_pat)
+    {
+        cfg.patterns.push(pat);
+    }
     let mut idx = 0usize;
     let mut after_double_dash = false;
 
@@ -108,7 +133,7 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                         return 2;
                     };
                     match PatternFilter::parse(val) {
-                        Ok(pat) => cfg.pattern = Some(pat),
+                        Ok(pat) => cfg.patterns.push(pat),
                         Err(d) => {
                             let _ = writeln!(stderr, "error[{}]: {}", d.code(), d.message());
                             return 2;
@@ -134,16 +159,31 @@ pub fn run_test_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                     idx += 2;
                     continue;
                 }
-                "--seed" => {
+                "--seed" | "--falsify-replay" => {
                     let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--seed` requires an integer argument");
+                        let _ = writeln!(stderr, "error: `{arg}` requires an integer argument");
                         return 2;
                     };
                     let Ok(s) = val.parse::<u64>() else {
-                        let _ = writeln!(stderr, "error: invalid `--seed` value `{val}`");
+                        let _ = writeln!(stderr, "error: invalid `{arg}` value `{val}`");
                         return 2;
                     };
                     cfg.seed = s;
+                    cfg.options.apply(TestOption::Seed(Some(s)));
+                    idx += 2;
+                    continue;
+                }
+                "--timeout" => {
+                    let Some(val) = args.get(idx + 1) else {
+                        let _ = writeln!(stderr, "error: `--timeout` requires milliseconds");
+                        return 2;
+                    };
+                    let Ok(ms) = val.parse::<u64>() else {
+                        let _ = writeln!(stderr, "error: invalid `--timeout` value `{val}`");
+                        return 2;
+                    };
+                    cfg.timeout_ms = Some(ms);
+                    cfg.options.apply(TestOption::TimeoutMs(Some(ms)));
                     idx += 2;
                     continue;
                 }

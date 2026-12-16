@@ -771,8 +771,107 @@ fn lower_frozen_tree(
                 sub,
             ))
         }
+        (
+            "AfterAwk",
+            [
+                FrozenVal::Data { ctor_name: dc, .. },
+                FrozenVal::String(expr),
+                inner,
+            ],
+        ) => {
+            let dep_type = if dc == "AllSucceed" {
+                DependencyType::AllSucceed
+            } else {
+                DependencyType::AllFinish
+            };
+            let fallback = TestTreeSites::default();
+            let sub = lower_frozen_tree(
+                module,
+                inner,
+                sites.children.first().unwrap_or(&fallback),
+                golden_opts,
+                eval_acc,
+                test_source,
+                range,
+            )?;
+            Ok(TestTree::after(
+                dep_type,
+                AfterScope::AwkExpr(expr.clone()),
+                sub,
+            ))
+        }
+        ("DependentGroup", [FrozenVal::String(name), FrozenVal::List(children)]) => {
+            let mut lowered = Vec::with_capacity(children.len());
+            let fallback = TestTreeSites::default();
+            for (index, child) in children.iter().enumerate() {
+                lowered.push(lower_frozen_tree(
+                    Arc::clone(&module),
+                    child,
+                    sites.children.get(index).unwrap_or(&fallback),
+                    golden_opts,
+                    eval_acc,
+                    test_source,
+                    range,
+                )?);
+            }
+            Ok(TestTree::dependent_test_group(name.clone(), lowered))
+        }
+        ("InOrderGroup", [FrozenVal::String(name), FrozenVal::List(children)]) => {
+            let mut lowered = Vec::with_capacity(children.len());
+            let fallback = TestTreeSites::default();
+            for (index, child) in children.iter().enumerate() {
+                lowered.push(lower_frozen_tree(
+                    Arc::clone(&module),
+                    child,
+                    sites.children.get(index).unwrap_or(&fallback),
+                    golden_opts,
+                    eval_acc,
+                    test_source,
+                    range,
+                )?);
+            }
+            Ok(TestTree::in_order_test_group(name.clone(), lowered))
+        }
+        ("LocalOption", [FrozenVal::String(key), val, inner]) => {
+            let fallback = TestTreeSites::default();
+            let sub = lower_frozen_tree(
+                module,
+                inner,
+                sites.children.first().unwrap_or(&fallback),
+                golden_opts,
+                eval_acc,
+                test_source,
+                range,
+            )?;
+            let opt = match key.as_str() {
+                "PropTests" => crate::testing::tree::TestOption::PropTests(
+                    frozen_to_u64(val).unwrap_or(100) as usize,
+                ),
+                "MaxRatio" => crate::testing::tree::TestOption::MaxRatio(
+                    frozen_to_u64(val).unwrap_or(10) as usize,
+                ),
+                "Seed" => {
+                    crate::testing::tree::TestOption::Seed(Some(frozen_to_u64(val).unwrap_or(1)))
+                }
+                "TimeoutMs" => crate::testing::tree::TestOption::TimeoutMs(Some(
+                    frozen_to_u64(val).unwrap_or(1000),
+                )),
+                "GoldenAccept" => crate::testing::tree::TestOption::GoldenAccept(matches!(
+                    val,
+                    FrozenVal::Bool(true)
+                )),
+                "GoldenNoCreate" => crate::testing::tree::TestOption::GoldenNoCreate(matches!(
+                    val,
+                    FrozenVal::Bool(true)
+                )),
+                other => {
+                    crate::testing::tree::TestOption::Custom(other.to_owned(), show_frozen_val(val))
+                }
+            };
+            Ok(TestTree::local_option(opt, sub))
+        }
         ("Prop", [count_v, FrozenVal::String(name), gen_val, prop_fn]) => {
-            let count = frozen_to_u64(count_v)? as usize;
+            let default_count = frozen_to_u64(count_v)? as usize;
             let generator = frozen_to_gen(Arc::clone(&module), gen_val)?;
             let m = Arc::clone(&module);
             let prop = prop_fn.clone();
@@ -782,6 +881,7 @@ fn lower_frozen_tree(
                 name.clone(),
                 TestEffectClass::PureDeterministic,
                 move |ctx| {
+                    let count = ctx.options.prop_tests.unwrap_or(default_count);
                     let cfg = EvalConfig {
                         seed: ctx.seed,
                         enable_profiling: acc.is_some(),
@@ -811,7 +911,8 @@ fn lower_frozen_tree(
                             let counterexample = show_frozen_val(&shrunk_value);
                             let cause = std::mem::take(&mut failure.message);
                             failure.message = format!(
-                                "falsified after {tests_run} test(s) and {shrink_steps} shrink(s):\n  initial: {}\n  minimal: {counterexample}\n  reason:  {cause}",
+                                "falsified after {tests_run} test(s) and {shrink_steps} shrink(s) (--falsify-replay {}):\n  initial: {}\n  minimal: {counterexample}\n  reason:  {cause}",
+                                ctx.seed,
                                 show_frozen_val(&initial_value),
                             );
                             failure.cause = Some(cause);
@@ -906,7 +1007,20 @@ fn lower_frozen_tree(
                     let actual_bytes = fs::read(&out_path).map_err(|e| {
                         format!("failed to read golden output `{}`: {e}", out_path.display())
                     })?;
-                    check_golden_bytes(&gname, &ref_path, Some(&out_path), &actual_bytes, &gopts)
+                    let mut effective_gopts = gopts.clone();
+                    if let Some(a) = ctx.options.golden_accept {
+                        effective_gopts.accept = a;
+                    }
+                    if let Some(nc) = ctx.options.golden_no_create {
+                        effective_gopts.no_create = nc;
+                    }
+                    check_golden_bytes(
+                        &gname,
+                        &ref_path,
+                        Some(&out_path),
+                        &actual_bytes,
+                        &effective_gopts,
+                    )
                 },
             ))
         }
@@ -1109,6 +1223,15 @@ fn lower_frozen_tree(
     result.map(|tree| test_source.metadata.register(tree, registration))
 }
 
+#[derive(Clone, Debug)]
+struct EqFrozenVal(FrozenVal);
+
+impl PartialEq for EqFrozenVal {
+    fn eq(&self, other: &Self) -> bool {
+        show_frozen_val(&self.0) == show_frozen_val(&other.0)
+    }
+}
+
 fn run_frozen_state_machine(
     module: &Module,
     is_parallel: bool,
@@ -1116,55 +1239,74 @@ fn run_frozen_state_machine(
     init: &FrozenVal,
     cmds: &[FrozenVal],
 ) -> Result<(), String> {
-    let trials = if is_parallel { 10 } else { 20 };
-    let cfg = EvalConfig {
-        seed,
-        ..EvalConfig::default()
+    use crate::testing::state_machine::{
+        StateCommand, check_state_machine_parallel, check_state_machine_sequential,
     };
-    for trial in 0..trials {
-        let mut state = init.clone();
-        let mut cur_seed = crate::testing::sandbox::splitmix64(seed ^ (trial as u64 + 1));
-        for step in 0..5 {
-            cur_seed = crate::testing::sandbox::splitmix64(cur_seed);
-            let mut eligible = Vec::new();
-            for c in cmds {
-                if let FrozenVal::Data { fields, .. } = c
-                    && fields.len() == 5
-                {
-                    let (ok_val, _) =
-                        invoke_frozen_callable(module, &fields[1], vec![state.clone()], &cfg, None)
-                            .map_err(|d| d.message().to_owned())?;
-                    if matches!(ok_val, FrozenVal::Bool(true)) {
-                        eligible.push(fields);
-                    }
-                }
-            }
-            if eligible.is_empty() {
-                break;
-            }
-            let chosen = eligible[(cur_seed as usize) % eligible.len()];
-            let generator = frozen_to_gen(Arc::new(module.clone()), &chosen[2])?;
-            let sample = generator.run(step * 20, cur_seed).value;
-            let (next_state, _) = invoke_frozen_callable(
-                module,
-                &chosen[3],
-                vec![state.clone(), sample.clone()],
-                &cfg,
-                None,
-            )
-            .map_err(|d| d.message().to_owned())?;
-            let (exec_ok, _) = invoke_frozen_callable(module, &chosen[4], vec![sample], &cfg, None)
-                .map_err(|d| d.message().to_owned())?;
-            if !matches!(exec_ok, FrozenVal::Bool(true)) {
-                return Err(format!(
-                    "state machine command `{}` failed",
-                    show_frozen_val(&chosen[0])
-                ));
-            }
-            state = next_state;
+    let m = Arc::new(module.clone());
+    let mut specs: Vec<StateCommand<EqFrozenVal, FrozenVal, (), bool>> = Vec::new();
+    for c in cmds {
+        let FrozenVal::Data { fields, .. } = c else {
+            continue;
+        };
+        if fields.len() != 5 {
+            continue;
         }
+        let cname = show_frozen_val(&fields[0]);
+        let req_fn = fields[1].clone();
+        let gen_val = fields[2].clone();
+        let upd_fn = fields[3].clone();
+        let exec_fn = fields[4].clone();
+
+        let generator = frozen_to_gen(Arc::clone(&m), &gen_val)?;
+        let m_req = Arc::clone(&m);
+        let m_upd = Arc::clone(&m);
+        let m_exec = Arc::clone(&m);
+        let cfg = EvalConfig {
+            seed,
+            ..EvalConfig::default()
+        };
+        let cfg_req = cfg.clone();
+        let cfg_upd = cfg.clone();
+        let cfg_exec = cfg;
+
+        let cmd = StateCommand::with_model(
+            cname,
+            move |state: &EqFrozenVal| {
+                invoke_frozen_callable(&m_req, &req_fn, vec![state.0.clone()], &cfg_req, None)
+                    .is_ok_and(|(v, _)| matches!(v, FrozenVal::Bool(true)))
+            },
+            generator,
+            move |state: &EqFrozenVal, arg: &FrozenVal| {
+                let next_s = invoke_frozen_callable(
+                    &m_upd,
+                    &upd_fn,
+                    vec![state.0.clone(), arg.clone()],
+                    &cfg_upd,
+                    None,
+                )
+                .map_or_else(|_| state.0.clone(), |(s, _)| s);
+                (EqFrozenVal(next_s), true)
+            },
+            move |_real: &(), arg: &FrozenVal| {
+                let (ok, _) =
+                    invoke_frozen_callable(&m_exec, &exec_fn, vec![arg.clone()], &cfg_exec, None)
+                        .map_err(|d| d.message().to_owned())?;
+                Ok(matches!(ok, FrozenVal::Bool(true)))
+            },
+        );
+        specs.push(cmd);
     }
-    Ok(())
+
+    if specs.is_empty() {
+        return Ok(());
+    }
+
+    let init_eq = EqFrozenVal(init.clone());
+    if is_parallel {
+        check_state_machine_parallel(10, seed, init_eq, &specs, || ())
+    } else {
+        check_state_machine_sequential(20, seed, init_eq, &specs, || ())
+    }
 }
 
 fn frozen_to_range(val: &FrozenVal) -> Result<Range, String> {
@@ -1182,7 +1324,12 @@ fn frozen_to_range(val: &FrozenVal) -> Result<Range, String> {
     let hi = frozen_to_i64(&fields[2])?;
     Ok(match ctor_name.as_str() {
         "Constant" => Range::constant(o),
-        "ConstantFrom" => Range::constant_from(o, lo, hi),
+        "ConstantFrom" | "WithOrigin" | "Towards" => Range::with_origin(o, lo, hi),
+        "Uniform" => Range::uniform(lo, hi),
+        "Inclusive" => Range::inclusive(lo, hi),
+        "Smallest" => Range::smallest(lo, hi),
+        "SkewedBy" => Range::skewed_by(o.max(1) as u32, lo, lo, hi),
+        "FromWordN" => Range::from_word_n(o.clamp(1, 64) as u8, lo, hi),
         "Linear" => Range::linear(lo, hi),
         _ => Range::linear_from(o, lo, hi),
     })
@@ -1316,6 +1463,59 @@ fn frozen_to_gen(module: Arc<Module>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                 invoke_frozen_callable(&m, &p_owned, vec![v.clone()], &EvalConfig::default(), None)
                     .is_ok_and(|(res, _)| matches!(res, FrozenVal::Bool(true)))
             }))
+        }
+        ("Branch", [cond_g, on_t, on_f]) => {
+            let cg = frozen_to_gen(Arc::clone(&module), cond_g)?
+                .map(|v| matches!(v, FrozenVal::Bool(true)));
+            let tg = frozen_to_gen(Arc::clone(&module), on_t)?;
+            let fg = frozen_to_gen(module, on_f)?;
+            Ok(Gen::branch(cg, tg, fg))
+        }
+        ("Perturb", [key_v, inner]) => {
+            let key = frozen_to_u64(key_v)?;
+            let inner_gen = frozen_to_gen(module, inner)?;
+            Ok(inner_gen.perturb(key))
+        }
+        ("BindIntegral", [inner, f]) => {
+            let f_owned = f.clone();
+            let m = Arc::clone(&module);
+            let inner_gen = frozen_to_gen(Arc::clone(&module), inner)?;
+            Ok(inner_gen.bind(move |v| {
+                let key = frozen_to_i64(v).map_or(0, |n| ((n << 1) ^ (n >> 63)) as u64);
+                match invoke_frozen_callable(
+                    &m,
+                    &f_owned,
+                    vec![v.clone()],
+                    &EvalConfig::default(),
+                    None,
+                ) {
+                    Ok((next_g, _)) => frozen_to_gen(Arc::clone(&m), &next_g)
+                        .map(|g| g.perturb(key))
+                        .unwrap_or_else(|_| Gen::constant(FrozenVal::Unit)),
+                    Err(_) => Gen::constant(FrozenVal::Unit),
+                }
+            }))
+        }
+        ("Fun", [cod_g]) => {
+            let cod = frozen_to_gen(module, cod_g)?;
+            Ok(
+                Gen::<crate::testing::prop::ConcreteFun<i64, FrozenVal>>::fun(cod).map(|cf| {
+                    let entries: Vec<FrozenVal> = cf
+                        .table
+                        .values()
+                        .map(|(k, v)| {
+                            FrozenVal::Tuple(vec![FrozenVal::Int(BigInt::from_i64(*k)), v.clone()])
+                        })
+                        .collect();
+                    FrozenVal::Data {
+                        type_name: "Fun".to_owned(),
+                        ctor_name: "Fun".to_owned(),
+                        type_module: None,
+                        fields: vec![FrozenVal::List(entries), cf.default.clone()],
+                        field_names: None,
+                    }
+                }),
+            )
         }
         _ => Err(format!("unsupported Gen constructor `{ctor_name}`")),
     }

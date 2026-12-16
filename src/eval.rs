@@ -13382,6 +13382,51 @@ impl<'a> Machine<'a> {
                 ),
                 tail,
             }),
+            ("Test.dependentTestGroup", [name, children]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "DependentGroup",
+                    vec![name.clone(), children.clone()],
+                ),
+                tail,
+            }),
+            ("Test.inOrderTestGroup", [name, children]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "InOrderGroup",
+                    vec![name.clone(), children.clone()],
+                ),
+                tail,
+            }),
+            ("Test.afterAwk", [dep_type, expr, inner]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "AfterAwk",
+                    vec![dep_type.clone(), expr.clone(), inner.clone()],
+                ),
+                tail,
+            }),
+            ("Test.localOption", [key, val, inner]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "LocalOption",
+                    vec![key.clone(), val.clone(), inner.clone()],
+                ),
+                tail,
+            }),
+            ("Test.withPolyProp", [pname, generator, prop_fn]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "TestTree",
+                    "Prop",
+                    vec![
+                        RuntimeVal::Nat(BigNat::from_u64(100)),
+                        pname.clone(),
+                        generator.clone(),
+                        prop_fn.clone(),
+                    ],
+                ),
+                tail,
+            }),
             ("Test.Prop.constant", [x]) => Ok(Control::ApplyVal {
                 val: test_data("Range", "Constant", vec![x.clone(), x.clone(), x.clone()]),
                 tail,
@@ -13404,6 +13449,38 @@ impl<'a> Machine<'a> {
                     "LinearFrom",
                     vec![o.clone(), lo.clone(), hi.clone()],
                 ),
+                tail,
+            }),
+            ("Test.Prop.uniform", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Uniform", vec![lo.clone(), lo.clone(), hi.clone()]),
+                tail,
+            }),
+            ("Test.Prop.inclusive", [lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "Inclusive",
+                    vec![RuntimeVal::Int(BigInt::from_i64(0)), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.withOrigin", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "WithOrigin",
+                    vec![o.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.skewedBy", [skew, _o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data(
+                    "Range",
+                    "SkewedBy",
+                    vec![skew.clone(), lo.clone(), hi.clone()],
+                ),
+                tail,
+            }),
+            ("Test.Prop.towards", [o, lo, hi]) => Ok(Control::ApplyVal {
+                val: test_data("Range", "Towards", vec![o.clone(), lo.clone(), hi.clone()]),
                 tail,
             }),
             ("Test.Prop.origin", [RuntimeVal::Data { fields, .. }]) if fields.len() == 3 => {
@@ -13478,6 +13555,45 @@ impl<'a> Machine<'a> {
                 val: test_data("Gen", "Filter", vec![p.clone(), g.clone()]),
                 tail,
             }),
+            ("Test.Prop.branch", [c, t, f]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Branch", vec![c.clone(), t.clone(), f.clone()]),
+                tail,
+            }),
+            ("Test.Prop.perturb", [k, g]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Perturb", vec![k.clone(), g.clone()]),
+                tail,
+            }),
+            ("Test.Prop.bindIntegral", [g, f]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "BindIntegral", vec![g.clone(), f.clone()]),
+                tail,
+            }),
+            ("Test.Prop.funGen", [cod]) => Ok(Control::ApplyVal {
+                val: test_data("Gen", "Fun", vec![cod.clone()]),
+                tail,
+            }),
+            ("Test.Prop.applyFun", [fun_val, arg]) => {
+                if let RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } = fun_val
+                    && ctor_name == "Fun"
+                    && fields.len() == 2
+                    && let RuntimeVal::List(entries) = &fields[0]
+                {
+                    let mut out = fields[1].clone();
+                    for entry in list_cell_to_vec(entries) {
+                        if let RuntimeVal::Tuple(pair) = entry
+                            && pair.len() == 2
+                            && show_runtime_val(&pair[0]) == show_runtime_val(arg)
+                        {
+                            out = pair[1].clone();
+                            break;
+                        }
+                    }
+                    Ok(Control::ApplyVal { val: out, tail })
+                } else {
+                    Err(Self::err("E02101", "expected Fun value"))
+                }
+            }
             ("Test.Prop.prop", [pname, generator, prop_fn]) => Ok(Control::ApplyVal {
                 val: test_data(
                     "TestTree",

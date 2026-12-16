@@ -1,6 +1,7 @@
 //! Hedgehog-style sequential and parallel (linearizable) state machine
 //! verification against an abstract model (ADR 0008).
 
+use std::borrow::Cow;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -18,7 +19,7 @@ type BranchPair<'a, S, C, R, O> = (
 
 /// A state-machine command parameterized by abstract state `S` and real system `R`.
 pub struct StateCommand<S, C, R, O> {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub require: Arc<dyn Fn(&S) -> bool + Send + Sync>,
     pub gen_cmd: CmdGenFn<S, C>,
     pub update: CmdUpdateFn<S, C>,
@@ -29,7 +30,7 @@ pub struct StateCommand<S, C, R, O> {
 impl<S, C, R, O> Clone for StateCommand<S, C, R, O> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name,
+            name: self.name.clone(),
             require: Arc::clone(&self.require),
             gen_cmd: Arc::clone(&self.gen_cmd),
             update: Arc::clone(&self.update),
@@ -43,7 +44,7 @@ impl<S, C, R, O> StateCommand<S, C, R, O> {
     /// Creates a state-machine command specification without an explicit output oracle.
     #[must_use]
     pub fn new(
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         require: impl Fn(&S) -> bool + Send + Sync + 'static,
         generator: Gen<C>,
         update: impl Fn(&S, &C) -> S + Send + Sync + 'static,
@@ -53,7 +54,7 @@ impl<S, C, R, O> StateCommand<S, C, R, O> {
         C: Clone + Send + Sync + 'static,
     {
         Self {
-            name,
+            name: name.into(),
             require: Arc::new(require),
             gen_cmd: Arc::new(move |_| Some(generator.clone())),
             update: Arc::new(update),
@@ -66,7 +67,7 @@ impl<S, C, R, O> StateCommand<S, C, R, O> {
     /// both the next state `S` and expected command output `O` (ADR 0014 I2).
     #[must_use]
     pub fn with_model(
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         require: impl Fn(&S) -> bool + Send + Sync + 'static,
         generator: Gen<C>,
         model_step: impl Fn(&S, &C) -> (S, O) + Send + Sync + 'static,
@@ -80,7 +81,7 @@ impl<S, C, R, O> StateCommand<S, C, R, O> {
         let step = Arc::new(model_step);
         let step_state = Arc::clone(&step);
         Self {
-            name,
+            name: name.into(),
             require: Arc::new(require),
             gen_cmd: Arc::new(move |_| Some(generator.clone())),
             update: Arc::new(move |s, c| step_state(s, c).0),
