@@ -1,4 +1,4 @@
-use super::{Vm, VmIntrinsic, VmVal, resolve_closure_target, vm_closure, vm_err, vm_wrapper};
+use super::{Vm, VmIntrinsic, VmRc, VmVal, resolve_closure_target, vm_closure, vm_err, vm_wrapper};
 use crate::diagnostic::Diagnostic;
 use crate::syntax::TypeExpr;
 
@@ -559,6 +559,7 @@ fn non_empty(head: VmVal, rest: Vec<VmVal>) -> VmVal {
         ctor_name: "NonEmpty".to_owned(),
         field_names: None,
         fields: vec![head, VmVal::List(rest)],
+        rc: VmRc::none(),
     }
 }
 
@@ -584,6 +585,7 @@ fn either(left: bool, item: VmVal) -> VmVal {
         ctor_name: if left { "Left" } else { "Right" }.to_owned(),
         field_names: None,
         fields: vec![item],
+        rc: VmRc::none(),
     }
 }
 
@@ -659,6 +661,7 @@ fn maybe_value(value: Option<VmVal>) -> VmVal {
         ctor_name: if value.is_some() { "Just" } else { "Nothing" }.to_owned(),
         field_names: None,
         fields: value.into_iter().collect(),
+        rc: VmRc::none(),
     }
 }
 
@@ -675,6 +678,7 @@ fn pure_choice(monad: &str, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
             ctor_name: "NonEmpty".to_owned(),
             field_names: None,
             fields: vec![value, VmVal::List(Vec::new())],
+            rc: VmRc::none(),
         }),
         "__Fun" => Ok(vm_closure("__typeclass_reader_pure", vec![value])),
         _ => Err(vm_err(
@@ -727,6 +731,7 @@ fn map_monadic_value(value: VmVal, map: impl Fn(VmVal) -> VmVal) -> Result<VmVal
             ctor_name,
             field_names,
             fields,
+            ..
         } if type_name == "NonEmpty" => {
             let [value, VmVal::List(rest)] = fields.as_slice() else {
                 return Err(vm_err("E02101", "invalid NonEmpty payload"));
@@ -741,6 +746,7 @@ fn map_monadic_value(value: VmVal, map: impl Fn(VmVal) -> VmVal) -> Result<VmVal
                     map(value.clone()),
                     VmVal::List(rest.iter().cloned().map(&map).collect()),
                 ],
+                rc: VmRc::none(),
             })
         }
         VmVal::List(values) => Ok(VmVal::List(values.into_iter().map(&map).collect())),

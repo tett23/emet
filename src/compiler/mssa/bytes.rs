@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::{VmVal, to_numeric, vm_err};
+use super::{VmRc, VmVal, to_numeric, vm_err};
 use crate::diagnostic::Diagnostic;
 use crate::numeric::{BigInt, BigNat};
 use crate::packed::ByteSlice;
@@ -103,6 +103,7 @@ pub(super) fn maybe(value: Option<VmVal>) -> VmVal {
         ctor_name: name.to_owned(),
         field_names: None,
         fields,
+        rc: VmRc::none(),
     }
 }
 
@@ -118,6 +119,7 @@ pub(super) fn as_vm_data(bytes: &ByteSlice) -> VmVal {
         ctor_name: "Bytes".to_owned(),
         field_names: None,
         fields: vec![as_vm_list(bytes.as_slice())],
+        rc: VmRc::none(),
     }
 }
 

@@ -5,6 +5,7 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+mod evidence;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -442,6 +443,8 @@ pub struct OptimizationStats {
     pub promoted_thunks: usize,
     pub folded_constants: usize,
     pub tail_calls_marked: usize,
+    pub evidence_passed_funcs: usize,
+    pub tail_resumptive_direct_calls: usize,
 }
 
 const MAX_OPT_PASSES: usize = 4;
@@ -3265,6 +3268,7 @@ const fn map_binop(op: BinOp) -> PrimOp {
 /// preserving traps and non-termination in [`Purity::PartialPure`].
 pub fn optimize_mcore(program: &mut CoreProgram) -> OptimizationStats {
     let mut stats = OptimizationStats::default();
+    evidence::run_evidence_passing(program, &mut stats);
     let mut final_tail_calls = 0usize;
     for _pass in 0..MAX_OPT_PASSES {
         let mut changed = false;

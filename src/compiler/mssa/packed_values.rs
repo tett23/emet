@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::{VmVal, bytes};
+use super::{VmRc, VmVal, bytes};
 use crate::packed::builtins::{PackedAtom, PackedRef, PackedValue};
 
 pub(super) fn builtin_name(name: &str) -> Option<(&'static str, usize)> {
@@ -75,6 +75,7 @@ impl PackedValue for VmVal {
                     ctor_name: ctor_name.to_owned(),
                     field_names: None,
                     fields: Vec::new(),
+                    rc: VmRc::none(),
                 }
             }
         }
