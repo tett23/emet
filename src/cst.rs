@@ -3996,8 +3996,9 @@ mod adr0068 {
                     .map(|entry| {
                         let rec_path = record::record_path(&entry.source);
                         let (got, out) = peg_record(&backend, &entry.source);
-                        if !rec_path.exists()
-                            && std::env::var_os("EMET_ADR0068_UPDATE_MISSING").is_some()
+                        if (!rec_path.exists()
+                            && std::env::var_os("EMET_ADR0068_UPDATE_MISSING").is_some())
+                            || std::env::var_os("EMET_ADR0068_UPDATE_RECORDS").is_some()
                         {
                             if let Some(parent) = rec_path.parent() {
                                 let _ = std::fs::create_dir_all(parent);

@@ -1901,8 +1901,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                         SsaInst::Dup { src } => {
-                            let v = self.force(regs[*src].clone(), depth)?;
-                            if let VmVal::Data { rc, .. } = &v {
+                            if let VmVal::Data { rc, .. } = &regs[*src] {
                                 rc.inc();
                             }
                         }
@@ -1912,8 +1911,7 @@ impl<'a> Vm<'a> {
                             }
                         }
                         SsaInst::DropReuse { dst, src, .. } => {
-                            let v = self.force(regs[*src].clone(), depth)?;
-                            if let VmVal::Data { rc, .. } = &v {
+                            if let VmVal::Data { rc, .. } = &regs[*src] {
                                 let count = rc.get();
                                 if count == 1 {
                                     regs[*dst] = VmVal::ReuseToken(rc.0.clone());
