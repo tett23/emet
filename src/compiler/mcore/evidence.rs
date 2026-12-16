@@ -29,6 +29,7 @@ struct LocalHandler {
 struct EvPassCtx {
     op_ids: BTreeMap<String, i64>,
     ev_transformed: BTreeSet<String>,
+    may_bypass_ev: BTreeSet<String>,
     top_fns: BTreeSet<String>,
     extra_funcs: Vec<CoreFunc>,
     next_id: usize,
@@ -124,9 +125,37 @@ pub fn run_evidence_passing(program: &mut CoreProgram, stats: &mut OptimizationS
         .filter(|name| !escaped_fns.contains(name))
         .collect();
 
+    // Functions whose body may execute an effect via an indirect closure call or an escaped
+    // (non-evidence-transformed) function cannot safely elide enclosing `Handle` nodes.
+    let mut may_bypass_ev: BTreeSet<String> = program
+        .funcs
+        .iter()
+        .filter(|f| {
+            expr_has_closure_call(&f.body)
+                || (escaped_fns.contains(&f.name) && expr_has_effects(&f.body))
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    loop {
+        let mut changed = false;
+        for (fname, callees) in &func_calls {
+            if may_bypass_ev.contains(fname) {
+                continue;
+            }
+            if callees.iter().any(|c| may_bypass_ev.contains(c)) {
+                may_bypass_ev.insert(fname.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut ctx = EvPassCtx {
         op_ids,
         ev_transformed: ev_transformed.clone(),
+        may_bypass_ev,
         top_fns,
         extra_funcs: Vec::new(),
         next_id: 0,
@@ -255,6 +284,136 @@ fn ev_cons_expr(op_id: i64, closure: CoreExpr, rest: CoreExpr) -> CoreExpr {
             closure,
             rest,
         ],
+    }
+}
+
+fn expr_has_closure_call(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::CallClosure { .. } => true,
+        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            expr_has_closure_call(e)
+        }
+        CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
+            expr_has_closure_call(value) || expr_has_closure_call(body)
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            bindings.iter().any(|b| expr_has_closure_call(&b.value)) || expr_has_closure_call(body)
+        }
+        CoreExpr::Join { body, cont, .. } => {
+            expr_has_closure_call(body) || expr_has_closure_call(cont)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::App { args, .. }
+        | CoreExpr::Perform { args, .. }
+        | CoreExpr::Closure { captures: args, .. } => args.iter().any(expr_has_closure_call),
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            expr_has_closure_call(scrutinee)
+                || alts.iter().any(|a| expr_has_closure_call(&a.body))
+                || default.as_ref().is_some_and(|d| expr_has_closure_call(d))
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            expr_has_closure_call(cond)
+                || expr_has_closure_call(then_br)
+                || expr_has_closure_call(else_br)
+        }
+        CoreExpr::Assume { cond, body } => {
+            expr_has_closure_call(cond) || expr_has_closure_call(body)
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            expr_has_closure_call(body)
+                || handlers.iter().any(|h| expr_has_closure_call(&h.body))
+                || ret.as_ref().is_some_and(|(_, r)| expr_has_closure_call(r))
+        }
+    }
+}
+
+fn expr_may_bypass_ev(expr: &CoreExpr, may_bypass_ev: &BTreeSet<String>) -> bool {
+    match expr {
+        CoreExpr::CallClosure { .. } => true,
+        CoreExpr::App { func, args, .. } => {
+            may_bypass_ev.contains(func)
+                || args.iter().any(|a| expr_may_bypass_ev(a, may_bypass_ev))
+        }
+        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            expr_may_bypass_ev(e, may_bypass_ev)
+        }
+        CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
+            expr_may_bypass_ev(value, may_bypass_ev) || expr_may_bypass_ev(body, may_bypass_ev)
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            bindings
+                .iter()
+                .any(|b| expr_may_bypass_ev(&b.value, may_bypass_ev))
+                || expr_may_bypass_ev(body, may_bypass_ev)
+        }
+        CoreExpr::Join { body, cont, .. } => {
+            expr_may_bypass_ev(body, may_bypass_ev) || expr_may_bypass_ev(cont, may_bypass_ev)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::Perform { args, .. }
+        | CoreExpr::Closure { captures: args, .. } => {
+            args.iter().any(|a| expr_may_bypass_ev(a, may_bypass_ev))
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            expr_may_bypass_ev(scrutinee, may_bypass_ev)
+                || alts
+                    .iter()
+                    .any(|a| expr_may_bypass_ev(&a.body, may_bypass_ev))
+                || default
+                    .as_ref()
+                    .is_some_and(|d| expr_may_bypass_ev(d, may_bypass_ev))
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            expr_may_bypass_ev(cond, may_bypass_ev)
+                || expr_may_bypass_ev(then_br, may_bypass_ev)
+                || expr_may_bypass_ev(else_br, may_bypass_ev)
+        }
+        CoreExpr::Assume { cond, body } => {
+            expr_may_bypass_ev(cond, may_bypass_ev) || expr_may_bypass_ev(body, may_bypass_ev)
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            expr_may_bypass_ev(body, may_bypass_ev)
+                || handlers
+                    .iter()
+                    .any(|h| expr_may_bypass_ev(&h.body, may_bypass_ev))
+                || ret
+                    .as_ref()
+                    .is_some_and(|(_, r)| expr_may_bypass_ev(r, may_bypass_ev))
+        }
     }
 }
 
@@ -892,7 +1051,9 @@ fn rewrite_expr(
             body,
             handlers,
             ret,
-        } if handlers.iter().all(is_pure_tail_resumptive_handler) => {
+        } if handlers.iter().all(is_pure_tail_resumptive_handler)
+            && !expr_may_bypass_ev(&body, &ctx.may_bypass_ev) =>
+        {
             let mut ev_acc = ev_var
                 .map(|v| CoreExpr::Var(v.to_owned()))
                 .unwrap_or_else(ev_nil_expr);
