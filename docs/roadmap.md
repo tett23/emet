@@ -17,6 +17,11 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
+### 標準ライブラリおよびテスト基盤
+
+- **依存型および精製型統合テスト基盤と PBT の拡充（未実装）**：`tasty`、`tasty-golden`、および `falsify` 準拠の `SampleTree` 内部統合縮小、`Selective`、`Range a`、高階関数生成 `Fun`（`:->`）、`Property` エフェクト行、LIA 精製型および GADT からの生成器導出、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` / `Golden --accept`、`StateMachine` ブリッジを標準テストライブラリへ導入する（[ADR 0084](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)、[調査報告](research/2026-12-16-tasty-falsify-dependent-pbt-and-test-libraries.md)）。
+- **`containers` 平衡木化、配列、エフェクトベース可変配列、依存型コレクションの拡充（未実装）**：`Map` / `Set` の O(log n) 平衡木置換と `IntMap` / `IntSet` / `Sequence` / `Tree` / `Graph` の追加、`Ix` と `Array` / `DenseArray`、代数的エフェクトによる `ST` / `STArray` / `MutArray`、依存型コレクション `Vec` / `Fin` / `Proxy` / `EqType` を標準ライブラリへ追加する（[ADR 0085](adr/0085-containers-arrays-and-effectful-mutable-collections.md)）。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
