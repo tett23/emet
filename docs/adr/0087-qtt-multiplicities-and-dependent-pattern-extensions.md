@@ -1,6 +1,6 @@
 # ADR 0087: 数量型（QTT `0` / `1` / `ω`）と依存パターン照合拡張（`with` 抽象、`absurd`、`OrPatterns`）
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

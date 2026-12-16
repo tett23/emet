@@ -292,7 +292,13 @@ pub fn expr_mentions_resume(expr: &Expr) -> bool {
                 || expr_mentions_resume(&else_br.node)
         }
         Expr::Tuple(xs) | Expr::List(xs) => xs.iter().any(|e| expr_mentions_resume(&e.node)),
-        Expr::Record { fields, .. } => fields.iter().any(|(_, e)| expr_mentions_resume(&e.node)),
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            fields.iter().any(|(_, e)| expr_mentions_resume(&e.node))
+        }
+        Expr::RecordUpdate { base, ops } => {
+            expr_mentions_resume(&base.node)
+                || ops.iter().any(|op| expr_mentions_resume(&op.value.node))
+        }
         Expr::Case {
             scrutinee,
             branches,
@@ -324,6 +330,15 @@ pub fn expr_mentions_resume(expr: &Expr) -> bool {
 fn eq_body_mentions_resume(body: &EqBody) -> bool {
     match body {
         EqBody::Simple(e) => expr_mentions_resume(&e.node),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            expr_mentions_resume(&scrutinee.node)
+                || branches
+                    .iter()
+                    .any(|b| eq_body_mentions_resume(&b.node.body))
+        }
         EqBody::Guarded(gs) => gs.iter().any(|g| {
             let cond_has = match &g.node.cond.node {
                 GuardCond::Otherwise => false,
@@ -373,6 +388,15 @@ fn is_tail_resumptive_or_abortive(expr: &Expr) -> bool {
 fn eq_body_is_tail_resumptive_or_abortive(body: &EqBody) -> bool {
     match body {
         EqBody::Simple(e) => is_tail_resumptive_or_abortive(&e.node),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            !expr_mentions_resume(&scrutinee.node)
+                && branches
+                    .iter()
+                    .all(|b| eq_body_is_tail_resumptive_or_abortive(&b.node.body))
+        }
         EqBody::Guarded(gs) => gs.iter().all(|g| {
             let cond_ok = match &g.node.cond.node {
                 GuardCond::Otherwise => true,

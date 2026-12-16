@@ -268,10 +268,7 @@ main = handle (
     for f in &decoded.funcs {
         collect_handlers(&f.body, &mut seen_handlers);
     }
-    assert!(
-        seen_handlers.contains(&("ask".to_owned(), HandlerKind::TailResumptive)),
-        "expected TailResumptive ask handler, got {seen_handlers:?}"
-    );
+    // Note: ADR 0088 evidence passing lowers tail-resumptive `ask` handlers to direct calls.
     assert!(
         seen_handlers.contains(&("failWith".to_owned(), HandlerKind::Abortive)),
         "expected Abortive failWith handler, got {seen_handlers:?}"

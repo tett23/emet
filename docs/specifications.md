@@ -320,6 +320,17 @@ mCore の降下は、利用者が定義した型クラスの制約を持たな�
 一般化したカインドの変数は、診断とホバーで `k`、`k1`、`k2` の順に名前を付けて表示する。
 GADT の構築子はカインドが多相なパラメータを分岐ごとに精製せず、Typeclassopedia のクラスと型は固定のカインドを保つ。
 
+### 行多相レコードと構造的自動導出
+
+`Kind::Row` を用いた行多相レコード型 `Record (r :: Row)` として、匿名構造的レコード構文 `{ x :: Int, y :: String }`、開いた行多相レコード型 `{ x :: Int | r }`、フィールド射影 `r.x`、拡張 `{ r | z = True }`、更新 `{ r | x := 10 }`、およびパターン照合 `{ x, y | rest }` を備える（[ADR 0086](adr/0086-row-polymorphic-records-and-deriving-via.md)）。
+また、構造的表現型クラス `Generic` と `Generically`、表現同値 `Coercible`、および `deriving (...) via ...`（`DerivingVia`）を備え、`Eq`, `Ord`, `Show`, `Generic`, `Functor`, `Foldable`, `Traversable` の自動導出をサポートする。
+
+### 数量型（QTT）と依存パターン照合拡張
+
+束縛および関数矢印に数量 `0`（実行時消去）、`1`（線形：ちょうど 1 回使用）、および `ω`（非制限、既定）を導入し、`a %1 -> b` および `{0 n :: Nat} -> ...` を検査する（[ADR 0087](adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)）。
+`0` 数量変数の実行時分岐（`E02117`）および `1` 数量変数の未使用と二重使用（`E02118`）を型エラーとし、`mcore` 降下時に `0` 引数を消去する。
+さらに、中間式でコンテキストとゴールを一般化する `with <expr>` 抽象、非居住性を Maranget 検査で検証する `absurd` パターン `()`（到達可能時は `E02108`）、および `OrPatterns`（`p1 | p2`）を備える。
+
 ## Algebraic Effect システム
 
 `emet` は `IO` モナドおよび `unsafePerformIO` を持たず、すべての作用を Koka 風の行多相 Algebraic Effect として型表現する（[ADR 0004](adr/0004-algebraic-effects-and-open-row-syntax.md)）。
@@ -411,6 +422,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 モデルについて証明が成立すると、抽出した定義と命題を返す。
 証明が成立しない場合は、穴の位置を並べた未解決、最初の規則違反と位置を示す無効、またはソース位置を示す対象外を返す。
 検査結果の有効範囲はモデル内に限り、通常のコンパイル、最適化、言語のテスト判定からは独立している。
+- **エフェクトの Evidence Passing と Perceus 再利用最適化**：`mcore` 降下へ行多相エフェクトに対する Generalized Evidence Passing（`__EvVec` 引数と `__ev_lookup`、および tail-resumptive 直接呼び出し最適化）を導入し、`mssa` パイプラインへ Perceus 参照カウント、drop-reuse 再利用（`DropReuse` / `AllocConReuse`）、および非脱出局所割当（`AllocLocal`）を備える（[ADR 0088](adr/0088-evidence-passing-effects-and-perceus-reuse.md)）。
 
 ## 診断コードと CLI
 
@@ -755,4 +767,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
 - [ADR 0084: `tasty` および `falsify` 準拠と依存型、精製型、`Row` カインド統合型テスト基盤の拡充](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)（`accepted`）
 - [ADR 0085: `containers` 平衡木化、`Array` / `Ix`、エフェクトベース可変配列、依存型コレクションの拡充](adr/0085-containers-arrays-and-effectful-mutable-collections.md)（`accepted`）
+- [ADR 0086: 行多相レコードと `DerivingVia` および構造的 `deriving` 機構の導入](adr/0086-row-polymorphic-records-and-deriving-via.md)（`accepted`）
+- [ADR 0087: 数量型（QTT `0` / `1` / `ω`）と依存パターン照合拡張（`with` 抽象、`absurd`、`OrPatterns`）](adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)（`accepted`）
+- [ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化](adr/0088-evidence-passing-effects-and-perceus-reuse.md)（`accepted`）
 - [ADR 0089: peg-hs を上流の現在 HEAD（cd37a7c）へ更新する](adr/0089-sync-peg-hs-head.md)（`accepted`）

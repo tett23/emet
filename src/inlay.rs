@@ -128,14 +128,19 @@ fn pattern_binders(pat: &Spanned<Pattern>, out: &mut Vec<Binder>) {
     match &pat.node {
         Pattern::Var(_) => out.push((pat.span.end, pat.span)),
         Pattern::Lazy(inner) => pattern_binders(inner, out),
-        Pattern::Tuple(ps) | Pattern::List(ps) | Pattern::Con { args: ps, .. } => {
+        Pattern::Tuple(ps)
+        | Pattern::List(ps)
+        | Pattern::Con { args: ps, .. }
+        | Pattern::Or(ps) => {
             ps.iter().for_each(|p| pattern_binders(p, out));
         }
         Pattern::Cons(h, t) => {
             pattern_binders(h, out);
             pattern_binders(t, out);
         }
-        Pattern::Record { fields, .. } => fields.iter().for_each(|(_, p)| pattern_binders(p, out)),
+        Pattern::Record { fields, .. } | Pattern::AnonRecord { fields, .. } => {
+            fields.iter().for_each(|(_, p)| pattern_binders(p, out));
+        }
         Pattern::Wildcard
         | Pattern::Unit
         | Pattern::Bool(_)
@@ -152,6 +157,16 @@ fn pattern_binders(pat: &Spanned<Pattern>, out: &mut Vec<Binder>) {
 fn body_binders(body: &EqBody, out: &mut Vec<Binder>) {
     match body {
         EqBody::Simple(e) => expr_binders(e, out),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            expr_binders(scrutinee, out);
+            branches.iter().for_each(|b| {
+                pattern_binders(&b.node.pat, out);
+                body_binders(&b.node.body, out);
+            });
+        }
         EqBody::Guarded(branches) => branches.iter().for_each(|b| {
             if let GuardCond::Expr(c) = &b.node.cond.node {
                 expr_binders(c, out);
@@ -219,6 +234,13 @@ fn expr_binders(expr: &Spanned<Expr>, out: &mut Vec<Binder>) {
         Expr::Lambda { params, body } => {
             params.iter().for_each(|p| pattern_binders(p, out));
             expr_binders(body, out);
+        }
+        Expr::AnonRecord { fields } => {
+            fields.iter().for_each(|(_, e)| expr_binders(e, out));
+        }
+        Expr::RecordUpdate { base, ops } => {
+            expr_binders(base, out);
+            ops.iter().for_each(|op| expr_binders(&op.value, out));
         }
         Expr::Var(_)
         | Expr::Qualified(_)

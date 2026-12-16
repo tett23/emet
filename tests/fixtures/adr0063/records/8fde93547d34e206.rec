@@ -1,3 +1,3 @@
-module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "doctestFile", is_lazy: false, ty: Spanned { node: Fun { param: Spanned { node: Con("String"), span: ByteRange { start: 19, end: 25 } }, effect: None, ret: Spanned { node: Con("TestTree"), span: ByteRange { start: 29, end: 37 } } }, span: ByteRange { start: 19, end: 37 } } }, span: ByteRange { start: 0, end: 37 } }] })
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "doctestFile", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("String"), span: ByteRange { start: 19, end: 25 } }, effect: None, ret: Spanned { node: Con("TestTree"), span: ByteRange { start: 29, end: 37 } } }, span: ByteRange { start: 19, end: 37 } } }, span: ByteRange { start: 0, end: 37 } }] })
 format: ok
 pub doctestFile :: String -> TestTree

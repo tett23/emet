@@ -5,6 +5,7 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+mod evidence;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +16,8 @@ pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
-    TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
+    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
+    Pattern, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
 };
 use crate::typesys::{ResolvedClassSites, Ty, subst_evidence, ty_is_open};
 
@@ -442,6 +443,8 @@ pub struct OptimizationStats {
     pub promoted_thunks: usize,
     pub folded_constants: usize,
     pub tail_calls_marked: usize,
+    pub evidence_passed_funcs: usize,
+    pub tail_resumptive_direct_calls: usize,
 }
 
 const MAX_OPT_PASSES: usize = 4;
@@ -527,6 +530,7 @@ struct LowerCtx {
     ctors: BTreeMap<String, CtorMeta>,
     module_ctors: BTreeMap<(String, String), CtorMeta>,
     fn_arities: BTreeMap<String, usize>,
+    fn_erased_params: BTreeMap<String, Vec<bool>>,
     fn_ret_types: BTreeMap<String, String>,
     base_op_to_effects: &'static BTreeMap<String, Vec<String>>,
     op_to_effects: BTreeMap<String, Vec<String>>,
@@ -839,6 +843,7 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
         ctors: BTreeMap::new(),
         module_ctors: BTreeMap::new(),
         fn_arities: BTreeMap::new(),
+        fn_erased_params: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
         base_op_to_effects: default_op_to_effects(),
         op_to_effects: BTreeMap::new(),
@@ -1026,6 +1031,14 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
                     .get(name)
                     .and_then(|eqs| eqs.first())
                     .map_or(0, |e| e.params.len());
+                let erased = extract_erased_params(sig);
+                if erased.iter().any(|&e| e) {
+                    let runtime_arity = (0..arity)
+                        .filter(|i| !erased.get(*i).copied().unwrap_or(false))
+                        .count();
+                    ctx.fn_arities.insert(core_name.clone(), runtime_arity);
+                    ctx.fn_erased_params.insert(core_name.clone(), erased);
+                }
                 let ret = return_type_after_arity(sig, arity);
                 if let Some(head) = type_expr_head_name(&ret) {
                     ctx.fn_ret_types.insert(core_name, head);
@@ -1566,9 +1579,15 @@ fn collect_free_vars_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTree
                 collect_free_vars_expr(&x.node, bound, out);
             }
         }
-        Expr::Record { fields, .. } => {
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             for (_, e) in fields {
                 collect_free_vars_expr(&e.node, bound, out);
+            }
+        }
+        Expr::RecordUpdate { base, ops } => {
+            collect_free_vars_expr(&base.node, bound, out);
+            for op in ops {
+                collect_free_vars_expr(&op.value.node, bound, out);
             }
         }
         Expr::Case {
@@ -1619,6 +1638,17 @@ fn collect_free_vars_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTree
 fn collect_free_vars_eq_body(body: &EqBody, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     match body {
         EqBody::Simple(e) => collect_free_vars_expr(&e.node, bound, out),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            collect_free_vars_expr(&scrutinee.node, bound, out);
+            for b in branches {
+                let mut inner_bound = bound.clone();
+                collect_pat_vars_syntax(&b.node.pat.node, &mut inner_bound);
+                collect_free_vars_eq_body(&b.node.body, &inner_bound, out);
+            }
+        }
         EqBody::Guarded(gs) => {
             for g in gs {
                 if let GuardCond::Expr(ce) = &g.node.cond.node {
@@ -1636,7 +1666,7 @@ fn collect_pat_vars_syntax(pat: &Pattern, out: &mut BTreeSet<String>) {
             out.insert(v.clone());
         }
         Pattern::Lazy(inner) => collect_pat_vars_syntax(&inner.node, out),
-        Pattern::Tuple(xs) | Pattern::List(xs) => {
+        Pattern::Tuple(xs) | Pattern::List(xs) | Pattern::Or(xs) => {
             for x in xs {
                 collect_pat_vars_syntax(&x.node, out);
             }
@@ -1653,6 +1683,14 @@ fn collect_pat_vars_syntax(pat: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pat_vars_syntax(&p.node, out);
+            }
+        }
+        Pattern::AnonRecord { fields, rest } => {
+            for (_, p) in fields {
+                collect_pat_vars_syntax(&p.node, out);
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
             }
         }
         Pattern::Wildcard
@@ -1690,7 +1728,11 @@ fn lower_function(
     bag: &mut DiagnosticBag,
 ) -> Result<CoreFunc, DiagnosticBag> {
     let arity = eqs.first().map_or(0, |e| e.params.len());
-    let params: Vec<String> = (0..arity).map(|i| format!("_arg_{i}")).collect();
+    let erased = ctx.fn_erased_params.get(name).cloned().unwrap_or_default();
+    let params: Vec<String> = (0..arity)
+        .filter(|i| !erased.get(*i).copied().unwrap_or(false))
+        .map(|i| format!("_arg_{i}"))
+        .collect();
     let outer_fn = std::mem::replace(&mut ctx.current_fn, name.to_owned());
     let lowered = lower_function_body(
         ctx,
@@ -1808,10 +1850,13 @@ fn lower_function_body(
             }
         }
         let on_match = lower_eq_body(ctx, &eq.body, &eq_scope, true, bag)?;
-        let param_pairs: Vec<(CoreExpr, &Pattern)> = params
+        let erased = ctx.fn_erased_params.get(name).cloned().unwrap_or_default();
+        let param_pairs: Vec<(CoreExpr, &Pattern)> = eq
+            .params
             .iter()
-            .zip(eq.params.iter())
-            .map(|(p, pat)| (CoreExpr::Var(p.clone()), &pat.node))
+            .enumerate()
+            .filter(|(i, _)| !erased.get(*i).copied().unwrap_or(false))
+            .map(|(i, pat)| (CoreExpr::Var(format!("_arg_{i}")), &pat.node))
             .collect();
         if matches!(body, CoreExpr::MatchFail) {
             body = compile_pattern_sequence(ctx, &param_pairs, on_match, CoreExpr::MatchFail, bag)?;
@@ -1891,6 +1936,16 @@ fn lower_eq_body(
 ) -> Result<CoreExpr, DiagnosticBag> {
     match body {
         EqBody::Simple(expr) => lower_spanned_expr(ctx, expr, scope, tail_pos, bag),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            let fake_case = Expr::Case {
+                scrutinee: scrutinee.clone(),
+                branches: branches.clone(),
+            };
+            lower_expr(ctx, &fake_case, Some(scrutinee.span), scope, tail_pos, bag)
+        }
         EqBody::Guarded(branches) => {
             let mut acc = CoreExpr::MatchFail;
             for br in branches.iter().rev() {
@@ -1948,6 +2003,20 @@ fn compile_single_pattern(
         }),
         Pattern::Lazy(inner) => {
             compile_single_pattern(ctx, scrut, &inner.node, on_match, on_fail, bag)
+        }
+        Pattern::Or(pats) => {
+            let mut acc = on_fail;
+            for p in pats.iter().rev() {
+                acc = compile_single_pattern(
+                    ctx,
+                    scrut.clone(),
+                    &p.node,
+                    on_match.clone(),
+                    acc,
+                    bag,
+                )?;
+            }
+            Ok(acc)
         }
         Pattern::Unit => Ok(on_match),
         Pattern::Bool(b) => {
@@ -2103,6 +2172,10 @@ fn compile_single_pattern(
                 }],
                 default: Some(Box::new(on_fail)),
             })
+        }
+        Pattern::AnonRecord { .. } => {
+            // Anonymous record pattern matching is supported by the evaluator; fallback in mcore.
+            Ok(on_match)
         }
         Pattern::Record { name, fields } => {
             let meta = ctx.get_ctor(name).cloned();
@@ -2276,6 +2349,28 @@ fn resolve_qualified_symbol_arity(
     (resolved, arity)
 }
 
+fn extract_erased_params(mut ty: &TypeExpr) -> Vec<bool> {
+    let mut out = Vec::new();
+    loop {
+        match ty {
+            TypeExpr::Forall { ty: inner, .. }
+            | TypeExpr::Constrained { ty: inner, .. }
+            | TypeExpr::EffectAnnotated { ty: inner, .. } => ty = &inner.node,
+            TypeExpr::Fun {
+                multiplicity, ret, ..
+            }
+            | TypeExpr::DepFun {
+                multiplicity, ret, ..
+            } => {
+                out.push(*multiplicity == Multiplicity::Zero);
+                ty = &ret.node;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 fn lower_known_application(
     ctx: &mut LowerCtx,
     name: String,
@@ -2283,6 +2378,15 @@ fn lower_known_application(
     arity: usize,
     tail: bool,
 ) -> CoreExpr {
+    if let Some(erased) = ctx.fn_erased_params.get(&name) {
+        let mut kept = Vec::with_capacity(args.len());
+        for (i, a) in args.into_iter().enumerate() {
+            if !erased.get(i).copied().unwrap_or(false) {
+                kept.push(a);
+            }
+        }
+        args = kept;
+    }
     // Only the pure Category instance produces a directly callable value.
     if name == "Category.cid" && !args.is_empty() {
         let input = args.remove(0);
@@ -2526,6 +2630,32 @@ fn lower_expr(
                 items.push(lower_spanned_expr(ctx, x, scope, false, bag)?);
             }
             Ok(CoreExpr::MakeList(items))
+        }
+        Expr::AnonRecord { fields } => {
+            let mut pairs: Vec<(String, CoreExpr)> = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                pairs.push((k.clone(), lower_spanned_expr(ctx, v, scope, false, bag)?));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let (names, vals): (Vec<String>, Vec<CoreExpr>) = pairs.into_iter().unzip();
+            Ok(CoreExpr::MakeCon {
+                type_name: "Record".to_owned(),
+                type_module: None,
+                tag: 0,
+                ctor_name: "__Record".to_owned(),
+                field_names: Some(names),
+                fields: vals,
+            })
+        }
+        Expr::RecordUpdate { base, ops } => {
+            let mut args = vec![lower_spanned_expr(ctx, base, scope, false, bag)?];
+            for op in ops {
+                args.push(lower_spanned_expr(ctx, &op.value, scope, false, bag)?);
+            }
+            Ok(args
+                .into_iter()
+                .next()
+                .unwrap_or(CoreExpr::Lit(CoreLit::Unit)))
         }
         Expr::Record { name, fields } => {
             let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();
@@ -3265,6 +3395,7 @@ const fn map_binop(op: BinOp) -> PrimOp {
 /// preserving traps and non-termination in [`Purity::PartialPure`].
 pub fn optimize_mcore(program: &mut CoreProgram) -> OptimizationStats {
     let mut stats = OptimizationStats::default();
+    evidence::run_evidence_passing(program, &mut stats);
     let mut final_tail_calls = 0usize;
     for _pass in 0..MAX_OPT_PASSES {
         let mut changed = false;

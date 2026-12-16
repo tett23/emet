@@ -4,9 +4,10 @@
 //! annotations (`Dup`, `Drop`), `TailCall` terminators, and a deterministic
 //! exact-arithmetic VM matching `eval.rs` semantics.
 
+mod perceus;
 mod typeclassopedia;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -28,11 +29,23 @@ mod packed_values;
 pub type BlockId = usize;
 pub type VReg = usize;
 
+/// Perceus RC and reuse telemetry for an [`SsaProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerceusStats {
+    pub dup_count: usize,
+    pub drop_count: usize,
+    pub drop_reuse_count: usize,
+    pub reuse_allocs: usize,
+    pub static_unique_reuses: usize,
+    pub local_allocs: usize,
+}
+
 /// Complete `mSSA` program.
 #[derive(Debug, Clone)]
 pub struct SsaProgram {
     pub funcs: Vec<SsaFunc>,
     pub ctors: BTreeMap<String, CtorMeta>,
+    pub perceus_stats: PerceusStats,
 }
 
 /// One function in `mSSA` block-argument SSA form.
@@ -75,6 +88,17 @@ pub enum SsaInst {
         ctor_name: String,
         field_names: Option<Vec<String>>,
         fields: Vec<VReg>,
+    },
+    AllocConReuse {
+        dst: VReg,
+        token: VReg,
+        type_name: String,
+        type_module: Option<String>,
+        tag: u32,
+        ctor_name: String,
+        field_names: Option<Vec<String>>,
+        fields: Vec<VReg>,
+        static_unique: bool,
     },
     AllocTuple {
         dst: VReg,
@@ -131,6 +155,15 @@ pub enum SsaInst {
     },
     Drop {
         src: VReg,
+    },
+    DropReuse {
+        dst: VReg,
+        src: VReg,
+        arity: usize,
+        static_unique: bool,
+    },
+    AllocLocal {
+        reg: VReg,
     },
     Copy {
         dst: VReg,
@@ -234,13 +267,18 @@ impl SsaBuilder {
 /// Lowers an [`CoreProgram`] (`mCore`) into [`SsaProgram`] (`mSSA`).
 pub fn lower_mcore_to_mssa(core: &CoreProgram) -> Result<SsaProgram, DiagnosticBag> {
     let mut funcs = Vec::new();
+    let mut perceus_stats = PerceusStats::default();
     for cf in &core.funcs {
-        let lowered = lower_core_func(cf)?;
+        let mut lowered = lower_core_func(cf)?;
+        for f in &mut lowered {
+            perceus::run_perceus_passes(f, &core.ctors, &mut perceus_stats);
+        }
         funcs.extend(lowered);
     }
     Ok(SsaProgram {
         funcs,
         ctors: core.ctors.clone(),
+        perceus_stats,
     })
 }
 
@@ -910,6 +948,54 @@ pub fn dump_mssa(program: &SsaProgram) -> String {
 // Deterministic mSSA Bytecode/Register VM (CI-native differential oracle)
 // ============================================================================
 
+#[derive(Debug)]
+struct LiveCellGuard(Rc<Cell<usize>>);
+
+impl Drop for LiveCellGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct VmRc(Option<(Rc<Cell<usize>>, Rc<LiveCellGuard>)>);
+
+impl VmRc {
+    fn none() -> Self {
+        Self(None)
+    }
+
+    fn new_one(counter: &Rc<Cell<usize>>) -> Self {
+        counter.set(counter.get() + 1);
+        Self(Some((
+            Rc::new(Cell::new(1)),
+            Rc::new(LiveCellGuard(Rc::clone(counter))),
+        )))
+    }
+
+    fn get(&self) -> usize {
+        self.0.as_ref().map_or(0, |(c, _)| c.get())
+    }
+
+    fn inc(&self) {
+        if let Some((c, _)) = &self.0 {
+            c.set(c.get() + 1);
+        }
+    }
+
+    fn dec_is_zero(&self) -> bool {
+        if let Some((c, _)) = &self.0 {
+            let cur = c.get();
+            if cur <= 1 {
+                c.set(0);
+                return cur == 1;
+            }
+            c.set(cur - 1);
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 enum VmVal {
     Unit,
@@ -936,7 +1022,9 @@ enum VmVal {
         ctor_name: String,
         field_names: Option<Vec<String>>,
         fields: Vec<VmVal>,
+        rc: VmRc,
     },
+    ReuseToken(Option<(Rc<Cell<usize>>, Rc<LiveCellGuard>)>),
     Thunk(Rc<RefCell<VmThunkState>>),
     Feedback(Rc<RefCell<VmThunkState>>),
 }
@@ -1140,11 +1228,12 @@ fn call_target_arity(target: &VmCallTarget<'_>) -> usize {
 struct Vm<'a> {
     funcs: BTreeMap<String, &'a SsaFunc>,
     ctor_order: BTreeMap<String, usize>,
-    ctors: &'a BTreeMap<String, CtorMeta>,
     config: &'a EvalConfig,
     steps: u64,
     tail_calls: u64,
     max_depth: usize,
+    live_heap_cells: Rc<Cell<usize>>,
+    reuse_hits: usize,
 }
 
 /// Executes a compiled [`SsaProgram`] function deterministically.
@@ -1169,16 +1258,22 @@ pub fn exec_ssa_program(
     let forced = vm
         .deep_force(raw, 0)
         .map_err(|d| DiagnosticBag::new().with(*d))?;
+    let live_counter = Rc::clone(&vm.live_heap_cells);
+    let steps = vm.steps;
+    let tail_calls = vm.tail_calls;
+    let max_non_tail_depth = vm.max_depth;
+    drop(vm);
     let val = vm_to_value(forced);
-    let widened = widen_value_for_type(val, entry.return_type.as_ref(), vm.ctors);
+    let widened = widen_value_for_type(val, entry.return_type.as_ref(), &program.ctors);
     Ok(EvalResult {
         value: widened,
         stats: EvalStats {
-            steps: vm.steps,
-            tail_calls: vm.tail_calls,
-            max_non_tail_depth: vm.max_depth,
+            steps,
+            tail_calls,
+            max_non_tail_depth,
             trace: Vec::new(),
             profile: None,
+            live_heap_cells: live_counter.get(),
         },
     })
 }
@@ -1192,11 +1287,12 @@ impl<'a> Vm<'a> {
                 .iter()
                 .map(|(name, meta)| (name.clone(), meta.order))
                 .collect(),
-            ctors: &program.ctors,
             config,
             steps: 0,
             tail_calls: 0,
             max_depth: 0,
+            live_heap_cells: Rc::new(Cell::new(0)),
+            reuse_hits: 0,
         }
     }
 
@@ -1283,6 +1379,7 @@ impl<'a> Vm<'a> {
                     ctor_name: "__Closure".to_owned(),
                     field_names: None,
                     fields,
+                    rc: VmRc::none(),
                 });
             }
             callee = self.dispatch_call(target, supplied, depth)?;
@@ -1376,6 +1473,7 @@ impl<'a> Vm<'a> {
                 ctor_name,
                 field_names,
                 fields,
+                rc,
             } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for f in fields {
@@ -1392,6 +1490,7 @@ impl<'a> Vm<'a> {
                     ctor_name,
                     field_names,
                     fields: out,
+                    rc,
                 })
             }
             other => Ok(other),
@@ -1555,6 +1654,7 @@ impl<'a> Vm<'a> {
                     ctor_name,
                     field_names,
                     mut fields,
+                    ..
                 } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
                     && fields.len() == 1 =>
                 {
@@ -1567,6 +1667,7 @@ impl<'a> Vm<'a> {
                         ctor_name,
                         field_names,
                         fields: vec![item],
+                        rc: VmRc::none(),
                     });
                 }
                 other if resolve_closure_target(other.clone()).is_ok() => {
@@ -1640,6 +1741,46 @@ impl<'a> Vm<'a> {
                                 ctor_name: ctor_name.clone(),
                                 field_names: field_names.clone(),
                                 fields: fvals,
+                                rc: VmRc::new_one(&self.live_heap_cells),
+                            };
+                        }
+                        SsaInst::AllocConReuse {
+                            dst,
+                            token,
+                            type_name,
+                            type_module,
+                            tag,
+                            ctor_name,
+                            field_names,
+                            fields,
+                            ..
+                        } => {
+                            let mut fvals = Vec::with_capacity(fields.len());
+                            for r in fields {
+                                let val = regs[*r].clone();
+                                if ctor_name == "__Closure" && matches!(val, VmVal::Feedback(_)) {
+                                    fvals.push(val);
+                                } else {
+                                    fvals.push(self.force(val, depth)?);
+                                }
+                            }
+                            let reused_rc = match std::mem::replace(&mut regs[*token], VmVal::Unit)
+                            {
+                                VmVal::ReuseToken(Some((rc, guard))) => {
+                                    rc.set(1);
+                                    self.reuse_hits += 1;
+                                    VmRc(Some((rc, guard)))
+                                }
+                                _ => VmRc::new_one(&self.live_heap_cells),
+                            };
+                            regs[*dst] = VmVal::Data {
+                                type_name: type_name.clone(),
+                                type_module: type_module.clone(),
+                                tag: *tag,
+                                ctor_name: ctor_name.clone(),
+                                field_names: field_names.clone(),
+                                fields: fvals,
+                                rc: reused_rc,
                             };
                         }
                         SsaInst::AllocTuple { dst, items } => {
@@ -1683,7 +1824,14 @@ impl<'a> Vm<'a> {
                             index,
                         } => {
                             let v = self.force(regs[*src].clone(), depth)?;
-                            regs[*dst] = extract_alt_field(&v, pat, *index)?;
+                            let loaded = extract_alt_field(&v, pat, *index)?;
+                            if let VmVal::Data { rc, .. } = &v
+                                && rc.get() > 1
+                                && let VmVal::Data { rc: child_rc, .. } = &loaded
+                            {
+                                child_rc.inc();
+                            }
+                            regs[*dst] = loaded;
                         }
                         SsaInst::Call {
                             dst,
@@ -1752,7 +1900,34 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         }
-                        SsaInst::Dup { .. } | SsaInst::Drop { .. } => {}
+                        SsaInst::Dup { src } => {
+                            if let VmVal::Data { rc, .. } = &regs[*src] {
+                                rc.inc();
+                            }
+                        }
+                        SsaInst::Drop { src } => {
+                            if let VmVal::Data { rc, .. } = &regs[*src] {
+                                let _ = rc.dec_is_zero();
+                            }
+                        }
+                        SsaInst::DropReuse { dst, src, .. } => {
+                            if let VmVal::Data { rc, .. } = &regs[*src] {
+                                let count = rc.get();
+                                if count == 1 {
+                                    regs[*dst] = VmVal::ReuseToken(rc.0.clone());
+                                } else {
+                                    let _ = rc.dec_is_zero();
+                                    regs[*dst] = VmVal::Unit;
+                                }
+                            } else {
+                                regs[*dst] = VmVal::Unit;
+                            }
+                        }
+                        SsaInst::AllocLocal { reg } => {
+                            if let VmVal::Data { rc, .. } = &mut regs[*reg] {
+                                rc.0 = None;
+                            }
+                        }
                         SsaInst::Copy { dst, src } => {
                             regs[*dst] = regs[*src].clone();
                         }
@@ -1865,6 +2040,7 @@ fn vm_closure(func: &str, captures: Vec<VmVal>) -> VmVal {
         fields: std::iter::once(VmVal::Symbol(format!("__fn:{func}")))
             .chain(captures)
             .collect(),
+        rc: VmRc::none(),
     }
 }
 
@@ -1876,6 +2052,7 @@ fn vm_wrapper(name: &str, item: VmVal) -> VmVal {
         ctor_name: name.to_owned(),
         field_names: None,
         fields: vec![item],
+        rc: VmRc::none(),
     }
 }
 
@@ -1974,6 +2151,7 @@ fn value_to_vm(val: Value) -> VmVal {
             ctor_name,
             field_names,
             fields: fields.into_iter().map(value_to_vm).collect(),
+            rc: VmRc::none(),
         },
         Value::Function(name) => VmVal::Symbol(format!("__fn:{name}")),
         Value::HostOpaque { type_tag, handle } => VmVal::HostOpaque { type_tag, handle },
@@ -2010,7 +2188,7 @@ fn vm_to_value(val: VmVal) -> Value {
             fields: fields.into_iter().map(vm_to_value).collect(),
             field_names,
         },
-        VmVal::Thunk(_) | VmVal::Feedback(_) => Value::Unit,
+        VmVal::ReuseToken(_) | VmVal::Thunk(_) | VmVal::Feedback(_) => Value::Unit,
     }
 }
 

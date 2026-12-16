@@ -221,6 +221,13 @@ pub enum TypeArithOp {
     Mul,
 }
 
+/// `deriving (C1, C2) via T` clause on a `data` or `newtype` declaration (ADR 0086).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DerivingViaClause {
+    pub classes: Vec<String>,
+    pub via: Spanned<TypeExpr>,
+}
+
 /// Top-level declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decl {
@@ -238,6 +245,8 @@ pub enum Decl {
         params: Vec<TypeParam>,
         ctors: Vec<Spanned<DataCtor>>,
         deriving: Vec<String>,
+        deriving_via: Vec<DerivingViaClause>,
+        is_newtype: bool,
     },
     TypeAlias {
         annotations: Vec<Annotation>,
@@ -340,6 +349,20 @@ pub struct FunEq {
 pub enum EqBody {
     Simple(Spanned<Expr>),
     Guarded(Vec<Spanned<GuardBranch>>),
+    /// Agda-style `with <expr> { ... }` abstraction (ADR 0087).
+    With {
+        scrutinee: Box<Spanned<Expr>>,
+        branches: Vec<Spanned<CaseBranch>>,
+    },
+}
+
+/// QTT binder/arrow multiplicity (`0` erased, `1` linear, `ω` unrestricted; ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Multiplicity {
+    Zero,
+    One,
+    #[default]
+    Many,
 }
 
 /// A single guarded branch `| cond = expr`.
@@ -377,11 +400,13 @@ pub enum TypeExpr {
     App(Box<Spanned<TypeExpr>>, Box<Spanned<TypeExpr>>),
     Tuple(Vec<Spanned<TypeExpr>>),
     Fun {
+        multiplicity: Multiplicity,
         param: Box<Spanned<TypeExpr>>,
         effect: Option<EffectRowExpr>,
         ret: Box<Spanned<TypeExpr>>,
     },
     DepFun {
+        multiplicity: Multiplicity,
         param_name: String,
         param: Box<Spanned<TypeExpr>>,
         effect: Option<EffectRowExpr>,
@@ -417,6 +442,11 @@ pub enum TypeExpr {
     /// A row as the argument of a type application, `(<E1, E2 | e>)` or `(<>)` (Emet ADR
     /// 0077).
     RowArg(EffectRowExpr),
+    /// Anonymous structural record type `{ x :: Int, y :: String }` or `{ x :: Int | r }` (ADR 0086).
+    Record {
+        fields: Vec<(String, Spanned<TypeExpr>)>,
+        tail: Option<Spanned<String>>,
+    },
 }
 
 /// Literal argument of an effect row element other than an integer (ADR 0064).
@@ -506,6 +536,13 @@ pub enum Pattern {
         name: String,
         fields: Vec<(String, Spanned<Pattern>)>,
     },
+    /// GHC-style or-pattern `p1 | p2` (ADR 0087).
+    Or(Vec<Spanned<Pattern>>),
+    /// Anonymous structural record pattern `{ x, y | rest }` or `{ x = p, y }` (ADR 0086).
+    AnonRecord {
+        fields: Vec<(String, Spanned<Pattern>)>,
+        rest: Option<String>,
+    },
 }
 
 /// Binary operators in Emet.
@@ -587,6 +624,15 @@ pub enum Expr {
         name: String,
         fields: Vec<(String, Spanned<Expr>)>,
     },
+    /// Anonymous structural record literal `{ x = 1, y = "ok" }` or `{ }` (ADR 0086).
+    AnonRecord {
+        fields: Vec<(String, Spanned<Expr>)>,
+    },
+    /// Structural record extension/update `{ r | z = True, x := 10 }` (ADR 0086).
+    RecordUpdate {
+        base: Box<Spanned<Expr>>,
+        ops: Vec<RecordUpdateOp>,
+    },
     FieldAccess {
         target: Box<Spanned<Expr>>,
         field: String,
@@ -628,6 +674,14 @@ pub enum Expr {
         params: Vec<Spanned<Pattern>>,
         body: Box<Spanned<Expr>>,
     },
+}
+
+/// A single field operation inside `{ base | ... }` (ADR 0086).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordUpdateOp {
+    pub field: String,
+    pub is_update: bool,
+    pub value: Spanned<Expr>,
 }
 
 /// Branch inside `case expr of { ... }`.
@@ -719,6 +773,7 @@ pub(crate) fn parse_module_recover(
 pub(crate) const CORE_KEYWORDS: &[&str] = &[
     "pub",
     "data",
+    "newtype",
     "type",
     "import",
     "where",
@@ -792,6 +847,7 @@ pub(crate) enum LayoutTokRole {
     At,
     LowerIdent,
     UnitLit,
+    Deriving,
     Other,
 }
 
@@ -801,6 +857,7 @@ impl LayoutTokRole {
             return match w {
                 "class" | "instance" | "effect" => Self::ClassOrInstanceOrEffect,
                 "where" => Self::Where,
+                "deriving" => Self::Deriving,
                 "of" => Self::Of,
                 "with" => Self::With,
                 "()" => Self::UnitLit,
@@ -860,6 +917,7 @@ impl LayoutTokRole {
                 | Self::Lt
                 | Self::Gt
                 | Self::Where
+                | Self::Deriving
                 | Self::Arrow
                 | Self::FatArrow
         )

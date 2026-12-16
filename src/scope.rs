@@ -1516,6 +1516,24 @@ impl ScopeResolver {
     fn resolve_eq_body(&mut self, body: &EqBody) {
         match body {
             EqBody::Simple(e) => self.resolve_expr(&e.node, e.span),
+            EqBody::With {
+                scrutinee,
+                branches,
+            } => {
+                self.resolve_expr(&scrutinee.node, scrutinee.span);
+                for br in branches {
+                    let mut scope = BTreeMap::new();
+                    self.bind_pattern(
+                        &br.node.pat.node,
+                        br.node.pat.span,
+                        BinderKind::CasePattern,
+                        &mut scope,
+                    );
+                    self.value_scopes.push(scope);
+                    self.resolve_eq_body(&br.node.body);
+                    self.value_scopes.pop();
+                }
+            }
             EqBody::Guarded(branches) => {
                 for br in branches {
                     if let GuardCond::Expr(cond) = &br.node.cond.node {
@@ -1548,6 +1566,17 @@ impl ScopeResolver {
                 for (fname, fexpr) in fields {
                     self.resolve_named_ref(Namespace::Field, fname, fexpr.span);
                     self.resolve_expr(&fexpr.node, fexpr.span);
+                }
+            }
+            Expr::AnonRecord { fields } => {
+                for (_, fexpr) in fields {
+                    self.resolve_expr(&fexpr.node, fexpr.span);
+                }
+            }
+            Expr::RecordUpdate { base, ops } => {
+                self.resolve_expr(&base.node, base.span);
+                for op in ops {
+                    self.resolve_expr(&op.value.node, op.value.span);
                 }
             }
             Expr::FieldAccess { target, field } => {
@@ -1744,7 +1773,9 @@ impl ScopeResolver {
                     self.resolve_type_expr(&t.node, t.span, TypeContext::Type);
                 }
             }
-            TypeExpr::Fun { param, effect, ret } => {
+            TypeExpr::Fun {
+                param, effect, ret, ..
+            } => {
                 self.resolve_type_expr(&param.node, param.span, TypeContext::Type);
                 if let Some(row) = effect {
                     self.resolve_effect_row(row);
@@ -1756,6 +1787,7 @@ impl ScopeResolver {
                 param,
                 effect,
                 ret,
+                ..
             } => {
                 self.resolve_type_expr(&param.node, param.span, TypeContext::Type);
                 let mut scope = BTreeMap::new();
@@ -1779,6 +1811,14 @@ impl ScopeResolver {
             }
             // A row argument (Emet ADR 0077).
             TypeExpr::RowArg(row) => self.resolve_effect_row(row),
+            TypeExpr::Record { fields, tail } => {
+                for (_, fty) in fields {
+                    self.resolve_type_expr(&fty.node, fty.span, TypeContext::Type);
+                }
+                if let Some(t) = tail {
+                    self.resolve_type_var(&t.node, t.span);
+                }
+            }
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
                     self.resolve_constraint(&c.node, c.span);
@@ -1842,7 +1882,7 @@ impl ScopeResolver {
                 scope.insert(name.clone(), id);
             }
             Pattern::Lazy(inner) => self.bind_pattern(&inner.node, inner.span, kind, scope),
-            Pattern::Tuple(xs) | Pattern::List(xs) => {
+            Pattern::Tuple(xs) | Pattern::List(xs) | Pattern::Or(xs) => {
                 for x in xs {
                     self.bind_pattern(&x.node, x.span, kind, scope);
                 }
@@ -1862,6 +1902,15 @@ impl ScopeResolver {
                 for (fname, fpat) in fields {
                     self.resolve_named_ref(Namespace::Field, fname, fpat.span);
                     self.bind_pattern(&fpat.node, fpat.span, kind, scope);
+                }
+            }
+            Pattern::AnonRecord { fields, rest } => {
+                for (_, fpat) in fields {
+                    self.bind_pattern(&fpat.node, fpat.span, kind, scope);
+                }
+                if let Some(r) = rest {
+                    let id = self.alloc_binder(r.clone(), kind, Namespace::Value, span);
+                    scope.insert(r.clone(), id);
                 }
             }
             Pattern::Wildcard
@@ -2384,7 +2433,9 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
                 collect_type_expr_vars(&x.node, out);
             }
         }
-        TypeExpr::Fun { param, effect, ret }
+        TypeExpr::Fun {
+            param, effect, ret, ..
+        }
         | TypeExpr::DepFun {
             param, effect, ret, ..
         } => {
@@ -2405,6 +2456,14 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
         TypeExpr::RowArg(row) => {
             for e in &row.effects {
                 collect_type_expr_vars(&e.node, out);
+            }
+        }
+        TypeExpr::Record { fields, tail } => {
+            for (_, t) in fields {
+                collect_type_expr_vars(&t.node, out);
+            }
+            if let Some(t) = tail {
+                out.insert(t.node.clone());
             }
         }
         TypeExpr::Constrained { constraints, ty } => {

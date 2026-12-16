@@ -1332,6 +1332,8 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
             params,
             ctors,
             deriving,
+            deriving_via,
+            is_newtype,
         } => Decl::Data {
             annotations: annotations.clone(),
             vis: vis.clone(),
@@ -1342,6 +1344,8 @@ fn canonicalize_decl(decl: &Decl) -> Decl {
                 .map(|c| Spanned::new(canonicalize_data_ctor(&c.node), c.span))
                 .collect(),
             deriving: deriving.clone(),
+            deriving_via: deriving_via.clone(),
+            is_newtype: *is_newtype,
         },
         Decl::TypeAlias {
             annotations,
@@ -1512,17 +1516,25 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
             Box::new(canonicalize_spanned_type(b)),
         ),
         TypeExpr::Tuple(xs) => TypeExpr::Tuple(xs.iter().map(canonicalize_spanned_type).collect()),
-        TypeExpr::Fun { param, effect, ret } => TypeExpr::Fun {
+        TypeExpr::Fun {
+            multiplicity,
+            param,
+            effect,
+            ret,
+        } => TypeExpr::Fun {
+            multiplicity: *multiplicity,
             param: Box::new(canonicalize_spanned_type(param)),
             effect: effect.as_ref().map(canonicalize_effect_row),
             ret: Box::new(canonicalize_spanned_type(ret)),
         },
         TypeExpr::DepFun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => TypeExpr::DepFun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(canonicalize_spanned_type(param)),
             effect: effect.as_ref().map(canonicalize_effect_row),
@@ -1544,6 +1556,17 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
             ty: Box::new(canonicalize_spanned_type(ty)),
         },
         TypeExpr::RowArg(row) => TypeExpr::RowArg(canonicalize_effect_row(row)),
+        TypeExpr::Record { fields, tail } => {
+            let mut sorted: Vec<(String, Spanned<TypeExpr>)> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_spanned_type(v)))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            TypeExpr::Record {
+                fields: sorted,
+                tail: tail.clone(),
+            }
+        }
         TypeExpr::Refined { var, base, pred } => TypeExpr::Refined {
             var: var.clone(),
             base: Box::new(canonicalize_spanned_type(base)),
@@ -1632,6 +1655,15 @@ fn type_expr_sort_key(t: &TypeExpr) -> String {
             type_expr_sort_key(&lhs.node),
             type_expr_sort_key(&rhs.node)
         ),
+        TypeExpr::Record { fields, tail } => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}::{}", type_expr_sort_key(&v.node)))
+                .chain(tail.iter().map(|t| format!("|{}", t.node)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
     }
 }
 
@@ -1672,6 +1704,24 @@ fn canonicalize_where_item(item: &WhereItem) -> WhereItem {
 fn canonicalize_eq_body(body: &EqBody) -> EqBody {
     match body {
         EqBody::Simple(e) => EqBody::Simple(canonicalize_spanned_expr(e)),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => EqBody::With {
+            scrutinee: Box::new(canonicalize_spanned_expr(scrutinee)),
+            branches: branches
+                .iter()
+                .map(|b| {
+                    Spanned::new(
+                        CaseBranch {
+                            pat: b.node.pat.clone(),
+                            body: canonicalize_eq_body(&b.node.body),
+                        },
+                        b.span,
+                    )
+                })
+                .collect(),
+        },
         EqBody::Guarded(branches) => EqBody::Guarded(
             branches
                 .iter()
