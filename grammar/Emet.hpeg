@@ -335,7 +335,9 @@ BlockSep <- Sp SepNl / Sp Semi
 
 TypeSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
 
-FunEq <- (Sp KwLazy)? Sp Lower Params (EqBody / Err) WhereClause*
+FunEq <- (Sp KwLazy)? Sp Lower Params (WithBody / EqBody / Err) WhereClause*
+
+WithBody <- (SpN KwWith) Expr Sp LBrace CaseBody Sp RBrace
 
 Params <- (!SymId PatAtom)*
 
@@ -360,9 +362,9 @@ BadKw <- Sp &DisallowedKw (Never ^e01004_kw) DisallowedKw DeclEnd
 
 # --- types
 
-Type <- ForallType / EffType / DepFun / FunType / TypeHole
+Type <- ForallType / EffType / QttDepFun / DepFun / FunType / TypeHole
 
-Type_N <- ForallType_N / EffType_N / DepFun_N / FunType_N / TypeHole
+Type_N <- ForallType_N / EffType_N / QttDepFun_N / DepFun_N / FunType_N / TypeHole
 
 # `forall a (b :: k). T` (Emet ADR 0076). The body extends as far right as possible.
 ForallType <- Sp KwForall ForallBinder+ Sp Dot SpN Type
@@ -381,15 +383,23 @@ EffType <- EffectRow Type
 
 EffType_N <- EffectRow Type_N
 
-DepFun <- Sp LParen SpN Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type
+MultLit <- '0' / '1' / 'ω' / ('w' !IdentCont)
 
-DepFun_N <- SpN LParen SpN Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type_N
+QttDepFun <- Sp LBrace SpN MultLit SpN Lower !TightColonColon SpN ColonColon Type_N SpN RBrace (SpN Arrow SpN) EffectRow? Type
+
+QttDepFun_N <- SpN LBrace SpN MultLit SpN Lower !TightColonColon SpN ColonColon Type_N SpN RBrace (SpN Arrow SpN) EffectRow? Type_N
+
+DepFun <- Sp LParen SpN (MultLit SpN)? Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type
+
+DepFun_N <- SpN LParen SpN (MultLit SpN)? Lower !TightColonColon SpN ColonColon Type_N SpN RParen (SpN Arrow SpN) EffectRow? Type_N
 
 TightColonColon <- '::' ![ \t\n] !'--' !'{-#'
 
-FunType <- TBin ((SpN Arrow SpN) EffectRow? Type / (SpN FatArrow SpN) Type)?
+MultArrow <- (SpN Percent SpN MultLit SpN Arrow SpN) / (SpN Arrow SpN)
 
-FunType_N <- TBin_N ((SpN Arrow SpN) EffectRow? Type_N / (SpN FatArrow SpN) Type_N)?
+FunType <- TBin (MultArrow EffectRow? Type / (SpN FatArrow SpN) Type)?
+
+FunType_N <- TBin_N (MultArrow EffectRow? Type_N / (SpN FatArrow SpN) Type_N)?
 
 TBin <- TMul (((SpN Plus SpN) / (Sp Minus SpN)) TMul)*
 
@@ -530,9 +540,13 @@ PList <- Sp LBracket (Pat_N (SpN Comma Pat_N)*)? SpN RBracket
 
 PList_N <- SpN LBracket (Pat_N (SpN Comma Pat_N)*)? SpN RBracket
 
-PParen <- Sp LParen Pat_N (SpN Comma Pat_N)* SpN RParen
+PParen <- Sp LParen OrPat_N (SpN Comma OrPat_N)* SpN RParen
 
-PParen_N <- SpN LParen Pat_N (SpN Comma Pat_N)* SpN RParen
+PParen_N <- SpN LParen OrPat_N (SpN Comma OrPat_N)* SpN RParen
+
+OrPat <- Pat ((SpN Pipe) Pat_N &((SpN Pipe) / WithBody / CaseArrow / CaseGuard))*
+
+OrPat_N <- Pat_N ((SpN Pipe) Pat_N)*
 
 RecordPat <- Sp LBrace SpN RBrace
             / Sp LBrace RecordPatField (SpN Comma RecordPatField)* SpN RBrace
@@ -687,7 +701,7 @@ Case_N <- SpN KwCase Expr_N SpN KwOf SpN LBrace CaseBody Sp RBrace
 
 CaseBody <- BlockSep* (CaseBranch BlockSep*)*
 
-CaseBranch <- Pat (CaseArrow / CaseGuard+) WhereClause?
+CaseBranch <- OrPat (WithBody / CaseArrow / CaseGuard+) WhereClause?
 
 CaseArrow <- (SpN Arrow SpN) Expr
 

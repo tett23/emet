@@ -3790,6 +3790,32 @@ fn find_record_field_in_eq(
         EqBody::Simple(e) => {
             find_record_field_in_expr(&e.node, e.span, src, tok_span, ident, out_ctor)
         }
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            find_record_field_in_expr(
+                &scrutinee.node,
+                scrutinee.span,
+                src,
+                tok_span,
+                ident,
+                out_ctor,
+            );
+            for b in branches {
+                find_record_field_in_pat(
+                    &b.node.pat.node,
+                    b.node.pat.span,
+                    src,
+                    tok_span,
+                    ident,
+                    out_ctor,
+                );
+                if let EqBody::Simple(e) = &b.node.body {
+                    find_record_field_in_expr(&e.node, e.span, src, tok_span, ident, out_ctor);
+                }
+            }
+        }
         EqBody::Guarded(brs) => {
             for b in brs {
                 if let GuardCond::Expr(c) = &b.node.cond.node {
@@ -3927,6 +3953,34 @@ fn find_record_field_in_expr(
                 match &b.node.body {
                     EqBody::Simple(e) => {
                         find_record_field_in_expr(&e.node, e.span, src, tok_span, ident, out_ctor);
+                    }
+                    EqBody::With {
+                        scrutinee,
+                        branches,
+                    } => {
+                        find_record_field_in_expr(
+                            &scrutinee.node,
+                            scrutinee.span,
+                            src,
+                            tok_span,
+                            ident,
+                            out_ctor,
+                        );
+                        for wb in branches {
+                            find_record_field_in_pat(
+                                &wb.node.pat.node,
+                                wb.node.pat.span,
+                                src,
+                                tok_span,
+                                ident,
+                                out_ctor,
+                            );
+                            if let EqBody::Simple(e) = &wb.node.body {
+                                find_record_field_in_expr(
+                                    &e.node, e.span, src, tok_span, ident, out_ctor,
+                                );
+                            }
+                        }
                     }
                     EqBody::Guarded(gs) => {
                         for g in gs {
@@ -4416,6 +4470,30 @@ fn collect_record_field_label_spans_in_eq(
         EqBody::Simple(e) => {
             collect_record_field_label_spans_in_expr(&e.node, e.span, src, fname, out);
         }
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            collect_record_field_label_spans_in_expr(
+                &scrutinee.node,
+                scrutinee.span,
+                src,
+                fname,
+                out,
+            );
+            for b in branches {
+                collect_record_field_label_spans_in_pat(
+                    &b.node.pat.node,
+                    b.node.pat.span,
+                    src,
+                    fname,
+                    out,
+                );
+                if let EqBody::Simple(e) = &b.node.body {
+                    collect_record_field_label_spans_in_expr(&e.node, e.span, src, fname, out);
+                }
+            }
+        }
         EqBody::Guarded(brs) => {
             for b in brs {
                 if let GuardCond::Expr(c) = &b.node.cond.node {
@@ -4544,6 +4622,32 @@ fn collect_record_field_label_spans_in_expr(
                 match &b.node.body {
                     EqBody::Simple(e) => {
                         collect_record_field_label_spans_in_expr(&e.node, e.span, src, fname, out);
+                    }
+                    EqBody::With {
+                        scrutinee,
+                        branches,
+                    } => {
+                        collect_record_field_label_spans_in_expr(
+                            &scrutinee.node,
+                            scrutinee.span,
+                            src,
+                            fname,
+                            out,
+                        );
+                        for wb in branches {
+                            collect_record_field_label_spans_in_pat(
+                                &wb.node.pat.node,
+                                wb.node.pat.span,
+                                src,
+                                fname,
+                                out,
+                            );
+                            if let EqBody::Simple(e) = &wb.node.body {
+                                collect_record_field_label_spans_in_expr(
+                                    &e.node, e.span, src, fname, out,
+                                );
+                            }
+                        }
                     }
                     EqBody::Guarded(gs) => {
                         for g in gs {
@@ -4723,7 +4827,9 @@ fn collect_type_expr_con_names(ty: &TypeExpr, out: &mut Vec<String>) {
                 collect_type_expr_con_names(&x.node, out);
             }
         }
-        TypeExpr::Fun { param, effect, ret }
+        TypeExpr::Fun {
+            param, effect, ret, ..
+        }
         | TypeExpr::DepFun {
             param, effect, ret, ..
         } => {
@@ -5405,6 +5511,17 @@ fn has_case_or_handle_pattern_collision(eq: &FunEq, target: ByteRange, prefixed:
     let mut found = false;
     match &eq.body {
         EqBody::Simple(e) => check_pat_collision_in_expr(&e.node, target, prefixed, &mut found),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            check_pat_collision_in_expr(&scrutinee.node, target, prefixed, &mut found);
+            for b in branches {
+                if let EqBody::Simple(e) = &b.node.body {
+                    check_pat_collision_in_expr(&e.node, target, prefixed, &mut found);
+                }
+            }
+        }
         EqBody::Guarded(brs) => {
             for b in brs {
                 check_pat_collision_in_expr(&b.node.body.node, target, prefixed, &mut found);
@@ -5445,6 +5562,17 @@ fn check_pat_collision_in_expr(expr: &Expr, target: ByteRange, prefixed: &str, f
                 match &b.node.body {
                     EqBody::Simple(e) => {
                         check_pat_collision_in_expr(&e.node, target, prefixed, found)
+                    }
+                    EqBody::With {
+                        scrutinee,
+                        branches,
+                    } => {
+                        check_pat_collision_in_expr(&scrutinee.node, target, prefixed, found);
+                        for wb in branches {
+                            if let EqBody::Simple(e) = &wb.node.body {
+                                check_pat_collision_in_expr(&e.node, target, prefixed, found);
+                            }
+                        }
                     }
                     EqBody::Guarded(gs) => {
                         for g in gs {
@@ -6062,7 +6190,9 @@ fn render_type_expr(ty: &TypeExpr) -> String {
             let parts: Vec<String> = ts.iter().map(|t| render_type_expr(&t.node)).collect();
             format!("({})", parts.join(", "))
         }
-        TypeExpr::Fun { param, effect, ret } => {
+        TypeExpr::Fun {
+            param, effect, ret, ..
+        } => {
             let eff = effect.as_ref().map_or_else(String::new, |r| {
                 if r.is_empty() {
                     String::new()

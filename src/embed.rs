@@ -1103,7 +1103,9 @@ fn extract_export_parts_from_type_expr(
                 collect_eff_row_expr_parts(effect, &mut effects, &mut open_row);
                 ty = &inner.node;
             }
-            TypeExpr::Fun { param, effect, ret }
+            TypeExpr::Fun {
+                param, effect, ret, ..
+            }
             | TypeExpr::DepFun {
                 param, effect, ret, ..
             } => {
@@ -1268,7 +1270,9 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
                 .map(|e| type_expr_to_type_struct(&e.node))
                 .collect(),
         },
-        TypeExpr::Fun { param, effect, ret }
+        TypeExpr::Fun {
+            param, effect, ret, ..
+        }
         | TypeExpr::DepFun {
             param, effect, ret, ..
         } => {

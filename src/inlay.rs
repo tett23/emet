@@ -128,7 +128,10 @@ fn pattern_binders(pat: &Spanned<Pattern>, out: &mut Vec<Binder>) {
     match &pat.node {
         Pattern::Var(_) => out.push((pat.span.end, pat.span)),
         Pattern::Lazy(inner) => pattern_binders(inner, out),
-        Pattern::Tuple(ps) | Pattern::List(ps) | Pattern::Con { args: ps, .. } => {
+        Pattern::Tuple(ps)
+        | Pattern::List(ps)
+        | Pattern::Con { args: ps, .. }
+        | Pattern::Or(ps) => {
             ps.iter().for_each(|p| pattern_binders(p, out));
         }
         Pattern::Cons(h, t) => {
@@ -152,6 +155,16 @@ fn pattern_binders(pat: &Spanned<Pattern>, out: &mut Vec<Binder>) {
 fn body_binders(body: &EqBody, out: &mut Vec<Binder>) {
     match body {
         EqBody::Simple(e) => expr_binders(e, out),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            expr_binders(scrutinee, out);
+            branches.iter().for_each(|b| {
+                pattern_binders(&b.node.pat, out);
+                body_binders(&b.node.body, out);
+            });
+        }
         EqBody::Guarded(branches) => branches.iter().for_each(|b| {
             if let GuardCond::Expr(c) = &b.node.cond.node {
                 expr_binders(c, out);

@@ -340,6 +340,20 @@ pub struct FunEq {
 pub enum EqBody {
     Simple(Spanned<Expr>),
     Guarded(Vec<Spanned<GuardBranch>>),
+    /// Agda-style `with <expr> { ... }` abstraction (ADR 0087).
+    With {
+        scrutinee: Box<Spanned<Expr>>,
+        branches: Vec<Spanned<CaseBranch>>,
+    },
+}
+
+/// QTT binder/arrow multiplicity (`0` erased, `1` linear, `ω` unrestricted; ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Multiplicity {
+    Zero,
+    One,
+    #[default]
+    Many,
 }
 
 /// A single guarded branch `| cond = expr`.
@@ -377,11 +391,13 @@ pub enum TypeExpr {
     App(Box<Spanned<TypeExpr>>, Box<Spanned<TypeExpr>>),
     Tuple(Vec<Spanned<TypeExpr>>),
     Fun {
+        multiplicity: Multiplicity,
         param: Box<Spanned<TypeExpr>>,
         effect: Option<EffectRowExpr>,
         ret: Box<Spanned<TypeExpr>>,
     },
     DepFun {
+        multiplicity: Multiplicity,
         param_name: String,
         param: Box<Spanned<TypeExpr>>,
         effect: Option<EffectRowExpr>,
@@ -506,6 +522,8 @@ pub enum Pattern {
         name: String,
         fields: Vec<(String, Spanned<Pattern>)>,
     },
+    /// GHC-style or-pattern `p1 | p2` (ADR 0087).
+    Or(Vec<Spanned<Pattern>>),
 }
 
 /// Binary operators in Emet.

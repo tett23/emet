@@ -1516,6 +1516,24 @@ impl ScopeResolver {
     fn resolve_eq_body(&mut self, body: &EqBody) {
         match body {
             EqBody::Simple(e) => self.resolve_expr(&e.node, e.span),
+            EqBody::With {
+                scrutinee,
+                branches,
+            } => {
+                self.resolve_expr(&scrutinee.node, scrutinee.span);
+                for br in branches {
+                    let mut scope = BTreeMap::new();
+                    self.bind_pattern(
+                        &br.node.pat.node,
+                        br.node.pat.span,
+                        BinderKind::CasePattern,
+                        &mut scope,
+                    );
+                    self.value_scopes.push(scope);
+                    self.resolve_eq_body(&br.node.body);
+                    self.value_scopes.pop();
+                }
+            }
             EqBody::Guarded(branches) => {
                 for br in branches {
                     if let GuardCond::Expr(cond) = &br.node.cond.node {
@@ -1744,7 +1762,9 @@ impl ScopeResolver {
                     self.resolve_type_expr(&t.node, t.span, TypeContext::Type);
                 }
             }
-            TypeExpr::Fun { param, effect, ret } => {
+            TypeExpr::Fun {
+                param, effect, ret, ..
+            } => {
                 self.resolve_type_expr(&param.node, param.span, TypeContext::Type);
                 if let Some(row) = effect {
                     self.resolve_effect_row(row);
@@ -1756,6 +1776,7 @@ impl ScopeResolver {
                 param,
                 effect,
                 ret,
+                ..
             } => {
                 self.resolve_type_expr(&param.node, param.span, TypeContext::Type);
                 let mut scope = BTreeMap::new();
@@ -1842,7 +1863,7 @@ impl ScopeResolver {
                 scope.insert(name.clone(), id);
             }
             Pattern::Lazy(inner) => self.bind_pattern(&inner.node, inner.span, kind, scope),
-            Pattern::Tuple(xs) | Pattern::List(xs) => {
+            Pattern::Tuple(xs) | Pattern::List(xs) | Pattern::Or(xs) => {
                 for x in xs {
                     self.bind_pattern(&x.node, x.span, kind, scope);
                 }
@@ -2384,7 +2405,9 @@ fn collect_type_expr_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
                 collect_type_expr_vars(&x.node, out);
             }
         }
-        TypeExpr::Fun { param, effect, ret }
+        TypeExpr::Fun {
+            param, effect, ret, ..
+        }
         | TypeExpr::DepFun {
             param, effect, ret, ..
         } => {

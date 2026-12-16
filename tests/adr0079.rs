@@ -85,7 +85,7 @@ fn body_of<'a>(module: &'a Module, name: &str) -> &'a Expr {
         .find_map(|d| match &d.node {
             Decl::FunEq(eq) if eq.name == name => match &eq.body {
                 EqBody::Simple(e) => Some(&e.node),
-                EqBody::Guarded(_) => None,
+                EqBody::Guarded(_) | EqBody::With { .. } => None,
             },
             _ => None,
         })

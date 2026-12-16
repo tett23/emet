@@ -243,6 +243,7 @@ pub enum PatHead {
 pub enum NormPat {
     Wildcard,
     Ctor { head: PatHead, args: Vec<NormPat> },
+    Or(Vec<NormPat>),
 }
 
 impl NormPat {
@@ -339,12 +340,22 @@ impl NormPat {
                     args,
                 }
             }
+            Pattern::Or(pats) => {
+                if pats.len() == 1 {
+                    Self::from_ast(&pats[0].node, env)
+                } else {
+                    Self::Or(pats.iter().map(|p| Self::from_ast(&p.node, env)).collect())
+                }
+            }
         }
     }
 
     fn format_witness(&self) -> String {
         match self {
             Self::Wildcard => "_".to_owned(),
+            Self::Or(alts) => alts
+                .first()
+                .map_or_else(|| "_".to_owned(), Self::format_witness),
             Self::Ctor { head, args } => match head {
                 PatHead::Tuple(_) => {
                     let inner: Vec<String> = args.iter().map(Self::format_witness).collect();
@@ -371,43 +382,94 @@ impl NormPat {
     }
 }
 
+fn specialize_row(
+    first: &NormPat,
+    rest: &[NormPat],
+    head: &PatHead,
+    arity: usize,
+    out: &mut Vec<Vec<NormPat>>,
+) {
+    match first {
+        NormPat::Wildcard => {
+            let mut new_row = vec![NormPat::Wildcard; arity];
+            new_row.extend_from_slice(rest);
+            out.push(new_row);
+        }
+        NormPat::Ctor {
+            head: row_head,
+            args,
+        } if row_head == head => {
+            let mut new_row = args.clone();
+            if new_row.len() < arity {
+                new_row.resize(arity, NormPat::Wildcard);
+            }
+            new_row.extend_from_slice(rest);
+            out.push(new_row);
+        }
+        NormPat::Or(alts) => {
+            for alt in alts {
+                specialize_row(alt, rest, head, arity, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn specialize_matrix(matrix: &[Vec<NormPat>], head: &PatHead, arity: usize) -> Vec<Vec<NormPat>> {
     let mut out = Vec::new();
     for row in matrix {
         let Some(first) = row.first() else {
             continue;
         };
-        match first {
-            NormPat::Wildcard => {
-                let mut new_row = vec![NormPat::Wildcard; arity];
-                new_row.extend_from_slice(&row[1..]);
-                out.push(new_row);
+        specialize_row(first, &row[1..], head, arity, &mut out);
+    }
+    out
+}
+
+fn default_row(first: &NormPat, rest: &[NormPat], out: &mut Vec<Vec<NormPat>>) {
+    match first {
+        NormPat::Wildcard => out.push(rest.to_vec()),
+        NormPat::Or(alts) => {
+            for alt in alts {
+                default_row(alt, rest, out);
             }
-            NormPat::Ctor {
-                head: row_head,
-                args,
-            } if row_head == head => {
-                let mut new_row = args.clone();
-                if new_row.len() < arity {
-                    new_row.resize(arity, NormPat::Wildcard);
-                }
-                new_row.extend_from_slice(&row[1..]);
-                out.push(new_row);
-            }
-            _ => {}
+        }
+        NormPat::Ctor { .. } => {}
+    }
+}
+
+fn default_matrix(matrix: &[Vec<NormPat>]) -> Vec<Vec<NormPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        if let Some(first) = row.first() {
+            default_row(first, &row[1..], &mut out);
         }
     }
     out
 }
 
-fn default_matrix(matrix: &[Vec<NormPat>]) -> Vec<Vec<NormPat>> {
-    matrix
-        .iter()
-        .filter_map(|row| match row.first() {
-            Some(NormPat::Wildcard) => Some(row[1..].to_vec()),
-            _ => None,
-        })
-        .collect()
+fn collect_heads_from_pat(pat: &NormPat, out: &mut BTreeSet<PatHead>) {
+    match pat {
+        NormPat::Ctor { head, .. } => {
+            out.insert(head.clone());
+        }
+        NormPat::Or(alts) => {
+            for alt in alts {
+                collect_heads_from_pat(alt, out);
+            }
+        }
+        NormPat::Wildcard => {}
+    }
+}
+
+fn collect_present_heads(matrix: &[Vec<NormPat>]) -> BTreeSet<PatHead> {
+    let mut out = BTreeSet::new();
+    for row in matrix {
+        if let Some(first) = row.first() {
+            collect_heads_from_pat(first, &mut out);
+        }
+    }
+    out
 }
 
 fn infer_column_domain(
@@ -489,16 +551,15 @@ fn is_useful_with_gadt(
             spec_tys.extend_from_slice(rest_tys);
             is_useful_with_gadt(&spec_m, &spec_v, &spec_tys, assumptions, env)
         }
+        NormPat::Or(alts) => alts.iter().any(|alt| {
+            let mut v = vec![alt.clone()];
+            v.extend_from_slice(rest_q);
+            is_useful_with_gadt(matrix, &v, col_types, assumptions, env)
+        }),
         NormPat::Wildcard => {
             let known_ty = col_types.first().and_then(Option::as_ref);
             let domain = infer_column_domain(matrix, known_ty, assumptions, env);
-            let present_heads: BTreeSet<PatHead> = matrix
-                .iter()
-                .filter_map(|row| match row.first() {
-                    Some(NormPat::Ctor { head, .. }) => Some(head.clone()),
-                    _ => None,
-                })
-                .collect();
+            let present_heads = collect_present_heads(matrix);
 
             if let TypeDomain::Finite(all_ctors) = &domain {
                 let all_covered = !all_ctors.is_empty()
@@ -562,13 +623,7 @@ fn find_missing_witness_with_gadt(
         &[]
     };
 
-    let present_heads: BTreeSet<PatHead> = matrix
-        .iter()
-        .filter_map(|row| match row.first() {
-            Some(NormPat::Ctor { head, .. }) => Some(head.clone()),
-            _ => None,
-        })
-        .collect();
+    let present_heads = collect_present_heads(matrix);
 
     if let TypeDomain::Finite(all_ctors) = &domain {
         if all_ctors.is_empty() {
@@ -761,14 +816,33 @@ fn check_fun_equations_with_context(
             .iter()
             .map(|p| NormPat::from_ast(&p.node, env))
             .collect();
-        if !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
+        let mut is_valid_absurd = false;
+        for (idx, p) in eq.params.iter().enumerate() {
+            if matches!(p.node, Pattern::Unit)
+                && let Some(Some(ty)) = col_types.get(idx)
+                && !is_unit_type_expr(ty)
+            {
+                let mut probe = row.clone();
+                probe[idx] = NormPat::Wildcard;
+                if is_useful_with_gadt(&covered, &probe, &col_types, assumptions, env) {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02108"),
+                        span_for(file, source, p.span),
+                        "absurd pattern `()` used on an inhabited branch",
+                    ));
+                } else {
+                    is_valid_absurd = true;
+                }
+            }
+        }
+        if !is_valid_absurd && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, *span),
                 format!("unreachable pattern branch in `{}`", eq.name),
             ));
         }
-        if is_unconditional[i] {
+        if is_unconditional[i] && !is_valid_absurd {
             covered.push(row);
         } else if row.iter().all(|p| matches!(p, NormPat::Wildcard)) {
             skipped_all_wildcard_guard = true;
@@ -802,7 +876,7 @@ fn check_body_guards(
     bag: &mut DiagnosticBag,
 ) -> bool {
     match body {
-        EqBody::Simple(_) => true,
+        EqBody::Simple(_) | EqBody::With { .. } => true,
         EqBody::Guarded(branches) => {
             let mut saw_otherwise = false;
             for b in branches {
@@ -834,6 +908,31 @@ fn check_expr_cases(
     match body {
         EqBody::Simple(e) => {
             check_cases_in_expr(file, source, &e.node, e.span, env, ctx, assumptions, bag);
+        }
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            check_cases_in_expr(
+                file,
+                source,
+                &scrutinee.node,
+                scrutinee.span,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
+            check_case_branches(
+                file,
+                source,
+                scrutinee.span,
+                branches,
+                env,
+                ctx,
+                assumptions,
+                bag,
+            );
         }
         EqBody::Guarded(branches) => {
             for b in branches {
@@ -1103,6 +1202,15 @@ fn check_lambda_params(
     }
 }
 
+fn is_unit_type_expr(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Unit => true,
+        TypeExpr::Con(name) => name == "Unit",
+        TypeExpr::Refined { base, .. } => is_unit_type_expr(&base.node),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_case_branches(
     file: &str,
@@ -1133,6 +1241,21 @@ fn check_case_branches(
             ));
         }
         let row = vec![NormPat::from_ast(&b.node.pat.node, env)];
+        let is_absurd = matches!(b.node.pat.node, Pattern::Unit)
+            && col_types
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|ty| !is_unit_type_expr(ty));
+        if is_absurd {
+            if is_useful_with_gadt(&covered, &[NormPat::Wildcard], &col_types, assumptions, env) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02108"),
+                    span_for(file, source, b.node.pat.span),
+                    "absurd pattern `()` used on an inhabited branch",
+                ));
+            }
+            continue;
+        }
         if !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),

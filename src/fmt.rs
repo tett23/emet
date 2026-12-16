@@ -1512,17 +1512,25 @@ fn canonicalize_type(t: &TypeExpr) -> TypeExpr {
             Box::new(canonicalize_spanned_type(b)),
         ),
         TypeExpr::Tuple(xs) => TypeExpr::Tuple(xs.iter().map(canonicalize_spanned_type).collect()),
-        TypeExpr::Fun { param, effect, ret } => TypeExpr::Fun {
+        TypeExpr::Fun {
+            multiplicity,
+            param,
+            effect,
+            ret,
+        } => TypeExpr::Fun {
+            multiplicity: *multiplicity,
             param: Box::new(canonicalize_spanned_type(param)),
             effect: effect.as_ref().map(canonicalize_effect_row),
             ret: Box::new(canonicalize_spanned_type(ret)),
         },
         TypeExpr::DepFun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => TypeExpr::DepFun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(canonicalize_spanned_type(param)),
             effect: effect.as_ref().map(canonicalize_effect_row),
@@ -1672,6 +1680,24 @@ fn canonicalize_where_item(item: &WhereItem) -> WhereItem {
 fn canonicalize_eq_body(body: &EqBody) -> EqBody {
     match body {
         EqBody::Simple(e) => EqBody::Simple(canonicalize_spanned_expr(e)),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => EqBody::With {
+            scrutinee: Box::new(canonicalize_spanned_expr(scrutinee)),
+            branches: branches
+                .iter()
+                .map(|b| {
+                    Spanned::new(
+                        CaseBranch {
+                            pat: b.node.pat.clone(),
+                            body: canonicalize_eq_body(&b.node.body),
+                        },
+                        b.span,
+                    )
+                })
+                .collect(),
+        },
         EqBody::Guarded(branches) => EqBody::Guarded(
             branches
                 .iter()

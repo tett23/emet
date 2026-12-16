@@ -412,6 +412,7 @@ enum EvalPattern {
         name: Rc<str>,
         fields: Box<[(Rc<str>, EvalPattern)]>,
     },
+    Or(Box<[EvalPattern]>),
 }
 
 #[derive(Debug, Clone)]
@@ -2342,12 +2343,32 @@ fn lower_pattern(
                 fields: lowered.into_boxed_slice(),
             }
         }
+        Pattern::Or(ps) => {
+            let lowered: Vec<EvalPattern> = ps
+                .iter()
+                .map(|p| lower_pattern(&p.node, locals, binding_count))
+                .collect();
+            EvalPattern::Or(lowered.into_boxed_slice())
+        }
     }
 }
 
 fn lower_eq_body(body: &EqBody, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalEqBody {
     match body {
         EqBody::Simple(e) => EvalEqBody::Simple(lower_expr(e, locals, ctx)),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            let fake_case = Spanned::new(
+                Expr::Case {
+                    scrutinee: scrutinee.clone(),
+                    branches: branches.clone(),
+                },
+                scrutinee.span,
+            );
+            EvalEqBody::Simple(lower_expr(&fake_case, locals, ctx))
+        }
         EqBody::Guarded(guards) => {
             let lowered: Vec<EvalGuardBranch> = guards
                 .iter()
@@ -14655,6 +14676,17 @@ fn try_match_pattern_into(
                         }
                     }
                     MatchIntoStep::Matched
+                }
+                (EvalPattern::Or(pats), val) => {
+                    let saved_len = out.len();
+                    for p in pats.iter() {
+                        match try_match_pattern_into(p, val, out) {
+                            MatchIntoStep::Matched => return MatchIntoStep::Matched,
+                            MatchIntoStep::Mismatch => out.truncate(saved_len),
+                            other => return other,
+                        }
+                    }
+                    MatchIntoStep::Mismatch
                 }
                 _ => MatchIntoStep::Mismatch,
             }
