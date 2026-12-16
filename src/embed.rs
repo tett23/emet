@@ -1224,10 +1224,12 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: n.to_string(),
             args: Vec::new(),
         },
-        Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } | Ty::Row(_) => TypeStruct::Con {
-            name: ty.to_string(),
-            args: Vec::new(),
-        },
+        Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } | Ty::Row(_) | Ty::RecordRow(_) => {
+            TypeStruct::Con {
+                name: ty.to_string(),
+                args: Vec::new(),
+            }
+        }
         // The quantifier of a `forall` type is erased, as the type checker erases it
         // (Emet ADR 0076).
         Ty::Forall { body, .. } => ty_to_type_struct(body),
@@ -1337,7 +1339,7 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
             name: l.to_string(),
             args: Vec::new(),
         },
-        TypeExpr::Arith { .. } | TypeExpr::RowArg(_) => TypeStruct::Con {
+        TypeExpr::Arith { .. } | TypeExpr::RowArg(_) | TypeExpr::Record { .. } => TypeStruct::Con {
             name: format_type_expr_fallback(ty),
             args: Vec::new(),
         },

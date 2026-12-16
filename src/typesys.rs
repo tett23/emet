@@ -858,6 +858,39 @@ pub enum RowTail {
     },
 }
 
+/// Row-polymorphic record row (`{ x :: Int, y :: String | r }`, ADR 0086).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordRow {
+    pub fields: BTreeMap<String, Ty>,
+    pub tail: RowTail,
+}
+
+impl fmt::Display for RecordRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("{")?;
+        for (i, (k, v)) in self.fields.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, " {k} :: {v}")?;
+        }
+        match &self.tail {
+            RowTail::Closed => {
+                if !self.fields.is_empty() {
+                    f.write_str(" ")?;
+                }
+            }
+            RowTail::Var(v) | RowTail::Skolem { name: v, .. } => {
+                write!(f, " | {v} ")?;
+            }
+            RowTail::Meta { id, .. } => {
+                write!(f, " | ?r{id} ")?;
+            }
+        }
+        f.write_str("}")
+    }
+}
+
 /// Koka-style algebraic effect row (`<>`, `<E1, E2>`, `<|e>`, `<E1 | e>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EffRow {
@@ -994,6 +1027,8 @@ pub enum Ty {
     /// order of their label names, the elements of the same label in the order they were
     /// written.
     Row(EffRow),
+    /// A record row argument `{ x :: Int | r }` (ADR 0086).
+    RecordRow(RecordRow),
 }
 
 /// Where a skolem of the type checker comes from (Emet ADR 0076). Only the skolems of
@@ -1254,6 +1289,7 @@ impl fmt::Display for Ty {
                 write!(f, "(\\{}. {body})", names.join(" "))
             }
             Self::Row(row) => write!(f, "({row})"),
+            Self::RecordRow(row) => write!(f, "{row}"),
         }
     }
 }
@@ -1480,6 +1516,9 @@ fn ty_has_skolem(ty: &Ty) -> bool {
         Ty::Row(row) => {
             matches!(row.tail, RowTail::Skolem { .. }) || row.effects.iter().any(ty_has_skolem)
         }
+        Ty::RecordRow(row) => {
+            matches!(row.tail, RowTail::Skolem { .. }) || row.fields.values().any(ty_has_skolem)
+        }
         _ => false,
     }
 }
@@ -1642,6 +1681,7 @@ struct BaseTypeEnv {
     effects: BTreeMap<String, EffectInfo>,
     builtin_sigs: BTreeMap<String, Scheme>,
     typeclassopedia_data: BTreeMap<&'static str, typeclassopedia::ImportedData>,
+    newtypes: BTreeMap<String, (Vec<String>, Ty)>,
 }
 
 /// Per-module type environment backed by `&'static BaseTypeEnv` and module-local overlays.
@@ -1666,6 +1706,8 @@ struct TypeEnv {
     qualified_private: BTreeMap<String, BTreeSet<String>>,
     default_types: Vec<Ty>,
     imported_typeclassopedia_data: BTreeSet<&'static str>,
+    newtypes: BTreeMap<String, (Vec<String>, Ty)>,
+    derived_via: BTreeMap<(String, String), Ty>,
 }
 
 impl TypeEnv {
@@ -1690,6 +1732,8 @@ impl TypeEnv {
             qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
+            newtypes: BTreeMap::new(),
+            derived_via: BTreeMap::new(),
         }
     }
 
@@ -1783,6 +1827,12 @@ impl TypeEnv {
     fn contains_builtin_sig(&self, name: &str) -> bool {
         self.builtin_sigs.contains_key(name) || self.base.builtin_sigs.contains_key(name)
     }
+
+    fn get_newtype(&self, name: &str) -> Option<&(Vec<String>, Ty)> {
+        self.newtypes
+            .get(name)
+            .or_else(|| self.base.newtypes.get(name))
+    }
 }
 
 impl BaseTypeEnv {
@@ -1795,6 +1845,7 @@ impl BaseTypeEnv {
             effects: BTreeMap::new(),
             builtin_sigs: BTreeMap::new(),
             typeclassopedia_data: BTreeMap::new(),
+            newtypes: BTreeMap::new(),
         };
         for prim in [
             "Nat",
@@ -2004,6 +2055,45 @@ impl BaseTypeEnv {
             },
         );
 
+        env.types.insert(
+            "Record".to_owned(),
+            DataInfo {
+                kind: KindScheme::mono(Kind::Arrow(Box::new(Kind::Row), Box::new(Kind::Star))),
+                params: vec![("r".to_owned(), Kind::Row)],
+                nonneg_indices: BTreeSet::new(),
+            },
+        );
+        for nt in ["Sum", "Product", "Generically"] {
+            let params = vec![("a".to_owned(), Kind::Star)];
+            let mut q = BTreeSet::new();
+            q.insert("a".to_owned());
+            env.types.insert(
+                nt.to_owned(),
+                DataInfo {
+                    kind: KindScheme::mono(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
+                    params,
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+            env.ctors.insert(
+                nt.to_owned(),
+                CtorDef {
+                    type_name: nt.to_owned(),
+                    type_module: None,
+                    quantified_vars: q,
+                    field_names: None,
+                    field_types: vec![Ty::Var("a".to_owned())],
+                    ret_type: Ty::App(
+                        Box::new(Ty::Con(nt.to_owned())),
+                        Box::new(Ty::Var("a".to_owned())),
+                    ),
+                },
+            );
+            env.newtypes.insert(
+                nt.to_owned(),
+                (vec!["a".to_owned()], Ty::Var("a".to_owned())),
+            );
+        }
         for name in ["__Tuple2", "__Fun"] {
             let params = vec![("a".to_owned(), Kind::Star), ("b".to_owned(), Kind::Star)];
             env.types.insert(
@@ -3505,6 +3595,68 @@ impl BaseTypeEnv {
             }
         }
         add_inst(self, "Foldable", Vec::new(), unary_set);
+
+        // ADR 0086: Generic, Coercible, and Sum / Product / Generically instances
+        register_cls(
+            self,
+            "Generic",
+            Vec::new(),
+            vec![("a", Kind::Star)],
+            Vec::new(),
+            &[],
+        );
+        register_cls(
+            self,
+            "Coercible",
+            Vec::new(),
+            vec![("a", Kind::Star), ("b", Kind::Star)],
+            Vec::new(),
+            &[],
+        );
+        self.builtin_sigs.insert(
+            "coerce".to_owned(),
+            Scheme {
+                var_kinds: [("a".to_owned(), Kind::Star), ("b".to_owned(), Kind::Star)]
+                    .into_iter()
+                    .collect(),
+                kind_vars: Vec::new(),
+                constraints: vec![cc("Coercible", vec![var_a.clone(), var_b.clone()])],
+                ty: fun_pure(var_a.clone(), var_b.clone()),
+            },
+        );
+        let sum_a = app_con1("Sum", var_a.clone());
+        let prod_a = app_con1("Product", var_a.clone());
+        let gen_a = app_con1("Generically", var_a.clone());
+        for wrapper_ty in [&sum_a, &prod_a, &gen_a] {
+            for cls in ["Eq", "Ord", "Show"] {
+                add_inst(
+                    self,
+                    cls,
+                    vec![cc(cls, vec![var_a.clone()])],
+                    wrapper_ty.clone(),
+                );
+            }
+        }
+        for cls in ["Semigroup", "Monoid"] {
+            add_inst(
+                self,
+                cls,
+                vec![cc("Num", vec![var_a.clone()])],
+                sum_a.clone(),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc("Num", vec![var_a.clone()])],
+                prod_a.clone(),
+            );
+            add_inst(
+                self,
+                cls,
+                vec![cc("Generic", vec![var_a.clone()])],
+                gen_a.clone(),
+            );
+        }
     }
 }
 
@@ -3916,6 +4068,23 @@ impl KindChecker {
             TypeExpr::RowArg(row) => {
                 self.check_effect_row_expr(file, source, row, env, var_kinds, bag);
                 Some(Kind::Row)
+            }
+            TypeExpr::Record { fields, tail } => {
+                for (_, fty) in fields {
+                    if let Some(k) = self.infer_type_expr_kind(
+                        file, source, &fty.node, fty.span, env, var_kinds, bag,
+                    ) {
+                        let _ = self.unify(&k, &Kind::Star);
+                    }
+                }
+                if let Some(t) = tail {
+                    if let Some(k) = var_kinds.get(&t.node).cloned() {
+                        let _ = self.unify(&k, &Kind::Row);
+                    } else {
+                        var_kinds.insert(t.node.clone(), Kind::Row);
+                    }
+                }
+                Some(Kind::Star)
             }
             TypeExpr::Fun {
                 param, effect, ret, ..
@@ -4635,6 +4804,22 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
         TypeExpr::Var(v) if cx.row_vars.contains(v) => Ty::row_var(v),
         TypeExpr::Var(v) => Ty::Var(v.clone()),
         TypeExpr::RowArg(row) => Ty::row(lower_effect_row_aliases(row, cx)),
+        TypeExpr::Record { fields, tail } => {
+            let mut f_map = BTreeMap::new();
+            for (k, v) in fields {
+                f_map.insert(k.clone(), lower_ty(&v.node, cx));
+            }
+            let rtail = tail
+                .as_ref()
+                .map_or(RowTail::Closed, |t| RowTail::Var(t.node.clone()));
+            Ty::App(
+                Box::new(Ty::Con("Record".to_owned())),
+                Box::new(Ty::RecordRow(RecordRow {
+                    fields: f_map,
+                    tail: rtail,
+                })),
+            )
+        }
         TypeExpr::Lazy(inner) => Ty::Lazy(Box::new(lower_ty(&inner.node, cx))),
         TypeExpr::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| lower_ty(&x.node, cx)).collect()),
         TypeExpr::EffectAnnotated { effect, ty } => {
@@ -5185,6 +5370,14 @@ fn collect_binder_uses(name: &str, ty: &TypeExpr, uses: &mut BinderUses) {
             }
         }
         TypeExpr::RowArg(row) => collect_binder_uses_row(name, row, uses),
+        TypeExpr::Record { fields, tail } => {
+            for (_, t) in fields {
+                collect_binder_uses(name, &t.node, uses);
+            }
+            if tail.as_ref().is_some_and(|t| t.node == name) {
+                uses.as_row = true;
+            }
+        }
         TypeExpr::Unit
         | TypeExpr::Con(_)
         | TypeExpr::QualifiedCon(_)
@@ -5232,6 +5425,35 @@ fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, Synonym
         constraints: Vec::new(),
         ty: Ty::Unit,
     }
+}
+
+fn subst_record_row_ty(
+    row: &RecordRow,
+    map: &BTreeMap<String, Ty>,
+    row_map: &BTreeMap<String, EffRow>,
+) -> RecordRow {
+    let mut fields: BTreeMap<String, Ty> = row
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), subst_ty_with_rows(v, map, row_map)))
+        .collect();
+    let tail = match &row.tail {
+        RowTail::Var(v) => match map.get(v) {
+            Some(Ty::RecordRow(rep)) => {
+                for (k, fv) in &rep.fields {
+                    fields.entry(k.clone()).or_insert_with(|| fv.clone());
+                }
+                rep.tail.clone()
+            }
+            Some(Ty::Row(r)) if r.effects.is_empty() => r.tail.clone(),
+            _ => match row_map.get(v) {
+                Some(r) if r.effects.is_empty() => r.tail.clone(),
+                _ => RowTail::Var(v.clone()),
+            },
+        },
+        other => other.clone(),
+    };
+    RecordRow { fields, tail }
 }
 
 fn subst_row_ty(
@@ -5348,6 +5570,7 @@ fn subst_ty_with_rows(
                 .collect(),
         },
         Ty::Row(row) => Ty::row(subst_row_ty(row, map, row_map)),
+        Ty::RecordRow(row) => Ty::RecordRow(subst_record_row_ty(row, map, row_map)),
         other => other.clone(),
     }
 }
@@ -5480,6 +5703,14 @@ fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
             args: args.iter().map(|a| subst_skolem(a, map)).collect(),
         },
         Ty::Row(row) => Ty::row(subst_skolem_row(row, map)),
+        Ty::RecordRow(row) => Ty::RecordRow(RecordRow {
+            fields: row
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), subst_skolem(v, map)))
+                .collect(),
+            tail: row.tail.clone(),
+        }),
         other => other.clone(),
     }
 }
@@ -5551,6 +5782,11 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
                 collect_free_vars(e, out);
             }
         }
+        Ty::RecordRow(row) => {
+            for v in row.fields.values() {
+                collect_free_vars(v, out);
+            }
+        }
         _ => {}
     }
 }
@@ -5610,6 +5846,14 @@ fn collect_free_row_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             }
             for e in &row.effects {
                 collect_free_row_vars(e, out);
+            }
+        }
+        Ty::RecordRow(row) => {
+            if let RowTail::Var(v) = &row.tail {
+                out.insert(v.clone());
+            }
+            for v in row.fields.values() {
+                collect_free_row_vars(v, out);
             }
         }
         _ => {}
@@ -5704,6 +5948,9 @@ fn ty_has_meta(ty: &Ty) -> bool {
         Ty::Row(row) => {
             matches!(row.tail, RowTail::Meta { .. }) || row.effects.iter().any(ty_has_meta)
         }
+        Ty::RecordRow(row) => {
+            matches!(row.tail, RowTail::Meta { .. }) || row.fields.values().any(ty_has_meta)
+        }
         _ => false,
     }
 }
@@ -5727,6 +5974,9 @@ fn type_expr_has_forall(ty: &TypeExpr) -> bool {
         }
         TypeExpr::EffectAnnotated { effect, ty } => row(effect) || type_expr_has_forall(&ty.node),
         TypeExpr::RowArg(r) => row(r),
+        TypeExpr::Record { fields, .. } => {
+            fields.iter().any(|(_, t)| type_expr_has_forall(&t.node))
+        }
         TypeExpr::Constrained { ty: t, .. }
         | TypeExpr::Refined { base: t, .. }
         | TypeExpr::Lazy(t) => type_expr_has_forall(&t.node),
@@ -5745,7 +5995,7 @@ fn type_expr_has_forall(ty: &TypeExpr) -> bool {
 /// Whether `ty` has a row argument (Emet ADR 0077).
 fn ty_has_row_arg(ty: &Ty) -> bool {
     match ty {
-        Ty::Row(_) => true,
+        Ty::Row(_) | Ty::RecordRow(_) => true,
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_row_arg(a),
         Ty::Tuple(xs) => xs.iter().any(ty_has_row_arg),
         Ty::Fun { param, ret, .. } => ty_has_row_arg(param) || ty_has_row_arg(ret),
@@ -5858,6 +6108,7 @@ struct TypeEngine<'a> {
     bag: &'a mut DiagnosticBag,
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
+    record_row_metas: BTreeMap<usize, RecordRow>,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
@@ -5897,6 +6148,7 @@ struct TypeEngine<'a> {
 struct MetaSnapshot {
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
+    record_row_metas: BTreeMap<usize, RecordRow>,
     kind_bindings: Vec<Option<Kind>>,
 }
 
@@ -5909,6 +6161,7 @@ impl<'a> TypeEngine<'a> {
             bag,
             metas: Vec::new(),
             row_metas: Vec::new(),
+            record_row_metas: BTreeMap::new(),
             next_skolem: 1,
             pending_classes: Vec::new(),
             pending_calls: Vec::new(),
@@ -5936,6 +6189,7 @@ impl<'a> TypeEngine<'a> {
         MetaSnapshot {
             metas: self.metas.clone(),
             row_metas: self.row_metas.clone(),
+            record_row_metas: self.record_row_metas.clone(),
             kind_bindings: self.kinds.bindings.clone(),
         }
     }
@@ -5948,6 +6202,7 @@ impl<'a> TypeEngine<'a> {
         let rn = self.row_metas.len();
         self.row_metas = s.row_metas;
         self.row_metas.resize(rn, None);
+        self.record_row_metas = s.record_row_metas;
         let kn = self.kinds.bindings.len();
         self.kinds.bindings = s.kind_bindings;
         self.kinds.bindings.resize(kn, None);
@@ -6164,6 +6419,190 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    fn resolve_record_row(&self, row: &RecordRow) -> RecordRow {
+        let mut fields = BTreeMap::new();
+        for (k, v) in &row.fields {
+            fields.insert(k.clone(), self.resolve(v));
+        }
+        let mut cur_tail = row.tail.clone();
+        let mut visited = BTreeSet::new();
+        while let RowTail::Meta { id, .. } = cur_tail {
+            if !visited.insert(id) {
+                break;
+            }
+            if let Some(bound) = self.record_row_metas.get(&id) {
+                for (k, v) in &bound.fields {
+                    fields.entry(k.clone()).or_insert_with(|| self.resolve(v));
+                }
+                cur_tail = bound.tail.clone();
+            } else if let Some(Some(eff_bound)) = self.row_metas.get(id)
+                && eff_bound.effects.is_empty()
+            {
+                cur_tail = eff_bound.tail.clone();
+            } else {
+                break;
+            }
+        }
+        RecordRow {
+            fields,
+            tail: cur_tail,
+        }
+    }
+
+    fn check_escape_record_row(
+        &mut self,
+        level: usize,
+        row: &RecordRow,
+    ) -> Result<(), TypeErrKind> {
+        for v in row.fields.values() {
+            self.check_escape_ty(level, v)?;
+        }
+        match &row.tail {
+            RowTail::Skolem {
+                name,
+                level: l,
+                origin: SkolemOrigin::Forall,
+                ..
+            } if *l > level => Err(TypeErrKind::Escape(name.clone())),
+            RowTail::Meta { id: mid, level: l } if *l > level => {
+                let outer = self.fresh_row_tail_meta_at(level);
+                self.record_row_metas.insert(
+                    *mid,
+                    RecordRow {
+                        fields: BTreeMap::new(),
+                        tail: outer,
+                    },
+                );
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn unify_record_row(
+        &mut self,
+        r1: &RecordRow,
+        r2: &RecordRow,
+        sub: bool,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Result<(), TypeErrKind> {
+        let a = self.resolve_record_row(r1);
+        let b = self.resolve_record_row(r2);
+        let mut only_a = BTreeMap::new();
+        let mut only_b = BTreeMap::new();
+        for (k, ta) in &a.fields {
+            if let Some(tb) = b.fields.get(k) {
+                if sub {
+                    self.unify_sub(ta, tb, assumptions, local_eqs)?;
+                } else {
+                    self.unify_exact(ta, tb, assumptions, local_eqs)?;
+                }
+            } else {
+                only_a.insert(k.clone(), ta.clone());
+            }
+        }
+        for (k, tb) in &b.fields {
+            if !a.fields.contains_key(k) {
+                only_b.insert(k.clone(), tb.clone());
+            }
+        }
+        let a = self.resolve_record_row(&a);
+        let b = self.resolve_record_row(&b);
+        let err = || TypeErrKind::mismatch(Ty::RecordRow(a.clone()), Ty::RecordRow(b.clone()));
+        match (only_a.is_empty(), only_b.is_empty()) {
+            (true, true) => match (&a.tail, &b.tail) {
+                (RowTail::Closed, RowTail::Closed) => Ok(()),
+                (RowTail::Meta { id: id1, .. }, RowTail::Meta { id: id2, .. }) if id1 == id2 => {
+                    Ok(())
+                }
+                (RowTail::Skolem { id: s1, .. }, RowTail::Skolem { id: s2, .. }) if s1 == s2 => {
+                    Ok(())
+                }
+                (RowTail::Var(v1), RowTail::Var(v2)) if v1 == v2 => Ok(()),
+                (RowTail::Meta { id, .. }, other) => {
+                    self.record_row_metas.insert(
+                        *id,
+                        RecordRow {
+                            fields: BTreeMap::new(),
+                            tail: other.clone(),
+                        },
+                    );
+                    Ok(())
+                }
+                (other, RowTail::Meta { id, .. }) => {
+                    self.record_row_metas.insert(
+                        *id,
+                        RecordRow {
+                            fields: BTreeMap::new(),
+                            tail: other.clone(),
+                        },
+                    );
+                    Ok(())
+                }
+                _ => Err(err()),
+            },
+            (false, true) => {
+                let RowTail::Meta { id, .. } = b.tail else {
+                    return Err(err());
+                };
+                if matches!(a.tail, RowTail::Meta { id: id1, .. } if id1 == id) {
+                    return Err(err());
+                }
+                self.record_row_metas.insert(
+                    id,
+                    RecordRow {
+                        fields: only_a,
+                        tail: a.tail.clone(),
+                    },
+                );
+                Ok(())
+            }
+            (true, false) => {
+                let RowTail::Meta { id, .. } = a.tail else {
+                    return Err(err());
+                };
+                if matches!(b.tail, RowTail::Meta { id: id2, .. } if id2 == id) {
+                    return Err(err());
+                }
+                self.record_row_metas.insert(
+                    id,
+                    RecordRow {
+                        fields: only_b,
+                        tail: b.tail.clone(),
+                    },
+                );
+                Ok(())
+            }
+            (false, false) => {
+                let (RowTail::Meta { id: id1, .. }, RowTail::Meta { id: id2, .. }) =
+                    (&a.tail, &b.tail)
+                else {
+                    return Err(err());
+                };
+                if id1 == id2 {
+                    return Err(err());
+                }
+                let shared_tail = self.fresh_row_tail_meta();
+                self.record_row_metas.insert(
+                    *id1,
+                    RecordRow {
+                        fields: only_b,
+                        tail: shared_tail.clone(),
+                    },
+                );
+                self.record_row_metas.insert(
+                    *id2,
+                    RecordRow {
+                        fields: only_a,
+                        tail: shared_tail,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
     fn row_occurs(&self, id: usize, row: &EffRow) -> bool {
         let r = self.resolve_row(row);
         matches!(r.tail, RowTail::Meta { id: other, .. } if other == id)
@@ -6273,7 +6712,17 @@ impl<'a> TypeEngine<'a> {
                 args: args.iter().map(|a| self.resolve(a)).collect(),
             },
             // Sorted again after the solved tail is spliced in (Emet ADR 0077).
-            Ty::Row(row) => Ty::row(self.resolve_row(row)),
+            Ty::Row(row) => {
+                let resolved_row = self.resolve_row(row);
+                if resolved_row.effects.is_empty()
+                    && let RowTail::Meta { id, .. } = resolved_row.tail
+                    && let Some(rec) = self.record_row_metas.get(&id)
+                {
+                    return Ty::RecordRow(self.resolve_record_row(rec));
+                }
+                Ty::row(resolved_row)
+            }
+            Ty::RecordRow(row) => Ty::RecordRow(self.resolve_record_row(row)),
             other => other.clone(),
         }
     }
@@ -6300,6 +6749,7 @@ impl<'a> TypeEngine<'a> {
             // `resolve` splices the solved tails, so the elements of the solutions of the
             // row inference variables are visited too (Emet ADR 0077 I12).
             Ty::Row(row) => row.effects.iter().any(|e| self.occurs(id, e)),
+            Ty::RecordRow(row) => row.fields.values().any(|v| self.occurs(id, v)),
             _ => false,
         }
     }
@@ -6361,7 +6811,7 @@ impl<'a> TypeEngine<'a> {
                 }
                 .to_owned(),
             )),
-            Ty::Row(_) => Some(Kind::Row),
+            Ty::Row(_) | Ty::RecordRow(_) => Some(Kind::Row),
             Ty::Con(name) => match name.as_str() {
                 "List" | "Maybe" => Some(Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star))),
                 _ if name.contains('.') => {
@@ -6461,6 +6911,7 @@ impl<'a> TypeEngine<'a> {
             Ty::Forall { body, .. } | Ty::Lam { body, .. } => self.check_escape_ty(level, body),
             Ty::SynApp { args, .. } => args.iter().try_for_each(|a| self.check_escape_ty(level, a)),
             Ty::Row(row) => self.check_escape_row(level, row),
+            Ty::RecordRow(row) => self.check_escape_record_row(level, row),
             _ => Ok(()),
         }
     }
@@ -6699,6 +7150,11 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             Ty::Row(row) => self.collect_metas_in_row(row, out),
+            Ty::RecordRow(row) => {
+                for v in row.fields.values() {
+                    self.collect_metas(v, out);
+                }
+            }
             _ => {}
         }
     }
@@ -6766,6 +7222,14 @@ impl<'a> TypeEngine<'a> {
                     self.collect_all_row_meta_ids(e, out);
                 }
                 self.collect_row_meta_ids_in_row(row, out);
+            }
+            Ty::RecordRow(row) => {
+                for v in row.fields.values() {
+                    self.collect_all_row_meta_ids(v, out);
+                }
+                if let RowTail::Meta { id, .. } = row.tail {
+                    out.insert(id);
+                }
             }
             _ => {}
         }
@@ -6985,6 +7449,18 @@ impl<'a> TypeEngine<'a> {
             (Ty::Skolem { id: id1, .. }, Ty::Skolem { id: id2, .. }) if id1 == id2 => Ok(()),
             // A row argument is invariant (Emet ADR 0077 I8).
             (Ty::Row(r1), Ty::Row(r2)) => self.unify_row_arg(r1, r2, assumptions, local_eqs),
+            (Ty::RecordRow(r1), Ty::RecordRow(r2)) => {
+                self.unify_record_row(r1, r2, true, assumptions, local_eqs)
+            }
+            (Ty::RecordRow(rec), Ty::Row(eff)) | (Ty::Row(eff), Ty::RecordRow(rec))
+                if eff.effects.is_empty() =>
+            {
+                let empty_rec = RecordRow {
+                    fields: BTreeMap::new(),
+                    tail: eff.tail.clone(),
+                };
+                self.unify_record_row(rec, &empty_rec, true, assumptions, local_eqs)
+            }
             _ => {
                 let left_app = self.decompose_app_for_unify(&a, &e, assumptions, local_eqs)?;
                 let right_app = self.decompose_app_for_unify(&e, &a, assumptions, local_eqs)?;
@@ -7088,6 +7564,18 @@ impl<'a> TypeEngine<'a> {
                 self.unify_exact(r1, r2, assumptions, local_eqs)
             }
             (Ty::Row(r1), Ty::Row(r2)) => self.unify_row_arg(r1, r2, assumptions, local_eqs),
+            (Ty::RecordRow(r1), Ty::RecordRow(r2)) => {
+                self.unify_record_row(r1, r2, false, assumptions, local_eqs)
+            }
+            (Ty::RecordRow(rec), Ty::Row(eff)) | (Ty::Row(eff), Ty::RecordRow(rec))
+                if eff.effects.is_empty() =>
+            {
+                let empty_rec = RecordRow {
+                    fields: BTreeMap::new(),
+                    tail: eff.tail.clone(),
+                };
+                self.unify_record_row(rec, &empty_rec, false, assumptions, local_eqs)
+            }
             _ => {
                 let left_app = self.decompose_app_for_unify(&a, &b, assumptions, local_eqs)?;
                 let right_app = self.decompose_app_for_unify(&b, &a, assumptions, local_eqs)?;
@@ -8226,6 +8714,125 @@ impl<'a> TypeEngine<'a> {
                 }
                 Ty::List(Box::new(elem_ty.unwrap_or_else(|| self.fresh_meta())))
             }
+            Expr::AnonRecord { fields } => {
+                let mut seen = BTreeSet::new();
+                let mut f_map = BTreeMap::new();
+                for (fname, fexpr) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fexpr.span),
+                            format!("duplicate field `{fname}` in record literal"),
+                        ));
+                    }
+                    let fty = self.infer_expr(
+                        &fexpr.node,
+                        fexpr.span,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                    f_map.insert(fname.clone(), fty);
+                }
+                Ty::App(
+                    Box::new(Ty::Con("Record".to_owned())),
+                    Box::new(Ty::RecordRow(RecordRow {
+                        fields: f_map,
+                        tail: RowTail::Closed,
+                    })),
+                )
+            }
+            Expr::RecordUpdate { base, ops } => {
+                let base_ty = self.infer_expr(
+                    &base.node,
+                    base.span,
+                    scope,
+                    assumptions,
+                    local_eqs,
+                    refs,
+                    ambient,
+                );
+                let mut seen = BTreeSet::new();
+                let mut upd_req_fields = BTreeMap::new();
+                let mut ext_fields = BTreeMap::new();
+                for op in ops {
+                    if !seen.insert(op.field.clone()) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, op.value.span),
+                            format!("duplicate field `{}` in record update", op.field),
+                        ));
+                    }
+                    let vty = self.infer_expr(
+                        &op.value.node,
+                        op.value.span,
+                        scope,
+                        assumptions,
+                        local_eqs,
+                        refs,
+                        ambient,
+                    );
+                    if op.is_update {
+                        upd_req_fields.insert(op.field.clone(), vty);
+                    } else {
+                        ext_fields.insert(op.field.clone(), vty);
+                    }
+                }
+                let req_tail = self.fresh_row_tail_meta();
+                let req_rec = Ty::App(
+                    Box::new(Ty::Con("Record".to_owned())),
+                    Box::new(Ty::RecordRow(RecordRow {
+                        fields: upd_req_fields,
+                        tail: req_tail,
+                    })),
+                );
+                if let Err(err) = self.unify_sub(&base_ty, &req_rec, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return self.fresh_meta();
+                }
+                let resolved_base = self.resolve(&base_ty);
+                if let Ty::App(con, row_arg) = &resolved_base
+                    && matches!(con.as_ref(), Ty::Con(c) if c == "Record")
+                {
+                    let rec = match row_arg.as_ref() {
+                        Ty::RecordRow(r) => r.clone(),
+                        Ty::Row(eff) if eff.effects.is_empty() => RecordRow {
+                            fields: BTreeMap::new(),
+                            tail: eff.tail.clone(),
+                        },
+                        _ => return resolved_base,
+                    };
+                    let mut out_fields = rec.fields;
+                    for (k, v) in ext_fields {
+                        match out_fields.entry(k) {
+                            std::collections::btree_map::Entry::Occupied(entry) => {
+                                self.bag.push(Diagnostic::error(
+                                    DiagnosticCode::from_static("E02108"),
+                                    span_for(self.file, self.source, span),
+                                    format!(
+                                        "duplicate field `{}` in record extension",
+                                        entry.key()
+                                    ),
+                                ));
+                            }
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(v);
+                            }
+                        }
+                    }
+                    Ty::App(
+                        Box::new(Ty::Con("Record".to_owned())),
+                        Box::new(Ty::RecordRow(RecordRow {
+                            fields: out_fields,
+                            tail: rec.tail,
+                        })),
+                    )
+                } else {
+                    resolved_base
+                }
+            }
             Expr::Record { name, fields } => {
                 let Some(cdef) = self.env.get_ctor(name) else {
                     self.bag.push(Diagnostic::error(
@@ -8376,6 +8983,60 @@ impl<'a> TypeEngine<'a> {
                     ambient,
                 );
                 let resolved = self.resolve(&target_ty);
+                if let Ty::App(con, row_arg) = &resolved
+                    && matches!(con.as_ref(), Ty::Con(c) if c == "Record")
+                {
+                    match row_arg.as_ref() {
+                        Ty::RecordRow(rec) => {
+                            if let Some(fty) = rec.fields.get(field) {
+                                return fty.clone();
+                            }
+                            if matches!(rec.tail, RowTail::Meta { .. }) {
+                                let fty = self.fresh_meta();
+                                let tail = self.fresh_row_tail_meta();
+                                let expected_rec = Ty::App(
+                                    Box::new(Ty::Con("Record".to_owned())),
+                                    Box::new(Ty::RecordRow(RecordRow {
+                                        fields: [(field.clone(), fty.clone())]
+                                            .into_iter()
+                                            .collect(),
+                                        tail,
+                                    })),
+                                );
+                                if let Err(err) =
+                                    self.unify_sub(&resolved, &expected_rec, assumptions, local_eqs)
+                                {
+                                    self.emit_type_err(span, err);
+                                }
+                                return self.resolve(&fty);
+                            }
+                            self.bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E02108"),
+                                span_for(self.file, self.source, span),
+                                format!("unknown field `{field}` on record `{resolved}`"),
+                            ));
+                            return self.fresh_meta();
+                        }
+                        Ty::Row(eff) if eff.effects.is_empty() => {
+                            let fty = self.fresh_meta();
+                            let tail = self.fresh_row_tail_meta();
+                            let expected_rec = Ty::App(
+                                Box::new(Ty::Con("Record".to_owned())),
+                                Box::new(Ty::RecordRow(RecordRow {
+                                    fields: [(field.clone(), fty.clone())].into_iter().collect(),
+                                    tail,
+                                })),
+                            );
+                            if let Err(err) =
+                                self.unify_sub(&resolved, &expected_rec, assumptions, local_eqs)
+                            {
+                                self.emit_type_err(span, err);
+                            }
+                            return self.resolve(&fty);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(tname) = head_con_name(&resolved) {
                     for (_, cdef) in self.env.iter_ctors() {
                         if cdef.type_name == tname
@@ -9974,6 +10635,59 @@ impl<'a> TypeEngine<'a> {
                 }
                 true
             }
+            Pattern::AnonRecord { fields, rest } => {
+                let mut pat_fields = BTreeMap::new();
+                for (fname, fpat) in fields {
+                    if pat_fields.contains_key(fname) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, fpat.span),
+                            format!("duplicate field `{fname}` in record pattern"),
+                        ));
+                    }
+                    pat_fields.insert(fname.clone(), self.fresh_meta());
+                }
+                let tail = if rest.is_some() {
+                    self.fresh_row_tail_meta()
+                } else {
+                    RowTail::Closed
+                };
+                let expected_rec = Ty::App(
+                    Box::new(Ty::Con("Record".to_owned())),
+                    Box::new(Ty::RecordRow(RecordRow {
+                        fields: pat_fields.clone(),
+                        tail: tail.clone(),
+                    })),
+                );
+                if let Err(err) = self.unify_exact(&expected_rec, &exp, assumptions, local_eqs) {
+                    self.emit_type_err(span, err);
+                    return false;
+                }
+                for (fname, fpat) in fields {
+                    let fty = self.resolve(&pat_fields[fname]);
+                    self.bind_pattern(&fpat.node, fpat.span, &fty, scope, assumptions, local_eqs);
+                }
+                if let Some(rname) = rest {
+                    let rest_row = self.resolve(&Ty::RecordRow(RecordRow {
+                        fields: BTreeMap::new(),
+                        tail,
+                    }));
+                    let rest_ty =
+                        Ty::App(Box::new(Ty::Con("Record".to_owned())), Box::new(rest_row));
+                    self.recorded_local_tys
+                        .push((span, rname.clone(), rest_ty.clone()));
+                    scope.insert(
+                        rname.clone(),
+                        Scheme {
+                            var_kinds: BTreeMap::new(),
+                            kind_vars: Vec::new(),
+                            constraints: Vec::new(),
+                            ty: rest_ty,
+                        },
+                    );
+                }
+                true
+            }
             Pattern::Record { name, fields } => {
                 let Some(cdef) = self.env.get_ctor(name).cloned() else {
                     self.bag.push(Diagnostic::error(
@@ -10295,6 +11009,9 @@ impl<'a> TypeEngine<'a> {
     ) -> bool {
         if depth > 16 {
             return false;
+        }
+        if goal.class_name == "Coercible" && goal.args.len() == 2 {
+            return are_coercible(self.env, &goal.args[0], &goal.args[1]);
         }
         // 1. Direct or superclass match in `assumed`
         for a in assumed {
@@ -11612,6 +12329,12 @@ fn collect_type_con_names(ty: &TypeExpr, out: &mut BTreeSet<String>) {
             collect_type_con_names(&ty.node, out);
         }
         TypeExpr::RowArg(r) => row(r, out),
+        TypeExpr::Record { fields, .. } => {
+            out.insert("Record".to_owned());
+            for (_, t) in fields {
+                collect_type_con_names(&t.node, out);
+            }
+        }
         TypeExpr::Constrained { constraints, ty } => {
             for c in constraints {
                 for a in &c.node.args {
@@ -12043,6 +12766,8 @@ fn check_module_with_env_repl_allowed_and_profile(
             params,
             ctors,
             deriving,
+            deriving_via,
+            is_newtype,
             ..
         } = &decl.node
         {
@@ -12217,8 +12942,36 @@ fn check_module_with_env_repl_allowed_and_profile(
                 dinfo.nonneg_indices = nonneg;
             }
 
+            if *is_newtype {
+                if ctor_defs_for_type.len() == 1 && ctor_defs_for_type[0].field_types.len() == 1 {
+                    let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                    env.newtypes.insert(
+                        name.clone(),
+                        (pnames, ctor_defs_for_type[0].field_types[0].clone()),
+                    );
+                } else {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E02115"),
+                        span_for(file, source, decl.span),
+                        format!(
+                            "`newtype {name}` must have exactly one constructor with one field"
+                        ),
+                    ));
+                }
+            }
+
             // Handle `deriving` clauses
-            register_deriving(file, source, decl.span, name, params, deriving, env, bag);
+            register_deriving(
+                file,
+                source,
+                decl.span,
+                name,
+                params,
+                deriving,
+                deriving_via,
+                env,
+                bag,
+            );
         }
     }
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
@@ -14539,6 +15292,45 @@ fn infer_nonneg_indices(type_name: &str, arity: usize, ctors: &[CtorDef]) -> BTr
     result
 }
 
+fn unwrap_newtypes(env: &TypeEnv, ty: &Ty, depth: usize) -> Ty {
+    if depth > 16 {
+        return ty.clone();
+    }
+    let mut args = Vec::new();
+    let mut head = ty;
+    while let Ty::App(f, a) = head {
+        args.push((**a).clone());
+        head = f;
+    }
+    args.reverse();
+    if let Ty::Con(name) = head
+        && let Some((params, underlying)) = env.get_newtype(name)
+        && params.len() == args.len()
+    {
+        let map: BTreeMap<String, Ty> = params.iter().cloned().zip(args).collect();
+        let unwrapped = subst_ty(underlying, &map);
+        return unwrap_newtypes(env, &unwrapped, depth + 1);
+    }
+    match ty {
+        Ty::App(f, a) => Ty::App(
+            Box::new(unwrap_newtypes(env, f, depth + 1)),
+            Box::new(unwrap_newtypes(env, a, depth + 1)),
+        ),
+        Ty::List(a) => Ty::List(Box::new(unwrap_newtypes(env, a, depth + 1))),
+        Ty::Maybe(a) => Ty::Maybe(Box::new(unwrap_newtypes(env, a, depth + 1))),
+        Ty::Tuple(xs) => Ty::Tuple(
+            xs.iter()
+                .map(|x| unwrap_newtypes(env, x, depth + 1))
+                .collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+fn are_coercible(env: &TypeEnv, a: &Ty, b: &Ty) -> bool {
+    unwrap_newtypes(env, a, 0) == unwrap_newtypes(env, b, 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_deriving(
     file: &str,
@@ -14547,12 +15339,16 @@ fn register_deriving(
     type_name: &str,
     params: &[TypeParam],
     deriving: &[String],
+    deriving_via: &[crate::syntax::DerivingViaClause],
     env: &mut TypeEnv,
     bag: &mut DiagnosticBag,
 ) {
     let mut derived_set = BTreeSet::new();
     for cls in deriving {
-        if !matches!(cls.as_str(), "Eq" | "Ord" | "Show") {
+        if !matches!(
+            cls.as_str(),
+            "Eq" | "Ord" | "Show" | "Generic" | "Functor" | "Foldable" | "Traversable"
+        ) {
             bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E02115"),
                 span_for(file, source, span),
@@ -14589,17 +15385,57 @@ fn register_deriving(
         .unwrap_or_default();
     let head = build_data_ret_ty(type_name, params, &row_params);
     for cls in deriving {
-        if !matches!(cls.as_str(), "Eq" | "Ord" | "Show") {
+        if !matches!(
+            cls.as_str(),
+            "Eq" | "Ord" | "Show" | "Generic" | "Functor" | "Foldable" | "Traversable"
+        ) {
             continue;
         }
-        let constraints: Vec<ClassConstraint> = params
-            .iter()
-            .filter(|p| p.kind.is_none() && !row_params.contains(&p.name))
-            .map(|p| ClassConstraint {
-                class_name: cls.clone(),
-                args: vec![Ty::Var(p.name.clone())],
-            })
-            .collect();
+        let is_hkt = matches!(cls.as_str(), "Functor" | "Foldable" | "Traversable");
+        if is_hkt {
+            if params.is_empty() || row_params.contains(&params[params.len() - 1].name) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02115"),
+                    span_for(file, source, span),
+                    format!("cannot derive `{cls}` on `{type_name}`: type must have kind `* -> *`"),
+                ));
+                continue;
+            }
+            let hkt_head = build_data_ret_ty(type_name, &params[..params.len() - 1], &row_params);
+            if env
+                .iter_instances(cls)
+                .any(|e| instance_heads_overlap(&e.args, std::slice::from_ref(&hkt_head)))
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02112"),
+                    span_for(file, source, span),
+                    format!("duplicate derived instance `{cls} {type_name}`"),
+                ));
+            } else {
+                env.instances
+                    .entry(cls.clone())
+                    .or_default()
+                    .push(InstanceInfo {
+                        constraints: Vec::new(),
+                        class_name: cls.clone(),
+                        args: vec![hkt_head],
+                        span,
+                    });
+            }
+            continue;
+        }
+        let constraints: Vec<ClassConstraint> = if cls == "Generic" {
+            Vec::new()
+        } else {
+            params
+                .iter()
+                .filter(|p| p.kind.is_none() && !row_params.contains(&p.name))
+                .map(|p| ClassConstraint {
+                    class_name: cls.clone(),
+                    args: vec![Ty::Var(p.name.clone())],
+                })
+                .collect()
+        };
         if env
             .iter_instances(cls)
             .any(|e| instance_heads_overlap(&e.args, std::slice::from_ref(&head)))
@@ -14619,6 +15455,60 @@ fn register_deriving(
                     args: vec![head.clone()],
                     span,
                 });
+        }
+    }
+
+    for clause in deriving_via {
+        let via_ty = lower_type_expr(&clause.via.node, env);
+        if !are_coercible(env, &head, &via_ty) {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02115"),
+                span_for(file, source, clause.via.span),
+                format!(
+                    "cannot derive via `{via_ty}` on `{type_name}`: `{head}` and `{via_ty}` are not Coercible"
+                ),
+            ));
+            continue;
+        }
+        for cls in &clause.classes {
+            let mut tmp_bag = DiagnosticBag::new();
+            let engine = TypeEngine::new(file, source, env, &mut tmp_bag);
+            let via_goal = ClassConstraint {
+                class_name: cls.clone(),
+                args: vec![via_ty.clone()],
+            };
+            if !engine.entails_class(&via_goal, &[], 0) {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02114"),
+                    span_for(file, source, clause.via.span),
+                    format!(
+                        "cannot derive `{cls}` via `{via_ty}`: no instance for `{cls} {via_ty}`"
+                    ),
+                ));
+                continue;
+            }
+            if env
+                .iter_instances(cls)
+                .any(|e| instance_heads_overlap(&e.args, std::slice::from_ref(&head)))
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02112"),
+                    span_for(file, source, span),
+                    format!("duplicate derived instance `{cls} {type_name}`"),
+                ));
+            } else {
+                env.instances
+                    .entry(cls.clone())
+                    .or_default()
+                    .push(InstanceInfo {
+                        constraints: Vec::new(),
+                        class_name: cls.clone(),
+                        args: vec![head.clone()],
+                        span,
+                    });
+                env.derived_via
+                    .insert((cls.clone(), type_name.to_owned()), via_ty.clone());
+            }
         }
     }
 }

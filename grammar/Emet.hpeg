@@ -63,6 +63,7 @@
 
 %token KwPub
 %token KwData
+%token KwNewtype
 %token KwType
 %token KwImport
 %token KwWhere
@@ -72,6 +73,7 @@
 %token KwClass
 %token KwInstance
 %token KwDeriving
+%token KwVia
 %token KwDefault
 %token KwEffect
 %token KwPerform
@@ -90,6 +92,7 @@
 %token LBrace
 %token RBrace
 %token ColonColon
+%token ColonEq
 %token Arrow
 %token FatArrow
 %token Pow
@@ -203,6 +206,7 @@ TopDecl <- (Annotation SpN)* Vis? DeclBody
 
 DeclBody <- ImportDecl
           / DataDecl
+          / NewtypeDecl
           / TypeDecl
           / ClassDecl
           / EffectDecl
@@ -261,7 +265,9 @@ ImportEmpty <- Sp Unit
 
 # --- data
 
-DataDecl <- Sp KwData Sp Upper TypeParams (DataWhere / DataEq)? Deriving?
+DataDecl <- Sp KwData Sp Upper TypeParams (DataWhere / DataEq)? Deriving*
+
+NewtypeDecl <- Sp KwNewtype Sp Upper TypeParams (Sp Eq SpN) DataCtor Deriving*
 
 TypeParams <- TypeParam*
 
@@ -292,7 +298,7 @@ CtorBody <- (Sp ColonColon SpN) Type
 
 RecFieldDecl <- Vis_N? SpN Lower SpN ColonColon Type_N
 
-Deriving <- Sp KwDeriving DerivingClasses?
+Deriving <- SpN KwDeriving DerivingClasses? (Sp KwVia TApp)?
 
 DerivingClasses <- Sp LParen (SpN Upper (SpN Comma SpN Upper)*)? SpN RParen
                  / Sp Upper
@@ -417,9 +423,9 @@ TApp_N <- SpN Minus SpN TApp_N
        / SpN KwLazy TApp_N
        / TAtom_N TAtom_N*
 
-TAtom <- TRowArg / TParen / Refinement / TUnit / TNum / TLit / TUpper / TLower
+TAtom <- TRowArg / TParen / TRecord / Refinement / TUnit / TNum / TLit / TUpper / TLower
 
-TAtom_N <- TRowArg_N / TParen_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
+TAtom_N <- TRowArg_N / TParen_N / TRecord_N / Refinement_N / TUnit_N / TNum_N / TLit_N / TUpper_N / TLower_N
 
 # A row as the argument of a type application, `(<E1, E2 | e>)` or `(<>)` (Emet ADR
 # 0077). `(<E> T)` fails here, since no `)` follows the `>`, and is read by `TParen`.
@@ -457,6 +463,16 @@ TLower_N <- SpN Lower (SpN ColonColon SpN ModSeg)+
 TParen <- Sp LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
 
 TParen_N <- SpN LParen (Type_N / Err_N) (SpN Comma Type_N)* (SpN RParen / Err_N)
+
+TRecord <- Sp LBrace SpN RBrace
+         / Sp LBrace SpN Pipe SpN Lower SpN RBrace
+         / Sp LBrace RecTypeField (SpN Comma RecTypeField)* (SpN Pipe SpN Lower)? SpN RBrace
+
+TRecord_N <- SpN LBrace SpN RBrace
+           / SpN LBrace SpN Pipe SpN Lower SpN RBrace
+           / SpN LBrace RecTypeField (SpN Comma RecTypeField)* (SpN Pipe SpN Lower)? SpN RBrace
+
+RecTypeField <- SpN Lower SpN ColonColon Type_N
 
 Refinement <- Sp LBrace SpN Lower SpN ColonColon Type_N SpN Pipe Expr_N SpN RBrace
 
@@ -508,9 +524,9 @@ PatCon <- Sp Upper RecordPat
 PatCon_N <- SpN Upper RecordPat_N
          / SpN Upper (!SymId PatAtom_N)*
 
-PatAtom <- PWild / PVar / PLazy / PUpper / PLit / PNeg / PList / PParen
+PatAtom <- PWild / PVar / PLazy / PUpper / PLit / PNeg / PList / PParen / AnonRecordPat
 
-PatAtom_N <- PWild_N / PVar_N / PLazy_N / PUpper_N / PLit_N / PNeg_N / PList_N / PParen_N
+PatAtom_N <- PWild_N / PVar_N / PLazy_N / PUpper_N / PLit_N / PNeg_N / PList_N / PParen_N / AnonRecordPat_N
 
 PWild <- Sp Wildcard
 
@@ -555,6 +571,14 @@ RecordPat_N <- SpN LBrace SpN RBrace
             / SpN LBrace RecordPatField (SpN Comma RecordPatField)* SpN RBrace
 
 RecordPatField <- SpN Lower (SpN Eq Pat_N)?
+
+AnonRecordPat <- Sp LBrace SpN RBrace
+                / Sp LBrace SpN Pipe SpN Lower SpN RBrace
+                / Sp LBrace RecordPatField (SpN Comma RecordPatField)* (SpN Comma? SpN Pipe SpN Lower)? SpN RBrace
+
+AnonRecordPat_N <- SpN LBrace SpN RBrace
+                  / SpN LBrace SpN Pipe SpN Lower SpN RBrace
+                  / SpN LBrace RecordPatField (SpN Comma RecordPatField)* (SpN Comma? SpN Pipe SpN Lower)? SpN RBrace
 
 # --- expressions
 
@@ -653,9 +677,9 @@ FieldSuffix <- Sp Dot Sp Lower
 
 FieldSuffix_N <- SpN Dot SpN Lower
 
-Simple <- Paren / ListE / RecordE / QualE / ConE / VarE / LitE / ResumeE
+Simple <- Paren / ListE / RecordE / AnonRecordE / QualE / ConE / VarE / LitE / ResumeE
 
-Simple_N <- Paren_N / ListE_N / RecordE_N / QualE_N / ConE_N / VarE_N / LitE_N / ResumeE_N
+Simple_N <- Paren_N / ListE_N / RecordE_N / AnonRecordE_N / QualE_N / ConE_N / VarE_N / LitE_N / ResumeE_N
 
 Paren <- Sp LParen (Expr_N / BadKw / Err_N) (SpN Comma SpN Expr_N)* (SpN RParen / Err_N)
 
@@ -672,6 +696,16 @@ RecordE_N <- SpN Upper SpN LBrace SpN RBrace
           / SpN Upper SpN LBrace RecordField (SpN Comma RecordField)* SpN RBrace
 
 RecordField <- SpN Lower SpN Eq SpN Expr_N
+
+AnonRecordE <- Sp LBrace SpN RBrace
+              / Sp LBrace RecordField (SpN Comma RecordField)* SpN RBrace
+              / Sp LBrace Expr_N SpN Pipe RecordUpdateOp (SpN Comma RecordUpdateOp)* SpN RBrace
+
+AnonRecordE_N <- SpN LBrace SpN RBrace
+                / SpN LBrace RecordField (SpN Comma RecordField)* SpN RBrace
+                / SpN LBrace Expr_N SpN Pipe RecordUpdateOp (SpN Comma RecordUpdateOp)* SpN RBrace
+
+RecordUpdateOp <- SpN Lower (SpN ColonEq / SpN Eq) SpN Expr_N
 
 QualE <- Sp Upper (Sp Dot Sp ModSeg)+
         / Sp ModSeg (Sp ColonColon SpN ModSeg)+
@@ -761,7 +795,7 @@ SepNl <- '\n'
 
 IdentCont <- [A-Za-z0-9_']
 
-Reserved <- KwPub / KwData / KwType / KwImport / KwWhere / KwCase / KwOf / KwOtherwise
+Reserved <- KwPub / KwData / KwNewtype / KwType / KwImport / KwWhere / KwCase / KwOf / KwOtherwise
           / KwClass / KwInstance / KwDeriving / KwDefault / KwEffect / KwPerform / KwHandle
           / KwWith / KwResume / KwAssume / KwIn / KwLazy / KwForall / DisallowedKw
 
@@ -783,6 +817,7 @@ DisallowedKw <- 'as' !IdentCont / 'if' !IdentCont / 'then' !IdentCont / 'else' !
 
 KwPub <- 'pub' !IdentCont
 KwData <- 'data' !IdentCont
+KwNewtype <- 'newtype' !IdentCont
 KwType <- 'type' !IdentCont
 KwImport <- 'import' !IdentCont
 KwWhere <- 'where' !IdentCont
@@ -792,6 +827,7 @@ KwOtherwise <- 'otherwise' !IdentCont
 KwClass <- 'class' !IdentCont
 KwInstance <- 'instance' !IdentCont
 KwDeriving <- 'deriving' !IdentCont
+KwVia <- 'via' !IdentCont
 KwDefault <- 'default' !IdentCont
 KwEffect <- 'effect' !IdentCont
 KwPerform <- 'perform' !IdentCont
@@ -828,6 +864,7 @@ RBracket <- ']'
 LBrace <- '{' !'-#'
 RBrace <- '}'
 ColonColon <- '::'
+ColonEq <- ':='
 Arrow <- '->'
 FatArrow <- '=>'
 Pow <- '**'
@@ -843,7 +880,7 @@ Minus <- '-' ![\->]
 Star <- '*' !'*'
 Slash <- '/' !'='
 Percent <- '%'
-Colon <- ':' ![:"]
+Colon <- ':' ![:="]
 Lt <- '<' !'='
 Gt <- '>' !'='
 Eq <- '=' ![=>]

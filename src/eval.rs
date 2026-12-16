@@ -323,6 +323,13 @@ enum EvalExpr {
         name: Rc<str>,
         fields: Rc<[(Rc<str>, EvalExprRef)]>,
     },
+    AnonRecord {
+        fields: Rc<[(Rc<str>, EvalExprRef)]>,
+    },
+    RecordUpdate {
+        base: EvalExprRef,
+        ops: Rc<[(Rc<str>, bool, EvalExprRef)]>,
+    },
     FieldAccess {
         target: EvalExprRef,
         field: Rc<str>,
@@ -413,6 +420,10 @@ enum EvalPattern {
         fields: Box<[(Rc<str>, EvalPattern)]>,
     },
     Or(Box<[EvalPattern]>),
+    AnonRecord {
+        fields: Box<[(Rc<str>, EvalPattern)]>,
+        rest: Option<Rc<str>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1068,6 +1079,10 @@ struct Program {
     ctors: BTreeMap<String, CtorDef>,
     module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>>,
     ctor_order: BTreeMap<String, usize>,
+    derived_functors: BTreeSet<String>,
+    derived_foldables: BTreeSet<String>,
+    derived_traversables: BTreeSet<String>,
+    derived_via: BTreeMap<(String, String), String>,
     class_methods: BTreeMap<String, ClassMethodDispatch>,
     class_method_table: Vec<(Rc<str>, ClassMethodDispatch)>,
     class_method_indices: BTreeMap<String, usize>,
@@ -1110,6 +1125,10 @@ impl Program {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
+        let mut derived_functors = BTreeSet::new();
+        let mut derived_foldables = BTreeSet::new();
+        let mut derived_traversables = BTreeSet::new();
+        let mut derived_via = BTreeMap::new();
         let mut module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
@@ -1360,6 +1379,9 @@ impl Program {
             ("FS", "Fin", 1),
             ("Nil", "Vec", 0),
             ("Cons", "Vec", 2),
+            ("Sum", "Sum", 1),
+            ("Product", "Product", 1),
+            ("Generically", "Generically", 1),
         ]
         .into_iter()
         .enumerate()
@@ -1903,8 +1925,31 @@ impl Program {
                     name,
                     params,
                     ctors: cs,
+                    deriving,
+                    deriving_via,
                     ..
                 } => {
+                    for cls in deriving {
+                        match cls.as_str() {
+                            "Functor" => {
+                                derived_functors.insert(name.clone());
+                            }
+                            "Foldable" => {
+                                derived_foldables.insert(name.clone());
+                            }
+                            "Traversable" => {
+                                derived_traversables.insert(name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    for clause in deriving_via {
+                        if let Some(via_head) = type_expr_head_con(&clause.via.node) {
+                            for cls in &clause.classes {
+                                derived_via.insert((cls.clone(), name.clone()), via_head.clone());
+                            }
+                        }
+                    }
                     let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                     for (ord_idx, c) in cs.iter().enumerate() {
                         ctor_order.insert(c.node.name.clone(), ord_idx);
@@ -2136,6 +2181,10 @@ impl Program {
             ctors,
             module_ctors,
             ctor_order,
+            derived_functors,
+            derived_foldables,
+            derived_traversables,
+            derived_via,
             class_methods,
             class_method_table,
             class_method_indices,
@@ -2349,6 +2398,26 @@ fn lower_pattern(
                 .map(|p| lower_pattern(&p.node, locals, binding_count))
                 .collect();
             EvalPattern::Or(lowered.into_boxed_slice())
+        }
+        Pattern::AnonRecord { fields, rest } => {
+            let lowered: Vec<(Rc<str>, EvalPattern)> = fields
+                .iter()
+                .map(|(fname, fpat)| {
+                    (
+                        Rc::from(fname.as_str()),
+                        lower_pattern(&fpat.node, locals, binding_count),
+                    )
+                })
+                .collect();
+            let rest = rest.as_ref().map(|r| {
+                locals.insert(r.clone());
+                *binding_count += 1;
+                Rc::from(r.as_str())
+            });
+            EvalPattern::AnonRecord {
+                fields: lowered.into_boxed_slice(),
+                rest,
+            }
         }
     }
 }
@@ -2773,6 +2842,32 @@ fn lower_expr_node(
             EvalExpr::Record {
                 name: Rc::from(name.as_str()),
                 fields: Rc::from(lowered_fields),
+            }
+        }
+        Expr::AnonRecord { fields } => {
+            let lowered_fields: Vec<(Rc<str>, EvalExprRef)> = fields
+                .iter()
+                .map(|(k, v)| (Rc::from(k.as_str()), lower_expr(v, locals, ctx)))
+                .collect();
+            EvalExpr::AnonRecord {
+                fields: Rc::from(lowered_fields),
+            }
+        }
+        Expr::RecordUpdate { base, ops } => {
+            let lowered_base = lower_expr(base, locals, ctx);
+            let lowered_ops: Vec<(Rc<str>, bool, EvalExprRef)> = ops
+                .iter()
+                .map(|op| {
+                    (
+                        Rc::from(op.field.as_str()),
+                        op.is_update,
+                        lower_expr(&op.value, locals, ctx),
+                    )
+                })
+                .collect();
+            EvalExpr::RecordUpdate {
+                base: lowered_base,
+                ops: Rc::from(lowered_ops),
             }
         }
         Expr::FieldAccess { target, field } => {
@@ -3805,6 +3900,26 @@ enum Frame {
         idx: usize,
         env: Env,
     },
+    MakeAnonRecord {
+        current_field: Rc<str>,
+        done: Vec<(Rc<str>, RuntimeVal)>,
+        fields: Rc<[(Rc<str>, EvalExprRef)]>,
+        idx: usize,
+        env: Env,
+    },
+    RecordUpdateBase {
+        ops: Rc<[(Rc<str>, bool, EvalExprRef)]>,
+        env: Env,
+    },
+    RecordUpdateOp {
+        base_fields: Vec<(String, RuntimeVal)>,
+        current_field: Rc<str>,
+        is_update: bool,
+        done: Vec<(Rc<str>, bool, RuntimeVal)>,
+        ops: Rc<[(Rc<str>, bool, EvalExprRef)]>,
+        idx: usize,
+        env: Env,
+    },
     FieldAccess {
         field: Rc<str>,
     },
@@ -3910,6 +4025,12 @@ enum TraverseKind {
     Map(Vec<RuntimeVal>),
     Array(Box<(RuntimeVal, RuntimeVal)>),
     DenseArray,
+    DerivedData {
+        type_name: String,
+        ctor_name: String,
+        type_module: Option<String>,
+        field_names: Option<Vec<String>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -3960,6 +4081,14 @@ enum StdHoState {
         tail: bool,
     },
     WrapRightTail {
+        tail: bool,
+    },
+    WrapDerivedDataTail {
+        type_name: String,
+        ctor_name: String,
+        type_module: Option<String>,
+        prefix: Vec<RuntimeVal>,
+        field_names: Option<Vec<String>>,
         tail: bool,
     },
     WrapNonEmptyHead {
@@ -5177,6 +5306,45 @@ impl<'a> Machine<'a> {
                 } else {
                     Err(Self::err("E01011", "empty record literal"))
                 }
+            }
+            EvalExpr::AnonRecord { fields } => {
+                if let Some((fname, fexpr)) = fields.first() {
+                    self.kont.push(Frame::MakeAnonRecord {
+                        current_field: Rc::clone(fname),
+                        done: Vec::with_capacity(fields.len()),
+                        fields: Rc::clone(fields),
+                        idx: 1,
+                        env: env.clone(),
+                    });
+                    Ok(Control::Eval {
+                        expr: fexpr.clone(),
+                        env,
+                        tail: false,
+                    })
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Record".to_owned(),
+                            ctor_name: "__Record".to_owned(),
+                            type_module: None,
+                            fields: Vec::new(),
+                            field_names: Some(Vec::new()),
+                            test_registration: None,
+                        },
+                        tail,
+                    })
+                }
+            }
+            EvalExpr::RecordUpdate { base, ops } => {
+                self.kont.push(Frame::RecordUpdateBase {
+                    ops: Rc::clone(ops),
+                    env: env.clone(),
+                });
+                Ok(Control::Eval {
+                    expr: base.clone(),
+                    env,
+                    tail: false,
+                })
             }
             EvalExpr::FieldAccess { target, field } => {
                 self.kont.push(Frame::FieldAccess {
@@ -6497,6 +6665,161 @@ impl<'a> Machine<'a> {
                     }))
                 }
             }
+            Frame::MakeAnonRecord {
+                current_field,
+                mut done,
+                fields,
+                idx,
+                env,
+            } => {
+                done.push((current_field, val));
+                if let Some((next_field, next_expr)) = fields.get(idx) {
+                    let next_field = Rc::clone(next_field);
+                    let next_expr = next_expr.clone();
+                    self.kont.push(Frame::MakeAnonRecord {
+                        current_field: next_field,
+                        done,
+                        fields,
+                        idx: idx + 1,
+                        env: env.clone(),
+                    });
+                    Ok(StepResult::Next(Control::Eval {
+                        expr: next_expr,
+                        env,
+                        tail: false,
+                    }))
+                } else {
+                    let mut pairs: Vec<(String, RuntimeVal)> = done
+                        .into_iter()
+                        .map(|(k, v)| (k.as_ref().to_owned(), v))
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let (names, vals): (Vec<String>, Vec<RuntimeVal>) = pairs.into_iter().unzip();
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Record".to_owned(),
+                            ctor_name: "__Record".to_owned(),
+                            type_module: None,
+                            fields: vals,
+                            field_names: Some(names),
+                            test_registration: None,
+                        },
+                        tail,
+                    }))
+                }
+            }
+            Frame::RecordUpdateBase { ops, env } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::RecordUpdateBase { ops, env });
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                let RuntimeVal::Data {
+                    fields,
+                    field_names: Some(names),
+                    ..
+                } = val
+                else {
+                    return Err(Self::err("E02108", "record update target is not a record"));
+                };
+                let base_fields: Vec<(String, RuntimeVal)> =
+                    names.into_iter().zip(fields).collect();
+                if let Some((fname, is_upd, fexpr)) = ops.first() {
+                    self.kont.push(Frame::RecordUpdateOp {
+                        base_fields,
+                        current_field: Rc::clone(fname),
+                        is_update: *is_upd,
+                        done: Vec::with_capacity(ops.len()),
+                        ops: Rc::clone(&ops),
+                        idx: 1,
+                        env: env.clone(),
+                    });
+                    Ok(StepResult::Next(Control::Eval {
+                        expr: fexpr.clone(),
+                        env,
+                        tail: false,
+                    }))
+                } else {
+                    let mut pairs = base_fields;
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let (names, vals): (Vec<String>, Vec<RuntimeVal>) = pairs.into_iter().unzip();
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Record".to_owned(),
+                            ctor_name: "__Record".to_owned(),
+                            type_module: None,
+                            fields: vals,
+                            field_names: Some(names),
+                            test_registration: None,
+                        },
+                        tail,
+                    }))
+                }
+            }
+            Frame::RecordUpdateOp {
+                mut base_fields,
+                current_field,
+                is_update,
+                mut done,
+                ops,
+                idx,
+                env,
+            } => {
+                done.push((current_field, is_update, val));
+                if let Some((next_field, next_upd, next_expr)) = ops.get(idx) {
+                    let next_field = Rc::clone(next_field);
+                    let next_upd = *next_upd;
+                    let next_expr = next_expr.clone();
+                    self.kont.push(Frame::RecordUpdateOp {
+                        base_fields,
+                        current_field: next_field,
+                        is_update: next_upd,
+                        done,
+                        ops,
+                        idx: idx + 1,
+                        env: env.clone(),
+                    });
+                    Ok(StepResult::Next(Control::Eval {
+                        expr: next_expr,
+                        env,
+                        tail: false,
+                    }))
+                } else {
+                    for (fname, is_upd, fval) in done {
+                        if let Some(pos) = base_fields.iter().position(|(k, _)| k == fname.as_ref())
+                        {
+                            if is_upd {
+                                base_fields[pos].1 = fval;
+                            } else {
+                                return Err(Self::err(
+                                    "E02108",
+                                    format!("duplicate field `{fname}` in record extension"),
+                                ));
+                            }
+                        } else if is_upd {
+                            return Err(Self::err(
+                                "E02108",
+                                format!("missing field `{fname}` in record update"),
+                            ));
+                        } else {
+                            base_fields.push((fname.as_ref().to_owned(), fval));
+                        }
+                    }
+                    base_fields.sort_by(|a, b| a.0.cmp(&b.0));
+                    let (names, vals): (Vec<String>, Vec<RuntimeVal>) =
+                        base_fields.into_iter().unzip();
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Data {
+                            type_name: "Record".to_owned(),
+                            ctor_name: "__Record".to_owned(),
+                            type_module: None,
+                            fields: vals,
+                            field_names: Some(names),
+                            test_registration: None,
+                        },
+                        tail,
+                    }))
+                }
+            }
             Frame::FieldAccess { field } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::FieldAccess { field });
@@ -7779,6 +8102,39 @@ impl<'a> Machine<'a> {
                         }));
                         self.apply_saturated_ctrl(f, vec![last], false)
                     }
+                    RuntimeVal::Data {
+                        type_name,
+                        ctor_name,
+                        type_module,
+                        mut fields,
+                        field_names,
+                        ..
+                    } if self.program.derived_functors.contains(&type_name) => {
+                        if let Some(last) = fields.pop() {
+                            self.kont
+                                .push(Frame::StdHo(StdHoState::WrapDerivedDataTail {
+                                    type_name,
+                                    ctor_name,
+                                    type_module,
+                                    prefix: fields,
+                                    field_names,
+                                    tail,
+                                }));
+                            self.apply_saturated_ctrl(f, vec![last], false)
+                        } else {
+                            Ok(Control::ApplyVal {
+                                val: RuntimeVal::Data {
+                                    type_name,
+                                    ctor_name,
+                                    type_module,
+                                    fields,
+                                    field_names,
+                                    test_registration: None,
+                                },
+                                tail,
+                            })
+                        }
+                    }
                     _ => Err(Self::err("E02114", "no Functor instance for runtime value")),
                 }
             }
@@ -8211,7 +8567,9 @@ impl<'a> Machine<'a> {
             ("Foldable.foldMap", [_, _]) => {
                 let container = args.pop().unwrap();
                 let f = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = extract_foldable_elems(&container)?.into();
+                let mut rem: VecDeque<RuntimeVal> =
+                    extract_foldable_elems_with(&container, &self.program.derived_foldables)?
+                        .into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::FoldMap {
                         f: f.clone(),
@@ -8232,7 +8590,8 @@ impl<'a> Machine<'a> {
                 let container = args.pop().unwrap();
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
-                let mut rem = extract_foldable_elems(&container)?;
+                let mut rem =
+                    extract_foldable_elems_with(&container, &self.program.derived_foldables)?;
                 if let Some(last) = rem.pop() {
                     self.kont.push(Frame::StdHo(StdHoState::Foldr {
                         f: f.clone(),
@@ -8248,7 +8607,9 @@ impl<'a> Machine<'a> {
                 let container = args.pop().unwrap();
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = extract_foldable_elems(&container)?.into();
+                let mut rem: VecDeque<RuntimeVal> =
+                    extract_foldable_elems_with(&container, &self.program.derived_foldables)?
+                        .into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::Foldl {
                         f: f.clone(),
@@ -8288,7 +8649,10 @@ impl<'a> Machine<'a> {
                         tail,
                     }),
                     _ => {
-                        let (kind, elems) = unpack_traversable(&container)?;
+                        let (kind, elems) = unpack_traversable_with(
+                            &container,
+                            &self.program.derived_traversables,
+                        )?;
                         let mut rem: VecDeque<RuntimeVal> = elems.into();
                         if let Some(first) = rem.pop_front() {
                             self.kont.push(Frame::StdHo(StdHoState::Traverse {
@@ -8336,7 +8700,10 @@ impl<'a> Machine<'a> {
                         tail,
                     }),
                     _ => {
-                        let (kind, elems) = unpack_traversable(&container)?;
+                        let (kind, elems) = unpack_traversable_with(
+                            &container,
+                            &self.program.derived_traversables,
+                        )?;
                         let val = if elems.is_empty() {
                             let empty_c = wrap_traversable_container(Vec::new(), &kind)?;
                             applicative_pure_for_head(empty_c, head.as_deref())
@@ -8355,7 +8722,9 @@ impl<'a> Machine<'a> {
                 let container = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
-                let mut rem: VecDeque<RuntimeVal> = extract_foldable_elems(&container)?.into();
+                let mut rem: VecDeque<RuntimeVal> =
+                    extract_foldable_elems_with(&container, &self.program.derived_foldables)?
+                        .into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::MapM_ {
                         f: f.clone(),
@@ -8375,7 +8744,8 @@ impl<'a> Machine<'a> {
             ("Foldable.sequence_", [_]) => {
                 let container = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.clone());
-                let elems = extract_foldable_elems(&container)?;
+                let elems =
+                    extract_foldable_elems_with(&container, &self.program.derived_foldables)?;
                 let val = if elems.is_empty() {
                     applicative_pure_for_head(RuntimeVal::Unit, head.as_deref())
                 } else {
@@ -9008,6 +9378,27 @@ impl<'a> Machine<'a> {
                 },
                 tail,
             })),
+            StdHoState::WrapDerivedDataTail {
+                type_name,
+                ctor_name,
+                type_module,
+                mut prefix,
+                field_names,
+                tail,
+            } => {
+                prefix.push(val);
+                Ok(StepResult::Next(Control::ApplyVal {
+                    val: RuntimeVal::Data {
+                        type_name,
+                        ctor_name,
+                        type_module,
+                        fields: prefix,
+                        field_names,
+                        test_registration: None,
+                    },
+                    tail,
+                }))
+            }
             StdHoState::WrapNonEmptyHead { f, tail_list, tail } => {
                 let RuntimeVal::List(cell) = tail_list else {
                     return Err(Self::err("E02101", "corrupt NonEmpty tail"));
@@ -9090,7 +9481,12 @@ impl<'a> Machine<'a> {
             } => {
                 let next_acc = match acc {
                     None => val,
-                    Some(prev) => semigroup_append_vals(prev, val, &self.program.ctor_order)?,
+                    Some(prev) => semigroup_append_vals(
+                        prev,
+                        val,
+                        &self.program.ctor_order,
+                        &self.program.derived_via,
+                    )?,
                 };
                 if let Some(next) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::FoldMap {
@@ -12340,9 +12736,12 @@ impl<'a> Machine<'a> {
             ("RealFrac.ceiling", [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
             ("RealFrac.truncate", [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
             ("RealFrac.round", [_v]) => self.eval_builtin_fn("Ratio.round", args),
-            ("Semigroup.append", [a, b]) => {
-                semigroup_append_vals(a.clone(), b.clone(), &self.program.ctor_order)
-            }
+            ("Semigroup.append", [a, b]) => semigroup_append_vals(
+                a.clone(),
+                b.clone(),
+                &self.program.ctor_order,
+                &self.program.derived_via,
+            ),
             ("Monoid.mempty", []) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(mempty_for_type_expr(hint))
@@ -12352,7 +12751,12 @@ impl<'a> Machine<'a> {
                 let mut iter = xs.into_iter();
                 if let Some(mut acc) = iter.next() {
                     for x in iter {
-                        acc = semigroup_append_vals(acc, x, &self.program.ctor_order)?;
+                        acc = semigroup_append_vals(
+                            acc,
+                            x,
+                            &self.program.ctor_order,
+                            &self.program.derived_via,
+                        )?;
                     }
                     Ok(acc)
                 } else {
@@ -13025,7 +13429,23 @@ fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
     }
 }
 
+fn type_expr_head_con(ty: &TypeExpr) -> Option<String> {
+    match ty {
+        TypeExpr::Con(n) => Some(n.clone()),
+        TypeExpr::App(f, _) => type_expr_head_con(&f.node),
+        _ => None,
+    }
+}
+
 fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    static EMPTY: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(BTreeSet::new);
+    extract_foldable_elems_with(val, &EMPTY)
+}
+
+fn extract_foldable_elems_with(
+    val: &RuntimeVal,
+    derived_foldables: &BTreeSet<String>,
+) -> EvalRes<Vec<RuntimeVal>> {
     match val {
         RuntimeVal::List(cell) => Ok(list_cell_to_vec(cell)),
         RuntimeVal::Data {
@@ -13051,6 +13471,9 @@ fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
             .into_iter()
             .map(|(_, v)| v)
             .collect()),
+        RuntimeVal::Data {
+            type_name, fields, ..
+        } if derived_foldables.contains(type_name) => Ok(fields.clone()),
         _ => Err(Machine::err(
             "E02114",
             "no Foldable instance for runtime value",
@@ -13058,7 +13481,16 @@ fn extract_foldable_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
     }
 }
 
+#[allow(dead_code)]
 fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal>)> {
+    static EMPTY: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(BTreeSet::new);
+    unpack_traversable_with(val, &EMPTY)
+}
+
+fn unpack_traversable_with(
+    val: &RuntimeVal,
+    derived_traversables: &BTreeSet<String>,
+) -> EvalRes<(TraverseKind, Vec<RuntimeVal>)> {
     match val {
         RuntimeVal::List(cell) => Ok((TraverseKind::List, list_cell_to_vec(cell))),
         RuntimeVal::Data {
@@ -13102,6 +13534,22 @@ fn unpack_traversable(val: &RuntimeVal) -> EvalRes<(TraverseKind, Vec<RuntimeVal
             arr.elems.to_vec(),
         )),
         RuntimeVal::DenseArrayVal(elems) => Ok((TraverseKind::DenseArray, elems.to_vec())),
+        RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            type_module,
+            fields,
+            field_names,
+            ..
+        } if derived_traversables.contains(type_name) => Ok((
+            TraverseKind::DerivedData {
+                type_name: type_name.clone(),
+                ctor_name: ctor_name.clone(),
+                type_module: type_module.clone(),
+                field_names: field_names.clone(),
+            },
+            fields.clone(),
+        )),
         _ => Err(Machine::err(
             "E02114",
             "no Traversable instance for runtime value",
@@ -13143,6 +13591,19 @@ fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> Eva
             elems: Rc::from(vals),
         }))),
         TraverseKind::DenseArray => Ok(RuntimeVal::DenseArrayVal(Rc::from(vals))),
+        TraverseKind::DerivedData {
+            type_name,
+            ctor_name,
+            type_module,
+            field_names,
+        } => Ok(RuntimeVal::Data {
+            type_name: type_name.clone(),
+            ctor_name: ctor_name.clone(),
+            type_module: type_module.clone(),
+            fields: vals,
+            field_names: field_names.clone(),
+            test_registration: None,
+        }),
     }
 }
 
@@ -13374,6 +13835,7 @@ fn semigroup_append_vals(
     a: RuntimeVal,
     b: RuntimeVal,
     ctor_order: &BTreeMap<String, usize>,
+    derived_via: &BTreeMap<(String, String), String>,
 ) -> EvalRes<RuntimeVal> {
     match (a, b) {
         (RuntimeVal::ByteString(a), RuntimeVal::ByteString(b)) => {
@@ -13500,7 +13962,12 @@ fn semigroup_append_vals(
         ) if ca == "Just" && cb == "Just" && fa.len() == 1 && fb.len() == 1 => {
             let x = fa.pop().unwrap();
             let y = fb.pop().unwrap();
-            Ok(make_just(semigroup_append_vals(x, y, ctor_order)?))
+            Ok(make_just(semigroup_append_vals(
+                x,
+                y,
+                ctor_order,
+                derived_via,
+            )?))
         }
         (RuntimeVal::Data { ctor_name, .. }, y) if ctor_name == "Left" => Ok(y),
         (ref x @ RuntimeVal::Data { ref ctor_name, .. }, _) if ctor_name == "Right" => {
@@ -13509,9 +13976,133 @@ fn semigroup_append_vals(
         (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
             let mut out = Vec::with_capacity(xs.len());
             for (x, y) in xs.into_iter().zip(ys) {
-                out.push(semigroup_append_vals(x, y, ctor_order)?);
+                out.push(semigroup_append_vals(x, y, ctor_order, derived_via)?);
             }
             Ok(RuntimeVal::Tuple(out))
+        }
+        (
+            RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                type_module: ma,
+                fields: fa,
+                field_names: fna,
+                ..
+            },
+            RuntimeVal::Data {
+                type_name: tb,
+                ctor_name: cb,
+                fields: fb,
+                ..
+            },
+        ) if ta == tb && ca == cb && ta == "Sum" && fa.len() == 1 && fb.len() == 1 => {
+            let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
+                return Err(Machine::err("E02101", "numeric operation on non-number"));
+            };
+            let sum = eval_numeric_binop(BinOp::Add, na, nb).map_err(map_num_err)?;
+            Ok(RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                type_module: ma,
+                fields: vec![sum],
+                field_names: fna,
+                test_registration: None,
+            })
+        }
+        (
+            RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                type_module: ma,
+                fields: fa,
+                field_names: fna,
+                ..
+            },
+            RuntimeVal::Data {
+                type_name: tb,
+                ctor_name: cb,
+                fields: fb,
+                ..
+            },
+        ) if ta == tb && ca == cb && ta == "Product" && fa.len() == 1 && fb.len() == 1 => {
+            let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
+                return Err(Machine::err("E02101", "numeric operation on non-number"));
+            };
+            let prod = eval_numeric_binop(BinOp::Mul, na, nb).map_err(map_num_err)?;
+            Ok(RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                type_module: ma,
+                fields: vec![prod],
+                field_names: fna,
+                test_registration: None,
+            })
+        }
+        (
+            RuntimeVal::Data {
+                type_name: ta,
+                ctor_name: ca,
+                type_module: ma,
+                fields: fa,
+                field_names: fna,
+                ..
+            },
+            RuntimeVal::Data {
+                type_name: tb,
+                ctor_name: cb,
+                fields: fb,
+                ..
+            },
+        ) if ta == tb && ca == cb && fa.len() == fb.len() => {
+            if let Some(via) = derived_via.get(&("Semigroup".to_owned(), ta.clone())) {
+                if via == "Generically" {
+                    let mut out = Vec::with_capacity(fa.len());
+                    for (x, y) in fa.into_iter().zip(fb) {
+                        out.push(semigroup_append_vals(x, y, ctor_order, derived_via)?);
+                    }
+                    return Ok(RuntimeVal::Data {
+                        type_name: ta,
+                        ctor_name: ca,
+                        type_module: ma,
+                        fields: out,
+                        field_names: fna,
+                        test_registration: None,
+                    });
+                }
+                if fa.len() == 1 {
+                    let wa = RuntimeVal::Data {
+                        type_name: via.clone(),
+                        ctor_name: via.clone(),
+                        type_module: None,
+                        fields: fa,
+                        field_names: None,
+                        test_registration: None,
+                    };
+                    let wb = RuntimeVal::Data {
+                        type_name: via.clone(),
+                        ctor_name: via.clone(),
+                        type_module: None,
+                        fields: fb,
+                        field_names: None,
+                        test_registration: None,
+                    };
+                    let res = semigroup_append_vals(wa, wb, ctor_order, derived_via)?;
+                    if let RuntimeVal::Data { fields, .. } = res {
+                        return Ok(RuntimeVal::Data {
+                            type_name: ta,
+                            ctor_name: ca,
+                            type_module: ma,
+                            fields,
+                            field_names: fna,
+                            test_registration: None,
+                        });
+                    }
+                }
+            }
+            Err(Machine::err(
+                "E02114",
+                "no Semigroup instance for runtime values",
+            ))
         }
         _ => Err(Machine::err(
             "E02114",
@@ -14687,6 +15278,53 @@ fn try_match_pattern_into(
                         }
                     }
                     MatchIntoStep::Mismatch
+                }
+                (
+                    EvalPattern::AnonRecord {
+                        fields: pfields,
+                        rest,
+                    },
+                    RuntimeVal::Data {
+                        ctor_name,
+                        fields,
+                        field_names: Some(fnames),
+                        ..
+                    },
+                ) if ctor_name == "__Record" => {
+                    let mut matched_names = Vec::with_capacity(pfields.len());
+                    for (fname, fpat) in pfields.iter() {
+                        let Some(idx) = fnames.iter().position(|n| n.as_str() == fname.as_ref())
+                        else {
+                            return MatchIntoStep::Mismatch;
+                        };
+                        matched_names.push(fname.as_ref());
+                        match try_match_pattern_into(fpat, &fields[idx], out) {
+                            MatchIntoStep::Matched => {}
+                            other => return other,
+                        }
+                    }
+                    if let Some(rest_var) = rest {
+                        let mut rest_names = Vec::new();
+                        let mut rest_vals = Vec::new();
+                        for (fname, fval) in fnames.iter().zip(fields.iter()) {
+                            if !matched_names.contains(&fname.as_str()) {
+                                rest_names.push(fname.clone());
+                                rest_vals.push(fval.clone());
+                            }
+                        }
+                        out.push((
+                            Rc::clone(rest_var),
+                            RuntimeVal::Data {
+                                type_name: "Record".to_owned(),
+                                ctor_name: "__Record".to_owned(),
+                                type_module: None,
+                                fields: rest_vals,
+                                field_names: Some(rest_names),
+                                test_registration: None,
+                            },
+                        ));
+                    }
+                    MatchIntoStep::Matched
                 }
                 _ => MatchIntoStep::Mismatch,
             }

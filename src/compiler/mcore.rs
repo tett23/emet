@@ -1579,9 +1579,15 @@ fn collect_free_vars_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTree
                 collect_free_vars_expr(&x.node, bound, out);
             }
         }
-        Expr::Record { fields, .. } => {
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             for (_, e) in fields {
                 collect_free_vars_expr(&e.node, bound, out);
+            }
+        }
+        Expr::RecordUpdate { base, ops } => {
+            collect_free_vars_expr(&base.node, bound, out);
+            for op in ops {
+                collect_free_vars_expr(&op.value.node, bound, out);
             }
         }
         Expr::Case {
@@ -1677,6 +1683,14 @@ fn collect_pat_vars_syntax(pat: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pat_vars_syntax(&p.node, out);
+            }
+        }
+        Pattern::AnonRecord { fields, rest } => {
+            for (_, p) in fields {
+                collect_pat_vars_syntax(&p.node, out);
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
             }
         }
         Pattern::Wildcard
@@ -2159,6 +2173,10 @@ fn compile_single_pattern(
                 default: Some(Box::new(on_fail)),
             })
         }
+        Pattern::AnonRecord { .. } => {
+            // Anonymous record pattern matching is supported by the evaluator; fallback in mcore.
+            Ok(on_match)
+        }
         Pattern::Record { name, fields } => {
             let meta = ctx.get_ctor(name).cloned();
             let tag = meta.as_ref().map_or(0, |m| m.tag);
@@ -2612,6 +2630,32 @@ fn lower_expr(
                 items.push(lower_spanned_expr(ctx, x, scope, false, bag)?);
             }
             Ok(CoreExpr::MakeList(items))
+        }
+        Expr::AnonRecord { fields } => {
+            let mut pairs: Vec<(String, CoreExpr)> = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                pairs.push((k.clone(), lower_spanned_expr(ctx, v, scope, false, bag)?));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let (names, vals): (Vec<String>, Vec<CoreExpr>) = pairs.into_iter().unzip();
+            Ok(CoreExpr::MakeCon {
+                type_name: "Record".to_owned(),
+                type_module: None,
+                tag: 0,
+                ctor_name: "__Record".to_owned(),
+                field_names: Some(names),
+                fields: vals,
+            })
+        }
+        Expr::RecordUpdate { base, ops } => {
+            let mut args = vec![lower_spanned_expr(ctx, base, scope, false, bag)?];
+            for op in ops {
+                args.push(lower_spanned_expr(ctx, &op.value, scope, false, bag)?);
+            }
+            Ok(args
+                .into_iter()
+                .next()
+                .unwrap_or(CoreExpr::Lit(CoreLit::Unit)))
         }
         Expr::Record { name, fields } => {
             let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();

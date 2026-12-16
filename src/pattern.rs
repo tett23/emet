@@ -317,6 +317,7 @@ impl NormPat {
                 head: PatHead::Ctor(name.clone()),
                 args: args.iter().map(|a| Self::from_ast(&a.node, env)).collect(),
             },
+            Pattern::AnonRecord { .. } => Self::Wildcard,
             Pattern::Record { name, fields } => {
                 let declared = env.ctor_fields.get(name);
                 let args = if let Some(order) = declared {

@@ -10,10 +10,10 @@ use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::peg_json::{CstElementType, CstNode, PegSyntaxError};
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
-    DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
-    HandleOpClause, HandleReturnClause, ImportItems, ImportTarget, KindExpr, Module, Multiplicity,
-    Pattern, RecordField, Spanned, TypeArithOp, TypeConstraint, TypeExpr, TypeLit, TypeParam,
-    VisibilitySpec, WhereItem,
+    DataCtor, Decl, DerivingViaClause, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq,
+    GuardBranch, GuardCond, HandleOpClause, HandleReturnClause, ImportItems, ImportTarget,
+    KindExpr, Module, Multiplicity, Pattern, RecordField, RecordUpdateOp, Spanned, TypeArithOp,
+    TypeConstraint, TypeExpr, TypeLit, TypeParam, VisibilitySpec, WhereItem,
 };
 use crate::syntax::{LosslessTokKind, LosslessToken};
 
@@ -324,11 +324,10 @@ fn lossless_kind(kind: &str, text: &str) -> Result<Option<LosslessTokKind>, ()> 
         "Semi" => LosslessTokKind::Semi,
         "Dot" => LosslessTokKind::Dot,
         "At" => LosslessTokKind::At,
-        "ColonColon" | "Arrow" | "FatArrow" | "Pow" | "Concat" | "EqEq" | "Neq" | "Le" | "Ge"
-        | "AndAnd" | "OrOr" | "Plus" | "Minus" | "Star" | "Slash" | "Percent" | "Colon" | "Lt"
-        | "Gt" | "Eq" | "Pipe" | "Question" | "RowOpen" | "RowClose" | "Backslash" => {
-            LosslessTokKind::Op(text.to_owned())
-        }
+        "ColonColon" | "ColonEq" | "Arrow" | "FatArrow" | "Pow" | "Concat" | "EqEq" | "Neq"
+        | "Le" | "Ge" | "AndAnd" | "OrOr" | "Plus" | "Minus" | "Star" | "Slash" | "Percent"
+        | "Colon" | "Lt" | "Gt" | "Eq" | "Pipe" | "Question" | "RowOpen" | "RowClose"
+        | "Backslash" => LosslessTokKind::Op(text.to_owned()),
         k if RECOVERY_KINDS.contains(&k) => LosslessTokKind::Other(text.to_owned()),
         _ => return Err(()),
     }))
@@ -1040,13 +1039,13 @@ fn conversions(kind: &str) -> &'static [Conv] {
     match kind {
         "Expr" | "OrC" | "AndC" | "CmpC" | "CatC" | "OrT" | "AndT" | "CmpT" | "CatT" | "Add"
         | "Mul" | "Unary" | "App" | "LazyE" | "Postfix" | "Paren" | "ListE" | "RecordE"
-        | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform" | "Handle"
-        | "Assume" | "Lambda" => &[Conv::Expr],
+        | "AnonRecordE" | "QualE" | "ConE" | "VarE" | "ResumeE" | "LitE" | "Case" | "Perform"
+        | "Handle" | "Assume" | "Lambda" => &[Conv::Expr],
         "TypeHole" | "EffType" | "QttDepFun" | "DepFun" | "FunType" | "TBin" | "TMul" | "TApp"
-        | "TParen" | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower"
+        | "TParen" | "TRecord" | "Refinement" | "TUnit" | "TNum" | "TLit" | "TUpper" | "TLower"
         | "ForallType" | "TRowArg" => &[Conv::Type],
         "OrPat" | "Pat" | "PatApp" | "PLazy" | "PatCon" | "PUpper" | "PWild" | "PVar" | "PLit"
-        | "PNeg" | "PList" | "PParen" => &[Conv::Pattern],
+        | "PNeg" | "PList" | "PParen" | "AnonRecordPat" => &[Conv::Pattern],
         "Kind" => &[Conv::Kind],
         "KindAtom" => &[Conv::KindAtom],
         "AnnValue" => &[Conv::AnnotationValue],
@@ -1155,7 +1154,8 @@ fn top_decl(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<Decl>>> {
     };
     let decl = match base_kind(&body.kind) {
         "ImportDecl" => Some(import_decl(cx, body, annotations, vis)?),
-        "DataDecl" => data_decl(cx, body, annotations, vis)?,
+        "DataDecl" => data_decl(cx, body, annotations, vis, false)?,
+        "NewtypeDecl" => data_decl(cx, body, annotations, vis, true)?,
         "TypeDecl" => type_decl(cx, body, annotations, vis)?,
         "ClassDecl" => class_decl(cx, body, annotations, vis)?,
         "EffectDecl" => effect_decl(cx, body, annotations, vis)?,
@@ -1517,6 +1517,7 @@ fn data_decl(
     n: &CstNode,
     annotations: Vec<Annotation>,
     vis: VisibilitySpec,
+    is_newtype: bool,
 ) -> R<Option<Decl>> {
     let e = els(n);
     let name = tok_text(
@@ -1556,16 +1557,39 @@ fn data_decl(
             }
         }
     }
-    let deriving = match find(&e, "Deriving") {
-        Some(d) => els(d)
-            .into_iter()
+    if is_newtype && let Some(c) = find(&e, "DataCtor") {
+        match data_ctor(cx, c)? {
+            Some(ctor) => ctors.push(ctor),
+            None => return Ok(None),
+        }
+    }
+    let mut deriving = Vec::new();
+    let mut deriving_via = Vec::new();
+    for d in e.iter().copied().filter(|c| kind_is(c, "Deriving")) {
+        let de = els(d);
+        let classes: Vec<String> = de
+            .iter()
+            .copied()
             .filter(|c| kind_is(c, "DerivingClasses"))
             .flat_map(els)
             .filter(|c| tok(c, "Upper"))
             .map(|c| Ok(cx.text(c)?.to_owned()))
-            .collect::<R<_>>()?,
-        None => Vec::new(),
-    };
+            .collect::<R<_>>()?;
+        if let Some(via_idx) = de.iter().position(|c| tok(c, "KwVia")) {
+            let Some(via_node) = de.get(via_idx + 1).copied() else {
+                return malformed("deriving via without type");
+            };
+            let Some(via_ty) = type_expr(cx, via_node)? else {
+                return Ok(None);
+            };
+            deriving_via.push(DerivingViaClause {
+                classes,
+                via: via_ty,
+            });
+        } else {
+            deriving.extend(classes);
+        }
+    }
     Ok(Some(Decl::Data {
         annotations,
         vis,
@@ -1573,6 +1597,8 @@ fn data_decl(
         params,
         ctors,
         deriving,
+        deriving_via,
+        is_newtype,
     }))
 }
 
@@ -2351,6 +2377,29 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                 }
             }
         }
+        "TRecord" => {
+            let span = cx.whole(n)?;
+            let mut fields = Vec::new();
+            for f in e.iter().copied().filter(|c| kind_is(c, "RecTypeField")) {
+                let fe = els(f);
+                let [fname, _, fty] = fe.as_slice() else {
+                    return malformed("record type field");
+                };
+                let Some(ty) = type_expr(cx, fty)? else {
+                    return Ok(None);
+                };
+                fields.push((tok_text(cx, fname, "Lower")?, ty));
+            }
+            let tail = if let Some(pipe_pos) = e.iter().position(|c| tok(c, "Pipe")) {
+                let Some(t) = e.get(pipe_pos + 1).copied() else {
+                    return malformed("record row tail");
+                };
+                Some(Spanned::new(tok_text(cx, t, "Lower")?, cx.range(t)?))
+            } else {
+                None
+            };
+            Spanned::new(TypeExpr::Record { fields, tail }, span)
+        }
         "Refinement" => {
             let span = cx.whole(n)?;
             let [_, var, _, base, _, pred, _] = e.as_slice() else {
@@ -2630,6 +2679,27 @@ fn pattern_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
                 _ => Pattern::Con { name, args },
             }
         }
+        "AnonRecordPat" => {
+            let mut fields = Vec::new();
+            for f in e.iter().copied().filter(|c| kind_is(c, "RecordPatField")) {
+                let fe = els(f);
+                let fname = tok_text(cx, fe[0], "Lower")?;
+                let pat = match fe.get(2) {
+                    Some(p) => pattern(cx, p)?,
+                    None => Spanned::new(Pattern::Var(fname.clone()), cx.range(fe[0])?),
+                };
+                fields.push((fname, pat));
+            }
+            let rest = if let Some(pipe_pos) = e.iter().position(|c| tok(c, "Pipe")) {
+                let Some(t) = e.get(pipe_pos + 1).copied() else {
+                    return malformed("record pattern rest");
+                };
+                Some(tok_text(cx, t, "Lower")?)
+            } else {
+                None
+            };
+            Pattern::AnonRecord { fields, rest }
+        }
         "PWild" => Pattern::Wildcard,
         "PVar" => Pattern::Var(tok_text(cx, first_el(n)?, "Lower")?),
         "PLit" => {
@@ -2879,6 +2949,46 @@ fn expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
             ),
             cx.whole(n)?,
         )),
+        "AnonRecordE" => {
+            let span = cx.whole(n)?;
+            if let Some(pipe_pos) = e.iter().position(|c| tok(c, "Pipe")) {
+                let base = expr(
+                    cx,
+                    e.get(pipe_pos - 1)
+                        .copied()
+                        .map_or_else(|| malformed("record update base"), Ok)?,
+                )?;
+                let mut ops = Vec::new();
+                for op_node in e.iter().copied().filter(|c| kind_is(c, "RecordUpdateOp")) {
+                    let oe = els(op_node);
+                    let [fname, op_tok, val_node] = oe.as_slice() else {
+                        return malformed("record update op");
+                    };
+                    ops.push(RecordUpdateOp {
+                        field: tok_text(cx, fname, "Lower")?,
+                        is_update: tok(op_tok, "ColonEq"),
+                        value: expr(cx, val_node)?,
+                    });
+                }
+                Ok(Spanned::new(
+                    Expr::RecordUpdate {
+                        base: Box::new(base),
+                        ops,
+                    },
+                    span,
+                ))
+            } else {
+                let mut fields = Vec::new();
+                for f in e.iter().copied().filter(|c| kind_is(c, "RecordField")) {
+                    let fe = els(f);
+                    let [fname, _, v] = fe.as_slice() else {
+                        return malformed("record field");
+                    };
+                    fields.push((tok_text(cx, fname, "Lower")?, expr(cx, v)?));
+                }
+                Ok(Spanned::new(Expr::AnonRecord { fields }, span))
+            }
+        }
         "RecordE" => {
             let span = cx.whole(n)?;
             let name = tok_text(cx, e[0], "Upper")?;

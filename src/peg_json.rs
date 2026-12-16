@@ -2290,6 +2290,8 @@ fn convert_decl(v: &AstValue, bag: &mut DiagnosticBag, file: &str) -> Result<Dec
                 params,
                 ctors,
                 deriving,
+                deriving_via: Vec::new(),
+                is_newtype: false,
             })
         }
         "ClassDecl" => {
