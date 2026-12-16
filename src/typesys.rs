@@ -14654,6 +14654,14 @@ fn qtt_bind_pattern(pat: &Pattern, mult: Multiplicity, env: &mut BTreeMap<String
                 qtt_bind_pattern(&p.node, mult, env);
             }
         }
+        Pattern::AnonRecord { fields, rest } => {
+            for (_, p) in fields {
+                qtt_bind_pattern(&p.node, mult, env);
+            }
+            if let Some(rest_name) = rest {
+                env.insert(rest_name.clone(), mult);
+            }
+        }
         Pattern::Or(ps) => {
             for p in ps {
                 qtt_bind_pattern(&p.node, mult, env);
@@ -14770,10 +14778,29 @@ fn qtt_usage_expr(
             }
             out
         }
-        Expr::Record { fields, .. } => {
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             let mut out = BTreeMap::new();
             for (_, x) in fields {
                 let u = qtt_usage_expr(&x.node, x.span, erased, env, top_sigs, file, source, bag);
+                out = qtt_add_maps(out, u);
+            }
+            out
+        }
+        Expr::RecordUpdate { base, ops } => {
+            let mut out = qtt_usage_expr(
+                &base.node, base.span, erased, env, top_sigs, file, source, bag,
+            );
+            for op in ops {
+                let u = qtt_usage_expr(
+                    &op.value.node,
+                    op.value.span,
+                    erased,
+                    env,
+                    top_sigs,
+                    file,
+                    source,
+                    bag,
+                );
                 out = qtt_add_maps(out, u);
             }
             out
