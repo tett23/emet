@@ -23,3 +23,21 @@ pub intersection :: Ord a => Set a -> Set a -> Set a
 pub difference :: Ord a => Set a -> Set a -> Set a
 
 pub isSubsetOf :: Ord a => Set a -> Set a -> Bool
+
+pub filter :: (a -> Bool) -> Set a -> Set a
+
+pub map :: Ord b => (a -> b) -> Set a -> Set b
+
+pub foldl' :: (b -> a -> b) -> b -> Set a -> b
+
+pub foldr :: (a -> b -> b) -> b -> Set a -> b
+
+pub disjoint :: Ord a => Set a -> Set a -> Bool
+
+pub isProperSubsetOf :: Ord a => Set a -> Set a -> Bool
+
+pub unions :: Ord a => List (Set a) -> Set a
+
+pub lookupMin :: Set a -> Maybe a
+
+pub lookupMax :: Set a -> Maybe a

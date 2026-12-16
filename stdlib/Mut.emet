@@ -1,0 +1,22 @@
+import std::Ix
+import std::Array
+
+pub runMut :: forall a (e :: Row). (Unit -> <Mut | e> a) -> <|e> a
+
+pub newMutRef :: a -> <Mut> (MutRef a)
+
+pub readMutRef :: MutRef a -> <Mut> a
+
+pub writeMutRef :: MutRef a -> a -> <Mut> Unit
+
+pub modifyMutRef :: MutRef a -> (a -> a) -> <Mut> Unit
+
+pub newMutArray :: Ix i => (i, i) -> e -> <Mut> (MutArray i e)
+
+pub readMutArray :: Ix i => MutArray i e -> i -> <Mut> (Maybe e)
+
+pub writeMutArray :: Ix i => MutArray i e -> i -> e -> <Mut> Bool
+
+pub boundsMutArray :: MutArray i e -> <Mut> (i, i)
+
+pub freezeMutArray :: MutArray i e -> <Mut> (Array i e)

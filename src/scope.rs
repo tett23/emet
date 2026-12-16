@@ -371,8 +371,62 @@ impl ExportedModuleSymbols {
                     out.constructors.insert(c.to_owned());
                 }
             }
-            "List" | "Map" | "Set" | "Char" | "String" | "Symbol" | "Bytes" => {
+            "List" | "Map" | "Set" | "IntMap" | "IntSet" | "Char" | "String" | "Symbol"
+            | "Bytes" => {
                 out.types.insert(norm.to_owned());
+            }
+            "Sequence" => {
+                out.types.insert("Seq".to_owned());
+                out.types.insert("ViewL".to_owned());
+                out.types.insert("ViewR".to_owned());
+                for c in ["EmptyL", "ConsL", "EmptyR", "SnocR"] {
+                    out.constructors.insert(c.to_owned());
+                }
+            }
+            "Tree" => {
+                out.types.insert("Tree".to_owned());
+                out.types.insert("Forest".to_owned());
+                out.constructors.insert("Node".to_owned());
+            }
+            "Graph" => {
+                for t in ["Graph", "Vertex", "Edge", "Bounds"] {
+                    out.types.insert(t.to_owned());
+                }
+            }
+            "Ix" => {
+                out.classes.insert("Ix".to_owned());
+            }
+            "Array" => {
+                out.types.insert("Array".to_owned());
+                out.types.insert("DenseArray".to_owned());
+            }
+            "ST" => {
+                out.effects.insert("ST".to_owned());
+                out.types.insert("STRef".to_owned());
+                out.types.insert("STArray".to_owned());
+            }
+            "Mut" => {
+                out.effects.insert("Mut".to_owned());
+                out.types.insert("MutRef".to_owned());
+                out.types.insert("MutArray".to_owned());
+            }
+            "Vec" => {
+                out.types.insert("Vec".to_owned());
+                out.constructors.insert("Nil".to_owned());
+                out.constructors.insert("Cons".to_owned());
+            }
+            "Fin" => {
+                out.types.insert("Fin".to_owned());
+                out.constructors.insert("FZ".to_owned());
+                out.constructors.insert("FS".to_owned());
+            }
+            "Proxy" => {
+                out.types.insert("Proxy".to_owned());
+                out.constructors.insert("Proxy".to_owned());
+            }
+            "Type.Equality" => {
+                out.types.insert("EqType".to_owned());
+                out.constructors.insert("Refl".to_owned());
             }
             "NonEmpty" => {
                 out.types.insert("NonEmpty".to_owned());
@@ -838,6 +892,7 @@ impl ScopeResolver {
         let builtin_classes: BTreeSet<String> = [
             "Eq",
             "Ord",
+            "Ix",
             "Show",
             "Read",
             "Enum",
@@ -863,6 +918,9 @@ impl ScopeResolver {
 
         let mut builtin_effects = BTreeSet::new();
         let mut builtin_effect_ops: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for eff in ["ST", "Mut"] {
+            builtin_effects.insert(eff.to_owned());
+        }
         for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
             builtin_effects.insert(spec.effect.to_owned());
             builtin_effect_ops
