@@ -1,6 +1,6 @@
 # ADR 0089: peg-hs を上流の現在 HEAD（cd37a7c）へ更新する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

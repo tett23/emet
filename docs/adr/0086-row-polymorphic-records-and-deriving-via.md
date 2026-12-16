@@ -1,6 +1,6 @@
 # ADR 0086: 行多相レコードと `DerivingVia` および構造的 `deriving` 機構の導入
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
