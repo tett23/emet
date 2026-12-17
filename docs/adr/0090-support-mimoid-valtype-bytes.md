@@ -1,6 +1,6 @@
 # ADR 0090: mimoid の ValType::Bytes に対応し最新 HEAD へ追従する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

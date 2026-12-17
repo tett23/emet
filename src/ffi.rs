@@ -2167,6 +2167,7 @@ fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
         MimoidValType::Unknown => "unknown",
         MimoidValType::HostOpaque => "host_opaque",
         MimoidValType::Float64 => "float64",
+        MimoidValType::Bytes => "bytes",
     }
 }
 
@@ -2315,6 +2316,74 @@ mod tests {
         assert_eq!(
             exports[0].get("ret").and_then(JsonValue::as_str),
             Some("float64")
+        );
+    }
+
+    #[test]
+    fn adr0090_i1_mimoid_val_type_str_maps_bytes() {
+        assert_eq!(mimoid_val_type_str(MimoidValType::Bytes), "bytes");
+        let abi = AbiManifest {
+            exports: vec![mimoid::AbiFuncSig {
+                name: "echo_bytes".to_owned(),
+                params: vec![MimoidValType::Bytes],
+                ret: MimoidValType::Bytes,
+            }],
+            ctors: vec![mimoid::AbiCtorSig {
+                name: "BoxBytes".to_owned(),
+                tag: 0,
+                arity: 1,
+                field_types: vec![MimoidValType::Bytes],
+            }],
+            host_effects: vec![mimoid::FrontendHostEffect {
+                eff: Some("BytesEff".to_owned()),
+                op: "HostBytes".to_owned(),
+                params: vec![MimoidValType::Bytes],
+                ret: MimoidValType::Bytes,
+                purity: mimoid::Purity::MutOrHostEffect,
+                import_module: None,
+                import_name: None,
+                metered: false,
+            }],
+            host_opaque_types: Vec::new(),
+        };
+        let json = abi_manifest_to_json(&abi);
+        let exports = json.get("exports").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(
+            exports[0]
+                .get("params")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(JsonValue::as_str),
+            Some("bytes")
+        );
+        assert_eq!(
+            exports[0].get("ret").and_then(JsonValue::as_str),
+            Some("bytes")
+        );
+        let ctors = json.get("ctors").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(
+            ctors[0]
+                .get("field_types")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(JsonValue::as_str),
+            Some("bytes")
+        );
+        let host_effects = json
+            .get("host_effects")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            host_effects[0]
+                .get("params")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(JsonValue::as_str),
+            Some("bytes")
+        );
+        assert_eq!(
+            host_effects[0].get("ret").and_then(JsonValue::as_str),
+            Some("bytes")
         );
     }
 
