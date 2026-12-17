@@ -27,8 +27,9 @@ use crate::profiler::{
     write_profile_stderr,
 };
 use crate::syntax::{Decl, Module, VisibilitySpec, parse_module, validate_source_bytes};
+pub use crate::typesys::CompileBoundary;
 use crate::typesys::{
-    ResolvedClassSites, check_module_for_lowering,
+    ResolvedClassSites, check_module_for_lowering, check_module_for_lowering_with_boundary,
     check_project_modules_with_provider_overlay_host_options_and_profile,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
@@ -68,6 +69,7 @@ Options:
       --profile          Print compile pipeline profile table to stderr
       --profile-json     Print compile pipeline profile as single-line JSON to stderr
       --format <FMT>     Diagnostic output format: human or json
+      --stdlib           Compile a standard library module in self-definition mode
   -h, --help             Print help information
 ";
 
@@ -302,6 +304,7 @@ pub struct BuildConfig {
     pub profile_json: bool,
     pub format: OutputFormat,
     pub assume_mode: AssumeMode,
+    pub boundary: CompileBoundary,
 }
 
 impl Default for BuildConfig {
@@ -323,6 +326,7 @@ impl Default for BuildConfig {
             profile_json: false,
             format: OutputFormat::Human,
             assume_mode: AssumeMode::Check,
+            boundary: CompileBoundary::Standard,
         }
     }
 }
@@ -345,7 +349,14 @@ pub fn compile_module_to_artifacts(
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
     validate_target_emit(config.target, config.emit)?;
     let mut bag = DiagnosticBag::new();
-    let sites = check_module_for_lowering(file, source, module, &mut bag, None);
+    let sites = check_module_for_lowering_with_boundary(
+        file,
+        source,
+        module,
+        &mut bag,
+        None,
+        &config.boundary,
+    );
     if bag.has_errors(false) {
         return Err(bag);
     }
@@ -419,11 +430,33 @@ pub fn compile_and_run_compiled(
     exec_ssa_program(&ssa, fn_name, args, eval_cfg)
 }
 
+fn derive_stdlib_module_name(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mod_name = if let Some((_, after)) = raw.rsplit_once("/stdlib/") {
+        after
+            .strip_suffix(".emet")
+            .unwrap_or(after)
+            .replace('/', ".")
+    } else if let Some(after) = raw.strip_prefix("stdlib/") {
+        after
+            .strip_suffix(".emet")
+            .unwrap_or(after)
+            .replace('/', ".")
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    crate::stdlib::normalize_module_name(&mod_name).to_owned()
+}
+
 /// Entry point for `emet build`.
 pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut cfg = BuildConfig::default();
+    let mut stdlib_mode = false;
     let mut idx = 0usize;
     let mut after_double_dash = false;
 
@@ -570,6 +603,11 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
+                "--stdlib" => {
+                    stdlib_mode = true;
+                    idx += 1;
+                    continue;
+                }
                 opt if opt.starts_with('-') => {
                     let _ = writeln!(stderr, "error: unknown option `{opt}` for `build`");
                     return 2;
@@ -599,6 +637,11 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             }
         }
     };
+    if stdlib_mode {
+        cfg.boundary = CompileBoundary::StdlibSelf {
+            self_module: derive_stdlib_module_name(&resolved_input),
+        };
+    }
 
     let default_ext = cfg.target.default_extension_for(cfg.emit);
     let write_stdout = output_path.as_deref() == Some(Path::new("-"));
@@ -976,12 +1019,13 @@ fn build_single_file_mcore_ir_profiled(
 
     let mut bag = DiagnosticBag::new();
     let tc_timer = ProfileTimer::start();
-    let sites = check_module_for_lowering(
+    let sites = check_module_for_lowering_with_boundary(
         &file_label,
         &source,
         &module,
         &mut bag,
         Some(&mut prof.frontend_timings_us.typecheck),
+        &cfg.boundary,
     );
     prof.frontend_timings_us.typecheck_us = tc_timer.elapsed_us();
     if bag.has_errors(false) {

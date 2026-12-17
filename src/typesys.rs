@@ -1685,9 +1685,27 @@ struct BaseTypeEnv {
 }
 
 /// Per-module type environment backed by `&'static BaseTypeEnv` and module-local overlays.
+/// Compilation boundary mode for built-in redeclaration and stdlib self-definition checks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CompileBoundary {
+    /// Standard user code / package compilation. Built-in redeclarations are rejected.
+    #[default]
+    Standard,
+    /// Single-module standard library self-compilation (`--stdlib`).
+    StdlibSelf { self_module: String },
+}
+
+fn is_stdlib_builtin_ctor_owner(self_module: &str, type_name: &str) -> bool {
+    matches!(
+        (self_module, type_name),
+        ("Maybe", "Maybe") | ("Ord", "Ordering") | ("Either", "Either") | ("NonEmpty", "NonEmpty")
+    )
+}
+
 #[derive(Debug, Clone)]
 struct TypeEnv {
     resolved_class_sites: Option<ResolvedClassSites>,
+    boundary: CompileBoundary,
     base: &'static BaseTypeEnv,
     current_module: Option<String>,
     types: BTreeMap<String, DataInfo>,
@@ -1717,6 +1735,7 @@ impl TypeEnv {
         let base = BASE_ENV.get_or_init(BaseTypeEnv::build);
         Self {
             resolved_class_sites: None,
+            boundary: CompileBoundary::Standard,
             base,
             current_module: current_module.map(|m| m.to_string()),
             types: BTreeMap::new(),
@@ -12081,9 +12100,30 @@ pub(crate) fn check_module_for_lowering(
     bag: &mut DiagnosticBag,
     profile: Option<&mut TypeCheckProfile>,
 ) -> ResolvedClassSites {
+    check_module_for_lowering_with_boundary(
+        file,
+        source,
+        module,
+        bag,
+        profile,
+        &CompileBoundary::Standard,
+    )
+}
+
+pub(crate) fn check_module_for_lowering_with_boundary(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
+    profile: Option<&mut TypeCheckProfile>,
+    boundary: &CompileBoundary,
+) -> ResolvedClassSites {
     crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
     crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
-    check_module_artifacts_internal(file, source, module, bag, profile, true).1
+    check_module_artifacts_internal_with_boundary(
+        file, source, module, bag, profile, true, boundary,
+    )
+    .1
 }
 
 fn check_module_artifacts_internal(
@@ -12091,13 +12131,34 @@ fn check_module_artifacts_internal(
     source: &str,
     module: &Module,
     bag: &mut DiagnosticBag,
+    profile: Option<&mut TypeCheckProfile>,
+    for_lowering: bool,
+) -> (TypeCheckArtifacts, ResolvedClassSites) {
+    check_module_artifacts_internal_with_boundary(
+        file,
+        source,
+        module,
+        bag,
+        profile,
+        for_lowering,
+        &CompileBoundary::Standard,
+    )
+}
+
+fn check_module_artifacts_internal_with_boundary(
+    file: &str,
+    source: &str,
+    module: &Module,
+    bag: &mut DiagnosticBag,
     mut profile: Option<&mut TypeCheckProfile>,
     for_lowering: bool,
+    boundary: &CompileBoundary,
 ) -> (TypeCheckArtifacts, ResolvedClassSites) {
     let total_timer = profile
         .as_ref()
         .map(|_| crate::profiler::ProfileTimer::start());
     let mut env = TypeEnv::new(None);
+    env.boundary = boundary.clone();
     env.resolved_class_sites = for_lowering.then(ResolvedClassSites::default);
     let artifacts = check_module_with_env_repl_allowed_and_profile(
         file,
@@ -12964,6 +13025,21 @@ fn check_module_with_env_repl_allowed_and_profile(
         pt.record(&mut p.std_imports_us);
     }
 
+    if let CompileBoundary::StdlibSelf { self_module } = &env.boundary {
+        let self_mod = self_module.clone();
+        env.register_adr0085_std_module(&self_mod);
+        let local_data_types: BTreeSet<&str> = module
+            .decls
+            .iter()
+            .filter_map(|d| match &d.node {
+                Decl::Data { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        env.ctors
+            .retain(|_, c| !local_data_types.contains(c.type_name.as_str()));
+    }
+
     // Pre-register `data` and `type` names, lower the synonyms, and infer the kinds of
     // both by strongly connected component (Emet ADR 0076)
     let mut seen_local_types = BTreeSet::new();
@@ -13133,7 +13209,15 @@ fn check_module_with_env_repl_allowed_and_profile(
                         (None, ftys, ret, qv)
                     }
                 };
-                if env.contains_ctor(&c.node.name) {
+                let is_self_builtin_ctor = !env.ctors.contains_key(&c.node.name)
+                    && matches!(
+                        &env.boundary,
+                        CompileBoundary::StdlibSelf { self_module }
+                            if env.base.ctors.get(&c.node.name).is_some_and(|base_c| {
+                                is_stdlib_builtin_ctor_owner(self_module, &base_c.type_name)
+                            })
+                    );
+                if env.contains_ctor(&c.node.name) && !is_self_builtin_ctor {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02104"),
                         span_for(file, source, c.span),
@@ -13211,7 +13295,13 @@ fn check_module_with_env_repl_allowed_and_profile(
             name, params, ops, ..
         } = &decl.node
         {
-            if is_protected_host_effect(name) || env.get_effect(name).is_some_and(|e| e.is_host) {
+            let is_self_host_effect = matches!(
+                &env.boundary,
+                CompileBoundary::StdlibSelf { self_module } if self_module == name
+            );
+            if (is_protected_host_effect(name) || env.get_effect(name).is_some_and(|e| e.is_host))
+                && !is_self_host_effect
+            {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E04006"),
                     span_for(file, source, decl.span),
@@ -13283,12 +13373,35 @@ fn check_module_with_env_repl_allowed_and_profile(
                     },
                 );
             }
+            let mut is_host_effect = false;
+            if is_self_host_effect
+                && let Some(base_eff) = env.base.effects.get(name)
+                && base_eff.is_host
+            {
+                let ops_match = op_map.len() == base_eff.ops.len()
+                    && base_eff.ops.iter().all(|(op_name, base_op)| {
+                        op_map.get(op_name).is_some_and(|decl_op| {
+                            decl_op.arg_tys == base_op.arg_tys && decl_op.ret_ty == base_op.ret_ty
+                        })
+                    });
+                if !ops_match {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E04006"),
+                        span_for(file, source, decl.span),
+                        format!(
+                            "host effect `{name}` declaration does not match built-in operation signatures"
+                        ),
+                    ));
+                    continue;
+                }
+                is_host_effect = true;
+            }
             env.effects.insert(
                 name.clone(),
                 EffectInfo {
                     name: name.clone(),
                     params: param_kinds,
-                    is_host: false,
+                    is_host: is_host_effect,
                     ops: op_map,
                 },
             );

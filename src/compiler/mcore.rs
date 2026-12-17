@@ -837,6 +837,14 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
     modules: &[PackageModuleInput<'_>],
     class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
+    lower_modules_to_mcore_internal(modules, class_sites, true)
+}
+
+fn lower_modules_to_mcore_internal(
+    modules: &[PackageModuleInput<'_>],
+    class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
+    resolve_stdlib_refs: bool,
+) -> Result<LoweredPackage, DiagnosticBag> {
     let mut ctx = LowerCtx {
         class_sites: class_sites.unwrap_or_default(),
         base_ctors: default_ctors(),
@@ -1269,17 +1277,203 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
     if bag.has_errors(false) {
         Err(bag)
     } else {
-        let ctors = if ctx.ctors.is_empty() {
+        let mut ctors = if ctx.ctors.is_empty() {
             ctx.base_ctors.clone()
         } else {
             let mut merged = ctx.base_ctors.clone();
             merged.extend(ctx.ctors);
             merged
         };
+        let mut func_constraints = ctx.func_constraints;
+        if resolve_stdlib_refs {
+            resolve_reachable_stdlib_funcs(&mut funcs, &mut ctors, &mut func_constraints);
+        }
         Ok(LoweredPackage {
             program: CoreProgram { funcs, ctors },
-            func_constraints: ctx.func_constraints,
+            func_constraints,
         })
+    }
+}
+
+fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut CoreExpr)) {
+    f(expr);
+    match expr {
+        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
+            visit_core_expr_mut(value, f);
+            visit_core_expr_mut(body, f);
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            for b in bindings {
+                visit_core_expr_mut(&mut b.value, f);
+            }
+            visit_core_expr_mut(body, f);
+        }
+        CoreExpr::Force(e) | CoreExpr::FieldGet { target: e, .. } | CoreExpr::Resume(e) => {
+            visit_core_expr_mut(e, f);
+        }
+        CoreExpr::Join { body, cont, .. } => {
+            visit_core_expr_mut(body, f);
+            visit_core_expr_mut(cont, f);
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::App { args, .. }
+        | CoreExpr::Perform { args, .. } => {
+            for a in args {
+                visit_core_expr_mut(a, f);
+            }
+        }
+        CoreExpr::MakeCon { fields, .. }
+        | CoreExpr::MakeTuple(fields)
+        | CoreExpr::MakeList(fields) => {
+            for field in fields {
+                visit_core_expr_mut(field, f);
+            }
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            visit_core_expr_mut(scrutinee, f);
+            for alt in alts {
+                visit_core_expr_mut(&mut alt.body, f);
+            }
+            if let Some(d) = default {
+                visit_core_expr_mut(d, f);
+            }
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            visit_core_expr_mut(cond, f);
+            visit_core_expr_mut(then_br, f);
+            visit_core_expr_mut(else_br, f);
+        }
+        CoreExpr::Closure { captures, .. } => {
+            for c in captures {
+                visit_core_expr_mut(c, f);
+            }
+        }
+        CoreExpr::CallClosure { callee, args, .. } => {
+            visit_core_expr_mut(callee, f);
+            for a in args {
+                visit_core_expr_mut(a, f);
+            }
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            visit_core_expr_mut(body, f);
+            for h in handlers {
+                visit_core_expr_mut(&mut h.body, f);
+            }
+            if let Some((_, rb)) = ret {
+                visit_core_expr_mut(rb, f);
+            }
+        }
+        CoreExpr::Assume { cond, body } => {
+            visit_core_expr_mut(cond, f);
+            visit_core_expr_mut(body, f);
+        }
+    }
+}
+
+fn collect_unresolved_func_refs(
+    expr: &mut CoreExpr,
+    defined: &BTreeSet<String>,
+    worklist: &mut Vec<String>,
+) {
+    visit_core_expr_mut(expr, &mut |node| {
+        if let CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } = node
+            && !defined.contains(func)
+        {
+            worklist.push(func.clone());
+        }
+    });
+}
+
+fn resolve_reachable_stdlib_funcs(
+    funcs: &mut Vec<CoreFunc>,
+    ctors: &mut BTreeMap<String, CtorMeta>,
+    func_constraints: &mut BTreeMap<String, Vec<String>>,
+) {
+    let mut defined: BTreeSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: Vec<String> = Vec::new();
+    for f in funcs.iter_mut() {
+        collect_unresolved_func_refs(&mut f.body, &defined, &mut worklist);
+    }
+
+    let mut std_cache: BTreeMap<String, LoweredPackage> = BTreeMap::new();
+
+    while let Some(target) = worklist.pop() {
+        if defined.contains(&target) || !visited.insert(target.clone()) {
+            continue;
+        }
+        let Some((mod_part, fn_name)) = target.rsplit_once('.') else {
+            continue;
+        };
+        let norm_mod = crate::stdlib::normalize_module_name(mod_part).to_owned();
+        if !std_cache.contains_key(&norm_mod)
+            && let Some(std_ast) = crate::stdlib::parsed_stdlib_module(&norm_mod)
+        {
+            let input = PackageModuleInput {
+                module_id: String::new(),
+                is_entry: true,
+                module: std_ast,
+                imported_symbols: BTreeMap::new(),
+                qualified_aliases: BTreeMap::new(),
+            };
+            if let Ok(lowered) = lower_modules_to_mcore_internal(&[input], None, false) {
+                std_cache.insert(norm_mod.clone(), lowered);
+            }
+        }
+        let Some(lowered) = std_cache.get(&norm_mod) else {
+            continue;
+        };
+        let local_fn_names: BTreeSet<&str> = lowered
+            .program
+            .funcs
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| !name.contains('.'))
+            .collect();
+        let Some(src_fn) = lowered
+            .program
+            .funcs
+            .iter()
+            .find(|f| f.name == fn_name || f.name == target)
+        else {
+            continue;
+        };
+
+        let mut imported_fn = src_fn.clone();
+        imported_fn.name = target.clone();
+        imported_fn.is_pub = false;
+        visit_core_expr_mut(&mut imported_fn.body, &mut |node| {
+            if let CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } = node
+                && local_fn_names.contains(func.as_str())
+            {
+                *func = format!("{norm_mod}.{func}");
+            }
+        });
+        if let Some(constraints) = lowered.func_constraints.get(fn_name) {
+            func_constraints
+                .entry(target.clone())
+                .or_insert_with(|| constraints.clone());
+        }
+        for (cname, cmeta) in &lowered.program.ctors {
+            ctors.entry(cname.clone()).or_insert_with(|| cmeta.clone());
+        }
+        collect_unresolved_func_refs(&mut imported_fn.body, &defined, &mut worklist);
+        defined.insert(target);
+        funcs.push(imported_fn);
     }
 }
 

@@ -12,7 +12,6 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::embed::HostModuleSpec;
 use crate::numeric::{BigInt, BigNat};
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
-use crate::typesys::check_module_for_lowering;
 
 pub use crate::compiler::mcore::{CycleMode, Purity};
 pub use crate::effects::HandlerKind;
@@ -1500,7 +1499,14 @@ pub fn emit_mcore_ir_artifacts(
     config: &BuildConfig,
 ) -> Result<McoreIrArtifacts, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
-    let sites = check_module_for_lowering(file, source, module, &mut bag, None);
+    let sites = crate::typesys::check_module_for_lowering_with_boundary(
+        file,
+        source,
+        module,
+        &mut bag,
+        None,
+        &config.boundary,
+    );
     if bag.has_errors(false) {
         return Err(bag);
     }
