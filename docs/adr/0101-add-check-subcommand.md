@@ -1,6 +1,6 @@
 # ADR 0101: コンパイル可否のみを検査する check サブコマンドを追加する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
