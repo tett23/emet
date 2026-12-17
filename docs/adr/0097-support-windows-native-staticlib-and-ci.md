@@ -1,6 +1,6 @@
 # ADR 0097: Windows ネイティブターゲット向け静的ライブラリ対応と CI 検証
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

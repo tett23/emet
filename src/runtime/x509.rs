@@ -701,7 +701,7 @@ impl CertPool {
                 system_trust: true,
             }
         }
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             Self::new()
         }

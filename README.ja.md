@@ -118,7 +118,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 ## 組み込みライブラリと C ABI
 
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
-さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
+さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、Windows ネイティブターゲット（`x86_64-pc-windows-gnu` の `libemet.a` および `x86_64-pc-windows-msvc` の `emet.lib`）向け `staticlib` ビルドにも対応しており、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
 内蔵コンパイラバックエンドは mimoid の `bd58e5299905920d31942425c2497320c3ed3622` に固定している。更新の経緯は [Emet ADR 0090](docs/adr/0090-support-mimoid-valtype-bytes.md) を参照。
 
@@ -139,7 +139,7 @@ git config core.hooksPath .githooks
 
 ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
 WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
-ネイティブ CI は静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
+ネイティブ CI は静的 `musl`、`wasm32-wasip1` の `libemet.a`、および Windows（`x86_64-pc-windows-gnu` の `libemet.a` と `x86_64-pc-windows-msvc` の `emet.lib`）のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 

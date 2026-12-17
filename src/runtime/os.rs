@@ -31,7 +31,7 @@ const EOVERFLOW: i32 = 75;
 const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
 const EAGAIN: i32 = 35;
-#[cfg(target_os = "wasi")]
+#[cfg(any(target_os = "wasi", target_os = "windows"))]
 const ENOSYS: i32 = 52;
 
 /// Resolved vDSO function pointers in the current process address space.
@@ -2249,19 +2249,14 @@ pub mod darwin {
     }
 }
 
-#[cfg(target_os = "wasi")]
-mod wasi {
+#[cfg(any(target_os = "wasi", target_os = "windows"))]
+mod std_fallback {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{EINVAL, EOVERFLOW, OsError};
 
     static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
-
-    #[link(wasm_import_module = "wasi_snapshot_preview1")]
-    unsafe extern "C" {
-        fn random_get(buf: *mut u8, buf_len: usize) -> u16;
-    }
 
     pub fn wall_time_secs() -> Result<i64, OsError> {
         let dur = SystemTime::now()
@@ -2278,6 +2273,16 @@ mod wasi {
     pub fn sleep_ms(ms: u64) -> Result<(), OsError> {
         std::thread::sleep(Duration::from_millis(ms));
         Ok(())
+    }
+}
+
+#[cfg(target_os = "wasi")]
+mod wasi {
+    use super::OsError;
+
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    unsafe extern "C" {
+        fn random_get(buf: *mut u8, buf_len: usize) -> u16;
     }
 
     pub fn random_bytes(buf: &mut [u8]) -> Result<(), OsError> {
@@ -2296,13 +2301,57 @@ mod wasi {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows {
+    use core::ffi::c_void;
+
+    use super::{EIO, OsError};
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    pub fn random_bytes(buf: &mut [u8]) -> Result<(), OsError> {
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            // SAFETY: `chunk` is valid writable memory of length `chunk.len() <= u32::MAX`.
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status < 0 {
+                return Err(OsError { errno: EIO });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hostname() -> Option<String> {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Async-signal-safe pipe notification primitive modeled after Go's `sigNote` (`os_darwin.go`).
 ///
 /// Only the write end is `O_NONBLOCK`; the read end remains blocking for `wait` (`sigNoteSleep`).
 pub struct SigNote {
-    #[cfg_attr(target_os = "wasi", allow(dead_code))]
+    #[cfg_attr(any(target_os = "wasi", target_os = "windows"), allow(dead_code))]
     read_fd: i32,
-    #[cfg_attr(target_os = "wasi", allow(dead_code))]
+    #[cfg_attr(any(target_os = "wasi", target_os = "windows"), allow(dead_code))]
     write_fd: i32,
 }
 
@@ -2327,7 +2376,7 @@ impl SigNote {
                 write_fd: wfd,
             })
         }
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             Err(OsError { errno: ENOSYS })
         }
@@ -2345,7 +2394,7 @@ impl SigNote {
         {
             darwin::fd_has_nonblock(self.read_fd)
         }
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             false
         }
@@ -2363,7 +2412,7 @@ impl SigNote {
         {
             darwin::fd_has_nonblock(self.write_fd)
         }
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             false
         }
@@ -2371,7 +2420,7 @@ impl SigNote {
 
     /// Sends a wakeup byte without allocating or locking (`EINTR`/`EAGAIN` safe).
     pub fn wake(&self) -> Result<(), OsError> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             Err(OsError { errno: ENOSYS })
         }
@@ -2392,7 +2441,7 @@ impl SigNote {
 
     /// Blocks until a wakeup byte is received (modeled after Go's `sigNoteSleep`).
     pub fn wait(&self) -> Result<(), OsError> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             Err(OsError { errno: ENOSYS })
         }
@@ -2412,7 +2461,7 @@ impl SigNote {
 
     /// Non-blocking poll + drain of pending notification bytes; returns `true` if signaled.
     pub fn try_wait(&self) -> Result<bool, OsError> {
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             Err(OsError { errno: ENOSYS })
         }
@@ -2476,6 +2525,10 @@ pub fn pid() -> Result<u32, OsError> {
     {
         Ok(darwin::current_pid())
     }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(std::process::id())
+    }
     #[cfg(target_os = "wasi")]
     {
         Err(OsError { errno: ENOSYS })
@@ -2492,9 +2545,9 @@ pub fn monotonic_nanos() -> Result<u64, OsError> {
     {
         darwin::monotonic_nanos()
     }
-    #[cfg(target_os = "wasi")]
+    #[cfg(any(target_os = "wasi", target_os = "windows"))]
     {
-        wasi::monotonic_nanos()
+        std_fallback::monotonic_nanos()
     }
 }
 
@@ -2508,9 +2561,9 @@ pub fn wall_time_secs() -> Result<i64, OsError> {
     {
         darwin::wall_time_secs()
     }
-    #[cfg(target_os = "wasi")]
+    #[cfg(any(target_os = "wasi", target_os = "windows"))]
     {
-        wasi::wall_time_secs()
+        std_fallback::wall_time_secs()
     }
 }
 
@@ -2529,6 +2582,10 @@ pub fn random_bytes(buf: &mut [u8]) -> Result<(), OsError> {
     {
         wasi::random_bytes(buf)
     }
+    #[cfg(target_os = "windows")]
+    {
+        windows::random_bytes(buf)
+    }
 }
 
 /// Sleeps for `ms` milliseconds.
@@ -2541,9 +2598,9 @@ pub fn sleep_ms(ms: u64) -> Result<(), OsError> {
     {
         darwin::sleep_ms(ms)
     }
-    #[cfg(target_os = "wasi")]
+    #[cfg(any(target_os = "wasi", target_os = "windows"))]
     {
-        wasi::sleep_ms(ms)
+        std_fallback::sleep_ms(ms)
     }
 }
 
@@ -2558,6 +2615,10 @@ pub fn hostname() -> Option<String> {
     {
         darwin::hostname()
     }
+    #[cfg(target_os = "windows")]
+    {
+        windows::hostname()
+    }
     #[cfg(target_os = "wasi")]
     {
         None
@@ -2566,7 +2627,7 @@ pub fn hostname() -> Option<String> {
 
 /// RAII guard switching a TTY file descriptor to raw non-canonical mode and restoring on drop.
 pub struct RawTermiosGuard {
-    #[cfg_attr(target_os = "wasi", allow(dead_code))]
+    #[cfg_attr(any(target_os = "wasi", target_os = "windows"), allow(dead_code))]
     fd: i32,
     #[cfg(target_os = "linux")]
     orig: linux::KernelTermios,
@@ -2587,7 +2648,7 @@ impl RawTermiosGuard {
             let orig = darwin::enable_raw_termios(fd)?;
             Ok(Self { fd, orig })
         }
-        #[cfg(target_os = "wasi")]
+        #[cfg(any(target_os = "wasi", target_os = "windows"))]
         {
             let _ = fd;
             Err(OsError { errno: ENOSYS })

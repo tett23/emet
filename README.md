@@ -114,7 +114,7 @@ Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tab
 ## Embedding Library & C ABI
 
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `EmbedCompileOptions::enable_profiling` / `CompiledProgramArtifact::profile`, `EvalConfig::enable_profiling` / `EvalStats::profile`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
-It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
+It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, and builds Windows native `staticlib` artifacts (`libemet.a` for `x86_64-pc-windows-gnu` and `emet.lib` for `x86_64-pc-windows-msvc`), while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
 The integrated compiler backend is pinned to mimoid `bd58e5299905920d31942425c2497320c3ed3622`. [Emet ADR 0090](docs/adr/0090-support-mimoid-valtype-bytes.md) records the update.
 
@@ -135,7 +135,7 @@ The hooks enforce two repository rules locally:
 
 Native CI runs lint checks, unit tests, two integration test shards, the two WASI integration test jobs, and the LSP budget checks in parallel.
 The WASI core checks use a standalone Rust test runner, and the LSP budget checks run against a release binary.
-Native CI also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
+Native CI also verifies the static musl build, the `wasm32-wasip1` `libemet.a` build, and the Windows `x86_64-pc-windows-gnu` (`libemet.a`) and `x86_64-pc-windows-msvc` (`emet.lib`) `staticlib` builds. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 
