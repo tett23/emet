@@ -87,7 +87,7 @@ dependencies = [
 [[package]]
 name = "mimoid"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=b620a21008682af91256ec03840c0c4cfae5c5f0#b620a21008682af91256ec03840c0c4cfae5c5f0"
+source = "git+https://github.com/tett23/mimoid.git?rev=defdc1e268b94e65ad296baa129e43e73acb0d91#defdc1e268b94e65ad296baa129e43e73acb0d91"
 
 [[package]]
 name = "r-efi"

@@ -42,10 +42,10 @@ Emet で検証する peg-hs を用意するには、まだ存在しない配置�
 Linux では `patchelf` も必要になる。
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-cd37a7c"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5c9e704"
 ```
 
-スクリプトは `cd37a7cb4eae498d3a05cc8a9c91c4b210ad9582` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+スクリプトは `5c9e7040092eca6a0a7844a957aa81eaf4e2c44d` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
 `LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
 `emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
@@ -118,7 +118,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
-内蔵コンパイラバックエンドは mimoid の `b620a21008682af91256ec03840c0c4cfae5c5f0` に固定している。更新の経緯は [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) を参照。
+内蔵コンパイラバックエンドは mimoid の `defdc1e268b94e65ad296baa129e43e73acb0d91` に固定している。更新の経緯は [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) を参照。
 
 ## 開発
 
