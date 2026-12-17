@@ -1,6 +1,6 @@
 # ADR 0094: テストランナーの自動分割閾値とワークスティーリングの不変条件を確定する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
