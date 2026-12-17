@@ -812,7 +812,10 @@ fn adr0040_a1_a2_wasi_staticlib_musl_and_single_dependency_contract() {
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
     let pkg_count = cargo_lock.matches("[[package]]").count();
-    assert_eq!(pkg_count, 2, "Cargo.lock must only contain emet and mimoid");
+    assert_eq!(
+        pkg_count, 5,
+        "Cargo.lock must only contain emet and mimoid workspace crates"
+    );
 
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     assert!(ci_yml.contains("x86_64-unknown-linux-musl"));

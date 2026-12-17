@@ -17,8 +17,8 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "bd58e5299905920d31942425c2497320c3ed3622";
-const OLD_MIMOID_REV: &str = "bc9577af801014052b806afba49510cdae448b06";
+const EXPECTED_MIMOID_REV: &str = "755c17731763d79c7d50194cfd0f4f3ecce73952";
+const OLD_MIMOID_REV: &str = "bd58e5299905920d31942425c2497320c3ed3622";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
 
@@ -51,7 +51,8 @@ fn assert_no_warnings(output: &Output, context: &str) {
 }
 
 #[test]
-fn adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps() {
+fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lock_zero_deps()
+ {
     let root = repo_root();
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
@@ -87,8 +88,11 @@ fn adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lo
         if let Some(pkg) = line.strip_prefix("name = \"") {
             let name = pkg.trim_end_matches('"');
             assert!(
-                name == "emet" || name == "mimoid",
-                "Cargo.lock must contain only emet and mimoid, found `{name}`"
+                matches!(
+                    name,
+                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                ),
+                "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );
             lock_pkgs.push(name.to_owned());
         }
@@ -98,8 +102,14 @@ fn adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_and_fuzz_lo
     }
     assert_eq!(
         lock_pkgs,
-        vec!["emet".to_owned(), "mimoid".to_owned()],
-        "Cargo.lock must contain exactly emet and mimoid"
+        vec![
+            "emet".to_owned(),
+            "mimoid".to_owned(),
+            "mimoid-ir".to_owned(),
+            "mimoid-native".to_owned(),
+            "mimoid-wasm".to_owned(),
+        ],
+        "Cargo.lock must contain exactly emet and mimoid workspace crates"
     );
     assert!(
         saw_mimoid_lock,
