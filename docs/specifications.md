@@ -327,9 +327,10 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
 
 ### 数量型（QTT）と依存パターン照合拡張
 
-束縛および関数矢印に数量 `0`（実行時消去）、`1`（線形：ちょうど 1 回使用）、および `ω`（非制限、既定）を導入し、`a %1 -> b` および `{0 n :: Nat} -> ...` を検査する（[ADR 0087](adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)）。
+束縛および関数矢印に数量 `0`（実行時消去）、`1`（線形：ちょうど 1 回使用）、および `ω`（非制限、既定）を導入し、`a %1 -> b` および `{0 n :: Nat} -> ...` を検査する（[ADR 0087](adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)、[ADR 0092](adr/0092-higher-order-qtt-function-multiplicities.md)）。
 `0` 数量変数の実行時分岐（`E02117`）および `1` 数量変数の未使用と二重使用（`E02118`）を型エラーとし、`mcore` 降下時に `0` 引数を消去する。
-さらに、中間式でコンテキストとゴールを一般化する `with <expr>` 抽象、非居住性を Maranget 検査で検証する `absurd` パターン `()`（到達可能時は `E02108`）、および `OrPatterns`（`p1 | p2`）を備える。
+さらに、内部型表現 `Ty::Fun` と `lower_ty` で矢印多重度を保持して単一化時に厳密一致を要求し（不一致時は `E02101`）、高階 `%1 ->` 引数位置のラムダ式および型注釈あり `where` 定義での多重度違反（`E02124`）と外側の `1` 数量変数を非線形クロージャへ捕捉する違反（`E02125`）を拒否する（[ADR 0092](adr/0092-higher-order-qtt-function-multiplicities.md)）。
+あわせて、中間式でコンテキストとゴールを一般化する `with <expr>` 抽象、非居住性を Maranget 検査で検証する `absurd` パターン `()`（到達可能時は `E02108`）、および `OrPatterns`（`p1 | p2`）を備える。
 
 ## Algebraic Effect システム
 
@@ -442,7 +443,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | --- | --- | --- | --- |
 | `00` | 予約（登録禁止） | 内部フォールバック用プレースホルダ専用（`BUILTIN_ENTRIES` 登録不可） | `E00000` |
 | `01` | 割当済み | 字句、構文、CST、パーサバックエンド、プラグマ禁止 | `E01001` から `E01015` |
-| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02123` |
+| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02125` |
 | `03` | 割当済み | モジュール依存、`emet.toml`、可視性、`import` 解決 | `E03001` から `E03012` |
 | `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04108` |
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
@@ -564,7 +565,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `IO` モナドを持たない Emet の可変配列として、ランク N 型と `Row` 多相による局所状態エフェクト `ST s`（`STRef s a`, `STArray s i e`, およびスコーレム `s` 脱出を静的に拒否する `runST`）と開いた可変領域エフェクト `Mut`（`MutRef a`, `MutArray i e`, `runMut`）を備え、`mcore-ir` の可変プリミティブへ降下接続する。
   あわせて、依存型およびカインド多相向け標準データ型として `Vec`, `Fin`, `Proxy`, および `EqType`（`Refl`, `sym`, `trans`, `castWith`）を提供する。
 - **Haskell `base` 互換拡張と代数的エフェクト標準モジュール**（[ADR 0091](adr/0091-haskell-base-stdlib-parity-for-emet.md)）：標準エフェクトモジュール `Effect`（`Reader`、`State`、`Writer`、`Except` と各演算およびハンドラ `runReader`、`evalState`、`execState`、`runState`、`runWriter`、`execWriter`、`listen`、`runExcept`、`catchError`）とデータモジュール `Bool`（`bool`、`not`）および `Void`（コンストラクタを持たない空データ型 `data Void`、`absurd`、`vacuous`）を `stdlib/` に追加する。
-  無修飾 `Prelude` は 124 関数のまま維持し、モジュール修飾の `Maybe.maybe`、`Either.either`、`Tuple.curry`、`Tuple.uncurry`、`Functor.void`、`Functor.replace`、`Applicative.when`、`Applicative.unless`、`Monad` の結合およびリスト操作群（`join`、`bindFlip`、`kleisli`、`filterM`、`foldM`、`replicateM`、`forM`）、`Foldable`（`traverse_`、`for_`、`sequenceA_`）、`Traversable.for`、および `Function.bracket`、`bracketEither`、`bracketExcept` は開放エフェクト行 `<|e>` を伝播する。
+  無修飾 `Prelude` は 124 関数のまま維持し、モジュール修飾の `Maybe.maybe`、`Either.either`、`Tuple.curry`、`Tuple.uncurry`、`Functor.void`、`Functor.replace`、`Applicative.when`、`Applicative.unless`、`Monad` の結合およびリスト操作群（`join`、`bindFlip`、`kleisli`、`filterM`、`foldM`、`replicateM`、`forM`）、`Foldable`（`traverse_`、`for_`、`sequenceA_`）、`Traversable.for`、ならびに `Function.bracket`、`bracketEither`、`bracketExcept`、`withLinear`、`withLinearEither`（`%1 ->` による線形資源管理、[ADR 0092](adr/0092-higher-order-qtt-function-multiplicities.md)）は開放エフェクト行 `<|e>` を伝播する。
   さらに `List` に全域操作 28 関数（`partition`、`group`、`inits`、`tails`、`stripPrefix`、Schwartzian 変換の `sortOn`、`mapMaybe`、`unfoldr` 等）、`NonEmpty` に 14 関数（`last`、`init`、`reverse`、`foldl1`、`foldr1`、`sort1`、`group1` 等）、`Ord` に `comparing` および逆順 `Ord` インスタンスを持つ `newtype Down a`、`Either` に `partitionEithers`、`mapLeft`、`fromLeftWith`、`fromRightWith`、`Char` に文字種判定および基数変換 6 関数、`Read` に全域 `readMaybe`、`Fin` にシングルトン自然数 `SNat` と `weaken`、`absurd0`、`fromIntBounded`、ならびに `Vec` に `map`、`reverse`、`init`、`last`、`zip`、`foldl`、`foldr`、`snoc`、`replicate`、`withReplicate`、`safeIndex` を追加する。
 - **libc 非依存の OS 境界**：Linux（`x86_64` および `aarch64`）では `RuntimeHostHandler`、`dns`、`x509`、および `tls` を含めて C の libc に一切依存せず直接システムコール（`Syscall6` 等）を呼び出し、補助ベクトル `AT_SYSINFO_EHDR` とインメモリ `PT_LOAD` および `PT_DYNAMIC` に基づく vDSO 解決（破損または未設定時は直接システムコールへフォールバック）および検査付き時刻演算を使用する（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
@@ -794,5 +795,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化](adr/0088-evidence-passing-effects-and-perceus-reuse.md)（`accepted`）
 - [ADR 0089: peg-hs を上流の現在 HEAD（cd37a7c）へ更新する](adr/0089-sync-peg-hs-head.md)（`accepted`）
 - [ADR 0091: Haskell 標準ライブラリ互換の拡充と Emet 型システムへの最適化](adr/0091-haskell-base-stdlib-parity-for-emet.md)（`accepted`）
+- [ADR 0092: 高階関数型における QTT 多重度（%1 ->）の保持と検査](adr/0092-higher-order-qtt-function-multiplicities.md)（`accepted`）
 - [ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する](adr/0093-diagnostic-code-prefix-allocation.md)（`accepted`）
 - [ADR 0095: エントリ閉包指定と純粋 Wasm コンパイル制約検査を C FFI に追加する](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)（`accepted`）

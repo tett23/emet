@@ -968,6 +968,7 @@ pub enum Ty {
     Maybe(Box<Ty>),
     Tuple(Vec<Ty>),
     Fun {
+        multiplicity: Multiplicity,
         param_name: Option<String>,
         param: Box<Ty>,
         effect: EffRow,
@@ -1141,7 +1142,11 @@ pub(crate) fn head_con_name(ty: &Ty) -> Option<String> {
         Ty::List(_) => Some("List".to_owned()),
         Ty::Maybe(_) => Some("Maybe".to_owned()),
         Ty::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
-        Ty::Fun { effect, .. } if effect.is_pure() => Some("__Fun".to_owned()),
+        Ty::Fun {
+            multiplicity,
+            effect,
+            ..
+        } if effect.is_pure() && *multiplicity == Multiplicity::Many => Some("__Fun".to_owned()),
         Ty::Con(n) => Some(n.clone()),
         Ty::App(f, _) => head_con_name(f),
         _ => None,
@@ -1163,8 +1168,12 @@ fn decompose_app(ty: &Ty) -> Option<(Ty, Ty)> {
             Some((build_app_ty("__Tuple2", &items[..1]), items[1].clone()))
         }
         Ty::Fun {
-            param, effect, ret, ..
-        } if effect.is_pure() => Some((
+            multiplicity,
+            param,
+            effect,
+            ret,
+            ..
+        } if effect.is_pure() && *multiplicity == Multiplicity::Many => Some((
             build_app_ty("__Fun", &[param.as_ref().clone()]),
             ret.as_ref().clone(),
         )),
@@ -1219,21 +1228,34 @@ impl fmt::Display for Ty {
                 f.write_str(")")
             }
             Self::Fun {
+                multiplicity,
                 param_name,
                 param,
                 effect,
                 ret,
             } => {
                 if let Some(name) = param_name {
+                    let lhs = match multiplicity {
+                        Multiplicity::Zero => format!("{{0 {name} :: {param}}}"),
+                        Multiplicity::One => format!("{{1 {name} :: {param}}}"),
+                        Multiplicity::Many => format!("({name} :: {param})"),
+                    };
                     if effect.is_pure() {
-                        write!(f, "(({name} :: {param}) -> {ret})")
+                        write!(f, "({lhs} -> {ret})")
                     } else {
-                        write!(f, "(({name} :: {param}) -> {effect} {ret})")
+                        write!(f, "({lhs} -> {effect} {ret})")
                     }
-                } else if effect.is_pure() {
-                    write!(f, "({param} -> {ret})")
                 } else {
-                    write!(f, "({param} -> {effect} {ret})")
+                    let arrow = match multiplicity {
+                        Multiplicity::Zero => "%0 ->",
+                        Multiplicity::One => "%1 ->",
+                        Multiplicity::Many => "->",
+                    };
+                    if effect.is_pure() {
+                        write!(f, "({param} {arrow} {ret})")
+                    } else {
+                        write!(f, "({param} {arrow} {effect} {ret})")
+                    }
                 }
             }
             Self::Eff(eff, inner) => {
@@ -1455,11 +1477,13 @@ pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
             Box::new(subst_evidence(a, evidence)),
         ),
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(subst_evidence(param, evidence)),
             effect: effect.clone(),
@@ -1604,21 +1628,35 @@ pub type ClassKinds = (Vec<usize>, Vec<(String, Kind)>);
 pub fn format_ty_for_hover(ty: &Ty) -> String {
     match ty {
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => {
             let ret_s = format_ty_for_hover(ret);
-            let lhs = if let Some(name) = param_name {
-                format!("({name} :: {param})")
+            if let Some(name) = param_name {
+                let lhs = match multiplicity {
+                    Multiplicity::Zero => format!("{{0 {name} :: {param}}}"),
+                    Multiplicity::One => format!("{{1 {name} :: {param}}}"),
+                    Multiplicity::Many => format!("({name} :: {param})"),
+                };
+                if effect.is_pure() {
+                    format!("{lhs} -> {ret_s}")
+                } else {
+                    format!("{lhs} -> {effect} {ret_s}")
+                }
             } else {
-                format!("{param}")
-            };
-            if effect.is_pure() {
-                format!("{lhs} -> {ret_s}")
-            } else {
-                format!("{lhs} -> {effect} {ret_s}")
+                let arrow = match multiplicity {
+                    Multiplicity::Zero => "%0 ->",
+                    Multiplicity::One => "%1 ->",
+                    Multiplicity::Many => "->",
+                };
+                if effect.is_pure() {
+                    format!("{param} {arrow} {ret_s}")
+                } else {
+                    format!("{param} {arrow} {effect} {ret_s}")
+                }
             }
         }
         other => other.to_string(),
@@ -2931,12 +2969,14 @@ impl BaseTypeEnv {
             tail: RowTail::Var("e".to_owned()),
         };
         let fun_pure = |p: Ty, r: Ty| Ty::Fun {
+            multiplicity: Multiplicity::Many,
             param_name: None,
             param: Box::new(p),
             effect: EffRow::pure(),
             ret: Box::new(r),
         };
         let fun_eff = |p: Ty, eff: EffRow, r: Ty| Ty::Fun {
+            multiplicity: Multiplicity::Many,
             param_name: None,
             param: Box::new(p),
             effect: eff,
@@ -5035,7 +5075,10 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             }
         }
         TypeExpr::Fun {
-            param, effect, ret, ..
+            multiplicity,
+            param,
+            effect,
+            ret,
         } => {
             let p_ty = lower_ty(&param.node, cx);
             let p_name = match &p_ty {
@@ -5043,6 +5086,7 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 _ => None,
             };
             Ty::Fun {
+                multiplicity: *multiplicity,
                 param_name: p_name,
                 param: Box::new(p_ty),
                 effect: effect
@@ -5052,12 +5096,13 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             }
         }
         TypeExpr::DepFun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
-            ..
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: Some(param_name.clone()),
             param: Box::new(lower_ty(&param.node, cx)),
             effect: effect
@@ -5266,11 +5311,13 @@ fn subst_ty_kinds(ty: &Ty, map: &BTreeMap<usize, Kind>) -> Ty {
             Box::new(subst_ty_kinds(a, map)),
         ),
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(subst_ty_kinds(param, map)),
             effect: effect.clone(),
@@ -5419,6 +5466,7 @@ fn app_ty(f: Ty, a: Ty) -> Ty {
         Ty::Con(ref c) if c == "Maybe" => Ty::Maybe(Box::new(a)),
         Ty::App(head, first) => match head.as_ref() {
             Ty::Con(c) if c == "__Fun" => Ty::Fun {
+                multiplicity: Multiplicity::Many,
                 param_name: None,
                 param: first,
                 effect: EffRow::pure(),
@@ -5704,11 +5752,13 @@ fn subst_ty_with_rows(
                 .collect(),
         ),
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(subst_ty_with_rows(param, map, row_map)),
             effect: subst_row_ty(effect, map, row_map),
@@ -5864,11 +5914,13 @@ fn subst_skolem(ty: &Ty, map: &BTreeMap<usize, Ty>) -> Ty {
         Ty::Maybe(a) => Ty::Maybe(Box::new(subst_skolem(a, map))),
         Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_skolem(x, map)).collect()),
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(subst_skolem(param, map)),
             effect: subst_skolem_row(effect, map),
@@ -5934,6 +5986,7 @@ fn collect_free_vars(ty: &Ty, out: &mut BTreeSet<String>) {
             param,
             effect,
             ret,
+            ..
         } => {
             collect_free_vars(param, out);
             // The effect of `(x :: T) -> <E x> U` happens after application, so
@@ -6345,6 +6398,10 @@ struct TypeEngine<'a> {
     kinds: KindChecker,
     /// The kind of each inference variable, by id (Emet ADR 0078).
     meta_kinds: Vec<Kind>,
+    /// Recorded parameter multiplicities for checked/inferred `Expr::Lambda` nodes (Emet ADR 0092).
+    lambda_param_mults: BTreeMap<usize, Vec<Multiplicity>>,
+    /// Recorded argument multiplicities for `Expr::App` arguments (Emet ADR 0092).
+    app_arg_mults: BTreeMap<usize, Multiplicity>,
 }
 
 /// The state of the inference variables, to try a unification and undo it.
@@ -6385,6 +6442,8 @@ impl<'a> TypeEngine<'a> {
             no_defer: false,
             kinds: KindChecker::new(),
             meta_kinds: Vec::new(),
+            lambda_param_mults: BTreeMap::new(),
+            app_arg_mults: BTreeMap::new(),
         }
     }
 
@@ -6821,11 +6880,13 @@ impl<'a> TypeEngine<'a> {
             Ty::Maybe(a) => Ty::Maybe(Box::new(self.resolve(a))),
             Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| self.resolve(x)).collect()),
             Ty::Fun {
+                multiplicity,
                 param_name,
                 param,
                 effect,
                 ret,
             } => Ty::Fun {
+                multiplicity: *multiplicity,
                 param_name: param_name.clone(),
                 param: Box::new(self.resolve(param)),
                 effect: self.resolve_row(effect),
@@ -6880,6 +6941,7 @@ impl<'a> TypeEngine<'a> {
                     match head.as_ref() {
                         Ty::Con(name) if name == "__Fun" => {
                             return Ty::Fun {
+                                multiplicity: Multiplicity::Many,
                                 param_name: None,
                                 param: first.clone(),
                                 effect: EffRow::pure(),
@@ -7224,12 +7286,14 @@ impl<'a> TypeEngine<'a> {
     fn freshen_dep_effect_labels(&mut self, ty: &Ty) -> Ty {
         match ty {
             Ty::Fun {
+                multiplicity,
                 param_name: Some(p),
                 param,
                 effect,
                 ret,
             } => {
                 let as_fun = Ty::Fun {
+                    multiplicity: *multiplicity,
                     param_name: None,
                     param: Box::new(Ty::Unit),
                     effect: effect.clone(),
@@ -7249,6 +7313,7 @@ impl<'a> TypeEngine<'a> {
                     (p.clone(), effect.clone(), (**ret).clone())
                 };
                 Ty::Fun {
+                    multiplicity: *multiplicity,
                     param_name: Some(name),
                     param: param.clone(),
                     effect,
@@ -7256,11 +7321,13 @@ impl<'a> TypeEngine<'a> {
                 }
             }
             Ty::Fun {
+                multiplicity,
                 param_name: None,
                 param,
                 effect,
                 ret,
             } => Ty::Fun {
+                multiplicity: *multiplicity,
                 param_name: None,
                 param: param.clone(),
                 effect: effect.clone(),
@@ -7631,18 +7698,23 @@ impl<'a> TypeEngine<'a> {
             }
             (
                 Ty::Fun {
+                    multiplicity: m1,
                     param: p1,
                     effect: ef1,
                     ret: r1,
                     ..
                 },
                 Ty::Fun {
+                    multiplicity: m2,
                     param: p2,
                     effect: ef2,
                     ret: r2,
                     ..
                 },
             ) => {
+                if m1 != m2 {
+                    return Err(TypeErrKind::mismatch(a, e));
+                }
                 self.unify_sub(p2, p1, assumptions, local_eqs)?;
                 self.unify_row_sub(ef1, ef2, assumptions, local_eqs)?;
                 self.unify_sub(r1, r2, assumptions, local_eqs)
@@ -7750,18 +7822,23 @@ impl<'a> TypeEngine<'a> {
             }
             (
                 Ty::Fun {
+                    multiplicity: m1,
                     param: p1,
                     effect: ef1,
                     ret: r1,
                     ..
                 },
                 Ty::Fun {
+                    multiplicity: m2,
                     param: p2,
                     effect: ef2,
                     ret: r2,
                     ..
                 },
             ) => {
+                if m1 != m2 {
+                    return Err(TypeErrKind::mismatch(a, b));
+                }
                 self.unify_exact(p1, p2, assumptions, local_eqs)?;
                 self.unify_row_exact(ef1, ef2, assumptions, local_eqs)?;
                 self.unify_exact(r1, r2, assumptions, local_eqs)
@@ -8085,7 +8162,12 @@ impl<'a> TypeEngine<'a> {
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
     ) -> Result<Option<(Ty, Ty)>, TypeErrKind> {
-        if let Ty::Fun { effect, .. } = ty
+        if let Ty::Fun {
+            multiplicity,
+            effect,
+            ..
+        } = ty
+            && *multiplicity == Multiplicity::Many
             && !effect.is_pure()
             && matches!(other, Ty::App(..))
         {
@@ -8596,6 +8678,7 @@ impl<'a> TypeEngine<'a> {
         }
         match expr {
             Expr::Lambda { params, body } => self.check_lambda(
+                (&raw const *expr) as usize,
                 params,
                 body,
                 span,
@@ -9552,6 +9635,7 @@ impl<'a> TypeEngine<'a> {
                 )
             }
             Expr::Lambda { params, body } => self.check_lambda(
+                (&raw const *expr) as usize,
                 params,
                 body,
                 span,
@@ -9683,11 +9767,14 @@ impl<'a> TypeEngine<'a> {
         let f_resolved = self.instantiate_forall(&f_resolved);
         match f_resolved.unlazy() {
             Ty::Fun {
+                multiplicity,
                 param_name,
                 param,
                 effect,
                 ret,
             } => {
+                self.app_arg_mults
+                    .insert((&raw const arg_e.node) as usize, *multiplicity);
                 if let Some((ref mut pending, _)) = deferred
                     && matches!(arg_e.node, Expr::Lambda { .. })
                 {
@@ -9750,6 +9837,7 @@ impl<'a> TypeEngine<'a> {
                 let eff_meta = self.fresh_row_meta();
                 let rty = self.fresh_meta();
                 let fun_ty = Ty::Fun {
+                    multiplicity: Multiplicity::Many,
                     param_name: None,
                     param: Box::new(aty),
                     effect: eff_meta.clone(),
@@ -9841,18 +9929,20 @@ impl<'a> TypeEngine<'a> {
     /// first `n` arrows of `expected`, or `None` when `expected` does not have `n` arrows.
     /// An inference variable met on the way is solved to an arrow of new inference
     /// variables (Emet ADR 0079).
+    #[allow(clippy::type_complexity)]
     fn peel_lambda_arrows(
         &mut self,
         expected: &Ty,
         n: usize,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
-    ) -> Option<(Vec<Ty>, EffRow, Ty)> {
+    ) -> Option<(Vec<(Multiplicity, Ty)>, EffRow, Ty)> {
         let mut params = Vec::with_capacity(n);
         let mut cur = subst_skolem(&self.resolve(expected), local_eqs);
         loop {
             if matches!(cur.strip_refined(), Ty::Meta { .. }) {
                 let arrow = Ty::Fun {
+                    multiplicity: Multiplicity::Many,
                     param_name: None,
                     param: Box::new(self.fresh_meta()),
                     effect: self.fresh_row_meta(),
@@ -9862,12 +9952,16 @@ impl<'a> TypeEngine<'a> {
                 cur = self.resolve(&cur);
             }
             let Ty::Fun {
-                param, effect, ret, ..
+                multiplicity,
+                param,
+                effect,
+                ret,
+                ..
             } = cur.strip_refined().clone()
             else {
                 return None;
             };
-            params.push(*param);
+            params.push((multiplicity, *param));
             if params.len() == n {
                 return Some((params, effect, *ret));
             }
@@ -9881,6 +9975,7 @@ impl<'a> TypeEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn check_lambda(
         &mut self,
+        expr_id: usize,
         params: &[Spanned<Pattern>],
         body: &Spanned<Expr>,
         span: ByteRange,
@@ -9892,14 +9987,19 @@ impl<'a> TypeEngine<'a> {
     ) -> Ty {
         let peeled = expected
             .and_then(|exp| self.peel_lambda_arrows(exp, params.len(), assumptions, local_eqs));
-        let (param_tys, lambda_ambient, ret) = match peeled {
-            Some((ps, eff, r)) => (ps, eff, Some(r)),
+        let (param_mults, param_tys, lambda_ambient, ret) = match peeled {
+            Some((ps, eff, r)) => {
+                let (mults, tys): (Vec<_>, Vec<_>) = ps.into_iter().unzip();
+                (mults, tys, eff, Some(r))
+            }
             None => (
+                vec![Multiplicity::Many; params.len()],
                 params.iter().map(|_| self.fresh_meta()).collect(),
                 self.fresh_row_meta(),
                 None,
             ),
         };
+        self.lambda_param_mults.insert(expr_id, param_mults.clone());
         let mut lambda_scope = scope.clone();
         let mut lambda_assumptions = assumptions.to_vec();
         let mut lambda_eqs = local_eqs.clone();
@@ -9936,13 +10036,14 @@ impl<'a> TypeEngine<'a> {
         };
         let last = param_tys.len().saturating_sub(1);
         let mut ty = body_ty;
-        for (idx, p) in param_tys.iter().enumerate().rev() {
+        for (idx, (mult, p)) in param_mults.iter().zip(&param_tys).enumerate().rev() {
             let effect = if idx == last {
                 self.resolve_row(&lambda_ambient)
             } else {
                 EffRow::pure()
             };
             ty = Ty::Fun {
+                multiplicity: *mult,
                 param_name: None,
                 param: Box::new(self.resolve(p)),
                 effect,
@@ -10228,6 +10329,7 @@ impl<'a> TypeEngine<'a> {
 
             let op_ret_ty = subst_ty(&op_info.ret_ty, &map);
             self.resume_ty = Some(Ty::Fun {
+                multiplicity: Multiplicity::Many,
                 param_name: None,
                 param: Box::new(op_ret_ty),
                 effect: ambient.clone(),
@@ -10627,6 +10729,7 @@ impl<'a> TypeEngine<'a> {
         for ft in cdef.field_types.iter().rev() {
             let f = subst_ty_with_rows(ft, &map, &row_map);
             ty = Ty::Fun {
+                multiplicity: Multiplicity::Many,
                 param_name: None,
                 param: Box::new(f),
                 effect: EffRow::pure(),
@@ -11103,13 +11206,20 @@ impl<'a> TypeEngine<'a> {
                 .all(|(x, y)| self.match_gadt_return(x, y, assumptions, local_eqs)),
             (
                 Ty::Fun {
-                    param: p1, ret: r1, ..
+                    multiplicity: m1,
+                    param: p1,
+                    ret: r1,
+                    ..
                 },
                 Ty::Fun {
-                    param: p2, ret: r2, ..
+                    multiplicity: m2,
+                    param: p2,
+                    ret: r2,
+                    ..
                 },
             ) => {
-                self.match_gadt_return(p1, p2, assumptions, local_eqs)
+                m1 == m2
+                    && self.match_gadt_return(p1, p2, assumptions, local_eqs)
                     && self.match_gadt_return(r1, r2, assumptions, local_eqs)
             }
             (Ty::Con(a), Ty::Con(b)) => a == b,
@@ -11367,6 +11477,7 @@ fn has_dep_effect_label(ty: &Ty, x: &str) -> bool {
             param,
             effect,
             ret,
+            ..
         } => {
             has_dep_effect_label(param, x)
                 || (param_name.as_deref() != Some(x)
@@ -11387,6 +11498,7 @@ fn subst_dep_effect_label(ty: &Ty, x: &str, label: Option<&Ty>) -> Ty {
     let go = |t: &Ty| subst_dep_effect_label(t, x, label);
     match ty {
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
@@ -11394,6 +11506,7 @@ fn subst_dep_effect_label(ty: &Ty, x: &str, label: Option<&Ty>) -> Ty {
         } => {
             let shadowed = param_name.as_deref() == Some(x);
             Ty::Fun {
+                multiplicity: *multiplicity,
                 param_name: param_name.clone(),
                 param: Box::new(go(param)),
                 effect: if shadowed {
@@ -11602,11 +11715,13 @@ fn replace_metas_with_vars_and_rows(
                 .collect(),
         ),
         Ty::Fun {
+            multiplicity,
             param_name,
             param,
             effect,
             ret,
         } => Ty::Fun {
+            multiplicity: *multiplicity,
             param_name: param_name.clone(),
             param: Box::new(replace_metas_with_vars_and_rows(param, map, row_map)),
             effect: EffRow {
@@ -14263,6 +14378,7 @@ fn check_fun_group_with_ambient_and_allowed(
                             EffRow::pure()
                         };
                         acc = Ty::Fun {
+                            multiplicity: Multiplicity::Many,
                             param_name: None,
                             param: Box::new(engine.resolve(p)),
                             effect: arrow_eff,
@@ -14417,6 +14533,7 @@ fn check_fun_group_with_ambient_and_allowed(
                 let mut acc = bt;
                 for p in param_tys.iter().rev() {
                     acc = Ty::Fun {
+                        multiplicity: Multiplicity::Many,
                         param_name: None,
                         param: Box::new(engine.resolve(p)),
                         effect: EffRow::pure(),
@@ -14437,6 +14554,52 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_pending_applications();
     engine.resolve_pending_indices();
     engine.resolve_class_constraints(&assumed_classes);
+
+    // 3b. Higher-order QTT multiplicity & closure capture checks (ADR 0092)
+    {
+        let qtt_cx = QttCheckCx {
+            file,
+            source,
+            top_sigs: None,
+            env: Some(env),
+            where_sigs: Some(&where_sigs),
+            lambda_param_mults: &engine.lambda_param_mults,
+            app_arg_mults: &engine.app_arg_mults,
+            erased_code: "E02124",
+            linear_code: "E02124",
+            check_closures: true,
+        };
+        for (wname, weq_list) in &where_grouped {
+            if let Some(w_sig_expr) = where_sig_exprs.get(wname) {
+                check_qtt_group_with_cx(&qtt_cx, w_sig_expr, weq_list, engine.bag);
+            } else {
+                let empty_env = BTreeMap::new();
+                for (weq, _) in weq_list {
+                    let _ = qtt_usage_eq_body(&weq.body, false, &empty_env, &qtt_cx, engine.bag);
+                }
+            }
+        }
+        let top_mults = sig
+            .map(|s| extract_ty_param_multiplicities(&s.ty))
+            .unwrap_or_default();
+        for (eq, _) in group {
+            let mut eq_qtt_env = BTreeMap::new();
+            for (idx, pat) in eq.params.iter().enumerate() {
+                let mult = top_mults.get(idx).copied().unwrap_or(Multiplicity::Many);
+                if mult != Multiplicity::Many {
+                    qtt_bind_pattern(
+                        &pat.node,
+                        QttVar {
+                            mult,
+                            check_self: false,
+                        },
+                        &mut eq_qtt_env,
+                    );
+                }
+            }
+            let _ = qtt_usage_eq_body(&eq.body, false, &eq_qtt_env, &qtt_cx, engine.bag);
+        }
+    }
 
     if let Some(allowed) = allowed_effects {
         let mut emitted: BTreeSet<(usize, usize, String)> = BTreeSet::new();
@@ -14564,6 +14727,7 @@ fn attach_required_effect(ty: Ty, arity: usize, req_eff: &str) -> Ty {
     fn walk_arrow(ty: Ty, remaining: usize, req_eff: &str) -> Ty {
         match ty {
             Ty::Fun {
+                multiplicity,
                 param_name,
                 param,
                 effect,
@@ -14571,6 +14735,7 @@ fn attach_required_effect(ty: Ty, arity: usize, req_eff: &str) -> Ty {
             } => {
                 if remaining <= 1 || !matches!(ret.as_ref(), Ty::Fun { .. }) {
                     Ty::Fun {
+                        multiplicity,
                         param_name,
                         param,
                         effect: add_eff_to_row(effect, req_eff),
@@ -14578,6 +14743,7 @@ fn attach_required_effect(ty: Ty, arity: usize, req_eff: &str) -> Ty {
                     }
                 } else {
                     Ty::Fun {
+                        multiplicity,
                         param_name,
                         param,
                         effect,
@@ -14881,37 +15047,110 @@ fn extract_param_multiplicities(mut ty: &TypeExpr) -> Vec<Multiplicity> {
     out
 }
 
-fn qtt_bind_pattern(pat: &Pattern, mult: Multiplicity, env: &mut BTreeMap<String, Multiplicity>) {
+fn extract_ty_param_multiplicities(mut ty: &Ty) -> Vec<Multiplicity> {
+    let mut out = Vec::new();
+    loop {
+        match ty.unlazy() {
+            Ty::Forall { body, .. } | Ty::Eff(_, body) => ty = body,
+            Ty::Fun {
+                multiplicity, ret, ..
+            } => {
+                out.push(*multiplicity);
+                ty = ret;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QttVar {
+    mult: Multiplicity,
+    check_self: bool,
+}
+
+struct QttCheckCx<'a> {
+    file: &'a str,
+    source: &'a str,
+    top_sigs: Option<&'a BTreeMap<String, (TypeExpr, ByteRange)>>,
+    env: Option<&'a TypeEnv>,
+    where_sigs: Option<&'a BTreeMap<String, Scheme>>,
+    lambda_param_mults: &'a BTreeMap<usize, Vec<Multiplicity>>,
+    app_arg_mults: &'a BTreeMap<usize, Multiplicity>,
+    erased_code: &'static str,
+    linear_code: &'static str,
+    check_closures: bool,
+}
+
+impl QttCheckCx<'_> {
+    fn callee_mults(&self, name: &str) -> Vec<Multiplicity> {
+        if let Some(ws) = self.where_sigs
+            && let Some(sc) = ws.get(name)
+        {
+            return extract_ty_param_multiplicities(&sc.ty);
+        }
+        if let Some(ts) = self.top_sigs
+            && let Some((ty, _)) = ts.get(name)
+        {
+            return extract_param_multiplicities(ty);
+        }
+        if let Some(env) = self.env
+            && let Some(sc) = env.top_sigs.get(name)
+        {
+            return extract_ty_param_multiplicities(&sc.ty);
+        }
+        Vec::new()
+    }
+}
+
+fn pat_has_wildcard(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Wildcard => true,
+        Pattern::Lazy(inner) => pat_has_wildcard(&inner.node),
+        Pattern::Tuple(ps)
+        | Pattern::List(ps)
+        | Pattern::Con { args: ps, .. }
+        | Pattern::Or(ps) => ps.iter().any(|p| pat_has_wildcard(&p.node)),
+        Pattern::Cons(h, t) => pat_has_wildcard(&h.node) || pat_has_wildcard(&t.node),
+        Pattern::Record { fields, .. } | Pattern::AnonRecord { fields, .. } => {
+            fields.iter().any(|(_, p)| pat_has_wildcard(&p.node))
+        }
+        _ => false,
+    }
+}
+
+fn qtt_bind_pattern<V: Copy>(pat: &Pattern, val: V, env: &mut BTreeMap<String, V>) {
     match pat {
         Pattern::Var(name) => {
-            env.insert(name.clone(), mult);
+            env.insert(name.clone(), val);
         }
-        Pattern::Lazy(inner) => qtt_bind_pattern(&inner.node, mult, env),
+        Pattern::Lazy(inner) => qtt_bind_pattern(&inner.node, val, env),
         Pattern::Tuple(ps) | Pattern::List(ps) | Pattern::Con { args: ps, .. } => {
             for p in ps {
-                qtt_bind_pattern(&p.node, mult, env);
+                qtt_bind_pattern(&p.node, val, env);
             }
         }
         Pattern::Cons(h, t) => {
-            qtt_bind_pattern(&h.node, mult, env);
-            qtt_bind_pattern(&t.node, mult, env);
+            qtt_bind_pattern(&h.node, val, env);
+            qtt_bind_pattern(&t.node, val, env);
         }
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
-                qtt_bind_pattern(&p.node, mult, env);
+                qtt_bind_pattern(&p.node, val, env);
             }
         }
         Pattern::AnonRecord { fields, rest } => {
             for (_, p) in fields {
-                qtt_bind_pattern(&p.node, mult, env);
+                qtt_bind_pattern(&p.node, val, env);
             }
             if let Some(rest_name) = rest {
-                env.insert(rest_name.clone(), mult);
+                env.insert(rest_name.clone(), val);
             }
         }
         Pattern::Or(ps) => {
             for p in ps {
-                qtt_bind_pattern(&p.node, mult, env);
+                qtt_bind_pattern(&p.node, val, env);
             }
         }
         Pattern::Wildcard
@@ -14982,29 +15221,81 @@ fn qtt_collect_pat_vars(pat: &Pattern, out: &mut BTreeSet<String>) {
                 qtt_collect_pat_vars(&p.node, out);
             }
         }
+        Pattern::AnonRecord { fields, rest } => {
+            for (_, p) in fields {
+                qtt_collect_pat_vars(&p.node, out);
+            }
+            if let Some(rest_name) = rest {
+                out.insert(rest_name.clone());
+            }
+        }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn qtt_emit_linear_error(
+    cx: &QttCheckCx<'_>,
+    code: &'static str,
+    span: ByteRange,
+    var_name: &str,
+    usage: QttUsage,
+    bag: &mut DiagnosticBag,
+) {
+    let msg = match usage {
+        QttUsage::Zero => format!("linear (`1`-multiplicity) variable `{var_name}` is never used"),
+        QttUsage::Many => {
+            format!("linear (`1`-multiplicity) variable `{var_name}` is used more than once")
+        }
+        QttUsage::Inconsistent => format!(
+            "linear (`1`-multiplicity) variable `{var_name}` is not used consistently across all branches"
+        ),
+        QttUsage::One => return,
+    };
+    bag.push(Diagnostic::error(
+        DiagnosticCode::from_static(code),
+        span_for(cx.file, cx.source, span),
+        msg,
+    ));
+}
+
+fn qtt_check_param_pattern(
+    cx: &QttCheckCx<'_>,
+    pat: &Spanned<Pattern>,
+    mult: Multiplicity,
+    bag: &mut DiagnosticBag,
+) {
+    if mult == Multiplicity::Zero && !matches!(pat.node, Pattern::Var(_) | Pattern::Wildcard) {
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static(cx.erased_code),
+            span_for(cx.file, cx.source, pat.span),
+            "cannot pattern match on erased (`0`-multiplicity) parameter",
+        ));
+    } else if mult == Multiplicity::One && pat_has_wildcard(&pat.node) {
+        bag.push(Diagnostic::error(
+            DiagnosticCode::from_static(cx.linear_code),
+            span_for(cx.file, cx.source, pat.span),
+            "linear (`1`-multiplicity) parameter cannot be discarded with `_`",
+        ));
+    }
+}
+
 fn qtt_usage_expr(
     expr: &Expr,
     span: ByteRange,
     erased: bool,
-    env: &BTreeMap<String, Multiplicity>,
-    top_sigs: &BTreeMap<String, (TypeExpr, ByteRange)>,
-    file: &str,
-    source: &str,
+    immediate_apps_left: usize,
+    env: &BTreeMap<String, QttVar>,
+    cx: &QttCheckCx<'_>,
     bag: &mut DiagnosticBag,
 ) -> BTreeMap<String, QttUsage> {
     match expr {
         Expr::Var(name) => {
             let mut out = BTreeMap::new();
-            if !erased && let Some(&mult) = env.get(name) {
-                if mult == Multiplicity::Zero {
+            if !erased && let Some(&qv) = env.get(name) {
+                if qv.mult == Multiplicity::Zero && qv.check_self {
                     bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02117"),
-                        span_for(file, source, span),
+                        DiagnosticCode::from_static(cx.erased_code),
+                        span_for(cx.file, cx.source, span),
                         format!(
                             "erased (`0`-multiplicity) variable `{name}` cannot be used at runtime"
                         ),
@@ -15015,12 +15306,12 @@ fn qtt_usage_expr(
             out
         }
         Expr::Neg(e) | Expr::Lazy(e) | Expr::FieldAccess { target: e, .. } => {
-            qtt_usage_expr(&e.node, e.span, erased, env, top_sigs, file, source, bag)
+            qtt_usage_expr(&e.node, e.span, erased, 0, env, cx, bag)
         }
         Expr::Tuple(xs) | Expr::List(xs) => {
             let mut out = BTreeMap::new();
             for x in xs {
-                let u = qtt_usage_expr(&x.node, x.span, erased, env, top_sigs, file, source, bag);
+                let u = qtt_usage_expr(&x.node, x.span, erased, 0, env, cx, bag);
                 out = qtt_add_maps(out, u);
             }
             out
@@ -15028,37 +15319,22 @@ fn qtt_usage_expr(
         Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             let mut out = BTreeMap::new();
             for (_, x) in fields {
-                let u = qtt_usage_expr(&x.node, x.span, erased, env, top_sigs, file, source, bag);
+                let u = qtt_usage_expr(&x.node, x.span, erased, 0, env, cx, bag);
                 out = qtt_add_maps(out, u);
             }
             out
         }
         Expr::RecordUpdate { base, ops } => {
-            let mut out = qtt_usage_expr(
-                &base.node, base.span, erased, env, top_sigs, file, source, bag,
-            );
+            let mut out = qtt_usage_expr(&base.node, base.span, erased, 0, env, cx, bag);
             for op in ops {
-                let u = qtt_usage_expr(
-                    &op.value.node,
-                    op.value.span,
-                    erased,
-                    env,
-                    top_sigs,
-                    file,
-                    source,
-                    bag,
-                );
+                let u = qtt_usage_expr(&op.value.node, op.value.span, erased, 0, env, cx, bag);
                 out = qtt_add_maps(out, u);
             }
             out
         }
         Expr::BinOp { lhs, rhs, .. } => {
-            let ul = qtt_usage_expr(
-                &lhs.node, lhs.span, erased, env, top_sigs, file, source, bag,
-            );
-            let ur = qtt_usage_expr(
-                &rhs.node, rhs.span, erased, env, top_sigs, file, source, bag,
-            );
+            let ul = qtt_usage_expr(&lhs.node, lhs.span, erased, 0, env, cx, bag);
+            let ur = qtt_usage_expr(&rhs.node, rhs.span, erased, 0, env, cx, bag);
             qtt_add_maps(ul, ur)
         }
         Expr::Ternary {
@@ -15066,29 +15342,9 @@ fn qtt_usage_expr(
             then_br,
             else_br,
         } => {
-            let uc = qtt_usage_expr(
-                &cond.node, cond.span, erased, env, top_sigs, file, source, bag,
-            );
-            let ut = qtt_usage_expr(
-                &then_br.node,
-                then_br.span,
-                erased,
-                env,
-                top_sigs,
-                file,
-                source,
-                bag,
-            );
-            let ue = qtt_usage_expr(
-                &else_br.node,
-                else_br.span,
-                erased,
-                env,
-                top_sigs,
-                file,
-                source,
-                bag,
-            );
+            let uc = qtt_usage_expr(&cond.node, cond.span, erased, 0, env, cx, bag);
+            let ut = qtt_usage_expr(&then_br.node, then_br.span, erased, 0, env, cx, bag);
+            let ue = qtt_usage_expr(&else_br.node, else_br.span, erased, 0, env, cx, bag);
             qtt_add_maps(uc, qtt_join_branches(vec![ut, ue]))
         }
         Expr::App(_, _) => {
@@ -15101,20 +15357,22 @@ fn qtt_usage_expr(
                 head_span = f.span;
             }
             args.reverse();
-            let mut out = qtt_usage_expr(head, head_span, erased, env, top_sigs, file, source, bag);
+            let mut out = qtt_usage_expr(head, head_span, erased, args.len(), env, cx, bag);
             let callee_mults = if let Expr::Var(fname) = head {
-                top_sigs
-                    .get(fname)
-                    .map(|(ty, _)| extract_param_multiplicities(ty))
-                    .unwrap_or_default()
+                cx.callee_mults(fname)
             } else {
                 Vec::new()
             };
             for (idx, a) in args.iter().enumerate() {
-                let arg_erased = erased || callee_mults.get(idx) == Some(&Multiplicity::Zero);
-                let ua = qtt_usage_expr(
-                    &a.node, a.span, arg_erased, env, top_sigs, file, source, bag,
-                );
+                let arg_id = (&raw const a.node) as usize;
+                let arg_mult = cx
+                    .app_arg_mults
+                    .get(&arg_id)
+                    .copied()
+                    .or_else(|| callee_mults.get(idx).copied())
+                    .unwrap_or(Multiplicity::Many);
+                let arg_erased = erased || arg_mult == Multiplicity::Zero;
+                let ua = qtt_usage_expr(&a.node, a.span, arg_erased, 0, env, cx, bag);
                 if !arg_erased {
                     out = qtt_add_maps(out, ua);
                 }
@@ -15125,16 +15383,7 @@ fn qtt_usage_expr(
             scrutinee,
             branches,
         } => {
-            let us = qtt_usage_expr(
-                &scrutinee.node,
-                scrutinee.span,
-                erased,
-                env,
-                top_sigs,
-                file,
-                source,
-                bag,
-            );
+            let us = qtt_usage_expr(&scrutinee.node, scrutinee.span, erased, 0, env, cx, bag);
             let mut b_maps = Vec::with_capacity(branches.len());
             for b in branches {
                 let mut shadowed = env.clone();
@@ -15143,38 +15392,90 @@ fn qtt_usage_expr(
                 for v in bound {
                     shadowed.remove(&v);
                 }
-                b_maps.push(qtt_usage_eq_body(
-                    &b.node.body,
-                    erased,
-                    &shadowed,
-                    top_sigs,
-                    file,
-                    source,
-                    bag,
-                ));
+                b_maps.push(qtt_usage_eq_body(&b.node.body, erased, &shadowed, cx, bag));
             }
             qtt_add_maps(us, qtt_join_branches(b_maps))
         }
         Expr::Lambda { params, body } => {
-            let mut shadowed = env.clone();
-            let mut bound = BTreeSet::new();
+            let expr_id = (&raw const *expr) as usize;
+            let param_mults = cx.lambda_param_mults.get(&expr_id);
+            let mut lambda_env = env.clone();
+            let mut local_bindings: BTreeMap<String, Multiplicity> = BTreeMap::new();
+            let mut shadowed_names = BTreeSet::new();
             for p in params {
-                qtt_collect_pat_vars(&p.node, &mut bound);
+                qtt_collect_pat_vars(&p.node, &mut shadowed_names);
             }
-            for v in bound {
-                shadowed.remove(&v);
+            for v in &shadowed_names {
+                lambda_env.remove(v);
             }
-            qtt_usage_expr(
-                &body.node, body.span, erased, &shadowed, top_sigs, file, source, bag,
-            )
+            for (idx, p) in params.iter().enumerate() {
+                let mult = param_mults
+                    .and_then(|ms| ms.get(idx).copied())
+                    .unwrap_or(Multiplicity::Many);
+                if mult != Multiplicity::Many && !erased {
+                    qtt_check_param_pattern(cx, p, mult, bag);
+                    qtt_bind_pattern(&p.node, mult, &mut local_bindings);
+                    qtt_bind_pattern(
+                        &p.node,
+                        QttVar {
+                            mult,
+                            check_self: true,
+                        },
+                        &mut lambda_env,
+                    );
+                }
+            }
+            let next_immediate = if immediate_apps_left >= params.len()
+                && matches!(body.node, Expr::Lambda { .. })
+            {
+                immediate_apps_left - params.len()
+            } else {
+                0
+            };
+            let mut body_usages = qtt_usage_expr(
+                &body.node,
+                body.span,
+                erased,
+                next_immediate,
+                &lambda_env,
+                cx,
+                bag,
+            );
+            for (var_name, mult) in &local_bindings {
+                let u = body_usages.remove(var_name).unwrap_or(QttUsage::Zero);
+                if *mult == Multiplicity::One && !erased {
+                    qtt_emit_linear_error(cx, "E02124", span, var_name, u, bag);
+                }
+            }
+            for v in &shadowed_names {
+                body_usages.remove(v);
+            }
+            let single_use = immediate_apps_left >= params.len()
+                || cx.app_arg_mults.get(&expr_id) == Some(&Multiplicity::One);
+            if !erased && cx.check_closures && !single_use {
+                for (var_name, usage) in &body_usages {
+                    if *usage != QttUsage::Zero
+                        && env
+                            .get(var_name)
+                            .is_some_and(|qv| qv.mult == Multiplicity::One)
+                    {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02125"),
+                            span_for(cx.file, cx.source, span),
+                            format!(
+                                "linear (`1`-multiplicity) variable `{var_name}` cannot be captured by a non-linear closure"
+                            ),
+                        ));
+                    }
+                }
+            }
+            body_usages
         }
-        Expr::Assume { body, .. } => qtt_usage_expr(
-            &body.node, body.span, erased, env, top_sigs, file, source, bag,
-        ),
+        Expr::Assume { body, .. } => qtt_usage_expr(&body.node, body.span, erased, 0, env, cx, bag),
         Expr::Perform { args, .. } => {
             let mut out = BTreeMap::new();
             for a in args {
-                let u = qtt_usage_expr(&a.node, a.span, erased, env, top_sigs, file, source, bag);
+                let u = qtt_usage_expr(&a.node, a.span, erased, 0, env, cx, bag);
                 out = qtt_add_maps(out, u);
             }
             out
@@ -15184,32 +15485,41 @@ fn qtt_usage_expr(
             return_clauses,
             op_clauses,
         } => {
-            let ub = qtt_usage_expr(
-                &body.node, body.span, erased, env, top_sigs, file, source, bag,
-            );
-            let mut out = ub;
+            let mut out = qtt_usage_expr(&body.node, body.span, erased, 0, env, cx, bag);
             for rc in return_clauses {
+                let mut shadowed = env.clone();
+                let mut bound = BTreeSet::new();
+                qtt_collect_pat_vars(&rc.node.pat.node, &mut bound);
+                for v in bound {
+                    shadowed.remove(&v);
+                }
                 let ur = qtt_usage_expr(
                     &rc.node.body.node,
                     rc.node.body.span,
                     erased,
-                    env,
-                    top_sigs,
-                    file,
-                    source,
+                    0,
+                    &shadowed,
+                    cx,
                     bag,
                 );
                 out = qtt_add_maps(out, ur);
             }
             for oc in op_clauses {
+                let mut shadowed = env.clone();
+                let mut bound = BTreeSet::new();
+                for p in &oc.node.params {
+                    qtt_collect_pat_vars(&p.node, &mut bound);
+                }
+                for v in bound {
+                    shadowed.remove(&v);
+                }
                 let uo = qtt_usage_expr(
                     &oc.node.body.node,
                     oc.node.body.span,
                     erased,
-                    env,
-                    top_sigs,
-                    file,
-                    source,
+                    0,
+                    &shadowed,
+                    cx,
                     bag,
                 );
                 out = qtt_add_maps(out, uo);
@@ -15231,35 +15541,21 @@ fn qtt_usage_expr(
 fn qtt_usage_eq_body(
     body: &EqBody,
     erased: bool,
-    env: &BTreeMap<String, Multiplicity>,
-    top_sigs: &BTreeMap<String, (TypeExpr, ByteRange)>,
-    file: &str,
-    source: &str,
+    env: &BTreeMap<String, QttVar>,
+    cx: &QttCheckCx<'_>,
     bag: &mut DiagnosticBag,
 ) -> BTreeMap<String, QttUsage> {
     match body {
-        EqBody::Simple(e) => {
-            qtt_usage_expr(&e.node, e.span, erased, env, top_sigs, file, source, bag)
-        }
+        EqBody::Simple(e) => qtt_usage_expr(&e.node, e.span, erased, 0, env, cx, bag),
         EqBody::Guarded(branches) => {
             let mut b_maps = Vec::with_capacity(branches.len());
             for b in branches {
                 let uc = match &b.node.cond.node {
                     GuardCond::Otherwise => BTreeMap::new(),
-                    GuardCond::Expr(c) => {
-                        qtt_usage_expr(&c.node, c.span, erased, env, top_sigs, file, source, bag)
-                    }
+                    GuardCond::Expr(c) => qtt_usage_expr(&c.node, c.span, erased, 0, env, cx, bag),
                 };
-                let ub = qtt_usage_expr(
-                    &b.node.body.node,
-                    b.node.body.span,
-                    erased,
-                    env,
-                    top_sigs,
-                    file,
-                    source,
-                    bag,
-                );
+                let ub =
+                    qtt_usage_expr(&b.node.body.node, b.node.body.span, erased, 0, env, cx, bag);
                 b_maps.push(qtt_add_maps(uc, ub));
             }
             qtt_join_branches(b_maps)
@@ -15268,16 +15564,7 @@ fn qtt_usage_eq_body(
             scrutinee,
             branches,
         } => {
-            let us = qtt_usage_expr(
-                &scrutinee.node,
-                scrutinee.span,
-                erased,
-                env,
-                top_sigs,
-                file,
-                source,
-                bag,
-            );
+            let us = qtt_usage_expr(&scrutinee.node, scrutinee.span, erased, 0, env, cx, bag);
             let mut b_maps = Vec::with_capacity(branches.len());
             for b in branches {
                 let mut shadowed = env.clone();
@@ -15286,17 +15573,46 @@ fn qtt_usage_eq_body(
                 for v in bound {
                     shadowed.remove(&v);
                 }
-                b_maps.push(qtt_usage_eq_body(
-                    &b.node.body,
-                    erased,
-                    &shadowed,
-                    top_sigs,
-                    file,
-                    source,
-                    bag,
-                ));
+                b_maps.push(qtt_usage_eq_body(&b.node.body, erased, &shadowed, cx, bag));
             }
             qtt_add_maps(us, qtt_join_branches(b_maps))
+        }
+    }
+}
+
+fn check_qtt_group_with_cx(
+    cx: &QttCheckCx<'_>,
+    sig_expr: &TypeExpr,
+    group: &[(&FunEq, ByteRange)],
+    bag: &mut DiagnosticBag,
+) {
+    let mults = extract_param_multiplicities(sig_expr);
+    let has_non_many = mults.iter().any(|m| *m != Multiplicity::Many);
+    if !has_non_many && !cx.check_closures {
+        return;
+    }
+    for (eq, span) in group {
+        let mut qtt_env = BTreeMap::new();
+        for (idx, pat) in eq.params.iter().enumerate() {
+            let mult = mults.get(idx).copied().unwrap_or(Multiplicity::Many);
+            if mult != Multiplicity::Many {
+                qtt_check_param_pattern(cx, pat, mult, bag);
+                qtt_bind_pattern(
+                    &pat.node,
+                    QttVar {
+                        mult,
+                        check_self: true,
+                    },
+                    &mut qtt_env,
+                );
+            }
+        }
+        let usages = qtt_usage_eq_body(&eq.body, false, &qtt_env, cx, bag);
+        for (var_name, qv) in qtt_env {
+            if qv.mult == Multiplicity::One {
+                let u = usages.get(&var_name).copied().unwrap_or(QttUsage::Zero);
+                qtt_emit_linear_error(cx, cx.linear_code, *span, &var_name, u, bag);
+            }
         }
     }
 }
@@ -15309,54 +15625,21 @@ fn check_qtt_group(
     top_sigs: &BTreeMap<String, (TypeExpr, ByteRange)>,
     bag: &mut DiagnosticBag,
 ) {
-    let mults = extract_param_multiplicities(sig_expr);
-    if mults.iter().all(|m| *m == Multiplicity::Many) {
-        return;
-    }
-    for (eq, span) in group {
-        let mut qtt_env = BTreeMap::new();
-        for (idx, pat) in eq.params.iter().enumerate() {
-            let mult = mults.get(idx).copied().unwrap_or(Multiplicity::Many);
-            if mult == Multiplicity::Zero
-                && !matches!(pat.node, Pattern::Var(_) | Pattern::Wildcard)
-            {
-                bag.push(Diagnostic::error(
-                    DiagnosticCode::from_static("E02117"),
-                    span_for(file, source, pat.span),
-                    "cannot pattern match on erased (`0`-multiplicity) parameter",
-                ));
-            }
-            qtt_bind_pattern(&pat.node, mult, &mut qtt_env);
-        }
-        let usages = qtt_usage_eq_body(&eq.body, false, &qtt_env, top_sigs, file, source, bag);
-        for (var_name, mult) in qtt_env {
-            if mult == Multiplicity::One {
-                let u = usages.get(&var_name).copied().unwrap_or(QttUsage::Zero);
-                match u {
-                    QttUsage::Zero => bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02118"),
-                        span_for(file, source, *span),
-                        format!("linear (`1`-multiplicity) variable `{var_name}` is never used"),
-                    )),
-                    QttUsage::Many => bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02118"),
-                        span_for(file, source, *span),
-                        format!(
-                            "linear (`1`-multiplicity) variable `{var_name}` is used more than once"
-                        ),
-                    )),
-                    QttUsage::Inconsistent => bag.push(Diagnostic::error(
-                        DiagnosticCode::from_static("E02118"),
-                        span_for(file, source, *span),
-                        format!(
-                            "linear (`1`-multiplicity) variable `{var_name}` is not used consistently across all branches"
-                        ),
-                    )),
-                    QttUsage::One => {}
-                }
-            }
-        }
-    }
+    let empty_lambdas = BTreeMap::new();
+    let empty_args = BTreeMap::new();
+    let cx = QttCheckCx {
+        file,
+        source,
+        top_sigs: Some(top_sigs),
+        env: None,
+        where_sigs: None,
+        lambda_param_mults: &empty_lambdas,
+        app_arg_mults: &empty_args,
+        erased_code: "E02117",
+        linear_code: "E02118",
+        check_closures: false,
+    };
+    check_qtt_group_with_cx(&cx, sig_expr, group, bag);
 }
 
 fn check_partial_app_effects(

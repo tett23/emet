@@ -33,3 +33,20 @@ pub bracket :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> a) -> <|e> a
 pub bracketEither :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> Either err a) -> <|e> Either err a
 
 pub bracketExcept :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <Except err | e> a) -> <Except err | e> a
+
+pub withLinear :: (Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> (r, a)) -> <|e> a
+withLinear acquire release use = case use (acquire ()) of {
+  (r, x) -> case release r of {
+    () -> x
+  }
+}
+
+pub withLinearEither :: (Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> Either (r, b) (r, a)) -> <|e> Either b a
+withLinearEither acquire release use = case use (acquire ()) of {
+  Left (r, b) -> case release r of {
+    () -> Left b
+  }
+  Right (r, a) -> case release r of {
+    () -> Right a
+  }
+}

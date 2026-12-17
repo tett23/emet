@@ -485,6 +485,20 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "data Task e a = Task (Unit -> <|e> a)\n\ninstance Functor (Task e) where {\n  fmap f t = t\n}",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02124"),
+        title: "Higher-order QTT multiplicity violation",
+        cause: "A higher-order lambda or annotated `where` binding violates a `%1 ->` linear or `%0 ->` erased parameter multiplicity",
+        explanation: "Parameters with `%1 ->` must be consumed once along every control-flow branch without discarding via `_`, and `%0 ->` parameters cannot be matched or used at runtime (Emet ADR 0092).",
+        example: "withLinear acq (\\r -> release r) (\\r -> (r, 1))",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02125"),
+        title: "Linear variable captured by non-linear closure",
+        cause: "A lambda or closure escaping to a non-linear context captures an outer `1`-multiplicity variable",
+        explanation: "A `1`-multiplicity variable may not be captured in a closure passed to a `Many` parameter, returned as a value, or stored in a data structure, because it could be invoked zero or multiple times (Emet ADR 0092).",
+        example: "Pass the linear variable directly to a `%1 ->` parameter instead of capturing it inside a non-linear closure.",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E03001"),
         title: "Cyclic module dependency",
         cause: "Module import graph contains a self-import or multi-module cycle",
