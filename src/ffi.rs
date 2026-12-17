@@ -12,13 +12,13 @@ use crate::cbor::{encode_cbor, parse_cbor};
 use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
-    AbiManifest, AnnotationInfo, EmbedCompileOptions, EmbedEmitKind, EmbedEngine, ExportInfo,
-    HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback, HostFunctionSpec,
-    HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol,
-    IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeRange, IdeTextEdit, LoadedProgram,
-    MeteringMode, MimoidValType, TrapMode, TypeStruct, code_actions_at, completions_at,
-    definition_at, document_symbols, format_text, hover_at, inlay_hints_at, lint_project,
-    references_at, rename_at, semantic_tokens, type_definition_at,
+    AbiManifest, AnnotationInfo, CompileConstraints, EmbedCompileOptions, EmbedEmitKind,
+    EmbedEngine, ExportInfo, HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback,
+    HostFunctionSpec, HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem,
+    IdeDocumentSymbol, IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeRange, IdeTextEdit,
+    LoadedProgram, MeteringMode, MimoidValType, TrapMode, TypeStruct, code_actions_at,
+    completions_at, definition_at, document_symbols, format_text, hover_at, inlay_hints_at,
+    lint_project, references_at, rename_at, semantic_tokens, type_definition_at,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
@@ -2088,7 +2088,7 @@ fn parse_compile_options(req: &JsonValue) -> Result<EmbedCompileOptions, String>
     }
     if let Some(e) = req.get("emit").and_then(JsonValue::as_str) {
         opts.emit = match e {
-            "auto" => EmbedEmitKind::Auto,
+            "auto" | "wasm" => EmbedEmitKind::Auto,
             "exe" => EmbedEmitKind::Exe,
             "obj" => EmbedEmitKind::Obj,
             "staticlib" | "static-lib" | "static_lib" => EmbedEmitKind::StaticLib,
@@ -2156,7 +2156,49 @@ fn parse_compile_options(req: &JsonValue) -> Result<EmbedCompileOptions, String>
             other => return Err(format!("unsupported trap_mode `{other}`")),
         };
     }
+    if let Some(exports) = req.get("entry_exports") {
+        opts.entry_exports = match exports {
+            JsonValue::Null => None,
+            JsonValue::Array(items) => {
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "entry_exports elements must be strings".to_owned())?;
+                    names.push(s.to_owned());
+                }
+                Some(names)
+            }
+            _ => return Err("entry_exports must be an array of strings or null".to_owned()),
+        };
+    }
+    if let Some(constraints) = req.get("constraints") {
+        opts.constraints = parse_compile_constraints(constraints)?;
+    }
     Ok(opts)
+}
+
+fn parse_compile_constraints(val: &JsonValue) -> Result<CompileConstraints, String> {
+    match val {
+        JsonValue::Null => Ok(CompileConstraints::default()),
+        JsonValue::Object(entries) => {
+            let mut out = CompileConstraints::default();
+            for (k, v) in entries {
+                let flag = v
+                    .as_bool()
+                    .ok_or_else(|| format!("constraints.{k} must be a boolean"))?;
+                match k.as_str() {
+                    "forbid_effects" => out.forbid_effects = flag,
+                    "forbid_host_imports" => out.forbid_host_imports = flag,
+                    "forbid_recursion" => out.forbid_recursion = flag,
+                    "forbid_lazy" => out.forbid_lazy = flag,
+                    other => return Err(format!("unsupported constraint `{other}`")),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("constraints must be an object or null".to_owned()),
+    }
 }
 
 fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {

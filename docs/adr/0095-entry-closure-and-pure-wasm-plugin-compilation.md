@@ -1,6 +1,6 @@
 # ADR 0095: エントリ閉包指定と純粋 Wasm コンパイル制約検査を C FFI に追加する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
