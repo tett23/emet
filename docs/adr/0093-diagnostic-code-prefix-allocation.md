@@ -1,6 +1,6 @@
 # ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
