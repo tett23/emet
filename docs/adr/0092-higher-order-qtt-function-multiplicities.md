@@ -1,6 +1,6 @@
 # ADR 0092: 高階関数型における QTT 多重度（%1 ->）の保持と検査
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

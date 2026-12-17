@@ -4587,6 +4587,22 @@ enum StdHoState {
         err: RuntimeVal,
         tail: bool,
     },
+    WithLinearUse {
+        release: RuntimeVal,
+        use_fn: RuntimeVal,
+        either: bool,
+        tail: bool,
+    },
+    WithLinearResult {
+        release: RuntimeVal,
+        either: bool,
+        tail: bool,
+    },
+    WithLinearEitherPair {
+        release: RuntimeVal,
+        ctor_name: String,
+        tail: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10740,6 +10756,30 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
             }
+            ("Function.withLinear", [acquire, release, use_fn]) => {
+                let acq = acquire.clone();
+                let rel = release.clone();
+                let usef = use_fn.clone();
+                self.kont.push(Frame::StdHo(StdHoState::WithLinearUse {
+                    release: rel,
+                    use_fn: usef,
+                    either: false,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
+            }
+            ("Function.withLinearEither", [acquire, release, use_fn]) => {
+                let acq = acquire.clone();
+                let rel = release.clone();
+                let usef = use_fn.clone();
+                self.kont.push(Frame::StdHo(StdHoState::WithLinearUse {
+                    release: rel,
+                    use_fn: usef,
+                    either: true,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
+            }
             _ if name.starts_with("Test.") => self.eval_test_builtin_control(name, args, tail),
             _ => {
                 let res = self.eval_builtin_fn(name, &args)?;
@@ -12612,7 +12652,140 @@ impl<'a> Machine<'a> {
             StdHoState::BracketRethrow { err, tail } => Ok(StepResult::Next(
                 self.dispatch_perform(Some("Except"), "throwError", vec![err], tail)?,
             )),
+            StdHoState::WithLinearUse {
+                release,
+                use_fn,
+                either,
+                tail,
+            } => {
+                self.kont.push(Frame::StdHo(StdHoState::WithLinearResult {
+                    release,
+                    either,
+                    tail,
+                }));
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    use_fn,
+                    vec![val],
+                    false,
+                )?))
+            }
+            StdHoState::WithLinearResult {
+                release,
+                either,
+                tail,
+            } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::StdHo(StdHoState::WithLinearResult {
+                        release,
+                        either,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                if !either {
+                    let RuntimeVal::Tuple(mut items) = val else {
+                        return Err(Self::err(
+                            "E02101",
+                            "Function.withLinear `use` callback must return `(r, a)`",
+                        ));
+                    };
+                    if items.len() != 2 {
+                        return Err(Self::err(
+                            "E02101",
+                            "Function.withLinear `use` callback must return a 2-tuple",
+                        ));
+                    }
+                    let result = items.pop().expect("2-tuple second element");
+                    let resource = items.pop().expect("2-tuple first element");
+                    self.kont
+                        .push(Frame::StdHo(StdHoState::BracketReturn { result, tail }));
+                    return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        release,
+                        vec![resource],
+                        false,
+                    )?));
+                }
+                let RuntimeVal::Data {
+                    ctor_name,
+                    mut fields,
+                    ..
+                } = val
+                else {
+                    return Err(Self::err(
+                        "E02101",
+                        "Function.withLinearEither `use` callback must return `Either`",
+                    ));
+                };
+                if fields.len() != 1 || (ctor_name != "Left" && ctor_name != "Right") {
+                    return Err(Self::err(
+                        "E02101",
+                        "Function.withLinearEither `use` callback must return `Left (r, b)` or `Right (r, a)`",
+                    ));
+                }
+                let pair = fields.pop().expect("Either payload");
+                if matches!(pair, RuntimeVal::Thunk(_)) {
+                    self.kont
+                        .push(Frame::StdHo(StdHoState::WithLinearEitherPair {
+                            release,
+                            ctor_name,
+                            tail,
+                        }));
+                    return Ok(StepResult::Next(self.force_or_continue(pair, false)?));
+                }
+                self.finish_with_linear_either_pair(pair, release, &ctor_name, tail)
+            }
+            StdHoState::WithLinearEitherPair {
+                release,
+                ctor_name,
+                tail,
+            } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont
+                        .push(Frame::StdHo(StdHoState::WithLinearEitherPair {
+                            release,
+                            ctor_name,
+                            tail,
+                        }));
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                self.finish_with_linear_either_pair(val, release, &ctor_name, tail)
+            }
         }
+    }
+
+    fn finish_with_linear_either_pair(
+        &mut self,
+        pair: RuntimeVal,
+        release: RuntimeVal,
+        ctor_name: &str,
+        tail: bool,
+    ) -> EvalRes<StepResult> {
+        let RuntimeVal::Tuple(mut items) = pair else {
+            return Err(Self::err(
+                "E02101",
+                "Function.withLinearEither branch payload must be `(r, v)`",
+            ));
+        };
+        if items.len() != 2 {
+            return Err(Self::err(
+                "E02101",
+                "Function.withLinearEither branch payload must be a 2-tuple",
+            ));
+        }
+        let payload = items.pop().expect("2-tuple second element");
+        let resource = items.pop().expect("2-tuple first element");
+        let result = if ctor_name == "Left" {
+            make_left(payload)
+        } else {
+            make_right(payload)
+        };
+        self.kont
+            .push(Frame::StdHo(StdHoState::BracketReturn { result, tail }));
+        Ok(StepResult::Next(self.apply_saturated_ctrl(
+            release,
+            vec![resource],
+            false,
+        )?))
     }
 
     fn eval_builtin_fn(&mut self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {

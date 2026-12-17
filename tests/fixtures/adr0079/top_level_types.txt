@@ -1771,6 +1771,8 @@ stdlib/Function.emet	id	a -> a
 stdlib/Function.emet	on	(b -> (b -> c)) -> (a -> b) -> a -> a -> c
 stdlib/Function.emet	pipe	a -> (a -> <|e> b) -> <|e> b
 stdlib/Function.emet	until	(a -> <|e> Bool) -> (a -> <|e> a) -> a -> <|e> a
+stdlib/Function.emet	withLinear	(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> (r, a)) -> <|e> a
+stdlib/Function.emet	withLinearEither	(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> ((Either (r, b)) (r, a))) -> <|e> ((Either b) a)
 stdlib/Functor.emet	replace	Functor f => a -> (f b) -> (f a)
 stdlib/Functor.emet	void	Functor f => (f a) -> (f Unit)
 stdlib/Identity.emet	runIdentity	(Identity a) -> a
