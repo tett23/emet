@@ -1,0 +1,9 @@
+import std::Functor
+
+pub data Void
+
+pub absurd :: Void -> a
+absurd x = case x of {}
+
+pub vacuous :: Functor f => f Void -> f a
+vacuous fa = fmap absurd fa

@@ -10,3 +10,9 @@ pub class Foldable t where {
 pub mapM_ :: (Foldable t, Monad m) => (a -> <|e> m b) -> t a -> <|e> m Unit
 
 pub sequence_ :: (Foldable t, Monad m) => t (m a) -> m Unit
+
+pub traverse_ :: (Foldable t, Applicative f) => (a -> <|e> f b) -> t a -> <|e> f Unit
+
+pub for_ :: (Foldable t, Applicative f) => t a -> (a -> <|e> f b) -> <|e> f Unit
+
+pub sequenceA_ :: (Foldable t, Applicative f) => t (f a) -> f Unit

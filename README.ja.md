@@ -74,6 +74,8 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   `ByteString.fromBytes` と `ByteString.toBytes` は変換前のバイトバッファを共有する。
   `ByteString.Char8` は Latin-1 の文字を受け付ける。
   標準コンテナおよび配列として、永続 AVL 木ベースの `Map`、`Set`、`IntMap`、`IntSet`、`Sequence`、`Tree`、`Graph`、`Ix` 付き全域 `Array` / `DenseArray`、ランク N 型 `runST` で領域脱出を静的に防ぐ `ST` / `STArray`、開いた可変領域 `Mut` / `MutArray`、および依存型およびカインド多相向けの `Vec`、`Fin`、`Proxy`、`EqType` を備える（[ADR 0085](docs/adr/0085-containers-arrays-and-effectful-mutable-collections.md)）。
+  さらに Haskell `base` 互換拡張として、標準代数的エフェクトの `std::Effect`（`Reader`、`State`、`Writer`、`Except`）、`std::Bool`、空データ型 `std::Void`（`absurd`、`vacuous`）、`Ord.Down` と `Ord.comparing`、シングルトン自然数 `Fin.SNat`、全域の `List`（`sortOn`、`partition`、`group`、`mapMaybe`、`unfoldr` 等）、`NonEmpty`、`Vec`、`Char`、および `Read.readMaybe` を提供する（[ADR 0091](docs/adr/0091-haskell-base-stdlib-parity-for-emet.md)）。
+  あわせて `Maybe.maybe`、`Either.either`、`Tuple.curry` と `uncurry`、`Functor.void` と `replace`、`Applicative.when` と `unless`、`Monad.filterM` 群、`Foldable.traverse_` 群、および `Function.bracket` と `bracketEither` と `bracketExcept` は開放エフェクト行 `<|e>` を伝播し、無修飾 `Prelude` は 124 関数のまま維持する。
 - **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、明示的非修飾取り込みの衝突診断（`E03011`, `E03012`）、閉包限定解決 `closure_only`、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。

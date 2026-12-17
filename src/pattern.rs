@@ -83,7 +83,7 @@ impl PatternEnv {
         }
 
         for ext in &ctx.external_data {
-            if env.type_domains.contains_key(&ext.type_name) || ext.ctors.is_empty() {
+            if env.type_domains.contains_key(&ext.type_name) {
                 continue;
             }
             let mut ctor_specs = Vec::with_capacity(ext.ctors.len());
@@ -563,10 +563,12 @@ fn is_useful_with_gadt(
             let present_heads = collect_present_heads(matrix);
 
             if let TypeDomain::Finite(all_ctors) = &domain {
-                let all_covered = !all_ctors.is_empty()
-                    && all_ctors
-                        .iter()
-                        .all(|(cname, _)| present_heads.contains(&head_from_ctor_name(cname)));
+                if all_ctors.is_empty() {
+                    return false;
+                }
+                let all_covered = all_ctors
+                    .iter()
+                    .all(|(cname, _)| present_heads.contains(&head_from_ctor_name(cname)));
 
                 if all_covered {
                     return all_ctors.iter().any(|(cname, arity)| {

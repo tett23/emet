@@ -1,4 +1,5 @@
 import std::Applicative
+import std::Traversable
 
 pub class Applicative m => Monad m where {
   bind :: m a -> (a -> <|e> m b) -> <|e> m b
@@ -8,3 +9,17 @@ pub class Applicative m => Monad m where {
 pub bindMaybe :: Maybe a -> (a -> <|e> Maybe b) -> <|e> Maybe b
 bindMaybe Nothing _ = Nothing
 bindMaybe (Just x) f = f x
+
+pub join :: Monad m => m (m a) -> m a
+
+pub bindFlip :: Monad m => (a -> <|e> m b) -> m a -> <|e> m b
+
+pub kleisli :: Monad m => (a -> <|e> m b) -> (b -> <|e> m c) -> a -> <|e> m c
+
+pub filterM :: Monad m => (a -> <|e> m Bool) -> List a -> <|e> m (List a)
+
+pub foldM :: Monad m => (b -> a -> <|e> m b) -> b -> List a -> <|e> m b
+
+pub replicateM :: Monad m => Int -> m a -> m (List a)
+
+pub forM :: (Traversable t, Monad m) => t a -> (a -> <|e> m b) -> <|e> m (t b)

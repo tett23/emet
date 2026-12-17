@@ -3,3 +3,9 @@ pub class Functor f where {
   mapConst :: a -> f b -> f a
   mapConst x fa = fmap (const x) fa
 }
+
+pub void :: Functor f => f a -> f Unit
+void fa = mapConst () fa
+
+pub replace :: Functor f => a -> f b -> f a
+replace x fb = mapConst x fb

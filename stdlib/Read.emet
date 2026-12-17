@@ -4,3 +4,6 @@ pub class Read a where {
 
 pub readInt :: String -> Maybe Int
 readInt s = read s
+
+pub readMaybe :: Read a => String -> Maybe a
+readMaybe s = read s

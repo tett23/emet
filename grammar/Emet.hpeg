@@ -249,7 +249,7 @@ VisScope <- CtxPackage
           / CtxSuper
           / KwIn (SpN ModSeg (SpN ColonColon SpN ModSeg)*)?
 
-ModSeg <- Lower / Upper
+ModSeg <- Lower / Upper / &('for' !IdentCont) DisallowedKw
 
 # --- import
 
@@ -339,7 +339,7 @@ BlockSep <- Sp SepNl / Sp Semi
 
 # --- signatures and equations
 
-TypeSig <- (Sp KwLazy)? Sp Lower (Sp ColonColon SpN) (Type / Err)
+TypeSig <- (Sp KwLazy)? Sp (Lower / &('for' !IdentCont) DisallowedKw) (Sp ColonColon SpN) (Type / Err)
 
 FunEq <- (Sp KwLazy)? Sp Lower Params (WithBody / EqBody / Err) WhereClause*
 

@@ -888,6 +888,21 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
                 } => {
                     if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 {
                         let mod_name = segs[1..].join(".");
+                        let norm = crate::stdlib::normalize_module_name(&mod_name);
+                        if norm == "Effect" {
+                            for (op, eff) in [
+                                ("ask", "Reader"),
+                                ("get", "State"),
+                                ("put", "State"),
+                                ("tell", "Writer"),
+                                ("throwError", "Except"),
+                            ] {
+                                let entry = ctx.op_to_effects.entry(op.to_owned()).or_default();
+                                if !entry.iter().any(|e| e == eff) {
+                                    entry.push(eff.to_owned());
+                                }
+                            }
+                        }
                         for exp in crate::stdlib::module_exports(&mod_name) {
                             mod_renames
                                 .entry(exp.name.to_owned())
@@ -1312,6 +1327,13 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
             ("Left", "Either", 0, 0, 1),
             ("Right", "Either", 1, 1, 1),
             ("NonEmpty", "NonEmpty", 0, 0, 2),
+            ("Down", "Down", 0, 0, 1),
+            ("FZ", "Fin", 0, 0, 0),
+            ("FS", "Fin", 1, 1, 1),
+            ("SZ", "SNat", 0, 0, 0),
+            ("SS", "SNat", 1, 1, 1),
+            ("Nil", "Vec", 0, 0, 0),
+            ("Cons", "Vec", 1, 1, 2),
         ] {
             map.insert(
                 name.to_owned(),

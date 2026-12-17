@@ -196,3 +196,59 @@ pub unzip3 :: List (a, b, c) -> (List a, List b, List c)
 pub minimum :: Ord a => List a -> Maybe a
 
 pub maximum :: Ord a => List a -> Maybe a
+
+pub partition :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+
+pub group :: Eq a => List a -> List (List a)
+
+pub groupBy :: (a -> a -> <|e> Bool) -> List a -> <|e> List (List a)
+
+pub inits :: List a -> List (List a)
+
+pub tails :: List a -> List (List a)
+
+pub isPrefixOf :: Eq a => List a -> List a -> Bool
+
+pub isSuffixOf :: Eq a => List a -> List a -> Bool
+
+pub isInfixOf :: Eq a => List a -> List a -> Bool
+
+pub stripPrefix :: Eq a => List a -> List a -> Maybe (List a)
+
+pub nubBy :: (a -> a -> <|e> Bool) -> List a -> <|e> List a
+
+pub delete :: Eq a => a -> List a -> List a
+
+pub deleteBy :: (a -> a -> <|e> Bool) -> a -> List a -> <|e> List a
+
+pub union :: Eq a => List a -> List a -> List a
+
+pub unionBy :: (a -> a -> <|e> Bool) -> List a -> List a -> <|e> List a
+
+pub intersect :: Eq a => List a -> List a -> List a
+
+pub intersectBy :: (a -> a -> <|e> Bool) -> List a -> List a -> <|e> List a
+
+pub insert :: Ord a => a -> List a -> List a
+
+pub insertBy :: (a -> a -> <|e> Ordering) -> a -> List a -> <|e> List a
+
+pub sortOn :: Ord b => (a -> <|e> b) -> List a -> <|e> List a
+
+pub findIndex :: (a -> <|e> Bool) -> List a -> <|e> Maybe Int
+
+pub findIndices :: (a -> <|e> Bool) -> List a -> <|e> List Int
+
+pub elemIndex :: Eq a => a -> List a -> Maybe Int
+
+pub elemIndices :: Eq a => a -> List a -> List Int
+
+pub minimumBy :: (a -> a -> <|e> Ordering) -> List a -> <|e> Maybe a
+
+pub maximumBy :: (a -> a -> <|e> Ordering) -> List a -> <|e> Maybe a
+
+pub unfoldr :: (b -> <|e> Maybe (a, b)) -> b -> <|e> List a
+
+pub iterateN :: Int -> (a -> <|e> a) -> a -> <|e> List a
+
+pub mapMaybe :: (a -> <|e> Maybe b) -> List a -> <|e> List b

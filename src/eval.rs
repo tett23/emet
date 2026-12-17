@@ -1125,7 +1125,7 @@ impl Program {
         let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
-        let mut derived_functors = BTreeSet::new();
+        let mut derived_functors = BTreeSet::from(["Down".to_owned()]);
         let mut derived_foldables = BTreeSet::new();
         let mut derived_traversables = BTreeSet::new();
         let mut derived_via = BTreeMap::new();
@@ -1379,6 +1379,9 @@ impl Program {
             ("FS", "Fin", 1),
             ("Nil", "Vec", 0),
             ("Cons", "Vec", 2),
+            ("SZ", "SNat", 0),
+            ("SS", "SNat", 1),
+            ("Down", "Down", 1),
             ("Sum", "Sum", 1),
             ("Product", "Product", 1),
             ("Generically", "Generically", 1),
@@ -1744,6 +1747,16 @@ impl Program {
                         }
                         dep_pending_instances.push((head_name, inst_groups));
                     }
+                    Decl::Import {
+                        target: ImportTarget::ModulePath(segs),
+                        empty: false,
+                        ..
+                    } if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 => {
+                        let mod_name = segs[1..].join(".");
+                        if crate::stdlib::normalize_module_name(&mod_name) == "Effect" {
+                            register_std_effect_ops(&mut op_to_effect);
+                        }
+                    }
                     Decl::Effect { vis, name, ops, .. }
                         if *vis != crate::syntax::VisibilitySpec::Private =>
                     {
@@ -1911,6 +1924,9 @@ impl Program {
                     ..
                 } if segs.first().is_some_and(|s| s == "std") && segs.len() > 1 => {
                     let mod_name = segs[1..].join(".");
+                    if crate::stdlib::normalize_module_name(&mod_name) == "Effect" {
+                        register_std_effect_ops(&mut op_to_effect);
+                    }
                     for exp in crate::stdlib::module_exports(&mod_name) {
                         std_unqualified
                             .entry(exp.name.to_owned())
@@ -2625,6 +2641,64 @@ fn specialize_standard(
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(classes),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(classes),
         "Category.cid" => crate::stdlib::category_cid_target(classes).map(|target| (target, 0)),
+        "Effect.runWriter" => match classes.get("Monoid").copied() {
+            Some("String") => Some(("Effect.runWriter::String", 1)),
+            Some("Text") => Some(("Effect.runWriter::Text", 1)),
+            Some("ByteString") => Some(("Effect.runWriter::ByteString", 1)),
+            Some("Bytes") => Some(("Effect.runWriter::Bytes", 1)),
+            Some("Unit") => Some(("Effect.runWriter::Unit", 1)),
+            Some("Ordering") => Some(("Effect.runWriter::Ordering", 1)),
+            Some("Set") => Some(("Effect.runWriter::Set", 1)),
+            Some("Map") => Some(("Effect.runWriter::Map", 1)),
+            Some("IntSet") => Some(("Effect.runWriter::IntSet", 1)),
+            Some("IntMap") => Some(("Effect.runWriter::IntMap", 1)),
+            Some("Seq") => Some(("Effect.runWriter::Seq", 1)),
+            _ => None,
+        },
+        "Effect.execWriter" => match classes.get("Monoid").copied() {
+            Some("String") => Some(("Effect.execWriter::String", 1)),
+            Some("Text") => Some(("Effect.execWriter::Text", 1)),
+            Some("ByteString") => Some(("Effect.execWriter::ByteString", 1)),
+            Some("Bytes") => Some(("Effect.execWriter::Bytes", 1)),
+            Some("Unit") => Some(("Effect.execWriter::Unit", 1)),
+            Some("Ordering") => Some(("Effect.execWriter::Ordering", 1)),
+            Some("Set") => Some(("Effect.execWriter::Set", 1)),
+            Some("Map") => Some(("Effect.execWriter::Map", 1)),
+            Some("IntSet") => Some(("Effect.execWriter::IntSet", 1)),
+            Some("IntMap") => Some(("Effect.execWriter::IntMap", 1)),
+            Some("Seq") => Some(("Effect.execWriter::Seq", 1)),
+            _ => None,
+        },
+        "Effect.listen" => match classes.get("Monoid").copied() {
+            Some("String") => Some(("Effect.listen::String", 1)),
+            Some("Text") => Some(("Effect.listen::Text", 1)),
+            Some("ByteString") => Some(("Effect.listen::ByteString", 1)),
+            Some("Bytes") => Some(("Effect.listen::Bytes", 1)),
+            Some("Unit") => Some(("Effect.listen::Unit", 1)),
+            Some("Ordering") => Some(("Effect.listen::Ordering", 1)),
+            Some("Set") => Some(("Effect.listen::Set", 1)),
+            Some("Map") => Some(("Effect.listen::Map", 1)),
+            Some("IntSet") => Some(("Effect.listen::IntSet", 1)),
+            Some("IntMap") => Some(("Effect.listen::IntMap", 1)),
+            Some("Seq") => Some(("Effect.listen::Seq", 1)),
+            _ => None,
+        },
+        "Monad.filterM" => match classes.get("Monad").copied() {
+            Some("Maybe") => Some(("Monad.filterM::Maybe", 2)),
+            Some("Either") => Some(("Monad.filterM::Either", 2)),
+            Some("List") => Some(("Monad.filterM::List", 2)),
+            Some("NonEmpty") => Some(("Monad.filterM::NonEmpty", 2)),
+            Some("Identity") => Some(("Monad.filterM::Identity", 2)),
+            _ => None,
+        },
+        "Monad.foldM" => match classes.get("Monad").copied() {
+            Some("Maybe") => Some(("Monad.foldM::Maybe", 3)),
+            Some("Either") => Some(("Monad.foldM::Either", 3)),
+            Some("List") => Some(("Monad.foldM::List", 3)),
+            Some("NonEmpty") => Some(("Monad.foldM::NonEmpty", 3)),
+            Some("Identity") => Some(("Monad.foldM::Identity", 3)),
+            _ => None,
+        },
         _ => crate::stdlib::alternative_target(canonical, classes),
     }
 }
@@ -4011,8 +4085,66 @@ enum Frame {
         tail: bool,
     },
     StdHo(StdHoState),
+    StdEffectHandler {
+        kind: StdEffectKind,
+        saved_hint_len: usize,
+        tail: bool,
+    },
     SubcallStop,
     ForceTopResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateHandlerMode {
+    Run,
+    Eval,
+    Exec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterHandlerMode {
+    Run,
+    Exec,
+    Listen,
+}
+
+#[derive(Debug, Clone)]
+enum StdEffectKind {
+    Reader {
+        val: RuntimeVal,
+    },
+    State {
+        val: RuntimeVal,
+        mode: StateHandlerMode,
+    },
+    Writer {
+        acc: Option<RuntimeVal>,
+        mempty_fallback: RuntimeVal,
+        mode: WriterHandlerMode,
+    },
+    ExceptRun,
+    ExceptCatch {
+        handler: RuntimeVal,
+    },
+    BracketExcept {
+        resource: RuntimeVal,
+        release: RuntimeVal,
+    },
+}
+
+impl StdEffectKind {
+    fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
+        match self {
+            Self::Reader { .. } => matches!(effect, Some("Reader") | None) && op == "ask",
+            Self::State { .. } => {
+                matches!(effect, Some("State") | None) && matches!(op, "get" | "put")
+            }
+            Self::Writer { .. } => matches!(effect, Some("Writer") | None) && op == "tell",
+            Self::ExceptRun | Self::ExceptCatch { .. } | Self::BracketExcept { .. } => {
+                matches!(effect, Some("Except") | None) && op == "throwError"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4269,6 +4401,199 @@ enum StdHoState {
         count: usize,
         tail: bool,
     },
+    ReaderAsks {
+        f: RuntimeVal,
+        tail: bool,
+    },
+    ReaderLocal {
+        thunk: RuntimeVal,
+        tail: bool,
+    },
+    StateGets {
+        f: RuntimeVal,
+        tail: bool,
+    },
+    StateModifyApply {
+        f: RuntimeVal,
+        tail: bool,
+    },
+    StateModifyPut {
+        tail: bool,
+    },
+    ComparingStep1 {
+        f: RuntimeVal,
+        y: RuntimeVal,
+        tail: bool,
+    },
+    ComparingStep2 {
+        fx: RuntimeVal,
+        tail: bool,
+    },
+    MonadKleisli {
+        g: RuntimeVal,
+        tail: bool,
+    },
+    FilterMStep {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        monad_head: Option<String>,
+        tail: bool,
+    },
+    FoldMStep {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        monad_head: Option<String>,
+        tail: bool,
+    },
+    Partition {
+        p: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        trues: Vec<RuntimeVal>,
+        falses: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    GroupBy {
+        eq: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        cur_group: Vec<RuntimeVal>,
+        groups: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    NubBy {
+        eq: RuntimeVal,
+        cur: RuntimeVal,
+        check_idx: usize,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    DeleteBy {
+        eq: RuntimeVal,
+        target: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        prefix: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    UnionByNub {
+        eq: RuntimeVal,
+        xs: Vec<RuntimeVal>,
+        cur: RuntimeVal,
+        check_idx: usize,
+        rem: VecDeque<RuntimeVal>,
+        ys_nub: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    UnionByFilter {
+        eq: RuntimeVal,
+        xs: Vec<RuntimeVal>,
+        cur_y: RuntimeVal,
+        x_idx: usize,
+        rem_y: VecDeque<RuntimeVal>,
+        kept_y: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    IntersectBy {
+        eq: RuntimeVal,
+        ys: Vec<RuntimeVal>,
+        cur_x: RuntimeVal,
+        y_idx: usize,
+        rem_x: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    InsertBy {
+        cmp: RuntimeVal,
+        elem: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        prefix: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    SortOn {
+        f: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        pairs: Vec<(RuntimeVal, RuntimeVal)>,
+        tail: bool,
+    },
+    FindIndex {
+        p: RuntimeVal,
+        idx: usize,
+        rem: VecDeque<RuntimeVal>,
+        tail: bool,
+    },
+    FindIndices {
+        p: RuntimeVal,
+        idx: usize,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    ExtremumBy {
+        cmp: RuntimeVal,
+        best: RuntimeVal,
+        cur: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        find_max: bool,
+        tail: bool,
+    },
+    Unfoldr {
+        f: RuntimeVal,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    IterateN {
+        f: RuntimeVal,
+        rem_count: usize,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    MapMaybe {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    VecMap {
+        f: RuntimeVal,
+        rem: VecDeque<RuntimeVal>,
+        acc: Vec<RuntimeVal>,
+        tail: bool,
+    },
+    EitherMapLeft {
+        tail: bool,
+    },
+    BracketUse {
+        release: RuntimeVal,
+        use_fn: RuntimeVal,
+        mode: BracketMode,
+        tail: bool,
+    },
+    BracketRelease {
+        resource: RuntimeVal,
+        release: RuntimeVal,
+        tail: bool,
+    },
+    BracketReturn {
+        result: RuntimeVal,
+        tail: bool,
+    },
+    BracketRethrow {
+        err: RuntimeVal,
+        tail: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BracketMode {
+    Plain,
+    Either,
+    Except,
 }
 
 enum MatchIntoStep {
@@ -5829,6 +6154,7 @@ impl<'a> Machine<'a> {
 
         let Some(handler_idx) = self.kont.iter().rposition(|frame| match frame {
             Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), op),
+            Frame::StdEffectHandler { kind, .. } => kind.matches_op(resolved_effect.as_deref(), op),
             _ => false,
         }) else {
             if let Some(ref eff_name) = resolved_effect
@@ -5849,6 +6175,10 @@ impl<'a> Machine<'a> {
                 format!("unhandled effect operation `{label}`"),
             ));
         };
+
+        if matches!(self.kont[handler_idx], Frame::StdEffectHandler { .. }) {
+            return self.dispatch_std_effect_handler(handler_idx, op, args, tail);
+        }
 
         let captured_frames: Vec<Frame> = self.kont.drain(handler_idx + 1..).collect();
         let Some(Frame::Handle {
@@ -6067,6 +6397,196 @@ impl<'a> Machine<'a> {
                 });
                 self.force_or_continue(RuntimeVal::Thunk(cell), false)
             }
+        }
+    }
+
+    fn finish_std_effect_return(
+        &mut self,
+        kind: StdEffectKind,
+        saved_hint_len: usize,
+        handle_tail: bool,
+        val: RuntimeVal,
+    ) -> EvalRes<Control> {
+        self.target_type_hints.truncate(saved_hint_len);
+        match kind {
+            StdEffectKind::Reader { .. } | StdEffectKind::ExceptCatch { .. } => {
+                Ok(Control::ApplyVal {
+                    val,
+                    tail: handle_tail,
+                })
+            }
+            StdEffectKind::State { val: final_s, mode } => {
+                let out = match mode {
+                    StateHandlerMode::Run => RuntimeVal::Tuple(vec![val, final_s]),
+                    StateHandlerMode::Eval => val,
+                    StateHandlerMode::Exec => final_s,
+                };
+                Ok(Control::ApplyVal {
+                    val: out,
+                    tail: handle_tail,
+                })
+            }
+            StdEffectKind::Writer {
+                acc,
+                mempty_fallback,
+                mode,
+            } => {
+                let w_final = acc.unwrap_or(mempty_fallback);
+                let out = match mode {
+                    WriterHandlerMode::Run | WriterHandlerMode::Listen => {
+                        RuntimeVal::Tuple(vec![val, w_final])
+                    }
+                    WriterHandlerMode::Exec => w_final,
+                };
+                Ok(Control::ApplyVal {
+                    val: out,
+                    tail: handle_tail,
+                })
+            }
+            StdEffectKind::ExceptRun => Ok(Control::ApplyVal {
+                val: make_right(val),
+                tail: handle_tail,
+            }),
+            StdEffectKind::BracketExcept { resource, release } => {
+                self.kont.push(Frame::StdHo(StdHoState::BracketReturn {
+                    result: val,
+                    tail: handle_tail,
+                }));
+                self.apply_saturated_ctrl(release, vec![resource], false)
+            }
+        }
+    }
+
+    fn dispatch_std_effect_handler(
+        &mut self,
+        handler_idx: usize,
+        op: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        match op {
+            "ask" => {
+                let Frame::StdEffectHandler {
+                    kind: StdEffectKind::Reader { val },
+                    ..
+                } = &self.kont[handler_idx]
+                else {
+                    unreachable!("matched Reader frame");
+                };
+                Ok(Control::ApplyVal {
+                    val: val.clone(),
+                    tail,
+                })
+            }
+            "get" => {
+                let Frame::StdEffectHandler {
+                    kind: StdEffectKind::State { val, .. },
+                    ..
+                } = &self.kont[handler_idx]
+                else {
+                    unreachable!("matched State frame");
+                };
+                Ok(Control::ApplyVal {
+                    val: val.clone(),
+                    tail,
+                })
+            }
+            "put" => {
+                let new_s = args.into_iter().next().unwrap_or(RuntimeVal::Unit);
+                let Frame::StdEffectHandler {
+                    kind: StdEffectKind::State { val, .. },
+                    ..
+                } = &mut self.kont[handler_idx]
+                else {
+                    unreachable!("matched State frame");
+                };
+                *val = new_s;
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Unit,
+                    tail,
+                })
+            }
+            "tell" => {
+                let w = args.into_iter().next().unwrap_or(RuntimeVal::Unit);
+                let mut cur_idx = handler_idx;
+                loop {
+                    let is_listen = match &mut self.kont[cur_idx] {
+                        Frame::StdEffectHandler {
+                            kind: StdEffectKind::Writer { acc, mode, .. },
+                            ..
+                        } => {
+                            *acc = match acc.take() {
+                                None => Some(w.clone()),
+                                Some(prev) => Some(semigroup_append_vals(
+                                    prev,
+                                    w.clone(),
+                                    &self.program.ctor_order,
+                                    &self.program.derived_via,
+                                )?),
+                            };
+                            *mode == WriterHandlerMode::Listen
+                        }
+                        _ => false,
+                    };
+                    if !is_listen {
+                        break;
+                    }
+                    let Some(next_idx) =
+                        self.kont[..cur_idx].iter().rposition(|frame| match frame {
+                            Frame::StdEffectHandler { kind, .. } => {
+                                kind.matches_op(Some("Writer"), "tell")
+                            }
+                            _ => false,
+                        })
+                    else {
+                        break;
+                    };
+                    cur_idx = next_idx;
+                }
+                Ok(Control::ApplyVal {
+                    val: RuntimeVal::Unit,
+                    tail,
+                })
+            }
+            "throwError" => {
+                let err = args.into_iter().next().unwrap_or(RuntimeVal::Unit);
+                let drained = self.kont.drain(handler_idx + 1..).collect::<Vec<_>>();
+                let call_return_count = drained
+                    .iter()
+                    .filter(|f| matches!(f, Frame::CallReturn { .. }))
+                    .count();
+                self.non_tail_depth = self.non_tail_depth.saturating_sub(call_return_count);
+                let Some(Frame::StdEffectHandler {
+                    kind,
+                    saved_hint_len,
+                    tail: handle_tail,
+                }) = self.kont.pop()
+                else {
+                    unreachable!("matched Except frame");
+                };
+                self.target_type_hints.truncate(saved_hint_len);
+                match kind {
+                    StdEffectKind::ExceptRun => Ok(Control::ApplyVal {
+                        val: make_left(err),
+                        tail: handle_tail,
+                    }),
+                    StdEffectKind::ExceptCatch { handler } => {
+                        self.apply_saturated_ctrl(handler, vec![err], handle_tail)
+                    }
+                    StdEffectKind::BracketExcept { resource, release } => {
+                        self.kont.push(Frame::StdHo(StdHoState::BracketRethrow {
+                            err,
+                            tail: handle_tail,
+                        }));
+                        self.apply_saturated_ctrl(release, vec![resource], false)
+                    }
+                    _ => unreachable!("non-Except frame matched throwError"),
+                }
+            }
+            _ => Err(Self::err(
+                "E04001",
+                format!("unexpected std effect operation `{op}`"),
+            )),
         }
     }
 
@@ -6969,6 +7489,26 @@ impl<'a> Machine<'a> {
                 }
                 Ok(StepResult::Next(self.finish_handle_return(
                     handler,
+                    saved_hint_len,
+                    handle_tail,
+                    val,
+                )?))
+            }
+            Frame::StdEffectHandler {
+                kind,
+                saved_hint_len,
+                tail: handle_tail,
+            } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::StdEffectHandler {
+                        kind,
+                        saved_hint_len,
+                        tail: handle_tail,
+                    });
+                    return Ok(StepResult::Next(self.force_or_continue(val, true)?));
+                }
+                Ok(StepResult::Next(self.finish_std_effect_return(
+                    kind,
                     saved_hint_len,
                     handle_tail,
                     val,
@@ -9331,6 +9871,875 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
+            ("Effect.runReader", [r_val, thunk]) => {
+                let r = r_val.clone();
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::Reader { val: r },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.asks", [f]) => {
+                let func = f.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::ReaderAsks { f: func, tail }));
+                self.dispatch_perform(Some("Reader"), "ask", vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.local", [f, thunk]) => {
+                let func = f.clone();
+                let thk = thunk.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::ReaderLocal { thunk: thk, tail }));
+                self.kont.push(Frame::StdHo(StdHoState::ApplyOuter {
+                    outer: func,
+                    tail: false,
+                }));
+                self.dispatch_perform(Some("Reader"), "ask", vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.runState", [s_val, thunk]) => {
+                let s = s_val.clone();
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::State {
+                        val: s,
+                        mode: StateHandlerMode::Run,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.evalState", [s_val, thunk]) => {
+                let s = s_val.clone();
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::State {
+                        val: s,
+                        mode: StateHandlerMode::Eval,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.execState", [s_val, thunk]) => {
+                let s = s_val.clone();
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::State {
+                        val: s,
+                        mode: StateHandlerMode::Exec,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.gets", [f]) => {
+                let func = f.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::StateGets { f: func, tail }));
+                self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.modify", [f]) => {
+                let func = f.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::StateModifyApply { f: func, tail }));
+                self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
+            }
+            (wname, [thunk])
+                if wname == "Effect.runWriter"
+                    || wname.starts_with("Effect.runWriter::")
+                    || wname == "Effect.execWriter"
+                    || wname.starts_with("Effect.execWriter::")
+                    || wname == "Effect.listen"
+                    || wname.starts_with("Effect.listen::") =>
+            {
+                let mode = if wname.starts_with("Effect.execWriter") {
+                    WriterHandlerMode::Exec
+                } else if wname.starts_with("Effect.listen") {
+                    WriterHandlerMode::Listen
+                } else {
+                    WriterHandlerMode::Run
+                };
+                let mempty_fallback = if let Some((_, head)) = wname.split_once("::") {
+                    mempty_for_head_name(head)
+                } else {
+                    let hint = self.target_type_hints.last().map(|h| &h.ty);
+                    mempty_for_writer(hint, mode != WriterHandlerMode::Exec)
+                };
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::Writer {
+                        acc: None,
+                        mempty_fallback,
+                        mode,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.runExcept", [thunk]) => {
+                let f = thunk.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::ExceptRun,
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.catchError", [thunk, handler]) => {
+                let f = thunk.clone();
+                let h = handler.clone();
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::ExceptCatch { handler: h },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("Effect.rethrowEither", [either_val]) => match either_val {
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Left" && fields.len() == 1 => self.dispatch_perform(
+                    Some("Except"),
+                    "throwError",
+                    vec![fields[0].clone()],
+                    tail,
+                ),
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Right" && fields.len() == 1 => Ok(Control::ApplyVal {
+                    val: fields[0].clone(),
+                    tail,
+                }),
+                _ => Err(Self::err("E02101", "Effect.rethrowEither expects Either")),
+            },
+            ("Functor.void", [fa]) => {
+                let c_unit = RuntimeVal::BuiltinFn {
+                    name: "Function.const".to_owned(),
+                    arity: 2,
+                    args: vec![RuntimeVal::Unit],
+                };
+                self.eval_builtin_fn_control("Functor.fmap", vec![c_unit, fa.clone()], tail)
+            }
+            ("Functor.replace", [a, fb]) => {
+                let c_a = RuntimeVal::BuiltinFn {
+                    name: "Function.const".to_owned(),
+                    arity: 2,
+                    args: vec![a.clone()],
+                };
+                self.eval_builtin_fn_control("Functor.fmap", vec![c_a, fb.clone()], tail)
+            }
+            ("Applicative.when", [RuntimeVal::Bool(cond), act]) => {
+                if *cond {
+                    Ok(Control::ApplyVal {
+                        val: act.clone(),
+                        tail,
+                    })
+                } else {
+                    let head = runtime_val_type_name(act)
+                        .or_else(|| self.target_type_hints.last().map(|h| h.head.as_str()));
+                    Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(RuntimeVal::Unit, head),
+                        tail,
+                    })
+                }
+            }
+            ("Applicative.unless", [RuntimeVal::Bool(cond), act]) => {
+                if !*cond {
+                    Ok(Control::ApplyVal {
+                        val: act.clone(),
+                        tail,
+                    })
+                } else {
+                    let head = runtime_val_type_name(act)
+                        .or_else(|| self.target_type_hints.last().map(|h| h.head.as_str()));
+                    Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(RuntimeVal::Unit, head),
+                        tail,
+                    })
+                }
+            }
+            ("Monad.join", [mma]) => {
+                let id_fn = RuntimeVal::BuiltinFn {
+                    name: "Function.id".to_owned(),
+                    arity: 1,
+                    args: Vec::new(),
+                };
+                self.eval_builtin_fn_control("Monad.bind", vec![mma.clone(), id_fn], tail)
+            }
+            ("Monad.bindFlip", [f, ma]) => {
+                self.eval_builtin_fn_control("Monad.bind", vec![ma.clone(), f.clone()], tail)
+            }
+            ("Monad.kleisli", [f, g, x]) => {
+                let g_cl = g.clone();
+                let f_cl = f.clone();
+                let x_cl = x.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::MonadKleisli { g: g_cl, tail }));
+                self.apply_saturated_ctrl(f_cl, vec![x_cl], false)
+            }
+            (mname, [p, RuntimeVal::List(c)])
+                if mname == "Monad.filterM" || mname.starts_with("Monad.filterM::") =>
+            {
+                let monad_head = mname
+                    .split_once("::")
+                    .map(|(_, h)| h.to_string())
+                    .or_else(|| self.target_type_hints.last().map(|h| h.head.clone()));
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let p_cl = p.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::FilterMStep {
+                        p: p_cl.clone(),
+                        cur: first.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        monad_head,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(p_cl, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(
+                            vec_to_list_val(Vec::new()),
+                            monad_head.as_deref(),
+                        ),
+                        tail,
+                    })
+                }
+            }
+            (mname, [f, acc, RuntimeVal::List(c)])
+                if mname == "Monad.foldM" || mname.starts_with("Monad.foldM::") =>
+            {
+                let monad_head = mname
+                    .split_once("::")
+                    .map(|(_, h)| h.to_string())
+                    .or_else(|| self.target_type_hints.last().map(|h| h.head.clone()));
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let f_cl = f.clone();
+                    let acc_cl = acc.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::FoldMStep {
+                        f: f_cl.clone(),
+                        rem,
+                        monad_head,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(f_cl, vec![acc_cl, first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(acc.clone(), monad_head.as_deref()),
+                        tail,
+                    })
+                }
+            }
+            ("Monad.replicateM", [n, ma]) => {
+                let count = runtime_int_to_usize(n);
+                if count == 0 {
+                    let head = runtime_val_type_name(ma)
+                        .or_else(|| self.target_type_hints.last().map(|h| h.head.as_str()));
+                    return Ok(Control::ApplyVal {
+                        val: applicative_pure_for_head(vec_to_list_val(Vec::new()), head),
+                        tail,
+                    });
+                }
+                let list_of_ma = vec_to_list_val(vec![ma.clone(); count]);
+                self.eval_builtin_fn_control("Traversable.sequence", vec![list_of_ma], tail)
+            }
+            ("Monad.forM", [ta, f]) | ("Traversable.for", [ta, f]) => self.eval_builtin_fn_control(
+                "Traversable.traverse",
+                vec![f.clone(), ta.clone()],
+                tail,
+            ),
+            ("Foldable.traverse_", [f, ta]) => {
+                self.eval_builtin_fn_control("Foldable.mapM_", vec![f.clone(), ta.clone()], tail)
+            }
+            ("Foldable.for_", [ta, f]) => {
+                self.eval_builtin_fn_control("Foldable.mapM_", vec![f.clone(), ta.clone()], tail)
+            }
+            ("Foldable.sequenceA_", [tfa]) => {
+                self.eval_builtin_fn_control("Foldable.sequence_", vec![tfa.clone()], tail)
+            }
+            ("Ord.comparing", [f, x, y]) => {
+                let func = f.clone();
+                let x_cl = x.clone();
+                let y_cl = y.clone();
+                self.kont.push(Frame::StdHo(StdHoState::ComparingStep1 {
+                    f: func.clone(),
+                    y: y_cl,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(func, vec![x_cl], false)
+            }
+            ("List.partition", [p, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let pred = p.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::Partition {
+                        p: pred.clone(),
+                        cur: first.clone(),
+                        rem,
+                        trues: Vec::new(),
+                        falses: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(pred, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: RuntimeVal::Tuple(vec![
+                            vec_to_list_val(Vec::new()),
+                            vec_to_list_val(Vec::new()),
+                        ]),
+                        tail,
+                    })
+                }
+            }
+            ("List.groupBy", [eq, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                let Some(first) = rem.pop_front() else {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    });
+                };
+                if let Some(second) = rem.pop_front() {
+                    let eq_fn = eq.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::GroupBy {
+                        eq: eq_fn.clone(),
+                        cur: second.clone(),
+                        rem,
+                        cur_group: vec![first.clone()],
+                        groups: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(eq_fn, vec![first, second], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(vec![vec_to_list_val(vec![first])]),
+                        tail,
+                    })
+                }
+            }
+            ("List.nubBy", [eq, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                let Some(first) = rem.pop_front() else {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    });
+                };
+                let acc = vec![first.clone()];
+                if let Some(second) = rem.pop_front() {
+                    let eq_fn = eq.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                        eq: eq_fn.clone(),
+                        cur: second.clone(),
+                        check_idx: 0,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(eq_fn, vec![first, second], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    })
+                }
+            }
+            ("List.deleteBy", [eq, target, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let eq_fn = eq.clone();
+                    let t_cl = target.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::DeleteBy {
+                        eq: eq_fn.clone(),
+                        target: t_cl.clone(),
+                        cur: first.clone(),
+                        rem,
+                        prefix: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(eq_fn, vec![t_cl, first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.unionBy", [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
+                let xs = list_cell_to_vec(cx);
+                let mut rem_y: VecDeque<RuntimeVal> = list_cell_to_vec(cy).into();
+                let Some(first_y) = rem_y.pop_front() else {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(xs),
+                        tail,
+                    });
+                };
+                let ys_nub = vec![first_y.clone()];
+                if let Some(second_y) = rem_y.pop_front() {
+                    let eq_fn = eq.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                        eq: eq_fn.clone(),
+                        xs,
+                        cur: second_y.clone(),
+                        check_idx: 0,
+                        rem: rem_y,
+                        ys_nub,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(eq_fn, vec![first_y, second_y], false)
+                } else if xs.is_empty() {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(ys_nub),
+                        tail,
+                    })
+                } else {
+                    let eq_fn = eq.clone();
+                    let cur_x = xs[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                        eq: eq_fn.clone(),
+                        xs,
+                        cur_y: first_y.clone(),
+                        x_idx: 0,
+                        rem_y: VecDeque::new(),
+                        kept_y: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(eq_fn, vec![cur_x, first_y], false)
+                }
+            }
+            ("List.intersectBy", [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
+                let ys = list_cell_to_vec(cy);
+                let mut rem_x: VecDeque<RuntimeVal> = list_cell_to_vec(cx).into();
+                if ys.is_empty() || rem_x.is_empty() {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    });
+                }
+                let first_x = rem_x.pop_front().unwrap();
+                let eq_fn = eq.clone();
+                let first_y = ys[0].clone();
+                self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                    eq: eq_fn.clone(),
+                    ys,
+                    cur_x: first_x.clone(),
+                    y_idx: 0,
+                    rem_x,
+                    acc: Vec::new(),
+                    tail,
+                }));
+                self.apply_saturated_ctrl(eq_fn, vec![first_x, first_y], false)
+            }
+            ("List.insertBy", [cmp, elem, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let cmp_fn = cmp.clone();
+                    let el = elem.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::InsertBy {
+                        cmp: cmp_fn.clone(),
+                        elem: el.clone(),
+                        cur: first.clone(),
+                        rem,
+                        prefix: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(cmp_fn, vec![el, first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(vec![elem.clone()]),
+                        tail,
+                    })
+                }
+            }
+            ("List.sortOn", [f, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let func = f.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::SortOn {
+                        f: func.clone(),
+                        cur: first.clone(),
+                        rem,
+                        pairs: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.findIndex", [p, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let pred = p.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::FindIndex {
+                        p: pred.clone(),
+                        idx: 0,
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(pred, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    })
+                }
+            }
+            ("List.findIndices", [p, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let pred = p.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::FindIndices {
+                        p: pred.clone(),
+                        idx: 0,
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(pred, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("List.minimumBy", [cmp, RuntimeVal::List(c)])
+            | ("List.maximumBy", [cmp, RuntimeVal::List(c)]) => {
+                let find_max = name == "List.maximumBy";
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                let Some(best) = rem.pop_front() else {
+                    return Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    });
+                };
+                if let Some(second) = rem.pop_front() {
+                    let cmp_fn = cmp.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::ExtremumBy {
+                        cmp: cmp_fn.clone(),
+                        best: best.clone(),
+                        cur: second.clone(),
+                        rem,
+                        find_max,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(cmp_fn, vec![best, second], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: make_just(best),
+                        tail,
+                    })
+                }
+            }
+            ("List.unfoldr", [f, seed]) => {
+                let func = f.clone();
+                let sd = seed.clone();
+                self.kont.push(Frame::StdHo(StdHoState::Unfoldr {
+                    f: func.clone(),
+                    acc: Vec::new(),
+                    tail,
+                }));
+                self.apply_saturated_ctrl(func, vec![sd], false)
+            }
+            ("List.iterateN", [n_val, f, x]) => {
+                let n = expect_int(n_val)?;
+                if n <= BigInt::zero() {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    });
+                }
+                let remaining = self
+                    .effective_config
+                    .step_limit
+                    .saturating_sub(self.stats.steps);
+                let Some(count_u64) = n.magnitude().to_u64() else {
+                    return Err(Self::err(
+                        "E04100",
+                        "List.iterateN count exceeds evaluation step limit",
+                    ));
+                };
+                if count_u64 > remaining {
+                    return Err(Self::err(
+                        "E04100",
+                        "List.iterateN count exceeds evaluation step limit",
+                    ));
+                }
+                let count = count_u64 as usize;
+                let acc = vec![x.clone()];
+                if count == 1 {
+                    return Ok(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    });
+                }
+                let func = f.clone();
+                let cur = x.clone();
+                self.kont.push(Frame::StdHo(StdHoState::IterateN {
+                    f: func.clone(),
+                    rem_count: count - 1,
+                    acc,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(func, vec![cur], false)
+            }
+            ("List.mapMaybe", [f, RuntimeVal::List(c)]) => {
+                let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
+                if let Some(first) = rem.pop_front() {
+                    let func = f.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::MapMaybe {
+                        f: func.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: vec_to_list_val(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("NonEmpty.map", [f, ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                let mut rem: VecDeque<RuntimeVal> = elems.into();
+                let head = rem.pop_front().unwrap();
+                let func = f.clone();
+                self.kont.push(Frame::StdHo(StdHoState::WrapNonEmptyHead {
+                    f: func.clone(),
+                    tail_list: vec_to_list_val(rem.into()),
+                    tail,
+                }));
+                self.apply_saturated_ctrl(func, vec![head], false)
+            }
+            ("NonEmpty.foldl1", [f, ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                let mut rem: VecDeque<RuntimeVal> = elems.into();
+                let head = rem.pop_front().unwrap();
+                if let Some(second) = rem.pop_front() {
+                    let func = f.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                        f: func.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![head, second], false)
+                } else {
+                    Ok(Control::ApplyVal { val: head, tail })
+                }
+            }
+            ("NonEmpty.foldr1", [f, ne]) => {
+                let mut elems = unpack_non_empty(ne)?;
+                let init = elems.pop().unwrap();
+                if let Some(prev) = elems.pop() {
+                    let func = f.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                        f: func.clone(),
+                        rem: elems,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![prev, init], false)
+                } else {
+                    Ok(Control::ApplyVal { val: init, tail })
+                }
+            }
+            ("Vec.map", [f, vec_val]) => {
+                let mut rem: VecDeque<RuntimeVal> = unpack_vec_elems(vec_val)?.into();
+                if let Some(first) = rem.pop_front() {
+                    let func = f.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::VecMap {
+                        f: func.clone(),
+                        rem,
+                        acc: Vec::new(),
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: pack_vec_elems(Vec::new()),
+                        tail,
+                    })
+                }
+            }
+            ("Vec.foldl", [f, init, vec_val]) => {
+                let mut rem: VecDeque<RuntimeVal> = unpack_vec_elems(vec_val)?.into();
+                if let Some(first) = rem.pop_front() {
+                    let func = f.clone();
+                    let acc = init.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                        f: func.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![acc, first], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: init.clone(),
+                        tail,
+                    })
+                }
+            }
+            ("Vec.foldr", [f, init, vec_val]) => {
+                let mut rem = unpack_vec_elems(vec_val)?;
+                if let Some(last) = rem.pop() {
+                    let func = f.clone();
+                    let acc = init.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                        f: func.clone(),
+                        rem,
+                        tail,
+                    }));
+                    self.apply_saturated_ctrl(func, vec![last, acc], false)
+                } else {
+                    Ok(Control::ApplyVal {
+                        val: init.clone(),
+                        tail,
+                    })
+                }
+            }
+            ("Vec.withReplicate", [n_val, elem, cb]) => {
+                let n = expect_int(n_val)?;
+                if n.is_neg() {
+                    return Ok(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    });
+                }
+                let remaining = self
+                    .effective_config
+                    .step_limit
+                    .saturating_sub(self.stats.steps);
+                let Some(count_u64) = n.magnitude().to_u64() else {
+                    return Err(Self::err(
+                        "E04100",
+                        "Vec.withReplicate length exceeds evaluation step limit",
+                    ));
+                };
+                if count_u64 > remaining {
+                    return Err(Self::err(
+                        "E04100",
+                        "Vec.withReplicate length exceeds evaluation step limit",
+                    ));
+                }
+                let v = pack_vec_elems(vec![elem.clone(); count_u64 as usize]);
+                let cb_fn = cb.clone();
+                self.kont
+                    .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                self.apply_saturated_ctrl(cb_fn, vec![v], false)
+            }
+            ("Either.mapLeft", [f, either_val]) => match either_val {
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Left" && fields.len() == 1 => {
+                    let func = f.clone();
+                    let x = fields[0].clone();
+                    self.kont
+                        .push(Frame::StdHo(StdHoState::EitherMapLeft { tail }));
+                    self.apply_saturated_ctrl(func, vec![x], false)
+                }
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Right" && fields.len() == 1 => Ok(Control::ApplyVal {
+                    val: either_val.clone(),
+                    tail,
+                }),
+                _ => Err(Self::err("E02101", "Either.mapLeft expects Either")),
+            },
+            ("Either.fromLeftWith", [f, either_val]) => match either_val {
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
+                    val: fields[0].clone(),
+                    tail,
+                }),
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Right" && fields.len() == 1 => {
+                    self.apply_saturated_ctrl(f.clone(), vec![fields[0].clone()], tail)
+                }
+                _ => Err(Self::err("E02101", "Either.fromLeftWith expects Either")),
+            },
+            ("Either.fromRightWith", [f, either_val]) => match either_val {
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Right" && fields.len() == 1 => Ok(Control::ApplyVal {
+                    val: fields[0].clone(),
+                    tail,
+                }),
+                RuntimeVal::Data {
+                    ctor_name, fields, ..
+                } if ctor_name == "Left" && fields.len() == 1 => {
+                    self.apply_saturated_ctrl(f.clone(), vec![fields[0].clone()], tail)
+                }
+                _ => Err(Self::err("E02101", "Either.fromRightWith expects Either")),
+            },
+            ("Void.vacuous", [fv]) => {
+                let abs = RuntimeVal::BuiltinFn {
+                    name: "Void.absurd".to_owned(),
+                    arity: 1,
+                    args: Vec::new(),
+                };
+                self.eval_builtin_fn_control("Functor.fmap", vec![abs, fv.clone()], tail)
+            }
+            ("Function.pipe", [x, f]) => {
+                self.apply_saturated_ctrl(f.clone(), vec![x.clone()], tail)
+            }
+            ("Function.fix", [f, x]) => {
+                let fix_f = RuntimeVal::BuiltinFn {
+                    name: "Function.fix".to_owned(),
+                    arity: 2,
+                    args: vec![f.clone()],
+                };
+                self.apply_saturated_ctrl(f.clone(), vec![fix_f, x.clone()], tail)
+            }
+            ("Function.bracket", [acquire, release, use_fn]) => {
+                let acq = acquire.clone();
+                let rel = release.clone();
+                let usef = use_fn.clone();
+                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                    release: rel,
+                    use_fn: usef,
+                    mode: BracketMode::Plain,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
+            }
+            ("Function.bracketEither", [acquire, release, use_fn]) => {
+                let acq = acquire.clone();
+                let rel = release.clone();
+                let usef = use_fn.clone();
+                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                    release: rel,
+                    use_fn: usef,
+                    mode: BracketMode::Either,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
+            }
+            ("Function.bracketExcept", [acquire, release, use_fn]) => {
+                let acq = acquire.clone();
+                let rel = release.clone();
+                let usef = use_fn.clone();
+                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                    release: rel,
+                    use_fn: usef,
+                    mode: BracketMode::Except,
+                    tail,
+                }));
+                self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
+            }
             _ if name.starts_with("Test.") => self.eval_test_builtin_control(name, args, tail),
             _ => {
                 let res = self.eval_builtin_fn(name, &args)?;
@@ -10234,6 +11643,975 @@ impl<'a> Machine<'a> {
                     }))
                 }
             }
+            StdHoState::ReaderAsks { f, tail } => Ok(StepResult::Next(self.apply_saturated_ctrl(
+                f,
+                vec![val],
+                tail,
+            )?)),
+            StdHoState::ReaderLocal { thunk, tail } => {
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::Reader { val },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    thunk,
+                    vec![RuntimeVal::Unit],
+                    false,
+                )?))
+            }
+            StdHoState::StateGets { f, tail } => Ok(StepResult::Next(self.apply_saturated_ctrl(
+                f,
+                vec![val],
+                tail,
+            )?)),
+            StdHoState::StateModifyApply { f, tail } => {
+                self.kont
+                    .push(Frame::StdHo(StdHoState::StateModifyPut { tail }));
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    f,
+                    vec![val],
+                    false,
+                )?))
+            }
+            StdHoState::StateModifyPut { tail } => Ok(StepResult::Next(self.dispatch_perform(
+                Some("State"),
+                "put",
+                vec![val],
+                tail,
+            )?)),
+            StdHoState::ComparingStep1 { f, y, tail } => {
+                self.kont
+                    .push(Frame::StdHo(StdHoState::ComparingStep2 { fx: val, tail }));
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    f,
+                    vec![y],
+                    false,
+                )?))
+            }
+            StdHoState::ComparingStep2 { fx, tail } => {
+                let ord = compare_vals(&fx, &val, &self.program.ctor_order)?;
+                Ok(StepResult::Next(Control::ApplyVal {
+                    val: make_ordering_from_ord(ord),
+                    tail,
+                }))
+            }
+            StdHoState::MonadKleisli { g, tail } => Ok(StepResult::Next(
+                self.eval_builtin_fn_control("Monad.bind", vec![val, g], tail)?,
+            )),
+            StdHoState::FilterMStep {
+                p,
+                cur,
+                mut rem,
+                mut acc,
+                monad_head,
+                tail,
+            } => {
+                let forced = self.force_single_thunk(val)?;
+                let (keep, wrapper) = match forced {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        return Ok(StepResult::Next(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        }));
+                    }
+                    RuntimeVal::Data { ref ctor_name, .. } if ctor_name == "Left" => {
+                        return Ok(StepResult::Next(Control::ApplyVal { val: forced, tail }));
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Maybe")
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Either")
+                    }
+                    RuntimeVal::Data {
+                        type_name,
+                        mut fields,
+                        ..
+                    } if type_name == "Identity" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Identity")
+                    }
+                    _ => return Err(Self::err("E02114", "unsupported Monad in filterM")),
+                };
+                if matches!(keep, RuntimeVal::Bool(true)) {
+                    acc.push(cur);
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FilterMStep {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        acc,
+                        monad_head: monad_head.or_else(|| Some(wrapper.to_string())),
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: applicative_pure_for_head(
+                            vec_to_list_val(acc),
+                            monad_head.as_deref().or(Some(wrapper)),
+                        ),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::FoldMStep {
+                f,
+                mut rem,
+                monad_head,
+                tail,
+            } => {
+                let forced = self.force_single_thunk(val)?;
+                let (next_acc, wrapper) = match forced {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        return Ok(StepResult::Next(Control::ApplyVal {
+                            val: make_nothing(),
+                            tail,
+                        }));
+                    }
+                    RuntimeVal::Data { ref ctor_name, .. } if ctor_name == "Left" => {
+                        return Ok(StepResult::Next(Control::ApplyVal { val: forced, tail }));
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Maybe")
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Right" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Either")
+                    }
+                    RuntimeVal::Data {
+                        type_name,
+                        mut fields,
+                        ..
+                    } if type_name == "Identity" && fields.len() == 1 => {
+                        (fields.pop().unwrap(), "Identity")
+                    }
+                    _ => return Err(Self::err("E02114", "unsupported Monad in foldM")),
+                };
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FoldMStep {
+                        f: f.clone(),
+                        rem,
+                        monad_head: monad_head.or_else(|| Some(wrapper.to_string())),
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next_acc, next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: applicative_pure_for_head(
+                            next_acc,
+                            monad_head.as_deref().or(Some(wrapper)),
+                        ),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Partition {
+                p,
+                cur,
+                mut rem,
+                mut trues,
+                mut falses,
+                tail,
+            } => {
+                let RuntimeVal::Bool(b) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.partition predicate must return Bool",
+                    ));
+                };
+                if b {
+                    trues.push(cur);
+                } else {
+                    falses.push(cur);
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::Partition {
+                        p: p.clone(),
+                        cur: next.clone(),
+                        rem,
+                        trues,
+                        falses,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::Tuple(vec![
+                            vec_to_list_val(trues),
+                            vec_to_list_val(falses),
+                        ]),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::GroupBy {
+                eq,
+                cur,
+                mut rem,
+                mut cur_group,
+                mut groups,
+                tail,
+            } => {
+                let RuntimeVal::Bool(b) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.groupBy predicate must return Bool",
+                    ));
+                };
+                if b {
+                    cur_group.push(cur);
+                } else {
+                    groups.push(vec_to_list_val(cur_group));
+                    cur_group = vec![cur];
+                }
+                if let Some(next) = rem.pop_front() {
+                    let group_head = cur_group[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::GroupBy {
+                        eq: eq.clone(),
+                        cur: next.clone(),
+                        rem,
+                        cur_group,
+                        groups,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![group_head, next],
+                        false,
+                    )?))
+                } else {
+                    groups.push(vec_to_list_val(cur_group));
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(groups),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::NubBy {
+                eq,
+                cur,
+                check_idx,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err("E02101", "List.nubBy predicate must return Bool"));
+                };
+                let advance_elem = if matched {
+                    true
+                } else if check_idx + 1 < acc.len() {
+                    let next_existing = acc[check_idx + 1].clone();
+                    let cur_cl = cur.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                        eq: eq.clone(),
+                        cur,
+                        check_idx: check_idx + 1,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![next_existing, cur_cl],
+                        false,
+                    )?));
+                } else {
+                    acc.push(cur);
+                    true
+                };
+                if advance_elem && let Some(next) = rem.pop_front() {
+                    let first_existing = acc[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                        eq: eq.clone(),
+                        cur: next.clone(),
+                        check_idx: 0,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![first_existing, next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::DeleteBy {
+                eq,
+                target,
+                cur,
+                mut rem,
+                mut prefix,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.deleteBy predicate must return Bool",
+                    ));
+                };
+                if matched {
+                    prefix.extend(rem);
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(prefix),
+                        tail,
+                    }));
+                }
+                prefix.push(cur);
+                if let Some(next) = rem.pop_front() {
+                    let t_cl = target.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::DeleteBy {
+                        eq: eq.clone(),
+                        target,
+                        cur: next.clone(),
+                        rem,
+                        prefix,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![t_cl, next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(prefix),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::UnionByNub {
+                eq,
+                xs,
+                cur,
+                check_idx,
+                mut rem,
+                mut ys_nub,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.unionBy predicate must return Bool",
+                    ));
+                };
+                if !matched {
+                    if check_idx + 1 < ys_nub.len() {
+                        let next_existing = ys_nub[check_idx + 1].clone();
+                        let cur_cl = cur.clone();
+                        self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                            eq: eq.clone(),
+                            xs,
+                            cur,
+                            check_idx: check_idx + 1,
+                            rem,
+                            ys_nub,
+                            tail,
+                        }));
+                        return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                            eq,
+                            vec![next_existing, cur_cl],
+                            false,
+                        )?));
+                    }
+                    ys_nub.push(cur);
+                }
+                if let Some(next) = rem.pop_front() {
+                    let first_existing = ys_nub[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                        eq: eq.clone(),
+                        xs,
+                        cur: next.clone(),
+                        check_idx: 0,
+                        rem,
+                        ys_nub,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![first_existing, next],
+                        false,
+                    )?))
+                } else if xs.is_empty() {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(ys_nub),
+                        tail,
+                    }))
+                } else {
+                    let mut rem_y: VecDeque<RuntimeVal> = ys_nub.into();
+                    let cur_y = rem_y.pop_front().unwrap();
+                    let first_x = xs[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                        eq: eq.clone(),
+                        xs,
+                        cur_y: cur_y.clone(),
+                        x_idx: 0,
+                        rem_y,
+                        kept_y: Vec::new(),
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![first_x, cur_y],
+                        false,
+                    )?))
+                }
+            }
+            StdHoState::UnionByFilter {
+                eq,
+                xs,
+                cur_y,
+                x_idx,
+                mut rem_y,
+                mut kept_y,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.unionBy predicate must return Bool",
+                    ));
+                };
+                if !matched {
+                    if x_idx + 1 < xs.len() {
+                        let next_x = xs[x_idx + 1].clone();
+                        let cur_y_cl = cur_y.clone();
+                        self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                            eq: eq.clone(),
+                            xs,
+                            cur_y,
+                            x_idx: x_idx + 1,
+                            rem_y,
+                            kept_y,
+                            tail,
+                        }));
+                        return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                            eq,
+                            vec![next_x, cur_y_cl],
+                            false,
+                        )?));
+                    }
+                    kept_y.push(cur_y);
+                }
+                if let Some(next_y) = rem_y.pop_front() {
+                    let first_x = xs[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                        eq: eq.clone(),
+                        xs,
+                        cur_y: next_y.clone(),
+                        x_idx: 0,
+                        rem_y,
+                        kept_y,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![first_x, next_y],
+                        false,
+                    )?))
+                } else {
+                    let mut out = xs;
+                    out.extend(kept_y);
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(out),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::IntersectBy {
+                eq,
+                ys,
+                cur_x,
+                y_idx,
+                mut rem_x,
+                mut acc,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.intersectBy predicate must return Bool",
+                    ));
+                };
+                if matched {
+                    acc.push(cur_x);
+                } else if y_idx + 1 < ys.len() {
+                    let next_y = ys[y_idx + 1].clone();
+                    let cur_x_cl = cur_x.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                        eq: eq.clone(),
+                        ys,
+                        cur_x,
+                        y_idx: y_idx + 1,
+                        rem_x,
+                        acc,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![cur_x_cl, next_y],
+                        false,
+                    )?));
+                }
+                if let Some(next_x) = rem_x.pop_front() {
+                    let first_y = ys[0].clone();
+                    self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                        eq: eq.clone(),
+                        ys,
+                        cur_x: next_x.clone(),
+                        y_idx: 0,
+                        rem_x,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        eq,
+                        vec![next_x, first_y],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::InsertBy {
+                cmp,
+                elem,
+                cur,
+                mut rem,
+                mut prefix,
+                tail,
+            } => {
+                let ord = expect_ordering(&self.force_single_thunk(val)?)?;
+                if ord != Ordering::Greater {
+                    prefix.push(elem);
+                    prefix.push(cur);
+                    prefix.extend(rem);
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(prefix),
+                        tail,
+                    }));
+                }
+                prefix.push(cur);
+                if let Some(next) = rem.pop_front() {
+                    let el_cl = elem.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::InsertBy {
+                        cmp: cmp.clone(),
+                        elem,
+                        cur: next.clone(),
+                        rem,
+                        prefix,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        cmp,
+                        vec![el_cl, next],
+                        false,
+                    )?))
+                } else {
+                    prefix.push(elem);
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(prefix),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::SortOn {
+                f,
+                cur,
+                mut rem,
+                mut pairs,
+                tail,
+            } => {
+                let key = self.force_single_thunk(val)?;
+                pairs.push((key, cur));
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::SortOn {
+                        f: f.clone(),
+                        cur: next.clone(),
+                        rem,
+                        pairs,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    let mut err: Option<Box<Diagnostic>> = None;
+                    pairs.sort_by(|(k1, _), (k2, _)| {
+                        if err.is_some() {
+                            return Ordering::Equal;
+                        }
+                        match compare_vals(k1, k2, &self.program.ctor_order) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                err = Some(e);
+                                Ordering::Equal
+                            }
+                        }
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    let sorted = pairs.into_iter().map(|(_, item)| item).collect();
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(sorted),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::FindIndex {
+                p,
+                idx,
+                mut rem,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.findIndex predicate must return Bool",
+                    ));
+                };
+                if matched {
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: make_just(RuntimeVal::Int(BigInt::from_i64(idx as i64))),
+                        tail,
+                    }));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FindIndex {
+                        p: p.clone(),
+                        idx: idx + 1,
+                        rem,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: make_nothing(),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::FindIndices {
+                p,
+                idx,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                let RuntimeVal::Bool(matched) = self.force_single_thunk(val)? else {
+                    return Err(Self::err(
+                        "E02101",
+                        "List.findIndices predicate must return Bool",
+                    ));
+                };
+                if matched {
+                    acc.push(RuntimeVal::Int(BigInt::from_i64(idx as i64)));
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::FindIndices {
+                        p: p.clone(),
+                        idx: idx + 1,
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        p,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::ExtremumBy {
+                cmp,
+                mut best,
+                cur,
+                mut rem,
+                find_max,
+                tail,
+            } => {
+                let ord = expect_ordering(&self.force_single_thunk(val)?)?;
+                let replace = if find_max {
+                    ord == Ordering::Less
+                } else {
+                    ord == Ordering::Greater
+                };
+                if replace {
+                    best = cur;
+                }
+                if let Some(next) = rem.pop_front() {
+                    let best_cl = best.clone();
+                    self.kont.push(Frame::StdHo(StdHoState::ExtremumBy {
+                        cmp: cmp.clone(),
+                        best,
+                        cur: next.clone(),
+                        rem,
+                        find_max,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        cmp,
+                        vec![best_cl, next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: make_just(best),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::Unfoldr { f, mut acc, tail } => {
+                let forced = self.force_single_thunk(val)?;
+                match forced {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {
+                        Ok(StepResult::Next(Control::ApplyVal {
+                            val: vec_to_list_val(acc),
+                            tail,
+                        }))
+                    }
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        let pair = self.force_single_thunk(fields.pop().unwrap())?;
+                        let RuntimeVal::Tuple(mut elems) = pair else {
+                            return Err(Self::err(
+                                "E02101",
+                                "List.unfoldr generator must return Maybe (a, b)",
+                            ));
+                        };
+                        if elems.len() != 2 {
+                            return Err(Self::err(
+                                "E02101",
+                                "List.unfoldr generator must return Maybe (a, b)",
+                            ));
+                        }
+                        let next_seed = elems.pop().unwrap();
+                        let item = elems.pop().unwrap();
+                        acc.push(item);
+                        self.kont.push(Frame::StdHo(StdHoState::Unfoldr {
+                            f: f.clone(),
+                            acc,
+                            tail,
+                        }));
+                        Ok(StepResult::Next(self.apply_saturated_ctrl(
+                            f,
+                            vec![next_seed],
+                            false,
+                        )?))
+                    }
+                    _ => Err(Self::err(
+                        "E02101",
+                        "List.unfoldr generator must return Maybe (a, b)",
+                    )),
+                }
+            }
+            StdHoState::IterateN {
+                f,
+                rem_count,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val.clone());
+                if rem_count > 1 {
+                    self.kont.push(Frame::StdHo(StdHoState::IterateN {
+                        f: f.clone(),
+                        rem_count: rem_count - 1,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![val],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::MapMaybe {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                let forced = self.force_single_thunk(val)?;
+                match forced {
+                    RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nothing" => {}
+                    RuntimeVal::Data {
+                        ctor_name,
+                        mut fields,
+                        ..
+                    } if ctor_name == "Just" && fields.len() == 1 => {
+                        acc.push(fields.pop().unwrap());
+                    }
+                    _ => return Err(Self::err("E02101", "List.mapMaybe expects Maybe")),
+                }
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::MapMaybe {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: vec_to_list_val(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::VecMap {
+                f,
+                mut rem,
+                mut acc,
+                tail,
+            } => {
+                acc.push(val);
+                if let Some(next) = rem.pop_front() {
+                    self.kont.push(Frame::StdHo(StdHoState::VecMap {
+                        f: f.clone(),
+                        rem,
+                        acc,
+                        tail,
+                    }));
+                    Ok(StepResult::Next(self.apply_saturated_ctrl(
+                        f,
+                        vec![next],
+                        false,
+                    )?))
+                } else {
+                    Ok(StepResult::Next(Control::ApplyVal {
+                        val: pack_vec_elems(acc),
+                        tail,
+                    }))
+                }
+            }
+            StdHoState::EitherMapLeft { tail } => Ok(StepResult::Next(Control::ApplyVal {
+                val: make_left(val),
+                tail,
+            })),
+            StdHoState::BracketUse {
+                release,
+                use_fn,
+                mode,
+                tail,
+            } => {
+                let resource = val;
+                match mode {
+                    BracketMode::Plain | BracketMode::Either => {
+                        self.kont.push(Frame::StdHo(StdHoState::BracketRelease {
+                            resource: resource.clone(),
+                            release,
+                            tail,
+                        }));
+                    }
+                    BracketMode::Except => {
+                        self.kont.push(Frame::StdEffectHandler {
+                            kind: StdEffectKind::BracketExcept {
+                                resource: resource.clone(),
+                                release,
+                            },
+                            saved_hint_len: self.target_type_hints.len(),
+                            tail,
+                        });
+                    }
+                }
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    use_fn,
+                    vec![resource],
+                    false,
+                )?))
+            }
+            StdHoState::BracketRelease {
+                resource,
+                release,
+                tail,
+            } => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::StdHo(StdHoState::BracketRelease {
+                        resource,
+                        release,
+                        tail,
+                    }));
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                self.kont.push(Frame::StdHo(StdHoState::BracketReturn {
+                    result: val,
+                    tail,
+                }));
+                Ok(StepResult::Next(self.apply_saturated_ctrl(
+                    release,
+                    vec![resource],
+                    false,
+                )?))
+            }
+            StdHoState::BracketReturn { result, tail } => {
+                Ok(StepResult::Next(Control::ApplyVal { val: result, tail }))
+            }
+            StdHoState::BracketRethrow { err, tail } => Ok(StepResult::Next(
+                self.dispatch_perform(Some("Except"), "throwError", vec![err], tail)?,
+            )),
         }
     }
 
@@ -10282,6 +12660,21 @@ impl<'a> Machine<'a> {
                 let ord = compare_vals(a, b, &self.program.ctor_order)?;
                 Ok(if ord == Ordering::Less { b } else { a }.clone())
             }
+            (
+                "Ord.getDown",
+                [
+                    RuntimeVal::Data {
+                        type_name, fields, ..
+                    },
+                ],
+            ) if type_name == "Down" && fields.len() == 1 => Ok(fields[0].clone()),
+            ("Bool.bool", [f_val, t_val, RuntimeVal::Bool(cond)]) => {
+                Ok(if *cond { t_val } else { f_val }.clone())
+            }
+            ("Void.absurd", [_]) => Err(Self::err(
+                "E02101",
+                "Void.absurd called on uninhabited Void",
+            )),
             ("Function.id", [x]) => Ok(x.clone()),
             ("Function.const", [a, _]) => Ok(a.clone()),
             ("Function.asTypeOf", [x, _]) => Ok(x.clone()),
@@ -10404,6 +12797,38 @@ impl<'a> Machine<'a> {
                     })
                     .collect();
                 Ok(vec_to_list_val(out))
+            }
+            ("Either.partitionEithers", [RuntimeVal::List(c)]) => {
+                let mut lefts = Vec::new();
+                let mut rights = Vec::new();
+                for v in list_cell_to_vec(c) {
+                    match v {
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Left" && fields.len() == 1 => {
+                            lefts.push(fields.pop().unwrap());
+                        }
+                        RuntimeVal::Data {
+                            ctor_name,
+                            mut fields,
+                            ..
+                        } if ctor_name == "Right" && fields.len() == 1 => {
+                            rights.push(fields.pop().unwrap());
+                        }
+                        _ => {
+                            return Err(Self::err(
+                                "E02101",
+                                "Either.partitionEithers expects Either",
+                            ));
+                        }
+                    }
+                }
+                Ok(RuntimeVal::Tuple(vec![
+                    vec_to_list_val(lefts),
+                    vec_to_list_val(rights),
+                ]))
             }
             ("List.empty", []) => Ok(vec_to_list_val(Vec::new())),
             ("List.length", [RuntimeVal::List(c)]) => {
@@ -10771,6 +13196,61 @@ impl<'a> Machine<'a> {
                 let count = runtime_int_to_usize(n);
                 Ok(vec_to_list_val(vec![elem.clone(); count]))
             }
+            ("List.group", [RuntimeVal::List(c)]) => {
+                eval_list_group(&list_cell_to_vec(c), &self.program.ctor_order)
+            }
+            ("List.inits", [RuntimeVal::List(c)]) => Ok(eval_list_inits(&list_cell_to_vec(c))),
+            ("List.tails", [RuntimeVal::List(c)]) => Ok(eval_list_tails(&list_cell_to_vec(c))),
+            ("List.isPrefixOf", [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
+                Ok(RuntimeVal::Bool(eval_list_is_prefix(
+                    &list_cell_to_vec(p),
+                    &list_cell_to_vec(xs),
+                    &self.program.ctor_order,
+                )?))
+            }
+            ("List.isSuffixOf", [RuntimeVal::List(s), RuntimeVal::List(xs)]) => {
+                Ok(RuntimeVal::Bool(eval_list_is_suffix(
+                    &list_cell_to_vec(s),
+                    &list_cell_to_vec(xs),
+                    &self.program.ctor_order,
+                )?))
+            }
+            ("List.isInfixOf", [RuntimeVal::List(sub), RuntimeVal::List(xs)]) => {
+                Ok(RuntimeVal::Bool(eval_list_is_infix(
+                    &list_cell_to_vec(sub),
+                    &list_cell_to_vec(xs),
+                    &self.program.ctor_order,
+                )?))
+            }
+            ("List.stripPrefix", [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
+                eval_list_strip_prefix(
+                    &list_cell_to_vec(p),
+                    &list_cell_to_vec(xs),
+                    &self.program.ctor_order,
+                )
+            }
+            ("List.delete", [target, RuntimeVal::List(c)]) => {
+                eval_list_delete(target, list_cell_to_vec(c), &self.program.ctor_order)
+            }
+            ("List.union", [RuntimeVal::List(a), RuntimeVal::List(b)]) => eval_list_union(
+                list_cell_to_vec(a),
+                list_cell_to_vec(b),
+                &self.program.ctor_order,
+            ),
+            ("List.intersect", [RuntimeVal::List(a), RuntimeVal::List(b)]) => eval_list_intersect(
+                list_cell_to_vec(a),
+                &list_cell_to_vec(b),
+                &self.program.ctor_order,
+            ),
+            ("List.insert", [elem, RuntimeVal::List(c)]) => {
+                eval_list_insert(elem, list_cell_to_vec(c), &self.program.ctor_order)
+            }
+            ("List.elemIndex", [target, RuntimeVal::List(c)]) => {
+                eval_list_elem_index(target, &list_cell_to_vec(c), &self.program.ctor_order)
+            }
+            ("List.elemIndices", [target, RuntimeVal::List(c)]) => {
+                eval_list_elem_indices(target, &list_cell_to_vec(c), &self.program.ctor_order)
+            }
             ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((h, t)) => Ok(make_just(RuntimeVal::Data {
@@ -10814,6 +13294,89 @@ impl<'a> Machine<'a> {
                     },
                 ],
             ) if ctor_name == "NonEmpty" && fields.len() == 2 => Ok(fields[1].clone()),
+            ("NonEmpty.last", [ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                Ok(elems.into_iter().last().unwrap())
+            }
+            ("NonEmpty.init", [ne]) => {
+                let mut elems = unpack_non_empty(ne)?;
+                elems.pop();
+                Ok(vec_to_list_val(elems))
+            }
+            ("NonEmpty.length", [ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                Ok(RuntimeVal::Int(BigInt::from_i64(elems.len() as i64)))
+            }
+            ("NonEmpty.reverse", [ne]) => {
+                let mut elems = unpack_non_empty(ne)?;
+                elems.reverse();
+                pack_non_empty(elems)
+            }
+            ("NonEmpty.minimum", [ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                let mut iter = elems.into_iter();
+                let mut best = iter.next().unwrap();
+                for item in iter {
+                    if compare_vals(&item, &best, &self.program.ctor_order)? == Ordering::Less {
+                        best = item;
+                    }
+                }
+                Ok(best)
+            }
+            ("NonEmpty.maximum", [ne]) => {
+                let elems = unpack_non_empty(ne)?;
+                let mut iter = elems.into_iter();
+                let mut best = iter.next().unwrap();
+                for item in iter {
+                    if compare_vals(&item, &best, &self.program.ctor_order)? == Ordering::Greater {
+                        best = item;
+                    }
+                }
+                Ok(best)
+            }
+            ("NonEmpty.cons", [x, ne]) => {
+                let mut elems = vec![x.clone()];
+                elems.extend(unpack_non_empty(ne)?);
+                pack_non_empty(elems)
+            }
+            ("NonEmpty.uncons", [ne]) => {
+                let mut elems = unpack_non_empty(ne)?;
+                let head = elems.remove(0);
+                let tail_opt = if elems.is_empty() {
+                    make_nothing()
+                } else {
+                    make_just(pack_non_empty(elems)?)
+                };
+                Ok(RuntimeVal::Tuple(vec![head, tail_opt]))
+            }
+            ("NonEmpty.append", [ne1, ne2]) => {
+                let mut elems = unpack_non_empty(ne1)?;
+                elems.extend(unpack_non_empty(ne2)?);
+                pack_non_empty(elems)
+            }
+            ("NonEmpty.sort1", [ne]) => {
+                let mut elems = unpack_non_empty(ne)?;
+                let mut err: Option<Box<Diagnostic>> = None;
+                elems.sort_by(|a, b| {
+                    if err.is_some() {
+                        return Ordering::Equal;
+                    }
+                    match compare_vals(a, b, &self.program.ctor_order) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            err = Some(e);
+                            Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                pack_non_empty(elems)
+            }
+            ("NonEmpty.group1", [ne]) => {
+                eval_nonempty_group1(&unpack_non_empty(ne)?, &self.program.ctor_order)
+            }
             ("Char.ord", [RuntimeVal::Char(c)]) => {
                 Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(u32::from(*c)))))
             }
@@ -10837,6 +13400,29 @@ impl<'a> Machine<'a> {
             }
             ("Char.toLower", [RuntimeVal::Char(c)]) => {
                 Ok(RuntimeVal::Char(c.to_lowercase().next().unwrap_or(*c)))
+            }
+            ("Char.isHexDigit", [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Bool(c.is_ascii_hexdigit()))
+            }
+            ("Char.isOctDigit", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_digit(8))),
+            ("Char.isControl", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_control())),
+            ("Char.isPrint", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(!c.is_control())),
+            ("Char.digitToInt", [RuntimeVal::Char(c)]) => match c.to_digit(16) {
+                Some(d) => Ok(make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(d))))),
+                None => Ok(make_nothing()),
+            },
+            ("Char.intToDigit", [n]) => {
+                let Some(v) = runtime_int_to_i64(n) else {
+                    return Ok(make_nothing());
+                };
+                match u32::try_from(v)
+                    .ok()
+                    .filter(|&d| d < 16)
+                    .and_then(|d| char::from_digit(d, 16))
+                {
+                    Some(c) => Ok(make_just(RuntimeVal::Char(c))),
+                    None => Ok(make_nothing()),
+                }
             }
             ("String.length", [RuntimeVal::String(s)]) => {
                 Ok(RuntimeVal::Int(BigInt::from_i64(s.chars().count() as i64)))
@@ -12563,6 +15149,57 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Int(BigInt::from_i64(len)))
             }
+            ("Vec.reverse", [xs]) => {
+                let mut elems = unpack_vec_elems(xs)?;
+                elems.reverse();
+                Ok(pack_vec_elems(elems))
+            }
+            ("Vec.init", [xs]) => {
+                let mut elems = unpack_vec_elems(xs)?;
+                if elems.pop().is_none() {
+                    return Err(Self::err("E02101", "Vec.init on empty Vec"));
+                }
+                Ok(pack_vec_elems(elems))
+            }
+            ("Vec.last", [xs]) => {
+                let elems = unpack_vec_elems(xs)?;
+                elems
+                    .into_iter()
+                    .last()
+                    .ok_or_else(|| Self::err("E02101", "Vec.last on empty Vec"))
+            }
+            ("Vec.zip", [xs, ys]) => {
+                let xv = unpack_vec_elems(xs)?;
+                let yv = unpack_vec_elems(ys)?;
+                let zipped = xv
+                    .into_iter()
+                    .zip(yv)
+                    .map(|(a, b)| RuntimeVal::Tuple(vec![a, b]))
+                    .collect();
+                Ok(pack_vec_elems(zipped))
+            }
+            ("Vec.snoc", [xs, elem]) => {
+                let mut elems = unpack_vec_elems(xs)?;
+                elems.push(elem.clone());
+                Ok(pack_vec_elems(elems))
+            }
+            ("Vec.replicate", [snat, elem]) => {
+                let count = unpack_snat_len(snat)?;
+                Ok(pack_vec_elems(vec![elem.clone(); count]))
+            }
+            ("Vec.safeIndex", [xs, idx_val]) => {
+                let Some(idx) = runtime_int_to_i64(idx_val) else {
+                    return Ok(make_nothing());
+                };
+                if idx < 0 {
+                    return Ok(make_nothing());
+                }
+                let elems = unpack_vec_elems(xs)?;
+                Ok(elems
+                    .get(idx as usize)
+                    .cloned()
+                    .map_or_else(make_nothing, make_just))
+            }
             ("Fin.toInt", [fin]) => {
                 let mut idx = 0i64;
                 let mut cur = fin.clone();
@@ -12586,28 +15223,16 @@ impl<'a> Machine<'a> {
                 let Some(v) = runtime_int_to_i64(val) else {
                     return Ok(make_nothing());
                 };
-                if v < 0 || v >= b {
+                Ok(build_fin_in_bound(b, v))
+            }
+            ("Fin.weaken", [fin]) => Ok(fin.clone()),
+            ("Fin.absurd0", [_]) => Err(Self::err("E02101", "Fin.absurd0 called on Fin 0")),
+            ("Fin.fromIntBounded", [snat, val]) => {
+                let bound = unpack_snat_len(snat)? as i64;
+                let Some(v) = runtime_int_to_i64(val) else {
                     return Ok(make_nothing());
-                }
-                let mut acc = RuntimeVal::Data {
-                    type_name: "Fin".to_owned(),
-                    ctor_name: "FZ".to_owned(),
-                    type_module: None,
-                    fields: Vec::new(),
-                    field_names: None,
-                    test_registration: None,
                 };
-                for _ in 0..v {
-                    acc = RuntimeVal::Data {
-                        type_name: "Fin".to_owned(),
-                        ctor_name: "FS".to_owned(),
-                        type_module: None,
-                        fields: vec![acc],
-                        field_names: None,
-                        test_registration: None,
-                    };
-                }
-                Ok(make_just(acc))
+                Ok(build_fin_in_bound(bound, v))
             }
             ("Type.Equality.sym", [_refl]) => Ok(RuntimeVal::Data {
                 type_name: "EqType".to_owned(),
@@ -13393,6 +16018,14 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
             }
             Ok(RuntimeVal::Tuple(out))
         }
+        RuntimeVal::Data { type_name, .. } if type_name == "Down" => Ok(RuntimeVal::Data {
+            type_name: "Down".to_owned(),
+            ctor_name: "Down".to_owned(),
+            type_module: None,
+            fields: vec![a.clone()],
+            field_names: None,
+            test_registration: None,
+        }),
         _ => Err(Machine::err(
             "E02114",
             "no Functor instance for runtime value",
@@ -15566,6 +18199,9 @@ fn compare_vals(
                 ..
             },
         ) if t1 == t2 => {
+            if t1 == "Down" && f1.len() == 1 && f2.len() == 1 {
+                return compare_vals(&f2[0], &f1[0], ctor_order);
+            }
             let o1 = ctor_order.get(c1).copied().unwrap_or(0);
             let o2 = ctor_order.get(c2).copied().unwrap_or(0);
             if o1 != o2 {
@@ -17664,6 +20300,424 @@ fn ix_range(lo: &RuntimeVal, hi: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
             _ => Err(Machine::err("E02101", "invalid Ix bounds in range")),
         },
     }
+}
+
+fn register_std_effect_ops(op_to_effect: &mut BTreeMap<String, Vec<String>>) {
+    for (op, eff) in [
+        ("ask", "Reader"),
+        ("get", "State"),
+        ("put", "State"),
+        ("tell", "Writer"),
+        ("throwError", "Except"),
+    ] {
+        let entry = op_to_effect.entry(op.to_owned()).or_default();
+        if !entry.iter().any(|e| e == eff) {
+            entry.push(eff.to_owned());
+        }
+    }
+}
+
+fn make_left(val: RuntimeVal) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Either".to_owned(),
+        ctor_name: "Left".to_owned(),
+        type_module: None,
+        fields: vec![val],
+        field_names: None,
+        test_registration: None,
+    }
+}
+
+fn make_right(val: RuntimeVal) -> RuntimeVal {
+    RuntimeVal::Data {
+        type_name: "Either".to_owned(),
+        ctor_name: "Right".to_owned(),
+        type_module: None,
+        fields: vec![val],
+        field_names: None,
+        test_registration: None,
+    }
+}
+
+fn make_ordering_from_ord(ord: Ordering) -> RuntimeVal {
+    let ctor = match ord {
+        Ordering::Less => "LT",
+        Ordering::Equal => "EQ",
+        Ordering::Greater => "GT",
+    };
+    make_ordering(ctor)
+}
+
+fn expect_ordering(val: &RuntimeVal) -> EvalRes<Ordering> {
+    match val {
+        RuntimeVal::Data {
+            type_name,
+            ctor_name,
+            ..
+        } if type_name == "Ordering" => match ctor_name.as_str() {
+            "LT" => Ok(Ordering::Less),
+            "EQ" => Ok(Ordering::Equal),
+            "GT" => Ok(Ordering::Greater),
+            _ => Err(Machine::err("E02101", "invalid Ordering value")),
+        },
+        _ => Err(Machine::err("E02101", "expected Ordering")),
+    }
+}
+
+fn mempty_for_head_name(head: &str) -> RuntimeVal {
+    match head {
+        "String" => RuntimeVal::String(String::new()),
+        "Ordering" => make_ordering("EQ"),
+        "Bytes" => pack_bytes(&[][..]),
+        "ByteString" => RuntimeVal::ByteString(ByteSlice::new(&[][..])),
+        "Text" => RuntimeVal::Text(TextSlice::new("")),
+        "Set" => pack_set_items(Vec::new()),
+        "Map" => pack_map_entries(Vec::new()),
+        "IntSet" => RuntimeVal::IntSetTree(crate::containers::AvlSetNode::empty()),
+        "IntMap" => RuntimeVal::IntMapTree(crate::containers::AvlMapNode::empty()),
+        "Seq" => RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()),
+        "Unit" => RuntimeVal::Unit,
+        _ => vec_to_list_val(Vec::new()),
+    }
+}
+
+fn mempty_for_writer(ty: Option<&TypeExpr>, is_pair: bool) -> RuntimeVal {
+    if is_pair
+        && let Some(t) = ty
+        && let TypeExpr::Tuple(elems) = unwrap_sig_wrappers(t)
+        && elems.len() == 2
+    {
+        return mempty_for_type_expr(Some(&elems[1].node));
+    }
+    mempty_for_type_expr(ty)
+}
+
+fn unpack_vec_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
+    let mut out = Vec::new();
+    let mut cur = val;
+    loop {
+        match cur {
+            RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nil" => return Ok(out),
+            RuntimeVal::Data {
+                ctor_name, fields, ..
+            } if ctor_name == "Cons" && fields.len() == 2 => {
+                out.push(fields[0].clone());
+                cur = &fields[1];
+            }
+            _ => return Err(Machine::err("E02101", "expected Vec")),
+        }
+    }
+}
+
+fn pack_vec_elems(elems: Vec<RuntimeVal>) -> RuntimeVal {
+    let mut acc = RuntimeVal::Data {
+        type_name: "Vec".to_owned(),
+        ctor_name: "Nil".to_owned(),
+        type_module: None,
+        fields: Vec::new(),
+        field_names: None,
+        test_registration: None,
+    };
+    for elem in elems.into_iter().rev() {
+        acc = RuntimeVal::Data {
+            type_name: "Vec".to_owned(),
+            ctor_name: "Cons".to_owned(),
+            type_module: None,
+            fields: vec![elem, acc],
+            field_names: None,
+            test_registration: None,
+        };
+    }
+    acc
+}
+
+fn unpack_snat_len(val: &RuntimeVal) -> EvalRes<usize> {
+    let mut count = 0usize;
+    let mut cur = val;
+    loop {
+        match cur {
+            RuntimeVal::Data { ctor_name, .. } if ctor_name == "SZ" => return Ok(count),
+            RuntimeVal::Data {
+                ctor_name, fields, ..
+            } if ctor_name == "SS" && fields.len() == 1 => {
+                count += 1;
+                cur = &fields[0];
+            }
+            _ => return Err(Machine::err("E02101", "expected SNat")),
+        }
+    }
+}
+
+fn build_fin_in_bound(bound: i64, val: i64) -> RuntimeVal {
+    if val < 0 || val >= bound {
+        return make_nothing();
+    }
+    let mut acc = RuntimeVal::Data {
+        type_name: "Fin".to_owned(),
+        ctor_name: "FZ".to_owned(),
+        type_module: None,
+        fields: Vec::new(),
+        field_names: None,
+        test_registration: None,
+    };
+    for _ in 0..val {
+        acc = RuntimeVal::Data {
+            type_name: "Fin".to_owned(),
+            ctor_name: "FS".to_owned(),
+            type_module: None,
+            fields: vec![acc],
+            field_names: None,
+            test_registration: None,
+        };
+    }
+    make_just(acc)
+}
+
+fn eval_list_group(
+    elems: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut groups = Vec::new();
+    let mut cur_group: Vec<RuntimeVal> = Vec::new();
+    for item in elems {
+        if let Some(head) = cur_group.first() {
+            if compare_vals(head, item, ctor_order)? == Ordering::Equal {
+                cur_group.push(item.clone());
+            } else {
+                groups.push(vec_to_list_val(cur_group));
+                cur_group = vec![item.clone()];
+            }
+        } else {
+            cur_group.push(item.clone());
+        }
+    }
+    if !cur_group.is_empty() {
+        groups.push(vec_to_list_val(cur_group));
+    }
+    Ok(vec_to_list_val(groups))
+}
+
+fn eval_nonempty_group1(
+    elems: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut groups = Vec::new();
+    let mut cur_group: Vec<RuntimeVal> = Vec::new();
+    for item in elems {
+        if let Some(head) = cur_group.first() {
+            if compare_vals(head, item, ctor_order)? == Ordering::Equal {
+                cur_group.push(item.clone());
+            } else {
+                groups.push(pack_non_empty(cur_group)?);
+                cur_group = vec![item.clone()];
+            }
+        } else {
+            cur_group.push(item.clone());
+        }
+    }
+    if !cur_group.is_empty() {
+        groups.push(pack_non_empty(cur_group)?);
+    }
+    pack_non_empty(groups)
+}
+
+fn eval_list_inits(elems: &[RuntimeVal]) -> RuntimeVal {
+    let mut out = Vec::with_capacity(elems.len() + 1);
+    for i in 0..=elems.len() {
+        out.push(vec_to_list_val(elems[..i].to_vec()));
+    }
+    vec_to_list_val(out)
+}
+
+fn eval_list_tails(elems: &[RuntimeVal]) -> RuntimeVal {
+    let mut out = Vec::with_capacity(elems.len() + 1);
+    for i in 0..=elems.len() {
+        out.push(vec_to_list_val(elems[i..].to_vec()));
+    }
+    vec_to_list_val(out)
+}
+
+fn list_slice_eq(
+    a: &[RuntimeVal],
+    b: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if compare_vals(x, y, ctor_order)? != Ordering::Equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn eval_list_is_prefix(
+    prefix: &[RuntimeVal],
+    xs: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<bool> {
+    if prefix.len() > xs.len() {
+        return Ok(false);
+    }
+    list_slice_eq(prefix, &xs[..prefix.len()], ctor_order)
+}
+
+fn eval_list_is_suffix(
+    suffix: &[RuntimeVal],
+    xs: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<bool> {
+    if suffix.len() > xs.len() {
+        return Ok(false);
+    }
+    list_slice_eq(suffix, &xs[xs.len() - suffix.len()..], ctor_order)
+}
+
+fn eval_list_is_infix(
+    needle: &[RuntimeVal],
+    haystack: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<bool> {
+    if needle.is_empty() {
+        return Ok(true);
+    }
+    if needle.len() > haystack.len() {
+        return Ok(false);
+    }
+    for start in 0..=(haystack.len() - needle.len()) {
+        if list_slice_eq(needle, &haystack[start..start + needle.len()], ctor_order)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn eval_list_strip_prefix(
+    prefix: &[RuntimeVal],
+    xs: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    if eval_list_is_prefix(prefix, xs, ctor_order)? {
+        Ok(make_just(vec_to_list_val(xs[prefix.len()..].to_vec())))
+    } else {
+        Ok(make_nothing())
+    }
+}
+
+fn eval_list_delete(
+    target: &RuntimeVal,
+    mut xs: Vec<RuntimeVal>,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    for (idx, item) in xs.iter().enumerate() {
+        if compare_vals(target, item, ctor_order)? == Ordering::Equal {
+            xs.remove(idx);
+            break;
+        }
+    }
+    Ok(vec_to_list_val(xs))
+}
+
+fn eval_list_union(
+    xs: Vec<RuntimeVal>,
+    ys: Vec<RuntimeVal>,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut ys_nub: Vec<RuntimeVal> = Vec::new();
+    for y in ys {
+        let mut seen = false;
+        for existing in &ys_nub {
+            if compare_vals(existing, &y, ctor_order)? == Ordering::Equal {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            ys_nub.push(y);
+        }
+    }
+    let mut kept_y = Vec::new();
+    for y in ys_nub {
+        let mut in_xs = false;
+        for x in &xs {
+            if compare_vals(x, &y, ctor_order)? == Ordering::Equal {
+                in_xs = true;
+                break;
+            }
+        }
+        if !in_xs {
+            kept_y.push(y);
+        }
+    }
+    let mut out = xs;
+    out.extend(kept_y);
+    Ok(vec_to_list_val(out))
+}
+
+fn eval_list_intersect(
+    xs: Vec<RuntimeVal>,
+    ys: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut out = Vec::new();
+    for x in xs {
+        let mut found = false;
+        for y in ys {
+            if compare_vals(&x, y, ctor_order)? == Ordering::Equal {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            out.push(x);
+        }
+    }
+    Ok(vec_to_list_val(out))
+}
+
+fn eval_list_insert(
+    elem: &RuntimeVal,
+    mut xs: Vec<RuntimeVal>,
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut pos = xs.len();
+    for (idx, item) in xs.iter().enumerate() {
+        if compare_vals(elem, item, ctor_order)? != Ordering::Greater {
+            pos = idx;
+            break;
+        }
+    }
+    xs.insert(pos, elem.clone());
+    Ok(vec_to_list_val(xs))
+}
+
+fn eval_list_elem_index(
+    target: &RuntimeVal,
+    xs: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    for (idx, item) in xs.iter().enumerate() {
+        if compare_vals(target, item, ctor_order)? == Ordering::Equal {
+            return Ok(make_just(RuntimeVal::Int(BigInt::from_i64(idx as i64))));
+        }
+    }
+    Ok(make_nothing())
+}
+
+fn eval_list_elem_indices(
+    target: &RuntimeVal,
+    xs: &[RuntimeVal],
+    ctor_order: &BTreeMap<String, usize>,
+) -> EvalRes<RuntimeVal> {
+    let mut out = Vec::new();
+    for (idx, item) in xs.iter().enumerate() {
+        if compare_vals(target, item, ctor_order)? == Ordering::Equal {
+            out.push(RuntimeVal::Int(BigInt::from_i64(idx as i64)));
+        }
+    }
+    Ok(vec_to_list_val(out))
 }
 
 #[cfg(test)]

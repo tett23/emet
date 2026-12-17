@@ -11,3 +11,17 @@ pub class Eq a => Ord a where {
   min x y = compare x y <= 0 ? x : y
   max x y = compare x y >= 0 ? x : y
 }
+
+pub comparing :: Ord b => (a -> <|e> b) -> a -> a -> <|e> Ordering
+
+pub newtype Down a = Down a deriving (Eq, Show, Functor)
+
+pub getDown :: Down a -> a
+getDown (Down x) = x
+
+instance Ord a => Ord (Down a) where {
+  compare (Down x) (Down y) = compare y x
+  ordering (Down x) (Down y) = ordering y x
+  min (Down x) (Down y) = Down (max x y)
+  max (Down x) (Down y) = Down (min x y)
+}

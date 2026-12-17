@@ -18,3 +18,25 @@ pub index :: Vec n a -> Fin n -> a
 pub toList :: Vec n a -> List a
 
 pub length :: Vec n a -> Int
+
+pub map :: (a -> <|e> b) -> Vec n a -> <|e> Vec n b
+
+pub reverse :: Vec n a -> Vec n a
+
+pub init :: Vec (n + 1) a -> Vec n a
+
+pub last :: Vec (n + 1) a -> a
+
+pub zip :: Vec n a -> Vec n b -> Vec n (a, b)
+
+pub foldl :: (b -> a -> <|e> b) -> b -> Vec n a -> <|e> b
+
+pub foldr :: (a -> b -> <|e> b) -> b -> Vec n a -> <|e> b
+
+pub snoc :: Vec n a -> a -> Vec (n + 1) a
+
+pub replicate :: SNat n -> a -> Vec n a
+
+pub withReplicate :: Int -> a -> (forall n. Vec n a -> <|e> r) -> <|e> Maybe r
+
+pub safeIndex :: Vec n a -> Int -> Maybe a

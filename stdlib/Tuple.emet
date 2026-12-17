@@ -7,8 +7,8 @@ snd (_, b) = b
 pub swap :: (a, b) -> (b, a)
 swap (a, b) = (b, a)
 
-pub curry :: ((a, b) -> c) -> a -> b -> c
+pub curry :: ((a, b) -> <|e> c) -> a -> b -> <|e> c
 curry f a b = f (a, b)
 
-pub uncurry :: (a -> b -> c) -> (a, b) -> c
+pub uncurry :: (a -> b -> <|e> c) -> (a, b) -> <|e> c
 uncurry f (a, b) = f a b

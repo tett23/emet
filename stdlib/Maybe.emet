@@ -1,6 +1,6 @@
 pub data Maybe a = Nothing | Just a
 
-pub maybe :: b -> (a -> b) -> Maybe a -> b
+pub maybe :: b -> (a -> <|e> b) -> Maybe a -> <|e> b
 maybe def _ Nothing = def
 maybe _ f (Just x) = f x
 

@@ -1617,6 +1617,8 @@ stdlib/Alternative.emet	asum	(Foldable t, Alternative f) => (t (f a)) -> (f a)
 stdlib/Alternative.emet	guard	Alternative f => Bool -> (f Unit)
 stdlib/Alternative.emet	optional	Alternative f => (f a) -> (f Maybe a)
 stdlib/Applicative.emet	pureMaybe	a -> Maybe a
+stdlib/Applicative.emet	unless	Applicative f => Bool -> (f Unit) -> (f Unit)
+stdlib/Applicative.emet	when	Applicative f => Bool -> (f Unit) -> (f Unit)
 stdlib/Arrow.emet	runKleisli	(((Kleisli m) a) b) -> a -> (m b)
 stdlib/Bits.emet	bitAnd	Int -> Int -> Int
 stdlib/Bits.emet	bitNot	Int -> Int
@@ -1632,6 +1634,8 @@ stdlib/Bits.emet	setBit	Int -> Int -> Int
 stdlib/Bits.emet	shiftL	Int -> Int -> Int
 stdlib/Bits.emet	shiftR	Int -> Int -> Int
 stdlib/Bits.emet	testBit	Int -> Int -> Bool
+stdlib/Bool.emet	bool	a -> a -> Bool -> a
+stdlib/Bool.emet	not	Bool -> Bool
 stdlib/Bounded.emet	maxInt64	Int
 stdlib/Bounded.emet	minInt64	Int
 stdlib/ByteString/Char8.emet	cons	Char -> ByteString -> ByteString
@@ -1707,10 +1711,16 @@ stdlib/Bytes.emet	slice	Int -> Int -> Bytes -> Bytes
 stdlib/Bytes.emet	toList	Bytes -> List Nat
 stdlib/Bytes.emet	toString	Bytes -> Maybe String
 stdlib/Char.emet	chr	Int -> Maybe Char
+stdlib/Char.emet	digitToInt	Char -> Maybe Int
+stdlib/Char.emet	intToDigit	Int -> Maybe Char
 stdlib/Char.emet	isAlpha	Char -> Bool
 stdlib/Char.emet	isAlphaNum	Char -> Bool
+stdlib/Char.emet	isControl	Char -> Bool
 stdlib/Char.emet	isDigit	Char -> Bool
+stdlib/Char.emet	isHexDigit	Char -> Bool
 stdlib/Char.emet	isLower	Char -> Bool
+stdlib/Char.emet	isOctDigit	Char -> Bool
+stdlib/Char.emet	isPrint	Char -> Bool
 stdlib/Char.emet	isSpace	Char -> Bool
 stdlib/Char.emet	isUpper	Char -> Bool
 stdlib/Char.emet	ord	Char -> Int
@@ -1721,19 +1731,48 @@ stdlib/Contravariant.emet	getEquivalence	(Equivalence a) -> a -> a -> Bool
 stdlib/Contravariant.emet	getOp	((Op r) a) -> a -> r
 stdlib/Contravariant.emet	getPredicate	(Predicate a) -> a -> Bool
 stdlib/Contravariant.emet	phantom	(Functor f, Contravariant f) => (f a) -> (f b)
+stdlib/Effect.emet	asks	(r -> <|e> a) -> <(Reader r) | e> a
+stdlib/Effect.emet	catchError	(Unit -> <(Except err) | e> a) -> (err -> <|e> a) -> <|e> a
+stdlib/Effect.emet	evalState	s -> (Unit -> <(State s) | e> a) -> <|e> a
+stdlib/Effect.emet	execState	s -> (Unit -> <(State s) | e> a) -> <|e> s
+stdlib/Effect.emet	execWriter	Monoid w => (Unit -> <(Writer w) | e> a) -> <|e> w
+stdlib/Effect.emet	gets	(s -> <|e> a) -> <(State s) | e> a
+stdlib/Effect.emet	listen	Monoid w => (Unit -> <(Writer w) | e> a) -> <(Writer w) | e> (a, w)
+stdlib/Effect.emet	local	(r -> r) -> (Unit -> <(Reader r) | e> a) -> <(Reader r) | e> a
+stdlib/Effect.emet	modify	(s -> s) -> <(State s)> Unit
+stdlib/Effect.emet	rethrowEither	((Either err) a) -> <(Except err)> a
+stdlib/Effect.emet	runExcept	(Unit -> <(Except err) | e> a) -> <|e> ((Either err) a)
+stdlib/Effect.emet	runReader	r -> (Unit -> <(Reader r) | e> a) -> <|e> a
+stdlib/Effect.emet	runState	s -> (Unit -> <(State s) | e> a) -> <|e> (a, s)
+stdlib/Effect.emet	runWriter	Monoid w => (Unit -> <(Writer w) | e> a) -> <|e> (a, w)
 stdlib/Enum.emet	enumFromThenTo	Enum a => a -> a -> a -> List a
 stdlib/Enum.emet	enumFromTo	Enum a => a -> a -> List a
+stdlib/Fin.emet	absurd0	(Fin 0) -> a
+stdlib/Fin.emet	fromInt	Int -> Int -> Maybe (Fin n)
+stdlib/Fin.emet	fromIntBounded	(SNat n) -> Int -> Maybe (Fin n)
+stdlib/Fin.emet	toInt	(Fin n) -> Int
+stdlib/Fin.emet	weaken	(Fin n) -> (Fin (n + 1))
+stdlib/Foldable.emet	for_	(Foldable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f Unit)
 stdlib/Foldable.emet	mapM_	(Foldable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m Unit)
+stdlib/Foldable.emet	sequenceA_	(Foldable t, Applicative f) => (t (f a)) -> (f Unit)
 stdlib/Foldable.emet	sequence_	(Foldable t, Monad m) => (t (m a)) -> (m Unit)
+stdlib/Foldable.emet	traverse_	(Foldable t, Applicative f) => (a -> <|e> (f b)) -> (t a) -> <|e> (f Unit)
 stdlib/Fractional.emet	realToFrac	(Real a, Fractional b) => a -> b
 stdlib/Function.emet	apply	(a -> <|e> b) -> a -> <|e> b
 stdlib/Function.emet	asTypeOf	a -> a -> a
+stdlib/Function.emet	bracket	(Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> a) -> <|e> a
+stdlib/Function.emet	bracketEither	(Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> ((Either err) a)) -> <|e> ((Either err) a)
+stdlib/Function.emet	bracketExcept	(Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <(Except err) | e> a) -> <(Except err) | e> a
 stdlib/Function.emet	compose	(b -> c) -> (a -> b) -> a -> c
 stdlib/Function.emet	const	a -> b -> a
+stdlib/Function.emet	fix	((a -> b) -> (a -> b)) -> a -> b
 stdlib/Function.emet	flip	(a -> (b -> c)) -> b -> a -> c
 stdlib/Function.emet	id	a -> a
 stdlib/Function.emet	on	(b -> (b -> c)) -> (a -> b) -> a -> a -> c
+stdlib/Function.emet	pipe	a -> (a -> <|e> b) -> <|e> b
 stdlib/Function.emet	until	(a -> <|e> Bool) -> (a -> <|e> a) -> a -> <|e> a
+stdlib/Functor.emet	replace	Functor f => a -> (f b) -> (f a)
+stdlib/Functor.emet	void	Functor f => (f a) -> (f Unit)
 stdlib/Identity.emet	runIdentity	(Identity a) -> a
 stdlib/Int.emet	abs	Int -> Int
 stdlib/Int.emet	add16	Int16 -> Int16 -> Int16
@@ -1771,21 +1810,44 @@ stdlib/Integral.emet	divMod	Integral a => a -> a -> (a, a)
 stdlib/Integral.emet	gcd	Integral a => a -> a -> a
 stdlib/Integral.emet	lcm	Integral a => a -> a -> a
 stdlib/Integral.emet	quotRem	Integral a => a -> a -> (a, a)
+stdlib/Map.emet	adjust	Ord k => (v -> v) -> k -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	alter	Ord k => (Maybe v -> Maybe v) -> k -> ((Map k) v) -> ((Map k) v)
 stdlib/Map.emet	delete	Ord k => k -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	difference	Ord k => ((Map k) v) -> ((Map k) w) -> ((Map k) v)
 stdlib/Map.emet	elems	((Map k) v) -> List v
 stdlib/Map.emet	empty	((Map k) v)
+stdlib/Map.emet	filter	(v -> Bool) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	filterWithKey	(k -> (v -> Bool)) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	findWithDefault	Ord k => v -> k -> ((Map k) v) -> v
+stdlib/Map.emet	foldlWithKey	(a -> (k -> (v -> a))) -> a -> ((Map k) v) -> a
+stdlib/Map.emet	foldrWithKey	(k -> (v -> (a -> a))) -> a -> ((Map k) v) -> a
 stdlib/Map.emet	fromList	Ord k => List (k, v) -> ((Map k) v)
 stdlib/Map.emet	insert	Ord k => k -> v -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	intersection	Ord k => ((Map k) v) -> ((Map k) w) -> ((Map k) v)
+stdlib/Map.emet	intersectionWith	Ord k => (v -> (w -> x)) -> ((Map k) v) -> ((Map k) w) -> ((Map k) x)
 stdlib/Map.emet	keys	((Map k) v) -> List k
 stdlib/Map.emet	lookup	Ord k => k -> ((Map k) v) -> Maybe v
+stdlib/Map.emet	lookupMax	((Map k) v) -> Maybe (k, v)
+stdlib/Map.emet	lookupMin	((Map k) v) -> Maybe (k, v)
 stdlib/Map.emet	map	(v -> <|e> w) -> ((Map k) v) -> <|e> ((Map k) w)
+stdlib/Map.emet	mapMaybe	(v -> Maybe w) -> ((Map k) v) -> ((Map k) w)
+stdlib/Map.emet	mapWithKey	(k -> (v -> w)) -> ((Map k) v) -> ((Map k) w)
 stdlib/Map.emet	member	Ord k => k -> ((Map k) v) -> Bool
 stdlib/Map.emet	null	((Map k) v) -> Bool
 stdlib/Map.emet	singleton	k -> v -> ((Map k) v)
 stdlib/Map.emet	size	((Map k) v) -> Int
 stdlib/Map.emet	toList	((Map k) v) -> List (k, v)
 stdlib/Map.emet	union	Ord k => ((Map k) v) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	unionWith	Ord k => (v -> (v -> v)) -> ((Map k) v) -> ((Map k) v) -> ((Map k) v)
+stdlib/Map.emet	update	Ord k => (v -> Maybe v) -> k -> ((Map k) v) -> ((Map k) v)
+stdlib/Monad.emet	bindFlip	Monad m => (a -> <|e> (m b)) -> (m a) -> <|e> (m b)
 stdlib/Monad.emet	bindMaybe	Maybe a -> (a -> <|e> Maybe b) -> <|e> Maybe b
+stdlib/Monad.emet	filterM	Monad m => (a -> <|e> (m Bool)) -> List a -> <|e> (m List a)
+stdlib/Monad.emet	foldM	Monad m => (b -> (a -> <|e> (m b))) -> b -> List a -> <|e> (m b)
+stdlib/Monad.emet	forM	(Traversable t, Monad m) => (t a) -> (a -> <|e> (m b)) -> <|e> (m (t b))
+stdlib/Monad.emet	join	Monad m => (m (m a)) -> (m a)
+stdlib/Monad.emet	kleisli	Monad m => (a -> <|e> (m b)) -> (b -> <|e> (m c)) -> a -> <|e> (m c)
+stdlib/Monad.emet	replicateM	Monad m => Int -> (m a) -> (m List a)
 stdlib/MonadFail.emet	failMaybe	String -> Maybe a
 stdlib/MonadPlus.emet	msum	(Foldable t, MonadPlus m) => (t (m a)) -> (m a)
 stdlib/Num.emet	subtract	Num a => a -> a -> a
@@ -1808,17 +1870,26 @@ stdlib/Ratio.emet	sub	Rat -> Rat -> Rat
 stdlib/Ratio.emet	truncate	Rat -> Int
 stdlib/Set.emet	delete	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	difference	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	disjoint	Ord a => (Set a) -> (Set a) -> Bool
 stdlib/Set.emet	empty	(Set a)
+stdlib/Set.emet	filter	(a -> Bool) -> (Set a) -> (Set a)
+stdlib/Set.emet	foldl'	(b -> (a -> b)) -> b -> (Set a) -> b
+stdlib/Set.emet	foldr	(a -> (b -> b)) -> b -> (Set a) -> b
 stdlib/Set.emet	fromList	Ord a => List a -> (Set a)
 stdlib/Set.emet	insert	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	intersection	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	isProperSubsetOf	Ord a => (Set a) -> (Set a) -> Bool
 stdlib/Set.emet	isSubsetOf	Ord a => (Set a) -> (Set a) -> Bool
+stdlib/Set.emet	lookupMax	(Set a) -> Maybe a
+stdlib/Set.emet	lookupMin	(Set a) -> Maybe a
+stdlib/Set.emet	map	Ord b => (a -> b) -> (Set a) -> (Set b)
 stdlib/Set.emet	member	Ord a => a -> (Set a) -> Bool
 stdlib/Set.emet	null	(Set a) -> Bool
 stdlib/Set.emet	singleton	a -> (Set a)
 stdlib/Set.emet	size	(Set a) -> Int
 stdlib/Set.emet	toList	(Set a) -> List a
 stdlib/Set.emet	union	Ord a => (Set a) -> (Set a) -> (Set a)
+stdlib/Set.emet	unions	Ord a => List (Set a) -> (Set a)
 stdlib/String.emet	append	String -> String -> String
 stdlib/String.emet	chars	String -> List Char
 stdlib/String.emet	concat	List String -> String
@@ -1996,14 +2067,44 @@ stdlib/Text.emet	unpack	Text -> String
 stdlib/Text.emet	unsnoc	Text -> Maybe (Text, Char)
 stdlib/Text.emet	unwords	List Text -> Text
 stdlib/Text.emet	words	Text -> List Text
+stdlib/Traversable.emet	for	(Traversable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f (t b))
 stdlib/Traversable.emet	mapM	(Traversable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m (t b))
 stdlib/Traversable.emet	mapMaybe	(a -> <|e> b) -> Maybe a -> <|e> Maybe b
 stdlib/Traversable.emet	sequence	(Traversable t, Monad m) => (t (m a)) -> (m (t a))
-stdlib/Tuple.emet	curry	((a, b) -> c) -> a -> b -> c
+stdlib/Tree.emet	flatten	(Tree a) -> List a
+stdlib/Tree.emet	levels	(Tree a) -> List List a
+stdlib/Tree.emet	rootLabel	(Tree a) -> a
+stdlib/Tree.emet	subForest	(Tree a) -> List (Tree a)
+stdlib/Tree.emet	unfoldForest	(b -> (a, List b)) -> List b -> List (Tree a)
+stdlib/Tree.emet	unfoldTree	(b -> (a, List b)) -> b -> (Tree a)
+stdlib/Tuple.emet	curry	((a, b) -> <|e> c) -> a -> b -> <|e> c
 stdlib/Tuple.emet	fst	(a, b) -> a
 stdlib/Tuple.emet	snd	(a, b) -> b
 stdlib/Tuple.emet	swap	(a, b) -> (b, a)
-stdlib/Tuple.emet	uncurry	(a -> (b -> c)) -> (a, b) -> c
+stdlib/Tuple.emet	uncurry	(a -> (b -> <|e> c)) -> (a, b) -> <|e> c
+stdlib/Type/Equality.emet	castWith	((EqType a) b) -> a -> b
+stdlib/Type/Equality.emet	sym	((EqType a) b) -> ((EqType b) a)
+stdlib/Type/Equality.emet	trans	((EqType a) b) -> ((EqType b) c) -> ((EqType a) c)
+stdlib/Vec.emet	append	((Vec m) a) -> ((Vec n) a) -> ((Vec (m + n)) a)
+stdlib/Vec.emet	foldl	(b -> (a -> <|e> b)) -> b -> ((Vec n) a) -> <|e> b
+stdlib/Vec.emet	foldr	(a -> (b -> <|e> b)) -> b -> ((Vec n) a) -> <|e> b
+stdlib/Vec.emet	head	((Vec (n + 1)) a) -> a
+stdlib/Vec.emet	index	((Vec n) a) -> (Fin n) -> a
+stdlib/Vec.emet	init	((Vec (n + 1)) a) -> ((Vec n) a)
+stdlib/Vec.emet	last	((Vec (n + 1)) a) -> a
+stdlib/Vec.emet	length	((Vec n) a) -> Int
+stdlib/Vec.emet	map	(a -> <|e> b) -> ((Vec n) a) -> <|e> ((Vec n) b)
+stdlib/Vec.emet	replicate	(SNat n) -> a -> ((Vec n) a)
+stdlib/Vec.emet	reverse	((Vec n) a) -> ((Vec n) a)
+stdlib/Vec.emet	safeIndex	((Vec n) a) -> Int -> Maybe a
+stdlib/Vec.emet	snoc	((Vec n) a) -> a -> ((Vec (n + 1)) a)
+stdlib/Vec.emet	tail	((Vec (n + 1)) a) -> ((Vec n) a)
+stdlib/Vec.emet	toList	((Vec n) a) -> List a
+stdlib/Vec.emet	withReplicate	Int -> a -> (forall n. (((Vec n) a) -> <|e> r)) -> <|e> Maybe r
+stdlib/Vec.emet	zip	((Vec n) a) -> ((Vec n) b) -> ((Vec n) (a, b))
+stdlib/Vec.emet	zipWith	(a -> (b -> c)) -> ((Vec n) a) -> ((Vec n) b) -> ((Vec n) c)
+stdlib/Void.emet	absurd	Void -> a
+stdlib/Void.emet	vacuous	Functor f => (f Void) -> (f a)
 stdlib/Word.emet	add16	Nat -> Nat -> Nat
 stdlib/Word.emet	add32	Nat -> Nat -> Nat
 stdlib/Word.emet	add64	Int -> Int -> Int

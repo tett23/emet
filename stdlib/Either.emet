@@ -1,6 +1,6 @@
 pub data Either a b = Left a | Right b
 
-pub either :: (a -> c) -> (b -> c) -> Either a b -> c
+pub either :: (a -> <|e> c) -> (b -> <|e> c) -> Either a b -> <|e> c
 either fl _ (Left x) = fl x
 either _ fr (Right y) = fr y
 
@@ -29,3 +29,11 @@ pub rights :: List (Either a b) -> List b
 rights [] = []
 rights (Left _ : xs) = rights xs
 rights (Right y : xs) = y : rights xs
+
+pub partitionEithers :: List (Either a b) -> (List a, List b)
+
+pub mapLeft :: (a -> <|e> c) -> Either a b -> <|e> Either c b
+
+pub fromLeftWith :: (b -> <|e> a) -> Either a b -> <|e> a
+
+pub fromRightWith :: (a -> <|e> b) -> Either a b -> <|e> b

@@ -1228,17 +1228,25 @@ fn tok_text(cx: &Cx<'_>, n: &CstNode, kind: &str) -> R<String> {
 }
 
 fn is_seg(n: &CstNode) -> bool {
-    tok(n, "Lower") || tok(n, "Upper") || kind_is(n, "ModSeg")
+    tok(n, "Lower") || tok(n, "Upper") || tok(n, "DisallowedKw") || kind_is(n, "ModSeg")
 }
 
 fn seg_text(cx: &Cx<'_>, n: &CstNode) -> R<String> {
     if kind_is(n, "ModSeg") && !is_token(n) {
         return seg_text(cx, first_el(n)?);
     }
-    if tok(n, "Lower") || tok(n, "Upper") {
+    if tok(n, "Lower") || tok(n, "Upper") || tok(n, "DisallowedKw") {
         Ok(cx.text(n)?.to_owned())
     } else {
         malformed(format!("expected a name, found `{}`", n.kind))
+    }
+}
+
+fn sig_name_text(cx: &Cx<'_>, n: &CstNode) -> R<String> {
+    if tok(n, "Lower") || tok(n, "DisallowedKw") {
+        Ok(cx.text(n)?.to_owned())
+    } else {
+        malformed(format!("expected `Lower`, found `{}`", n.kind))
     }
 }
 
@@ -1914,8 +1922,8 @@ fn sig_parts(cx: &mut Cx<'_>, n: &CstNode) -> R<(String, bool, Option<Spanned<Ty
     let is_lazy = e.first().is_some_and(|c| tok(c, "KwLazy"));
     let rest = if is_lazy { &e[1..] } else { &e[..] };
     match rest {
-        [name, _, ty] => Ok((tok_text(cx, name, "Lower")?, is_lazy, type_expr(cx, ty)?)),
-        [name, _] => Ok((tok_text(cx, name, "Lower")?, is_lazy, None)),
+        [name, _, ty] => Ok((sig_name_text(cx, name)?, is_lazy, type_expr(cx, ty)?)),
+        [name, _] => Ok((sig_name_text(cx, name)?, is_lazy, None)),
         _ => malformed("signature"),
     }
 }
