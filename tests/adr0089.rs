@@ -8,7 +8,7 @@ use emet::cst::{GRAMMAR_SOURCE, cst_to_module, cst_to_recovered_module};
 use emet::diagnostic::DiagnosticBag;
 use emet::peg_json::{LibPegHs, PegHsConfig, PegParseOutput, run_peg_hs_parse_cbor};
 
-const EXPECTED_PEG_HS_REV: &str = "cd37a7cb4eae498d3a05cc8a9c91c4b210ad9582";
+const EXPECTED_PEG_HS_REV: &str = "5c9e7040092eca6a0a7844a957aa81eaf4e2c44d";
 const OLD_PEG_HS_SHORT: &str = "6643a41";
 
 fn repo_root() -> &'static Path {

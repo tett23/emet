@@ -39,10 +39,10 @@ The build needs Git, Cabal and the GHC version selected by the upstream project.
 The Linux build also needs `patchelf`.
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-cd37a7c"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5c9e704"
 ```
 
-The script builds the CLI and libpeghs from `cd37a7cb4eae498d3a05cc8a9c91c4b210ad9582` and records the commit in `REVISION`.
+The script builds the CLI and libpeghs from `5c9e7040092eca6a0a7844a957aa81eaf4e2c44d` and records the commit in `REVISION`.
 Set `LIBPEGHS` to the shared library under `lib/shared/` (`libpeghs.so`, or `libpeghs.dylib` on macOS), or set `PEG_HS` to the installed `bin/peg-hs`.
 Callers of `emet::peg_json` can also select either path in `PegHsConfig`.
 
@@ -114,7 +114,7 @@ Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tab
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `EmbedCompileOptions::enable_profiling` / `CompiledProgramArtifact::profile`, `EvalConfig::enable_profiling` / `EvalStats::profile`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
 It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
-The integrated compiler backend is pinned to mimoid `b620a21008682af91256ec03840c0c4cfae5c5f0`. [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) records the update.
+The integrated compiler backend is pinned to mimoid `defdc1e268b94e65ad296baa129e43e73acb0d91`. [Emet ADR 0062](docs/adr/0062-sync-peg-hs-and-mimoid-head.md) records the update.
 
 ## Development
 
