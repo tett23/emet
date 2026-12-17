@@ -449,7 +449,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
 | `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
 | `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08006` |
-| `09` | 割当済み | `mcore-ir`、ターゲットと `--emit` 整合、リンカ、将来 FFI | `E09001` から `E09009` |
+| `09` | 割当済み | `mcore-ir`、ターゲットと `--emit` 整合、リンカ、将来 FFI | `E09001` から `E09014` |
 | `10` から `99` | 予約（将来拡張） | 将来独立カテゴリ追加用の予約帯域 | なし |
 
 ### サブコマンド一覧
@@ -628,6 +628,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   なお C ABI（`src/ffi.rs` および `include/emet.h`）の CBOR ペイロードへは含めない。
 - **純粋 IDE クエリと C ABI**：`emet::embed` は `format_text`、`lint_project`、`semantic_tokens`、`document_symbols`（`IdeDocumentSymbol::annotations` 付き）、`hover_at`、`definition_at`、`type_definition_at`、`references_at`、`completions_at`、`rename_at`、`code_actions_at`、および `inlay_hints_at`（`IdeInlayHint`、[Emet ADR 0080](adr/0080-inlay-type-hints-for-local-binders.md)）を JSON-RPC なしで公開し、`ExportInfo` に `visibility`、`annotations`（`AnnotationInfo` と `AnnotationArg`）、`params` と `return_type`（`TypeStruct`）、`effects`、`open_row`、および `declaration_line` を保持する（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)）。
   `Cargo.toml` の `[lib]` は `crate-type = ["rlib", "staticlib", "cdylib"]`（`[dependencies]` は依存ゼロの `mimoid` のみ）を指定し、`src/ffi.rs` と `include/emet.h` が `emet_bytes_new`、`emet_engine_new`、`emet_engine_free`、`emet_engine_set_host_callback`（`NULL` で解除）、`emet_engine_register_host_module_cbor`（`EmetHostFnCallback` による呼び戻しおよび `try_register_host_module` 検証付き）、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`emet_load_memory_project`、`emet_program_free`、`emet_call_cbor`、`emet_compile_cbor`、`emet_ide_query_cbor`、`emet_explain_cbor`、および `emet_buffer_free` を RFC 8949 CBOR と `catch_unwind` 保護のもとで提供する（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
+  さらに、`EmbedCompileOptions` は `entry_exports`（`Option<Vec<String>>`）および `CompileConstraints`（`forbid_effects`、`forbid_host_imports`、`forbid_recursion`、`forbid_lazy`、既定値はすべて `false`）を備え、`emet_compile_cbor` は `"emit": "wasm"`（`EmbedEmitKind::Auto` 相当）、`"entry_exports"`（文字列配列または `null`）、および `"constraints"` オブジェクトを受理する（[ADR 0095](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)）。
+  `entry_exports` が空配列またはエントリモジュールに存在しない公開関数を含む場合は `E09010` で失敗し、有効時は到達可能な関数とコンストラクタだけを閉包抽出して到達不能な定義を除き、到達可能閉包内で `forbid_host_imports`（`E09011`）、`forbid_effects`（`E09012`）、`forbid_recursion`（`E09013`）、および `forbid_lazy`（`E09014`）の各制約違反を宣言位置 `Span` 付きで拒否し、`target = "wasm32-unknown-unknown"` かつ `forbid_host_imports = true`、`forbid_effects = true` 成功時はインポート 0 個の決定的な Wasm バイナリを返す（[ADR 0095](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)）。
   `$data` の CBOR 表現には定義元の正準モジュール識別子（`Decl::Data` 由来なら `"package"`、`"package::<seg>"`、`"golem::types"` 等の文字列、Rust 評価器またはコンパイラ内部プリミティブ由来の組込値なら `null`）を示す `"module"` キーが常に含まれ、C ABI の往復で復元される（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   `emet_ide_query_cbor` は既存の 11 種の問い合わせに加えて `"annotations"`、`"exports"`（登録済み `host_modules` を反映した型解決および未解決時 `Decl::TypeSig` 構文フォールバックと `"diagnostics"` 返却）、`"imports"`（`target_kind`、`module_path`、`relative_path`、`raw_target`、`items`、`empty`、`visibility`、および `line` 返却）、`"explain"`（`"code"` で `DiagnosticRegistry::builtin()` を小文字正規化検索）、および `"inlay_hints"`（`"code_actions"` と同じ `line`、`character`、`end_line`、`end_character` の範囲で、言語サーバーと同じヒントを `{ line, character, label, tooltip? }` の配列として返す、[Emet ADR 0080](adr/0080-inlay-type-hints-for-local-binders.md)）を受け付け、`"document_symbols"` の各要素にも `"annotations"` 配列を出力し、`emet_explain_cbor` も同等の診断説明 CBOR を直接返す（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)、[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   また `cargo build --target wasm32-wasip1 --lib --locked`（および `--release`）により、外部 WASI クレートおよび `wasi-libc` への依存なしで `wasm32-wasip1` 向け静的ライブラリ `libemet.a` を生成する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
@@ -793,3 +795,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0089: peg-hs を上流の現在 HEAD（cd37a7c）へ更新する](adr/0089-sync-peg-hs-head.md)（`accepted`）
 - [ADR 0091: Haskell 標準ライブラリ互換の拡充と Emet 型システムへの最適化](adr/0091-haskell-base-stdlib-parity-for-emet.md)（`accepted`）
 - [ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する](adr/0093-diagnostic-code-prefix-allocation.md)（`accepted`）
+- [ADR 0095: エントリ閉包指定と純粋 Wasm コンパイル制約検査を C FFI に追加する](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)（`accepted`）

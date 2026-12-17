@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::compiler::mcore::{OptimizationStats, optimize_mcore};
+use crate::compiler::mcore::{
+    CoreAltTag, CoreExpr, CoreFunc, CoreProgram, CycleMode, LoweredPackage, OptimizationStats,
+    Purity, mangle_module_symbol, optimize_mcore,
+};
 use crate::compiler::mcore_ir::{compile_source_to_mcore_ir, lower_core_to_mcore_ir_with_options};
 use crate::compiler::{
     BuildConfig as IrBuildConfig, TargetTriple, compile_mcore_bytes_with_mimoid,
@@ -13,6 +16,7 @@ use crate::compiler::{
     lower_parsed_modules_with_res, map_mimoid_error,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::eval::{
     EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule, ResolvedEvalImport,
     Value, eval_modules_with_host_and_entry,
@@ -26,8 +30,8 @@ use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::profiler::{CompilePipelineProfile, ProfileTimer};
 use crate::syntax::{
-    Annotation, Decl, ImportItems as SyntaxImportItems, Module, TypeExpr, VisibilitySpec,
-    parse_module_recover,
+    Annotation, Decl, EqBody, Expr, FunEq, GuardCond, ImportItems as SyntaxImportItems,
+    ImportTarget, Module, Pattern, TypeExpr, VisibilitySpec, WhereItem, parse_module_recover,
 };
 use crate::typesys::{
     EffRow, ResolvedClassSites, RowTail, Ty, TypeCheckArtifacts,
@@ -197,6 +201,23 @@ impl EmbedEmitKind {
     }
 }
 
+/// Static constraints enforced on the reachable compilation closure (ADR 0095).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompileConstraints {
+    pub forbid_effects: bool,
+    pub forbid_host_imports: bool,
+    pub forbid_recursion: bool,
+    pub forbid_lazy: bool,
+}
+
+impl CompileConstraints {
+    /// Returns `true` when at least one compilation constraint is active.
+    #[must_use]
+    pub const fn any_enabled(self) -> bool {
+        self.forbid_effects || self.forbid_host_imports || self.forbid_recursion || self.forbid_lazy
+    }
+}
+
 /// Options controlling embedded compilation of a [`LoadedProgram`] via `mimoid` (ADR 0025).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbedCompileOptions {
@@ -209,6 +230,8 @@ pub struct EmbedCompileOptions {
     pub host_dispatch: HostDispatchMode,
     pub symbol_prefix: Option<String>,
     pub enable_profiling: bool,
+    pub entry_exports: Option<Vec<String>>,
+    pub constraints: CompileConstraints,
 }
 
 impl Default for EmbedCompileOptions {
@@ -223,6 +246,8 @@ impl Default for EmbedCompileOptions {
             host_dispatch: HostDispatchMode::ContextTable,
             symbol_prefix: None,
             enable_profiling: false,
+            entry_exports: None,
+            constraints: CompileConstraints::default(),
         }
     }
 }
@@ -888,58 +913,100 @@ impl LoadedProgram {
             enable_profiling: opts.enable_profiling,
             ..mimoid::CompileOptions::default()
         };
-        if !opts.enable_profiling {
-            let mcor_bytes = self.emit_mcore_ir_v2(opts.optimize)?;
-            let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
-            return Ok(CompiledProgramArtifact {
-                target: opts.target,
-                artifact: out.artifact,
-                wasm: out.wasm,
-                mcore_ir: mcor_bytes,
-                abi: out.abi,
-                profile: None,
-            });
-        }
 
-        let total_timer = ProfileTimer::start();
-        let lower_timer = ProfileTimer::start();
+        let total_timer = opts.enable_profiling.then(ProfileTimer::start);
+        let lower_timer = opts.enable_profiling.then(ProfileTimer::start);
         let mut lowered = lower_parsed_modules_with_res(
             &self.resolution,
             &self.parsed_modules,
             &self.resolved_class_sites,
         )?;
+
+        let entry_file = self
+            .resolution
+            .module_files
+            .get(&self.resolution.entry_module)
+            .map_or("src/main.emet", String::as_str);
+
+        let closure_roots = match opts.entry_exports.as_deref() {
+            Some(names) => Some(validate_entry_exports(&lowered.program, entry_file, names)?),
+            None => None,
+        };
+        if let Some(roots) = &closure_roots {
+            prune_lowered_package(&mut lowered, roots, true);
+        }
+
+        if opts.constraints.any_enabled() {
+            let check_roots = closure_roots.clone().unwrap_or_else(|| {
+                let pub_roots: BTreeSet<String> = lowered
+                    .program
+                    .funcs
+                    .iter()
+                    .filter(|f| f.is_pub)
+                    .map(|f| f.name.clone())
+                    .collect();
+                if pub_roots.is_empty() {
+                    lowered
+                        .program
+                        .funcs
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect()
+                } else {
+                    pub_roots
+                }
+            });
+            check_compile_constraints(
+                &lowered.program,
+                &check_roots,
+                &self.resolution,
+                &self.parsed_modules,
+                &self.host_modules,
+                entry_file,
+                opts.constraints,
+            )?;
+        }
+
         let opt_stats = if opts.optimize {
-            optimize_mcore(&mut lowered.program)
+            let stats = optimize_mcore(&mut lowered.program);
+            if let Some(roots) = &closure_roots {
+                prune_lowered_package(&mut lowered, roots, true);
+            }
+            stats
         } else {
             OptimizationStats::default()
         };
-        let mcore_lower_and_opt_us = lower_timer.elapsed_us();
+        let mcore_lower_and_opt_us = lower_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
-        let encode_timer = ProfileTimer::start();
+        let encode_timer = opts.enable_profiling.then(ProfileTimer::start);
         let frontend = lower_core_to_mcore_ir_with_options(
             &lowered.program,
             &lowered.func_constraints,
             &self.host_modules,
         )?;
         let mcor_bytes = frontend.to_binary_bytes()?;
-        let mcore_ir_encode_us = encode_timer.elapsed_us();
+        let mcore_ir_encode_us = encode_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
-        let backend_timer = ProfileTimer::start();
+        let backend_timer = opts.enable_profiling.then(ProfileTimer::start);
         let out = compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_opts)?;
-        let backend_total_us = backend_timer.elapsed_us();
+        let backend_total_us = backend_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
-        let mut prof = CompilePipelineProfile::default();
-        prof.frontend_timings_us.mcore_lower_and_opt_us = mcore_lower_and_opt_us;
-        prof.frontend_timings_us.mcore_ir_encode_us = mcore_ir_encode_us;
-        prof.frontend_timings_us.backend_total_us = backend_total_us;
-        prof.frontend_timings_us.total_us = total_timer.elapsed_us();
-        prof.frontend_ir.modules_count = self.parsed_modules.len();
-        prof.frontend_ir.decls_count = self.parsed_modules.values().map(|m| m.decls.len()).sum();
-        prof.frontend_ir.mcore_funcs = lowered.program.funcs.len();
-        prof.frontend_ir.mcore_ctors = lowered.program.ctors.len();
-        prof.frontend_ir.mcor_bytes = mcor_bytes.len();
-        prof.frontend_ir.optimization_stats = opt_stats;
-        prof.mimoid = out.profile.clone();
+        let profile = total_timer.map(|tt| {
+            let mut prof = CompilePipelineProfile::default();
+            prof.frontend_timings_us.mcore_lower_and_opt_us = mcore_lower_and_opt_us;
+            prof.frontend_timings_us.mcore_ir_encode_us = mcore_ir_encode_us;
+            prof.frontend_timings_us.backend_total_us = backend_total_us;
+            prof.frontend_timings_us.total_us = tt.elapsed_us();
+            prof.frontend_ir.modules_count = self.parsed_modules.len();
+            prof.frontend_ir.decls_count =
+                self.parsed_modules.values().map(|m| m.decls.len()).sum();
+            prof.frontend_ir.mcore_funcs = lowered.program.funcs.len();
+            prof.frontend_ir.mcore_ctors = lowered.program.ctors.len();
+            prof.frontend_ir.mcor_bytes = mcor_bytes.len();
+            prof.frontend_ir.optimization_stats = opt_stats;
+            prof.mimoid = out.profile.clone();
+            prof
+        });
 
         Ok(CompiledProgramArtifact {
             target: opts.target,
@@ -947,7 +1014,7 @@ impl LoadedProgram {
             wasm: out.wasm,
             mcore_ir: mcor_bytes,
             abi: out.abi,
-            profile: Some(prof),
+            profile,
         })
     }
 }
@@ -1903,4 +1970,1618 @@ fn parse_changes_map(changes: Option<&JsonValue>) -> BTreeMap<String, Vec<IdeTex
         }
     }
     out
+}
+
+const CODE_INVALID_ENTRY_EXPORTS: DiagnosticCode = DiagnosticCode::from_static("E09010");
+const CODE_FORBIDDEN_HOST_IMPORT: DiagnosticCode = DiagnosticCode::from_static("E09011");
+const CODE_FORBIDDEN_EFFECT: DiagnosticCode = DiagnosticCode::from_static("E09012");
+const CODE_FORBIDDEN_RECURSION: DiagnosticCode = DiagnosticCode::from_static("E09013");
+const CODE_FORBIDDEN_LAZY: DiagnosticCode = DiagnosticCode::from_static("E09014");
+
+struct ClosureGraph {
+    reachable_funcs: BTreeSet<String>,
+    reachable_ctors: BTreeSet<String>,
+    parent_caller: BTreeMap<String, String>,
+    edges: BTreeMap<String, BTreeSet<String>>,
+}
+
+struct FuncOrigin<'a> {
+    span: Span,
+    sig_ty: Option<&'a TypeExpr>,
+    sig_is_lazy: bool,
+    eqs: Vec<&'a FunEq>,
+    imported_host_fns: BTreeSet<String>,
+    imported_host_modules: BTreeMap<String, String>,
+}
+
+fn validate_entry_exports(
+    program: &CoreProgram,
+    entry_file: &str,
+    names: &[String],
+) -> Result<BTreeSet<String>, DiagnosticBag> {
+    let span = Span::new(entry_file, 1, 1, ByteRange::new(0, 0));
+    if names.is_empty() {
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_INVALID_ENTRY_EXPORTS,
+            span,
+            "`entry_exports` must specify at least one public entry function",
+        )));
+    }
+    let pub_names: BTreeSet<&str> = program
+        .funcs
+        .iter()
+        .filter(|f| f.is_pub)
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut bag = DiagnosticBag::new();
+    let mut roots = BTreeSet::new();
+    for name in names {
+        if pub_names.contains(name.as_str()) {
+            roots.insert(name.clone());
+        } else {
+            bag.push(Diagnostic::error(
+                CODE_INVALID_ENTRY_EXPORTS,
+                span.clone(),
+                format!(
+                    "`entry_exports` target `{name}` is not a public function in the entry module"
+                ),
+            ));
+        }
+    }
+    if bag.has_errors(false) {
+        return Err(bag);
+    }
+    Ok(roots)
+}
+
+fn collect_core_expr_refs(
+    expr: &CoreExpr,
+    defined_funcs: &BTreeSet<&str>,
+    bound: &mut BTreeSet<String>,
+    funcs: &mut BTreeSet<String>,
+    ctors: &mut BTreeSet<String>,
+    accessed_fields: &mut BTreeSet<String>,
+) {
+    match expr {
+        CoreExpr::Var(name) => {
+            if !bound.contains(name) && defined_funcs.contains(name.as_str()) {
+                funcs.insert(name.clone());
+            }
+        }
+        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Let {
+            name, value, body, ..
+        }
+        | CoreExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            collect_core_expr_refs(value, defined_funcs, bound, funcs, ctors, accessed_fields);
+            let inserted = bound.insert(name.clone());
+            collect_core_expr_refs(body, defined_funcs, bound, funcs, ctors, accessed_fields);
+            if inserted {
+                bound.remove(name);
+            }
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let mut added = Vec::new();
+            for b in bindings {
+                if bound.insert(b.name.clone()) {
+                    added.push(b.name.clone());
+                }
+            }
+            for b in bindings {
+                collect_core_expr_refs(
+                    &b.value,
+                    defined_funcs,
+                    bound,
+                    funcs,
+                    ctors,
+                    accessed_fields,
+                );
+            }
+            collect_core_expr_refs(body, defined_funcs, bound, funcs, ctors, accessed_fields);
+            for name in added {
+                bound.remove(&name);
+            }
+        }
+        CoreExpr::Force(inner) | CoreExpr::Resume(inner) => {
+            collect_core_expr_refs(inner, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::FieldGet { target, field } => {
+            accessed_fields.insert(field.clone());
+            collect_core_expr_refs(target, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::Join {
+            params, body, cont, ..
+        } => {
+            let mut added = Vec::new();
+            for p in params {
+                if bound.insert(p.clone()) {
+                    added.push(p.clone());
+                }
+            }
+            collect_core_expr_refs(body, defined_funcs, bound, funcs, ctors, accessed_fields);
+            for name in added {
+                bound.remove(&name);
+            }
+            collect_core_expr_refs(cont, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::Jump { args, .. } | CoreExpr::Prim { args, .. } => {
+            for a in args {
+                collect_core_expr_refs(a, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::MakeCon {
+            ctor_name, fields, ..
+        } => {
+            ctors.insert(ctor_name.clone());
+            for f in fields {
+                collect_core_expr_refs(f, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::MakeTuple(elems) | CoreExpr::MakeList(elems) => {
+            for e in elems {
+                collect_core_expr_refs(e, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            collect_core_expr_refs(
+                scrutinee,
+                defined_funcs,
+                bound,
+                funcs,
+                ctors,
+                accessed_fields,
+            );
+            for alt in alts {
+                if let CoreAltTag::Ctor { ctor_name, .. } = &alt.pat {
+                    ctors.insert(ctor_name.clone());
+                }
+                let mut added = Vec::new();
+                for b in &alt.bindings {
+                    if bound.insert(b.clone()) {
+                        added.push(b.clone());
+                    }
+                }
+                collect_core_expr_refs(
+                    &alt.body,
+                    defined_funcs,
+                    bound,
+                    funcs,
+                    ctors,
+                    accessed_fields,
+                );
+                for name in added {
+                    bound.remove(&name);
+                }
+            }
+            if let Some(d) = default {
+                collect_core_expr_refs(d, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_core_expr_refs(cond, defined_funcs, bound, funcs, ctors, accessed_fields);
+            collect_core_expr_refs(then_br, defined_funcs, bound, funcs, ctors, accessed_fields);
+            collect_core_expr_refs(else_br, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::App { func, args, .. } => {
+            if defined_funcs.contains(func.as_str()) {
+                funcs.insert(func.clone());
+            }
+            for a in args {
+                collect_core_expr_refs(a, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::Closure { func, captures } => {
+            if defined_funcs.contains(func.as_str()) {
+                funcs.insert(func.clone());
+            }
+            for c in captures {
+                collect_core_expr_refs(c, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::CallClosure { callee, args, .. } => {
+            collect_core_expr_refs(callee, defined_funcs, bound, funcs, ctors, accessed_fields);
+            for a in args {
+                collect_core_expr_refs(a, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::Perform { args, .. } => {
+            for a in args {
+                collect_core_expr_refs(a, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            collect_core_expr_refs(body, defined_funcs, bound, funcs, ctors, accessed_fields);
+            for h in handlers {
+                let mut added = Vec::new();
+                for p in &h.params {
+                    if bound.insert(p.clone()) {
+                        added.push(p.clone());
+                    }
+                }
+                collect_core_expr_refs(
+                    &h.body,
+                    defined_funcs,
+                    bound,
+                    funcs,
+                    ctors,
+                    accessed_fields,
+                );
+                for name in added {
+                    bound.remove(&name);
+                }
+            }
+            if let Some((var, rb)) = ret {
+                let inserted = bound.insert(var.clone());
+                collect_core_expr_refs(rb, defined_funcs, bound, funcs, ctors, accessed_fields);
+                if inserted {
+                    bound.remove(var);
+                }
+            }
+        }
+        CoreExpr::Assume { cond, body } => {
+            collect_core_expr_refs(cond, defined_funcs, bound, funcs, ctors, accessed_fields);
+            collect_core_expr_refs(body, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+    }
+}
+
+fn compute_reachable_closure(program: &CoreProgram, roots: &BTreeSet<String>) -> ClosureGraph {
+    let defined_funcs: BTreeSet<&str> = program.funcs.iter().map(|f| f.name.as_str()).collect();
+    let func_map: BTreeMap<&str, &CoreFunc> =
+        program.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    let mut reachable_funcs = BTreeSet::new();
+    let mut reachable_ctors = BTreeSet::new();
+    let mut accessed_fields = BTreeSet::new();
+    let mut parent_caller = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut queue: Vec<String> = Vec::new();
+
+    for root in roots {
+        if defined_funcs.contains(root.as_str()) && reachable_funcs.insert(root.clone()) {
+            queue.push(root.clone());
+        }
+    }
+
+    while let Some(name) = queue.pop() {
+        let Some(func) = func_map.get(name.as_str()).copied() else {
+            continue;
+        };
+        let mut bound: BTreeSet<String> = func.params.iter().cloned().collect();
+        let mut cal_funcs = BTreeSet::new();
+        collect_core_expr_refs(
+            &func.body,
+            &defined_funcs,
+            &mut bound,
+            &mut cal_funcs,
+            &mut reachable_ctors,
+            &mut accessed_fields,
+        );
+        for callee in &cal_funcs {
+            if reachable_funcs.insert(callee.clone()) {
+                parent_caller.insert(callee.clone(), name.clone());
+                queue.push(callee.clone());
+            }
+        }
+        edges.insert(name, cal_funcs);
+    }
+
+    // Keep record constructors referenced via `FieldGet` and sibling variants of used ADTs.
+    if !accessed_fields.is_empty() {
+        for (cname, meta) in &program.ctors {
+            if let Some(fields) = &meta.field_names
+                && fields.iter().any(|f| accessed_fields.contains(f))
+            {
+                reachable_ctors.insert(cname.clone());
+            }
+        }
+    }
+    let used_types: BTreeSet<String> = reachable_ctors
+        .iter()
+        .filter_map(|c| program.ctors.get(c).map(|m| m.type_name.clone()))
+        .collect();
+    for (cname, meta) in &program.ctors {
+        if used_types.contains(&meta.type_name) {
+            reachable_ctors.insert(cname.clone());
+        }
+    }
+
+    ClosureGraph {
+        reachable_funcs,
+        reachable_ctors,
+        parent_caller,
+        edges,
+    }
+}
+
+fn prune_lowered_package(
+    lowered: &mut LoweredPackage,
+    roots: &BTreeSet<String>,
+    mark_only_roots_pub: bool,
+) {
+    let closure = compute_reachable_closure(&lowered.program, roots);
+    lowered
+        .program
+        .funcs
+        .retain(|f| closure.reachable_funcs.contains(&f.name));
+    if mark_only_roots_pub {
+        for f in &mut lowered.program.funcs {
+            f.is_pub = roots.contains(&f.name);
+        }
+    }
+    lowered
+        .program
+        .ctors
+        .retain(|cname, _| closure.reachable_ctors.contains(cname));
+    lowered
+        .func_constraints
+        .retain(|fname, _| closure.reachable_funcs.contains(fname));
+}
+
+fn inst_type_key(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Unit => "Unit".to_owned(),
+        TypeExpr::Con(c) => c.clone(),
+        TypeExpr::QualifiedCon(segs) => {
+            segs.last().cloned().unwrap_or_else(|| "Unknown".to_owned())
+        }
+        TypeExpr::App(f, _) => inst_type_key(&f.node),
+        TypeExpr::Tuple(_) => "Tuple".to_owned(),
+        TypeExpr::Lazy(inner) | TypeExpr::EffectAnnotated { ty: inner, .. } => {
+            inst_type_key(&inner.node)
+        }
+        _ => "Unknown".to_owned(),
+    }
+}
+
+fn collect_module_host_imports(
+    module: &Module,
+    host_modules: &[HostModuleSpec],
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut imported_fns = BTreeSet::new();
+    let mut imported_mods = BTreeMap::new();
+    let host_map: BTreeMap<&str, &HostModuleSpec> = host_modules
+        .iter()
+        .map(|h| (h.module_name.as_str(), h))
+        .collect();
+
+    for decl in &module.decls {
+        let Decl::Import {
+            target: ImportTarget::ModulePath(segs),
+            items,
+            empty: false,
+            ..
+        } = &decl.node
+        else {
+            continue;
+        };
+        let full = segs.join("::");
+        let Some(spec) = host_map.get(full.as_str()).copied() else {
+            continue;
+        };
+        if !matches!(items, SyntaxImportItems::Empty) {
+            imported_mods.insert(full.clone(), spec.module_name.clone());
+            if let Some(last) = segs.last() {
+                imported_mods.insert(last.clone(), spec.module_name.clone());
+            }
+        }
+        match items {
+            SyntaxImportItems::All => {
+                for f in &spec.functions {
+                    imported_fns.insert(f.name.clone());
+                }
+            }
+            SyntaxImportItems::Named(names) => {
+                for n in names {
+                    if spec.functions.iter().any(|f| f.name == *n) {
+                        imported_fns.insert(n.clone());
+                    }
+                }
+            }
+            SyntaxImportItems::Module | SyntaxImportItems::Empty => {}
+        }
+    }
+    (imported_fns, imported_mods)
+}
+
+fn build_func_origins<'a>(
+    resolution: &'a ProjectResolution,
+    parsed_modules: &'a BTreeMap<ModuleId, Module>,
+    host_modules: &[HostModuleSpec],
+) -> BTreeMap<String, FuncOrigin<'a>> {
+    let mut origins: BTreeMap<String, FuncOrigin<'a>> = BTreeMap::new();
+    for (mod_id, module) in parsed_modules {
+        let is_entry = *mod_id == resolution.entry_module;
+        let mod_str = mod_id.to_string();
+        let file = resolution
+            .module_files
+            .get(mod_id)
+            .map_or("src/main.emet", String::as_str);
+        let src = resolution.sources.get(file).unwrap_or("");
+        let (imported_host_fns, imported_host_modules) =
+            collect_module_host_imports(module, host_modules);
+
+        for decl in &module.decls {
+            let span = Span::from_source(file, src, decl.span.start, decl.span.end);
+            match &decl.node {
+                Decl::TypeSig {
+                    name, is_lazy, ty, ..
+                } => {
+                    let core_name = mangle_module_symbol(&mod_str, is_entry, name);
+                    let entry = origins.entry(core_name).or_insert_with(|| FuncOrigin {
+                        span: span.clone(),
+                        sig_ty: None,
+                        sig_is_lazy: false,
+                        eqs: Vec::new(),
+                        imported_host_fns: imported_host_fns.clone(),
+                        imported_host_modules: imported_host_modules.clone(),
+                    });
+                    entry.sig_ty = Some(&ty.node);
+                    entry.sig_is_lazy |= *is_lazy;
+                }
+                Decl::FunEq(eq) => {
+                    let core_name = mangle_module_symbol(&mod_str, is_entry, &eq.name);
+                    let entry = origins.entry(core_name).or_insert_with(|| FuncOrigin {
+                        span: span.clone(),
+                        sig_ty: None,
+                        sig_is_lazy: false,
+                        eqs: Vec::new(),
+                        imported_host_fns: imported_host_fns.clone(),
+                        imported_host_modules: imported_host_modules.clone(),
+                    });
+                    if entry.eqs.is_empty() {
+                        // Prefer the first equation span over the type signature span.
+                        entry.span = span;
+                    }
+                    entry.eqs.push(eq);
+                }
+                Decl::Instance {
+                    class_name,
+                    args,
+                    methods,
+                    ..
+                } => {
+                    let type_key = args
+                        .first()
+                        .map_or_else(|| "Unknown".to_owned(), |a| inst_type_key(&a.node));
+                    for m in methods {
+                        let mspan = Span::from_source(file, src, m.span.start, m.span.end);
+                        let inst_fn = format!("__inst_{class_name}_{type_key}_{}", m.node.name);
+                        let entry = origins.entry(inst_fn).or_insert_with(|| FuncOrigin {
+                            span: mspan,
+                            sig_ty: None,
+                            sig_is_lazy: false,
+                            eqs: Vec::new(),
+                            imported_host_fns: imported_host_fns.clone(),
+                            imported_host_modules: imported_host_modules.clone(),
+                        });
+                        entry.eqs.push(&m.node);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    origins
+}
+
+fn resolve_func_origin<'a>(
+    name: &str,
+    origins: &'a BTreeMap<String, FuncOrigin<'a>>,
+) -> Option<&'a FuncOrigin<'a>> {
+    let mut cur = name.to_owned();
+    for _ in 0..8 {
+        if let Some(found) = origins.get(&cur) {
+            return Some(found);
+        }
+        if let Some((base, _)) = cur.rsplit_once("__ev_") {
+            cur = base.to_owned();
+            continue;
+        }
+        if let Some((base, _)) = cur.rsplit_once("__mono_") {
+            cur = base.to_owned();
+            continue;
+        }
+        if let Some(rest) = cur.strip_prefix("__lambda_")
+            && let Some((enclosing, _)) = rest.rsplit_once('_')
+        {
+            cur = enclosing.to_owned();
+            continue;
+        }
+        if let Some((enclosing, _)) = cur.split_once("__where_") {
+            cur = enclosing.to_owned();
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn span_for_func(
+    name: &str,
+    origins: &BTreeMap<String, FuncOrigin<'_>>,
+    parent_caller: &BTreeMap<String, String>,
+    entry_file: &str,
+) -> Span {
+    let mut cur = name;
+    let mut visited = BTreeSet::new();
+    while visited.insert(cur) {
+        if let Some(origin) = resolve_func_origin(cur, origins) {
+            return origin.span.clone();
+        }
+        let Some(parent) = parent_caller.get(cur) else {
+            break;
+        };
+        cur = parent.as_str();
+    }
+    Span::new(entry_file, 1, 1, ByteRange::new(0, 0))
+}
+
+fn is_host_effect_perform(effect: Option<&str>, op: &str, host_modules: &[HostModuleSpec]) -> bool {
+    if let Some(eff) = effect
+        && (is_protected_host_effect(eff)
+            || host_modules
+                .iter()
+                .any(|m| m.effects.iter().any(|e| e.name == eff)))
+    {
+        return true;
+    }
+    BUILTIN_HOST_OPS.iter().any(|h| h.op == op)
+        || BUILTIN_TEST_OPS.iter().any(|h| h.op == op)
+        || host_modules
+            .iter()
+            .any(|m| m.effects.iter().any(|e| e.ops.iter().any(|o| o.op == op)))
+}
+
+fn is_host_fn_name(
+    name: &str,
+    origin: Option<&FuncOrigin<'_>>,
+    host_modules: &[HostModuleSpec],
+) -> Option<(String, bool)> {
+    if let Some((mod_name, fn_name)) = name.split_once('.').or_else(|| name.split_once("::"))
+        && let Some(spec) = host_modules.iter().find(|h| {
+            h.module_name == mod_name
+                || h.module_name.rsplit("::").next() == Some(mod_name)
+                || origin
+                    .and_then(|o| o.imported_host_modules.get(mod_name))
+                    .is_some_and(|full| *full == h.module_name)
+        })
+        && let Some(f) = spec.functions.iter().find(|f| f.name == fn_name)
+    {
+        return Some((
+            format!("{}.{}", spec.module_name, f.name),
+            f.required_effect.is_some(),
+        ));
+    }
+    if let Some(orig) = origin
+        && orig.imported_host_fns.contains(name)
+    {
+        for spec in host_modules {
+            if let Some(f) = spec.functions.iter().find(|f| f.name == name) {
+                return Some((
+                    format!("{}.{}", spec.module_name, f.name),
+                    f.required_effect.is_some(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn core_expr_check_host_and_effects(
+    expr: &CoreExpr,
+    origin: Option<&FuncOrigin<'_>>,
+    host_modules: &[HostModuleSpec],
+    bound: &mut BTreeSet<String>,
+    host_hit: &mut Option<String>,
+    effect_hit: &mut Option<String>,
+) {
+    match expr {
+        CoreExpr::Var(name) => {
+            if !bound.contains(name)
+                && let Some((full_name, req_eff)) = is_host_fn_name(name, origin, host_modules)
+            {
+                if host_hit.is_none() {
+                    *host_hit = Some(format!("calls host function `{full_name}`"));
+                }
+                if req_eff && effect_hit.is_none() {
+                    *effect_hit = Some(format!("calls effectful host function `{full_name}`"));
+                }
+            }
+        }
+        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Let {
+            name,
+            value,
+            body,
+            purity,
+        } => {
+            if *purity >= Purity::ReadOnlyEffect && effect_hit.is_none() {
+                *effect_hit = Some(format!("contains impure binding `{name}` ({purity:?})"));
+            }
+            core_expr_check_host_and_effects(
+                value,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            let inserted = bound.insert(name.clone());
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            if inserted {
+                bound.remove(name);
+            }
+        }
+        CoreExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            core_expr_check_host_and_effects(
+                value,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            let inserted = bound.insert(name.clone());
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            if inserted {
+                bound.remove(name);
+            }
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let mut added = Vec::new();
+            for b in bindings {
+                if bound.insert(b.name.clone()) {
+                    added.push(b.name.clone());
+                }
+            }
+            for b in bindings {
+                core_expr_check_host_and_effects(
+                    &b.value,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            for name in added {
+                bound.remove(&name);
+            }
+        }
+        CoreExpr::Force(inner) => {
+            core_expr_check_host_and_effects(
+                inner,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::Resume(inner) => {
+            if effect_hit.is_none() {
+                *effect_hit = Some("uses `resume` inside an effect handler".to_owned());
+            }
+            core_expr_check_host_and_effects(
+                inner,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::FieldGet { target, field } => {
+            if let CoreExpr::Var(mod_alias) = target.as_ref()
+                && !bound.contains(mod_alias)
+                && let Some(full_mod) = origin.and_then(|o| o.imported_host_modules.get(mod_alias))
+                && let Some(spec) = host_modules.iter().find(|h| h.module_name == *full_mod)
+                && let Some(f) = spec.functions.iter().find(|f| f.name == *field)
+            {
+                if host_hit.is_none() {
+                    *host_hit = Some(format!(
+                        "calls host function `{}.{}`",
+                        spec.module_name, f.name
+                    ));
+                }
+                if f.required_effect.is_some() && effect_hit.is_none() {
+                    *effect_hit = Some(format!(
+                        "calls effectful host function `{}.{}`",
+                        spec.module_name, f.name
+                    ));
+                }
+            }
+            core_expr_check_host_and_effects(
+                target,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::Join {
+            params, body, cont, ..
+        } => {
+            let mut added = Vec::new();
+            for p in params {
+                if bound.insert(p.clone()) {
+                    added.push(p.clone());
+                }
+            }
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            for name in added {
+                bound.remove(&name);
+            }
+            core_expr_check_host_and_effects(
+                cont,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::Jump { args, .. } | CoreExpr::Prim { args, .. } => {
+            for a in args {
+                core_expr_check_host_and_effects(
+                    a,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::MakeCon { fields, .. }
+        | CoreExpr::MakeTuple(fields)
+        | CoreExpr::MakeList(fields) => {
+            for f in fields {
+                core_expr_check_host_and_effects(
+                    f,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            core_expr_check_host_and_effects(
+                scrutinee,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            for alt in alts {
+                let mut added = Vec::new();
+                for b in &alt.bindings {
+                    if bound.insert(b.clone()) {
+                        added.push(b.clone());
+                    }
+                }
+                core_expr_check_host_and_effects(
+                    &alt.body,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+                for name in added {
+                    bound.remove(&name);
+                }
+            }
+            if let Some(d) = default {
+                core_expr_check_host_and_effects(
+                    d,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            core_expr_check_host_and_effects(
+                cond,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            core_expr_check_host_and_effects(
+                then_br,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            core_expr_check_host_and_effects(
+                else_br,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::App { func, args, .. }
+        | CoreExpr::Closure {
+            func,
+            captures: args,
+        } => {
+            if let Some((full_name, req_eff)) = is_host_fn_name(func, origin, host_modules) {
+                if host_hit.is_none() {
+                    *host_hit = Some(format!("calls host function `{full_name}`"));
+                }
+                if req_eff && effect_hit.is_none() {
+                    *effect_hit = Some(format!("calls effectful host function `{full_name}`"));
+                }
+            }
+            if matches!(
+                func.as_str(),
+                "ST.newSTRef"
+                    | "Mut.newMutRef"
+                    | "ST.readSTRef"
+                    | "Mut.readMutRef"
+                    | "ST.writeSTRef"
+                    | "Mut.writeMutRef"
+                    | "ST.newSTArray"
+                    | "Mut.newMutArray"
+                    | "ST.readSTArray"
+                    | "Mut.readMutArray"
+                    | "ST.writeSTArray"
+                    | "Mut.writeMutArray"
+                    | "ST.runST"
+            ) && effect_hit.is_none()
+            {
+                *effect_hit = Some(format!("calls mutable effect operation `{func}`"));
+            }
+            for a in args {
+                core_expr_check_host_and_effects(
+                    a,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::CallClosure { callee, args, .. } => {
+            core_expr_check_host_and_effects(
+                callee,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            for a in args {
+                core_expr_check_host_and_effects(
+                    a,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::Perform { effect, op, args } => {
+            if is_host_effect_perform(effect.as_deref(), op, host_modules) && host_hit.is_none() {
+                let eff_label = effect.as_deref().unwrap_or("<host>");
+                *host_hit = Some(format!("performs host effect `{eff_label}.{op}`"));
+            }
+            if effect_hit.is_none() {
+                let label = effect
+                    .as_deref()
+                    .map_or_else(|| op.clone(), |e| format!("{e}.{op}"));
+                *effect_hit = Some(format!("performs effect `{label}`"));
+            }
+            for a in args {
+                core_expr_check_host_and_effects(
+                    a,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            if effect_hit.is_none() {
+                *effect_hit = Some("handles algebraic effect via `handle`".to_owned());
+            }
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            for h in handlers {
+                let mut added = Vec::new();
+                for p in &h.params {
+                    if bound.insert(p.clone()) {
+                        added.push(p.clone());
+                    }
+                }
+                core_expr_check_host_and_effects(
+                    &h.body,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+                for name in added {
+                    bound.remove(&name);
+                }
+            }
+            if let Some((var, rb)) = ret {
+                let inserted = bound.insert(var.clone());
+                core_expr_check_host_and_effects(
+                    rb,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+                if inserted {
+                    bound.remove(var);
+                }
+            }
+        }
+        CoreExpr::Assume { cond, body } => {
+            core_expr_check_host_and_effects(
+                cond,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            core_expr_check_host_and_effects(
+                body,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+    }
+}
+
+fn core_expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
+    match expr {
+        CoreExpr::Var(v) => v == target,
+        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Let {
+            name, value, body, ..
+        }
+        | CoreExpr::LetThunk {
+            name, value, body, ..
+        } => {
+            core_expr_mentions_var(value, target)
+                || (name != target && core_expr_mentions_var(body, target))
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            let shadowed = bindings.iter().any(|b| b.name == target);
+            !shadowed
+                && (bindings
+                    .iter()
+                    .any(|b| core_expr_mentions_var(&b.value, target))
+                    || core_expr_mentions_var(body, target))
+        }
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            core_expr_mentions_var(e, target)
+        }
+        CoreExpr::Join {
+            params, body, cont, ..
+        } => {
+            (!params.iter().any(|p| p == target) && core_expr_mentions_var(body, target))
+                || core_expr_mentions_var(cont, target)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::Perform { args, .. } => args.iter().any(|a| core_expr_mentions_var(a, target)),
+        CoreExpr::App { func, args, .. }
+        | CoreExpr::Closure {
+            func,
+            captures: args,
+        } => func == target || args.iter().any(|a| core_expr_mentions_var(a, target)),
+        CoreExpr::CallClosure { callee, args, .. } => {
+            core_expr_mentions_var(callee, target)
+                || args.iter().any(|a| core_expr_mentions_var(a, target))
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            core_expr_mentions_var(cond, target)
+                || core_expr_mentions_var(then_br, target)
+                || core_expr_mentions_var(else_br, target)
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            core_expr_mentions_var(scrutinee, target)
+                || alts.iter().any(|alt| {
+                    !alt.bindings.iter().any(|b| b == target)
+                        && core_expr_mentions_var(&alt.body, target)
+                })
+                || default
+                    .as_deref()
+                    .is_some_and(|d| core_expr_mentions_var(d, target))
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            core_expr_mentions_var(body, target)
+                || handlers.iter().any(|h| {
+                    !h.params.iter().any(|p| p == target) && core_expr_mentions_var(&h.body, target)
+                })
+                || ret
+                    .as_ref()
+                    .is_some_and(|(v, rb)| v != target && core_expr_mentions_var(rb, target))
+        }
+        CoreExpr::Assume { cond, body } => {
+            core_expr_mentions_var(cond, target) || core_expr_mentions_var(body, target)
+        }
+    }
+}
+
+fn find_cyclic_nodes(
+    nodes: &[String],
+    edges: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    struct Tarjan<'a> {
+        edges: &'a BTreeMap<String, BTreeSet<String>>,
+        index: usize,
+        indices: BTreeMap<String, usize>,
+        lowlink: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        cyclic: BTreeSet<String>,
+    }
+
+    impl<'a> Tarjan<'a> {
+        fn strongconnect(&mut self, v: &str) {
+            let v_idx = self.index;
+            self.index += 1;
+            self.indices.insert(v.to_owned(), v_idx);
+            self.lowlink.insert(v.to_owned(), v_idx);
+            self.stack.push(v.to_owned());
+            self.on_stack.insert(v.to_owned());
+
+            if let Some(nbrs) = self.edges.get(v) {
+                for w in nbrs {
+                    if !self.indices.contains_key(w.as_str()) {
+                        self.strongconnect(w);
+                        let w_low = self.lowlink[w.as_str()];
+                        let v_low = self.lowlink.get_mut(v).expect("v lowlink");
+                        *v_low = (*v_low).min(w_low);
+                    } else if self.on_stack.contains(w.as_str()) {
+                        let w_idx = self.indices[w.as_str()];
+                        let v_low = self.lowlink.get_mut(v).expect("v lowlink");
+                        *v_low = (*v_low).min(w_idx);
+                    }
+                }
+            }
+
+            if self.lowlink[v] == v_idx {
+                let mut scc = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack.remove(&w);
+                    let done = w == v;
+                    scc.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                if scc.len() > 1
+                    || (scc.len() == 1 && self.edges.get(v).is_some_and(|nbrs| nbrs.contains(v)))
+                {
+                    self.cyclic.extend(scc);
+                }
+            }
+        }
+    }
+
+    let mut state = Tarjan {
+        edges,
+        index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        cyclic: BTreeSet::new(),
+    };
+    for node in nodes {
+        if !state.indices.contains_key(node) {
+            state.strongconnect(node);
+        }
+    }
+    state.cyclic
+}
+
+fn core_expr_has_cyclic_letrec(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::LetRec { bindings, body } => {
+            let names: Vec<String> = bindings.iter().map(|b| b.name.clone()).collect();
+            let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for b in bindings {
+                let mut deps = BTreeSet::new();
+                for target in &names {
+                    if core_expr_mentions_var(&b.value, target) {
+                        deps.insert(target.clone());
+                    }
+                }
+                edges.insert(b.name.clone(), deps);
+            }
+            if !find_cyclic_nodes(&names, &edges).is_empty() {
+                return true;
+            }
+            bindings
+                .iter()
+                .any(|b| core_expr_has_cyclic_letrec(&b.value))
+                || core_expr_has_cyclic_letrec(body)
+        }
+        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Let { value, body, .. }
+        | CoreExpr::LetThunk { value, body, .. }
+        | CoreExpr::Assume { cond: value, body } => {
+            core_expr_has_cyclic_letrec(value) || core_expr_has_cyclic_letrec(body)
+        }
+        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+            core_expr_has_cyclic_letrec(e)
+        }
+        CoreExpr::Join { body, cont, .. } => {
+            core_expr_has_cyclic_letrec(body) || core_expr_has_cyclic_letrec(cont)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::App { args, .. }
+        | CoreExpr::Closure { captures: args, .. }
+        | CoreExpr::Perform { args, .. } => args.iter().any(core_expr_has_cyclic_letrec),
+        CoreExpr::CallClosure { callee, args, .. } => {
+            core_expr_has_cyclic_letrec(callee) || args.iter().any(core_expr_has_cyclic_letrec)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            core_expr_has_cyclic_letrec(cond)
+                || core_expr_has_cyclic_letrec(then_br)
+                || core_expr_has_cyclic_letrec(else_br)
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            core_expr_has_cyclic_letrec(scrutinee)
+                || alts.iter().any(|a| core_expr_has_cyclic_letrec(&a.body))
+                || default.as_deref().is_some_and(core_expr_has_cyclic_letrec)
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            core_expr_has_cyclic_letrec(body)
+                || handlers
+                    .iter()
+                    .any(|h| core_expr_has_cyclic_letrec(&h.body))
+                || ret
+                    .as_ref()
+                    .is_some_and(|(_, rb)| core_expr_has_cyclic_letrec(rb))
+        }
+    }
+}
+
+fn core_expr_has_lazy_thunk(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::Force(_) => true,
+        CoreExpr::LetThunk {
+            name,
+            cycle_mode,
+            value,
+            body,
+        } => {
+            *cycle_mode == CycleMode::Blackhole
+                || name.starts_with("_lazy_")
+                || core_expr_has_lazy_thunk(value)
+                || core_expr_has_lazy_thunk(body)
+        }
+        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Let { value, body, .. } | CoreExpr::Assume { cond: value, body } => {
+            core_expr_has_lazy_thunk(value) || core_expr_has_lazy_thunk(body)
+        }
+        CoreExpr::LetRec { bindings, body } => {
+            bindings.iter().any(|b| core_expr_has_lazy_thunk(&b.value))
+                || core_expr_has_lazy_thunk(body)
+        }
+        CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => core_expr_has_lazy_thunk(e),
+        CoreExpr::Join { body, cont, .. } => {
+            core_expr_has_lazy_thunk(body) || core_expr_has_lazy_thunk(cont)
+        }
+        CoreExpr::Jump { args, .. }
+        | CoreExpr::Prim { args, .. }
+        | CoreExpr::MakeCon { fields: args, .. }
+        | CoreExpr::MakeTuple(args)
+        | CoreExpr::MakeList(args)
+        | CoreExpr::App { args, .. }
+        | CoreExpr::Closure { captures: args, .. }
+        | CoreExpr::Perform { args, .. } => args.iter().any(core_expr_has_lazy_thunk),
+        CoreExpr::CallClosure { callee, args, .. } => {
+            core_expr_has_lazy_thunk(callee) || args.iter().any(core_expr_has_lazy_thunk)
+        }
+        CoreExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            core_expr_has_lazy_thunk(cond)
+                || core_expr_has_lazy_thunk(then_br)
+                || core_expr_has_lazy_thunk(else_br)
+        }
+        CoreExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            core_expr_has_lazy_thunk(scrutinee)
+                || alts.iter().any(|a| core_expr_has_lazy_thunk(&a.body))
+                || default.as_deref().is_some_and(core_expr_has_lazy_thunk)
+        }
+        CoreExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            core_expr_has_lazy_thunk(body)
+                || handlers.iter().any(|h| core_expr_has_lazy_thunk(&h.body))
+                || ret
+                    .as_ref()
+                    .is_some_and(|(_, rb)| core_expr_has_lazy_thunk(rb))
+        }
+    }
+}
+
+fn type_expr_has_lazy(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Lazy(_) => true,
+        TypeExpr::App(a, b) => type_expr_has_lazy(&a.node) || type_expr_has_lazy(&b.node),
+        TypeExpr::Tuple(elems) => elems.iter().any(|e| type_expr_has_lazy(&e.node)),
+        TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+            type_expr_has_lazy(&param.node) || type_expr_has_lazy(&ret.node)
+        }
+        TypeExpr::EffectAnnotated { ty, .. }
+        | TypeExpr::Constrained { ty, .. }
+        | TypeExpr::Forall { ty, .. }
+        | TypeExpr::Refined { base: ty, .. } => type_expr_has_lazy(&ty.node),
+        TypeExpr::Record { fields, .. } => {
+            fields.iter().any(|(_, ty)| type_expr_has_lazy(&ty.node))
+        }
+        _ => false,
+    }
+}
+
+fn pattern_has_lazy(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Lazy(_) => true,
+        Pattern::Tuple(ps) | Pattern::List(ps) | Pattern::Or(ps) => {
+            ps.iter().any(|p| pattern_has_lazy(&p.node))
+        }
+        Pattern::Cons(a, b) => pattern_has_lazy(&a.node) || pattern_has_lazy(&b.node),
+        Pattern::Con { args, .. } => args.iter().any(|p| pattern_has_lazy(&p.node)),
+        Pattern::Record { fields, .. } | Pattern::AnonRecord { fields, .. } => {
+            fields.iter().any(|(_, p)| pattern_has_lazy(&p.node))
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_lazy(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lazy(_) => true,
+        Expr::Neg(e) | Expr::FieldAccess { target: e, .. } => expr_has_lazy(&e.node),
+        Expr::App(a, b) | Expr::BinOp { lhs: a, rhs: b, .. } => {
+            expr_has_lazy(&a.node) || expr_has_lazy(&b.node)
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            expr_has_lazy(&cond.node)
+                || expr_has_lazy(&then_br.node)
+                || expr_has_lazy(&else_br.node)
+        }
+        Expr::Tuple(xs) | Expr::List(xs) | Expr::Perform { args: xs, .. } => {
+            xs.iter().any(|e| expr_has_lazy(&e.node))
+        }
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            fields.iter().any(|(_, e)| expr_has_lazy(&e.node))
+        }
+        Expr::RecordUpdate { base, ops } => {
+            expr_has_lazy(&base.node) || ops.iter().any(|op| expr_has_lazy(&op.value.node))
+        }
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            expr_has_lazy(&scrutinee.node)
+                || branches
+                    .iter()
+                    .any(|b| pattern_has_lazy(&b.node.pat.node) || eq_body_has_lazy(&b.node.body))
+        }
+        Expr::Assume { cond, body } => expr_has_lazy(&cond.node) || expr_has_lazy(&body.node),
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            expr_has_lazy(&body.node)
+                || return_clauses.iter().any(|rc| {
+                    pattern_has_lazy(&rc.node.pat.node) || expr_has_lazy(&rc.node.body.node)
+                })
+                || op_clauses.iter().any(|oc| {
+                    oc.node.params.iter().any(|p| pattern_has_lazy(&p.node))
+                        || expr_has_lazy(&oc.node.body.node)
+                })
+        }
+        Expr::Lambda { params, body } => {
+            params.iter().any(|p| pattern_has_lazy(&p.node)) || expr_has_lazy(&body.node)
+        }
+        _ => false,
+    }
+}
+
+fn eq_body_has_lazy(body: &EqBody) -> bool {
+    match body {
+        EqBody::Simple(e) => expr_has_lazy(&e.node),
+        EqBody::Guarded(branches) => branches.iter().any(|gb| {
+            let cond_lazy = match &gb.node.cond.node {
+                GuardCond::Otherwise => false,
+                GuardCond::Expr(e) => expr_has_lazy(&e.node),
+            };
+            cond_lazy || expr_has_lazy(&gb.node.body.node)
+        }),
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            expr_has_lazy(&scrutinee.node)
+                || branches
+                    .iter()
+                    .any(|b| pattern_has_lazy(&b.node.pat.node) || eq_body_has_lazy(&b.node.body))
+        }
+    }
+}
+
+fn fun_eq_has_lazy(eq: &FunEq) -> bool {
+    eq.is_lazy
+        || eq.params.iter().any(|p| pattern_has_lazy(&p.node))
+        || eq_body_has_lazy(&eq.body)
+        || eq.where_clauses.iter().any(|block| {
+            block.node.iter().any(|item| match &item.node {
+                WhereItem::Sig { is_lazy, ty, .. } => *is_lazy || type_expr_has_lazy(&ty.node),
+                WhereItem::Eq(sub_eq) => fun_eq_has_lazy(sub_eq),
+            })
+        })
+}
+
+fn origin_has_lazy(origin: &FuncOrigin<'_>) -> bool {
+    origin.sig_is_lazy
+        || origin.sig_ty.is_some_and(type_expr_has_lazy)
+        || origin.eqs.iter().any(|eq| fun_eq_has_lazy(eq))
+}
+
+fn check_compile_constraints(
+    program: &CoreProgram,
+    roots: &BTreeSet<String>,
+    resolution: &ProjectResolution,
+    parsed_modules: &BTreeMap<ModuleId, Module>,
+    host_modules: &[HostModuleSpec],
+    entry_file: &str,
+    constraints: CompileConstraints,
+) -> Result<(), DiagnosticBag> {
+    let closure = compute_reachable_closure(program, roots);
+    let origins = build_func_origins(resolution, parsed_modules, host_modules);
+    let mut bag = DiagnosticBag::new();
+    let mut seen: BTreeSet<(DiagnosticCode, String)> = BTreeSet::new();
+
+    let push_diag = |bag: &mut DiagnosticBag,
+                     seen: &mut BTreeSet<(DiagnosticCode, String)>,
+                     code: DiagnosticCode,
+                     func_name: &str,
+                     span: Span,
+                     detail: String| {
+        if seen.insert((code, func_name.to_owned())) {
+            bag.push(Diagnostic::error(code, span, detail));
+        }
+    };
+
+    let reachable_nodes: Vec<String> = program
+        .funcs
+        .iter()
+        .filter(|f| closure.reachable_funcs.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    let cyclic_funcs = if constraints.forbid_recursion {
+        find_cyclic_nodes(&reachable_nodes, &closure.edges)
+    } else {
+        BTreeSet::new()
+    };
+
+    for func in &program.funcs {
+        if !closure.reachable_funcs.contains(&func.name) {
+            continue;
+        }
+        let origin = resolve_func_origin(&func.name, &origins);
+        let span = span_for_func(&func.name, &origins, &closure.parent_caller, entry_file);
+
+        if constraints.forbid_host_imports || constraints.forbid_effects {
+            let mut bound: BTreeSet<String> = func.params.iter().cloned().collect();
+            let mut host_hit = None;
+            let mut effect_hit = None;
+            core_expr_check_host_and_effects(
+                &func.body,
+                origin,
+                host_modules,
+                &mut bound,
+                &mut host_hit,
+                &mut effect_hit,
+            );
+            if constraints.forbid_host_imports
+                && let Some(reason) = host_hit
+            {
+                push_diag(
+                    &mut bag,
+                    &mut seen,
+                    CODE_FORBIDDEN_HOST_IMPORT,
+                    &func.name,
+                    span.clone(),
+                    format!("function `{}` {reason}", func.name),
+                );
+            }
+            if constraints.forbid_effects {
+                if effect_hit.is_none() && func.purity >= Purity::ReadOnlyEffect {
+                    effect_hit = Some(format!("has impure effect level {:?}", func.purity));
+                }
+                if let Some(reason) = effect_hit {
+                    push_diag(
+                        &mut bag,
+                        &mut seen,
+                        CODE_FORBIDDEN_EFFECT,
+                        &func.name,
+                        span.clone(),
+                        format!("function `{}` {reason}", func.name),
+                    );
+                }
+            }
+        }
+
+        if constraints.forbid_recursion
+            && (cyclic_funcs.contains(&func.name) || core_expr_has_cyclic_letrec(&func.body))
+        {
+            push_diag(
+                &mut bag,
+                &mut seen,
+                CODE_FORBIDDEN_RECURSION,
+                &func.name,
+                span.clone(),
+                format!(
+                    "function `{}` contains forbidden direct or mutual recursion",
+                    func.name
+                ),
+            );
+        }
+
+        if constraints.forbid_lazy
+            && (core_expr_has_lazy_thunk(&func.body) || origin.is_some_and(origin_has_lazy))
+        {
+            push_diag(
+                &mut bag,
+                &mut seen,
+                CODE_FORBIDDEN_LAZY,
+                &func.name,
+                span,
+                format!(
+                    "function `{}` uses forbidden `lazy` evaluation or thunk creation",
+                    func.name
+                ),
+            );
+        }
+    }
+
+    if bag.has_errors(false) {
+        return Err(bag);
+    }
+    Ok(())
 }
