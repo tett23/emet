@@ -65,7 +65,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 
 使える手段が無いときは、解析は `E01014` の診断を返し、パニックしない。
 このとき `parsed_stdlib_modules` も `E01014` を含む診断を返して何も保持せず、後からコールバックを登録すれば次の呼び出しで解析をやり直す。
-静的リンクの `musl` のビルドは外部 CLI で解析する。
+静的リンクの `musl` のビルドと Windows ターゲットのビルドは、libpeghs のインプロセス読み込みを行わず、ホストが登録したコールバックまたは外部 CLI で解析する。
 `wasm32-wasip1` では子プロセスを起動できず libpeghs も使えないので、ホストがコールバックを登録したときだけ解析できる。
 整形器と LSP の字句は、構文木のトークンから得る。
 構文木は `%trivia` の規則で空白、改行、およびコメントのトークンを持ち、トークンのテキストをつなぐとソースに戻る。
@@ -575,6 +575,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   Linux 向け静的 `x86_64-unknown-linux-musl`（`+crt-static`）成果物は `libc`、`libssl`、`libcrypto`、および `libresolv` への動的リンクを持たない。
   macOS では Apple のカーネル ABI 安定性ポリシーに従って `libSystem.B.dylib` の公式 ABI 境界と書き込み側のみ `O_NONBLOCK` としたブロッキング待機 `SigNote`（`sigNoteSleep`）を用い、システムルート信頼検証では `Security.framework`（`SecTrustCreateWithCertificates` および `SecTrustEvaluateWithError`）の判定と自前の `alreadyInChain` および `SAN` および `distrustedSPKIHashes` 検証の双方を課す（[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）。
   WebAssembly ターゲットの `wasm32-wasip1`（`target_os = "wasi"`）では外部クレートを追加せず、`wasi_snapshot_preview1` の `random_get` 直接宣言、`OnceLock<Instant>` 基準の `monotonic_nanos`、`SystemTime` の `wall_time_secs`、`std::thread::sleep` による `sleep_ms`、非対応 POSIX 機能（`SigNote`、`pid`、`RawTermiosGuard`）への `ENOSYS`（`52`）返却、`hostname` の `None` 返却、および空の `CertPool::load_system_roots` を実装する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
+  Windows ターゲット（`x86_64-pc-windows-gnu` および `x86_64-pc-windows-msvc`）では、`std::fs`、`std::env`、`std::process::id` に加え、`OnceLock<Instant>` 基準の `monotonic_nanos`、`SystemTime` の `wall_time_secs`、`std::thread::sleep` による `sleep_ms`、`BCryptGenRandom`（`bcrypt`）による `random_bytes`、環境変数 `COMPUTERNAME` による `hostname`、非対応 POSIX 機能（`SigNote`、`RawTermiosGuard`）への `ENOSYS`（`52`）返却、および空の `CertPool::load_system_roots` を実装する（[ADR 0097](adr/0097-support-windows-native-staticlib-and-ci.md)）。
   サンドボックスが指定された `RuntimeHostHandler` は、正規化済みの `canonical_sandbox_root` を保持し、未存在リーフを含む各要素のシンボリックリンク解決結果がその配下に収まることを強制する（[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）。
   また `RuntimeHostHandler` は、`Console.readLine`（注入可能リーダ対応、末尾改行除去、および EOF 時空文字列返却）と `Exit.exitWith`（`std::process::exit` を呼ばずに `exit_code: Option<i64>` として評価器およびランナー境界へ伝播する構造化終了シグナル）を含む組み込みホストエフェクト一式を実行する（[ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md)）。
 - **pure Rust ネットワーク、暗号、TLS、および X.509**：`/etc/hosts` と `/etc/resolv.conf` を直接読む DNS リゾルバ（UDP EDNS0 `1232` バイトと `Truncated` 時 TCP フォールバック）、pure Rust 暗号プリミティブ（`openssl` や FFI 非依存）、TLS 1.2 および TLS 1.3、ならびに SAN 検証（CN 無視）と循環および検証回数上限（`maxChainSignatureChecks = 100`）を備えた X.509 パス検証を Go の実装と適合テスト群を手本に実装する。
@@ -638,6 +639,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   `$data` の CBOR 表現には定義元の正準モジュール識別子（`Decl::Data` 由来なら `"package"`、`"package::<seg>"`、`"golem::types"` 等の文字列、Rust 評価器またはコンパイラ内部プリミティブ由来の組込値なら `null`）を示す `"module"` キーが常に含まれ、C ABI の往復で復元される（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   `emet_ide_query_cbor` は既存の 11 種の問い合わせに加えて `"annotations"`、`"exports"`（登録済み `host_modules` を反映した型解決および未解決時 `Decl::TypeSig` 構文フォールバックと `"diagnostics"` 返却）、`"imports"`（`target_kind`、`module_path`、`relative_path`、`raw_target`、`items`、`empty`、`visibility`、および `line` 返却）、`"explain"`（`"code"` で `DiagnosticRegistry::builtin()` を小文字正規化検索）、および `"inlay_hints"`（`"code_actions"` と同じ `line`、`character`、`end_line`、`end_character` の範囲で、言語サーバーと同じヒントを `{ line, character, label, tooltip? }` の配列として返す、[Emet ADR 0080](adr/0080-inlay-type-hints-for-local-binders.md)）を受け付け、`"document_symbols"` の各要素にも `"annotations"` 配列を出力し、`emet_explain_cbor` も同等の診断説明 CBOR を直接返す（[ADR 0033](adr/0033-declaration-annotations-and-structured-ide-queries.md)、[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   また `cargo build --target wasm32-wasip1 --lib --locked`（および `--release`）により、外部 WASI クレートおよび `wasi-libc` への依存なしで `wasm32-wasip1` 向け静的ライブラリ `libemet.a` を生成する（[ADR 0037](adr/0037-wasm32-wasip1-staticlib-support.md)）。
+  同様に `x86_64-pc-windows-gnu` および `x86_64-pc-windows-msvc` ターゲット向けに `staticlib`（`libemet.a` または `emet.lib`）を生成し、`include/emet.h` の C ABI 関数群を公開する（[ADR 0097](adr/0097-support-windows-native-staticlib-and-ci.md)）。
 
 ## 非信頼入力ファジング基盤
 
@@ -671,7 +673,8 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
   第 2 引数に `syntax-error` を渡すと、102 行目に構文エラーを一つ入れた `tests/fixtures/lsp_bench_202_syntax_error.txt` を計測する（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md) A2）。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl` を `classify` の後で並列実行する。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl`、`rust-windows` を `classify` の後で並列実行する。
+  `rust-windows` は `windows-latest` 上で `x86_64-pc-windows-msvc` と `x86_64-pc-windows-gnu` の `clippy`、`staticlib`（`emet.lib` と `libemet.a`）生成、および Windows 向け検証を実行する（[ADR 0097](adr/0097-support-windows-native-staticlib-and-ci.md)）。
   結合テストのターゲットは Cargo メタデータから取得する。
   `adr0030` の LSP 回帰テストと `adr0037_native` のホスト OS 回帰テストは通常の結合テストに含める。
   `rust-wasi-core` は `rustc --test` で `adr0037` の検査バイナリを作り、WASI のビルドと静的ライブラリの検査を行う（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)）。
@@ -803,3 +806,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する](adr/0093-diagnostic-code-prefix-allocation.md)（`accepted`）
 - [ADR 0095: エントリ閉包指定と純粋 Wasm コンパイル制約検査を C FFI に追加する](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)（`accepted`）
 - [ADR 0096: peg-hs を HEAD（5d4e8fc）へ更新し highlight 生成機能に追従する](adr/0096-sync-peg-hs-head-and-highlight-generation.md)（`accepted`）
+- [ADR 0097: Windows ネイティブターゲット向け静的ライブラリ対応と CI 検証](adr/0097-support-windows-native-staticlib-and-ci.md)（`accepted`）

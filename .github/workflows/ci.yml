@@ -231,3 +231,39 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.musl-cache.outputs.cache-primary-key }}
+
+  rust-windows:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install Windows GNU and MSVC targets
+        run: rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc
+      - name: Lint Windows targets
+        run: |
+          cargo clippy --target x86_64-pc-windows-msvc --lib --locked -- -D warnings
+          cargo clippy --target x86_64-pc-windows-gnu --lib --locked -- -D warnings
+      - name: Build Windows staticlib artifacts (Emet ADR 0097)
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo build --target x86_64-pc-windows-msvc --lib --locked
+          cargo rustc --target x86_64-pc-windows-gnu --lib --locked --crate-type staticlib
+          test -f target/x86_64-pc-windows-msvc/debug/emet.lib
+          test -f target/x86_64-pc-windows-gnu/debug/libemet.a
+      - name: Run Windows unit and ADR 0097 checks
+        run: |
+          cargo test --locked --lib runtime::
+          cargo test --locked --test adr0097 adr0097_i1_windows_targets_build_staticlib_and_export_c_abi
