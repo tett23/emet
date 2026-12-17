@@ -3,6 +3,17 @@ pub data Fin (n :: Int) where {
   FS :: Fin n -> Fin (n + 1)
 }
 
+pub data SNat (n :: Int) where {
+  SZ :: SNat 0
+  SS :: SNat n -> SNat (n + 1)
+}
+
 pub toInt :: Fin n -> Int
 
 pub fromInt :: Int -> Int -> Maybe (Fin n)
+
+pub weaken :: Fin n -> Fin (n + 1)
+
+pub absurd0 :: Fin 0 -> a
+
+pub fromIntBounded :: SNat n -> Int -> Maybe (Fin n)

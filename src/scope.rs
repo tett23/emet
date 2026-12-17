@@ -367,7 +367,8 @@ impl ExportedModuleSymbols {
             "Ord" => {
                 out.classes.insert("Ord".to_owned());
                 out.types.insert("Ordering".to_owned());
-                for c in ["LT", "EQ", "GT"] {
+                out.types.insert("Down".to_owned());
+                for c in ["LT", "EQ", "GT", "Down"] {
                     out.constructors.insert(c.to_owned());
                 }
             }
@@ -417,8 +418,11 @@ impl ExportedModuleSymbols {
             }
             "Fin" => {
                 out.types.insert("Fin".to_owned());
+                out.types.insert("SNat".to_owned());
                 out.constructors.insert("FZ".to_owned());
                 out.constructors.insert("FS".to_owned());
+                out.constructors.insert("SZ".to_owned());
+                out.constructors.insert("SS".to_owned());
             }
             "Proxy" => {
                 out.types.insert("Proxy".to_owned());
@@ -441,6 +445,22 @@ impl ExportedModuleSymbols {
                 out.types.insert("Either".to_owned());
                 out.constructors.insert("Left".to_owned());
                 out.constructors.insert("Right".to_owned());
+            }
+            "Bool" => {
+                out.types.insert("Bool".to_owned());
+                out.constructors.insert("True".to_owned());
+                out.constructors.insert("False".to_owned());
+            }
+            "Void" => {
+                out.types.insert("Void".to_owned());
+            }
+            "Effect" => {
+                for eff in ["Reader", "State", "Writer", "Except"] {
+                    out.effects.insert(eff.to_owned());
+                }
+                for op in ["ask", "get", "put", "tell", "throwError"] {
+                    out.effect_ops.insert(op.to_owned());
+                }
             }
             "Int" => {
                 for t in ["Int", "Int8", "Int16", "Int32", "Int64"] {

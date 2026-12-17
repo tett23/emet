@@ -12,3 +12,31 @@ head (NonEmpty x _) = x
 
 pub tail :: NonEmpty a -> List a
 tail (NonEmpty _ xs) = xs
+
+pub last :: NonEmpty a -> a
+
+pub init :: NonEmpty a -> List a
+
+pub length :: NonEmpty a -> Int
+
+pub reverse :: NonEmpty a -> NonEmpty a
+
+pub map :: (a -> <|e> b) -> NonEmpty a -> <|e> NonEmpty b
+
+pub foldl1 :: (a -> a -> <|e> a) -> NonEmpty a -> <|e> a
+
+pub foldr1 :: (a -> a -> <|e> a) -> NonEmpty a -> <|e> a
+
+pub minimum :: Ord a => NonEmpty a -> a
+
+pub maximum :: Ord a => NonEmpty a -> a
+
+pub cons :: a -> NonEmpty a -> NonEmpty a
+
+pub uncons :: NonEmpty a -> (a, Maybe (NonEmpty a))
+
+pub append :: NonEmpty a -> NonEmpty a -> NonEmpty a
+
+pub sort1 :: Ord a => NonEmpty a -> NonEmpty a
+
+pub group1 :: Eq a => NonEmpty a -> NonEmpty (NonEmpty a)

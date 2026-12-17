@@ -1708,6 +1708,7 @@ struct TypeEnv {
     imported_typeclassopedia_data: BTreeSet<&'static str>,
     newtypes: BTreeMap<String, (Vec<String>, Ty)>,
     derived_via: BTreeMap<(String, String), Ty>,
+    empty_adts: BTreeSet<String>,
 }
 
 impl TypeEnv {
@@ -1734,6 +1735,7 @@ impl TypeEnv {
             imported_typeclassopedia_data: BTreeSet::new(),
             newtypes: BTreeMap::new(),
             derived_via: BTreeMap::new(),
+            empty_adts: BTreeSet::new(),
         }
     }
 
@@ -2132,7 +2134,7 @@ impl TypeEnv {
         let star3 = Kind::Arrow(Box::new(Kind::Star), Box::new(star2.clone()));
         let mut q_a = BTreeSet::new();
         q_a.insert("a".to_owned());
-        match module_name {
+        match crate::stdlib::normalize_module_name(module_name) {
             "IntMap" => {
                 self.types.insert(
                     "IntMap".to_owned(),
@@ -2435,6 +2437,58 @@ impl TypeEnv {
                         ret_type: fin_n1,
                     },
                 );
+                let k_int2 = Kind::Value("Int".to_owned());
+                self.types.insert(
+                    "SNat".to_owned(),
+                    DataInfo {
+                        kind: KindScheme::mono(Kind::Arrow(
+                            Box::new(k_int2.clone()),
+                            Box::new(Kind::Star),
+                        )),
+                        params: vec![("n".to_owned(), k_int2)],
+                        nonneg_indices: BTreeSet::from([0]),
+                    },
+                );
+                let snat_n = Ty::App(
+                    Box::new(Ty::Con("SNat".to_owned())),
+                    Box::new(Ty::Var("n".to_owned())),
+                );
+                let snat_0 = Ty::App(
+                    Box::new(Ty::Con("SNat".to_owned())),
+                    Box::new(Ty::IntLit(0)),
+                );
+                let snat_n1 = Ty::App(
+                    Box::new(Ty::Con("SNat".to_owned())),
+                    Box::new(Ty::Arith(
+                        TypeArithOp::Add,
+                        Box::new(Ty::Var("n".to_owned())),
+                        Box::new(Ty::IntLit(1)),
+                    )),
+                );
+                self.ctors.insert(
+                    "SZ".to_owned(),
+                    CtorDef {
+                        type_name: "SNat".to_owned(),
+                        type_module: None,
+                        quantified_vars: BTreeSet::new(),
+                        field_names: None,
+                        field_types: Vec::new(),
+                        ret_type: snat_0,
+                    },
+                );
+                let mut snat_q = BTreeSet::new();
+                snat_q.insert("n".to_owned());
+                self.ctors.insert(
+                    "SS".to_owned(),
+                    CtorDef {
+                        type_name: "SNat".to_owned(),
+                        type_module: None,
+                        quantified_vars: snat_q,
+                        field_names: None,
+                        field_types: vec![snat_n],
+                        ret_type: snat_n1,
+                    },
+                );
             }
             "Vec" => {
                 self.register_adr0085_std_module("Fin");
@@ -2508,9 +2562,155 @@ impl TypeEnv {
     }
 
     fn load_std_module_imports(&mut self, module_name: &str) {
-        self.import_typeclassopedia_data(module_name);
-        self.register_adr0085_std_module(module_name);
-        if module_name == "Tree" {
+        let norm = crate::stdlib::normalize_module_name(module_name);
+        self.import_typeclassopedia_data(norm);
+        self.register_adr0085_std_module(norm);
+        if norm == "Ord" && !self.has_type("Down") {
+            let mut q_a = BTreeSet::new();
+            q_a.insert("a".to_owned());
+            let star1 = Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star));
+            self.types.insert(
+                "Down".to_owned(),
+                DataInfo {
+                    kind: KindScheme::mono(star1),
+                    params: vec![("a".to_owned(), Kind::Star)],
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+            let down_a = Ty::App(
+                Box::new(Ty::Con("Down".to_owned())),
+                Box::new(Ty::Var("a".to_owned())),
+            );
+            self.ctors.insert(
+                "Down".to_owned(),
+                CtorDef {
+                    type_name: "Down".to_owned(),
+                    type_module: None,
+                    quantified_vars: q_a,
+                    field_names: None,
+                    field_types: vec![Ty::Var("a".to_owned())],
+                    ret_type: down_a.clone(),
+                },
+            );
+            self.newtypes.insert(
+                "Down".to_owned(),
+                (vec!["a".to_owned()], Ty::Var("a".to_owned())),
+            );
+            for cls in ["Eq", "Ord", "Show"] {
+                self.instances
+                    .entry(cls.to_owned())
+                    .or_default()
+                    .push(InstanceInfo {
+                        constraints: vec![ClassConstraint {
+                            class_name: cls.to_owned(),
+                            args: vec![Ty::Var("a".to_owned())],
+                        }],
+                        class_name: cls.to_owned(),
+                        args: vec![down_a.clone()],
+                        span: ByteRange::new(0, 0),
+                    });
+            }
+            self.instances
+                .entry("Functor".to_owned())
+                .or_default()
+                .push(InstanceInfo {
+                    constraints: Vec::new(),
+                    class_name: "Functor".to_owned(),
+                    args: vec![Ty::Con("Down".to_owned())],
+                    span: ByteRange::new(0, 0),
+                });
+        } else if norm == "Void" && !self.has_type("Void") {
+            self.types.insert(
+                "Void".to_owned(),
+                DataInfo {
+                    kind: KindScheme::mono(Kind::Star),
+                    params: Vec::new(),
+                    nonneg_indices: BTreeSet::new(),
+                },
+            );
+            self.empty_adts.insert("Void".to_owned());
+        } else if norm == "Effect" {
+            self.effects
+                .entry("Reader".to_owned())
+                .or_insert_with(|| EffectInfo {
+                    name: "Reader".to_owned(),
+                    params: vec![("r".to_owned(), Kind::Star)],
+                    is_host: false,
+                    ops: BTreeMap::from([(
+                        "ask".to_owned(),
+                        EffectOpInfo {
+                            effect_name: "Reader".to_owned(),
+                            effect_params: vec!["r".to_owned()],
+                            arg_tys: vec![Ty::Unit],
+                            ret_ty: Ty::Var("r".to_owned()),
+                            extra_vars: BTreeSet::new(),
+                        },
+                    )]),
+                });
+            self.effects
+                .entry("State".to_owned())
+                .or_insert_with(|| EffectInfo {
+                    name: "State".to_owned(),
+                    params: vec![("s".to_owned(), Kind::Star)],
+                    is_host: false,
+                    ops: BTreeMap::from([
+                        (
+                            "get".to_owned(),
+                            EffectOpInfo {
+                                effect_name: "State".to_owned(),
+                                effect_params: vec!["s".to_owned()],
+                                arg_tys: vec![Ty::Unit],
+                                ret_ty: Ty::Var("s".to_owned()),
+                                extra_vars: BTreeSet::new(),
+                            },
+                        ),
+                        (
+                            "put".to_owned(),
+                            EffectOpInfo {
+                                effect_name: "State".to_owned(),
+                                effect_params: vec!["s".to_owned()],
+                                arg_tys: vec![Ty::Var("s".to_owned())],
+                                ret_ty: Ty::Unit,
+                                extra_vars: BTreeSet::new(),
+                            },
+                        ),
+                    ]),
+                });
+            self.effects
+                .entry("Writer".to_owned())
+                .or_insert_with(|| EffectInfo {
+                    name: "Writer".to_owned(),
+                    params: vec![("w".to_owned(), Kind::Star)],
+                    is_host: false,
+                    ops: BTreeMap::from([(
+                        "tell".to_owned(),
+                        EffectOpInfo {
+                            effect_name: "Writer".to_owned(),
+                            effect_params: vec!["w".to_owned()],
+                            arg_tys: vec![Ty::Var("w".to_owned())],
+                            ret_ty: Ty::Unit,
+                            extra_vars: BTreeSet::new(),
+                        },
+                    )]),
+                });
+            self.effects
+                .entry("Except".to_owned())
+                .or_insert_with(|| EffectInfo {
+                    name: "Except".to_owned(),
+                    params: vec![("err".to_owned(), Kind::Star)],
+                    is_host: false,
+                    ops: BTreeMap::from([(
+                        "throwError".to_owned(),
+                        EffectOpInfo {
+                            effect_name: "Except".to_owned(),
+                            effect_params: vec!["err".to_owned()],
+                            arg_tys: vec![Ty::Var("err".to_owned())],
+                            ret_ty: Ty::Var("a".to_owned()),
+                            extra_vars: BTreeSet::from(["a".to_owned()]),
+                        },
+                    )]),
+                });
+        } else if norm == "Tree" {
             self.type_synonyms.insert(
                 "Forest".to_owned(),
                 SynonymInfo {
@@ -2522,7 +2722,7 @@ impl TypeEnv {
                     kind: Kind::Arrow(Box::new(Kind::Star), Box::new(Kind::Star)),
                 },
             );
-        } else if module_name == "Graph" {
+        } else if norm == "Graph" {
             self.type_synonyms.insert(
                 "Vertex".to_owned(),
                 SynonymInfo {
@@ -3694,6 +3894,9 @@ impl TypeEnv {
             }
             if let Some(alias) = self.type_synonyms.get(tname) {
                 target.type_synonyms.insert(tname.clone(), alias.clone());
+            }
+            if self.empty_adts.contains(tname) {
+                target.empty_adts.insert(tname.clone());
             }
         }
         for (cname, cdef) in &self.ctors {
@@ -9165,13 +9368,14 @@ impl<'a> TypeEngine<'a> {
                 );
                 let mut fun_span = head.span;
                 let mut pending = Vec::new();
+                let mut deferred_effs = Vec::new();
                 for (arg, app_span) in &apps {
                     fty = self.apply_arg(
                         &fty,
                         fun_span,
                         arg,
                         *app_span,
-                        Some(&mut pending),
+                        Some((&mut pending, &mut deferred_effs)),
                         scope,
                         assumptions,
                         local_eqs,
@@ -9191,6 +9395,14 @@ impl<'a> TypeEngine<'a> {
                         refs,
                         ambient,
                     );
+                }
+                for (eff_span, eff) in deferred_effs {
+                    self.record_effect_site(eff_span, &eff);
+                    if let Err(err) =
+                        self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
+                    {
+                        self.emit_type_err(eff_span, err);
+                    }
                 }
                 self.resolve(&fty)
             }
@@ -9450,14 +9662,17 @@ impl<'a> TypeEngine<'a> {
     /// The type of applying a function of type `fty` (the expression at `fun_span`) to `arg_e`,
     /// where `span` is the range of the application. With `deferred`, a lambda argument
     /// is not checked here but added to `deferred` with its parameter type (Emet ADR 0079).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn apply_arg<'e>(
         &mut self,
         fty: &Ty,
         fun_span: ByteRange,
         arg_e: &'e Spanned<Expr>,
         span: ByteRange,
-        deferred: Option<&mut Vec<(&'e Spanned<Expr>, Ty)>>,
+        mut deferred: Option<(
+            &mut Vec<(&'e Spanned<Expr>, Ty)>,
+            &mut Vec<(ByteRange, EffRow)>,
+        )>,
         scope: &ScopeEnv<'_>,
         assumptions: &[Pred],
         local_eqs: &BTreeMap<usize, Ty>,
@@ -9473,8 +9688,8 @@ impl<'a> TypeEngine<'a> {
                 effect,
                 ret,
             } => {
-                if let Some(pending) =
-                    deferred.filter(|_| matches!(arg_e.node, Expr::Lambda { .. }))
+                if let Some((ref mut pending, _)) = deferred
+                    && matches!(arg_e.node, Expr::Lambda { .. })
                 {
                     pending.push((arg_e, (**param).clone()));
                 } else {
@@ -9499,12 +9714,15 @@ impl<'a> TypeEngine<'a> {
                     }
                     None => (effect.clone(), (**ret).clone()),
                 };
-                let effect = &effect;
-                self.record_effect_site(span, effect);
-                if let Err(err) =
-                    self.unify_effect_site(scope, effect, ambient, assumptions, local_eqs)
-                {
-                    self.emit_type_err(span, err);
+                if let Some((_, ref mut deferred_effs)) = deferred {
+                    deferred_effs.push((span, effect));
+                } else {
+                    self.record_effect_site(span, &effect);
+                    if let Err(err) =
+                        self.unify_effect_site(scope, &effect, ambient, assumptions, local_eqs)
+                    {
+                        self.emit_type_err(span, err);
+                    }
                 }
                 let mut final_ret = ret;
                 if let Some(pname) = param_name
@@ -9540,11 +9758,15 @@ impl<'a> TypeEngine<'a> {
                 if let Err(err) = self.unify_sub(&f_resolved, &fun_ty, assumptions, local_eqs) {
                     self.emit_type_err(fun_span, err);
                 }
-                self.record_effect_site(span, &eff_meta);
-                if let Err(err) =
-                    self.unify_effect_site(scope, &eff_meta, ambient, assumptions, local_eqs)
-                {
-                    self.emit_type_err(span, err);
+                if let Some((_, ref mut deferred_effs)) = deferred {
+                    deferred_effs.push((span, eff_meta));
+                } else {
+                    self.record_effect_site(span, &eff_meta);
+                    if let Err(err) =
+                        self.unify_effect_site(scope, &eff_meta, ambient, assumptions, local_eqs)
+                    {
+                        self.emit_type_err(span, err);
+                    }
                 }
                 self.resolve(&rty)
             }
@@ -12942,6 +13164,10 @@ fn check_module_with_env_repl_allowed_and_profile(
                 dinfo.nonneg_indices = nonneg;
             }
 
+            if ctors.is_empty() {
+                env.empty_adts.insert(name.clone());
+            }
+
             if *is_newtype {
                 if ctor_defs_for_type.len() == 1 && ctor_defs_for_type[0].field_types.len() == 1 {
                     let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
@@ -14485,7 +14711,7 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
             });
     }
 
-    grouped
+    let mut specs: Vec<ExternalDataSpec> = grouped
         .into_iter()
         .map(|(type_name, ctors)| {
             let dinfo = env.get_type(&type_name);
@@ -14500,7 +14726,28 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
                 is_gadt,
             }
         })
-        .collect()
+        .collect();
+
+    for type_name in &env.empty_adts {
+        if local_data.contains(type_name)
+            || builtin_registered.contains(&type_name.as_str())
+            || specs.iter().any(|s| &s.type_name == type_name)
+        {
+            continue;
+        }
+        let dinfo = env.get_type(type_name);
+        let type_param_count = dinfo.map_or(0, |d| d.params.len());
+        let nonneg_indices = dinfo.map(|d| d.nonneg_indices.clone()).unwrap_or_default();
+        specs.push(ExternalDataSpec {
+            type_name: type_name.clone(),
+            type_param_count,
+            ctors: Vec::new(),
+            nonneg_indices,
+            is_gadt: false,
+        });
+    }
+
+    specs
 }
 
 fn build_arrow_kind(params: &[(String, Kind)]) -> Kind {

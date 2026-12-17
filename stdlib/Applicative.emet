@@ -8,3 +8,7 @@ pub class Functor f => Applicative f where {
 
 pub pureMaybe :: a -> Maybe a
 pureMaybe x = Just x
+
+pub when :: Applicative f => Bool -> f Unit -> f Unit
+
+pub unless :: Applicative f => Bool -> f Unit -> f Unit

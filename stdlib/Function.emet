@@ -19,3 +19,14 @@ apply f x = f x
 pub until :: (a -> <|e> Bool) -> (a -> <|e> a) -> a -> <|e> a
 
 pub asTypeOf :: a -> a -> a
+
+pub pipe :: a -> (a -> <|e> b) -> <|e> b
+pipe x f = f x
+
+pub fix :: ((a -> b) -> a -> b) -> a -> b
+
+pub bracket :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> a) -> <|e> a
+
+pub bracketEither :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> Either err a) -> <|e> Either err a
+
+pub bracketExcept :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <Except err | e> a) -> <Except err | e> a

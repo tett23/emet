@@ -1,0 +1,47 @@
+import std::Monoid
+import std::Either
+
+pub effect Reader r {
+  ask :: Unit -> r
+}
+
+pub runReader :: r -> (Unit -> <Reader r | e> a) -> <|e> a
+
+pub asks :: (r -> <|e> a) -> <Reader r | e> a
+
+pub local :: (r -> r) -> (Unit -> <Reader r | e> a) -> <Reader r | e> a
+
+pub effect State s {
+  get :: Unit -> s
+  put :: s -> Unit
+}
+
+pub runState :: s -> (Unit -> <State s | e> a) -> <|e> (a, s)
+
+pub evalState :: s -> (Unit -> <State s | e> a) -> <|e> a
+
+pub execState :: s -> (Unit -> <State s | e> a) -> <|e> s
+
+pub gets :: (s -> <|e> a) -> <State s | e> a
+
+pub modify :: (s -> s) -> <State s> Unit
+
+pub effect Writer w {
+  tell :: w -> Unit
+}
+
+pub runWriter :: Monoid w => (Unit -> <Writer w | e> a) -> <|e> (a, w)
+
+pub execWriter :: Monoid w => (Unit -> <Writer w | e> a) -> <|e> w
+
+pub listen :: Monoid w => (Unit -> <Writer w | e> a) -> <Writer w | e> (a, w)
+
+pub effect Except err {
+  throwError :: err -> a
+}
+
+pub runExcept :: (Unit -> <Except err | e> a) -> <|e> Either err a
+
+pub catchError :: (Unit -> <Except err | e> a) -> (err -> <|e> a) -> <|e> a
+
+pub rethrowEither :: Either err a -> <Except err> a

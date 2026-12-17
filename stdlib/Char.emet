@@ -17,3 +17,15 @@ pub isLower :: Char -> Bool
 pub toUpper :: Char -> Char
 
 pub toLower :: Char -> Char
+
+pub isHexDigit :: Char -> Bool
+
+pub isOctDigit :: Char -> Bool
+
+pub isControl :: Char -> Bool
+
+pub isPrint :: Char -> Bool
+
+pub digitToInt :: Char -> Maybe Int
+
+pub intToDigit :: Int -> Maybe Char
