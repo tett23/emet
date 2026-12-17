@@ -26,8 +26,9 @@ pub use exhaustive::{
 pub use golden::{DeleteOutput, GoldenOptions, check_golden_bytes};
 pub use prop::{Gen, PropOutcome, Range, Rose, check_prop};
 pub use runner::{
-    AiReporter, HumanReporter, Ingredient, JsonReporter, TestCaseResult, TestConfig,
-    TestOutcomeKind, TestOutputFormat, TestReport, TestReporter, run_test_tree,
+    AiReporter, CHUNK_MAX_TESTS, CHUNK_TARGET_US, HumanReporter, Ingredient, JsonReporter,
+    MICRO_TEST_THRESHOLD_US, TestCaseResult, TestChunk, TestConfig, TestOutcomeKind,
+    TestOutputFormat, TestReport, TestReporter, plan_initial_chunks, run_test_tree,
 };
 pub use sandbox::{DeterministicSandbox, TestRng, derive_test_seed, splitmix64};
 pub use state_machine::{

@@ -848,6 +848,41 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         explanation: "Use `--emit auto`, `exe`, `obj`, `staticlib`, `sharedlib`, or `mcore-ir` for native targets, and avoid `staticlib`/`sharedlib` on `wasm32-wasip2`.",
         example: "emet build Main.emet --target aarch64-apple-darwin --emit exe -o main",
     },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09010"),
+        title: "Invalid or missing entry_exports target",
+        cause: "Compile option `entry_exports` is empty or names a symbol that is not a public function in the entry module",
+        explanation: "When `entry_exports` is specified, it must contain at least one public function defined in the entry module so that a non-empty reachable closure can be extracted.",
+        example: "entry_exports: [\"greet\"]",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09011"),
+        title: "Host import forbidden in constrained compilation",
+        cause: "Reachable closure calls a host module function or performs a host effect while `forbid_host_imports` is enabled",
+        explanation: "Pure zero-import compilation forbids calls to host-registered functions and built-in or custom host effects (`File`, `Net`, `Console`, etc.) within the reachable closure.",
+        example: "Remove host calls or host effect performs from functions reachable from `entry_exports`.",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09012"),
+        title: "Effect operation forbidden in constrained compilation",
+        cause: "Reachable closure performs or handles an effect, or invokes an effectful operation while `forbid_effects` is enabled",
+        explanation: "When `forbid_effects` is enabled, functions reachable from `entry_exports` must be pure and cannot contain `perform`, `handle`, `resume`, or impure mutable/host effect calls.",
+        example: "Keep all functions in the reachable closure pure without algebraic or host effects.",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09013"),
+        title: "Recursion forbidden in constrained compilation",
+        cause: "Reachable closure contains direct recursion, mutual recursion, or cyclic bindings while `forbid_recursion` is enabled",
+        explanation: "When `forbid_recursion` is enabled, functions reachable from `entry_exports` cannot call themselves directly or mutually, nor form cyclic `where` bindings.",
+        example: "Replace recursive definitions in the reachable closure with non-recursive helpers.",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E09014"),
+        title: "Lazy evaluation forbidden in constrained compilation",
+        cause: "Reachable closure uses `lazy` expressions, lazy patterns/types, or thunk forcing while `forbid_lazy` is enabled",
+        explanation: "When `forbid_lazy` is enabled, functions reachable from `entry_exports` cannot allocate or force lazy thunks via `lazy` expressions, lazy bindings, or lazy parameters.",
+        example: "Evaluate expressions eagerly without `lazy` annotations or `lazy` thunks.",
+    },
 ];
 
 #[cfg(test)]
