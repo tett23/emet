@@ -21,6 +21,32 @@ use crate::timings::{TIMINGS_DEFAULT_PATH, TestOutcome, TimingsStore, current_ep
 
 const CODE_CYCLIC_DEP: DiagnosticCode = DiagnosticCode::from_static("E08002");
 
+/// Estimated duration threshold (in microseconds) below which `PureDeterministic`
+/// dependency-free tests are eligible for greedy micro-test chunking (ADR 0094).
+pub const MICRO_TEST_THRESHOLD_US: u64 = 1_000;
+
+/// Maximum combined estimated duration (in microseconds) of a single [`TestChunk`] (ADR 0094).
+pub const CHUNK_TARGET_US: u64 = 5_000;
+
+/// Maximum number of tests combined into a single [`TestChunk`] (ADR 0094).
+pub const CHUNK_MAX_TESTS: usize = 32;
+
+/// Execution unit scheduled onto a worker queue and stolen atomically (ADR 0094).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestChunk {
+    pub indices: Vec<usize>,
+    pub estimated_us: u64,
+}
+
+impl TestChunk {
+    fn single(idx: usize, estimated_us: u64) -> Self {
+        Self {
+            indices: vec![idx],
+            estimated_us,
+        }
+    }
+}
+
 /// Output format for `emet test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TestOutputFormat {
@@ -386,6 +412,64 @@ pub fn run_test_tree(tree: &TestTree, config: &TestConfig) -> Result<TestReport,
     run_test_tree_with_metadata(tree, config, None).map(|(report, _)| report)
 }
 
+struct PreparedExecution {
+    timings: TimingsStore,
+    suite: FlattenedSuite,
+    dag: DagInfo,
+    estimates: Vec<u64>,
+}
+
+fn prepare_execution(
+    tree: &TestTree,
+    config: &TestConfig,
+) -> Result<PreparedExecution, DiagnosticBag> {
+    let timings = if config.no_history {
+        TimingsStore::new()
+    } else {
+        TimingsStore::load(&config.timings_file).map_err(|d| DiagnosticBag::new().with(*d))?
+    };
+
+    let mut all_patterns = config.patterns.clone();
+    if let Some(p) = &config.pattern {
+        all_patterns.push(p.clone());
+    }
+    let suite = flatten_test_tree_with_options(tree, &all_patterns, &config.options);
+    let dag = build_dag(&suite.tests)?;
+    let estimates: Vec<u64> = suite
+        .tests
+        .iter()
+        .map(|t| timings.estimate_duration_us(&t.test_id))
+        .collect();
+
+    Ok(PreparedExecution {
+        timings,
+        suite,
+        dag,
+        estimates,
+    })
+}
+
+/// Plans initial LPT-sorted [`TestChunk`]s for `tree` without executing tests (ADR 0094).
+pub fn plan_initial_chunks(
+    tree: &TestTree,
+    config: &TestConfig,
+) -> Result<(Vec<String>, Vec<TestChunk>), DiagnosticBag> {
+    let prepared = prepare_execution(tree, config)?;
+    let test_ids = prepared
+        .suite
+        .tests
+        .iter()
+        .map(|t| t.test_id.clone())
+        .collect();
+    let chunks = build_initial_chunks(
+        &prepared.suite,
+        &prepared.dag,
+        &prepared.estimates,
+        config.timeout_ms,
+    );
+    Ok((test_ids, chunks))
+}
+
 pub(crate) fn run_test_tree_with_metadata(
     tree: &TestTree,
     config: &TestConfig,
@@ -399,27 +483,19 @@ pub(crate) fn run_test_tree_with_metadata(
         )));
     }
 
-    let timings = if config.no_history {
-        TimingsStore::new()
-    } else {
-        TimingsStore::load(&config.timings_file).map_err(|d| DiagnosticBag::new().with(*d))?
-    };
-
-    let mut all_patterns = config.patterns.clone();
-    if let Some(p) = &config.pattern {
-        all_patterns.push(p.clone());
-    }
-    let suite = flatten_test_tree_with_options(tree, &all_patterns, &config.options);
+    let prepared = prepare_execution(tree, config)?;
     if config.list_only {
-        let results = suite
+        let results = prepared
+            .suite
             .tests
             .iter()
-            .map(|t| TestCaseResult {
+            .zip(prepared.estimates.iter())
+            .map(|(t, &estimated_us)| TestCaseResult {
                 tree_index: t.tree_index,
                 test_id: t.test_id.clone(),
                 outcome: TestOutcomeKind::Pass,
                 duration_us: 0,
-                estimated_us: timings.estimate_duration_us(&t.test_id),
+                estimated_us,
                 message: None,
             })
             .collect();
@@ -433,17 +509,16 @@ pub(crate) fn run_test_tree_with_metadata(
         ));
     }
 
-    let dag = build_dag(&suite.tests)?;
-    let estimates: Vec<u64> = suite
-        .tests
-        .iter()
-        .map(|t| timings.estimate_duration_us(&t.test_id))
-        .collect();
-
-    let results = execute_dag(&suite, &dag, &estimates, config, metadata);
+    let results = execute_dag(
+        &prepared.suite,
+        &prepared.dag,
+        &prepared.estimates,
+        config,
+        metadata,
+    );
 
     if !config.no_history && !config.timings_read_only {
-        let mut updated = timings;
+        let mut updated = prepared.timings;
         let now = current_epoch_secs();
         for res in &results {
             let outcome = match res.outcome {
@@ -459,7 +534,7 @@ pub(crate) fn run_test_tree_with_metadata(
             .map_err(|d| DiagnosticBag::new().with(*d))?;
     }
 
-    let locations = metadata.map_or_else(BTreeMap::new, |data| data.locations(&suite));
+    let locations = metadata.map_or_else(BTreeMap::new, |data| data.locations(&prepared.suite));
     Ok((
         TestReport {
             seed: config.seed,
@@ -540,8 +615,8 @@ fn cycle_error(test_id: &str) -> DiagnosticBag {
 }
 
 struct SchedulerState {
-    /// Per-worker deque ordered by LPT (front = heaviest, back = lightest).
-    worker_queues: Vec<VecDeque<usize>>,
+    /// Per-worker deque ordered by chunk LPT (front = heaviest, back = lightest).
+    worker_queues: Vec<VecDeque<TestChunk>>,
     remaining_deps: Vec<usize>,
     /// `StatusMap`-style result slots indexed by `tree_index`.
     results: Vec<Option<TestCaseResult>>,
@@ -549,6 +624,88 @@ struct SchedulerState {
     resource_remaining: Vec<usize>,
     lazy_remaining: Vec<usize>,
     done: bool,
+}
+
+type ChunkCompatibilityKey = (Vec<usize>, Vec<usize>, Option<u64>);
+
+fn build_initial_chunks(
+    suite: &FlattenedSuite,
+    dag: &DagInfo,
+    estimates: &[u64],
+    default_timeout_ms: Option<u64>,
+) -> Vec<TestChunk> {
+    let n = suite.tests.len();
+    let mut initial_ready: Vec<usize> = (0..n).filter(|&i| dag.deps_of[i].is_empty()).collect();
+    sort_lpt(&mut initial_ready, suite, estimates);
+
+    let mut chunks = Vec::new();
+    let mut buckets: BTreeMap<ChunkCompatibilityKey, Vec<usize>> = BTreeMap::new();
+
+    for idx in initial_ready {
+        let test = &suite.tests[idx];
+        let has_after_edges = !dag.deps_of[idx].is_empty() || !dag.dependents_of[idx].is_empty();
+        let is_eligible_micro = estimates[idx] < MICRO_TEST_THRESHOLD_US
+            && !has_after_edges
+            && test.effect_class == crate::testing::tree::TestEffectClass::PureDeterministic;
+
+        if !is_eligible_micro {
+            chunks.push(TestChunk::single(idx, estimates[idx]));
+            continue;
+        }
+
+        let effective_timeout = suite
+            .options_by_test
+            .get(idx)
+            .and_then(OptionSet::timeout_ms)
+            .or(default_timeout_ms);
+        let lazy_scopes = suite
+            .lazy_scopes_by_test
+            .get(idx)
+            .cloned()
+            .unwrap_or_default();
+        let key = (test.resource_scopes.clone(), lazy_scopes, effective_timeout);
+        buckets.entry(key).or_default().push(idx);
+    }
+
+    for (_, indices) in buckets {
+        let mut current: Option<TestChunk> = None;
+        for idx in indices {
+            let est = estimates[idx];
+            match &mut current {
+                Some(chunk)
+                    if chunk.indices.len() < CHUNK_MAX_TESTS
+                        && chunk.estimated_us.saturating_add(est) <= CHUNK_TARGET_US =>
+                {
+                    chunk.indices.push(idx);
+                    chunk.estimated_us = chunk.estimated_us.saturating_add(est);
+                }
+                _ => {
+                    if let Some(prev) = current.take() {
+                        chunks.push(prev);
+                    }
+                    current = Some(TestChunk::single(idx, est));
+                }
+            }
+        }
+        if let Some(last) = current {
+            chunks.push(last);
+        }
+    }
+
+    chunks.sort_by(|a, b| {
+        b.estimated_us.cmp(&a.estimated_us).then_with(|| {
+            let a_id = a
+                .indices
+                .first()
+                .map_or("", |&i| suite.tests[i].test_id.as_str());
+            let b_id = b
+                .indices
+                .first()
+                .map_or("", |&i| suite.tests[i].test_id.as_str());
+            a_id.cmp(b_id)
+        })
+    });
+    chunks
 }
 
 fn execute_dag(
@@ -580,19 +737,18 @@ fn execute_dag(
     }
 
     let remaining_deps: Vec<usize> = dag.deps_of.iter().map(Vec::len).collect();
-    let mut initial_ready: Vec<usize> = (0..n).filter(|&i| remaining_deps[i] == 0).collect();
-    sort_lpt(&mut initial_ready, suite, estimates);
+    let initial_chunks = build_initial_chunks(suite, dag, estimates, config.timeout_ms);
 
     let mut worker_queues = vec![VecDeque::new(); jobs];
     let mut worker_loads = vec![0u128; jobs];
-    for idx in initial_ready {
+    for chunk in initial_chunks {
         let lightest = worker_loads
             .iter()
             .enumerate()
             .min_by_key(|(w, load)| (**load, *w))
             .map_or(0, |(w, _)| w);
-        worker_queues[lightest].push_back(idx);
-        worker_loads[lightest] += u128::from(estimates[idx]);
+        worker_loads[lightest] += u128::from(chunk.estimated_us);
+        worker_queues[lightest].push_back(chunk);
     }
 
     let shared = Arc::new((
@@ -656,11 +812,11 @@ fn worker_loop(
 ) {
     let (lock, cvar) = &**shared;
     loop {
-        let task_idx = {
+        let next_chunk = {
             let mut st = lock.lock().expect("scheduler lock");
             loop {
-                if let Some(idx) = pop_or_steal(worker_id, &mut st.worker_queues) {
-                    break Some(idx);
+                if let Some(chunk) = pop_or_steal(worker_id, &mut st.worker_queues) {
+                    break Some(chunk);
                 }
                 if st.done || st.remaining_tests == 0 {
                     st.done = true;
@@ -671,64 +827,76 @@ fn worker_loop(
             }
         };
 
-        let Some(idx) = task_idx else {
+        let Some(chunk) = next_chunk else {
             return;
         };
 
-        let test = &suite.tests[idx];
-        let skip_reason = {
-            let st = lock.lock().expect("scheduler lock");
-            check_dep_skip(idx, dag, &st.results)
-        };
+        let mut chunk_results = Vec::with_capacity(chunk.indices.len());
+        for idx in chunk.indices {
+            let test = &suite.tests[idx];
+            let skip_reason = if dag.deps_of[idx].is_empty() {
+                None
+            } else {
+                let st = lock.lock().expect("scheduler lock");
+                check_dep_skip(idx, dag, &st.results)
+            };
 
-        let result = if let Some(reason) = skip_reason {
-            TestCaseResult {
-                tree_index: idx,
-                test_id: test.test_id.clone(),
-                outcome: TestOutcomeKind::Skipped,
-                duration_us: 0,
-                estimated_us: estimates[idx],
-                message: Some(reason),
-            }
-        } else {
-            let test_opts = suite.options_by_test.get(idx).cloned().unwrap_or_default();
-            run_single_test(idx, test, estimates[idx], config, &test_opts, metadata)
-        };
+            let result = if let Some(reason) = skip_reason {
+                TestCaseResult {
+                    tree_index: idx,
+                    test_id: test.test_id.clone(),
+                    outcome: TestOutcomeKind::Skipped,
+                    duration_us: 0,
+                    estimated_us: estimates[idx],
+                    message: Some(reason),
+                }
+            } else {
+                let test_opts = suite.options_by_test.get(idx).cloned().unwrap_or_default();
+                run_single_test(idx, test, estimates[idx], config, &test_opts, metadata)
+            };
+            chunk_results.push((idx, result));
+        }
 
         // Release any `WithResource` / `WithResourceLazy` scopes whose last test just finished.
         let mut to_release = Vec::new();
         let mut to_release_lazy = Vec::new();
         {
             let mut st = lock.lock().expect("scheduler lock");
-            st.results[idx] = Some(result);
-            st.remaining_tests -= 1;
+            let mut newly_ready = Vec::new();
 
-            for &sc in &test.resource_scopes {
-                st.resource_remaining[sc] -= 1;
-                if st.resource_remaining[sc] == 0 {
-                    to_release.push(sc);
+            for (idx, result) in chunk_results {
+                let test = &suite.tests[idx];
+                st.results[idx] = Some(result);
+                st.remaining_tests -= 1;
+
+                for &sc in &test.resource_scopes {
+                    st.resource_remaining[sc] -= 1;
+                    if st.resource_remaining[sc] == 0 {
+                        to_release.push(sc);
+                    }
                 }
-            }
-            if let Some(lazy_scopes) = suite.lazy_scopes_by_test.get(idx) {
-                for &sc in lazy_scopes {
-                    st.lazy_remaining[sc] -= 1;
-                    if st.lazy_remaining[sc] == 0 {
-                        to_release_lazy.push(sc);
+                if let Some(lazy_scopes) = suite.lazy_scopes_by_test.get(idx) {
+                    for &sc in lazy_scopes {
+                        st.lazy_remaining[sc] -= 1;
+                        if st.lazy_remaining[sc] == 0 {
+                            to_release_lazy.push(sc);
+                        }
+                    }
+                }
+
+                for &dep in &dag.dependents_of[idx] {
+                    st.remaining_deps[dep] -= 1;
+                    if st.remaining_deps[dep] == 0 {
+                        newly_ready.push(dep);
                     }
                 }
             }
 
-            let mut newly_ready = Vec::new();
-            for &dep in &dag.dependents_of[idx] {
-                st.remaining_deps[dep] -= 1;
-                if st.remaining_deps[dep] == 0 {
-                    newly_ready.push(dep);
-                }
-            }
             if !newly_ready.is_empty() {
                 sort_lpt(&mut newly_ready, suite, estimates);
                 for r_idx in newly_ready {
-                    st.worker_queues[worker_id].push_back(r_idx);
+                    st.worker_queues[worker_id]
+                        .push_back(TestChunk::single(r_idx, estimates[r_idx]));
                 }
             }
 
@@ -748,16 +916,17 @@ fn worker_loop(
     }
 }
 
-fn pop_or_steal(worker_id: usize, queues: &mut [VecDeque<usize>]) -> Option<usize> {
-    if let Some(task) = queues[worker_id].pop_front() {
-        return Some(task);
+fn pop_or_steal(worker_id: usize, queues: &mut [VecDeque<TestChunk>]) -> Option<TestChunk> {
+    if let Some(chunk) = queues[worker_id].pop_front() {
+        return Some(chunk);
     }
-    // Work-stealing: steal from the busiest peer worker (preferring its heaviest ready item).
+    // Work-stealing: steal from the busiest peer worker (preferring its heaviest ready chunk,
+    // breaking ties deterministically by smallest worker_id).
     let victim = queues
         .iter()
         .enumerate()
         .filter(|(id, q)| *id != worker_id && !q.is_empty())
-        .max_by_key(|(_, q)| q.len())
+        .max_by_key(|(id, q)| (q.len(), std::cmp::Reverse(*id)))
         .map(|(id, _)| id)?;
     queues[victim].pop_front()
 }
@@ -787,7 +956,7 @@ fn run_single_test(
     let (outcome_res, duration_us, timed_out) = match effective_timeout {
         None => {
             let start = Instant::now();
-            let res = (test.body)(&ctx);
+            let res = invoke_test_body(&test.body, &ctx);
             let dur = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             (res, dur, false)
         }
@@ -835,6 +1004,23 @@ fn run_single_test(
     }
 }
 
+fn invoke_test_body(
+    body: &crate::testing::tree::TestBodyFn,
+    ctx: &TestContext,
+) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (body)(ctx))) {
+        Ok(r) => r,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("test panicked");
+            Err(format!("test panicked: {msg}"))
+        }
+    }
+}
+
 fn run_with_timeout(
     idx: usize,
     body: &crate::testing::tree::TestBodyFn,
@@ -848,20 +1034,8 @@ fn run_with_timeout(
     let spawn_res = thread::Builder::new()
         .name(format!("emet-test-exec-{idx}"))
         .spawn(move || {
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (body_fn)(&ctx)));
+            let res = invoke_test_body(&body_fn, &ctx);
             let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            let res = match outcome {
-                Ok(r) => r,
-                Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("test panicked");
-                    Err(format!("test panicked: {msg}"))
-                }
-            };
             let _ = tx.send((res, elapsed_us));
         });
 
@@ -954,4 +1128,34 @@ fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_or_steal_breaks_ties_by_smallest_worker_id() {
+        let mut queues = vec![
+            VecDeque::new(),
+            VecDeque::from([TestChunk::single(10, 500), TestChunk::single(11, 400)]),
+            VecDeque::from([TestChunk::single(20, 500), TestChunk::single(21, 400)]),
+            VecDeque::from([TestChunk::single(30, 500)]),
+        ];
+
+        // Worker 0 steals: peers 1 and 2 are tied at len 2, so smallest worker_id (1) is chosen.
+        let stolen = pop_or_steal(0, &mut queues).expect("worker 0 steals from worker 1");
+        assert_eq!(stolen.indices, vec![10]);
+        assert_eq!(queues[1].len(), 1);
+        assert_eq!(queues[2].len(), 2);
+
+        // Next steal by worker 0: peer 2 now uniquely has len 2.
+        let stolen2 = pop_or_steal(0, &mut queues).expect("worker 0 steals from worker 2");
+        assert_eq!(stolen2.indices, vec![20]);
+        assert_eq!(queues[2].len(), 1);
+
+        // Now peers 1, 2, 3 are all tied at len 1: worker 0 steals from smallest worker_id (1).
+        let stolen3 = pop_or_steal(0, &mut queues).expect("worker 0 steals from worker 1");
+        assert_eq!(stolen3.indices, vec![11]);
+    }
 }
