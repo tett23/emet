@@ -97,4 +97,4 @@ Options:
 
 ## 参考文献
 
-- [ADR 0006: CLI サブコマンド体系と終了コード規約](0006-cli-contract-wasm-and-formal-traceability.md)
+- [ADR 0006: CLI サブコマンド体系と終了コード規約](0006-evaluator-to-compiler-transition-cli-and-verification.md)
