@@ -9,6 +9,15 @@ use std::sync::OnceLock;
 
 use crate::diagnostic::DiagnosticCode;
 
+/// Two-digit diagnostic category prefixes allocated by ADR 0093.
+pub const ALLOCATED_CATEGORY_PREFIXES: &[&str] = &["01", "02", "03", "04", "07", "08", "09"];
+
+/// Returns `true` when `prefix` is an allocated two-digit diagnostic category prefix.
+#[must_use]
+pub fn is_allocated_category_prefix(prefix: &str) -> bool {
+    ALLOCATED_CATEGORY_PREFIXES.contains(&prefix)
+}
+
 /// Catalog entry explaining one diagnostic code and its unique root cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiagnosticEntry {
@@ -56,6 +65,15 @@ impl DiagnosticRegistry {
         let mut seen_causes = BTreeSet::new();
 
         for entry in &entries {
+            let prefix = entry.code.as_str().get(1..3).unwrap_or("");
+            if !is_allocated_category_prefix(prefix) {
+                return Err(RegistryError {
+                    message: format!(
+                        "unallocated or reserved diagnostic code prefix '{}' for code {}",
+                        prefix, entry.code
+                    ),
+                });
+            }
             if entry.title.trim().is_empty() {
                 return Err(RegistryError {
                     message: format!("empty title for diagnostic code {}", entry.code),
@@ -817,3 +835,120 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "emet build Main.emet --target aarch64-apple-darwin --emit exe -o main",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(code: &'static str, cause: &'static str) -> DiagnosticEntry {
+        DiagnosticEntry {
+            code: DiagnosticCode::from_static(code),
+            title: "Test diagnostic",
+            cause,
+            explanation: "Test explanation.",
+            example: "Test example.",
+        }
+    }
+
+    #[test]
+    fn adr0093_i1_builtin_and_from_entries_enforce_allocated_prefixes() {
+        let allocated = ["01", "02", "03", "04", "07", "08", "09"];
+        for prefix in allocated {
+            assert!(
+                is_allocated_category_prefix(prefix),
+                "prefix `{prefix}` must be allocated"
+            );
+        }
+        for unallocated in ["00", "05", "06", "10", "99", "", "1"] {
+            assert!(
+                !is_allocated_category_prefix(unallocated),
+                "prefix `{unallocated}` must not be allocated"
+            );
+        }
+
+        let registry = DiagnosticRegistry::builtin();
+        assert!(
+            registry.entries().len() >= 88,
+            "builtin registry should contain at least 88 entries"
+        );
+        for entry in registry.entries() {
+            let prefix = &entry.code.as_str()[1..3];
+            assert!(
+                allocated.contains(&prefix),
+                "unexpected diagnostic prefix `{prefix}` for {}",
+                entry.code
+            );
+        }
+
+        for reserved_code in ["E00001", "E05001", "E06001", "E10001", "E99001"] {
+            let err = DiagnosticRegistry::from_entries(vec![make_entry(
+                reserved_code,
+                "reserved prefix test cause",
+            )])
+            .expect_err("reserved or unallocated prefix must be rejected");
+            assert!(
+                !err.to_string().is_empty(),
+                "error message for {reserved_code} must not be empty"
+            );
+        }
+
+        let boundary = DiagnosticRegistry::from_entries(vec![
+            make_entry("E09009", "boundary cause 09"),
+            make_entry("E01001", "boundary cause 01"),
+        ])
+        .expect("boundary allocated prefixes 01 and 09 must succeed");
+        let codes: Vec<&str> = boundary.entries().iter().map(|e| e.code.as_str()).collect();
+        assert_eq!(codes, vec!["E01001", "E09009"]);
+
+        assert!(
+            DiagnosticRegistry::from_entries(vec![
+                make_entry("E01001", "cause A"),
+                make_entry("E01001", "cause B"),
+            ])
+            .is_err(),
+            "duplicate code must be rejected"
+        );
+        assert!(
+            DiagnosticRegistry::from_entries(vec![
+                make_entry("E01001", "shared cause"),
+                make_entry("E01002", "shared cause"),
+            ])
+            .is_err(),
+            "duplicate cause must be rejected"
+        );
+    }
+
+    #[test]
+    fn adr0093_i2_builtin_entries_unique_and_sorted() {
+        let mut codes = BTreeSet::new();
+        let mut causes = BTreeSet::new();
+        for entry in BUILTIN_ENTRIES {
+            assert!(!entry.title.trim().is_empty());
+            assert!(!entry.cause.trim().is_empty());
+            assert!(!entry.explanation.trim().is_empty());
+            assert!(
+                codes.insert(entry.code),
+                "duplicate code in BUILTIN_ENTRIES: {}",
+                entry.code
+            );
+            assert!(
+                causes.insert(entry.cause),
+                "duplicate cause in BUILTIN_ENTRIES for {}",
+                entry.code
+            );
+        }
+        for pair in BUILTIN_ENTRIES.windows(2) {
+            assert!(
+                pair[0].code < pair[1].code,
+                "BUILTIN_ENTRIES must be strictly sorted: {} >= {}",
+                pair[0].code,
+                pair[1].code
+            );
+        }
+        assert_eq!(
+            DiagnosticRegistry::builtin().entries(),
+            BUILTIN_ENTRIES,
+            "builtin registry must match BUILTIN_ENTRIES order and contents"
+        );
+    }
+}
