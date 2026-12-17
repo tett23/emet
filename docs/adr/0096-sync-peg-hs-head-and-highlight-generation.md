@@ -1,6 +1,6 @@
 # ADR 0096: peg-hs を HEAD（5d4e8fc）へ更新し highlight 生成機能に追従する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
