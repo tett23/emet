@@ -7,7 +7,7 @@ Status: accepted
 `tett23/golem` の `root ADR 0557`（`docs/adr/0557-compile-emet-to-wasm-plugins.md`）は、Emet で書かれた公開関数を `golem emet compile FILE --output FILE.wasm` によって決定的な Wasm プラグインへコンパイルする計画を定めている。
 同 ADR は、解析、型検査、評価、およびコード生成に `tett23/emet` を用い、Golem 固有のプラグイン ABI（`golem_abi_version`、`golem_alloc`、`golem_dealloc`、`golem_describe`、`golem_invoke`）は Golem 側の ABI 要件として接続する。
 
-一方、[ADR 0001](0001-design-principles-and-non-goals.md) により `emet` の言語核およびコンパイラには Golem 固有の型（`Inlines` 等）やプラグイン ABI 仕様を直接組み込まない。
+一方、[ADR 0001](0001-language-core-syntax-and-evaluation.md) により `emet` の言語核およびコンパイラには Golem 固有の型（`Inlines` 等）やプラグイン ABI 仕様を直接組み込まない。
 そこで本 ADR は、Golem 固有の語彙を持ち込まずに `golem root ADR 0557` の要件を満たすため、`EmbedCompileOptions` および `emet_compile_cbor` へエントリ関数閉包の絞り込み、純粋・非再帰・非遅延・非ホストインポートの静的制約検査、ならびにインポート無し `wasm32-unknown-unknown` 出力の保証を追加する仕様を定める。
 
 ## 調査した事項
@@ -103,11 +103,11 @@ pub struct EmbedCompileOptions {
 
 ## トレードオフ
 
-- Golem プラグイン ABI ラッパ（`golem_abi_version` 等）まで `emet` に持たせれば Golem 側の結合コードはさらに減るが、[ADR 0001](0001-design-principles-and-non-goals.md) の言語中立性を損なう。本 ADR のように閉包抽出と汎用制約検査だけを `emet` に置くことで、他用途の純粋 Wasm プラグイン基盤にもそのまま再利用できる。
+- Golem プラグイン ABI ラッパ（`golem_abi_version` 等）まで `emet` に持たせれば Golem 側の結合コードはさらに減るが、[ADR 0001](0001-language-core-syntax-and-evaluation.md) の言語中立性を損なう。本 ADR のように閉包抽出と汎用制約検査だけを `emet` に置くことで、他用途の純粋 Wasm プラグイン基盤にもそのまま再利用できる。
 
 ## 参考文献
 
-- [ADR 0001: 設計原則と非目標](0001-design-principles-and-non-goals.md)
+- [ADR 0001: 言語核の構文と評価](0001-language-core-syntax-and-evaluation.md)
 - [ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する](0093-diagnostic-code-prefix-allocation.md)
 - `tett23/golem` `docs/adr/0557-compile-emet-to-wasm-plugins.md`
 - `tett23/golem` `docs/golem-plugin/adr/0001-wasm-host-and-abi.md`
