@@ -1,6 +1,6 @@
 # ADR 0098: mimoid 最新 HEAD（755c177）への更新とマルチスレッド実行・並列コンパイル対応
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
