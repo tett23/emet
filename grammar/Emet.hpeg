@@ -122,6 +122,53 @@
 %token RowOpen
 %token RowClose
 
+%highlight Comment comment
+%highlight StrLit string
+%highlight CharLit string
+%highlight SymQ string
+%highlight Num number
+%highlight Reserved keyword
+%highlight KwVia keyword
+%highlight SymId constant
+%highlight Unit constant
+%highlight Upper type
+%highlight Arrow operator
+%highlight FatArrow operator
+%highlight Pow operator
+%highlight Concat operator
+%highlight EqEq operator
+%highlight Neq operator
+%highlight Le operator
+%highlight Ge operator
+%highlight AndAnd operator
+%highlight OrOr operator
+%highlight Plus operator
+%highlight Minus operator
+%highlight Star operator
+%highlight Slash operator
+%highlight Percent operator
+%highlight Lt operator
+%highlight Gt operator
+%highlight Eq operator
+%highlight Pipe operator
+%highlight ColonEq operator
+%highlight At operator
+%highlight Question operator
+%highlight Backslash operator
+%highlight Dot operator
+%highlight LParen punctuation
+%highlight RParen punctuation
+%highlight LBracket punctuation
+%highlight RBracket punctuation
+%highlight LBrace punctuation
+%highlight RBrace punctuation
+%highlight ColonColon punctuation
+%highlight Colon punctuation
+%highlight Comma punctuation
+%highlight Semi punctuation
+%highlight RowOpen punctuation
+%highlight RowClose punctuation
+
 %recover e01009 Recover
 %recover e01009_trailing SkipDecl
 %recover e01004_trailing SkipDecl
@@ -773,7 +820,7 @@ SpN1 <- (Ws / Comment / Pragma / Bad / Nl)+
 
 Ws <- [ \t]+
 
-Comment <- '--' (!'\n' .)*
+Comment <- '--' (![\r\n] .)*
 
 Pragma <- '{-#' (!'#-}' .)* '#-}'
         / '{-#' (!'\n' .)*
@@ -843,13 +890,13 @@ Num <- [0-9]+ ('.' [0-9]*)? ([eE] [+\-]? [0-9]*)? IdentCont*
 
 StrLit <- '"' StrChar* '"'
 
-StrChar <- '\\' !'\n' .
-         / !["\n\\] .
+StrChar <- '\\' ![\r\n] .
+         / !["\r\n\\] .
 
 CharLit <- '\'' CharChar* '\''
 
-CharChar <- '\\' !'\n' .
-          / !['\n\\] .
+CharChar <- '\\' ![\r\n] .
+          / !['\r\n\\] .
 
 SymQ <- ':"' StrChar* '"'
 
