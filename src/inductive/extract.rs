@@ -92,6 +92,7 @@ fn signature(scheme: &Scheme) -> Option<(&str, usize)> {
     let (mut ty, mut arity) = (&scheme.ty, 0);
     let mut input_type = None;
     while let Ty::Fun {
+        multiplicity: crate::syntax::Multiplicity::Many,
         param_name: None,
         param,
         effect,

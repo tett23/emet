@@ -733,17 +733,20 @@ pub fn resolve_project_with_provider_overlay_and_host(
         host_modules,
         &[],
         false,
+        true,
     )
 }
 
-/// Resolves an Emet package with full [`HostModuleSpec`] metadata and `closure_only` control (ADR 0035).
+/// Resolves an Emet package with full [`HostModuleSpec`] metadata, `closure_only`,
+/// and explicit control over parallel module parsing (ADR 0035, ADR 0098).
 #[must_use]
-pub(crate) fn resolve_project_with_options(
+pub(crate) fn resolve_project_with_options_and_parallel(
     start_dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
     provider: &dyn SourceProvider,
     host_specs: &[HostModuleSpec],
     closure_only: bool,
+    parallel_parse: bool,
 ) -> ProjectResolution {
     let host_names: BTreeSet<String> = host_specs.iter().map(|h| h.module_name.clone()).collect();
     resolve_project_with_provider_overlay_host_and_opts(
@@ -753,6 +756,7 @@ pub(crate) fn resolve_project_with_options(
         &host_names,
         host_specs,
         closure_only,
+        parallel_parse,
     )
 }
 
@@ -763,6 +767,7 @@ fn resolve_project_with_provider_overlay_host_and_opts(
     host_modules: &BTreeSet<String>,
     host_specs: &[HostModuleSpec],
     closure_only: bool,
+    parallel_parse: bool,
 ) -> ProjectResolution {
     let mut res = ProjectResolution::default();
 
@@ -792,6 +797,7 @@ fn resolve_project_with_provider_overlay_host_and_opts(
         host_modules,
         host_specs,
         closure_only,
+        parallel_parse,
     );
     loader.resolve(&mut res);
     res
@@ -828,6 +834,7 @@ struct ProjectLoader<'a> {
     host_modules: &'a BTreeSet<String>,
     host_specs: BTreeMap<String, &'a HostModuleSpec>,
     closure_only: bool,
+    parallel_parse: bool,
     packages: BTreeMap<PackageOrigin, PackageData>,
     overlay: BTreeMap<PathBuf, String>,
     bag: DiagnosticBag,
@@ -840,6 +847,7 @@ struct ProjectLoader<'a> {
 }
 
 impl<'a> ProjectLoader<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         root_dir: PathBuf,
         root_manifest: EmetManifest,
@@ -848,6 +856,7 @@ impl<'a> ProjectLoader<'a> {
         host_modules: &'a BTreeSet<String>,
         host_specs_slice: &'a [HostModuleSpec],
         closure_only: bool,
+        parallel_parse: bool,
     ) -> Self {
         let mut packages = BTreeMap::new();
         let mut bag = DiagnosticBag::new();
@@ -896,6 +905,7 @@ impl<'a> ProjectLoader<'a> {
             host_modules,
             host_specs,
             closure_only,
+            parallel_parse,
             packages,
             overlay,
             bag,
@@ -1044,6 +1054,46 @@ impl<'a> ProjectLoader<'a> {
                 }
             }
             found_files.sort();
+            let mut seen_mod_ids: BTreeSet<ModuleId> = self
+                .packages
+                .get(origin)
+                .map(|pkg_ref| pkg_ref.modules.keys().cloned().collect())
+                .unwrap_or_default();
+            let rel_base = self
+                .packages
+                .get(origin)
+                .map(|pkg_ref| {
+                    if canon_src.starts_with(&pkg_ref.root_dir)
+                        || src_dir.starts_with(&pkg_ref.root_dir)
+                    {
+                        pkg_ref.root_dir.clone()
+                    } else {
+                        normalize_overlay_path_with_provider(&pkg_ref.root_dir, self.provider)
+                    }
+                })
+                .unwrap_or_else(|| root_dir.clone());
+
+            enum PendingAction {
+                Ambiguous {
+                    rel: String,
+                    mod_id: ModuleId,
+                },
+                ReadErr {
+                    rel: String,
+                    mod_id: ModuleId,
+                    err: String,
+                },
+                Parsed(usize),
+            }
+            struct ParseInput {
+                mod_id: ModuleId,
+                norm_path: PathBuf,
+                rel_path: String,
+                source: String,
+            }
+
+            let mut actions: Vec<PendingAction> = Vec::new();
+            let mut to_parse: Vec<ParseInput> = Vec::new();
             for file in found_files {
                 if normalize_overlay_path_with_provider(&file, self.provider) == canon_entry {
                     continue;
@@ -1054,10 +1104,65 @@ impl<'a> ProjectLoader<'a> {
                     &src_dir
                 };
                 if let Some(mod_id) = module_id_from_file(origin, base_src, &file) {
-                    if let Some(pkg_ref) = self.packages.get(origin)
-                        && pkg_ref.modules.contains_key(&mod_id)
-                    {
+                    if seen_mod_ids.contains(&mod_id) {
                         let rel = display_relative_path(&root_dir, &file, &diag_prefix);
+                        actions.push(PendingAction::Ambiguous { rel, mod_id });
+                        continue;
+                    }
+                    let norm_path = normalize_overlay_path_with_provider(&file, self.provider);
+                    let file_rel_base = if file.starts_with(&root_dir) {
+                        &root_dir
+                    } else {
+                        &rel_base
+                    };
+                    let rel_path = display_relative_path(file_rel_base, &file, &diag_prefix);
+                    let source = if let Some(dirty) = self.overlay.get(&norm_path) {
+                        dirty.clone()
+                    } else {
+                        match self.provider.read_file(&file) {
+                            Ok(text) => text,
+                            Err(err) => {
+                                actions.push(PendingAction::ReadErr {
+                                    rel: rel_path,
+                                    mod_id,
+                                    err,
+                                });
+                                continue;
+                            }
+                        }
+                    };
+                    seen_mod_ids.insert(mod_id.clone());
+                    let idx = to_parse.len();
+                    to_parse.push(ParseInput {
+                        mod_id,
+                        norm_path,
+                        rel_path,
+                        source,
+                    });
+                    actions.push(PendingAction::Parsed(idx));
+                }
+            }
+
+            let parsed_results = crate::syntax::map_in_order_maybe_parallel(
+                &to_parse,
+                self.parallel_parse,
+                |item| {
+                    let mut parse_bag = DiagnosticBag::new();
+                    let unit = parse_module_unit(
+                        item.mod_id.clone(),
+                        &item.rel_path,
+                        &item.source,
+                        &mut parse_bag,
+                    );
+                    (unit, parse_bag)
+                },
+            );
+            let mut parsed_slots: Vec<Option<(ModuleUnit, DiagnosticBag)>> =
+                parsed_results.into_iter().map(Some).collect();
+
+            for action in actions {
+                match action {
+                    PendingAction::Ambiguous { rel, mod_id } => {
                         self.bag.push(Diagnostic::error(
                             CODE_UNRESOLVED_MODULE,
                             Span::new(rel, 1, 1, ByteRange::new(0, 0)),
@@ -1065,9 +1170,32 @@ impl<'a> ProjectLoader<'a> {
                                 "ambiguous module file for `{mod_id}`: both `<name>.emet` and `<name>/mod.emet` exist"
                             ),
                         ));
-                        continue;
                     }
-                    self.load_module_file(origin, mod_id, &file);
+                    PendingAction::ReadErr { rel, mod_id, err } => {
+                        self.bag.push(Diagnostic::error(
+                            CODE_UNRESOLVED_MODULE,
+                            Span::new(rel, 1, 1, ByteRange::new(0, 0)),
+                            format!("failed to read module `{mod_id}`: {err}"),
+                        ));
+                    }
+                    PendingAction::Parsed(idx) => {
+                        let item = &to_parse[idx];
+                        let (unit, parse_bag) =
+                            parsed_slots[idx].take().expect("parsed slot consumed once");
+                        self.sources
+                            .insert(item.rel_path.clone(), item.source.clone());
+                        self.bag.extend_bag(parse_bag);
+                        self.module_files
+                            .insert(item.mod_id.clone(), item.rel_path.clone());
+                        self.module_paths
+                            .insert(item.mod_id.clone(), item.norm_path.clone());
+                        self.module_imports
+                            .insert(item.mod_id.clone(), unit.imports.clone());
+                        self.graph.add_module(item.mod_id.clone());
+                        if let Some(pkg_mut) = self.packages.get_mut(origin) {
+                            pkg_mut.modules.insert(item.mod_id.clone(), unit);
+                        }
+                    }
                 }
             }
         }

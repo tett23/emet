@@ -58,6 +58,8 @@ Options:
       --release          Enable optimizations (default)
       --no-opt           Disable mCore optimizations
       --no-tail-call     Disable WebAssembly return_call tail-call emission
+      --concurrency <MODE>
+                         Runtime concurrency mode: single-thread or multi-thread (default: single-thread)
       --wasm-compiler    Use WASI compiler mode when delegating to emetc
       --emetc <PATH>     Override compiler driver binary path
       --emetc-mcore-ir   Pass MCOR binary via stdin when invoking --emetc
@@ -281,6 +283,7 @@ fn mimoid_options_from_build_config(cfg: &BuildConfig) -> mimoid::CompileOptions
         emit: cfg.emit.to_mimoid(),
         emit_ir_dumps: cfg.dump_mcore || cfg.dump_mssa,
         enable_profiling: cfg.profile || cfg.profile_json,
+        concurrency: cfg.concurrency,
         ..mimoid::CompileOptions::default()
     }
 }
@@ -292,6 +295,7 @@ pub struct BuildConfig {
     pub emit: EmitKind,
     pub optimize: bool,
     pub tail_call: bool,
+    pub concurrency: mimoid::ConcurrencyMode,
     pub wasm_compiler: bool,
     pub emetc_path: Option<PathBuf>,
     pub emetc_mcore_ir: bool,
@@ -314,6 +318,7 @@ impl Default for BuildConfig {
             emit: EmitKind::Auto,
             optimize: true,
             tail_call: true,
+            concurrency: mimoid::ConcurrencyMode::SingleThread,
             wasm_compiler: false,
             emetc_path: None,
             emetc_mcore_ir: false,
@@ -529,6 +534,32 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                 "--no-tail-call" => {
                     cfg.tail_call = false;
                     idx += 1;
+                    continue;
+                }
+                "--concurrency" => {
+                    let Some(val) = args.get(idx + 1) else {
+                        let _ = writeln!(
+                            stderr,
+                            "error: `--concurrency` requires `single-thread` or `multi-thread`"
+                        );
+                        return 2;
+                    };
+                    match val.as_str() {
+                        "single-thread" | "single_thread" => {
+                            cfg.concurrency = mimoid::ConcurrencyMode::SingleThread;
+                        }
+                        "multi-thread" | "multi_thread" => {
+                            cfg.concurrency = mimoid::ConcurrencyMode::MultiThread;
+                        }
+                        other => {
+                            let _ = writeln!(
+                                stderr,
+                                "error: unsupported concurrency mode `{other}` (expected single-thread or multi-thread)"
+                            );
+                            return 2;
+                        }
+                    }
+                    idx += 2;
                     continue;
                 }
                 "--wasm-compiler" => {

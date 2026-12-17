@@ -740,6 +740,54 @@ pub fn validate_source_bytes(file: &str, bytes: &[u8], bag: &mut DiagnosticBag) 
 /// Maximum recursion depth for nested syntax constructs (parentheses, lists, expressions, types, patterns).
 pub const MAX_SYNTAX_DEPTH: usize = 256;
 
+pub(crate) const PARALLEL_PARSE_THRESHOLD: usize = 4;
+
+/// Maps `f` over `items` in deterministic order, using `std::thread::scope` when
+/// `parallel` is `true`, `items.len() >= PARALLEL_PARSE_THRESHOLD`, and the target supports threads.
+pub(crate) fn map_in_order_maybe_parallel<T: Sync, R: Send>(
+    items: &[T],
+    parallel: bool,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if !parallel || items.len() < PARALLEL_PARSE_THRESHOLD || cfg!(target_arch = "wasm32") {
+        return items.iter().map(f).collect();
+    }
+    // Warm the process-wide parser backend (`OnceLock`) once before spawning workers.
+    let _ = crate::parser_backend::select_backend(&crate::parser_backend::Discovery::default());
+    let workers = std::thread::available_parallelism()
+        .map_or(PARALLEL_PARSE_THRESHOLD, std::num::NonZeroUsize::get)
+        .min(items.len())
+        .max(1);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (idx, val) in handle.join().expect("parallel parse worker panicked") {
+                results[idx] = Some(val);
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|slot| slot.expect("all parallel parse slots populated"))
+        .collect()
+}
+
 /// Parses an Emet module from source text, emitting all independent lex/parse diagnostics.
 pub fn parse_module(file: &str, source: &str, bag: &mut DiagnosticBag) -> Option<Module> {
     let module = parse_module_recover(file, source, bag)?;

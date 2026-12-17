@@ -42,10 +42,10 @@ Emet で検証する peg-hs を用意するには、まだ存在しない配置�
 Linux では `patchelf` も必要になる。
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5c9e704"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5d4e8fc"
 ```
 
-スクリプトは `5c9e7040092eca6a0a7844a957aa81eaf4e2c44d` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+スクリプトは `5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
 `LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
 `emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
@@ -75,7 +75,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   `ByteString.Char8` は Latin-1 の文字を受け付ける。
   標準コンテナおよび配列として、永続 AVL 木ベースの `Map`、`Set`、`IntMap`、`IntSet`、`Sequence`、`Tree`、`Graph`、`Ix` 付き全域 `Array` / `DenseArray`、ランク N 型 `runST` で領域脱出を静的に防ぐ `ST` / `STArray`、開いた可変領域 `Mut` / `MutArray`、および依存型およびカインド多相向けの `Vec`、`Fin`、`Proxy`、`EqType` を備える（[ADR 0085](docs/adr/0085-containers-arrays-and-effectful-mutable-collections.md)）。
   さらに Haskell `base` 互換拡張として、標準代数的エフェクトの `std::Effect`（`Reader`、`State`、`Writer`、`Except`）、`std::Bool`、空データ型 `std::Void`（`absurd`、`vacuous`）、`Ord.Down` と `Ord.comparing`、シングルトン自然数 `Fin.SNat`、全域の `List`（`sortOn`、`partition`、`group`、`mapMaybe`、`unfoldr` 等）、`NonEmpty`、`Vec`、`Char`、および `Read.readMaybe` を提供する（[ADR 0091](docs/adr/0091-haskell-base-stdlib-parity-for-emet.md)）。
-  あわせて `Maybe.maybe`、`Either.either`、`Tuple.curry` と `uncurry`、`Functor.void` と `replace`、`Applicative.when` と `unless`、`Monad.filterM` 群、`Foldable.traverse_` 群、および `Function.bracket` と `bracketEither` と `bracketExcept` は開放エフェクト行 `<|e>` を伝播し、無修飾 `Prelude` は 124 関数のまま維持する。
+  あわせて `Maybe.maybe`、`Either.either`、`Tuple.curry` と `uncurry`、`Functor.void` と `replace`、`Applicative.when` と `unless`、`Monad.filterM` 群、`Foldable.traverse_` 群、ならびに `Function.bracket` と `bracketEither` と `bracketExcept` と `withLinear` と `withLinearEither` は開放エフェクト行 `<|e>` を伝播し、無修飾 `Prelude` は 124 関数のまま維持する。
 - **Rust 準拠のプロジェクト構成、可視性、およびモジュール解決**：`emet.toml` を起点に Rust に合わせたモジュール解決、相対取り込み（`import "<path>"`）、検証専用の空の取り込み（`import M ()`、`import "<path>" ()`）、重複および矛盾検査（`E03009`, `E03010`）、明示的非修飾取り込みの衝突診断（`E03011`, `E03012`）、閉包限定解決 `closure_only`、ならびに `pub` 可視性制御を行い、モジュール間の循環参照はコンパイル時エラーとする。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。
@@ -83,7 +83,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   戻り値として渡した局所関数は、後の呼び出しに必要な束縛を保持する。
 - **Koka 風の代数的エフェクト**：`IO` モナドと `unsafePerformIO` を持たず、副作用を関数型の矢印上の明示的エフェクト行（`<|e>` や `<E1 | e>`）で表し、対応するハンドラが定義されていないエフェクトはコンパイル時エラーとする。
 - **引数つきのエフェクト行の要素**：要素は、リテラル、リテラルのタプル、依存関数の引数のどれかを引数に一つ取れる（`<File "data/words.tsv">`、`<Http ("GET", "example.com", 443)>`、`(path :: String) -> <File path> String`）。引数なしの `File` は `File` と `File "s"` の両方の要求を満たし、`File "s"` は `File "s"` の要求だけを満たす。同じラベルの重複は `E04003` とする。`ExportInfo` と C ABI は、この要素を `File "a"` の形の文字列で渡す。
-- **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し（`absurd` パターン `()`、`OrPatterns`、`with` 抽象を含む）、QTT 数量（`0` 消去、`1` 線形性、`ω`、[ADR 0087](docs/adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)）、行多相レコード `{ x :: Int | r }` と `DerivingVia` / `Generic`（[ADR 0086](docs/adr/0086-row-polymorphic-records-and-deriving-via.md)）、ならびに Generalized Evidence Passing と Perceus 参照カウント再利用最適化（[ADR 0088](docs/adr/0088-evidence-passing-effects-and-perceus-reuse.md)）を備え、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
+- **網羅的パターンマッチと末尾呼び出し保証**：パターンの網羅性を静的に検査し（`absurd` パターン `()`、`OrPatterns`、`with` 抽象を含む）、QTT 数量（`0` 消去、`1` 線形性、`ω`、高階 `%1 ->` 検査と線形クロージャ捕捉検査、[ADR 0087](docs/adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)、[ADR 0092](docs/adr/0092-higher-order-qtt-function-multiplicities.md)）、行多相レコード `{ x :: Int | r }` と `DerivingVia` / `Generic`（[ADR 0086](docs/adr/0086-row-polymorphic-records-and-deriving-via.md)）、ならびに Generalized Evidence Passing と Perceus 参照カウント再利用最適化（[ADR 0088](docs/adr/0088-evidence-passing-effects-and-perceus-reuse.md)）を備え、ループ構文の代わりに相互再帰を含む末尾呼び出し最適化を言語仕様として保証する。
 
 [Typeclassopedia のモジュール](docs/adr/0044-typeclassopedia-hierarchy.md)は、選択やコモナドやアローの標準コンビネータを提供する。
 コンビネータやラッパ型は、対応するモジュールを取り込んで使う。
@@ -94,7 +94,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
-- `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
+- `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成、`--concurrency single-thread|multi-thread` に対応）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
 - `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する（[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
@@ -118,9 +118,9 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 ## 組み込みライブラリと C ABI
 
 `emet` は外部クレート依存ゼロの `mimoid` のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
-さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
+さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、Windows ネイティブターゲット（`x86_64-pc-windows-gnu` の `libemet.a` および `x86_64-pc-windows-msvc` の `emet.lib`）向け `staticlib` ビルドにも対応しており、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
-内蔵コンパイラバックエンドは mimoid の `bd58e5299905920d31942425c2497320c3ed3622` に固定している。更新の経緯は [Emet ADR 0090](docs/adr/0090-support-mimoid-valtype-bytes.md) を参照。
+内蔵コンパイラバックエンドは mimoid の `755c17731763d79c7d50194cfd0f4f3ecce73952` に固定している。更新および `--concurrency`（`ConcurrencyMode::MultiThread`）と複数モジュール並列パースの経緯は [Emet ADR 0098](docs/adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md) を参照。
 
 ## 開発
 
@@ -139,7 +139,7 @@ git config core.hooksPath .githooks
 
 ネイティブ CI は、lint、単体テスト、二つの結合テストのグループ、二つの WASI 結合テストのグループ、および LSP の予算検査を並列に実行する。
 WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
-ネイティブ CI は静的 `musl` と `wasm32-wasip1` の `libemet.a` のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
+ネイティブ CI は静的 `musl`、`wasm32-wasip1` の `libemet.a`、および Windows（`x86_64-pc-windows-gnu` の `libemet.a` と `x86_64-pc-windows-msvc` の `emet.lib`）のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 

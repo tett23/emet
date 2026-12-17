@@ -645,7 +645,7 @@ thunkCaller n = t + t + work n
     assert_eq!(dep_keys, vec!["mimoid"]);
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
-    assert_eq!(cargo_lock.matches("[[package]]").count(), 2);
+    assert_eq!(cargo_lock.matches("[[package]]").count(), 5);
 
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     assert!(ci_yml.contains("x86_64-unknown-linux-musl"));

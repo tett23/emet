@@ -39,10 +39,10 @@ The build needs Git, Cabal and the GHC version selected by the upstream project.
 The Linux build also needs `patchelf`.
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5c9e704"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5d4e8fc"
 ```
 
-The script builds the CLI and libpeghs from `5c9e7040092eca6a0a7844a957aa81eaf4e2c44d` and records the commit in `REVISION`.
+The script builds the CLI and libpeghs from `5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24` and records the commit in `REVISION`.
 Set `LIBPEGHS` to the shared library under `lib/shared/` (`libpeghs.so`, or `libpeghs.dylib` on macOS), or set `PEG_HS` to the installed `bin/peg-hs`.
 Callers of `emet::peg_json` can also select either path in `PegHsConfig`.
 
@@ -72,7 +72,7 @@ Key characteristics inherited from the initial Emet specification include:
   `ByteString.Char8` accepts Latin-1 characters.
   Standard containers and arrays include persistent AVL-backed `Map`, `Set`, `IntMap`, `IntSet`, `Sequence`, `Tree`, `Graph`, total `Array` / `DenseArray` with `Ix`, effectful `ST` / `STArray` (with rank-N `runST` preventing region escape) and `Mut` / `MutArray`, and dependent/kind-polymorphic `Vec`, `Fin`, `Proxy`, and `EqType` ([ADR 0085](docs/adr/0085-containers-arrays-and-effectful-mutable-collections.md)).
   Additional Haskell `base`-compatible extensions provide standard algebraic effect handlers in `std::Effect` (`Reader`, `State`, `Writer`, `Except`), `std::Bool`, uninhabited `std::Void` (`absurd`, `vacuous`), `Ord.Down`, `Fin.SNat`, total `List` (`sortOn`, `partition`, `group`, `mapMaybe`, `unfoldr`), `NonEmpty`, `Vec`, `Char`, and `Read.readMaybe` utilities ([ADR 0091](docs/adr/0091-haskell-base-stdlib-parity-for-emet.md)).
-  Module-qualified combinators including `Maybe.maybe`, `Either.either`, `Tuple.curry`/`uncurry`, `Functor.void`/`replace`, `Applicative.when`/`unless`, `Monad.filterM`/`foldM`/`replicateM`/`forM`, `Foldable.traverse_`/`for_`/`sequenceA_`, and `Function.bracket`/`bracketEither`/`bracketExcept` propagate open effect rows `<|e>` while keeping the 124 unqualified `Prelude` exports unchanged.
+  Module-qualified combinators including `Maybe.maybe`, `Either.either`, `Tuple.curry`/`uncurry`, `Functor.void`/`replace`, `Applicative.when`/`unless`, `Monad.filterM`/`foldM`/`replicateM`/`forM`, `Foldable.traverse_`/`for_`/`sequenceA_`, and `Function.bracket`/`bracketEither`/`bracketExcept`/`withLinear`/`withLinearEither` propagate open effect rows `<|e>` while keeping the 124 unqualified `Prelude` exports unchanged.
 - **Rust-style project, visibility, and module resolution**: configures packages with `emet.toml`, follows Rust module and `pub` visibility rules, supports relative imports (`import "<path>"`) and validation-only empty imports (`import M ()`, `import "<path>" ()`) with duplicate/conflict checks (`E03009`, `E03010`) and explicit unqualified import collision checks (`E03011`, `E03012`), supports `closure_only` closure-based discovery, and rejects cyclic module dependencies at compile time.
 - **Deterministic, single-pass diagnostics (`tett23/golem` principles)**: assigns one unique error code per distinct cause, guarantees deterministic diagnostic output regardless of worker count or environment, and collects all independent errors in a single run without cascading false positives ("no whack-a-mole debugging").
 - **Strict evaluation by default with explicit `lazy`**: evaluates function arguments eagerly from left to right, memoizes zero-argument `where` bindings on demand, and uses the explicit `lazy` keyword whenever call-by-need laziness is desired (with cycle detection).
@@ -80,7 +80,7 @@ Key characteristics inherited from the initial Emet specification include:
   A returned local function keeps the bindings it needs for later calls.
 - **Koka-style algebraic effects**: tracks side effects in function arrow signatures using explicit row syntax (`<|e>` and `<E1 | e>`) without an `IO` monad or `unsafePerformIO`, and rejects unhandled effects without matching handlers at compile time.
 - **Effect row elements with literal arguments**: an element may take one literal, a tuple of literals, or a dependent parameter as its argument (`<File "data/words.tsv">`, `<Http ("GET", "example.com", 443)>`, `(path :: String) -> <File path> String`). The bare element `File` satisfies both `File` and `File "s"`, while `File "s"` satisfies only `File "s"`; duplicate labels are `E04003`. `ExportInfo` and the C ABI list such elements as strings like `File "a"`.
-- **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically (including `absurd` `()` patterns, `OrPatterns`, and Agda-style `with` abstraction), tracks QTT multiplicities (`0`, `1`, `ω` with `0`-erasure and linear checking, [ADR 0087](docs/adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)), supports row-polymorphic records `{ x :: Int | r }` and `DerivingVia` / `Generic` ([ADR 0086](docs/adr/0086-row-polymorphic-records-and-deriving-via.md)), optimizes effectful and functional code via Generalized Evidence Passing and Perceus reference counting with reuse ([ADR 0088](docs/adr/0088-evidence-passing-effects-and-perceus-reuse.md)), and guarantees mutual tail-call optimization without loop statements.
+- **Exhaustive pattern matching and guaranteed tail calls**: checks pattern exhaustiveness statically (including `absurd` `()` patterns, `OrPatterns`, and Agda-style `with` abstraction), tracks QTT multiplicities (`0`, `1`, `ω` with `0`-erasure, higher-order `%1 ->` checking, and linear closure capture validation, [ADR 0087](docs/adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md), [ADR 0092](docs/adr/0092-higher-order-qtt-function-multiplicities.md)), supports row-polymorphic records `{ x :: Int | r }` and `DerivingVia` / `Generic` ([ADR 0086](docs/adr/0086-row-polymorphic-records-and-deriving-via.md)), optimizes effectful and functional code via Generalized Evidence Passing and Perceus reference counting with reuse ([ADR 0088](docs/adr/0088-evidence-passing-effects-and-perceus-reuse.md)), and guarantees mutual tail-call optimization without loop statements.
 
 The [Typeclassopedia modules](docs/adr/0044-typeclassopedia-hierarchy.md) add standard combinators for choices, comonads, and arrows.
 Import the corresponding module to use its combinators or wrapper types.
@@ -91,7 +91,7 @@ An imported module can also be addressed by its shorter name, such as `std::Arro
 
 The `emet` command follows a Rust-toolchain-style subcommand layout with project configuration in `emet.toml`, providing the following subcommands (see [the CLI specification proposal](docs/research/cli-specification-proposal.md)):
 
-- `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries) or an optional external driver (`--mimoid` / `--emetc`).
+- `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries; `--concurrency single-thread|multi-thread`) or an optional external driver (`--mimoid` / `--emetc`).
 - `emet test`: runs standard library, golden (`--accept` / `--no-create`), property (`SampleTree` internal shrinking, `Selective`, `Fun`, LIA refinement and GADT derivation, `--falsify-replay`), `StateMachine` parallel linearizability, and `-- >>>` doc tests in parallel with `IsTest` / `Ingredient` / `localOption` / lazy `WithResource` and a binary timing cache (`--timeout`, `emet test timings`) ([ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)).
 - `emet repl`: starts an interactive evaluation session.
 - `emet lint`: runs static lint checks.
@@ -114,9 +114,9 @@ Across these pipelines, `emet` shares immutable `OnceLock` type and lowering tab
 ## Embedding Library & C ABI
 
 `emet` also builds as an `rlib`, `staticlib`, and `cdylib` (`include/emet.h`) with no third-party or C dependencies (linking only zero-dependency `mimoid`), exposing `emet::embed` (`MemorySourceProvider`, `EmbedEngine`, `LoadedProgram`, `LoadedProgram::compile`, `EmbedEngine::link_and_compile_mcore_binaries`, `EmbedCompileOptions::enable_profiling` / `CompiledProgramArtifact::profile`, `EvalConfig::enable_profiling` / `EvalStats::profile`, `Value::HostOpaque`, spread limits, `closure_only` loading, load-time `allowed_effects` enforcement with `E04010`, structured `ExportInfo` with `TypeStruct` and `AnnotationInfo`, and pure IDE queries) and a CBOR-based C ABI (`emet_bytes_new`, `emet_engine_register_host_module_cbor` with `EmetHostFnCallback`, `emet_engine_unregister_host_module`, `emet_engine_clear_host_modules`, `emet_call_cbor` with `$data.module`, `emet_compile_cbor`, `emet_ide_query_cbor` including `annotations`, `exports`, `imports`, `explain`, and annotated `document_symbols`, and `emet_explain_cbor`) for host runtimes.
-It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
+It also builds a `wasm32-wasip1` `staticlib` (`target/wasm32-wasip1/{debug,release}/libemet.a`) via `cargo build --target wasm32-wasip1 --lib --locked` without adding external WASI crates or depending on `wasi-libc`, and builds Windows native `staticlib` artifacts (`libemet.a` for `x86_64-pc-windows-gnu` and `emet.lib` for `x86_64-pc-windows-msvc`), while synchronizing embedded `mimoid::CompileOptions::default()` builds so `AbiManifest` retains reachable constructors (excluding unused built-ins and internal constructors).
 
-The integrated compiler backend is pinned to mimoid `bd58e5299905920d31942425c2497320c3ed3622`. [Emet ADR 0090](docs/adr/0090-support-mimoid-valtype-bytes.md) records the update.
+The integrated compiler backend is pinned to mimoid `755c17731763d79c7d50194cfd0f4f3ecce73952`. [Emet ADR 0098](docs/adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md) records the update, including `--concurrency` (`ConcurrencyMode::MultiThread`) and parallel multi-module parsing.
 
 ## Development
 
@@ -135,7 +135,7 @@ The hooks enforce two repository rules locally:
 
 Native CI runs lint checks, unit tests, two integration test shards, the two WASI integration test jobs, and the LSP budget checks in parallel.
 The WASI core checks use a standalone Rust test runner, and the LSP budget checks run against a release binary.
-Native CI also verifies the static musl build and the `wasm32-wasip1` `libemet.a` build. ([CI workflow](.github/workflows/ci.yml))
+Native CI also verifies the static musl build, the `wasm32-wasip1` `libemet.a` build, and the Windows `x86_64-pc-windows-gnu` (`libemet.a`) and `x86_64-pc-windows-msvc` (`emet.lib`) `staticlib` builds. ([CI workflow](.github/workflows/ci.yml))
 
 Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
 
