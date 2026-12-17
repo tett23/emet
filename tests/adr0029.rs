@@ -535,7 +535,10 @@ fn adr0029_i3_fuzz_workspace_isolated_from_root_cargo_and_musl() {
         if let Some(pkg) = line.strip_prefix("name = \"") {
             let name = pkg.trim_end_matches('"');
             assert!(
-                name == "emet" || name == "mimoid",
+                matches!(
+                    name,
+                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                ),
                 "unexpected package in root Cargo.lock: {name}"
             );
         }

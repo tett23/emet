@@ -76,8 +76,11 @@ fn adr0025_i1_cargo_deps_only_mimoid_and_static_musl_no_c_deps() {
         if let Some(pkg) = line.strip_prefix("name = \"") {
             let name = pkg.trim_end_matches('"');
             assert!(
-                name == "emet" || name == "mimoid",
-                "Cargo.lock must contain only emet and mimoid, found `{name}`"
+                matches!(
+                    name,
+                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                ),
+                "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );
         }
     }

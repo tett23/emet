@@ -197,7 +197,10 @@ fn adr0025_i1_adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
             if let Some(pkg) = line.strip_prefix("name = \"") {
                 let name = pkg.trim_end_matches('"');
                 assert!(
-                    name == "emet" || name == "mimoid",
+                    matches!(
+                        name,
+                        "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    ),
                     "unexpected package `{name}` in Cargo.lock"
                 );
             }

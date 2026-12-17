@@ -36,14 +36,15 @@ use crate::syntax::{
 use crate::typesys::{
     EffRow, ResolvedClassSites, RowTail, Ty, TypeCheckArtifacts,
     check_project_modules_with_provider_overlay_and_host,
-    check_project_modules_with_provider_overlay_host_and_options, format_scheme_for_hover,
+    check_project_modules_with_provider_overlay_host_options_profile_and_parallel,
+    format_scheme_for_hover,
 };
 
 pub use crate::syntax::{AnnotationArg, AnnotationValue};
 pub use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
 pub use mimoid::{
-    AbiCtorSig, AbiFuncSig, AbiManifest, HostDispatchMode, MeteringMode, ResourceLimits, TrapMode,
-    ValType as MimoidValType,
+    AbiCtorSig, AbiFuncSig, AbiManifest, ConcurrencyMode, HostDispatchMode, MeteringMode,
+    ResourceLimits, TrapMode, ValType as MimoidValType,
 };
 
 type HostCallInvoker<'a> = dyn FnMut(&str, Vec<Value>) -> Result<EvalResult, DiagnosticBag> + 'a;
@@ -225,6 +226,7 @@ pub struct EmbedCompileOptions {
     pub emit: EmbedEmitKind,
     pub optimize: bool,
     pub tail_call: bool,
+    pub concurrency: ConcurrencyMode,
     pub limits: ResourceLimits,
     pub host_import_module: String,
     pub host_dispatch: HostDispatchMode,
@@ -241,6 +243,7 @@ impl Default for EmbedCompileOptions {
             emit: EmbedEmitKind::Auto,
             optimize: true,
             tail_call: true,
+            concurrency: ConcurrencyMode::SingleThread,
             limits: ResourceLimits::default(),
             host_import_module: "golem_host".to_owned(),
             host_dispatch: HostDispatchMode::ContextTable,
@@ -441,13 +444,26 @@ impl EmbedEngine {
         root_dir: &Path,
         provider: &dyn SourceProvider,
     ) -> Result<LoadedProgram, DiagnosticBag> {
-        let checked = check_project_modules_with_provider_overlay_host_and_options(
+        self.load_project_with_parallel_parse(root_dir, provider, true)
+    }
+
+    /// Loads, resolves, and statically typechecks an `emet.toml` project via `provider`,
+    /// with explicit control over parallel multi-module parsing (ADR 0098).
+    pub fn load_project_with_parallel_parse(
+        &self,
+        root_dir: &Path,
+        provider: &dyn SourceProvider,
+        parallel_parse: bool,
+    ) -> Result<LoadedProgram, DiagnosticBag> {
+        let checked = check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
             root_dir,
             &BTreeMap::new(),
             provider,
             &self.host_modules,
             self.eval_config.closure_only,
             self.eval_config.allowed_effects.as_ref(),
+            None,
+            parallel_parse,
         );
         if checked.bag.has_errors(false) || checked.resolution.topological_order.is_none() {
             return Err(checked.bag);
@@ -640,6 +656,16 @@ impl EmbedEngine {
         &self,
         files: &BTreeMap<String, String>,
     ) -> Result<LoadedProgram, DiagnosticBag> {
+        self.load_memory_project_with_parallel_parse(files, true)
+    }
+
+    /// Convenience wrapper that loads an in-memory project map via [`MemorySourceProvider`]
+    /// with explicit control over parallel multi-module parsing (ADR 0098).
+    pub fn load_memory_project_with_parallel_parse(
+        &self,
+        files: &BTreeMap<String, String>,
+        parallel_parse: bool,
+    ) -> Result<LoadedProgram, DiagnosticBag> {
         let mem = MemorySourceProvider::from_files(files.clone()).map_err(|msg| {
             DiagnosticBag::new().with(Diagnostic::error(
                 DiagnosticCode::from_static("E03005"),
@@ -647,7 +673,7 @@ impl EmbedEngine {
                 msg,
             ))
         })?;
-        self.load_project(Path::new(""), &mem)
+        self.load_project_with_parallel_parse(Path::new(""), &mem, parallel_parse)
     }
 
     /// Compiles an `emet.toml` package via `provider` directly to `mcore-ir v1`/`v2` (`MCOR`) bytes.
@@ -774,6 +800,7 @@ impl EmbedEngine {
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
             enable_profiling: opts.enable_profiling,
+            concurrency: opts.concurrency,
             ..mimoid::CompileOptions::default()
         };
         let backend_timer = opts.enable_profiling.then(ProfileTimer::start);
@@ -838,6 +865,12 @@ impl LoadedProgram {
     #[must_use]
     pub const fn resolution(&self) -> &ProjectResolution {
         &self.resolution
+    }
+
+    /// Returns the parsed AST modules keyed by [`ModuleId`].
+    #[must_use]
+    pub const fn parsed_modules(&self) -> &BTreeMap<ModuleId, Module> {
+        &self.parsed_modules
     }
 
     /// Calls `fn_name` with `args` using the engine's configured [`EvalConfig`].
@@ -911,6 +944,7 @@ impl LoadedProgram {
             host_dispatch: opts.host_dispatch,
             symbol_prefix: opts.symbol_prefix.clone(),
             enable_profiling: opts.enable_profiling,
+            concurrency: opts.concurrency,
             ..mimoid::CompileOptions::default()
         };
 

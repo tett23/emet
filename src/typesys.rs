@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
-use crate::module::{ImportItems, ModuleId, ProjectResolution, resolve_project_with_options};
+use crate::module::{
+    ImportItems, ModuleId, ProjectResolution, resolve_project_with_options_and_parallel,
+};
 use crate::numeric::{BigInt, BigRat, NumericTier, join_numeric_tier};
 use crate::pattern::{
     ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
@@ -12320,7 +12322,32 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
     host_modules: &[HostModuleSpec],
     closure_only: bool,
     allowed_effects: Option<&BTreeSet<String>>,
+    profile: Option<&mut TypeCheckProfile>,
+) -> ProjectCheckOutput {
+    check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
+        dir,
+        overlay,
+        provider,
+        host_modules,
+        closure_only,
+        allowed_effects,
+        profile,
+        true,
+    )
+}
+
+/// Resolves and typechecks all modules in an `emet.toml` project with optional
+/// phase profiling (`ADR 0039`) and explicit parallel parsing control (`ADR 0098`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+    closure_only: bool,
+    allowed_effects: Option<&BTreeSet<String>>,
     mut profile: Option<&mut TypeCheckProfile>,
+    parallel_parse: bool,
 ) -> ProjectCheckOutput {
     let total_timer = profile
         .as_ref()
@@ -12330,7 +12357,14 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
         .iter()
         .map(|h| (h.module_name.as_str(), h))
         .collect();
-    let res = resolve_project_with_options(dir, overlay, provider, host_modules, closure_only);
+    let res = resolve_project_with_options_and_parallel(
+        dir,
+        overlay,
+        provider,
+        host_modules,
+        closure_only,
+        parallel_parse,
+    );
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
     let mut resolved_class_sites = BTreeMap::new();
@@ -12347,20 +12381,33 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
 
     let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
 
-    for mod_id in &order {
-        let file_label = res
-            .module_files
-            .get(mod_id)
-            .cloned()
-            .unwrap_or_else(|| module_id_file_label(mod_id));
-        let Some(src) = res.sources.get(&file_label) else {
-            continue;
-        };
-        let mut parse_bag = DiagnosticBag::new();
-        let parsed_mod = parse_module(&file_label, src, &mut parse_bag);
+    let to_parse: Vec<(ModuleId, String, &str)> = order
+        .iter()
+        .filter_map(|mod_id| {
+            let file_label = res
+                .module_files
+                .get(mod_id)
+                .cloned()
+                .unwrap_or_else(|| module_id_file_label(mod_id));
+            let src = res.sources.get(&file_label)?;
+            Some((mod_id.clone(), file_label, src))
+        })
+        .collect();
+    let parsed_results = crate::syntax::map_in_order_maybe_parallel(
+        &to_parse,
+        parallel_parse,
+        |(_, file_label, src)| {
+            let mut parse_bag = DiagnosticBag::new();
+            let parsed_mod = parse_module(file_label, src, &mut parse_bag);
+            (parsed_mod, parse_bag)
+        },
+    );
+    for ((mod_id, file_label, src), (parsed_mod, parse_bag)) in
+        to_parse.into_iter().zip(parsed_results)
+    {
         bag.extend_bag(parse_bag);
         if let Some(m) = parsed_mod {
-            parsed.insert(mod_id.clone(), (file_label, src.to_owned(), m));
+            parsed.insert(mod_id, (file_label, src.to_owned(), m));
         }
     }
 
