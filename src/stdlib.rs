@@ -3162,6 +3162,22 @@ const STD_EXPORTS: &[StdExportSig] = &[
         3,
         false,
     ),
+    pure_fn(
+        "Function",
+        "withLinear",
+        "Function.withLinear",
+        "(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> (r, a)) -> <|e> a",
+        3,
+        false,
+    ),
+    pure_fn(
+        "Function",
+        "withLinearEither",
+        "Function.withLinearEither",
+        "(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> Either (r, b) (r, a)) -> <|e> Either b a",
+        3,
+        false,
+    ),
     // ---- Tuple ----
     pure_fn("Tuple", "fst", "Tuple.fst", "(a, b) -> a", 1, false),
     pure_fn("Tuple", "snd", "Tuple.snd", "(a, b) -> b", 1, false),

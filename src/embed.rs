@@ -1077,6 +1077,7 @@ fn extract_export_parts_from_ty(
                 param,
                 effect,
                 ret,
+                ..
             } => {
                 params.push(ty_to_type_struct(param));
                 dep_params.extend(param_name.iter().cloned());
@@ -1189,6 +1190,7 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             param,
             effect,
             ret,
+            ..
         } => {
             let mut effects = Vec::new();
             let mut open_row = None;
