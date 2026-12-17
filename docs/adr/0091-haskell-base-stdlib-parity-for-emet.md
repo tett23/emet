@@ -1,6 +1,6 @@
 # ADR 0091: Haskell 標準ライブラリ互換の拡充と Emet 型システムへの最適化
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
