@@ -1,0 +1,15 @@
+{
+  "grammars": [
+    {
+      "name": "emet",
+      "scope": "source.emet",
+      "path": ".",
+      "file-types": ["emet"],
+      "highlights": "queries/highlights.scm",
+      "injections": "queries/injections.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0"
+  }
+}

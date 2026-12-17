@@ -2,7 +2,7 @@
 set -eu
 
 peg_hs_url=https://github.com/tett23/peg-hs.git
-peg_hs_rev=5c9e7040092eca6a0a7844a957aa81eaf4e2c44d
+peg_hs_rev=5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24
 cabal=${CABAL:-cabal}
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then

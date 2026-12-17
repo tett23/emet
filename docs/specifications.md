@@ -51,7 +51,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 既定の Unix 非 `musl` ビルドでは `dlopen`（`RTLD_LAZY | RTLD_LOCAL` かつ GHC RTS 常駐のための `RTLD_NODELETE`）と `dlsym` で実行時に動的ロードし、任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する。
 `run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
-外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `5c9e7040092eca6a0a7844a957aa81eaf4e2c44d` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)）。
+外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)、[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)）。
 
 `.emet` のソースは、実行ファイルに埋め込んだ文法 `grammar/Emet.hpeg` で peg-hs が解析し、`cst_to_module`（`src/cst.rs`）がその構文木を `Module` と診断に変える（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
 コマンド、埋め込みライブラリ、C ABI、標準ライブラリの読み込み、整形器、および LSP は、どれも同じ解析の手段（`src/parser_backend.rs`）で解析する。
@@ -75,6 +75,10 @@ CI の単体テスト、結合テスト、WASI の回帰テスト、LSP の予�
 このスクリプトは、キャッシュに固定した版が無いときだけ peg-hs をビルドする。
 `musl` のジョブは libpeghs を使えないので、引数 `cli` で `PEG_HS` だけを渡す。
 ほかのジョブは、引数 `all` で `PEG_HS` と `LIBPEGHS` を渡す（[Emet ADR 0070](adr/0070-fit-peg-hs-into-ci-and-fuzzing.md)）。
+
+エディタ用のシンタックスハイライト定義は、`grammar/Emet.hpeg` の `%highlight` 注釈から `scripts/gen-highlight.sh` で生成し、`editors/textmate/emet.tmLanguage.json` と `editors/tree-sitter-emet/` に置く（[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)）。
+生成するときは `PEG_HS` に `peg-hs` 実行ファイルのパスを指定して `sh scripts/gen-highlight.sh` を実行し、TextMate 文法ファイルならびに tree-sitter の `grammar.js`、`src/scanner.c`、`queries/highlights.scm`、`queries/injections.scm`、および `tree-sitter.json` を出力する。
+`tree-sitter generate` による `src/parser.c` の生成物と `src/lsp.rs` の LSP `semantic_tokens` 実装は、この生成処理の対象に含めない。
 
 peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さを制限しない復号器 `parse_unbounded_cbor` と `parse_unbounded_cbor_reader`（`src/cbor.rs`）で復号する（[ADR 0068](adr/0068-loosen-recovery-parity-and-traverse-trees-without-recursion.md)）。
 この復号器は、読みかけの配列と写像をヒープ上のスタックに積み、再帰を使わない。
@@ -798,3 +802,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0092: 高階関数型における QTT 多重度（%1 ->）の保持と検査](adr/0092-higher-order-qtt-function-multiplicities.md)（`accepted`）
 - [ADR 0093: explain 診断コードの先頭 2 桁カテゴリ割当を確定する](adr/0093-diagnostic-code-prefix-allocation.md)（`accepted`）
 - [ADR 0095: エントリ閉包指定と純粋 Wasm コンパイル制約検査を C FFI に追加する](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)（`accepted`）
+- [ADR 0096: peg-hs を HEAD（5d4e8fc）へ更新し highlight 生成機能に追従する](adr/0096-sync-peg-hs-head-and-highlight-generation.md)（`accepted`）
