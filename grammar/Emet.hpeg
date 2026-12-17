@@ -136,7 +136,6 @@
 %inline Seps
 %inline DeclBody
 %inline BlockSep
-%inline QualSeg
 %inline GadtSep
 %inline Atom
 %inline Atom_N
@@ -250,9 +249,7 @@ VisScope <- CtxPackage
           / CtxSuper
           / KwIn (SpN ModSeg (SpN ColonColon SpN ModSeg)*)?
 
-ModSeg <- Lower / Upper
-
-QualSeg <- Lower / Upper / &('for' !IdentCont) DisallowedKw
+ModSeg <- Lower / Upper / &('for' !IdentCont) DisallowedKw
 
 # --- import
 
@@ -710,11 +707,11 @@ AnonRecordE_N <- SpN LBrace SpN RBrace
 
 RecordUpdateOp <- SpN Lower (SpN ColonEq / SpN Eq) SpN Expr_N
 
-QualE <- Sp Upper (Sp Dot Sp QualSeg)+
-        / Sp ModSeg (Sp ColonColon SpN QualSeg)+
+QualE <- Sp Upper (Sp Dot Sp ModSeg)+
+        / Sp ModSeg (Sp ColonColon SpN ModSeg)+
 
-QualE_N <- SpN Upper (SpN Dot SpN QualSeg)+
-        / SpN ModSeg (SpN ColonColon SpN QualSeg)+
+QualE_N <- SpN Upper (SpN Dot SpN ModSeg)+
+        / SpN ModSeg (SpN ColonColon SpN ModSeg)+
 
 ConE <- Sp Upper
 
