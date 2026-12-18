@@ -1,6 +1,6 @@
 # ADR 0113: mimoid を 6400689 へ更新し mcore-ir の ValType タグ 6..=8 に対応する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
