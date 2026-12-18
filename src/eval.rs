@@ -15428,8 +15428,8 @@ impl<'a> Machine<'a> {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(read_for_type_expr(s, hint))
             }
-            ("Read.readInt", [RuntimeVal::String(s)]) => match s.trim().parse::<i64>() {
-                Ok(v) => Ok(make_just(RuntimeVal::Int(BigInt::from_i64(v)))),
+            ("Read.readInt", [RuntimeVal::String(s)]) => match BigInt::from_decimal(s.trim()) {
+                Ok(v) => Ok(make_just(RuntimeVal::Int(v))),
                 Err(_) => Ok(make_nothing()),
             },
             ("Enum.succ", [v]) => enum_step(v, 1),

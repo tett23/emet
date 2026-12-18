@@ -1580,7 +1580,7 @@ pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
         ("Alternative" | "MonadPlus", "List") => "List",
         ("Applicative" | "Functor" | "Show", "Identity") => "Identity",
         ("Show", "Nat") => "Nat",
-        ("Show", "Int") => "Int",
+        ("Read" | "Show", "Int") => "Int",
         ("Show", "Rat") => "Rat",
         ("Arrow" | "ArrowApply", "__Fun") => "__Fun",
         ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => "Kleisli",

@@ -121,12 +121,14 @@ all p (x : xs) = p x ? all p xs : False
 pub sum :: List Int -> Int
 sum xs = foldl' addStep 0 xs
   where {
+    addStep :: Int -> Int -> Int
     addStep a b = a + b
   }
 
 pub product :: List Int -> Int
 product xs = foldl' mulStep 1 xs
   where {
+    mulStep :: Int -> Int -> Int
     mulStep a b = a * b
   }
 

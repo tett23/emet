@@ -1981,7 +1981,6 @@ fn lower_function_body(
     // Collect where bindings from the last equation (visible across all equations).
     let mut where_thunks: Vec<(String, CoreExpr)> = Vec::new();
     let mut fn_scope = parent_scope.clone();
-    fn_scope.where_fns.clear();
 
     if let Some(last_eq) = eqs.last() {
         let mut thunk_names: BTreeSet<String> = BTreeSet::new();
