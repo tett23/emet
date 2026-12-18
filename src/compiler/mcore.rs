@@ -1413,7 +1413,10 @@ fn resolve_reachable_stdlib_funcs(
     let mut std_cache: BTreeMap<String, LoweredPackage> = BTreeMap::new();
 
     while let Some(target) = worklist.pop() {
-        if defined.contains(&target) || !visited.insert(target.clone()) {
+        if defined.contains(&target)
+            || crate::compiler::mssa::is_vm_intrinsic(&target)
+            || !visited.insert(target.clone())
+        {
             continue;
         }
         let Some((mod_part, fn_name)) = target.rsplit_once('.') else {
