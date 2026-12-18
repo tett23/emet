@@ -824,5 +824,5 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0104: peg-hs を HEAD（15f8709）へ更新する](adr/0104-sync-peg-hs-15f8709.md)（`accepted`）
 - [ADR 0105: Windows ネイティブ完全対応と import パス区切りの `/` 統一](adr/0105-windows-native-and-slash-import-paths.md)（`accepted`）
 - [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
-- [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted-pending`）
+- [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted`）
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）

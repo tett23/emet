@@ -10,9 +10,9 @@ use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendPrimOp, FrontendRecBinding,
     FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_EXT_V2,
     MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
-    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2,
-    MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
-    MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir, lower_core_to_mcore_ir,
+    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC,
+    MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH,
+    compile_source_to_mcore_ir, lower_core_to_mcore_ir,
 };
 use emet::compiler::mssa::lower_mcore_to_mssa;
 use emet::compiler::{

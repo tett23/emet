@@ -1,6 +1,6 @@
 # ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

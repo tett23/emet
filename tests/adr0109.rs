@@ -5,9 +5,8 @@ use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendInlineHint, FrontendPrimOp,
     FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_EXT_V2,
     MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
-    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2,
-    MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
-    compile_source_to_mcore_ir,
+    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC,
+    MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2, compile_source_to_mcore_ir,
 };
 use emet::diagnostic::DiagnosticCode;
 
@@ -92,7 +91,12 @@ fn adr0109_i1_v2_flags_0x007f_unique_params_and_inline_hint_roundtrip_and_reject
         FrontendInlineHint::Always,
         FrontendInlineHint::Never,
     ] {
-        let mut mh = make_v2_module(vec!["x"], BTreeSet::new(), hint, FrontendExpr::Var("x".to_owned()));
+        let mut mh = make_v2_module(
+            vec!["x"],
+            BTreeSet::new(),
+            hint,
+            FrontendExpr::Var("x".to_owned()),
+        );
         if hint == FrontendInlineHint::None {
             mh.schema_version = MCORE_IR_SCHEMA_VERSION;
         }
@@ -203,7 +207,8 @@ fn adr0109_i2_primop_59_to_65_v2_roundtrip_and_v1_rejection() {
     v1_bytes[5] = 0;
     v1_bytes[6] = 0;
     v1_bytes[7] = 0;
-    let err_v1 = FrontendCoreModule::from_binary_bytes(&v1_bytes).expect_err("reject PrimOp 59 in v1");
+    let err_v1 =
+        FrontendCoreModule::from_binary_bytes(&v1_bytes).expect_err("reject PrimOp 59 in v1");
     assert!(has_diag_code(&err_v1, "E09006"));
 }
 
@@ -233,12 +238,10 @@ fn adr0109_i3_emet_lowering_defaults_and_mcore_ir_preserves_v2_hints_and_primops
         FrontendInlineHint::Inlinable,
         FrontendExpr::Prim {
             op: FrontendPrimOp::BytesGetU32,
-            args: vec![
-                FrontendExpr::Prim {
-                    op: FrontendPrimOp::ExactSmallVal,
-                    args: vec![FrontendExpr::Var("x".to_owned())],
-                },
-            ],
+            args: vec![FrontendExpr::Prim {
+                op: FrontendPrimOp::ExactSmallVal,
+                args: vec![FrontendExpr::Var("x".to_owned())],
+            }],
         },
     );
     let rich_bytes = rich.to_binary_bytes().expect("encode rich v2");
