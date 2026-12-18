@@ -1,6 +1,6 @@
 # ADR 0107: `emet help` コマンドの `--ai` 構造化 JSON 出力とネスト解決、および引数なし起動時の案内
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

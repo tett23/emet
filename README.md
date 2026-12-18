@@ -102,7 +102,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 - `emet fmt`: formats source files losslessly (with `--check` support).
 - `emet lsp`: starts the Language Server Protocol server.
 - `emet explain`: lists diagnostic codes or prints detailed explanations for given codes.
-- `emet help`: prints command and subcommand help.
+- `emet help`: prints human-readable or `--ai` structured JSON help for root and nested subcommands (e.g. `emet help test timings --ai`) ([ADR 0107](docs/adr/0107-cli-help-human-and-ai-json.md)).
 
 The [runnable examples](examples/tests) show unit, property, and documentation tests.
 From the repository root, run the [unit test example](examples/tests/Double.emet) with `emet test examples/tests/Double.emet --seed 7 --no-history --format json`.

@@ -106,7 +106,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 - `emet fmt`：ソースコードを損失なく整形する（`--check` に対応）。
 - `emet lsp`：Language Server Protocol サーバーを起動する。
 - `emet explain`：診断およびエラーコードの一覧や詳細解説を表示する。
-- `emet help`：コマンドおよびサブコマンドのヘルプを表示する。
+- `emet help`：ルートおよびネストしたサブコマンド（例：`emet help test timings --ai`）の人間向けヘルプまたは `--ai` 構造化 JSON ヘルプを表示する（[ADR 0107](docs/adr/0107-cli-help-human-and-ai-json.md)）。
 
 [実行できる見本](examples/tests)には、単体テスト、プロパティテスト、ドキュメントテストがある。
 リポジトリのルートで `emet test examples/tests/Double.emet --seed 7 --no-history --format json` を実行すると、[単体テストの見本](examples/tests/Double.emet)を試せる。
