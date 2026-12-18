@@ -1538,14 +1538,14 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         host_effects,
         funcs,
     };
+    if let Some(bundle) = haskell_bundle {
+        crate::haskell_import::merge_haskell_into_frontend(&mut module, bundle)?;
+    }
+    super::byte_text_lowering::lower_byte_text_builtins(&mut module);
     if module.has_v2_features() {
         module.schema_version = MCORE_IR_SCHEMA_VERSION_V2;
     }
-    if let Some(bundle) = haskell_bundle {
-        crate::haskell_import::merge_haskell_into_frontend(&mut module, bundle)?;
-    } else {
-        module.validate()?;
-    }
+    module.validate()?;
     Ok(module)
 }
 
