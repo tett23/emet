@@ -1,6 +1,6 @@
 # ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
