@@ -153,7 +153,7 @@ impl EmetManifest {
         root_dir: &Path,
         provider: &dyn SourceProvider,
     ) -> Result<Self, DiagnosticBag> {
-        let manifest_path = root_dir.join(MANIFEST_FILENAME);
+        let manifest_path = provider.join(root_dir, Path::new(MANIFEST_FILENAME));
         let source = match provider.read_file(&manifest_path) {
             Ok(text) => text,
             Err(err) => {
@@ -271,7 +271,7 @@ pub fn find_manifest_root_with_provider(
         .canonicalize(base)
         .unwrap_or_else(|_| base.to_path_buf());
     for candidate in search_start.ancestors() {
-        if provider.is_file(&candidate.join(MANIFEST_FILENAME)) {
+        if provider.is_file(&provider.join(candidate, Path::new(MANIFEST_FILENAME))) {
             let canonical = provider
                 .canonicalize(candidate)
                 .unwrap_or_else(|_| candidate.to_path_buf());
