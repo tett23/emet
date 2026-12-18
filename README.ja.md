@@ -42,10 +42,10 @@ Emet で検証する peg-hs を用意するには、まだ存在しない配置�
 Linux では `patchelf` も必要になる。
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-7b924e0"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-3ec8b81"
 ```
 
-スクリプトは `7b924e0cf395b12bd7a2484c07a510199daa4201` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+スクリプトは `3ec8b813e6fa09bebc828864abd2239418058e99` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
 `LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
 `emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
@@ -123,7 +123,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` は外部クレート依存ゼロの `mimoid`（および既定 feature `haskell-import` 下の任意依存 `mimoid-hs`）のみをリンクして `rlib`、`staticlib`、および `cdylib`（`include/emet.h`）としてビルドでき、`emet::embed`（`MemorySourceProvider`、`EmbedEngine`、`LoadedProgram`、`LoadedProgram::compile`、`EmbedEngine::link_and_compile_mcore_binaries`、`EmbedCompileOptions::enable_profiling` と `CompiledProgramArtifact::profile`、`EvalConfig::enable_profiling` と `EvalStats::profile`、`Value::HostOpaque`、展開上限、`closure_only` 読み込み、ロード時 `allowed_effects` 検査の `E04010`、`TypeStruct` と `AnnotationInfo` を含む構造化 `ExportInfo`、および純粋 IDE クエリ）と CBOR ベースの C ABI（`emet_bytes_new`、`EmetHostFnCallback` 付きの `emet_engine_register_host_module_cbor`、`emet_engine_unregister_host_module`、`emet_engine_clear_host_modules`、`$data.module` 出力付きの `emet_call_cbor`、`emet_compile_cbor`、`annotations`、`exports`、`imports`、`explain`、および注釈付き `document_symbols` に対応した `emet_ide_query_cbor`、ならびに `emet_explain_cbor`）を提供する。
 さらに外部の WASI クレートや `wasi-libc` に依存せず、`cargo build --target wasm32-wasip1 --lib --locked` で `wasm32-wasip1` 向け `staticlib`（`target/wasm32-wasip1/{debug,release}/libemet.a`）も構築でき、Windows ネイティブターゲット（`x86_64-pc-windows-gnu` の `libemet.a` および `x86_64-pc-windows-msvc` の `emet.lib`）向け `staticlib` ビルドにも対応しており、内蔵 `mimoid` との `CompileOptions::default()` 同期により `AbiManifest` は到達可能なコンストラクタのみ（未使用の組込や内部コンストラクタを除外）を保持する。
 
-内蔵コンパイラバックエンドは mimoid の `45927339e2e2198ea44bd4cac23609f2fff18eec` に固定している。更新および `--concurrency`（`ConcurrencyMode::MultiThread`）、複数モジュール並列パース、`mimoid-hs` 連携、ならびに Windows ネイティブ対応の経緯は [Emet ADR 0098](docs/adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)、[ADR 0103](docs/adr/0103-import-haskell-modules-via-mimoid.md)、および [ADR 0105](docs/adr/0105-windows-native-and-slash-import-paths.md) を参照。
+内蔵コンパイラバックエンドは mimoid の `b6314784cd68d07c44837608b78df65d9150c761` に固定している。更新および `--concurrency`（`ConcurrencyMode::MultiThread`）、複数モジュール並列パース、`mimoid-hs` 連携、ならびに Windows ネイティブ対応の経緯は [Emet ADR 0098](docs/adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)、[ADR 0103](docs/adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0105](docs/adr/0105-windows-native-and-slash-import-paths.md)、および [ADR 0108](docs/adr/0108-sync-mimoid-and-peg-hs-head.md) を参照。
 
 ## 開発
 

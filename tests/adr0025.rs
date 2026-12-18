@@ -300,7 +300,9 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
             ret_type: FrontendValType::Unknown,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::BigIntLit {
                 neg: true,
                 words: vec![u64::MAX; MAX_EXACT_INT_WORDS],
@@ -610,7 +612,9 @@ fn adr0025_a2_mcor_v2_host_effects_host_opaque_and_4096_bit_roundtrip() {
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::Let {
                 name: "b".to_owned(),
                 value: Box::new(FrontendExpr::BigIntLit {

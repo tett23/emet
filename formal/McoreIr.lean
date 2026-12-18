@@ -535,8 +535,8 @@ theorem handlerKind_unique (e : ClauseExpr) :
 /-- Maximum 64-bit limbs allowed in `FrontendExpr::BigIntLit` (`src/compiler/mcore_ir.rs::MAX_EXACT_INT_WORDS`). -/
 def maxExactIntWords : Nat := 64
 
-/-- Known v2 flag mask (`0x001F = 31`). -/
-def v2KnownFlagsMask : Nat := 31
+/-- Known v2 flag mask (`0x007F = 127`). -/
+def v2KnownFlagsMask : Nat := 127
 
 /-- Models `parse_frontend_core_binary` header `(schema_version, flags)` validation. -/
 def validHeaderFlags (ver flags : Nat) : Bool :=
@@ -549,12 +549,12 @@ theorem v1_flags_must_be_zero (flags : Nat) :
   exact h
 
 theorem v2_flags_within_known_mask (flags : Nat) :
-    validHeaderFlags 2 flags = true → flags ≤ 31 := by
+    validHeaderFlags 2 flags = true → flags ≤ 127 := by
   intro h
   simp [validHeaderFlags, v2KnownFlagsMask] at h
   exact h
 
-theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 31 < flags) :
+theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 127 < flags) :
     validHeaderFlags 2 flags = false := by
   simp [validHeaderFlags, v2KnownFlagsMask]
   omega
@@ -587,15 +587,15 @@ theorem invalid_v2_valTypeTag_rejected (tag : Nat) (h : 5 < tag) :
   simp [validValTypeTag]
   omega
 
-/-- Models `decode_prim_op` tag validation (`v1`: `0..=13`, `v2`: `0..=58`). -/
+/-- Models `decode_prim_op` tag validation (`v1`: `0..=13`, `v2`: `0..=65`). -/
 def validPrimOpTag (ver tag : Nat) : Bool :=
-  (ver == 1 && tag ≤ 13) || (ver == 2 && tag ≤ 58)
+  (ver == 1 && tag ≤ 13) || (ver == 2 && tag ≤ 65)
 
 theorem v1_primOpTag_bounded (tag : Nat) (h : validPrimOpTag 1 tag = true) : tag ≤ 13 := by
   simp [validPrimOpTag] at h
   exact h
 
-theorem v2_primOpTag_bounded (tag : Nat) (h : validPrimOpTag 2 tag = true) : tag ≤ 58 := by
+theorem v2_primOpTag_bounded (tag : Nat) (h : validPrimOpTag 2 tag = true) : tag ≤ 65 := by
   simp [validPrimOpTag] at h
   exact h
 
@@ -604,9 +604,22 @@ theorem invalid_v1_primOpTag_rejected (tag : Nat) (h : 13 < tag) :
   simp [validPrimOpTag]
   omega
 
-theorem invalid_v2_primOpTag_rejected (tag : Nat) (h : 58 < tag) :
+theorem invalid_v2_primOpTag_rejected (tag : Nat) (h : 65 < tag) :
     validPrimOpTag 2 tag = false := by
   simp [validPrimOpTag]
+  omega
+
+/-- Models `decode_inline_hint` tag validation (`0..=3`: `None`, `Inlinable`, `Always`, `Never`). -/
+def validInlineHintTag (tag : Nat) : Bool :=
+  decide (tag ≤ 3)
+
+theorem inlineHintTag_bounded (tag : Nat) (h : validInlineHintTag tag = true) : tag ≤ 3 := by
+  simp [validInlineHintTag] at h
+  exact h
+
+theorem invalid_inlineHintTag_rejected (tag : Nat) (h : 3 < tag) :
+    validInlineHintTag tag = false := by
+  simp [validInlineHintTag]
   omega
 
 /-- Models `BigIntLit` limb count bound `words.len() ≤ MAX_EXACT_INT_WORDS`. -/

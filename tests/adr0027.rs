@@ -9,9 +9,10 @@ use emet::compiler::mcore::{
 use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendPrimOp, FrontendRecBinding,
     FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_EXT_V2,
-    MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2,
-    MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
-    MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir, lower_core_to_mcore_ir,
+    MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
+    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC,
+    MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH,
+    compile_source_to_mcore_ir, lower_core_to_mcore_ir,
 };
 use emet::compiler::mssa::lower_mcore_to_mssa;
 use emet::compiler::{
@@ -57,7 +58,9 @@ fn empty_module_with_body(name: &str, body: FrontendExpr) -> FrontendCoreModule 
             ret_type: FrontendValType::Unknown,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body,
         }],
     }
@@ -68,7 +71,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "45927339e2e2198ea44bd4cac23609f2fff18eec";
+    let expected_rev = "b6314784cd68d07c44837608b78df65d9150c761";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -146,7 +149,9 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
             ret_type: FrontendValType::Float64,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::Var("x".to_owned()),
         }],
     };
@@ -170,6 +175,8 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     assert_eq!(MCORE_BIN_FLAG_LETREC, 0x0004);
     assert_eq!(MCORE_BIN_FLAG_EXT_V2, 0x0008);
     assert_eq!(MCORE_BIN_FLAG_MUT_EXC_V2, 0x0010);
+    assert_eq!(MCORE_BIN_FLAG_UNIQUE_V2, 0x0020);
+    assert_eq!(MCORE_BIN_FLAG_INLINE_HINT_V2, 0x0040);
     assert_eq!(
         MCORE_BIN_KNOWN_FLAGS_V2,
         MCORE_BIN_FLAG_HOST_EFFECTS
@@ -177,8 +184,10 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             | MCORE_BIN_FLAG_LETREC
             | MCORE_BIN_FLAG_EXT_V2
             | MCORE_BIN_FLAG_MUT_EXC_V2
+            | MCORE_BIN_FLAG_UNIQUE_V2
+            | MCORE_BIN_FLAG_INLINE_HINT_V2
     );
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x001F);
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x007F);
 
     // 1. Legacy module without v2 features stays schema_version = 1, flags = 0.
     let v1_bytes = compile_source_to_mcore_ir(
@@ -288,7 +297,9 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             ret_type: FrontendValType::Float64,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body,
         }],
     };
@@ -308,11 +319,11 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     // FloatLit equality follows to_bits(): +0.0 != -0.0.
     assert_ne!(FrontendExpr::FloatLit(0.0), FrontendExpr::FloatLit(-0.0));
 
-    // 3. Unknown v2 header flag >= 0x0020 rejected with E09004.
+    // 3. Unknown v2 header flag >= 0x0080 rejected with E09004.
     let mut bad_flag_bytes = encoded.clone();
-    bad_flag_bytes[6] = 0x20;
+    bad_flag_bytes[6] = 0x80;
     bad_flag_bytes[7] = 0x00;
-    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0020");
+    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0080");
     assert!(
         err.resolve()
             .iter()
@@ -388,7 +399,9 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             ret_type: FrontendValType::Float64,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::UnitLit,
         }],
     };
@@ -595,7 +608,9 @@ bad _x = a
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::Prim {
                 op: FrontendPrimOp::Add,
                 args: vec![
@@ -675,7 +690,7 @@ fn adr0027_i4_formal_mcore_ir_v2_mask_31_and_tag_29_termination_without_sorry() 
     assert!(!lean_src.contains("admit"));
 
     for sym in [
-        "def v2KnownFlagsMask : Nat := 31",
+        "def v2KnownFlagsMask : Nat := 127",
         "validHeaderFlags",
         "v2_flags_within_known_mask",
         "invalid_v2_flags_rejected",
@@ -695,8 +710,8 @@ fn adr0027_i4_formal_mcore_ir_v2_mask_31_and_tag_29_termination_without_sorry() 
     }
 
     assert!(
-        lean_src.contains("flags ≤ 31") && lean_src.contains("31 < flags"),
-        "McoreIr.lean theorems must verify mask 31"
+        lean_src.contains("flags ≤ 127") && lean_src.contains("127 < flags"),
+        "McoreIr.lean theorems must verify mask 127"
     );
     for tag_marker in ["tag = 25", "tag = 26", "tag = 27", "tag = 28", "tag = 29"] {
         assert!(
@@ -751,7 +766,9 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
                 ret_type: FrontendValType::Float64,
                 constraints: Vec::new(),
                 erased_params: BTreeSet::new(),
+                unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: Default::default(),
                 body: FrontendExpr::Prim {
                     op: FrontendPrimOp::FAdd,
                     args: vec![
@@ -768,7 +785,9 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
                 ret_type: FrontendValType::Scalar,
                 constraints: Vec::new(),
                 erased_params: BTreeSet::new(),
+                unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: Default::default(),
                 body: FrontendExpr::Let {
                     name: "r".to_owned(),
                     value: Box::new(FrontendExpr::Prim {
@@ -834,7 +853,9 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::LetRec {
                 bindings: vec![
                     FrontendRecBinding {
@@ -917,7 +938,7 @@ fn adr0038_a3_adr0027_a3_docs_specifications_formal_table_and_readme_synced() {
 
     assert!(adr27.contains("Status: superseded ["));
     assert!(specs.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`"));
-    assert!(specs.contains("0x001F") || specs.contains("0x001f"));
+    assert!(specs.contains("0x007F") || specs.contains("0x007f"));
     assert!(specs.contains("--link-mcor"));
     assert!(specs.contains("link_and_compile_mcore_binaries"));
     assert!(!roadmap.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md"));
