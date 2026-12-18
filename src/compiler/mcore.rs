@@ -519,6 +519,7 @@ struct FnLowerScope {
     qualified_aliases: BTreeMap<String, String>,
     where_fns: BTreeMap<String, WhereFnInfo>,
     var_types: BTreeMap<String, String>,
+    var_type_exprs: BTreeMap<String, TypeExpr>,
     spec_type_map: BTreeMap<String, String>,
     dict_params: BTreeMap<String, String>,
     /// Types instantiated for the constrained function's type variables in
@@ -698,6 +699,7 @@ impl LowerCtx {
             qualified_aliases: pending.qualified_aliases,
             where_fns: BTreeMap::new(),
             var_types,
+            var_type_exprs: BTreeMap::new(),
             spec_type_map: BTreeMap::new(),
             dict_params: BTreeMap::new(),
             evidence,
@@ -758,6 +760,7 @@ impl LowerCtx {
             qualified_aliases: pending.qualified_aliases,
             where_fns: BTreeMap::new(),
             var_types,
+            var_type_exprs: BTreeMap::new(),
             spec_type_map,
             dict_params: BTreeMap::new(),
             evidence: BTreeMap::new(),
@@ -923,6 +926,23 @@ fn lower_modules_to_mcore_internal(
                     (dep_name.clone(), exp.name.clone()),
                     exp.wrapper_symbol.clone(),
                 );
+                let ret_head = match &exp.ret_ty {
+                    crate::haskell_import::HsBoundaryTy::ByteString => Some("ByteString"),
+                    crate::haskell_import::HsBoundaryTy::Text => Some("Text"),
+                    crate::haskell_import::HsBoundaryTy::Int => Some("Int"),
+                    crate::haskell_import::HsBoundaryTy::Bool => Some("Bool"),
+                    crate::haskell_import::HsBoundaryTy::Char => Some("Char"),
+                    crate::haskell_import::HsBoundaryTy::Float => Some("Float"),
+                    crate::haskell_import::HsBoundaryTy::Unit => Some("Unit"),
+                    crate::haskell_import::HsBoundaryTy::List(_) => Some("List"),
+                    crate::haskell_import::HsBoundaryTy::Maybe(_) => Some("Maybe"),
+                    crate::haskell_import::HsBoundaryTy::Either(_, _) => Some("Either"),
+                    _ => None,
+                };
+                if let Some(rh) = ret_head {
+                    ctx.fn_ret_types
+                        .insert(exp.wrapper_symbol.clone(), rh.to_owned());
+                }
             }
         }
     }
@@ -1238,6 +1258,7 @@ fn lower_modules_to_mcore_internal(
             qualified_aliases: inst.qualified_aliases,
             where_fns: BTreeMap::new(),
             var_types: BTreeMap::new(),
+            var_type_exprs: BTreeMap::new(),
             spec_type_map,
             dict_params: BTreeMap::new(),
             evidence: BTreeMap::new(),
@@ -1261,6 +1282,7 @@ fn lower_modules_to_mcore_internal(
             .as_ref()
             .map(|t| return_type_after_arity(t, arity));
         let mut var_types = BTreeMap::new();
+        let mut var_type_exprs = BTreeMap::new();
         if let Some(sig) = &pfn.full_sig {
             let empty_map = BTreeMap::new();
             for (idx, ty_opt) in collect_param_type_heads(sig, arity, &empty_map)
@@ -1269,6 +1291,11 @@ fn lower_modules_to_mcore_internal(
             {
                 if let Some(t) = ty_opt {
                     var_types.insert(format!("_arg_{idx}"), t);
+                }
+            }
+            for (idx, ty_opt) in collect_param_type_exprs(sig, arity).into_iter().enumerate() {
+                if let Some(t) = ty_opt {
+                    var_type_exprs.insert(format!("_arg_{idx}"), t);
                 }
             }
         }
@@ -1280,6 +1307,7 @@ fn lower_modules_to_mcore_internal(
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
                 var_types,
+                var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params: BTreeMap::new(),
                 evidence: BTreeMap::new(),
@@ -1310,6 +1338,7 @@ fn lower_modules_to_mcore_internal(
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
                 var_types,
+                var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params,
                 evidence: BTreeMap::new(),
@@ -2097,6 +2126,11 @@ fn lower_function_body(
             };
             let warity = weqs.first().map_or(0, |e| e.params.len());
             if warity == 0 && weqs.len() == 1 {
+                if let EqBody::Simple(e) = &weqs[0].body
+                    && let Some(ty) = infer_expr_type_head(ctx, &e.node, &fn_scope)
+                {
+                    fn_scope.var_types.insert(wname.clone(), ty);
+                }
                 let val = lower_eq_body(ctx, &weqs[0].body, &fn_scope, true, bag)?;
                 where_thunks.push((wname.clone(), val));
             }
@@ -2106,6 +2140,7 @@ fn lower_function_body(
         for (lifted_name, weqs, captures) in pending_local_fns {
             let mut sub_scope = fn_scope.clone();
             sub_scope.var_types.clear();
+            sub_scope.var_type_exprs.clear();
             let mut lifted =
                 lower_function(ctx, &lifted_name, false, None, &weqs, &sub_scope, bag)?;
             if !captures.is_empty() {
@@ -2124,6 +2159,9 @@ fn lower_function_body(
             let arg_name = format!("_arg_{p_idx}");
             if let Some(arg_ty) = fn_scope.var_types.get(&arg_name).cloned() {
                 bind_pattern_var_types(&pat.node, &arg_ty, &mut eq_scope.var_types);
+            }
+            if let Some(arg_te) = fn_scope.var_type_exprs.get(&arg_name).cloned() {
+                bind_pattern_type_exprs(&pat.node, &arg_te, &mut eq_scope);
             }
         }
         let on_match = lower_eq_body(ctx, &eq.body, &eq_scope, true, bag)?;
@@ -2200,6 +2238,94 @@ fn bind_pattern_var_types(pat: &Pattern, ty: &str, out: &mut BTreeMap<String, St
             out.insert(v.clone(), ty.to_owned());
         }
         Pattern::Lazy(inner) => bind_pattern_var_types(&inner.node, ty, out),
+        _ => {}
+    }
+}
+
+fn collect_param_type_exprs(ty: &TypeExpr, arity: usize) -> Vec<Option<TypeExpr>> {
+    let mut out = Vec::with_capacity(arity);
+    let mut cur = ty;
+    for _ in 0..arity {
+        while let TypeExpr::Constrained { ty: inner, .. }
+        | TypeExpr::EffectAnnotated { ty: inner, .. }
+        | TypeExpr::Lazy(inner) = cur
+        {
+            cur = &inner.node;
+        }
+        match cur {
+            TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+                out.push(Some(param.node.clone()));
+                cur = &ret.node;
+            }
+            _ => out.push(None),
+        }
+    }
+    out
+}
+
+fn bind_pattern_type_exprs(pat: &Pattern, ty: &TypeExpr, scope: &mut FnLowerScope) {
+    let inner_ty = match ty {
+        TypeExpr::Lazy(inner) | TypeExpr::EffectAnnotated { ty: inner, .. } => &inner.node,
+        other => other,
+    };
+    match pat {
+        Pattern::Var(v) => {
+            scope.var_type_exprs.insert(v.clone(), inner_ty.clone());
+            if let Some(head) = type_expr_head_name(inner_ty) {
+                scope.var_types.insert(v.clone(), head);
+            }
+        }
+        Pattern::Lazy(inner) => bind_pattern_type_exprs(&inner.node, inner_ty, scope),
+        Pattern::Cons(h, t) => {
+            let elem = match inner_ty {
+                TypeExpr::App(f, e) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
+                    Some(&e.node)
+                }
+                _ => None,
+            };
+            if let Some(elem_ty) = elem {
+                bind_pattern_type_exprs(&h.node, elem_ty, scope);
+                bind_pattern_type_exprs(&t.node, inner_ty, scope);
+            }
+        }
+        Pattern::List(elems) => {
+            let elem = match inner_ty {
+                TypeExpr::App(f, e) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
+                    Some(&e.node)
+                }
+                _ => None,
+            };
+            if let Some(elem_ty) = elem {
+                for el in elems {
+                    bind_pattern_type_exprs(&el.node, elem_ty, scope);
+                }
+            }
+        }
+        Pattern::Tuple(elems) => {
+            if let TypeExpr::Tuple(tys) = inner_ty
+                && tys.len() == elems.len()
+            {
+                for (el, el_ty) in elems.iter().zip(tys.iter()) {
+                    bind_pattern_type_exprs(&el.node, &el_ty.node, scope);
+                }
+            }
+        }
+        Pattern::Con { name, args } if name == "Just" && args.len() == 1 => {
+            if let TypeExpr::App(f, inner) = inner_ty
+                && matches!(&f.node, TypeExpr::Con(c) if c == "Maybe")
+            {
+                bind_pattern_type_exprs(&args[0].node, &inner.node, scope);
+            }
+        }
+        Pattern::Con { name, args } if (name == "Left" || name == "Right") && args.len() == 1 => {
+            if let TypeExpr::App(f, r) = inner_ty
+                && let TypeExpr::App(e, l) = &f.node
+                && matches!(&e.node, TypeExpr::Con(c) if c == "Either")
+            {
+                let chosen = if name == "Left" { &l.node } else { &r.node };
+                bind_pattern_type_exprs(&args[0].node, chosen, scope);
+            }
+        }
         _ => {}
     }
 }
@@ -2548,6 +2674,28 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
             then_br, else_br, ..
         } => infer_expr_type_head(ctx, &then_br.node, scope)
             .or_else(|| infer_expr_type_head(ctx, &else_br.node, scope)),
+        Expr::Qualified(segs) => infer_qualified_ret_head(ctx, segs, scope),
+        Expr::FieldAccess { target, field } => {
+            if let Some((alias, segs)) = extract_field_chain(&target.node, field)
+                && let Some(mod_id) = scope.qualified_aliases.get(alias)
+                && let Some(sym) = segs.last()
+            {
+                if let Some(hs_sym) = ctx
+                    .haskell_qualified_symbols
+                    .get(&(mod_id.clone(), (*sym).to_owned()))
+                {
+                    return ctx.fn_ret_types.get(hs_sym).cloned();
+                }
+                let mangled = mangle_module_symbol(mod_id, false, sym);
+                if let Some(rt) = ctx.fn_ret_types.get(&mangled) {
+                    return Some(rt.clone());
+                }
+                if let Some(rt) = std_qualified_ret_head(alias, sym) {
+                    return Some(rt.to_owned());
+                }
+            }
+            None
+        }
         Expr::App(_, _) => {
             let mut head = expr;
             while let Expr::App(f, _) = head {
@@ -2563,12 +2711,99 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
                         .unwrap_or_else(|| v.clone());
                     ctx.fn_ret_types.get(&resolved).cloned()
                 }
+                Expr::Qualified(segs) => infer_qualified_ret_head(ctx, segs, scope),
+                Expr::FieldAccess { target, field } => {
+                    if let Some((alias, segs)) = extract_field_chain(&target.node, field) {
+                        if let Some(mod_id) = scope.qualified_aliases.get(alias)
+                            && let Some(sym) = segs.last()
+                        {
+                            if let Some(hs_sym) = ctx
+                                .haskell_qualified_symbols
+                                .get(&(mod_id.clone(), (*sym).to_owned()))
+                                && let Some(rt) = ctx.fn_ret_types.get(hs_sym)
+                            {
+                                return Some(rt.clone());
+                            }
+                            let mangled = mangle_module_symbol(mod_id, false, sym);
+                            if let Some(rt) = ctx.fn_ret_types.get(&mangled) {
+                                return Some(rt.clone());
+                            }
+                        }
+                        if let Some(sym) = segs.last()
+                            && let Some(rt) = std_qualified_ret_head(alias, sym)
+                        {
+                            return Some(rt.to_owned());
+                        }
+                    }
+                    None
+                }
                 _ => None,
             }
         }
         Expr::Assume { body, .. } | Expr::Lazy(body) => {
             infer_expr_type_head(ctx, &body.node, scope)
         }
+        _ => None,
+    }
+}
+
+fn infer_qualified_ret_head(
+    ctx: &LowerCtx,
+    segs: &[String],
+    scope: &FnLowerScope,
+) -> Option<String> {
+    let (sym, prefix) = segs.split_last()?;
+    if prefix.len() == 1
+        && let Some(rt) = std_qualified_ret_head(prefix[0].as_str(), sym)
+    {
+        return Some(rt.to_owned());
+    }
+    let key = prefix.join("::");
+    if let Some(mod_id) = scope.qualified_aliases.get(&key) {
+        if let Some(hs_sym) = ctx
+            .haskell_qualified_symbols
+            .get(&(mod_id.clone(), sym.clone()))
+            && let Some(rt) = ctx.fn_ret_types.get(hs_sym)
+        {
+            return Some(rt.clone());
+        }
+        let mangled = mangle_module_symbol(mod_id, false, sym);
+        if let Some(rt) = ctx.fn_ret_types.get(&mangled) {
+            return Some(rt.clone());
+        }
+    }
+    if let Some(alias) = prefix.last()
+        && let Some(rt) = std_qualified_ret_head(alias, sym)
+    {
+        return Some(rt.to_owned());
+    }
+    None
+}
+
+fn std_qualified_ret_head(alias: &str, sym: &str) -> Option<&'static str> {
+    match alias {
+        "ByteString" => match sym {
+            "empty" | "pack" | "singleton" | "append" | "concat" | "slice" | "fromBytes"
+            | "take" | "drop" | "reverse" | "map" | "filter" | "cons" | "snoc" | "tail"
+            | "init" | "intercalate" | "__min" | "__max" => Some("ByteString"),
+            _ => None,
+        },
+        "Bytes" => match sym {
+            "empty" | "fromList" | "singleton" | "concat" | "concatList" | "slice" => Some("Bytes"),
+            _ => None,
+        },
+        "Text" => match sym {
+            "empty" | "pack" | "singleton" | "cons" | "snoc" | "append" | "concat" | "take"
+            | "drop" | "reverse" | "map" | "filter" | "replace" | "strip" | "stripStart"
+            | "stripEnd" | "toLower" | "toUpper" | "intercalate" | "unlines" | "unwords"
+            | "justifyLeft" | "justifyRight" | "center" | "__min" | "__max" => Some("Text"),
+            _ => None,
+        },
+        "Encoding" => match sym {
+            "encodeUtf8" => Some("ByteString"),
+            "decodeUtf8Lenient" => Some("Text"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -3051,6 +3286,39 @@ fn lower_expr(
             other => {
                 let l = lower_spanned_expr(ctx, lhs, scope, false, bag)?;
                 let r = lower_spanned_expr(ctx, rhs, scope, false, bag)?;
+                if matches!(
+                    other,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) {
+                    let lhs_ty = infer_expr_type_head(ctx, &lhs.node, scope);
+                    let rhs_ty = infer_expr_type_head(ctx, &rhs.node, scope);
+                    if matches!(lhs_ty.as_deref(), Some("ByteString" | "Bytes"))
+                        || matches!(rhs_ty.as_deref(), Some("ByteString" | "Bytes"))
+                    {
+                        let cmp = CoreExpr::App {
+                            func: "ByteString.__compare".to_owned(),
+                            args: vec![l, r],
+                            is_tail: false,
+                        };
+                        return Ok(CoreExpr::Prim {
+                            op: map_binop(*other),
+                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0)))],
+                        });
+                    }
+                    if matches!(lhs_ty.as_deref(), Some("Text"))
+                        || matches!(rhs_ty.as_deref(), Some("Text"))
+                    {
+                        let cmp = CoreExpr::App {
+                            func: "Text.__compare".to_owned(),
+                            args: vec![l, r],
+                            is_tail: false,
+                        };
+                        return Ok(CoreExpr::Prim {
+                            op: map_binop(*other),
+                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0)))],
+                        });
+                    }
+                }
                 Ok(CoreExpr::Prim {
                     op: map_binop(*other),
                     args: vec![l, r],
@@ -3077,12 +3345,19 @@ fn lower_expr(
         } => {
             let scrut = lower_spanned_expr(ctx, scrutinee, scope, false, bag)?;
             let scrut_ty = infer_expr_type_head(ctx, &scrutinee.node, scope);
+            let scrut_te = match &scrutinee.node {
+                Expr::Var(v) => scope.var_type_exprs.get(v).cloned(),
+                _ => None,
+            };
             let scrut_var = ctx.fresh("scrut");
             let mut acc = CoreExpr::MatchFail;
             for br in branches.iter().rev() {
                 let mut br_scope = scope.clone();
                 if let Some(ty) = &scrut_ty {
                     bind_pattern_var_types(&br.node.pat.node, ty, &mut br_scope.var_types);
+                }
+                if let Some(te) = &scrut_te {
+                    bind_pattern_type_exprs(&br.node.pat.node, te, &mut br_scope);
                 }
                 let arm_body = lower_eq_body(ctx, &br.node.body, &br_scope, tail_pos, bag)?;
                 if matches!(acc, CoreExpr::MatchFail) {
@@ -3275,6 +3550,7 @@ fn lower_lambda(
     }
     for v in &param_vars {
         body_scope.var_types.remove(v);
+        body_scope.var_type_exprs.remove(v);
         body_scope.where_fns.remove(v);
     }
     let on_match = lower_spanned_expr(ctx, body, &body_scope, true, bag)?;

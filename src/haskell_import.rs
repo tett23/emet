@@ -225,6 +225,8 @@ pub enum HsBoundaryTy {
     Char,
     Unit,
     Float,
+    ByteString,
+    Text,
     List(Box<HsBoundaryTy>),
     Maybe(Box<HsBoundaryTy>),
     Either(Box<HsBoundaryTy>, Box<HsBoundaryTy>),
@@ -801,12 +803,33 @@ fn type_expr_to_boundary_ty(ty: &TypeExpr) -> Option<HsBoundaryTy> {
             "Bool" => Some(HsBoundaryTy::Bool),
             "Char" => Some(HsBoundaryTy::Char),
             "Rat" | "Float" | "Double" => Some(HsBoundaryTy::Float),
+            "ByteString" | "Data.ByteString.ByteString" | "Data.ByteString.Internal.ByteString" => {
+                Some(HsBoundaryTy::ByteString)
+            }
+            "Text" | "Data.Text.Text" | "Data.Text.Internal.Text" => Some(HsBoundaryTy::Text),
             _ => Some(HsBoundaryTy::Data {
                 name: c.clone(),
                 qualified_name: c.clone(),
                 args: Vec::new(),
             }),
         },
+        TypeExpr::QualifiedCon(segs) => {
+            let joined = segs.join(".");
+            match joined.as_str() {
+                "Data.ByteString.ByteString" | "Data.ByteString.Internal.ByteString" => {
+                    Some(HsBoundaryTy::ByteString)
+                }
+                "Data.Text.Text" | "Data.Text.Internal.Text" => Some(HsBoundaryTy::Text),
+                _ => {
+                    let name = segs.last().cloned().unwrap_or_else(|| joined.clone());
+                    Some(HsBoundaryTy::Data {
+                        name,
+                        qualified_name: joined,
+                        args: Vec::new(),
+                    })
+                }
+            }
+        }
         TypeExpr::Tuple(elems) => {
             let mut conv = Vec::with_capacity(elems.len());
             for e in elems {
@@ -881,9 +904,9 @@ fn type_expr_to_boundary_sig(ty: &TypeExpr) -> Option<(Vec<HsBoundaryTy>, HsBoun
 mod imp {
     use super::*;
     use mimoid::frontend_ir::{
-        CycleMode, FrontendAlt, FrontendCoreModule as MfeCore, FrontendCtor, FrontendExpr,
-        FrontendFunc, FrontendValType, InlineHint, force_thunk_boundary, wrap_strict_to_lazy_call,
-        wrap_thunk_boundary,
+        BuiltinKind, CycleMode, FrontendAlt, FrontendBuiltin, FrontendCoreModule as MfeCore,
+        FrontendCtor, FrontendExpr, FrontendFunc, FrontendValType, InlineHint, PrimOp,
+        force_thunk_boundary, wrap_strict_to_lazy_call, wrap_thunk_boundary,
     };
     use mimoid_hs::types as hty;
     use mimoid_hs::{
@@ -1101,6 +1124,17 @@ mod imp {
             (hty::Ty::Con(c), args) => {
                 let short = strip_hs_qual(c);
                 if args.is_empty() {
+                    match c.as_str() {
+                        "ByteString"
+                        | "Data.ByteString.ByteString"
+                        | "Data.ByteString.Internal.ByteString" => {
+                            return HsBoundaryTy::ByteString;
+                        }
+                        "Text" | "Data.Text.Text" | "Data.Text.Internal.Text" => {
+                            return HsBoundaryTy::Text;
+                        }
+                        _ => {}
+                    }
                     match short {
                         "Int" | "Integer" => return HsBoundaryTy::Int,
                         "Bool" => return HsBoundaryTy::Bool,
@@ -1365,13 +1399,18 @@ mod imp {
                 );
             }
 
+            let wrapper_arity = if exp.scheme.preds.is_empty() {
+                param_tys.len()
+            } else {
+                exp.arity
+            };
             exports.push(HaskellExportBridge {
                 name: exp.name,
                 raw_core_symbol: exp.core_symbol,
                 prefixed_core_symbol,
                 wrapper_symbol,
                 ret_wrapper_symbol,
-                arity: exp.arity,
+                arity: wrapper_arity,
                 core_params_len,
                 emet_scheme,
                 param_tys,
@@ -1586,6 +1625,7 @@ mod imp {
         ctor_tags: &'a BTreeMap<String, u32>,
         extra_funcs: Vec<FrontendFunc>,
         extra_ctors: Vec<FrontendCtor>,
+        extra_builtins: Vec<FrontendBuiltin>,
         list_hs_to_emet_cache: BTreeMap<String, String>,
         list_emet_to_hs_cache: BTreeMap<String, String>,
         seq: usize,
@@ -1603,9 +1643,39 @@ mod imp {
                 ctor_tags,
                 extra_funcs: Vec::new(),
                 extra_ctors: Vec::new(),
+                extra_builtins: Vec::new(),
                 list_hs_to_emet_cache: BTreeMap::new(),
                 list_emet_to_hs_cache: BTreeMap::new(),
                 seq: 0,
+            }
+        }
+
+        fn ensure_builtin(&mut self, name: &str, arity: usize) {
+            if !self.extra_builtins.iter().any(|b| b.name == name) {
+                self.extra_builtins.push(FrontendBuiltin {
+                    name: name.to_owned(),
+                    arity,
+                    kind: BuiltinKind::Stub,
+                });
+            }
+        }
+
+        fn ensure_text_ctor(&mut self) {
+            const HS_TEXT_CTOR: &str = "Data.Text.Internal.Text";
+            if !self.extra_ctors.iter().any(|c| c.name == HS_TEXT_CTOR)
+                && !self.ctor_tags.contains_key(HS_TEXT_CTOR)
+            {
+                self.extra_ctors.push(FrontendCtor {
+                    name: HS_TEXT_CTOR.to_owned(),
+                    tag: self.hs_tag_for(HS_TEXT_CTOR),
+                    arity: 3,
+                    field_names: vec!["arr".to_owned(), "off".to_owned(), "len".to_owned()],
+                    field_types: vec![
+                        FrontendValType::HeapPtr,
+                        FrontendValType::Scalar,
+                        FrontendValType::Scalar,
+                    ],
+                });
             }
         }
 
@@ -1798,6 +1868,70 @@ mod imp {
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
                 | HsBoundaryTy::Poly => forced,
+                HsBoundaryTy::ByteString => {
+                    self.ensure_builtin("ByteString.fromBytes", 1);
+                    FrontendExpr::BuiltinCall {
+                        name: "ByteString.fromBytes".to_owned(),
+                        args: vec![forced],
+                    }
+                }
+                HsBoundaryTy::Text => {
+                    self.ensure_text_ctor();
+                    self.ensure_builtin("ByteString.fromBytes", 1);
+                    self.ensure_builtin("ByteString.slice", 3);
+                    self.ensure_builtin("Text.Encoding.decodeUtf8Lenient", 1);
+                    let hs_text_tag = self.hs_tag_for("Data.Text.Internal.Text");
+                    let seq = self.seq;
+                    self.seq += 1;
+                    let arr_var = format!("_hs_txt_arr_{seq}");
+                    let off_var = format!("_hs_txt_off_{seq}");
+                    let len_var = format!("_hs_txt_len_{seq}");
+                    let off_forced_var = format!("_hs_txt_off_f_{seq}");
+                    let len_forced_var = format!("_hs_txt_len_f_{seq}");
+
+                    let bs_expr = FrontendExpr::BuiltinCall {
+                        name: "ByteString.fromBytes".to_owned(),
+                        args: vec![force_thunk_boundary(FrontendExpr::Var(arr_var.clone()))],
+                    };
+                    let end_expr = FrontendExpr::Prim {
+                        op: PrimOp::Add,
+                        args: vec![
+                            FrontendExpr::Var(off_forced_var.clone()),
+                            FrontendExpr::Var(len_forced_var.clone()),
+                        ],
+                    };
+                    let sliced_expr = FrontendExpr::BuiltinCall {
+                        name: "ByteString.slice".to_owned(),
+                        args: vec![FrontendExpr::Var(off_forced_var.clone()), end_expr, bs_expr],
+                    };
+                    let decoded_expr = FrontendExpr::BuiltinCall {
+                        name: "Text.Encoding.decodeUtf8Lenient".to_owned(),
+                        args: vec![sliced_expr],
+                    };
+                    let body = FrontendExpr::Let {
+                        name: off_forced_var,
+                        value: Box::new(force_thunk_boundary(FrontendExpr::Var(off_var.clone()))),
+                        body: Box::new(FrontendExpr::Let {
+                            name: len_forced_var,
+                            value: Box::new(force_thunk_boundary(FrontendExpr::Var(
+                                len_var.clone(),
+                            ))),
+                            body: Box::new(decoded_expr),
+                            purity: None,
+                        }),
+                        purity: None,
+                    };
+                    FrontendExpr::Case {
+                        scrutinee: Box::new(forced),
+                        alts: vec![FrontendAlt {
+                            tag: hs_text_tag,
+                            ctor_name: "Data.Text.Internal.Text".to_owned(),
+                            bindings: vec![arr_var, off_var, len_var],
+                            body,
+                        }],
+                        default: None,
+                    }
+                }
                 HsBoundaryTy::List(elem) => {
                     let fn_name = self.ensure_list_hs_to_emet(elem);
                     FrontendExpr::App {
@@ -1953,6 +2087,48 @@ mod imp {
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
                 | HsBoundaryTy::Poly => expr,
+                HsBoundaryTy::ByteString => {
+                    self.ensure_builtin("ByteString.toBytes", 1);
+                    FrontendExpr::BuiltinCall {
+                        name: "ByteString.toBytes".to_owned(),
+                        args: vec![expr],
+                    }
+                }
+                HsBoundaryTy::Text => {
+                    self.ensure_text_ctor();
+                    self.ensure_builtin("Text.Encoding.encodeUtf8", 1);
+                    self.ensure_builtin("ByteString.toBytes", 1);
+                    let hs_text_tag = self.hs_tag_for("Data.Text.Internal.Text");
+                    let seq = self.seq;
+                    self.seq += 1;
+                    let bytes_var = format!("_emet_txt_bytes_{seq}");
+                    let encoded = FrontendExpr::BuiltinCall {
+                        name: "Text.Encoding.encodeUtf8".to_owned(),
+                        args: vec![expr],
+                    };
+                    let to_bytes = FrontendExpr::BuiltinCall {
+                        name: "ByteString.toBytes".to_owned(),
+                        args: vec![encoded],
+                    };
+                    let len_expr = FrontendExpr::Prim {
+                        op: PrimOp::BytesLen,
+                        args: vec![FrontendExpr::Var(bytes_var.clone())],
+                    };
+                    FrontendExpr::Let {
+                        name: bytes_var.clone(),
+                        value: Box::new(to_bytes),
+                        body: Box::new(FrontendExpr::MakeCon {
+                            tag: hs_text_tag,
+                            ctor_name: "Data.Text.Internal.Text".to_owned(),
+                            fields: vec![
+                                FrontendExpr::Var(bytes_var),
+                                FrontendExpr::IntLit(0),
+                                len_expr,
+                            ],
+                        }),
+                        purity: None,
+                    }
+                }
                 HsBoundaryTy::List(elem) => {
                     let fn_name = self.ensure_list_emet_to_hs(elem);
                     FrontendExpr::App {
@@ -2260,8 +2436,38 @@ mod imp {
                     core.ctors.push(ctor);
                 }
             }
+            for builtin in self.extra_builtins {
+                if !core.builtins.iter().any(|b| b.name == builtin.name) {
+                    core.builtins.push(builtin);
+                }
+            }
             core.funcs.extend(self.extra_funcs);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hs_ty_to_boundary_for_test(
+        ty: &hty::Ty,
+        data_map: &BTreeMap<String, String>,
+    ) -> HsBoundaryTy {
+        hs_ty_to_boundary(ty, data_map)
+    }
+
+    #[cfg(test)]
+    pub(super) fn emit_boundary_pair_for_test(
+        ty: &HsBoundaryTy,
+    ) -> (FrontendExpr, FrontendExpr, Vec<String>) {
+        let data_types = Vec::new();
+        let ctor_tags = BTreeMap::new();
+        let mut bridge_gen = BridgeGen::new("__test__", &data_types, &ctor_tags);
+        let hs_to_emet = bridge_gen.conv_hs_to_emet(ty, FrontendExpr::Var("x".to_owned()));
+        let emet_to_hs = bridge_gen.conv_emet_to_hs(ty, FrontendExpr::Var("y".to_owned()));
+        let builtins = bridge_gen
+            .extra_builtins
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        (hs_to_emet, emet_to_hs, builtins)
     }
 }
 
@@ -2338,4 +2544,152 @@ pub fn merge_haskell_into_frontend(
 
     emet_frontend.validate()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::Spanned;
+
+    fn sp(ty: TypeExpr) -> Spanned<TypeExpr> {
+        Spanned::new(ty, ByteRange::new(0, 0))
+    }
+
+    #[test]
+    fn type_expr_maps_strict_bytestring_and_text_only() {
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("ByteString".to_owned())),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.ByteString.ByteString".to_owned())),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::QualifiedCon(vec![
+                "Data".to_owned(),
+                "ByteString".to_owned(),
+                "Internal".to_owned(),
+                "ByteString".to_owned(),
+            ])),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Text".to_owned())),
+            Some(HsBoundaryTy::Text)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.Text.Text".to_owned())),
+            Some(HsBoundaryTy::Text)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::QualifiedCon(vec![
+                "Data".to_owned(),
+                "Text".to_owned(),
+                "Internal".to_owned(),
+                "Text".to_owned(),
+            ])),
+            Some(HsBoundaryTy::Text)
+        );
+        // Lazy variants must remain generic Data, not strict ByteString/Text.
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.ByteString.Lazy.ByteString".to_owned())),
+            Some(HsBoundaryTy::Data {
+                name: "Data.ByteString.Lazy.ByteString".to_owned(),
+                qualified_name: "Data.ByteString.Lazy.ByteString".to_owned(),
+                args: Vec::new(),
+            })
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.Text.Lazy.Text".to_owned())),
+            Some(HsBoundaryTy::Data {
+                name: "Data.Text.Lazy.Text".to_owned(),
+                qualified_name: "Data.Text.Lazy.Text".to_owned(),
+                args: Vec::new(),
+            })
+        );
+        // Nested in List / Maybe.
+        let list_text = TypeExpr::App(
+            Box::new(sp(TypeExpr::Con("List".to_owned()))),
+            Box::new(sp(TypeExpr::Con("Text".to_owned()))),
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&list_text),
+            Some(HsBoundaryTy::List(Box::new(HsBoundaryTy::Text)))
+        );
+    }
+
+    #[cfg(feature = "haskell-import")]
+    #[test]
+    fn hs_ty_maps_strict_bytestring_and_text_only() {
+        use mimoid_hs::types as hty;
+
+        let data_map = BTreeMap::new();
+        for name in [
+            "ByteString",
+            "Data.ByteString.ByteString",
+            "Data.ByteString.Internal.ByteString",
+        ] {
+            assert_eq!(
+                imp::hs_ty_to_boundary_for_test(&hty::Ty::Con(name.to_owned()), &data_map),
+                HsBoundaryTy::ByteString
+            );
+        }
+        for name in ["Text", "Data.Text.Text", "Data.Text.Internal.Text"] {
+            assert_eq!(
+                imp::hs_ty_to_boundary_for_test(&hty::Ty::Con(name.to_owned()), &data_map),
+                HsBoundaryTy::Text
+            );
+        }
+        assert_eq!(
+            imp::hs_ty_to_boundary_for_test(
+                &hty::Ty::Con("Data.ByteString.Lazy.ByteString".to_owned()),
+                &data_map
+            ),
+            HsBoundaryTy::Poly
+        );
+        assert_eq!(
+            imp::hs_ty_to_boundary_for_test(
+                &hty::Ty::Con("Data.Text.Lazy.Text".to_owned()),
+                &data_map
+            ),
+            HsBoundaryTy::Poly
+        );
+    }
+
+    #[cfg(feature = "haskell-import")]
+    #[test]
+    fn bridge_gen_emits_bytestring_and_text_wrappers() {
+        use mimoid::frontend_ir::FrontendExpr;
+
+        let (bs_hs_to_emet, bs_emet_to_hs, bs_builtins) =
+            imp::emit_boundary_pair_for_test(&HsBoundaryTy::ByteString);
+        assert!(matches!(
+            bs_hs_to_emet,
+            FrontendExpr::BuiltinCall { ref name, .. } if name == "ByteString.fromBytes"
+        ));
+        assert!(matches!(
+            bs_emet_to_hs,
+            FrontendExpr::BuiltinCall { ref name, .. } if name == "ByteString.toBytes"
+        ));
+        assert!(bs_builtins.contains(&"ByteString.fromBytes".to_owned()));
+        assert!(bs_builtins.contains(&"ByteString.toBytes".to_owned()));
+
+        let (txt_hs_to_emet, txt_emet_to_hs, txt_builtins) =
+            imp::emit_boundary_pair_for_test(&HsBoundaryTy::Text);
+        assert!(matches!(txt_hs_to_emet, FrontendExpr::Case { .. }));
+        assert!(matches!(txt_emet_to_hs, FrontendExpr::Let { .. }));
+        for expected in [
+            "ByteString.fromBytes",
+            "ByteString.slice",
+            "Text.Encoding.decodeUtf8Lenient",
+            "Text.Encoding.encodeUtf8",
+            "ByteString.toBytes",
+        ] {
+            assert!(
+                txt_builtins.contains(&expected.to_owned()),
+                "missing builtin {expected}"
+            );
+        }
+    }
 }

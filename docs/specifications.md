@@ -43,6 +43,8 @@
   依存パスは空文字列、バックスラッシュ、`NUL` 文字、および絶対パスを拒否したうえで `..` を含む `/` 区切りの相対パスをプロジェクトルート基準で解決し（不正な `path` 値に対して `must specify path` の重複エラーを出さない）、依存パスがディレクトリならその直下と 1 階層上、単一の `.hs` ファイルならその親ディレクトリとさらに 1 階層上にある単一の `.cabal` ファイルから `default-extensions` と `default-language: GHC2021`（許可リストに含まれる `BangPatterns` と `TupleSections` のみ有効化）を読み取って検証と伝播を行う。
   1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を Emet の型環境へ自動変換登録する。
   コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
+  正格 `ByteString`（`ByteString`、`Data.ByteString.ByteString`、および `Data.ByteString.Internal.ByteString`）と正格 `Text`（`Text`、`Data.Text.Text`、および `Data.Text.Internal.Text`）は `HsBoundaryTy::ByteString` および `HsBoundaryTy::Text` へ写し、`ByteString` は `ByteString.toBytes` と `ByteString.fromBytes` による `Bytes` 相互変換を、`Text` は `Text.Encoding.encodeUtf8` と `ByteString.toBytes` による `Data.Text.Internal.Text` 構築およびサンク強制後の `ByteString.fromBytes` と `ByteString.slice`（開始オフセットと終端オフセット）と `Text.Encoding.decodeUtf8Lenient` による復号を境界ラッパーに生成し、`List`、`Maybe`、`Either`、タプル、および代数的データ型フィールドにも再帰適用する（[ADR 0110](adr/0110-haskell-import-bytestring-text-boundary.md)）。
+  なお、`Data.ByteString.Lazy.ByteString` と `Data.Text.Lazy.Text` は対象外とする。
 
 ## 字句、レイアウト、および構文規則
 
@@ -416,6 +418,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   バイナリは 8 バイト固定ヘッダ（`b"MCOR"`、`version = 1` かつ `flags = 0`、または `version = 2` かつ `flags & !0x007F == 0`）、重複排除済み UTF-8 文字列テーブル、`source_lang`（`Some("emet")`）、コンストラクタ宣言、組み込み宣言、v2 フラグ `0x0001` 時の `FrontendHostEffect` 表、および 30 種の式ノード（v1 タグ `0..=22`、v2 の `HostOpaqueLit` タグ `23` と最大 64 ワードの `BigIntLit` タグ `24`、ならびに v2 拡張の `LetRec` タグ `25`、`FloatLit` タグ `26`、`While` タグ `27`、`Throw` タグ `28`、`TryCatch` タグ `29`）と 66 種のプリミティブ演算（v1 タグ `0..=13`、v2 タグ `14..=65`）および関数ごとの `unique_params`（`0x0020`）と `FrontendInlineHint`（`0x0040`、タグ `0..=3`）を持つ関数群で構成する。
   `HostOpaque`（`ValType` タグ `4`）、`Float64`（`ValType` タグ `5`）、`Bytes`（`ValType` タグ `6`）、`Simd128`（`ValType` タグ `7`）、`Simd256`（`ValType` タグ `8`）、ホスト効果、`HostOpaqueLit`、`BigIntLit`、`LetRec`（`0x0004`）、`FloatLit` 等の拡張 v2 要素（`0x0008`）、可変状態と同期例外要素（`0x0010`）、借用パラメータ `unique_params`（`0x0020`）、およびインライン化ヒント `FrontendInlineHint`（`0x0040`）を含まないモジュールは自動で `schema_version = 1`（`flags = 0`）として直列化し、それらを含むモジュールだけを `schema_version = 2` と対応フラグ（最大 `0x007F`）で直列化する。
   `mCore` からの降下では、`MakeTuple` と `MakeList` を正規コンストラクタ（`__TupleN`、`Nil`、`Cons`）へ変換し、`FieldGet` を対象レコードの `Case` 分解へ、`MatchFail` を `BuiltinCall("__match_fail", [])` へ写像する。
+  さらに、`merge_haskell_into_frontend` の直後かつ検証前に `lower_byte_text_builtins` を実行し、`Bytes`、`ByteString`、`Text`、および `Text.Encoding` の組み込み演算（`Bytes.sha256`、`ByteString.__read`、`Text.__read`、`Text.toLower`、`Text.toUpper`、`Text.toCaseFold`、`ByteString.Char8.*` を除く）の `BuiltinCall` と `Closure` を既存の `FrontendPrimOp` とオンデマンドの合成ヘルパ関数へ降下する（[ADR 0114](adr/0114-native-lowering-for-bytestring-and-text.md)）。
   関数内の 2 つ以上の 0 引数 `where` 束縛間に前方参照または相互参照を含む場合は `CycleMode::StrictCycleError` 付き `CoreExpr::LetRec` から `FrontendExpr::LetRec`（`0x0004`）へ降下し、単一または非循環の `where` 束縛は従来どおり `LetThunk` を維持する（[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)）。
   さらに `effect` / `perform` / `handle` / `resume` は `classify_handler_clause` により操作節を `TailResumptive`（タグ `0`）、`Abortive`（タグ `1`）、または `GeneralCont`（タグ `2`）へ分類しつつ `FrontendExpr::Perform`、`FrontendExpr::Handle`、および `FrontendExpr::Resume` へ降下し、`class` / `instance` の具象呼出は `__inst_<Class>_<Type>_<method>`（多相残存関数は `FrontendFunc.constraints` と辞書引数）へ、部分適用と値位置関数参照および `where` 捕捉変数は `FrontendExpr::Closure` へ降下する（[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
   `emet.toml` プロジェクト配下でのビルド時は `resolve_project_from_dir` と `check_project_dir` により循環参照（`E03001`）と可視性違反（`E03002`）を検査したうえで全依存モジュールをトポロジカル順に統合し、エントリモジュールの公開関数名を維持しつつ他モジュールシンボルを `__mod_<id>__<name>` へ修飾して単一 `MCOR` へ出力する（[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
@@ -569,6 +572,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `Text.toCaseFold` は Unicode 17.0.0 のデフォルトの完全ケースフォールドを使う。[Unicode のデータセット](https://www.unicode.org/Public/17.0.0/ucd/CaseFolding.txt)
   `Text.Encoding.decodeUtf8` は不正 UTF-8 に `Nothing` を返し、`decodeUtf8Lenient` は不正なバイト列を置換文字 U+FFFD で復号する。
   直接評価器と mSSA VM では、`Bytes.slice` と `ByteString` の部分操作、`ByteString.fromBytes`、`ByteString.toBytes` がバイトバッファを共有する。
+  ネイティブと Wasm 実行では、`Bytes` と `ByteString` を `BytesNew` が確保する同一のバイトバッファ表現、`Text` を `String` と同一の UTF-8 表現へ降下し、`ByteString.fromBytes` と `ByteString.toBytes` および `Text.pack` と `Text.unpack` を恒等写像として扱う一方で、スライスは `BytesCopy` または `StrSlice` による新バッファ複製で実現する（[ADR 0114](adr/0114-native-lowering-for-bytestring-and-text.md)）。
   `Text` の部分操作と値の凍結、復元では、UTF-8 の文字境界にそろえた範囲とバッファを引き継ぐ（[ADR 0051](adr/0051-share-bytes-and-bytestring-storage.md)）。
   既存の `Bytes` は、公開 Rust API の `Value::Data` と C ABI の `$data` で、範囲内のバイトを `List Nat` フィールドとして渡す。
   公開 Rust API では `Value::ByteString` と `Value::Text` を使い、C ABI では `$bytestring` と `$text` を使う。
@@ -828,5 +832,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
 - [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted`）
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
+- [ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加](adr/0110-haskell-import-bytestring-text-boundary.md)（`accepted`）
 - [ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)（`accepted`）
 - [ADR 0113: mimoid を 6400689 へ更新し mcore-ir の ValType タグ 6..=8 に対応する](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)（`accepted`）
+- [ADR 0114: ByteString、Bytes、Text、および Text.Encoding 組み込み演算のネイティブと Wasm 向け IR 降下](adr/0114-native-lowering-for-bytestring-and-text.md)（`accepted`）
