@@ -230,7 +230,7 @@ mkStdText :: Text
 mkStdText = Text.empty
 
 mkHsText :: hs::Data::Text::Text
-mkHsText = pack "hello"
+mkHsText = pack ['h', 'e', 'l', 'l', 'o']
 
 pub main :: Int
 main = Text.length mkStdText + length mkHsText

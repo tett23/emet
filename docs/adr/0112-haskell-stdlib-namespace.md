@@ -1,6 +1,6 @@
 # ADR 0112: Haskell 標準ライブラリ専用名前空間 hs:: の導入
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

@@ -837,6 +837,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
 - [ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加](adr/0110-haskell-import-bytestring-text-boundary.md)（`accepted`）
 - [ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)（`accepted`）
-- [ADR 0112: Haskell 標準ライブラリ専用名前空間 `hs::` の導入](adr/0112-haskell-stdlib-namespace.md)（`accepted-pending`）
+- [ADR 0112: Haskell 標準ライブラリ専用名前空間 `hs::` の導入](adr/0112-haskell-stdlib-namespace.md)（`accepted`）
 - [ADR 0113: mimoid を 6400689 へ更新し mcore-ir の ValType タグ 6..=8 に対応する](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)（`accepted`）
 - [ADR 0114: ByteString、Bytes、Text、および Text.Encoding 組み込み演算のネイティブと Wasm 向け IR 降下](adr/0114-native-lowering-for-bytestring-and-text.md)（`accepted`）

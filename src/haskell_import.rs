@@ -1612,6 +1612,8 @@ mod imp {
             | HsBoundaryTy::Char
             | HsBoundaryTy::Unit
             | HsBoundaryTy::Float
+            | HsBoundaryTy::ByteString
+            | HsBoundaryTy::Text
             | HsBoundaryTy::Poly => false,
         }
     }
