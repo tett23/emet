@@ -42,10 +42,10 @@ Emet で検証する peg-hs を用意するには、まだ存在しない配置�
 Linux では `patchelf` も必要になる。
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-5d4e8fc"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-3ed752b"
 ```
 
-スクリプトは `5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+スクリプトは `3ed752b7a09c9a9a02783a45ac112732677bf84f` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
 `LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
 `emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
