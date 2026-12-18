@@ -30,6 +30,190 @@ pub struct HaskellSourceFile {
 pub struct HaskellDepSources {
     pub dep_name: String,
     pub files: Vec<HaskellSourceFile>,
+    /// Verified extension names extracted from `.cabal` `default-extensions` and `default-language`.
+    pub default_extensions: Vec<String>,
+}
+
+const SAFE_SUGAR_EXTENSIONS: &[&str] = &[
+    "OverloadedStrings",
+    "LambdaCase",
+    "BangPatterns",
+    "ScopedTypeVariables",
+    "MultiWayIf",
+    "TupleSections",
+    "PatternSynonyms",
+    "ViewPatterns",
+    "Haskell2010",
+];
+
+const GHC2021_SAFE_SUGAR_EXTENSIONS: &[&str] = &["BangPatterns", "TupleSections"];
+
+fn is_harmless_negative_extension(ext: &str) -> bool {
+    ext.starts_with("No") && ext.len() > 2 && ext.as_bytes()[2].is_ascii_uppercase()
+}
+
+fn is_allowed_haskell_extension(ext: &str) -> bool {
+    SAFE_SUGAR_EXTENSIONS.contains(&ext) || is_harmless_negative_extension(ext)
+}
+
+fn push_unique_extension(out: &mut Vec<String>, ext: &str) {
+    if !out.iter().any(|existing| existing == ext) {
+        out.push(ext.to_owned());
+    }
+}
+
+/// Validates a Haskell source against `StrictHaskell2010SafeSugar` (ADR 0111):
+/// allows only safe-sugar `LANGUAGE` extensions and rejects `foreign import` / `foreign export`.
+pub fn validate_haskell_safe_sugar_source(
+    source: &str,
+    file_label: &str,
+) -> Result<(), Box<Diagnostic>> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut prev_word = String::new();
+    let mut prev_was_ident_char = false;
+
+    while i < len {
+        // Line comment `-- ...`
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment or pragma `{- ... -}` / `{-# ... #-}`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'-' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            if i + 2 < len && bytes[i + 2] == b'#' {
+                let pragma_start = i + 3;
+                if let Some(rel_end) = source[pragma_start..].find("#-}") {
+                    let pragma = &source[pragma_start..pragma_start + rel_end];
+                    let mut tokens = pragma
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|w| !w.is_empty());
+                    if tokens
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("LANGUAGE"))
+                    {
+                        let body = pragma.trim();
+                        let rest = body
+                            .get(8..)
+                            .unwrap_or("")
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                        for raw_ext in rest.split(',') {
+                            let ext = raw_ext.trim();
+                            if ext.is_empty() {
+                                continue;
+                            }
+                            if !is_allowed_haskell_extension(ext) {
+                                return Err(Box::new(Diagnostic::error(
+                                    CODE_HASKELL_IMPORT,
+                                    Span::new(file_label, 1, 1, ByteRange::new(0, 0)),
+                                    format!(
+                                        "StrictHaskell2010SafeSugar rejects GHC LANGUAGE extension `{ext}` in `{{-#{}#-}}`",
+                                        pragma.trim()
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+                    i = pragma_start + rel_end + 3;
+                    continue;
+                }
+            }
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'{' && bytes[i + 1] == b'-' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'-' && bytes[i + 1] == b'}' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                i = len;
+            }
+            continue;
+        }
+        // String literal
+        if bytes[i] == b'"' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal (when `'` is not a prime suffix on an identifier)
+        if bytes[i] == b'\'' && !prev_was_ident_char {
+            prev_word.clear();
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Identifier / keyword token
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\'')
+            {
+                i += 1;
+            }
+            let word = &source[start..i];
+            if prev_word == "foreign" && (word == "import" || word == "export") {
+                return Err(Box::new(Diagnostic::error(
+                    CODE_HASKELL_IMPORT,
+                    Span::new(file_label, 1, 1, ByteRange::new(0, 0)),
+                    format!("StrictHaskell2010SafeSugar rejects FFI declaration 'foreign {word}'"),
+                )));
+            }
+            prev_word.clear();
+            prev_word.push_str(word);
+            prev_was_ident_char = true;
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() {
+            prev_was_ident_char = true;
+            prev_word.clear();
+            i += 1;
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            prev_word.clear();
+        }
+        prev_was_ident_char = false;
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Type-directed boundary representation used to bridge Emet strict values and
@@ -141,32 +325,25 @@ pub fn collect_haskell_dep_sources(
     overlay: &BTreeMap<PathBuf, String>,
 ) -> Result<HaskellDepSources, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
+    if !crate::manifest::is_valid_dependency_path(rel_path) {
+        bag.push(Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+            format!(
+                "invalid path `{rel_path}` for Haskell dependency `{dep_name}`: must be a forward-slash `/` relative path"
+            ),
+        ));
+        return Err(bag);
+    }
+
     let canon_root = provider
         .canonicalize(root_dir)
         .unwrap_or_else(|_| crate::vfs::normalize_fs_path(root_dir));
-    let target = match provider.resolve_contained(&canon_root, Path::new(rel_path)) {
-        Ok(p) => p,
-        Err(reason) => {
-            let candidate = provider.join(root_dir, Path::new(rel_path));
-            let norm = normalize_path(&candidate);
-            if overlay.contains_key(&norm) && !reason.contains("symlink") {
-                norm
-            } else {
-                bag.push(Diagnostic::error(
-                    CODE_HASKELL_IMPORT,
-                    Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
-                    format!(
-                        "invalid path `{rel_path}` for Haskell dependency `{dep_name}`: {reason}"
-                    ),
-                ));
-                return Err(bag);
-            }
-        }
-    };
+    let target = resolve_haskell_dep_target(&canon_root, root_dir, rel_path, provider, overlay);
 
     let mut hs_paths = Vec::new();
     let norm_target = normalize_path(&target);
-    if provider.is_file(&target) || overlay.contains_key(&norm_target) {
+    let is_single_hs_file = if provider.is_file(&target) || overlay.contains_key(&norm_target) {
         if target.extension().and_then(|e| e.to_str()) != Some("hs") {
             bag.push(Diagnostic::error(
                 CODE_HASKELL_IMPORT,
@@ -178,6 +355,7 @@ pub fn collect_haskell_dep_sources(
             return Err(bag);
         }
         hs_paths.push(target.clone());
+        true
     } else if provider.is_dir(&target) {
         collect_hs_files_recursive(&target, provider, &mut hs_paths);
         for ov_path in overlay.keys() {
@@ -188,6 +366,7 @@ pub fn collect_haskell_dep_sources(
                 hs_paths.push(ov_path.clone());
             }
         }
+        false
     } else {
         // Check if overlay contains virtual files under `norm_target/`.
         let prefix = if norm_target.as_os_str().is_empty() {
@@ -203,7 +382,8 @@ pub fn collect_haskell_dep_sources(
                 hs_paths.push(ov_path.clone());
             }
         }
-    }
+        false
+    };
 
     hs_paths.sort();
     hs_paths.dedup();
@@ -215,6 +395,14 @@ pub fn collect_haskell_dep_sources(
         ));
         return Err(bag);
     }
+
+    let default_extensions = collect_and_validate_cabal_extensions(
+        &target,
+        is_single_hs_file,
+        dep_name,
+        provider,
+        overlay,
+    )?;
 
     let norm_root_dir = crate::vfs::normalize_fs_path(root_dir);
     let mut files = Vec::with_capacity(hs_paths.len());
@@ -241,6 +429,10 @@ pub fn collect_haskell_dep_sources(
                 }
             }
         };
+        if let Err(diag) = validate_haskell_safe_sugar_source(&source, &rel_display) {
+            bag.push(*diag);
+            return Err(bag);
+        }
         files.push(HaskellSourceFile {
             path,
             rel_path: rel_display,
@@ -251,7 +443,243 @@ pub fn collect_haskell_dep_sources(
     Ok(HaskellDepSources {
         dep_name: dep_name.to_owned(),
         files,
+        default_extensions,
     })
+}
+
+fn resolve_haskell_dep_target(
+    canon_root: &Path,
+    root_dir: &Path,
+    rel_path: &str,
+    provider: &dyn SourceProvider,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> PathBuf {
+    let primary = normalize_path(&provider.join(canon_root, Path::new(rel_path)));
+    if provider.exists(&primary) || overlay_has_target(&primary, overlay) {
+        return primary;
+    }
+    let fallback = normalize_path(&provider.join(root_dir, Path::new(rel_path)));
+    if provider.exists(&fallback) || overlay_has_target(&fallback, overlay) {
+        return fallback;
+    }
+    primary
+}
+
+fn overlay_has_target(target: &Path, overlay: &BTreeMap<PathBuf, String>) -> bool {
+    if overlay.contains_key(target) {
+        return true;
+    }
+    let prefix = if target.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!("{}/", target.to_string_lossy().trim_end_matches('/'))
+    };
+    overlay
+        .keys()
+        .any(|p| p.to_string_lossy().starts_with(&prefix))
+}
+
+fn collect_and_validate_cabal_extensions(
+    target: &Path,
+    is_single_hs_file: bool,
+    dep_name: &str,
+    provider: &dyn SourceProvider,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> Result<Vec<String>, DiagnosticBag> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let base_dir = if is_single_hs_file {
+        target.parent()
+    } else {
+        Some(target)
+    };
+    if let Some(dir) = base_dir {
+        search_dirs.push(normalize_path(dir));
+        if let Some(parent) = dir.parent() {
+            let norm_parent = normalize_path(parent);
+            if !search_dirs.contains(&norm_parent) {
+                search_dirs.push(norm_parent);
+            }
+        }
+    }
+
+    let mut cabal_files: Vec<PathBuf> = Vec::new();
+    for dir in &search_dirs {
+        if let Ok(names) = provider.read_dir_names(dir) {
+            for name in names {
+                if name.ends_with(".cabal") {
+                    let child = normalize_path(&provider.join(dir, Path::new(&name)));
+                    if provider.is_file(&child) && !cabal_files.contains(&child) {
+                        cabal_files.push(child);
+                    }
+                }
+            }
+        }
+        for ov_path in overlay.keys() {
+            if ov_path.extension().and_then(|e| e.to_str()) == Some("cabal")
+                && ov_path.parent().map(normalize_path).as_ref() == Some(dir)
+                && !cabal_files.contains(ov_path)
+            {
+                cabal_files.push(ov_path.clone());
+            }
+        }
+    }
+
+    cabal_files.sort();
+    cabal_files.dedup();
+    if cabal_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cabal_files.len() > 1 {
+        let joined = cabal_files
+            .iter()
+            .map(|p| crate::vfs::display_path_slashes(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+            format!("ambiguous `.cabal` files for Haskell dependency `{dep_name}`: {joined}"),
+        )));
+    }
+
+    let cabal_path = &cabal_files[0];
+    let cabal_display = crate::vfs::display_path_slashes(cabal_path);
+    let cabal_text = if let Some(ov) = overlay.get(cabal_path) {
+        ov.clone()
+    } else {
+        provider.read_file(cabal_path).map_err(|err| {
+            DiagnosticBag::new().with(Diagnostic::error(
+                CODE_HASKELL_IMPORT,
+                Span::new(cabal_display.clone(), 1, 1, ByteRange::new(0, 0)),
+                format!("failed to read `.cabal` file: {err}"),
+            ))
+        })?
+    };
+
+    parse_cabal_default_extensions(&cabal_text, &cabal_display)
+        .map_err(|diag| DiagnosticBag::new().with(*diag))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CabalField {
+    DefaultExtensions,
+    DefaultLanguage,
+}
+
+fn parse_cabal_default_extensions(
+    cabal_text: &str,
+    cabal_label: &str,
+) -> Result<Vec<String>, Box<Diagnostic>> {
+    let mut active: Option<(CabalField, usize)> = None;
+    let mut extensions = Vec::new();
+    let mut has_ghc2021 = false;
+
+    for raw_line in cabal_text.lines() {
+        let without_comment = strip_cabal_line_comment(raw_line);
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = without_comment
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+
+        if let Some((field, field_indent)) = active {
+            if indent > field_indent {
+                apply_cabal_field_value(
+                    field,
+                    trimmed,
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+                continue;
+            }
+            active = None;
+        }
+
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key_trimmed = key.trim();
+            if key_trimmed.eq_ignore_ascii_case("default-extensions") {
+                active = Some((CabalField::DefaultExtensions, indent));
+                apply_cabal_field_value(
+                    CabalField::DefaultExtensions,
+                    val.trim(),
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+            } else if key_trimmed.eq_ignore_ascii_case("default-language") {
+                active = Some((CabalField::DefaultLanguage, indent));
+                apply_cabal_field_value(
+                    CabalField::DefaultLanguage,
+                    val.trim(),
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+            }
+        }
+    }
+
+    if has_ghc2021 {
+        for ext in GHC2021_SAFE_SUGAR_EXTENSIONS {
+            push_unique_extension(&mut extensions, ext);
+        }
+    }
+
+    Ok(extensions)
+}
+
+fn strip_cabal_line_comment(line: &str) -> &str {
+    match line.find("--") {
+        Some(idx) => &line[..idx],
+        None => line,
+    }
+}
+
+fn apply_cabal_field_value(
+    field: CabalField,
+    value: &str,
+    cabal_label: &str,
+    extensions: &mut Vec<String>,
+    has_ghc2021: &mut bool,
+) -> Result<(), Box<Diagnostic>> {
+    for token in value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        match field {
+            CabalField::DefaultExtensions => {
+                if !is_allowed_haskell_extension(token) {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{token}`"
+                        ),
+                    )));
+                }
+                push_unique_extension(extensions, token);
+            }
+            CabalField::DefaultLanguage => {
+                if token.eq_ignore_ascii_case("GHC2021") {
+                    *has_ghc2021 = true;
+                } else if !token.eq_ignore_ascii_case("Haskell2010") {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-language `{token}`"
+                        ),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -481,7 +909,7 @@ mod imp {
 
         let hs_externals = build_hs_external_symbols(external_symbols);
         let opts = HaskellCompileOptions {
-            policy: HaskellSubsetPolicy::StrictHaskell2010,
+            policy: HaskellSubsetPolicy::Standard,
             external_symbols: hs_externals,
         };
         let parser = |grammar: &str, input: &str| -> Result<Vec<u8>, String> {
@@ -494,11 +922,33 @@ mod imp {
         };
 
         for (dep_name, dep_src) in deps {
-            let files: Vec<(PathBuf, String)> = dep_src
-                .files
+            for ext in &dep_src.default_extensions {
+                if !super::is_allowed_haskell_extension(ext) {
+                    return Err(DiagnosticBag::new().with(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{ext}`"
+                        ),
+                    )));
+                }
+            }
+            let has_cabal_overloaded_strings = dep_src
+                .default_extensions
                 .iter()
-                .map(|f| (f.path.clone(), f.source.clone()))
-                .collect();
+                .any(|ext| ext == "OverloadedStrings");
+            let mut files: Vec<(PathBuf, String)> = Vec::with_capacity(dep_src.files.len());
+            for f in &dep_src.files {
+                super::validate_haskell_safe_sugar_source(&f.source, &f.rel_path)
+                    .map_err(|diag| DiagnosticBag::new().with(*diag))?;
+                let effective_src =
+                    if has_cabal_overloaded_strings && !f.source.contains("OverloadedStrings") {
+                        format!("{{-# LANGUAGE OverloadedStrings #-}} {}", f.source)
+                    } else {
+                        f.source.clone()
+                    };
+                files.push((f.path.clone(), effective_src));
+            }
             let first_file = dep_src
                 .files
                 .first()

@@ -38,7 +38,9 @@
 - **明示取り込み衝突、別モジュール親環境解決、および閉包検査（`closure_only`）**：非修飾名を持ち込む明示取り込み（`import M::*` および `import M::{...}`）について、異なる元モジュール間の同名前空間衝突を `E03011`、同一モジュール内のローカル宣言との衝突を `E03012` で診断し、暗黙 `Prelude`、修飾専用 `import M`、空の取り込み `import M ()`、およびレコードフィールド名は対象外とする（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
   評価器の `Program::from_modules_and_host` は読み込んだ各モジュール自身の解決済み `ModuleImports` に基づき別モジュール内の関数、クラス既定実装、`instance` メソッド、およびクロージャの親環境を解決する。
   `EvalConfig::closure_only` が `true` の場合は依存パッケージ配下の `.emet` ファイルを全走査せず、エントリファイル起点の探索閉包へ到達するモジュールのみを読み込みおよび検査の対象とする。
-- **無拡張 Haskell 2010 モジュールの直接 `import`（`lang = "haskell"`）**：`emet.toml` の `[dependencies]` で `lang = "haskell"` を指定したパス依存は、`default-features = false` の `mimoid-hs`（既定有効 feature `haskell-import`）と Emet 自身の CBOR CST パーサー（`peg_json::parse_grammar_cbor_bytes`）によって `StrictHaskell2010` 検証付きでコンパイルし、GHC 言語拡張と外部 C FFI および `hs_init`（GHC RTS）の混入をコンパイル時診断で拒否しつつ取り込む（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)）。
+- **安全な構文糖衣付き Haskell モジュールの直接 `import`（`lang = "haskell"`）**：`emet.toml` の `[dependencies]` で `lang = "haskell"` を指定したパス依存は、`default-features = false` の `mimoid-hs`（既定有効 feature `haskell-import`）と Emet 自身の CBOR CST パーサー（`peg_json::parse_grammar_cbor_bytes`）によって `StrictHaskell2010SafeSugar` 検証付きでコンパイルし、許可リスト外の GHC 言語拡張と外部 C FFI（`foreign import` および `foreign export`）および `hs_init`（GHC RTS）の混入を診断コード `E03006` で拒否しつつ取り込む（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0111](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)）。
+  許可リストに含める構文糖衣は `OverloadedStrings`、`LambdaCase`、`BangPatterns`、`ScopedTypeVariables`、`MultiWayIf`、`TupleSections`、`PatternSynonyms`、`ViewPatterns`、ならびに `NoImplicitPrelude` 等の無害な否定プラグマおよび `Haskell2010` とする。
+  依存パスは空文字列、バックスラッシュ、`NUL` 文字、および絶対パスを拒否したうえで `..` を含む `/` 区切りの相対パスをプロジェクトルート基準で解決し（不正な `path` 値に対して `must specify path` の重複エラーを出さない）、依存パスがディレクトリならその直下と 1 階層上、単一の `.hs` ファイルならその親ディレクトリとさらに 1 階層上にある単一の `.cabal` ファイルから `default-extensions` と `default-language: GHC2021`（許可リストに含まれる `BangPatterns` と `TupleSections` のみ有効化）を読み取って検証と伝播を行う。
   1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を Emet の型環境へ自動変換登録する。
   コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
 
@@ -826,3 +828,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
 - [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted`）
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
+- [ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)（`accepted`）

@@ -1484,6 +1484,7 @@ fn validate_dependencies_section(
             TomlValue::Table(spec_tbl) => {
                 let mut version = None;
                 let mut path = None;
+                let mut has_path_key = false;
                 let mut lang = None;
                 for (k, v) in spec_tbl {
                     match k.as_str() {
@@ -1503,31 +1504,36 @@ fn validate_dependencies_section(
                                 ),
                             )),
                         },
-                        "path" => match &v.value {
-                            TomlValue::String(s) if is_valid_dependency_path(s) => {
-                                path = Some(s.clone())
+                        "path" => {
+                            has_path_key = true;
+                            match &v.value {
+                                TomlValue::String(s) if is_valid_dependency_path(s) => {
+                                    path = Some(s.clone())
+                                }
+                                TomlValue::String(s) if s.trim().is_empty() => {
+                                    bag.push(Diagnostic::error(
+                                        CODE_MANIFEST_SCHEMA,
+                                        v.span.clone(),
+                                        format!("`dependencies.{name}.path` must not be empty"),
+                                    ))
+                                }
+                                TomlValue::String(s) => bag.push(Diagnostic::error(
+                                    CODE_MANIFEST_SCHEMA,
+                                    v.span.clone(),
+                                    format!(
+                                        "invalid `dependencies.{name}.path` `{s}` (must be a forward-slash `/` relative path)"
+                                    ),
+                                )),
+                                other => bag.push(Diagnostic::error(
+                                    CODE_MANIFEST_SCHEMA,
+                                    v.span.clone(),
+                                    format!(
+                                        "`dependencies.{name}.path` must be a string, found {}",
+                                        other.type_name()
+                                    ),
+                                )),
                             }
-                            TomlValue::String(s) if s.trim().is_empty() => bag.push(Diagnostic::error(
-                                CODE_MANIFEST_SCHEMA,
-                                v.span.clone(),
-                                format!("`dependencies.{name}.path` must not be empty"),
-                            )),
-                            TomlValue::String(s) => bag.push(Diagnostic::error(
-                                CODE_MANIFEST_SCHEMA,
-                                v.span.clone(),
-                                format!(
-                                    "invalid `dependencies.{name}.path` `{s}` (must be a forward-slash `/` relative path)"
-                                ),
-                            )),
-                            other => bag.push(Diagnostic::error(
-                                CODE_MANIFEST_SCHEMA,
-                                v.span.clone(),
-                                format!(
-                                    "`dependencies.{name}.path` must be a string, found {}",
-                                    other.type_name()
-                                ),
-                            )),
-                        },
+                        }
                         "lang" => match &v.value {
                             TomlValue::String(s) => match s.as_str() {
                                 "emet" => lang = Some(DependencyLang::Emet),
@@ -1557,17 +1563,21 @@ fn validate_dependencies_section(
                     }
                 }
                 if lang == Some(DependencyLang::Haskell) && path.is_none() {
-                    bag.push(Diagnostic::error(
-                        CODE_MANIFEST_SCHEMA,
-                        val.span.clone(),
-                        format!("Haskell dependency `{name}` must specify `path`"),
-                    ));
+                    if !has_path_key {
+                        bag.push(Diagnostic::error(
+                            CODE_MANIFEST_SCHEMA,
+                            val.span.clone(),
+                            format!("Haskell dependency `{name}` must specify `path`"),
+                        ));
+                    }
                 } else if version.is_none() && path.is_none() {
-                    bag.push(Diagnostic::error(
-                        CODE_MANIFEST_SCHEMA,
-                        val.span.clone(),
-                        format!("dependency `{name}` must specify `version` or `path`"),
-                    ));
+                    if !has_path_key {
+                        bag.push(Diagnostic::error(
+                            CODE_MANIFEST_SCHEMA,
+                            val.span.clone(),
+                            format!("dependency `{name}` must specify `version` or `path`"),
+                        ));
+                    }
                 } else {
                     deps.insert(
                         name.clone(),
@@ -1718,7 +1728,7 @@ fn is_valid_edition(ed: &str) -> bool {
         && ed.parse::<u32>().is_ok_and(|year| year >= 2024)
 }
 
-fn is_valid_dependency_path(path_str: &str) -> bool {
+pub(crate) fn is_valid_dependency_path(path_str: &str) -> bool {
     if path_str.trim().is_empty()
         || path_str.contains('\\')
         || path_str.contains('\0')
