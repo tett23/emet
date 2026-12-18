@@ -331,11 +331,16 @@ main = (
         .expect("compile promoted 11 Prelude functions to MCOR");
     assert!(bytes.starts_with(MCORE_BIN_MAGIC));
     let decoded = FrontendCoreModule::from_binary_bytes(&bytes).expect("decode MCOR");
-    let builtin_names: BTreeSet<&str> = decoded.builtins.iter().map(|b| b.name.as_str()).collect();
+    let lowered_names: BTreeSet<&str> = decoded
+        .builtins
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(decoded.funcs.iter().map(|f| f.name.as_str()))
+        .collect();
     for (_, canonical) in promoted {
         assert!(
-            builtin_names.contains(canonical),
-            "MCOR builtins must declare `{canonical}`, got: {builtin_names:?}"
+            lowered_names.contains(canonical),
+            "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }
 }

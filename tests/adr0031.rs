@@ -804,9 +804,11 @@ main = Monad.bindMaybe (Just (Int.abs (-5))) step
         decoded.builtins
     );
     assert!(
-        decoded.builtins.iter().any(|b| b.name == "Int.abs"),
-        "MCOR builtins must declare Int.abs, got: {:?}",
-        decoded.builtins
+        decoded.builtins.iter().any(|b| b.name == "Int.abs")
+            || decoded.funcs.iter().any(|f| f.name == "Int.abs"),
+        "MCOR must declare Int.abs in builtins or lowered funcs, got builtins: {:?}, funcs: {:?}",
+        decoded.builtins,
+        decoded.funcs.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
 

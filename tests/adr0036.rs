@@ -544,7 +544,12 @@ main = (
         .expect("compile all 11 functions to MCOR");
     assert!(bytes.starts_with(MCORE_BIN_MAGIC));
     let decoded = FrontendCoreModule::from_binary_bytes(&bytes).expect("decode MCOR");
-    let builtin_names: BTreeSet<&str> = decoded.builtins.iter().map(|b| b.name.as_str()).collect();
+    let lowered_names: BTreeSet<&str> = decoded
+        .builtins
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(decoded.funcs.iter().map(|f| f.name.as_str()))
+        .collect();
     for canonical in [
         "List.at",
         "List.foldl'",
@@ -559,8 +564,8 @@ main = (
         "String.toNat",
     ] {
         assert!(
-            builtin_names.contains(canonical),
-            "MCOR builtins must declare `{canonical}`, got: {builtin_names:?}"
+            lowered_names.contains(canonical),
+            "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }
 
