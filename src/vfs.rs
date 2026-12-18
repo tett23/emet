@@ -29,6 +29,12 @@ pub trait SourceProvider: Send + Sync {
     /// Resolves `rel` inside `root`, rejecting absolute paths, `..` traversal,
     /// and symlinks escaping `root`.
     fn resolve_contained(&self, root: &Path, rel: &Path) -> Result<PathBuf, String>;
+
+    /// Joins `rel` onto `base` using this provider's path separator conventions.
+    #[must_use]
+    fn join(&self, base: &Path, rel: &Path) -> PathBuf {
+        base.join(rel)
+    }
 }
 
 /// Real filesystem [`SourceProvider`] backed by `std::fs`, optionally confined
@@ -276,6 +282,22 @@ impl SourceProvider for MemorySourceProvider {
             Ok(PathBuf::from(format!("{root_key}/{rel_key}")))
         }
     }
+
+    fn join(&self, base: &Path, rel: &Path) -> PathBuf {
+        let rel_str = rel.to_string_lossy();
+        if rel.is_absolute() || rel_str.starts_with('/') {
+            return rel.to_path_buf();
+        }
+        let base_str = base.to_string_lossy();
+        let base_trimmed = base_str.trim_end_matches('/');
+        if base_trimmed.is_empty() {
+            return rel.to_path_buf();
+        }
+        if rel_str.is_empty() {
+            return base.to_path_buf();
+        }
+        PathBuf::from(format!("{base_trimmed}/{rel_str}"))
+    }
 }
 
 fn normalize_mem_relative(path: &Path, allow_contained_parent: bool) -> Result<String, String> {
@@ -318,4 +340,81 @@ fn normalize_mem_relative(path: &Path, allow_contained_parent: bool) -> Result<S
         }
     }
     Ok(segs.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+    use crate::module::resolve_project_with_provider;
+
+    #[test]
+    fn memory_provider_join_uses_forward_slash() {
+        let mem = MemorySourceProvider::new()
+            .with_file("deps/golem/emet.toml", "[package]\nname = \"golem\"\n")
+            .with_file("deps/golem/src/main.emet", "pub main = 1\n");
+
+        let joined = mem.join(Path::new("deps/golem"), Path::new("emet.toml"));
+        assert_eq!(joined, PathBuf::from("deps/golem/emet.toml"));
+        assert!(!joined.to_string_lossy().contains('\\'));
+        assert!(mem.read_file(&joined).is_ok());
+
+        assert_eq!(
+            mem.join(Path::new(""), Path::new("emet.toml")),
+            PathBuf::from("emet.toml")
+        );
+        assert_eq!(
+            mem.join(Path::new("deps/golem/"), Path::new("src/main.emet")),
+            PathBuf::from("deps/golem/src/main.emet")
+        );
+        assert_eq!(
+            mem.join(Path::new("packages/app"), Path::new("../golem")),
+            PathBuf::from("packages/app/../golem")
+        );
+        assert_eq!(
+            mem.join(Path::new("deps"), Path::new("/abs")),
+            PathBuf::from("/abs")
+        );
+    }
+
+    #[test]
+    fn memory_provider_loads_nested_dependency_manifest_and_relative_imports() {
+        let mem = MemorySourceProvider::new()
+            .with_file(
+                "emet.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ngolem = { path = \"deps/golem\" }\n",
+            )
+            .with_file(
+                "src/main.emet",
+                "import golem\n\npub main :: Int\nmain = golem.answer\n",
+            )
+            .with_file(
+                "deps/golem/emet.toml",
+                "[package]\nname = \"golem\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .with_file(
+                "deps/golem/src/main.emet",
+                "import \"./helper.emet\"\n\npub answer :: Int\nanswer = helper.value\n",
+            )
+            .with_file(
+                "deps/golem/src/helper.emet",
+                "pub value :: Int\nvalue = 42\n",
+            );
+
+        let manifest = EmetManifest::load_with_provider(Path::new("deps/golem"), &mem)
+            .expect("load nested dep manifest");
+        assert_eq!(manifest.package.name, "golem");
+
+        let found_root =
+            find_manifest_root_with_provider(Path::new("deps/golem/src/main.emet"), &mem)
+                .expect("find nested manifest root");
+        assert_eq!(found_root, PathBuf::from("deps/golem"));
+
+        let res = resolve_project_with_provider(Path::new(""), &mem);
+        assert!(
+            res.diagnostics.resolve().is_empty(),
+            "unexpected diagnostics: {:?}",
+            res.diagnostics.resolve()
+        );
+    }
 }

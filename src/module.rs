@@ -8,7 +8,6 @@
 //!   for declarations, constructors, and record fields (`E03002`, `E03007`, `E03008`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -981,7 +980,7 @@ impl<'a> ProjectLoader<'a> {
                 }
                 continue;
             }
-            let dep_dir_raw = root_dir.join(&rel_path);
+            let dep_dir_raw = self.provider.join(&root_dir, Path::new(&rel_path));
             let dep_dir = self
                 .provider
                 .canonicalize(&dep_dir_raw)
@@ -1453,7 +1452,7 @@ impl<'a> ProjectLoader<'a> {
             Ok(p) => p,
             Err(reason) => {
                 // Allow dirty overlay files whose parent exists inside canon_root when not a symlink escape.
-                let fallback = canon_root.join(&rel_from_root);
+                let fallback = self.provider.join(&canon_root, &rel_from_root);
                 let norm_fallback = normalize_overlay_path_with_provider(&fallback, self.provider);
                 if self.overlay.contains_key(&norm_fallback) && !reason.contains("symlink") {
                     norm_fallback
@@ -1716,11 +1715,12 @@ impl<'a> ProjectLoader<'a> {
 
         let mut dir = pkg.src_dir.clone();
         for seg in &id.segments[..id.segments.len() - 1] {
-            dir.push(seg);
+            dir = self.provider.join(&dir, Path::new(seg));
         }
         let leaf = &id.segments[id.segments.len() - 1];
-        let direct_file = dir.join(format!("{leaf}.emet"));
-        let mod_file = dir.join(leaf).join("mod.emet");
+        let direct_file = self.provider.join(&dir, Path::new(&format!("{leaf}.emet")));
+        let mod_dir = self.provider.join(&dir, Path::new(leaf));
+        let mod_file = self.provider.join(&mod_dir, Path::new("mod.emet"));
 
         let direct_exists = self.path_available(&direct_file);
         let mod_exists = self.path_available(&mod_file);
@@ -2343,7 +2343,7 @@ pub(crate) fn normalize_overlay_path_with_provider(
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = provider.canonicalize(parent)
     {
-        return canon_parent.join(name);
+        return provider.join(&canon_parent, Path::new(name));
     }
     path.to_path_buf()
 }
@@ -2371,7 +2371,7 @@ fn collect_emet_files_with_provider(
         if name.starts_with('.') || name == "target" {
             continue;
         }
-        let path = dir.join(&name);
+        let path = provider.join(dir, Path::new(&name));
         if provider.is_dir(&path) {
             collect_emet_files_with_provider(&path, provider, out);
         } else if path.extension().and_then(|s| s.to_str()) == Some("emet") {
@@ -2435,16 +2435,16 @@ fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathB
     if rel_path.is_absolute() {
         return None;
     }
-    let mut segs: Vec<OsString> = caller_rel_dir
+    let mut segs: Vec<String> = caller_rel_dir
         .components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(s) => segs.push(s.to_os_string()),
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
             Component::CurDir => {}
             Component::ParentDir => {
                 segs.pop()?;
@@ -2455,11 +2455,7 @@ fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathB
     if segs.is_empty() {
         return None;
     }
-    let mut out = PathBuf::new();
-    for s in segs {
-        out.push(s);
-    }
-    Some(out)
+    Some(PathBuf::from(segs.join("/")))
 }
 
 fn normalize_unresolved_relative(caller_rel_dir: &Path, rel_str: &str) -> String {

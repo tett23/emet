@@ -147,7 +147,7 @@ pub fn collect_haskell_dep_sources(
     let target = match provider.resolve_contained(&canon_root, Path::new(rel_path)) {
         Ok(p) => p,
         Err(reason) => {
-            let candidate = root_dir.join(rel_path);
+            let candidate = provider.join(root_dir, Path::new(rel_path));
             let norm = normalize_path(&candidate);
             if overlay.contains_key(&norm) && !reason.contains("symlink") {
                 norm
@@ -262,7 +262,7 @@ fn collect_hs_files_recursive(dir: &Path, provider: &dyn SourceProvider, out: &m
         return;
     };
     for name in entries {
-        let child = dir.join(&name);
+        let child = provider.join(dir, Path::new(&name));
         if provider.is_dir(&child) {
             collect_hs_files_recursive(&child, provider, out);
         } else if provider.is_file(&child)

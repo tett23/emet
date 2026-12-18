@@ -3421,7 +3421,7 @@ impl LspServer {
         if let Some(path) = snap.resolution.module_paths.get(mod_id) {
             return Some(self.path_to_uri(path));
         }
-        Some(self.path_to_uri(&snap.manifest_root.join(label)))
+        Some(self.path_to_uri(&self.provider.join(&snap.manifest_root, Path::new(label))))
     }
 
     fn path_to_uri(&self, path: &Path) -> String {
