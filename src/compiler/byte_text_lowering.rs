@@ -1057,9 +1057,17 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
             name,
             &["bs", "i"],
             let_(
-                "b",
-                bytes_get(var("bs"), var("i")),
-                if_(lt(var("b"), int(0)), nothing(), just(var("b"))),
+                "len",
+                bytes_len(var("bs")),
+                if_(
+                    lt(var("i"), int(0)),
+                    nothing(),
+                    if_(
+                        ge(var("i"), var("len")),
+                        nothing(),
+                        just(bytes_get(var("bs"), var("i"))),
+                    ),
+                ),
             ),
         ),
 
