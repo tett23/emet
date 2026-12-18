@@ -41,6 +41,9 @@
 - **無拡張 Haskell 2010 モジュールの直接 `import`（`lang = "haskell"`）**：`emet.toml` の `[dependencies]` で `lang = "haskell"` を指定したパス依存は、`default-features = false` の `mimoid-hs`（既定有効 feature `haskell-import`）と Emet 自身の CBOR CST パーサー（`peg_json::parse_grammar_cbor_bytes`）によって `StrictHaskell2010` 検証付きでコンパイルし、GHC 言語拡張と外部 C FFI および `hs_init`（GHC RTS）の混入をコンパイル時診断で拒否しつつ取り込む（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)）。
   1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を Emet の型環境へ自動変換登録する。
   コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
+- **Haskell 標準ライブラリ名前空間 `hs::`**：`PackageOrigin::HsStd` により先頭セグメント `hs` を `mimoid_hs::program::BASE_LIBRARY` に対する最長一致で解決し、`emet.toml` への依存宣言なしに `hs::Data::List` や `hs::Data::Map::Strict` 等を取り込める（[ADR 0112](adr/0112-haskell-stdlib-namespace.md)）。
+  `RESERVED_PACKAGE_NAMES` に `"hs"` を追加して `[package].name` および `[dependencies]` での `"hs"` 指定を拒否し、`BASE_LIBRARY` 由来モジュールには `__hs_std__<sanitized_module>__` プレフィックスを付与して `std::...` および外部依存と分離する。
+  Haskell 側の型は正規 `qualified_name` へ写像し、`std::...` 等の Emet 型と型注釈上で区別しつつ `lang = "haskell"` 依存との間で同じ境界型として相互に受け渡す。
 
 ## 字句、レイアウト、および構文規則
 
@@ -826,3 +829,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
 - [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted`）
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
+- [ADR 0112: Haskell 標準ライブラリ専用名前空間 `hs::` の導入](adr/0112-haskell-stdlib-namespace.md)（`accepted-pending`）

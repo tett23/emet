@@ -1483,7 +1483,7 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     let mut defined_funcs: BTreeSet<String> =
         program.funcs.iter().map(|f| f.name.clone()).collect();
     if let Some(bundle) = haskell_bundle {
-        for dep in bundle.deps.values() {
+        for dep in bundle.all_deps() {
             for f in &dep.core.funcs {
                 defined_funcs.insert(f.name.clone());
             }

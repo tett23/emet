@@ -1763,6 +1763,10 @@ struct TypeEnv {
     /// The kinds of the public types of each imported module, by the qualifiers that
     /// `qualified_sigs` uses (Emet ADR 0076).
     qualified_type_kinds: BTreeMap<String, BTreeMap<String, Kind>>,
+    /// Maps `(module_alias, type_name)` -> canonical `Ty::Con` name (ADR 0112).
+    qualified_type_canonical: BTreeMap<(String, String), String>,
+    /// Maps unqualified Haskell type name -> canonical `Ty::Con` name when not shadowed (ADR 0112).
+    unqualified_type_canonical: BTreeMap<String, String>,
     qualified_private: BTreeMap<String, BTreeSet<String>>,
     default_types: Vec<Ty>,
     imported_typeclassopedia_data: BTreeSet<&'static str>,
@@ -1791,6 +1795,8 @@ impl TypeEnv {
             top_sigs: BTreeMap::new(),
             qualified_sigs: BTreeMap::new(),
             qualified_type_kinds: BTreeMap::new(),
+            qualified_type_canonical: BTreeMap::new(),
+            unqualified_type_canonical: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
@@ -1810,6 +1816,37 @@ impl TypeEnv {
             .or_else(|| quals.last().and_then(|q| self.qualified_type_kinds.get(q)))
             .and_then(|m| m.get(name))
             .cloned()
+    }
+
+    /// Resolves an unqualified type constructor name to its canonical `Ty::Con` name (ADR 0112).
+    fn resolve_con_canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        if self.has_type(name) {
+            return name;
+        }
+        self.unqualified_type_canonical
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
+    }
+
+    /// Resolves a qualified type constructor `segs` to its canonical `Ty::Con` name (ADR 0112).
+    fn resolve_qualified_con_canonical(&self, segs: &[String]) -> String {
+        if let Some((name, quals)) = segs.split_last() {
+            let module = quals.join("::");
+            if let Some(canon) = self
+                .qualified_type_canonical
+                .get(&(module, name.clone()))
+                .or_else(|| {
+                    quals.last().and_then(|q| {
+                        self.qualified_type_canonical
+                            .get(&(q.clone(), name.clone()))
+                    })
+                })
+            {
+                return canon.clone();
+            }
+        }
+        segs.join(".")
     }
 
     fn get_type(&self, name: &str) -> Option<&DataInfo> {
@@ -2932,20 +2969,27 @@ impl TypeEnv {
         };
 
         let mut pub_kinds = BTreeMap::new();
+        let mut pub_canonical = BTreeMap::new();
         for data in &dep.data_types {
             pub_kinds.insert(data.name.clone(), data.kind_scheme.kind().clone());
+            pub_canonical.insert(data.name.clone(), data.qualified_name.clone());
             let data_selected = matches!(items, ImportItems::All | ImportItems::Module)
                 || is_named_selected(&data.name)
                 || data.constructors.iter().any(|c| is_named_selected(&c.name));
-            if data_selected && !self.has_type(&data.name) {
-                self.types.insert(
-                    data.name.clone(),
-                    DataInfo {
-                        kind: data.kind_scheme.clone(),
-                        params: data.params.clone(),
-                        nonneg_indices: BTreeSet::new(),
-                    },
-                );
+            if data_selected {
+                if !self.has_type(&data.qualified_name) {
+                    self.types.insert(
+                        data.qualified_name.clone(),
+                        DataInfo {
+                            kind: data.kind_scheme.clone(),
+                            params: data.params.clone(),
+                            nonneg_indices: BTreeSet::new(),
+                        },
+                    );
+                }
+                self.unqualified_type_canonical
+                    .entry(data.name.clone())
+                    .or_insert_with(|| data.qualified_name.clone());
             }
             for ctor in &data.constructors {
                 let ctor_selected = matches!(items, ImportItems::All)
@@ -2955,7 +2999,7 @@ impl TypeEnv {
                     self.ctors.insert(
                         ctor.name.clone(),
                         CtorDef {
-                            type_name: data.name.clone(),
+                            type_name: data.qualified_name.clone(),
                             type_module: Some(dep.dep_name.clone()),
                             quantified_vars: ctor.quantified_vars.clone(),
                             field_names: (!ctor.fields.is_empty()).then(|| ctor.fields.clone()),
@@ -2977,8 +3021,18 @@ impl TypeEnv {
         }
 
         if register_qualified {
-            let mut aliases = vec![dep.dep_name.clone(), dep.module_name.clone()];
-            if let Some(first) = dep.dep_name.chars().next() {
+            let mut aliases = vec![
+                dep.dep_name.clone(),
+                dep.module_name.clone(),
+                dep.module_name.replace('.', "::"),
+            ];
+            if dep.dep_name.starts_with("hs::") {
+                if let Some(last_seg) = dep.module_name.rsplit('.').next()
+                    && !self.qualified_sigs.contains_key(last_seg)
+                {
+                    aliases.push(last_seg.to_owned());
+                }
+            } else if let Some(first) = dep.dep_name.chars().next() {
                 let mut rest = dep.dep_name.chars();
                 let _ = rest.next();
                 aliases.push(format!("{}{}", first.to_ascii_uppercase(), rest.as_str()));
@@ -2989,9 +3043,13 @@ impl TypeEnv {
                     .or_default()
                     .extend(mod_sigs.clone());
                 self.qualified_type_kinds
-                    .entry(alias)
+                    .entry(alias.clone())
                     .or_default()
                     .extend(pub_kinds.clone());
+                for (short, canon) in &pub_canonical {
+                    self.qualified_type_canonical
+                        .insert((alias.clone(), short.clone()), canon.clone());
+                }
             }
         }
     }
@@ -4297,8 +4355,9 @@ impl KindChecker {
     /// instantiated, or as it is inside the strongly connected component being checked
     /// (Emet ADR 0078).
     fn con_kind(&mut self, name: &str, env: &TypeEnv) -> Option<Kind> {
-        if let Some(info) = env.get_type(name) {
-            return Some(if self.mono.contains(name) {
+        let resolved = env.resolve_con_canonical(name);
+        if let Some(info) = env.get_type(resolved) {
+            return Some(if self.mono.contains(resolved) {
                 info.kind.kind.clone()
             } else {
                 self.instantiate(&info.kind)
@@ -5057,9 +5116,10 @@ impl<'a> LowerCx<'a> {
                 .get(name)
                 .map(|s| s.kind.clone())
                 .or_else(|| {
-                    self.env
-                        .and_then(|e| e.get_type(name))
-                        .map(|i| i.kind.kind.clone())
+                    self.env.and_then(|e| {
+                        let resolved = e.resolve_con_canonical(name);
+                        e.get_type(resolved).map(|i| i.kind.kind.clone())
+                    })
                 }),
             TypeExpr::QualifiedCon(segs) => self.env.and_then(|e| e.qualified_type_kind(segs)),
             _ => None,
@@ -5231,7 +5291,10 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             Box::new(lower_ty(&lhs.node, cx)),
             Box::new(lower_ty(&rhs.node, cx)),
         ),
-        TypeExpr::QualifiedCon(segs) => Ty::Con(segs.join(".")),
+        TypeExpr::QualifiedCon(segs) => Ty::Con(cx.env.map_or_else(
+            || segs.join("."),
+            |e| e.resolve_qualified_con_canonical(segs),
+        )),
         TypeExpr::Con(name) => match name.as_str() {
             "Nat" => Ty::Nat,
             "Int" => Ty::Int,
@@ -5248,7 +5311,10 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                     name: name.clone(),
                     args: Vec::new(),
                 },
-                None => Ty::Con(name.clone()),
+                None => Ty::Con(cx.env.map_or_else(
+                    || name.clone(),
+                    |e| e.resolve_con_canonical(name).to_owned(),
+                )),
             },
         },
         TypeExpr::Forall { binders, ty } => {
@@ -12562,15 +12628,23 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         }
     }
 
-    let compiled_haskell = if res.haskell_deps.is_empty() {
+    let compiled_haskell = if res.haskell_deps.is_empty() && res.hs_std_modules.is_empty() {
         CompiledHaskellBundle::default()
     } else {
-        let ext_syms = crate::haskell_import::extract_emet_external_symbols(
-            &parsed,
-            &res.entry_module,
-            &res.manifest.package.name,
-        );
-        match crate::haskell_import::compile_haskell_deps(&res.haskell_deps, &ext_syms) {
+        let ext_syms = if res.haskell_deps.is_empty() {
+            Vec::new()
+        } else {
+            crate::haskell_import::extract_emet_external_symbols(
+                &parsed,
+                &res.entry_module,
+                &res.manifest.package.name,
+            )
+        };
+        match crate::haskell_import::compile_haskell_deps_and_std(
+            &res.haskell_deps,
+            &res.hs_std_modules,
+            &ext_syms,
+        ) {
             Ok(bundle) => bundle,
             Err(hs_bag) => {
                 bag.extend_bag(hs_bag);
@@ -12604,6 +12678,12 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
                 if let Some(dep_id) = res.resolve_import_target(mod_id, imp, &host_names) {
                     if let PackageOrigin::Dependency(dep_name) = &dep_id.package
                         && let Some(hs_dep) = compiled_haskell.deps.get(dep_name)
+                    {
+                        env.load_haskell_dep(hs_dep, &imp.items, imp.relative_path.is_none());
+                    } else if dep_id.package == PackageOrigin::HsStd
+                        && let Some(hs_dep) = compiled_haskell
+                            .hs_std_modules
+                            .get(&dep_id.segments.join("."))
                     {
                         env.load_haskell_dep(hs_dep, &imp.items, imp.relative_path.is_none());
                     } else if let (Some(dep_env), Some((_, _, dep_mod))) =

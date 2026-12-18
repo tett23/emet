@@ -1351,7 +1351,12 @@ pub(crate) fn lower_package_to_mcore_with_provider(
     let parsed_modules = checked
         .parsed
         .into_iter()
-        .filter(|(id, _)| !matches!(id.package, PackageOrigin::Std | PackageOrigin::Host))
+        .filter(|(id, _)| {
+            !matches!(
+                id.package,
+                PackageOrigin::Std | PackageOrigin::HsStd | PackageOrigin::Host
+            )
+        })
         .map(|(id, (_, _, module))| (id, module))
         .collect();
     let lowered = lower_parsed_modules_with_res_and_haskell(
@@ -1500,7 +1505,10 @@ fn build_package_mcore_ir_profiled(
     let mut parsed_modules: BTreeMap<ModuleId, Module> = BTreeMap::new();
     let mut decls_count = 0usize;
     for (mod_id, (_, _, m)) in checked.parsed {
-        if !matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host) {
+        if !matches!(
+            mod_id.package,
+            PackageOrigin::Std | PackageOrigin::HsStd | PackageOrigin::Host
+        ) {
             decls_count += m.decls.len();
             parsed_modules.insert(mod_id, m);
         }
@@ -1589,31 +1597,26 @@ fn collect_module_import_bindings(
         if let PackageOrigin::Dependency(dep_name) = &dep_id.package
             && let Some(hs_dep) = compiled_haskell.and_then(|b| b.deps.get(dep_name))
         {
-            if imp.relative_path.is_none() {
-                qualified_aliases.insert(dep_name.clone(), dep_name.clone());
-                qualified_aliases.insert(hs_dep.module_name.clone(), dep_name.clone());
-                if let Some(first) = dep_name.chars().next() {
-                    let mut rest = dep_name.chars();
-                    let _ = rest.next();
-                    let cap = format!("{}{}", first.to_ascii_uppercase(), rest.as_str());
-                    qualified_aliases.insert(cap, dep_name.clone());
-                }
-            }
-            match &imp.items {
-                ImportItems::Empty => {}
-                ImportItems::Named(names) => {
-                    for (sym, _) in names {
-                        if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
-                            imported_symbols.insert(sym.clone(), exp.wrapper_symbol.clone());
-                        }
-                    }
-                }
-                ImportItems::Module | ImportItems::All => {
-                    for exp in &hs_dep.exports {
-                        imported_symbols.insert(exp.name.clone(), exp.wrapper_symbol.clone());
-                    }
-                }
-            }
+            register_haskell_import_bindings(
+                hs_dep,
+                &imp.items,
+                imp.relative_path.is_none(),
+                &mut imported_symbols,
+                &mut qualified_aliases,
+            );
+            continue;
+        }
+        if dep_id.package == PackageOrigin::HsStd
+            && let Some(hs_dep) =
+                compiled_haskell.and_then(|b| b.hs_std_modules.get(&dep_id.segments.join(".")))
+        {
+            register_haskell_import_bindings(
+                hs_dep,
+                &imp.items,
+                imp.relative_path.is_none(),
+                &mut imported_symbols,
+                &mut qualified_aliases,
+            );
             continue;
         }
         let dep_is_entry = dep_id == res.entry_module;
@@ -1659,6 +1662,48 @@ fn collect_module_import_bindings(
     (imported_symbols, qualified_aliases)
 }
 
+fn register_haskell_import_bindings(
+    hs_dep: &crate::haskell_import::CompiledHaskellDep,
+    items: &ImportItems,
+    allow_qualified: bool,
+    imported_symbols: &mut BTreeMap<String, String>,
+    qualified_aliases: &mut BTreeMap<String, String>,
+) {
+    if allow_qualified {
+        let key = &hs_dep.dep_name;
+        qualified_aliases.insert(key.clone(), key.clone());
+        qualified_aliases.insert(hs_dep.module_name.clone(), key.clone());
+        qualified_aliases.insert(hs_dep.module_name.replace('.', "::"), key.clone());
+        if key.starts_with("hs::") {
+            if let Some(last_seg) = hs_dep.module_name.rsplit('.').next() {
+                qualified_aliases
+                    .entry(last_seg.to_owned())
+                    .or_insert_with(|| key.clone());
+            }
+        } else if let Some(first) = key.chars().next() {
+            let mut rest = key.chars();
+            let _ = rest.next();
+            let cap = format!("{}{}", first.to_ascii_uppercase(), rest.as_str());
+            qualified_aliases.insert(cap, key.clone());
+        }
+    }
+    match items {
+        ImportItems::Empty => {}
+        ImportItems::Named(names) => {
+            for (sym, _) in names {
+                if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
+                    imported_symbols.insert(sym.clone(), exp.wrapper_symbol.clone());
+                }
+            }
+        }
+        ImportItems::Module | ImportItems::All => {
+            for exp in &hs_dep.exports {
+                imported_symbols.insert(exp.name.clone(), exp.wrapper_symbol.clone());
+            }
+        }
+    }
+}
+
 fn resolve_import_target_id(
     current_mod: &ModuleId,
     segments: &[String],
@@ -1683,6 +1728,10 @@ fn resolve_import_target_id(
             ModuleId::new(current_mod.package.clone(), segs)
         }
         "std" => ModuleId::new(PackageOrigin::Std, rest.to_vec()),
+        "hs" => {
+            let hs_match = crate::haskell_import::resolve_hs_std_segments(rest)?;
+            ModuleId::new(PackageOrigin::HsStd, hs_match.module_segments)
+        }
         other if res.manifest.dependencies.contains_key(other) => {
             ModuleId::new(PackageOrigin::Dependency(other.to_owned()), rest.to_vec())
         }

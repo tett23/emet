@@ -887,7 +887,8 @@ fn lower_modules_to_mcore_internal(
     };
 
     if let Some(bundle) = haskell_bundle {
-        for (dep_name, dep) in &bundle.deps {
+        for dep in bundle.all_deps() {
+            let dep_name = &dep.dep_name;
             for data in &dep.data_types {
                 for ctor in &data.constructors {
                     ctx.ctors

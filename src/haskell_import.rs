@@ -105,18 +105,77 @@ pub struct CompiledHaskellDep {
     pub core: FrontendCoreModule,
 }
 
-/// All compiled Haskell dependencies for one Emet project build/check.
+/// All compiled Haskell dependencies and `hs::...` standard library modules for one build/check.
 #[derive(Debug, Clone, Default)]
 pub struct CompiledHaskellBundle {
     pub deps: BTreeMap<String, CompiledHaskellDep>,
+    pub hs_std_modules: BTreeMap<String, CompiledHaskellDep>,
     pub wrapper_to_raw: BTreeMap<String, (String, String)>,
 }
 
 impl CompiledHaskellBundle {
-    /// Returns `true` when no Haskell dependencies were compiled.
+    /// Returns `true` when no Haskell dependencies or `hs::...` modules were compiled.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deps.is_empty()
+        self.deps.is_empty() && self.hs_std_modules.is_empty()
+    }
+
+    /// Iterates over all compiled external Haskell dependencies and `hs::...` modules.
+    pub fn all_deps(&self) -> impl Iterator<Item = &CompiledHaskellDep> {
+        self.deps.values().chain(self.hs_std_modules.values())
+    }
+}
+
+/// Result of matching `hs::<segments...>` against `mimoid_hs::program::BASE_LIBRARY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HsStdMatch {
+    /// Canonical Haskell module name (e.g. `"Data.List"`, `"Data.Map.Strict"`).
+    pub module_name: String,
+    /// Module path segments under `hs::` (e.g. `["Data", "List"]`).
+    pub module_segments: Vec<String>,
+    /// Optional trailing single symbol when importing `hs::Data::List::sort`.
+    pub trailing_symbol: Option<String>,
+}
+
+/// Resolves segments after `hs::` against `mimoid_hs::program::BASE_LIBRARY` by longest match.
+#[must_use]
+pub fn resolve_hs_std_segments(segments: &[String]) -> Option<HsStdMatch> {
+    #[cfg(feature = "haskell-import")]
+    {
+        if segments.is_empty() {
+            return None;
+        }
+        let full = segments.join(".");
+        if mimoid_hs::program::BASE_LIBRARY
+            .iter()
+            .any(|(name, _)| *name == full)
+        {
+            return Some(HsStdMatch {
+                module_name: full,
+                module_segments: segments.to_vec(),
+                trailing_symbol: None,
+            });
+        }
+        if segments.len() >= 2 {
+            let prefix_segs = &segments[..segments.len() - 1];
+            let prefix = prefix_segs.join(".");
+            if mimoid_hs::program::BASE_LIBRARY
+                .iter()
+                .any(|(name, _)| *name == prefix)
+            {
+                return Some(HsStdMatch {
+                    module_name: prefix,
+                    module_segments: prefix_segs.to_vec(),
+                    trailing_symbol: segments.last().cloned(),
+                });
+            }
+        }
+        None
+    }
+    #[cfg(not(feature = "haskell-import"))]
+    {
+        let _ = segments;
+        None
     }
 }
 
@@ -472,10 +531,11 @@ mod imp {
 
     pub fn compile_bundle(
         deps: &BTreeMap<String, HaskellDepSources>,
+        hs_std_modules: &BTreeSet<String>,
         external_symbols: &[ExternalEmetBridge],
     ) -> Result<CompiledHaskellBundle, DiagnosticBag> {
         let mut bundle = CompiledHaskellBundle::default();
-        if deps.is_empty() {
+        if deps.is_empty() && hs_std_modules.is_empty() {
             return Ok(bundle);
         }
 
@@ -483,6 +543,10 @@ mod imp {
         let opts = HaskellCompileOptions {
             policy: HaskellSubsetPolicy::StrictHaskell2010,
             external_symbols: hs_externals,
+        };
+        let std_opts = HaskellCompileOptions {
+            policy: HaskellSubsetPolicy::StrictHaskell2010,
+            external_symbols: Vec::new(),
         };
         let parser = |grammar: &str, input: &str| -> Result<Vec<u8>, String> {
             let effective_grammar = if grammar.trim().is_empty() {
@@ -512,7 +576,15 @@ mod imp {
                     ))
                 })?;
 
-            let dep = build_compiled_dep(dep_name, compiled, external_symbols)?;
+            let sanitized_dep = sanitize_ident(dep_name);
+            let dep = build_compiled_dep_with_prefix(
+                dep_name,
+                &format!("__hs_{sanitized_dep}__"),
+                &format!("__hs_wrap__{sanitized_dep}__"),
+                &format!("__hs_ret__{sanitized_dep}__"),
+                compiled,
+                external_symbols,
+            )?;
             for exp in &dep.exports {
                 bundle.wrapper_to_raw.insert(
                     exp.wrapper_symbol.clone(),
@@ -523,6 +595,50 @@ mod imp {
                 );
             }
             bundle.deps.insert(dep_name.clone(), dep);
+        }
+
+        for mod_name in hs_std_modules {
+            let Some((_, src)) = mimoid_hs::program::BASE_LIBRARY
+                .iter()
+                .find(|(name, _)| *name == mod_name)
+            else {
+                return Err(DiagnosticBag::new().with(Diagnostic::error(
+                    CODE_HASKELL_IMPORT,
+                    Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+                    format!("unknown Haskell standard library module `{mod_name}`"),
+                )));
+            };
+            let virtual_path = PathBuf::from(format!("hs_std/{}.hs", mod_name.replace('.', "/")));
+            let files = vec![(virtual_path, (*src).to_owned())];
+            let compiled = compile_program_with_parser_and_options(&files, &std_opts, &parser)
+                .map_err(|msg| {
+                    DiagnosticBag::new().with(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new(mod_name.as_str(), 1, 1, ByteRange::new(0, 0)),
+                        msg,
+                    ))
+                })?;
+
+            let sanitized_mod = sanitize_ident(mod_name);
+            let dep_key = format!("hs::{}", mod_name.replace('.', "::"));
+            let dep = build_compiled_dep_with_prefix(
+                &dep_key,
+                &format!("__hs_std__{sanitized_mod}__"),
+                &format!("__hs_std__wrap__{sanitized_mod}__"),
+                &format!("__hs_std__ret__{sanitized_mod}__"),
+                compiled,
+                &[],
+            )?;
+            for exp in &dep.exports {
+                bundle.wrapper_to_raw.insert(
+                    exp.wrapper_symbol.clone(),
+                    (
+                        exp.prefixed_core_symbol.clone(),
+                        exp.ret_wrapper_symbol.clone(),
+                    ),
+                );
+            }
+            bundle.hs_std_modules.insert(mod_name.clone(), dep);
         }
 
         Ok(bundle)
@@ -552,32 +668,45 @@ mod imp {
         }
     }
 
-    fn hs_ty_to_emet(ty: &hty::Ty) -> EmetTy {
+    fn resolve_emet_hs_con_name(raw: &str, data_map: &BTreeMap<String, String>) -> String {
+        if let Some(qual) = data_map
+            .get(raw)
+            .or_else(|| data_map.get(strip_hs_qual(raw)))
+        {
+            return qual.clone();
+        }
+        if raw.contains('.') && !raw.starts_with("Prelude.") {
+            return raw.to_owned();
+        }
+        strip_hs_qual(raw).to_owned()
+    }
+
+    fn hs_ty_to_emet(ty: &hty::Ty, data_map: &BTreeMap<String, String>) -> EmetTy {
         match ty.spine() {
             (hty::Ty::Con(c), args) if c == "->" && args.len() == 2 => EmetTy::Fun {
                 multiplicity: Multiplicity::Many,
                 param_name: None,
-                param: Box::new(hs_ty_to_emet(args[0])),
+                param: Box::new(hs_ty_to_emet(args[0], data_map)),
                 effect: EffRow::pure(),
-                ret: Box::new(hs_ty_to_emet(args[1])),
+                ret: Box::new(hs_ty_to_emet(args[1], data_map)),
             },
             (hty::Ty::Con(c), args) if (c == "[]" || c == "Prelude.[]") && args.len() == 1 => {
-                EmetTy::List(Box::new(hs_ty_to_emet(args[0])))
+                EmetTy::List(Box::new(hs_ty_to_emet(args[0], data_map)))
             }
             (hty::Ty::Con(c), args)
                 if (c == "Maybe" || c == "Prelude.Maybe") && args.len() == 1 =>
             {
-                EmetTy::Maybe(Box::new(hs_ty_to_emet(args[0])))
+                EmetTy::Maybe(Box::new(hs_ty_to_emet(args[0], data_map)))
             }
             (hty::Ty::Con(c), args)
                 if c.starts_with("(,") && args.len() == c.len().saturating_sub(1) =>
             {
-                EmetTy::Tuple(args.iter().map(|a| hs_ty_to_emet(a)).collect())
+                EmetTy::Tuple(args.iter().map(|a| hs_ty_to_emet(a, data_map)).collect())
             }
             (hty::Ty::Con(c), args) if !args.is_empty() => {
-                let head = EmetTy::Con(strip_hs_qual(c).to_owned());
+                let head = EmetTy::Con(resolve_emet_hs_con_name(c, data_map));
                 args.iter().fold(head, |acc, arg| {
-                    EmetTy::App(Box::new(acc), Box::new(hs_ty_to_emet(arg)))
+                    EmetTy::App(Box::new(acc), Box::new(hs_ty_to_emet(arg, data_map)))
                 })
             }
             _ => match ty {
@@ -590,16 +719,17 @@ mod imp {
                     "String" => EmetTy::List(Box::new(EmetTy::Char)),
                     "()" => EmetTy::Unit,
                     "Double" | "Float" => EmetTy::Rat,
-                    other => EmetTy::Con(other.to_owned()),
+                    _ => EmetTy::Con(resolve_emet_hs_con_name(c, data_map)),
                 },
-                hty::Ty::App(f, a) => {
-                    EmetTy::App(Box::new(hs_ty_to_emet(f)), Box::new(hs_ty_to_emet(a)))
-                }
+                hty::Ty::App(f, a) => EmetTy::App(
+                    Box::new(hs_ty_to_emet(f, data_map)),
+                    Box::new(hs_ty_to_emet(a, data_map)),
+                ),
             },
         }
     }
 
-    fn hs_scheme_to_emet(scheme: &hty::Scheme) -> EmetScheme {
+    fn hs_scheme_to_emet(scheme: &hty::Scheme, data_map: &BTreeMap<String, String>) -> EmetScheme {
         let mut var_kinds = BTreeMap::new();
         for i in 0..scheme.ngen {
             var_kinds.insert(hs_gen_var_name(i), Kind::Star);
@@ -609,14 +739,14 @@ mod imp {
             .iter()
             .map(|p| ClassConstraint {
                 class_name: strip_hs_qual(&p.class).to_owned(),
-                args: vec![hs_ty_to_emet(&p.ty)],
+                args: vec![hs_ty_to_emet(&p.ty, data_map)],
             })
             .collect();
         EmetScheme {
             constraints,
             var_kinds,
             kind_vars: Vec::new(),
-            ty: hs_ty_to_emet(&scheme.ty),
+            ty: hs_ty_to_emet(&scheme.ty, data_map),
         }
     }
 
@@ -773,8 +903,11 @@ mod imp {
         out
     }
 
-    fn build_compiled_dep(
+    fn build_compiled_dep_with_prefix(
         dep_name: &str,
+        prefix: &str,
+        wrap_prefix: &str,
+        ret_prefix: &str,
         compiled: mimoid_hs::HaskellCompileOutput,
         external_symbols: &[ExternalEmetBridge],
     ) -> Result<CompiledHaskellDep, DiagnosticBag> {
@@ -784,7 +917,7 @@ mod imp {
             data_types: hs_data,
         } = compiled.interface;
         let mut mfe_core = compiled.core;
-        let prefix = format!("__hs_{}__", sanitize_ident(dep_name));
+        let prefix = prefix.to_owned();
 
         // 1. Rename Haskell Nil/Cons (100/101) -> __HsNil/__HsCons so Emet Nil/Cons (0/1) never collide.
         rename_hs_list_ctors(&mut mfe_core);
@@ -837,7 +970,7 @@ mod imp {
                     .copied()
                     .unwrap_or_else(|| ctor_hash_u32(&hs_ctor_name));
                 let (param_b_tys, _) = split_hs_fun_ty(&c.scheme.ty, &data_map);
-                let emet_scheme = hs_scheme_to_emet(&c.scheme);
+                let emet_scheme = hs_scheme_to_emet(&c.scheme, &data_map);
                 let (emet_field_tys, emet_ret_ty) = split_emet_fun_ty(&emet_scheme.ty);
                 let mut qvars = BTreeSet::new();
                 for i in 0..c.scheme.ngen {
@@ -885,18 +1018,10 @@ mod imp {
                 .get(&prefixed_core_symbol)
                 .copied()
                 .unwrap_or(exp.arity);
-            let wrapper_symbol = format!(
-                "__hs_wrap__{}__{}",
-                sanitize_ident(dep_name),
-                sanitize_ident(&exp.name)
-            );
-            let ret_wrapper_symbol = format!(
-                "__hs_ret__{}__{}",
-                sanitize_ident(dep_name),
-                sanitize_ident(&exp.name)
-            );
+            let wrapper_symbol = format!("{wrap_prefix}{}", sanitize_ident(&exp.name));
+            let ret_wrapper_symbol = format!("{ret_prefix}{}", sanitize_ident(&exp.name));
             let (param_tys, ret_ty) = split_hs_fun_ty(&exp.scheme.ty, &data_map);
-            let emet_scheme = hs_scheme_to_emet(&exp.scheme);
+            let emet_scheme = hs_scheme_to_emet(&exp.scheme, &data_map);
 
             if exp.scheme.preds.is_empty() {
                 bridge_gen.emit_emet_to_hs_wrapper(
@@ -956,6 +1081,50 @@ mod imp {
             ty = ret;
         }
         (params, ty.clone())
+    }
+
+    fn is_opaque_hs_std_type(qualified_name: &str) -> bool {
+        let Some((mod_name, _)) = qualified_name.rsplit_once('.') else {
+            return false;
+        };
+        if qualified_name == "Prelude.Ordering" {
+            return false;
+        }
+        mimoid_hs::program::BASE_LIBRARY
+            .iter()
+            .any(|(m, _)| *m == mod_name)
+    }
+
+    fn boundary_mentions_data(ty: &HsBoundaryTy, qualified_name: &str, name: &str) -> bool {
+        match ty {
+            HsBoundaryTy::List(e) | HsBoundaryTy::Maybe(e) => {
+                boundary_mentions_data(e, qualified_name, name)
+            }
+            HsBoundaryTy::Either(l, r) => {
+                boundary_mentions_data(l, qualified_name, name)
+                    || boundary_mentions_data(r, qualified_name, name)
+            }
+            HsBoundaryTy::Tuple(elems) => elems
+                .iter()
+                .any(|e| boundary_mentions_data(e, qualified_name, name)),
+            HsBoundaryTy::Data {
+                name: d_name,
+                qualified_name: d_qual,
+                args,
+            } => {
+                d_qual == qualified_name
+                    || d_name == name
+                    || args
+                        .iter()
+                        .any(|a| boundary_mentions_data(a, qualified_name, name))
+            }
+            HsBoundaryTy::Int
+            | HsBoundaryTy::Bool
+            | HsBoundaryTy::Char
+            | HsBoundaryTy::Unit
+            | HsBoundaryTy::Float
+            | HsBoundaryTy::Poly => false,
+        }
     }
 
     fn ctor_hash_u32(name: &str) -> u32 {
@@ -1457,12 +1626,7 @@ mod imp {
                     qualified_name,
                     ..
                 } => {
-                    let Some(data) = self
-                        .data_types
-                        .iter()
-                        .find(|d| d.qualified_name == *qualified_name || d.name == *name)
-                        .cloned()
-                    else {
+                    let Some(data) = self.transparent_data(name, qualified_name) else {
                         return forced;
                     };
                     let mut alts = Vec::with_capacity(data.constructors.len());
@@ -1628,12 +1792,7 @@ mod imp {
                     qualified_name,
                     ..
                 } => {
-                    let Some(data) = self
-                        .data_types
-                        .iter()
-                        .find(|d| d.qualified_name == *qualified_name || d.name == *name)
-                        .cloned()
-                    else {
+                    let Some(data) = self.transparent_data(name, qualified_name) else {
                         return expr;
                     };
                     let mut alts = Vec::with_capacity(data.constructors.len());
@@ -1670,6 +1829,22 @@ mod imp {
                     }
                 }
             }
+        }
+
+        fn transparent_data(&self, name: &str, qualified_name: &str) -> Option<HaskellDataBridge> {
+            let data = self
+                .data_types
+                .iter()
+                .find(|d| d.qualified_name == qualified_name || d.name == name)?;
+            if data.constructors.is_empty() || is_opaque_hs_std_type(&data.qualified_name) {
+                return None;
+            }
+            let self_recursive = data.constructors.iter().any(|c| {
+                c.field_tys
+                    .iter()
+                    .any(|f| boundary_mentions_data(f, &data.qualified_name, &data.name))
+            });
+            (!self_recursive).then(|| data.clone())
         }
 
         fn ensure_list_hs_to_emet(&mut self, elem: &HsBoundaryTy) -> String {
@@ -1820,14 +1995,23 @@ pub fn compile_haskell_deps(
     deps: &BTreeMap<String, HaskellDepSources>,
     external_symbols: &[ExternalEmetBridge],
 ) -> Result<CompiledHaskellBundle, DiagnosticBag> {
+    compile_haskell_deps_and_std(deps, &BTreeSet::new(), external_symbols)
+}
+
+/// Compiles declared Haskell dependencies and `hs::...` standard library modules.
+pub fn compile_haskell_deps_and_std(
+    deps: &BTreeMap<String, HaskellDepSources>,
+    hs_std_modules: &BTreeSet<String>,
+    external_symbols: &[ExternalEmetBridge],
+) -> Result<CompiledHaskellBundle, DiagnosticBag> {
     #[cfg(feature = "haskell-import")]
     {
-        imp::compile_bundle(deps, external_symbols)
+        imp::compile_bundle(deps, hs_std_modules, external_symbols)
     }
     #[cfg(not(feature = "haskell-import"))]
     {
         let _ = external_symbols;
-        if deps.is_empty() {
+        if deps.is_empty() && hs_std_modules.is_empty() {
             return Ok(CompiledHaskellBundle::default());
         }
         Err(DiagnosticBag::new().with(Diagnostic::error(
@@ -1856,7 +2040,7 @@ pub fn merge_haskell_into_frontend(
     let mut existing_funcs: BTreeSet<String> =
         emet_frontend.funcs.iter().map(|f| f.name.clone()).collect();
 
-    for dep in bundle.deps.values() {
+    for dep in bundle.all_deps() {
         for ctor in &dep.core.ctors {
             if existing_ctors.insert(ctor.name.clone()) {
                 emet_frontend.ctors.push(ctor.clone());

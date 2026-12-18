@@ -21,7 +21,7 @@ const MANIFEST_FILENAME: &str = "emet.toml";
 /// Maximum nesting depth for TOML arrays, inline tables, and dotted key tables.
 pub const MAX_TOML_DEPTH: usize = 128;
 
-const RESERVED_PACKAGE_NAMES: &[&str] = &["std", "package", "self", "super", "crate"];
+const RESERVED_PACKAGE_NAMES: &[&str] = &["std", "hs", "package", "self", "super", "crate"];
 
 /// A TOML value annotated with its UTF-8 source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
