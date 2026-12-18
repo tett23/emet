@@ -1,6 +1,6 @@
 # ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
