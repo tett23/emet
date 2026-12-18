@@ -184,9 +184,9 @@ fn adr0025_i1_adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(
-            key, "mimoid",
-            "only zero-dep `mimoid` is permitted in `[dependencies]`, got `{trimmed}`"
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "only zero-dep `mimoid` / `mimoid-hs` are permitted in `[dependencies]`, got `{trimmed}`"
         );
     }
 
@@ -199,7 +199,13 @@ fn adr0025_i1_adr0007_i2_linux_runtime_has_no_libc_or_openssl_dependencies() {
                 assert!(
                     matches!(
                         name,
-                        "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                        "emet"
+                            | "mimoid"
+                            | "mimoid-hs"
+                            | "mimoid-ir"
+                            | "mimoid-lang-common"
+                            | "mimoid-native"
+                            | "mimoid-wasm"
                     ),
                     "unexpected package `{name}` in Cargo.lock"
                 );

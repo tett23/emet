@@ -1367,6 +1367,16 @@ pub fn lower_core_to_mcore_ir_with_options(
     func_constraints: &BTreeMap<String, Vec<String>>,
     host_modules: &[HostModuleSpec],
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
+    lower_core_to_mcore_ir_with_haskell(program, func_constraints, host_modules, None)
+}
+
+/// Lowers an Emet [`CoreProgram`] and merges compiled Haskell dependencies before validation.
+pub(crate) fn lower_core_to_mcore_ir_with_haskell(
+    program: &CoreProgram,
+    func_constraints: &BTreeMap<String, Vec<String>>,
+    host_modules: &[HostModuleSpec],
+    haskell_bundle: Option<&crate::haskell_import::CompiledHaskellBundle>,
+) -> Result<FrontendCoreModule, DiagnosticBag> {
     let mut opaque_names = BTreeSet::new();
     for hm in host_modules {
         for ot in &hm.opaque_types {
@@ -1392,7 +1402,15 @@ pub fn lower_core_to_mcore_ir_with_options(
         );
     }
 
-    let defined_funcs: BTreeSet<String> = program.funcs.iter().map(|f| f.name.clone()).collect();
+    let mut defined_funcs: BTreeSet<String> =
+        program.funcs.iter().map(|f| f.name.clone()).collect();
+    if let Some(bundle) = haskell_bundle {
+        for dep in bundle.deps.values() {
+            for f in &dep.core.funcs {
+                defined_funcs.insert(f.name.clone());
+            }
+        }
+    }
     let mut ctx = LowerIrCtx {
         program_ctors: &program.ctors,
         defined_funcs,
@@ -1443,7 +1461,11 @@ pub fn lower_core_to_mcore_ir_with_options(
     if module.has_v2_features() {
         module.schema_version = MCORE_IR_SCHEMA_VERSION_V2;
     }
-    module.validate()?;
+    if let Some(bundle) = haskell_bundle {
+        crate::haskell_import::merge_haskell_into_frontend(&mut module, bundle)?;
+    } else {
+        module.validate()?;
+    }
     Ok(module)
 }
 
@@ -1477,10 +1499,11 @@ pub fn emit_mcore_ir_from_lowered_with_host(
     } else {
         OptimizationStats::default()
     };
-    let frontend = lower_core_to_mcore_ir_with_options(
+    let frontend = lower_core_to_mcore_ir_with_haskell(
         &lowered.program,
         &lowered.func_constraints,
         host_modules,
+        Some(&lowered.compiled_haskell),
     )?;
     let binary = frontend.to_binary_bytes()?;
     Ok(McoreIrArtifacts {

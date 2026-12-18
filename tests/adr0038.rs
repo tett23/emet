@@ -17,13 +17,20 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "755c17731763d79c7d50194cfd0f4f3ecce73952";
-const OLD_MIMOID_REV: &str = "bd58e5299905920d31942425c2497320c3ed3622";
+const EXPECTED_MIMOID_REV: &str = "6ea4918787ec34c79332f0080c99e4aaa6b58d6c";
+const OLD_MIMOID_REV: &str = "755c17731763d79c7d50194cfd0f4f3ecce73952";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"))
 }
 
 fn run_wasi_cargo(args: &[&str], rustflags: Option<&str>) -> Output {
@@ -68,16 +75,21 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid", "unexpected dependency `{trimmed}`");
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "unexpected dependency `{trimmed}`"
+        );
         assert!(
             trimmed.contains("default-features = false"),
-            "Cargo.toml mimoid must keep default-features = false: {trimmed}"
+            "Cargo.toml {key} must keep default-features = false: {trimmed}"
         );
         assert!(
             trimmed.contains(EXPECTED_MIMOID_REV),
-            "Cargo.toml mimoid rev must be {EXPECTED_MIMOID_REV}: {trimmed}"
+            "Cargo.toml {key} rev must be {EXPECTED_MIMOID_REV}: {trimmed}"
         );
-        seen_mimoid = true;
+        if key == "mimoid" {
+            seen_mimoid = true;
+        }
     }
     assert!(seen_mimoid, "Cargo.toml must depend on mimoid");
 
@@ -90,7 +102,13 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_
             assert!(
                 matches!(
                     name,
-                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    "emet"
+                        | "mimoid"
+                        | "mimoid-hs"
+                        | "mimoid-ir"
+                        | "mimoid-lang-common"
+                        | "mimoid-native"
+                        | "mimoid-wasm"
                 ),
                 "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );
@@ -105,7 +123,9 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_cargo_mimoid_head_rev_
         vec![
             "emet".to_owned(),
             "mimoid".to_owned(),
+            "mimoid-hs".to_owned(),
             "mimoid-ir".to_owned(),
+            "mimoid-lang-common".to_owned(),
             "mimoid-native".to_owned(),
             "mimoid-wasm".to_owned(),
         ],
@@ -354,7 +374,7 @@ main = sumNonTail 10
     );
     assert_no_warnings(&wasi_build, "wasm32-wasip1 --lib build");
 
-    let staticlib = repo_root().join("target/wasm32-wasip1/debug/libemet.a");
+    let staticlib = target_dir().join("wasm32-wasip1/debug/libemet.a");
     assert!(staticlib.is_file(), "libemet.a must be generated");
     let bytes = fs::read(&staticlib).expect("read libemet.a");
     assert!(
@@ -396,7 +416,7 @@ fn adr0038_a1_clippy_all_targets_and_wasi_staticlib_clean() {
     );
     assert_no_warnings(&build_wasi, "wasm32-wasip1 --lib build");
 
-    let staticlib = repo_root().join("target/wasm32-wasip1/debug/libemet.a");
+    let staticlib = target_dir().join("wasm32-wasip1/debug/libemet.a");
     assert!(
         staticlib.is_file(),
         "expected staticlib at {}",

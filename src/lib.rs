@@ -12,6 +12,7 @@ pub mod eval;
 pub mod explain;
 pub mod ffi;
 pub mod fmt;
+pub mod haskell_import;
 #[cfg(test)]
 mod inductive;
 mod inlay;

@@ -624,7 +624,7 @@ fn adr0036_a2_docs_specs_lsp_budget_and_musl_preserved() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid");
+        assert!(matches!(key, "mimoid" | "mimoid-hs"));
     }
 
     // LSP hover with warmed stdlib cache (latency is measured by the LSP budget

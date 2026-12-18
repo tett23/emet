@@ -738,9 +738,9 @@ fn adr0025_i1_adr0016_a2_emet_source_mcore_ir_cli_integration_and_zero_deps() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(
-            key, "mimoid",
-            "Cargo.toml [dependencies] permits only zero-dep `mimoid`, found:\n{deps_section}"
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "Cargo.toml [dependencies] permits only zero-dep `mimoid` / `mimoid-hs`, found:\n{deps_section}"
         );
     }
 

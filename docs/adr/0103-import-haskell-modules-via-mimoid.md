@@ -1,6 +1,6 @@
 # ADR 0103: mimoid 経由での無拡張 Haskell モジュール直接 import と相互再帰
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 

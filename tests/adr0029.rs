@@ -537,7 +537,13 @@ fn adr0029_i3_fuzz_workspace_isolated_from_root_cargo_and_musl() {
             assert!(
                 matches!(
                     name,
-                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    "emet"
+                        | "mimoid"
+                        | "mimoid-hs"
+                        | "mimoid-ir"
+                        | "mimoid-lang-common"
+                        | "mimoid-native"
+                        | "mimoid-wasm"
                 ),
                 "unexpected package in root Cargo.lock: {name}"
             );

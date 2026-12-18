@@ -98,11 +98,20 @@ impl Default for TargetsConfig {
     }
 }
 
+/// Language of a declared dependency package inside `[dependencies]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DependencyLang {
+    #[default]
+    Emet,
+    Haskell,
+}
+
 /// Dependency declaration inside `[dependencies]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencySpec {
     pub version: Option<String>,
     pub path: Option<String>,
+    pub lang: Option<DependencyLang>,
 }
 
 /// `[test]` section of `emet.toml`.
@@ -1459,6 +1468,7 @@ fn validate_dependencies_section(
                         DependencySpec {
                             version: Some(ver.clone()),
                             path: None,
+                            lang: None,
                         },
                     );
                 } else {
@@ -1472,6 +1482,7 @@ fn validate_dependencies_section(
             TomlValue::Table(spec_tbl) => {
                 let mut version = None;
                 let mut path = None;
+                let mut lang = None;
                 for (k, v) in spec_tbl {
                     match k.as_str() {
                         "version" => match &v.value {
@@ -1506,6 +1517,27 @@ fn validate_dependencies_section(
                                 ),
                             )),
                         },
+                        "lang" => match &v.value {
+                            TomlValue::String(s) => match s.as_str() {
+                                "emet" => lang = Some(DependencyLang::Emet),
+                                "haskell" => lang = Some(DependencyLang::Haskell),
+                                _ => bag.push(Diagnostic::error(
+                                    CODE_MANIFEST_SCHEMA,
+                                    v.span.clone(),
+                                    format!(
+                                        "invalid `dependencies.{name}.lang` `{s}` (expected `\"emet\"` or `\"haskell\"`)"
+                                    ),
+                                )),
+                            },
+                            other => bag.push(Diagnostic::error(
+                                CODE_MANIFEST_SCHEMA,
+                                v.span.clone(),
+                                format!(
+                                    "`dependencies.{name}.lang` must be a string, found {}",
+                                    other.type_name()
+                                ),
+                            )),
+                        },
                         _ => bag.push(Diagnostic::error(
                             CODE_MANIFEST_SCHEMA,
                             v.span.clone(),
@@ -1513,14 +1545,27 @@ fn validate_dependencies_section(
                         )),
                     }
                 }
-                if version.is_none() && path.is_none() {
+                if lang == Some(DependencyLang::Haskell) && path.is_none() {
+                    bag.push(Diagnostic::error(
+                        CODE_MANIFEST_SCHEMA,
+                        val.span.clone(),
+                        format!("Haskell dependency `{name}` must specify `path`"),
+                    ));
+                } else if version.is_none() && path.is_none() {
                     bag.push(Diagnostic::error(
                         CODE_MANIFEST_SCHEMA,
                         val.span.clone(),
                         format!("dependency `{name}` must specify `version` or `path`"),
                     ));
                 } else {
-                    deps.insert(name.clone(), DependencySpec { version, path });
+                    deps.insert(
+                        name.clone(),
+                        DependencySpec {
+                            version,
+                            path,
+                            lang,
+                        },
+                    );
                 }
             }
             other => bag.push(Diagnostic::error(

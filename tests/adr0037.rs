@@ -10,6 +10,13 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"))
+}
+
 fn run_wasi_cargo(args: &[&str], rustflags: Option<&str>) -> Output {
     let _guard = WASI_CARGO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cmd = Command::new("cargo");
@@ -105,7 +112,7 @@ fn adr0037_i1_wasm32_wasip1_staticlib_builds_cleanly() {
     );
     assert_no_warnings(&out_lib, "wasm32-wasip1 --lib debug build");
 
-    let staticlib = repo_root().join("target/wasm32-wasip1/debug/libemet.a");
+    let staticlib = target_dir().join("wasm32-wasip1/debug/libemet.a");
     assert!(
         staticlib.is_file(),
         "expected staticlib at {}",
@@ -136,8 +143,8 @@ fn adr0037_i2_wasi_staticlib_exports_c_abi_and_cargo_only_mimoid() {
         .collect();
     assert_eq!(
         dep_names,
-        vec!["mimoid"],
-        "Cargo.toml [dependencies] must contain only mimoid, got {dep_names:?}"
+        vec!["mimoid", "mimoid-hs"],
+        "Cargo.toml [dependencies] must contain only mimoid and mimoid-hs, got {dep_names:?}"
     );
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
@@ -159,7 +166,7 @@ fn adr0037_i2_wasi_staticlib_exports_c_abi_and_cargo_only_mimoid() {
     );
     assert_no_warnings(&out, "wasm32-wasip1 --lib build");
 
-    let staticlib = root.join("target/wasm32-wasip1/debug/libemet.a");
+    let staticlib = target_dir().join("wasm32-wasip1/debug/libemet.a");
     assert!(staticlib.is_file(), "libemet.a must exist");
 
     let ar_out = Command::new("ar")
@@ -260,7 +267,7 @@ fn adr0037_a1_wasi_runtime_compiles_without_warnings_and_produces_staticlib() {
     );
     assert_no_warnings(&release, "wasm32-wasip1 --lib release build");
 
-    let rel_staticlib = repo_root().join("target/wasm32-wasip1/release/libemet.a");
+    let rel_staticlib = target_dir().join("wasm32-wasip1/release/libemet.a");
     assert!(
         rel_staticlib.is_file(),
         "expected release staticlib at {}",

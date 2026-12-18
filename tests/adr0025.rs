@@ -62,12 +62,17 @@ fn adr0025_i1_cargo_deps_only_mimoid_and_static_musl_no_c_deps() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid", "unexpected dependency `{trimmed}`");
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "unexpected dependency `{trimmed}`"
+        );
         assert!(
             trimmed.contains("default-features = false"),
-            "mimoid must set default-features = false"
+            "{key} must set default-features = false"
         );
-        seen_mimoid = true;
+        if key == "mimoid" {
+            seen_mimoid = true;
+        }
     }
     assert!(seen_mimoid, "Cargo.toml must depend on mimoid");
 
@@ -78,7 +83,13 @@ fn adr0025_i1_cargo_deps_only_mimoid_and_static_musl_no_c_deps() {
             assert!(
                 matches!(
                     name,
-                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    "emet"
+                        | "mimoid"
+                        | "mimoid-hs"
+                        | "mimoid-ir"
+                        | "mimoid-lang-common"
+                        | "mimoid-native"
+                        | "mimoid-wasm"
                 ),
                 "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );

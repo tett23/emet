@@ -1626,6 +1626,95 @@ pub fn run_peg_hs_parse_cbor(
     }
 }
 
+/// Parses `input` with an arbitrary `.hpeg` `grammar_source` into raw `peg-hs` CBOR CST bytes,
+/// reusing `libpeghs` (`dlopen`) when available and falling back to the `peg-hs` CLI.
+pub fn parse_grammar_cbor_bytes(grammar_source: &str, input: &str) -> Result<Vec<u8>, String> {
+    use std::sync::Mutex;
+
+    static GRAMMAR_CACHE: std::sync::OnceLock<Mutex<BTreeMap<u64, Arc<LoadedPegGrammar>>>> =
+        std::sync::OnceLock::new();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let diag_to_string = |bag: DiagnosticBag| -> String {
+        bag.resolve()
+            .iter()
+            .map(Diagnostic::message)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let hash = crate::cst::source_hash(grammar_source);
+    let cache = GRAMMAR_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cached = cache.lock().ok().and_then(|map| map.get(&hash).cloned());
+    if let Some(grammar) = cached {
+        return grammar
+            .parse_cbor_payload(input.as_bytes())
+            .map_err(diag_to_string);
+    }
+
+    match LibPegHs::open(None) {
+        Ok(lib) => {
+            let loaded = Arc::new(
+                lib.load_grammar(grammar_source, None, &BTreeMap::new())
+                    .map_err(diag_to_string)?,
+            );
+            if let Ok(mut map) = cache.lock() {
+                map.entry(hash).or_insert_with(|| Arc::clone(&loaded));
+            }
+            loaded
+                .parse_cbor_payload(input.as_bytes())
+                .map_err(diag_to_string)
+        }
+        Err(err) => {
+            if env_libpeghs_explicitly_set() {
+                return Err(diag_to_string(err));
+            }
+            let bin = resolve_peg_hs_bin(None).map_err(diag_to_string)?;
+            let dir = std::env::temp_dir().join("emet-grammar");
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+            let grammar_path = dir.join(format!("Grammar-{hash:016x}.hpeg"));
+            if fs::read_to_string(&grammar_path).ok().as_deref() != Some(grammar_source) {
+                let tmp = dir.join(format!(
+                    ".Grammar-{}-{}.tmp",
+                    std::process::id(),
+                    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                fs::write(&tmp, grammar_source)
+                    .and_then(|()| fs::rename(&tmp, &grammar_path))
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("cannot write `{}`: {e}", grammar_path.display())
+                    })?;
+            }
+            let input_path = std::env::temp_dir().join(format!(
+                "emet-hs-parse-{}-{}.hs",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::write(&input_path, input)
+                .map_err(|e| format!("cannot write `{}`: {e}", input_path.display()))?;
+            let out = Command::new(&bin)
+                .args(["parse", "--format", "cbor", "--interpret"])
+                .arg(&grammar_path)
+                .arg(&input_path)
+                .stdin(Stdio::null())
+                .output();
+            let _ = fs::remove_file(&input_path);
+            let out = out.map_err(|e| format!("failed to execute `{}`: {e}", bin.display()))?;
+            if out.status.success() || (out.status.code() == Some(1) && !out.stdout.is_empty()) {
+                Ok(out.stdout)
+            } else {
+                let stderr_text = String::from_utf8_lossy(&out.stderr);
+                Err(format!(
+                    "`peg-hs parse --format cbor --interpret` failed: {}",
+                    stderr_text.trim()
+                ))
+            }
+        }
+    }
+}
+
 fn decode_root(root: &JsonValue) -> Result<PegParseOutput, String> {
     let cst_val = root.get("cst").ok_or("missing top-level `cst` member")?;
     let ast_val = root.get("ast").ok_or("missing top-level `ast` member")?;

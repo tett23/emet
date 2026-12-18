@@ -36,12 +36,12 @@ use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
     CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput,
-    lower_module_to_mcore_for_lowering, lower_modules_to_mcore_for_lowering, mangle_module_symbol,
-    optimize_mcore,
+    lower_module_to_mcore_for_lowering, lower_modules_to_mcore_for_lowering,
+    lower_modules_to_mcore_with_haskell, mangle_module_symbol, optimize_mcore,
 };
 use mcore_ir::{
     McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered,
-    emit_mcore_ir_from_lowered_with_host, lower_core_to_mcore_ir_with_constraints,
+    emit_mcore_ir_from_lowered_with_host, lower_core_to_mcore_ir_with_haskell,
 };
 use mssa::{SsaProgram, exec_ssa_program, lower_mcore_to_mssa};
 
@@ -408,7 +408,12 @@ fn compile_lowered_to_artifacts(
     } else {
         OptimizationStats::default()
     };
-    let frontend = lower_core_to_mcore_ir_with_constraints(&core, &lowered.func_constraints)?;
+    let frontend = lower_core_to_mcore_ir_with_haskell(
+        &core,
+        &lowered.func_constraints,
+        &[],
+        Some(&lowered.compiled_haskell),
+    )?;
     let mcor_bytes = frontend.to_binary_bytes()?;
     let mimoid_out =
         compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
@@ -1319,16 +1324,21 @@ pub(crate) fn lower_package_to_mcore_with_provider(
         .filter(|(id, _)| !matches!(id.package, PackageOrigin::Std | PackageOrigin::Host))
         .map(|(id, (_, _, module))| (id, module))
         .collect();
-    let lowered =
-        lower_parsed_modules_with_res(&res, &parsed_modules, &checked.resolved_class_sites)
-            .map_err(|bag| (bag, res.sources.clone()))?;
+    let lowered = lower_parsed_modules_with_res_and_haskell(
+        &res,
+        &parsed_modules,
+        &checked.resolved_class_sites,
+        Some(&checked.compiled_haskell),
+    )
+    .map_err(|bag| (bag, res.sources.clone()))?;
     Ok((lowered, res.sources))
 }
 
-pub(crate) fn lower_parsed_modules_with_res(
+pub(crate) fn lower_parsed_modules_with_res_and_haskell(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
     resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let order = res.topological_order.as_deref().unwrap_or(&[]);
     let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
@@ -1353,7 +1363,7 @@ pub(crate) fn lower_parsed_modules_with_res(
         };
         let is_entry = *mod_id == res.entry_module;
         let (imported_symbols, qualified_aliases) =
-            collect_module_import_bindings(mod_id, res, &pub_fn_names);
+            collect_module_import_bindings(mod_id, res, &pub_fn_names, compiled_haskell);
         inputs.push(PackageModuleInput {
             module_id: mod_id.to_string(),
             is_entry,
@@ -1363,17 +1373,30 @@ pub(crate) fn lower_parsed_modules_with_res(
         });
     }
 
-    lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone()))
+    match compiled_haskell {
+        Some(bundle) => lower_modules_to_mcore_with_haskell(
+            &inputs,
+            Some(resolved_class_sites.clone()),
+            Some(bundle),
+        ),
+        None => lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone())),
+    }
 }
 
-pub(crate) fn emit_mcore_ir_from_project_modules(
+pub(crate) fn emit_mcore_ir_from_project_modules_with_haskell(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
     resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
     host_modules: &[HostModuleSpec],
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
     optimize: bool,
 ) -> Result<Vec<u8>, DiagnosticBag> {
-    let lowered = lower_parsed_modules_with_res(res, parsed_modules, resolved_class_sites)?;
+    let lowered = lower_parsed_modules_with_res_and_haskell(
+        res,
+        parsed_modules,
+        resolved_class_sites,
+        compiled_haskell,
+    )?;
     let cfg = BuildConfig {
         optimize,
         ..BuildConfig::default()
@@ -1455,10 +1478,11 @@ fn build_package_mcore_ir_profiled(
     let modules_count = parsed_modules.len();
 
     let lower_timer = ProfileTimer::start();
-    let mut lowered = lower_parsed_modules_with_res(
+    let mut lowered = lower_parsed_modules_with_res_and_haskell(
         &checked.resolution,
         &parsed_modules,
         &checked.resolved_class_sites,
+        Some(&checked.compiled_haskell),
     )
     .map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
@@ -1473,10 +1497,11 @@ fn build_package_mcore_ir_profiled(
     prof.frontend_timings_us.mcore_lower_and_opt_us = lower_timer.elapsed_us();
 
     let encode_timer = ProfileTimer::start();
-    let frontend = mcore_ir::lower_core_to_mcore_ir_with_options(
+    let frontend = mcore_ir::lower_core_to_mcore_ir_with_haskell(
         &lowered.program,
         &lowered.func_constraints,
         &[],
+        Some(&lowered.compiled_haskell),
     )
     .map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
@@ -1509,6 +1534,7 @@ fn collect_module_import_bindings(
     mod_id: &ModuleId,
     res: &ProjectResolution,
     pub_fn_names: &BTreeMap<ModuleId, BTreeSet<String>>,
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut imported_symbols = BTreeMap::new();
     let mut qualified_aliases = BTreeMap::new();
@@ -1528,6 +1554,36 @@ fn collect_module_import_bindings(
             continue;
         };
         if matches!(dep_id.package, PackageOrigin::Std | PackageOrigin::Host) {
+            continue;
+        }
+        if let PackageOrigin::Dependency(dep_name) = &dep_id.package
+            && let Some(hs_dep) = compiled_haskell.and_then(|b| b.deps.get(dep_name))
+        {
+            if imp.relative_path.is_none() {
+                qualified_aliases.insert(dep_name.clone(), dep_name.clone());
+                qualified_aliases.insert(hs_dep.module_name.clone(), dep_name.clone());
+                if let Some(first) = dep_name.chars().next() {
+                    let mut rest = dep_name.chars();
+                    let _ = rest.next();
+                    let cap = format!("{}{}", first.to_ascii_uppercase(), rest.as_str());
+                    qualified_aliases.insert(cap, dep_name.clone());
+                }
+            }
+            match &imp.items {
+                ImportItems::Empty => {}
+                ImportItems::Named(names) => {
+                    for (sym, _) in names {
+                        if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
+                            imported_symbols.insert(sym.clone(), exp.wrapper_symbol.clone());
+                        }
+                    }
+                }
+                ImportItems::Module | ImportItems::All => {
+                    for exp in &hs_dep.exports {
+                        imported_symbols.insert(exp.name.clone(), exp.wrapper_symbol.clone());
+                    }
+                }
+            }
             continue;
         }
         let dep_is_entry = dep_id == res.entry_module;

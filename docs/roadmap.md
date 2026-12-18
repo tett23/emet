@@ -19,11 +19,8 @@
 
 ### 他言語連携（Haskell との相互運用）
 
-Emet の特徴的な機能（売り）として、GHC ランタイム（`hs_init`）に依存せずに無拡張の Haskell 2010 モジュールを直接 `import` し、Scala と Java のように共通 `MCOR` 上で相互運用・相互再帰できる連携機能を追加する（詳細は [調査報告（2026-12-18）](research/2026-12-18-haskell-import-feasibility-and-roadmap.md) を参照）。
-
-- **`mimoid-hs` 基盤修正と `TypeInfo`・透過的 thunk 境界の整備**：[ADR 0071](adr/0071-embed-the-parser-compiled-by-mimoid.md)（未実装）のブロッカーである `mimoid` 側の `unescape_string`（`\969` 等の Unicode 10 進エスケープ対応）およびネイティブスタック消費を解消し、`tett23/mimoid` `ADR 0118` で多相 `TypeInfo` 出力・無拡張検証・外部シンボル注入を実装する。
-- **無拡張 Haskell モジュールの直接 `import`・透過的 thunk・相互再帰**：`emet.toml` から Haskell 2010 モジュール（`BASE_LIBRARY` および `Eq` / `Ord` / `Show` / `Enum` / `Bounded` の自動導出を含む）を原則型注釈なしで取り込み、境界では透過的 thunk ラッパーによって遅延評価・無限構造をそのまま扱い、2 パス解決で Emet ⇄ Haskell 間の相互再帰を実現する。
-- **境界注釈・診断統合と `README` への反映**：エフェクト行（`<Eff>`）や線形多重度（`%1`）を明示したい場合のための任意境界注釈とエラー位置マッピングを整え、完全実装の完了後に `README.md`・`README.ja.md` および `docs/specifications.md` へ反映する。
+- **`ADR 0071` 向けの `mimoid` 側テキストおよびスタック基盤修正**：[ADR 0071](adr/0071-embed-the-parser-compiled-by-mimoid.md)（未実装）のブロッカーである `mimoid` 側の `unescape_string`（`\969` 等の Unicode 10 進エスケープ対応）およびネイティブスタック消費を解消する。
+- **任意境界注釈と Haskell ソース位置マッピング**：`lang = "haskell"` で取り込んだ関数にエフェクト行（`<Eff>`）や線形多重度（`%1`）を明示したい場合のための任意境界注釈と、Haskell ソース上の診断位置マッピングを追加する（詳細は [調査報告（2026-12-18）](research/2026-12-18-haskell-import-feasibility-and-roadmap.md) を参照）。
 
 ### 形式検証（Lean 4 および TLA+）
 
