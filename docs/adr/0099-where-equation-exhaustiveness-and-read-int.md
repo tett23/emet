@@ -1,6 +1,6 @@
 # ADR 0099: where 節の複数等式網羅性検査の統合と Read Int インスタンス追加
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 

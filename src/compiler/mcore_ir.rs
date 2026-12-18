@@ -44,7 +44,8 @@ const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008"
 
 fn builtin_arity(name: &str) -> Option<usize> {
     match name {
-        "ByteString.__read" | "ByteString.__show" | "Text.__read" | "Text.__show" => Some(1),
+        "ByteString.__read" | "ByteString.__show" | "Int.__read" | "Text.__read"
+        | "Text.__show" => Some(1),
         "ByteString.__compare"
         | "ByteString.__ordering"
         | "ByteString.__min"

@@ -1,9 +1,29 @@
+import std::String
+
 pub class Read a where {
   read :: String -> Maybe a
 }
 
 pub readInt :: String -> Maybe Int
 readInt s = read s
+
+instance Read Int where {
+  read s = parseSignedInt (String.trim s)
+    where {
+      parseSignedInt raw =
+        String.startsWith "-" raw
+          ? parseNeg (String.drop 1 raw)
+          : parseNonNeg raw
+      parseNeg rest = case String.toNat rest of {
+        Nothing -> Nothing
+        Just n -> Just (0 - n)
+      }
+      parseNonNeg raw = case String.toNat raw of {
+        Nothing -> Nothing
+        Just n -> Just n
+      }
+    }
+}
 
 pub readMaybe :: Read a => String -> Maybe a
 readMaybe s = read s
