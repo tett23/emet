@@ -41,7 +41,10 @@ use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts_profiled, format_scheme_for_hover,
     format_ty_for_hover,
 };
-use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
+use crate::vfs::{
+    MemorySourceProvider, OsSourceProvider, SourceProvider, has_windows_drive_prefix,
+    normalize_windows_path_str,
+};
 
 pub const LSP_HELP: &str = "\
 Start the Emet Language Server Protocol (JSON-RPC 2.0) server
@@ -586,7 +589,7 @@ impl LspServer {
             if !rel_path.ends_with(".emet") {
                 continue;
             }
-            let uri = format!("{}{}", self.uri_scheme, rel_path);
+            let uri = path_to_uri_with_scheme(rel_path, self.uri_scheme);
             let line_index = Utf16LineIndex::new(text);
             let (prefix, elements) = parse_document(&uri, text, None);
             let manifest_root = self.resolve_manifest_root_cached(&uri);
@@ -3426,7 +3429,7 @@ impl LspServer {
 
     fn path_to_uri(&self, path: &Path) -> String {
         let norm = normalize_overlay_path_with_provider(path, self.provider.as_ref());
-        format!("{}{}", self.uri_scheme, norm.to_string_lossy())
+        path_to_uri_with_scheme(&norm.to_string_lossy(), self.uri_scheme)
     }
 }
 
@@ -6131,20 +6134,66 @@ fn is_any_builtin_ident(name: &str) -> bool {
         || crate::stdlib::TYPECLASSOPEDIA_CLASS_NAMES.contains(&name)
 }
 
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
+fn uppercase_windows_drive(path: &str) -> String {
+    if has_windows_drive_prefix(path)
+        && (path.len() == 2 || matches!(path.as_bytes()[2], b'/' | b'\\'))
+    {
+        format!("{}{}", path[..1].to_ascii_uppercase(), &path[1..])
+    } else {
+        path.to_owned()
+    }
+}
+
+fn path_to_uri_with_scheme(raw_path: &str, uri_scheme: &str) -> String {
+    let norm = normalize_windows_path_str(raw_path);
+    if uri_scheme == "mem:///" {
+        return format!("mem:///{}", norm.trim_start_matches('/'));
+    }
+    let norm = uppercase_windows_drive(&norm);
+    if norm.starts_with('/') {
+        format!("file://{norm}")
+    } else {
+        format!("file:///{norm}")
+    }
+}
+
+/// Converts a filesystem path string (including Windows `\\?\` verbatim paths)
+/// into a `/`-normalized `file://` URI (e.g. `file:///C:/work/pkg/src/Main.emet`).
+#[must_use]
+pub fn path_to_file_uri_str(raw_path: &str) -> String {
+    path_to_uri_with_scheme(raw_path, "file://")
+}
+
+/// Converts a `file://` or `mem:///` LSP URI into a `/`-normalized path string,
+/// stripping the leading `/` on Windows drive-letter URIs (`file:///C:/...`).
+#[must_use]
+pub fn file_uri_to_path_str(uri: &str) -> Option<String> {
     if let Some(raw) = uri.strip_prefix("mem:///") {
         let decoded = percent_decode(raw);
         if decoded.is_empty() {
             return None;
         }
-        return Some(PathBuf::from(decoded));
+        return Some(normalize_windows_path_str(&decoded));
     }
-    let raw = uri.strip_prefix("file://")?;
+    let raw = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
     let decoded = percent_decode(raw);
     if decoded.is_empty() {
         return None;
     }
-    Some(PathBuf::from(decoded))
+    let normalized = normalize_windows_path_str(&decoded);
+    if let Some(after_slash) = normalized.strip_prefix('/')
+        && has_windows_drive_prefix(after_slash)
+        && (after_slash.len() == 2 || after_slash.as_bytes()[2] == b'/')
+    {
+        return Some(uppercase_windows_drive(after_slash));
+    }
+    Some(uppercase_windows_drive(&normalized))
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    file_uri_to_path_str(uri).map(PathBuf::from)
 }
 
 fn percent_decode(input: &str) -> String {

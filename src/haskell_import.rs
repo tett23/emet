@@ -143,7 +143,7 @@ pub fn collect_haskell_dep_sources(
     let mut bag = DiagnosticBag::new();
     let canon_root = provider
         .canonicalize(root_dir)
-        .unwrap_or_else(|_| root_dir.to_path_buf());
+        .unwrap_or_else(|_| crate::vfs::normalize_fs_path(root_dir));
     let target = match provider.resolve_contained(&canon_root, Path::new(rel_path)) {
         Ok(p) => p,
         Err(reason) => {
@@ -216,15 +216,16 @@ pub fn collect_haskell_dep_sources(
         return Err(bag);
     }
 
+    let norm_root_dir = crate::vfs::normalize_fs_path(root_dir);
     let mut files = Vec::with_capacity(hs_paths.len());
     for path in hs_paths {
         let norm = normalize_path(&path);
-        let rel_display = path
-            .strip_prefix(&canon_root)
-            .or_else(|_| path.strip_prefix(root_dir))
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_display = crate::vfs::display_path_slashes(
+            norm.strip_prefix(&canon_root)
+                .or_else(|_| path.strip_prefix(&canon_root))
+                .or_else(|_| path.strip_prefix(&norm_root_dir))
+                .unwrap_or(&norm),
+        );
         let source = if let Some(ov) = overlay.get(&norm) {
             ov.clone()
         } else {
@@ -254,7 +255,8 @@ pub fn collect_haskell_dep_sources(
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    crate::vfs::canonicalize_normalized(path)
+        .unwrap_or_else(|_| crate::vfs::normalize_fs_path(path))
 }
 
 fn collect_hs_files_recursive(dir: &Path, provider: &dyn SourceProvider, out: &mut Vec<PathBuf>) {

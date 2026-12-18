@@ -1848,10 +1848,7 @@ pub fn inlay_hints_at(
 }
 
 fn strip_mem_prefix(uri: &str) -> String {
-    uri.strip_prefix("mem:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri)
-        .to_owned()
+    crate::lsp::file_uri_to_path_str(uri).unwrap_or_else(|| uri.to_owned())
 }
 
 fn parse_pos(val: &JsonValue) -> Option<IdePosition> {
