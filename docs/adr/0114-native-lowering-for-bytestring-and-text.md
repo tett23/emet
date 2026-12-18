@@ -1,6 +1,6 @@
 # ADR 0114: ByteString、Bytes、Text、および Text.Encoding 組み込み演算のネイティブと Wasm 向け IR 降下
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
