@@ -92,6 +92,7 @@ An imported module can also be addressed by its shorter name, such as `std::Arro
 The `emet` command follows a Rust-toolchain-style subcommand layout with project configuration in `emet.toml`, providing the following subcommands (see [the CLI specification proposal](docs/research/cli-specification-proposal.md)):
 
 - `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries; `--concurrency single-thread|multi-thread`) or an optional external driver (`--mimoid` / `--emetc`).
+- `emet check`: checks whether `.emet` sources or an `emet.toml` project compile through `mCore` and `mcore-ir` lowering without invoking `mimoid` or writing artifacts ([ADR 0101](docs/adr/0101-add-check-subcommand.md)).
 - `emet test`: runs standard library, golden (`--accept` / `--no-create`), property (`SampleTree` internal shrinking, `Selective`, `Fun`, LIA refinement and GADT derivation, `--falsify-replay`), `StateMachine` parallel linearizability, and `-- >>>` doc tests in parallel with `IsTest` / `Ingredient` / `localOption` / lazy `WithResource` and a binary timing cache (`--timeout`, `emet test timings`) ([ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)).
 - `emet repl`: starts an interactive evaluation session.
 - `emet lint`: runs static lint checks.

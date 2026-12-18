@@ -95,6 +95,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 `emet` コマンドは `emet.toml` によるプロジェクト設定と Rust のツールチェーンにならったサブコマンド構成を採り、次のサブコマンドを備えている（[CLI 仕様の提案](docs/research/cli-specification-proposal.md) を参照）。
 
 - `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成、`--concurrency single-thread|multi-thread` に対応）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
+- `emet check`：`.emet` ソースまたは `emet.toml` プロジェクトが `mCore` および `mcore-ir` 降下までコンパイルできるかを、`mimoid` によるコード生成と成果物ファイルの書き出しなしで検査する（[ADR 0101](docs/adr/0101-add-check-subcommand.md)）。
 - `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する（[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。

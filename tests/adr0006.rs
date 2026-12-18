@@ -560,12 +560,12 @@ main = halfOf 5
 
 #[test]
 fn adr0006_a2_all_eight_subcommands_parse_args_and_run_repl_lint_lsp_help() {
-    // 1. All 8 subcommands appear in global help and `emet help <sub>` matches `emet <sub> --help`.
+    // 1. All subcommands appear in global help and `emet help <sub>` matches `emet <sub> --help`.
     let (g_code, g_out, g_err) = run_cli_captured(&["--help"]);
     assert_eq!(g_code, 0);
     assert!(g_err.is_empty());
     for sub in [
-        "build", "test", "repl", "lint", "fmt", "lsp", "explain", "help",
+        "build", "check", "test", "repl", "lint", "fmt", "lsp", "explain", "help",
     ] {
         assert!(g_out.contains(sub), "global help missing `{sub}`");
         let (h1_c, h1_o, h1_e) = run_cli_captured(&["help", sub]);

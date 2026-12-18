@@ -45,6 +45,24 @@ use mcore_ir::{
 };
 use mssa::{SsaProgram, exec_ssa_program, lower_mcore_to_mssa};
 
+pub const CHECK_HELP: &str = "\
+Check whether Emet sources compile without emitting artifacts
+
+Usage:
+  emet check [OPTIONS] [<PATH>]
+
+Arguments:
+  <PATH>    Entry .emet file or project directory (defaults to current directory)
+
+Options:
+      --target <TRIPLE>  Target triple to validate against
+      --emit <KIND>      Emit kind to validate against (auto, wasm, mcore-ir, exe, obj, staticlib, sharedlib)
+      --stdlib           Validate under stdlib self-definition boundary
+      --no-opt           Skip mCore optimization passes
+      --format <FMT>     Diagnostic output format: human or json
+  -h, --help             Print help information
+";
+
 pub const BUILD_HELP: &str = "\
 Build Emet sources to WebAssembly, native binaries, mcore-ir (MCOR), or library artifacts
 
@@ -456,6 +474,189 @@ fn derive_stdlib_module_name(path: &Path) -> String {
     crate::stdlib::normalize_module_name(&mod_name).to_owned()
 }
 
+fn parse_emit_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(
+            stderr,
+            "error: `--emit` requires `auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, or `sharedlib`"
+        );
+        return Err(2);
+    };
+    match EmitKind::parse(val) {
+        Ok(kind) => {
+            cfg.emit = kind;
+            Ok(idx + 2)
+        }
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            Err(2)
+        }
+    }
+}
+
+fn parse_target_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(stderr, "error: `--target` requires a target triple");
+        return Err(2);
+    };
+    match TargetTriple::parse(val) {
+        Ok(t) => {
+            cfg.target = t;
+            Ok(idx + 2)
+        }
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            Err(2)
+        }
+    }
+}
+
+fn parse_format_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
+        return Err(2);
+    };
+    match val.as_str() {
+        "human" => {
+            cfg.format = OutputFormat::Human;
+            Ok(idx + 2)
+        }
+        "json" => {
+            cfg.format = OutputFormat::Json;
+            Ok(idx + 2)
+        }
+        other => {
+            let _ = writeln!(stderr, "error: unsupported format `{other}`");
+            Err(2)
+        }
+    }
+}
+
+/// Entry point for `emet check` (ADR 0101).
+pub(crate) fn run_check_cli(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let mut input_path: Option<PathBuf> = None;
+    let mut cfg = BuildConfig::default();
+    let mut stdlib_mode = false;
+    let mut idx = 0usize;
+    let mut after_double_dash = false;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_double_dash {
+            match arg {
+                "--" => {
+                    after_double_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    let _ = stdout.write_all(CHECK_HELP.as_bytes());
+                    let _ = stdout.flush();
+                    return 0;
+                }
+                "--emit" => match parse_emit_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                "--target" => match parse_target_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                "--stdlib" => {
+                    stdlib_mode = true;
+                    idx += 1;
+                    continue;
+                }
+                "--no-opt" => {
+                    cfg.optimize = false;
+                    idx += 1;
+                    continue;
+                }
+                "--format" => match parse_format_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                opt if opt.starts_with('-') => {
+                    let _ = writeln!(stderr, "error: unknown option `{opt}` for `check`");
+                    let _ = stderr.flush();
+                    return 2;
+                }
+                _ => {}
+            }
+        }
+        if input_path.is_some() {
+            let _ = writeln!(stderr, "error: unexpected extra input `{arg}` for `check`");
+            let _ = stderr.flush();
+            return 2;
+        }
+        input_path = Some(PathBuf::from(arg));
+        idx += 1;
+    }
+
+    if cfg.emit != EmitKind::McoreIr
+        && let Err(err_bag) = validate_target_emit(cfg.target, cfg.emit)
+    {
+        let sm = SourceMap::new();
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        let _ = stderr.flush();
+        return 1;
+    }
+
+    let (resolved_input, project_root) = match resolve_build_input(input_path.as_deref()) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            let _ = stderr.flush();
+            return 2;
+        }
+    };
+    if stdlib_mode {
+        cfg.boundary = CompileBoundary::StdlibSelf {
+            self_module: derive_stdlib_module_name(&resolved_input),
+        };
+    }
+
+    let result = if let Some(root) = &project_root {
+        build_package_mcore_ir_profiled(root, &cfg, stderr, None)
+    } else {
+        build_single_file_mcore_ir_profiled(&resolved_input, &cfg, stderr, None)
+    };
+    let _ = stderr.flush();
+    match result {
+        Ok(_) => 0,
+        Err(code) => code,
+    }
+}
+
 /// Entry point for `emet build`.
 pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut input_path: Option<PathBuf> = None;
@@ -488,39 +689,20 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
-                "--emit" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(
-                            stderr,
-                            "error: `--emit` requires `auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, or `sharedlib`"
-                        );
-                        return 2;
-                    };
-                    match EmitKind::parse(val) {
-                        Ok(kind) => cfg.emit = kind,
-                        Err(msg) => {
-                            let _ = writeln!(stderr, "error: {msg}");
-                            return 2;
-                        }
+                "--emit" => match parse_emit_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
-                "--target" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--target` requires a target triple");
-                        return 2;
-                    };
-                    match TargetTriple::parse(val) {
-                        Ok(t) => cfg.target = t,
-                        Err(msg) => {
-                            let _ = writeln!(stderr, "error: {msg}");
-                            return 2;
-                        }
+                    Err(code) => return code,
+                },
+                "--target" => match parse_target_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
+                    Err(code) => return code,
+                },
                 "--release" => {
                     cfg.optimize = true;
                     idx += 1;
@@ -618,22 +800,13 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 1;
                     continue;
                 }
-                "--format" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
-                        return 2;
-                    };
-                    match val.as_str() {
-                        "human" => cfg.format = OutputFormat::Human,
-                        "json" => cfg.format = OutputFormat::Json,
-                        other => {
-                            let _ = writeln!(stderr, "error: unsupported format `{other}`");
-                            return 2;
-                        }
+                "--format" => match parse_format_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
+                    Err(code) => return code,
+                },
                 "--stdlib" => {
                     stdlib_mode = true;
                     idx += 1;
@@ -1436,24 +1609,8 @@ fn resolve_import_target_id(
     Some(id)
 }
 
-fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), String> {
-    if let Some(path) = explicit {
-        if !path.exists() {
-            return Err(format!("input file `{}` does not exist", path.display()));
-        }
-        let search_dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let project_root = find_manifest_root(search_dir).ok().filter(|root| {
-            let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            abs_path.starts_with(&abs_root)
-        });
-        return Ok((path.to_path_buf(), project_root));
-    }
-    let cwd = std::env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-    let root = find_manifest_root(&cwd).map_err(|bag| {
+fn resolve_project_dir_input(start_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let root = find_manifest_root(start_dir).map_err(|bag| {
         bag.resolve().first().map_or_else(
             || "missing emet.toml".to_owned(),
             |d| d.message().to_owned(),
@@ -1478,6 +1635,29 @@ fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathB
             candidate.display()
         ))
     }
+}
+
+fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(path) = explicit {
+        if !path.exists() {
+            return Err(format!("input file `{}` does not exist", path.display()));
+        }
+        if path.is_dir() {
+            return resolve_project_dir_input(path);
+        }
+        let search_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let project_root = find_manifest_root(search_dir).ok().filter(|root| {
+            let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            abs_path.starts_with(&abs_root)
+        });
+        return Ok((path.to_path_buf(), project_root));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
+    resolve_project_dir_input(&cwd)
 }
 
 fn invoke_mimoid_mcore_ir(
