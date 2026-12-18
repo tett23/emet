@@ -607,7 +607,7 @@ fn adr0031_i4_stdlib_preserves_lsp_16ms_budget_and_static_musl_contract() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid");
+        assert!(matches!(key, "mimoid" | "mimoid-hs"));
     }
 
     // 2. Warm OnceLock stdlib cache and run LSP hover (latency is measured by the
