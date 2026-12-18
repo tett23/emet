@@ -54,7 +54,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 既定の Unix 非 `musl` ビルドでは `dlopen`（`RTLD_LAZY | RTLD_LOCAL` かつ GHC RTS 常駐のための `RTLD_NODELETE`）と `dlsym` で実行時に動的ロードし、任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する。
 `run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
-外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `15f8709aed4616c6bd5f67639d371250540cf0a8` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)、[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)、[ADR 0100](adr/0100-sync-peg-hs-3ed752b.md)、[ADR 0104](adr/0104-sync-peg-hs-15f8709.md)）。
+外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `7b924e0cf395b12bd7a2484c07a510199daa4201` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)、[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)、[ADR 0100](adr/0100-sync-peg-hs-3ed752b.md)、[ADR 0104](adr/0104-sync-peg-hs-15f8709.md)、[ADR 0106](adr/0106-sync-peg-hs-7b924e0.md)）。
 
 `.emet` のソースは、実行ファイルに埋め込んだ文法 `grammar/Emet.hpeg` で peg-hs が解析し、`cst_to_module`（`src/cst.rs`）がその構文木を `Module` と診断に変える（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
 コマンド、埋め込みライブラリ、C ABI、標準ライブラリの読み込み、整形器、および LSP は、どれも同じ解析の手段（`src/parser_backend.rs`）で解析する。
@@ -819,3 +819,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0101: コンパイル可否のみを検査する check サブコマンドを追加する](adr/0101-add-check-subcommand.md)（`accepted`）
 - [ADR 0103: mimoid 経由での無拡張 Haskell モジュール直接 import と相互再帰](adr/0103-import-haskell-modules-via-mimoid.md)（`accepted`）
 - [ADR 0104: peg-hs を HEAD（15f8709）へ更新する](adr/0104-sync-peg-hs-15f8709.md)（`accepted`）
+- [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
