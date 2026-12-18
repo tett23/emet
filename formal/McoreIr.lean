@@ -565,15 +565,15 @@ theorem unsupported_schema_version_rejected (ver flags : Nat) (hne1 : ver ≠ 1)
   have hv2 : (ver == 2) = false := beq_false_of_ne hne2
   simp [validHeaderFlags, hv1, hv2]
 
-/-- Models `decode_val_type` tag validation (`v1`: `0..=3`, `v2`: `0..=5`). -/
+/-- Models `decode_val_type` tag validation (`v1`: `0..=3`, `v2`: `0..=8`). -/
 def validValTypeTag (ver tag : Nat) : Bool :=
-  (ver == 1 && tag ≤ 3) || (ver == 2 && tag ≤ 5)
+  (ver == 1 && tag ≤ 3) || (ver == 2 && tag ≤ 8)
 
 theorem v1_valTypeTag_bounded (tag : Nat) (h : validValTypeTag 1 tag = true) : tag ≤ 3 := by
   simp [validValTypeTag] at h
   exact h
 
-theorem v2_valTypeTag_bounded (tag : Nat) (h : validValTypeTag 2 tag = true) : tag ≤ 5 := by
+theorem v2_valTypeTag_bounded (tag : Nat) (h : validValTypeTag 2 tag = true) : tag ≤ 8 := by
   simp [validValTypeTag] at h
   exact h
 
@@ -582,10 +582,16 @@ theorem invalid_v1_valTypeTag_rejected (tag : Nat) (h : 3 < tag) :
   simp [validValTypeTag]
   omega
 
-theorem invalid_v2_valTypeTag_rejected (tag : Nat) (h : 5 < tag) :
+theorem invalid_v2_valTypeTag_rejected (tag : Nat) (h : 8 < tag) :
     validValTypeTag 2 tag = false := by
   simp [validValTypeTag]
   omega
+
+theorem v2_valTypeTag_8_valid : validValTypeTag 2 8 = true := by
+  decide
+
+theorem v2_valTypeTag_9_rejected : validValTypeTag 2 9 = false := by
+  decide
 
 /-- Models `decode_prim_op` tag validation (`v1`: `0..=13`, `v2`: `0..=65`). -/
 def validPrimOpTag (ver tag : Nat) : Bool :=
