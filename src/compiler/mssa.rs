@@ -1204,6 +1204,10 @@ impl VmIntrinsic {
     }
 }
 
+pub(crate) fn is_vm_intrinsic(name: &str) -> bool {
+    VmIntrinsic::from_symbol(name).is_some()
+}
+
 enum VmCallTarget<'a> {
     Function(&'a SsaFunc),
     BytesBuiltin(&'static str),
