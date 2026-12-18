@@ -454,7 +454,7 @@ mod imp {
     use super::*;
     use mimoid::frontend_ir::{
         CycleMode, FrontendAlt, FrontendCoreModule as MfeCore, FrontendCtor, FrontendExpr,
-        FrontendFunc, FrontendValType, force_thunk_boundary, wrap_strict_to_lazy_call,
+        FrontendFunc, FrontendValType, InlineHint, force_thunk_boundary, wrap_strict_to_lazy_call,
         wrap_thunk_boundary,
     };
     use mimoid_hs::types as hty;
@@ -1217,6 +1217,7 @@ mod imp {
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: InlineHint::None,
                 body,
             });
         }
@@ -1243,6 +1244,7 @@ mod imp {
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: InlineHint::None,
                 body,
             });
         }
@@ -1277,6 +1279,7 @@ mod imp {
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: InlineHint::None,
                 body,
             });
         }
@@ -1734,6 +1737,7 @@ mod imp {
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: InlineHint::None,
                 body,
             });
             fn_name
@@ -1794,6 +1798,7 @@ mod imp {
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
                 assumes: Vec::new(),
+                inline_hint: InlineHint::None,
                 body,
             });
             fn_name
