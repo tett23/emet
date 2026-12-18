@@ -43,6 +43,8 @@
   依存パスは空文字列、バックスラッシュ、`NUL` 文字、および絶対パスを拒否したうえで `..` を含む `/` 区切りの相対パスをプロジェクトルート基準で解決し（不正な `path` 値に対して `must specify path` の重複エラーを出さない）、依存パスがディレクトリならその直下と 1 階層上、単一の `.hs` ファイルならその親ディレクトリとさらに 1 階層上にある単一の `.cabal` ファイルから `default-extensions` と `default-language: GHC2021`（許可リストに含まれる `BangPatterns` と `TupleSections` のみ有効化）を読み取って検証と伝播を行う。
   1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を Emet の型環境へ自動変換登録する。
   コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
+  正格 `ByteString`（`ByteString`、`Data.ByteString.ByteString`、および `Data.ByteString.Internal.ByteString`）と正格 `Text`（`Text`、`Data.Text.Text`、および `Data.Text.Internal.Text`）は `HsBoundaryTy::ByteString` および `HsBoundaryTy::Text` へ写し、`ByteString` は `ByteString.toBytes` と `ByteString.fromBytes` による `Bytes` 相互変換を、`Text` は `Text.Encoding.encodeUtf8` と `ByteString.toBytes` による `Data.Text.Internal.Text` 構築およびサンク強制後の `ByteString.fromBytes` と `ByteString.slice`（開始オフセットと終端オフセット）と `Text.Encoding.decodeUtf8Lenient` による復号を境界ラッパーに生成し、`List`、`Maybe`、`Either`、タプル、および代数的データ型フィールドにも再帰適用する（[ADR 0110](adr/0110-haskell-import-bytestring-text-boundary.md)）。
+  なお、`Data.ByteString.Lazy.ByteString` と `Data.Text.Lazy.Text` は対象外とする。
 
 ## 字句、レイアウト、および構文規則
 
@@ -830,6 +832,7 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0106: peg-hs を HEAD（7b924e0）へ更新する](adr/0106-sync-peg-hs-7b924e0.md)（`accepted`）
 - [ADR 0108: mimoid を HEAD（b631478）へ、peg-hs を HEAD（3ec8b81）へ更新する](adr/0108-sync-mimoid-and-peg-hs-head.md)（`accepted`）
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
+- [ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加](adr/0110-haskell-import-bytestring-text-boundary.md)（`accepted-pending`）
 - [ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)（`accepted`）
 - [ADR 0113: mimoid を 6400689 へ更新し mcore-ir の ValType タグ 6..=8 に対応する](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)（`accepted`）
 - [ADR 0114: ByteString、Bytes、Text、および Text.Encoding 組み込み演算のネイティブと Wasm 向け IR 降下](adr/0114-native-lowering-for-bytestring-and-text.md)（`accepted`）
