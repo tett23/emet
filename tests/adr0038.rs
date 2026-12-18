@@ -277,7 +277,9 @@ tagNum c = case c of {
             ret_type: FrontendValType::Unknown,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::MakeCon {
                 tag: 0,
                 ctor_name: "UsedBox".to_owned(),

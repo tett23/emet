@@ -188,7 +188,9 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: FrontendExpr::BigIntLit {
                 neg: false,
                 words: vec![1; MAX_EXACT_INT_WORDS + 1],
@@ -231,7 +233,9 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: make_chain_expr(MCORE_MAX_EXPR_DEPTH),
         }],
     };
@@ -255,7 +259,9 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
             ret_type: FrontendValType::Scalar,
             constraints: Vec::new(),
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: Default::default(),
             body: make_chain_expr(MCORE_MAX_EXPR_DEPTH + 1),
         }],
     };
@@ -603,11 +609,13 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             ret_type: FrontendValType::Unknown,
             constraints: vec!["Eq(1)".to_owned()],
             erased_params: BTreeSet::from([0]),
+            unique_params: BTreeSet::new(),
             assumes: vec![
                 ConstraintPred::GtZero("x".to_owned()),
                 ConstraintPred::GeZero("x".to_owned()),
                 ConstraintPred::NeZero("x".to_owned()),
             ],
+            inline_hint: Default::default(),
             body: all_23_variants,
         }],
     };

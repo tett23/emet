@@ -25,11 +25,15 @@ pub const MCORE_BIN_FLAG_BIGINT_LITS: u16 = 0x0002;
 pub const MCORE_BIN_FLAG_LETREC: u16 = 0x0004;
 pub const MCORE_BIN_FLAG_EXT_V2: u16 = 0x0008;
 pub const MCORE_BIN_FLAG_MUT_EXC_V2: u16 = 0x0010;
+pub const MCORE_BIN_FLAG_UNIQUE_V2: u16 = 0x0020;
+pub const MCORE_BIN_FLAG_INLINE_HINT_V2: u16 = 0x0040;
 pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_BIGINT_LITS
     | MCORE_BIN_FLAG_LETREC
     | MCORE_BIN_FLAG_EXT_V2
-    | MCORE_BIN_FLAG_MUT_EXC_V2;
+    | MCORE_BIN_FLAG_MUT_EXC_V2
+    | MCORE_BIN_FLAG_UNIQUE_V2
+    | MCORE_BIN_FLAG_INLINE_HINT_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
 pub const MAX_EXACT_INT_WORDS: usize = 64;
 
@@ -87,7 +91,7 @@ pub enum BuiltinKind {
     Stub,
 }
 
-/// Primitive operators supported by `mcore-ir v1` (`0..=13`) and `v2` (`14..=58`).
+/// Primitive operators supported by `mcore-ir v1` (`0..=13`) and `v2` (`14..=65`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrontendPrimOp {
     Add,
@@ -149,6 +153,13 @@ pub enum FrontendPrimOp {
     BytesLen,
     BytesGet,
     BytesSet,
+    ExactIsSmall,
+    ExactSmallVal,
+    ExactFromSmall,
+    BytesCopy,
+    BytesGetU32,
+    BytesSetU32,
+    BytesFill,
 }
 
 /// Static numeric constraint predicate attached to `Assume` nodes or function signatures.
@@ -201,7 +212,17 @@ pub struct FrontendCoreModule {
     pub funcs: Vec<FrontendFunc>,
 }
 
-/// Function definition in `mcore-ir v1`.
+/// Function inlining hint in `mcore-ir v2` (wire flag `0x0040`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum FrontendInlineHint {
+    #[default]
+    None,
+    Inlinable,
+    Always,
+    Never,
+}
+
+/// Function definition in `mcore-ir v1`/`v2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrontendFunc {
     pub name: String,
@@ -211,7 +232,9 @@ pub struct FrontendFunc {
     pub ret_type: FrontendValType,
     pub constraints: Vec<String>,
     pub erased_params: BTreeSet<usize>,
+    pub unique_params: BTreeSet<usize>,
     pub assumes: Vec<ConstraintPred>,
+    pub inline_hint: FrontendInlineHint,
     pub body: FrontendExpr,
 }
 
@@ -853,6 +876,8 @@ impl FrontendCoreModule {
                     .param_types
                     .iter()
                     .any(|vt| matches!(vt, FrontendValType::HostOpaque | FrontendValType::Float64))
+                    || !f.unique_params.is_empty()
+                    || f.inline_hint != FrontendInlineHint::None
                     || expr_has_v2_only(&f.body)
             })
     }
@@ -871,6 +896,11 @@ impl FrontendCoreModule {
                     || expr_has_ext_v2(&f.body)
             });
         let has_mut_exc_v2 = self.funcs.iter().any(|f| expr_has_mut_exc_v2(&f.body));
+        let has_unique_v2 = self.funcs.iter().any(|f| !f.unique_params.is_empty());
+        let has_inline_hint_v2 = self
+            .funcs
+            .iter()
+            .any(|f| f.inline_hint != FrontendInlineHint::None);
         let has_v2_only = self.has_v2_features();
         if has_v2_only {
             let mut flags = 0u16;
@@ -888,6 +918,12 @@ impl FrontendCoreModule {
             }
             if has_mut_exc_v2 {
                 flags |= MCORE_BIN_FLAG_MUT_EXC_V2;
+            }
+            if has_unique_v2 {
+                flags |= MCORE_BIN_FLAG_UNIQUE_V2;
+            }
+            if has_inline_hint_v2 {
+                flags |= MCORE_BIN_FLAG_INLINE_HINT_V2;
             }
             (MCORE_IR_SCHEMA_VERSION_V2 as u16, flags)
         } else {
@@ -970,6 +1006,19 @@ impl FrontendCoreModule {
                         CODE_INVALID_MODULE,
                         format!(
                             "func '{}' erased_params index {} out of bounds for {} params",
+                            f.name,
+                            idx,
+                            f.params.len()
+                        ),
+                    ));
+                }
+            }
+            for &idx in &f.unique_params {
+                if idx >= f.params.len() {
+                    return Err(err_bag(
+                        CODE_INVALID_MODULE,
+                        format!(
+                            "func '{}' unique_params index {} out of bounds for {} params",
                             f.name,
                             idx,
                             f.params.len()
@@ -1123,6 +1172,17 @@ impl FrontendCoreModule {
             encode_uleb128(f.erased_params.len() as u64, &mut out);
             for &idx in &f.erased_params {
                 encode_uleb128(idx as u64, &mut out);
+            }
+            if ver == MCORE_IR_SCHEMA_VERSION_V2 as u16 && (flags & MCORE_BIN_FLAG_UNIQUE_V2) != 0 {
+                encode_uleb128(f.unique_params.len() as u64, &mut out);
+                for &idx in &f.unique_params {
+                    encode_uleb128(idx as u64, &mut out);
+                }
+            }
+            if ver == MCORE_IR_SCHEMA_VERSION_V2 as u16
+                && (flags & MCORE_BIN_FLAG_INLINE_HINT_V2) != 0
+            {
+                out.push(inline_hint_tag(f.inline_hint));
             }
             encode_uleb128(f.assumes.len() as u64, &mut out);
             for pred in &f.assumes {
@@ -1306,6 +1366,22 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         for _ in 0..erased_len {
             erased_params.insert(cursor.read_usize()?);
         }
+        let mut unique_params = BTreeSet::new();
+        if u32::from(version) == MCORE_IR_SCHEMA_VERSION_V2
+            && (flags & MCORE_BIN_FLAG_UNIQUE_V2) != 0
+        {
+            let unique_len = cursor.read_count()?;
+            for _ in 0..unique_len {
+                unique_params.insert(cursor.read_usize()?);
+            }
+        }
+        let inline_hint = if u32::from(version) == MCORE_IR_SCHEMA_VERSION_V2
+            && (flags & MCORE_BIN_FLAG_INLINE_HINT_V2) != 0
+        {
+            decode_inline_hint(cursor.read_u8()?)?
+        } else {
+            FrontendInlineHint::None
+        };
         let assumes_len = cursor.read_count()?;
         let mut assumes = Vec::with_capacity(assumes_len);
         for _ in 0..assumes_len {
@@ -1320,7 +1396,9 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
             ret_type,
             constraints,
             erased_params,
+            unique_params,
             assumes,
+            inline_hint,
             body,
         });
     }
@@ -1439,7 +1517,9 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             ret_type,
             constraints,
             erased_params: BTreeSet::new(),
+            unique_params: BTreeSet::new(),
             assumes: Vec::new(),
+            inline_hint: FrontendInlineHint::None,
             body,
         });
     }
@@ -2556,7 +2636,7 @@ fn expr_has_letrec(root: &FrontendExpr) -> bool {
 fn expr_has_ext_v2(root: &FrontendExpr) -> bool {
     expr_any(root, &|e| match e {
         FrontendExpr::FloatLit(_) => true,
-        FrontendExpr::Prim { op, .. } => (14..=47).contains(&prim_op_tag(*op)),
+        FrontendExpr::Prim { op, .. } => matches!(prim_op_tag(*op), 14..=47 | 59..=61),
         _ => false,
     })
 }
@@ -2564,7 +2644,7 @@ fn expr_has_ext_v2(root: &FrontendExpr) -> bool {
 fn expr_has_mut_exc_v2(root: &FrontendExpr) -> bool {
     expr_any(root, &|e| match e {
         FrontendExpr::While { .. } | FrontendExpr::Throw(_) | FrontendExpr::TryCatch { .. } => true,
-        FrontendExpr::Prim { op, .. } => prim_op_tag(*op) >= 48,
+        FrontendExpr::Prim { op, .. } => matches!(prim_op_tag(*op), 48..=58 | 62..=65),
         _ => false,
     })
 }
@@ -3298,6 +3378,35 @@ const fn prim_op_tag(op: FrontendPrimOp) -> u8 {
         FrontendPrimOp::BytesLen => 56,
         FrontendPrimOp::BytesGet => 57,
         FrontendPrimOp::BytesSet => 58,
+        FrontendPrimOp::ExactIsSmall => 59,
+        FrontendPrimOp::ExactSmallVal => 60,
+        FrontendPrimOp::ExactFromSmall => 61,
+        FrontendPrimOp::BytesCopy => 62,
+        FrontendPrimOp::BytesGetU32 => 63,
+        FrontendPrimOp::BytesSetU32 => 64,
+        FrontendPrimOp::BytesFill => 65,
+    }
+}
+
+const fn inline_hint_tag(hint: FrontendInlineHint) -> u8 {
+    match hint {
+        FrontendInlineHint::None => 0,
+        FrontendInlineHint::Inlinable => 1,
+        FrontendInlineHint::Always => 2,
+        FrontendInlineHint::Never => 3,
+    }
+}
+
+fn decode_inline_hint(tag: u8) -> Result<FrontendInlineHint, DiagnosticBag> {
+    match tag {
+        0 => Ok(FrontendInlineHint::None),
+        1 => Ok(FrontendInlineHint::Inlinable),
+        2 => Ok(FrontendInlineHint::Always),
+        3 => Ok(FrontendInlineHint::Never),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid InlineHint tag {tag}"),
+        )),
     }
 }
 
@@ -3366,6 +3475,16 @@ fn decode_prim_op(tag: u8, version: u16) -> Result<FrontendPrimOp, DiagnosticBag
             56 => Ok(FrontendPrimOp::BytesLen),
             57 => Ok(FrontendPrimOp::BytesGet),
             58 => Ok(FrontendPrimOp::BytesSet),
+            _ => unreachable!(),
+        },
+        59..=65 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => match tag {
+            59 => Ok(FrontendPrimOp::ExactIsSmall),
+            60 => Ok(FrontendPrimOp::ExactSmallVal),
+            61 => Ok(FrontendPrimOp::ExactFromSmall),
+            62 => Ok(FrontendPrimOp::BytesCopy),
+            63 => Ok(FrontendPrimOp::BytesGetU32),
+            64 => Ok(FrontendPrimOp::BytesSetU32),
+            65 => Ok(FrontendPrimOp::BytesFill),
             _ => unreachable!(),
         },
         _ => Err(err_bag(
