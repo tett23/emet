@@ -7,7 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use emet::peg_json::{PegHsConfig, run_peg_hs_parse_cbor};
 
-const PEG_HS_REV: &str = "6643a4119444992d3e0ea0818041db06abeb0fe6";
+fn pinned_peg_hs_rev() -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/setup-peg-hs.sh");
+    let contents = fs::read_to_string(&script).expect("read scripts/setup-peg-hs.sh");
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("peg_hs_rev="))
+        .expect("peg_hs_rev in scripts/setup-peg-hs.sh")
+        .trim()
+        .to_owned()
+}
 
 struct TestDir(PathBuf);
 
@@ -54,14 +63,23 @@ fn adr0062_i2_existing_prefix_is_preserved() {
 }
 
 #[test]
-#[ignore = "requires a prefix produced by scripts/setup-peg-hs.sh (EMET_PEG_HS_PREFIX)"]
 fn adr0062_i2_i3_a2_pinned_peg_hs_agrees_across_three_paths() {
-    let prefix = PathBuf::from(std::env::var_os("EMET_PEG_HS_PREFIX").expect("installed prefix"));
+    let prefix = std::env::var_os("EMET_PEG_HS_PREFIX")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PEG_HS").and_then(|p| {
+                Path::new(&p)
+                    .parent()
+                    .and_then(|bin| bin.parent())
+                    .map(Path::to_path_buf)
+            })
+        })
+        .expect("installed prefix via EMET_PEG_HS_PREFIX or PEG_HS");
     assert_eq!(
         fs::read_to_string(prefix.join("REVISION"))
             .expect("installed revision")
             .trim_end(),
-        PEG_HS_REV
+        pinned_peg_hs_rev()
     );
     assert!(prefix.join("include/peghs.h").is_file());
     assert!(prefix.join("lib/libpeghs.a").is_file());

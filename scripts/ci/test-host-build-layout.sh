@@ -60,6 +60,7 @@ row() {
         row extra 16 'sh scripts/bench/lsp-budget.sh extra' 1
     fi
     row CI 300 'sh scripts/ci/ci-latency.sh p95' "${MOCK_CI_RESULT:-300}"
+    row skip 0 'sh scripts/ci/test-skip-count.sh' "${MOCK_SKIP_RESULT:-0}"
 } > "$2"
 BUDGET
     validate() {
@@ -99,6 +100,10 @@ BUDGET
     done
     if validate TEST_EXTRA=1; then
         printf '%s\n' 'Expected LSP validation to reject an unexpected measurement' >&2
+        return 1
+    fi
+    if validate MOCK_SKIP_RESULT=1; then
+        printf '%s\n' 'Expected validation to reject a non-zero skipped test count' >&2
         return 1
     fi
     if validate MOCK_CI_RESULT=299; then

@@ -1,6 +1,6 @@
 # ADR 0102: テストの skip 0 件予算
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
