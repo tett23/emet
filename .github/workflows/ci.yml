@@ -249,6 +249,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs CLI (Emet ADR 0105)
+        run: sh scripts/ci/peg-hs-env.sh cli "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Install Windows GNU and MSVC targets
         run: rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc
       - name: Lint Windows targets
@@ -263,7 +269,7 @@ jobs:
           cargo rustc --target x86_64-pc-windows-gnu --lib --locked --crate-type staticlib
           test -f target/x86_64-pc-windows-msvc/debug/emet.lib
           test -f target/x86_64-pc-windows-gnu/debug/libemet.a
-      - name: Run Windows unit and ADR 0097 checks
+      - name: Run Windows unit and ADR 0097 / ADR 0105 checks
         run: |
-          cargo test --locked --lib runtime::
-          cargo test --locked --test adr0097 adr0097_i1_windows_targets_build_staticlib_and_export_c_abi
+          cargo test --locked --lib
+          cargo test --locked --test adr0097 --test adr0105

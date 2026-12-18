@@ -14,6 +14,7 @@ use std::fmt::{self, Write as _};
 use crate::diagnostic::{ByteRange, DiagnosticBag};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
+use crate::haskell_import::{CompiledHaskellBundle, HsBoundaryTy};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
@@ -455,6 +456,7 @@ const MAX_OPT_PASSES: usize = 4;
 pub struct LoweredPackage {
     pub program: CoreProgram,
     pub func_constraints: BTreeMap<String, Vec<String>>,
+    pub compiled_haskell: CompiledHaskellBundle,
 }
 
 /// One module input passed to [`lower_modules_to_mcore`] in topological order.
@@ -545,6 +547,9 @@ struct LowerCtx {
     extra_funcs: Vec<CoreFunc>,
     generated_typeclass_funcs: BTreeSet<String>,
     constructor_funcs: BTreeMap<(Option<String>, String), String>,
+    haskell_wrapper_to_raw: BTreeMap<String, (String, String)>,
+    haskell_export_params: BTreeMap<String, Vec<HsBoundaryTy>>,
+    haskell_qualified_symbols: BTreeMap<(String, String), String>,
     /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
     current_fn: String,
 }
@@ -837,13 +842,22 @@ pub(crate) fn lower_modules_to_mcore_for_lowering(
     modules: &[PackageModuleInput<'_>],
     class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
-    lower_modules_to_mcore_internal(modules, class_sites, true)
+    lower_modules_to_mcore_internal(modules, class_sites, true, None)
+}
+
+pub(crate) fn lower_modules_to_mcore_with_haskell(
+    modules: &[PackageModuleInput<'_>],
+    class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
+    haskell_bundle: Option<&CompiledHaskellBundle>,
+) -> Result<LoweredPackage, DiagnosticBag> {
+    lower_modules_to_mcore_internal(modules, class_sites, true, haskell_bundle)
 }
 
 fn lower_modules_to_mcore_internal(
     modules: &[PackageModuleInput<'_>],
     class_sites: Option<BTreeMap<String, ResolvedClassSites>>,
     resolve_stdlib_refs: bool,
+    haskell_bundle: Option<&CompiledHaskellBundle>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let mut ctx = LowerCtx {
         class_sites: class_sites.unwrap_or_default(),
@@ -866,8 +880,52 @@ fn lower_modules_to_mcore_internal(
         extra_funcs: Vec::new(),
         generated_typeclass_funcs: BTreeSet::new(),
         constructor_funcs: BTreeMap::new(),
+        haskell_wrapper_to_raw: BTreeMap::new(),
+        haskell_export_params: BTreeMap::new(),
+        haskell_qualified_symbols: BTreeMap::new(),
         current_fn: String::new(),
     };
+
+    if let Some(bundle) = haskell_bundle {
+        for (dep_name, dep) in &bundle.deps {
+            for data in &dep.data_types {
+                for ctor in &data.constructors {
+                    ctx.ctors
+                        .entry(ctor.name.clone())
+                        .or_insert_with(|| CtorMeta {
+                            type_name: data.name.clone(),
+                            type_module: Some(dep_name.clone()),
+                            ctor_name: ctor.name.clone(),
+                            tag: ctor.emet_tag,
+                            order: ctor.emet_tag as usize,
+                            arity: ctor.arity,
+                            field_names: (!ctor.fields.is_empty()).then(|| ctor.fields.clone()),
+                        });
+                }
+            }
+            for exp in &dep.exports {
+                ctx.fn_arities
+                    .entry(exp.wrapper_symbol.clone())
+                    .or_insert(exp.arity);
+                ctx.fn_arities
+                    .entry(exp.ret_wrapper_symbol.clone())
+                    .or_insert(exp.arity);
+                ctx.haskell_wrapper_to_raw.insert(
+                    exp.wrapper_symbol.clone(),
+                    (
+                        exp.prefixed_core_symbol.clone(),
+                        exp.ret_wrapper_symbol.clone(),
+                    ),
+                );
+                ctx.haskell_export_params
+                    .insert(exp.wrapper_symbol.clone(), exp.param_tys.clone());
+                ctx.haskell_qualified_symbols.insert(
+                    (dep_name.clone(), exp.name.clone()),
+                    exp.wrapper_symbol.clone(),
+                );
+            }
+        }
+    }
 
     let mut bag = DiagnosticBag::new();
     let mut pending_fns: Vec<PendingTopFn> = Vec::new();
@@ -1291,6 +1349,7 @@ fn lower_modules_to_mcore_internal(
         Ok(LoweredPackage {
             program: CoreProgram { funcs, ctors },
             func_constraints,
+            compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
         })
     }
 }
@@ -1413,7 +1472,10 @@ fn resolve_reachable_stdlib_funcs(
     let mut std_cache: BTreeMap<String, LoweredPackage> = BTreeMap::new();
 
     while let Some(target) = worklist.pop() {
-        if defined.contains(&target) || !visited.insert(target.clone()) {
+        if defined.contains(&target)
+            || crate::compiler::mssa::is_vm_intrinsic(&target)
+            || !visited.insert(target.clone())
+        {
             continue;
         }
         let Some((mod_part, fn_name)) = target.rsplit_once('.') else {
@@ -1430,7 +1492,7 @@ fn resolve_reachable_stdlib_funcs(
                 imported_symbols: BTreeMap::new(),
                 qualified_aliases: BTreeMap::new(),
             };
-            if let Ok(lowered) = lower_modules_to_mcore_internal(&[input], None, false) {
+            if let Ok(lowered) = lower_modules_to_mcore_internal(&[input], None, false, None) {
                 std_cache.insert(norm_mod.clone(), lowered);
             }
         }
@@ -1978,7 +2040,6 @@ fn lower_function_body(
     // Collect where bindings from the last equation (visible across all equations).
     let mut where_thunks: Vec<(String, CoreExpr)> = Vec::new();
     let mut fn_scope = parent_scope.clone();
-    fn_scope.where_fns.clear();
 
     if let Some(last_eq) = eqs.last() {
         let mut thunk_names: BTreeSet<String> = BTreeSet::new();
@@ -2534,7 +2595,11 @@ fn extract_field_chain<'a>(
     }
 }
 
-fn resolve_qualified_symbol(segs: &[String], scope: &FnLowerScope) -> String {
+fn resolve_qualified_symbol(
+    segs: &[String],
+    scope: &FnLowerScope,
+    haskell_qualified: &BTreeMap<(String, String), String>,
+) -> String {
     if segs.len() >= 2 {
         let mod_part = segs[..segs.len() - 1].join("::");
         let sym = &segs[segs.len() - 1];
@@ -2543,6 +2608,9 @@ fn resolve_qualified_symbol(segs: &[String], scope: &FnLowerScope) -> String {
             .get(&mod_part)
             .or_else(|| scope.qualified_aliases.get(&segs[0]))
         {
+            if let Some(hs_sym) = haskell_qualified.get(&(mod_id.clone(), sym.clone())) {
+                return hs_sym.clone();
+            }
             return mangle_module_symbol(mod_id, false, sym);
         }
         if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
@@ -2556,8 +2624,9 @@ fn resolve_qualified_symbol_arity(
     segs: &[String],
     scope: &FnLowerScope,
     fn_arities: &BTreeMap<String, usize>,
+    haskell_qualified: &BTreeMap<(String, String), String>,
 ) -> (String, Option<usize>) {
-    let resolved = resolve_qualified_symbol(segs, scope);
+    let resolved = resolve_qualified_symbol(segs, scope, haskell_qualified);
     let arity = fn_arities
         .get(&resolved)
         .copied()
@@ -2798,8 +2867,12 @@ fn lower_expr(
             }
         }
         Expr::Qualified(segs) => {
-            let (resolved, arity_opt) =
-                resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
+            let (resolved, arity_opt) = resolve_qualified_symbol_arity(
+                segs,
+                scope,
+                &ctx.fn_arities,
+                &ctx.haskell_qualified_symbols,
+            );
             if let Some(arity) = arity_opt {
                 ctx.ensure_typeclass_builtin(&resolved);
                 if arity == 0 {
@@ -2918,6 +2991,12 @@ fn lower_expr(
                         .checked_sub(2)
                         .and_then(|idx| scope.qualified_aliases.get(rest_segs[idx]))
                 }) {
+                    if let Some(hs_sym) = ctx
+                        .haskell_qualified_symbols
+                        .get(&(mod_id.clone(), sym.clone()))
+                    {
+                        return Ok(CoreExpr::Var(hs_sym.clone()));
+                    }
                     return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
                 }
             }
@@ -3350,7 +3429,9 @@ fn class_method_target(
                 .cloned()
                 .unwrap_or_else(|| v.clone())
         }
-        Expr::Qualified(segs) => resolve_qualified_symbol(segs, scope),
+        Expr::Qualified(segs) => {
+            resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
+        }
         Expr::FieldAccess { target, field } => {
             let (root, rest) = extract_field_chain(&target.node, field)?;
             if scope.var_types.contains_key(root) || scope.where_fns.contains_key(root) {
@@ -3410,6 +3491,118 @@ fn class_method_target(
     Some((format!("{ty}.{op}"), arity))
 }
 
+fn is_scalar_hs_boundary_ty(ty: &HsBoundaryTy) -> bool {
+    matches!(
+        ty,
+        HsBoundaryTy::Int
+            | HsBoundaryTy::Bool
+            | HsBoundaryTy::Char
+            | HsBoundaryTy::Unit
+            | HsBoundaryTy::Float
+            | HsBoundaryTy::Poly
+    )
+}
+
+fn resolve_haskell_call_sym<'a>(
+    ctx: &'a LowerCtx,
+    expr: &Expr,
+    scope: &FnLowerScope,
+) -> Option<&'a str> {
+    let resolved = match expr {
+        Expr::Var(name) => scope
+            .module_renames
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.clone()),
+        Expr::Qualified(segs) => {
+            resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
+        }
+        _ => return None,
+    };
+    ctx.haskell_wrapper_to_raw
+        .contains_key(&resolved)
+        .then(|| {
+            ctx.haskell_wrapper_to_raw
+                .get_key_value(&resolved)
+                .map(|(k, _)| k.as_str())
+        })
+        .flatten()
+}
+
+fn is_direct_haskell_app(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> bool {
+    let mut rev_args = Vec::new();
+    let mut head = expr;
+    while let Expr::App(f, a) = head {
+        rev_args.push(a.as_ref());
+        head = &f.node;
+    }
+    rev_args.reverse();
+    let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope) else {
+        return false;
+    };
+    let Some(param_tys) = ctx.haskell_export_params.get(wrapper_sym) else {
+        return false;
+    };
+    rev_args.len() == param_tys.len()
+        && rev_args.iter().zip(param_tys).all(|(a, pty)| {
+            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
+        })
+}
+
+fn lower_haskell_arg_thunked(
+    ctx: &mut LowerCtx,
+    expr: &crate::syntax::Spanned<Expr>,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    if is_direct_haskell_app(ctx, &expr.node, scope) {
+        lower_haskell_thunk_arg(ctx, &expr.node, scope, bag)
+    } else {
+        let lowered = lower_spanned_expr(ctx, expr, scope, false, bag)?;
+        let tname = ctx.fresh("hs_arg_thunk");
+        Ok(CoreExpr::LetThunk {
+            name: tname.clone(),
+            cycle_mode: CycleMode::Blackhole,
+            value: Box::new(lowered),
+            body: Box::new(CoreExpr::Var(tname)),
+        })
+    }
+}
+
+fn lower_haskell_thunk_arg(
+    ctx: &mut LowerCtx,
+    expr: &Expr,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    let mut rev_args = Vec::new();
+    let mut head = expr;
+    while let Expr::App(f, a) = head {
+        rev_args.push(a.as_ref());
+        head = &f.node;
+    }
+    rev_args.reverse();
+    let wrapper_sym = resolve_haskell_call_sym(ctx, head, scope)
+        .expect("verified Haskell call")
+        .to_owned();
+    let (raw_sym, _) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
+    let mut call_args = Vec::with_capacity(rev_args.len());
+    for a in rev_args {
+        call_args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
+    }
+    let tname = ctx.fresh("hs_thunk");
+    Ok(CoreExpr::LetThunk {
+        name: tname.clone(),
+        cycle_mode: CycleMode::Blackhole,
+        value: Box::new(CoreExpr::App {
+            func: raw_sym,
+            args: call_args,
+            is_tail: false,
+        }),
+        body: Box::new(CoreExpr::Var(tname)),
+    })
+}
+
 fn lower_app_chain(
     ctx: &mut LowerCtx,
     expr: &Expr,
@@ -3426,6 +3619,29 @@ fn lower_app_chain(
         head_span = Some(f.span);
     }
     rev_args.reverse();
+
+    if let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope).map(str::to_owned)
+        && let Some(param_tys) = ctx.haskell_export_params.get(&wrapper_sym).cloned()
+        && rev_args.len() == param_tys.len()
+        && rev_args
+            .iter()
+            .any(|a| is_direct_haskell_app(ctx, &a.node, scope))
+        && rev_args.iter().zip(&param_tys).all(|(a, pty)| {
+            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
+        })
+    {
+        let (_, ret_wrapper) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
+        let mut args = Vec::with_capacity(rev_args.len());
+        for a in &rev_args {
+            args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
+        }
+        return Ok(CoreExpr::App {
+            func: ret_wrapper,
+            args,
+            is_tail: tail_pos,
+        });
+    }
+
     let mut args = Vec::with_capacity(rev_args.len());
     for arg in &rev_args {
         args.push(lower_spanned_expr(ctx, arg, scope, false, bag)?);
@@ -3561,8 +3777,12 @@ fn lower_app_chain(
             })
         }
         Expr::Qualified(segs) => {
-            let (resolved, arity_opt) =
-                resolve_qualified_symbol_arity(segs, scope, &ctx.fn_arities);
+            let (resolved, arity_opt) = resolve_qualified_symbol_arity(
+                segs,
+                scope,
+                &ctx.fn_arities,
+                &ctx.haskell_qualified_symbols,
+            );
             if let Some(arity) = arity_opt {
                 return Ok(lower_known_application(
                     ctx, resolved, args, arity, tail_pos,

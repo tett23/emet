@@ -544,7 +544,12 @@ main = (
         .expect("compile all 11 functions to MCOR");
     assert!(bytes.starts_with(MCORE_BIN_MAGIC));
     let decoded = FrontendCoreModule::from_binary_bytes(&bytes).expect("decode MCOR");
-    let builtin_names: BTreeSet<&str> = decoded.builtins.iter().map(|b| b.name.as_str()).collect();
+    let lowered_names: BTreeSet<&str> = decoded
+        .builtins
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(decoded.funcs.iter().map(|f| f.name.as_str()))
+        .collect();
     for canonical in [
         "List.at",
         "List.foldl'",
@@ -559,8 +564,8 @@ main = (
         "String.toNat",
     ] {
         assert!(
-            builtin_names.contains(canonical),
-            "MCOR builtins must declare `{canonical}`, got: {builtin_names:?}"
+            lowered_names.contains(canonical),
+            "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }
 
@@ -619,7 +624,7 @@ fn adr0036_a2_docs_specs_lsp_budget_and_musl_preserved() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid");
+        assert!(matches!(key, "mimoid" | "mimoid-hs"));
     }
 
     // LSP hover with warmed stdlib cache (latency is measured by the LSP budget

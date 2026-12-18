@@ -135,7 +135,7 @@ mod platform {
     }
 
     pub fn canonicalize(path: &Path) -> Result<PathBuf, String> {
-        fs::canonicalize(path).map_err(|e| e.to_string())
+        crate::vfs::canonicalize_normalized(path)
     }
 
     pub fn path_exists(path: &Path) -> bool {
@@ -316,7 +316,7 @@ pub(crate) fn resolve_contained_path(canon_root: &Path, rel: &Path) -> Result<Pa
         }
     }
 
-    Ok(cur)
+    Ok(crate::vfs::normalize_fs_path(&cur))
 }
 
 /// Runtime [`HostEffectHandler`] backed by `emet`'s pure-Rust OS, DNS, and TLS layers.

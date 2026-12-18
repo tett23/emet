@@ -464,16 +464,21 @@ fn adr0026_i1_cargo_deps_only_mimoid_and_musl_static_build_independent_of_libpeg
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid", "unexpected dependency `{trimmed}`");
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "unexpected dependency `{trimmed}`"
+        );
         assert!(
             trimmed.contains("default-features = false"),
-            "mimoid must set default-features = false"
+            "{key} must set default-features = false"
         );
-        seen_mimoid = true;
+        if key == "mimoid" {
+            seen_mimoid = true;
+        }
     }
     assert!(seen_mimoid, "Cargo.toml must depend on mimoid");
     assert!(cargo_toml.contains("[features]"));
-    assert!(cargo_toml.contains("default = []"));
+    assert!(cargo_toml.contains("default = [\"haskell-import\"]"));
     assert!(cargo_toml.contains("peghs = []"));
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
@@ -483,7 +488,13 @@ fn adr0026_i1_cargo_deps_only_mimoid_and_musl_static_build_independent_of_libpeg
             assert!(
                 matches!(
                     name,
-                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    "emet"
+                        | "mimoid"
+                        | "mimoid-hs"
+                        | "mimoid-ir"
+                        | "mimoid-lang-common"
+                        | "mimoid-native"
+                        | "mimoid-wasm"
                 ),
                 "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );

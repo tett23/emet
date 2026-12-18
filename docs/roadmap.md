@@ -17,6 +17,11 @@
 項目は、上から順に実装できるように並べる。
 ほかの項目に依る項目は、その項目の後に置く。
 
+### 他言語連携（Haskell との相互運用）
+
+- **`ADR 0071` 向けの `mimoid` 側テキストおよびスタック基盤修正**：[ADR 0071](adr/0071-embed-the-parser-compiled-by-mimoid.md)（未実装）のブロッカーである `mimoid` 側の `unescape_string`（`\969` 等の Unicode 10 進エスケープ対応）およびネイティブスタック消費を解消する。
+- **任意境界注釈と Haskell ソース位置マッピング**：`lang = "haskell"` で取り込んだ関数にエフェクト行（`<Eff>`）や線形多重度（`%1`）を明示したい場合のための任意境界注釈と、Haskell ソース上の診断位置マッピングを追加する（詳細は [調査報告（2026-12-18）](research/2026-12-18-haskell-import-feasibility-and-roadmap.md) を参照）。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。

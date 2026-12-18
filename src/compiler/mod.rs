@@ -36,14 +36,32 @@ use crate::vfs::{OsSourceProvider, SourceProvider};
 
 use mcore::{
     CoreProgram, LoweredPackage, OptimizationStats, PackageModuleInput,
-    lower_module_to_mcore_for_lowering, lower_modules_to_mcore_for_lowering, mangle_module_symbol,
-    optimize_mcore,
+    lower_module_to_mcore_for_lowering, lower_modules_to_mcore_for_lowering,
+    lower_modules_to_mcore_with_haskell, mangle_module_symbol, optimize_mcore,
 };
 use mcore_ir::{
     McoreIrArtifacts, emit_mcore_ir_artifacts, emit_mcore_ir_from_lowered,
-    emit_mcore_ir_from_lowered_with_host, lower_core_to_mcore_ir_with_constraints,
+    emit_mcore_ir_from_lowered_with_host, lower_core_to_mcore_ir_with_haskell,
 };
 use mssa::{SsaProgram, exec_ssa_program, lower_mcore_to_mssa};
+
+pub const CHECK_HELP: &str = "\
+Check whether Emet sources compile without emitting artifacts
+
+Usage:
+  emet check [OPTIONS] [<PATH>]
+
+Arguments:
+  <PATH>    Entry .emet file or project directory (defaults to current directory)
+
+Options:
+      --target <TRIPLE>  Target triple to validate against
+      --emit <KIND>      Emit kind to validate against (auto, wasm, mcore-ir, exe, obj, staticlib, sharedlib)
+      --stdlib           Validate under stdlib self-definition boundary
+      --no-opt           Skip mCore optimization passes
+      --format <FMT>     Diagnostic output format: human or json
+  -h, --help             Print help information
+";
 
 pub const BUILD_HELP: &str = "\
 Build Emet sources to WebAssembly, native binaries, mcore-ir (MCOR), or library artifacts
@@ -54,7 +72,7 @@ Usage:
 Options:
   -o <OUTPUT>            Write compiled output to <OUTPUT> (use `-` for stdout)
       --emit <KIND>      Output artifact kind: auto, wasm, mcore-ir, exe, obj, staticlib, or sharedlib (default: auto)
-      --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)
+      --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, x86_64-pc-windows-gnu, x86_64-pc-windows-msvc)
       --release          Enable optimizations (default)
       --no-opt           Disable mCore optimizations
       --no-tail-call     Disable WebAssembly return_call tail-call emission
@@ -128,6 +146,8 @@ pub enum TargetTriple {
     Aarch64UnknownLinuxGnu,
     X86_64UnknownLinuxGnu,
     X86_64UnknownLinuxMusl,
+    X86_64PcWindowsGnu,
+    X86_64PcWindowsMsvc,
 }
 
 impl TargetTriple {
@@ -141,6 +161,8 @@ impl TargetTriple {
             "aarch64-unknown-linux-gnu" => Ok(Self::Aarch64UnknownLinuxGnu),
             "x86_64-unknown-linux-gnu" => Ok(Self::X86_64UnknownLinuxGnu),
             "x86_64-unknown-linux-musl" => Ok(Self::X86_64UnknownLinuxMusl),
+            "x86_64-pc-windows-gnu" => Ok(Self::X86_64PcWindowsGnu),
+            "x86_64-pc-windows-msvc" => Ok(Self::X86_64PcWindowsMsvc),
             other => Err(format!("unsupported target triple `{other}`")),
         }
     }
@@ -155,6 +177,8 @@ impl TargetTriple {
             Self::Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
             Self::X86_64UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
             Self::X86_64UnknownLinuxMusl => "x86_64-unknown-linux-musl",
+            Self::X86_64PcWindowsGnu => "x86_64-pc-windows-gnu",
+            Self::X86_64PcWindowsMsvc => "x86_64-pc-windows-msvc",
         }
     }
 
@@ -168,6 +192,8 @@ impl TargetTriple {
             Self::Aarch64UnknownLinuxGnu => mimoid::TargetTriple::Aarch64UnknownLinuxGnu,
             Self::X86_64UnknownLinuxGnu => mimoid::TargetTriple::X86_64UnknownLinuxGnu,
             Self::X86_64UnknownLinuxMusl => mimoid::TargetTriple::X86_64UnknownLinuxMusl,
+            Self::X86_64PcWindowsGnu => mimoid::TargetTriple::X86_64PcWindowsGnu,
+            Self::X86_64PcWindowsMsvc => mimoid::TargetTriple::X86_64PcWindowsMsvc,
         }
     }
 
@@ -180,9 +206,15 @@ impl TargetTriple {
     }
 
     #[must_use]
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc)
+    }
+
+    #[must_use]
     pub const fn default_extension(self) -> &'static str {
         match self {
             Self::Wasm32UnknownUnknown | Self::Wasm32WasiP1 | Self::Wasm32WasiP2 => "wasm",
+            Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc => "obj",
             _ => "o",
         }
     }
@@ -197,11 +229,27 @@ impl TargetTriple {
             return "wasm";
         }
         match emit {
-            EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm => "",
-            EmitKind::Obj => "o",
-            EmitKind::StaticLib => "a",
+            EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm => {
+                if self.is_windows() {
+                    "exe"
+                } else {
+                    ""
+                }
+            }
+            EmitKind::Obj => {
+                if self.is_windows() {
+                    "obj"
+                } else {
+                    "o"
+                }
+            }
+            EmitKind::StaticLib => match self {
+                Self::X86_64PcWindowsMsvc => "lib",
+                _ => "a",
+            },
             EmitKind::SharedLib => match self {
                 Self::Aarch64AppleDarwin => "dylib",
+                Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc => "dll",
                 _ => "so",
             },
             EmitKind::McoreIr => "mcore",
@@ -390,7 +438,12 @@ fn compile_lowered_to_artifacts(
     } else {
         OptimizationStats::default()
     };
-    let frontend = lower_core_to_mcore_ir_with_constraints(&core, &lowered.func_constraints)?;
+    let frontend = lower_core_to_mcore_ir_with_haskell(
+        &core,
+        &lowered.func_constraints,
+        &[],
+        Some(&lowered.compiled_haskell),
+    )?;
     let mcor_bytes = frontend.to_binary_bytes()?;
     let mimoid_out =
         compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
@@ -436,7 +489,7 @@ pub fn compile_and_run_compiled(
 }
 
 fn derive_stdlib_module_name(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = crate::vfs::display_path_slashes(path);
     let mod_name = if let Some((_, after)) = raw.rsplit_once("/stdlib/") {
         after
             .strip_suffix(".emet")
@@ -454,6 +507,189 @@ fn derive_stdlib_module_name(path: &Path) -> String {
             .to_owned()
     };
     crate::stdlib::normalize_module_name(&mod_name).to_owned()
+}
+
+fn parse_emit_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(
+            stderr,
+            "error: `--emit` requires `auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, or `sharedlib`"
+        );
+        return Err(2);
+    };
+    match EmitKind::parse(val) {
+        Ok(kind) => {
+            cfg.emit = kind;
+            Ok(idx + 2)
+        }
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            Err(2)
+        }
+    }
+}
+
+fn parse_target_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(stderr, "error: `--target` requires a target triple");
+        return Err(2);
+    };
+    match TargetTriple::parse(val) {
+        Ok(t) => {
+            cfg.target = t;
+            Ok(idx + 2)
+        }
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            Err(2)
+        }
+    }
+}
+
+fn parse_format_flag(
+    args: &[String],
+    idx: usize,
+    cfg: &mut BuildConfig,
+    stderr: &mut dyn Write,
+) -> Result<usize, i32> {
+    let Some(val) = args.get(idx + 1) else {
+        let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
+        return Err(2);
+    };
+    match val.as_str() {
+        "human" => {
+            cfg.format = OutputFormat::Human;
+            Ok(idx + 2)
+        }
+        "json" => {
+            cfg.format = OutputFormat::Json;
+            Ok(idx + 2)
+        }
+        other => {
+            let _ = writeln!(stderr, "error: unsupported format `{other}`");
+            Err(2)
+        }
+    }
+}
+
+/// Entry point for `emet check` (ADR 0101).
+pub(crate) fn run_check_cli(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let mut input_path: Option<PathBuf> = None;
+    let mut cfg = BuildConfig::default();
+    let mut stdlib_mode = false;
+    let mut idx = 0usize;
+    let mut after_double_dash = false;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_double_dash {
+            match arg {
+                "--" => {
+                    after_double_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    let _ = stdout.write_all(CHECK_HELP.as_bytes());
+                    let _ = stdout.flush();
+                    return 0;
+                }
+                "--emit" => match parse_emit_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                "--target" => match parse_target_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                "--stdlib" => {
+                    stdlib_mode = true;
+                    idx += 1;
+                    continue;
+                }
+                "--no-opt" => {
+                    cfg.optimize = false;
+                    idx += 1;
+                    continue;
+                }
+                "--format" => match parse_format_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
+                    }
+                    Err(code) => return code,
+                },
+                opt if opt.starts_with('-') => {
+                    let _ = writeln!(stderr, "error: unknown option `{opt}` for `check`");
+                    let _ = stderr.flush();
+                    return 2;
+                }
+                _ => {}
+            }
+        }
+        if input_path.is_some() {
+            let _ = writeln!(stderr, "error: unexpected extra input `{arg}` for `check`");
+            let _ = stderr.flush();
+            return 2;
+        }
+        input_path = Some(PathBuf::from(arg));
+        idx += 1;
+    }
+
+    if cfg.emit != EmitKind::McoreIr
+        && let Err(err_bag) = validate_target_emit(cfg.target, cfg.emit)
+    {
+        let sm = SourceMap::new();
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        let _ = stderr.flush();
+        return 1;
+    }
+
+    let (resolved_input, project_root) = match resolve_build_input(input_path.as_deref()) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}");
+            let _ = stderr.flush();
+            return 2;
+        }
+    };
+    if stdlib_mode {
+        cfg.boundary = CompileBoundary::StdlibSelf {
+            self_module: derive_stdlib_module_name(&resolved_input),
+        };
+    }
+
+    let result = if let Some(root) = &project_root {
+        build_package_mcore_ir_profiled(root, &cfg, stderr, None)
+    } else {
+        build_single_file_mcore_ir_profiled(&resolved_input, &cfg, stderr, None)
+    };
+    let _ = stderr.flush();
+    match result {
+        Ok(_) => 0,
+        Err(code) => code,
+    }
 }
 
 /// Entry point for `emet build`.
@@ -488,39 +724,20 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 2;
                     continue;
                 }
-                "--emit" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(
-                            stderr,
-                            "error: `--emit` requires `auto`, `wasm`, `mcore-ir`, `exe`, `obj`, `staticlib`, or `sharedlib`"
-                        );
-                        return 2;
-                    };
-                    match EmitKind::parse(val) {
-                        Ok(kind) => cfg.emit = kind,
-                        Err(msg) => {
-                            let _ = writeln!(stderr, "error: {msg}");
-                            return 2;
-                        }
+                "--emit" => match parse_emit_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
-                "--target" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--target` requires a target triple");
-                        return 2;
-                    };
-                    match TargetTriple::parse(val) {
-                        Ok(t) => cfg.target = t,
-                        Err(msg) => {
-                            let _ = writeln!(stderr, "error: {msg}");
-                            return 2;
-                        }
+                    Err(code) => return code,
+                },
+                "--target" => match parse_target_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
+                    Err(code) => return code,
+                },
                 "--release" => {
                     cfg.optimize = true;
                     idx += 1;
@@ -618,22 +835,13 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     idx += 1;
                     continue;
                 }
-                "--format" => {
-                    let Some(val) = args.get(idx + 1) else {
-                        let _ = writeln!(stderr, "error: `--format` requires `human` or `json`");
-                        return 2;
-                    };
-                    match val.as_str() {
-                        "human" => cfg.format = OutputFormat::Human,
-                        "json" => cfg.format = OutputFormat::Json,
-                        other => {
-                            let _ = writeln!(stderr, "error: unsupported format `{other}`");
-                            return 2;
-                        }
+                "--format" => match parse_format_flag(args, idx, &mut cfg, stderr) {
+                    Ok(next) => {
+                        idx = next;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
-                }
+                    Err(code) => return code,
+                },
                 "--stdlib" => {
                     stdlib_mode = true;
                     idx += 1;
@@ -987,7 +1195,7 @@ fn parse_single_build_file_profiled(
     stderr: &mut dyn Write,
     mut profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<(String, String, SourceMap, Module), i32> {
-    let file_label = resolved_input.to_string_lossy().into_owned();
+    let file_label = crate::vfs::display_path_slashes(resolved_input);
     let mut bag = DiagnosticBag::new();
     let source = {
         let timer = profile.as_ref().map(|_| ProfileTimer::start());
@@ -1146,16 +1354,21 @@ pub(crate) fn lower_package_to_mcore_with_provider(
         .filter(|(id, _)| !matches!(id.package, PackageOrigin::Std | PackageOrigin::Host))
         .map(|(id, (_, _, module))| (id, module))
         .collect();
-    let lowered =
-        lower_parsed_modules_with_res(&res, &parsed_modules, &checked.resolved_class_sites)
-            .map_err(|bag| (bag, res.sources.clone()))?;
+    let lowered = lower_parsed_modules_with_res_and_haskell(
+        &res,
+        &parsed_modules,
+        &checked.resolved_class_sites,
+        Some(&checked.compiled_haskell),
+    )
+    .map_err(|bag| (bag, res.sources.clone()))?;
     Ok((lowered, res.sources))
 }
 
-pub(crate) fn lower_parsed_modules_with_res(
+pub(crate) fn lower_parsed_modules_with_res_and_haskell(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
     resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
     let order = res.topological_order.as_deref().unwrap_or(&[]);
     let mut pub_fn_names: BTreeMap<ModuleId, BTreeSet<String>> = BTreeMap::new();
@@ -1180,7 +1393,7 @@ pub(crate) fn lower_parsed_modules_with_res(
         };
         let is_entry = *mod_id == res.entry_module;
         let (imported_symbols, qualified_aliases) =
-            collect_module_import_bindings(mod_id, res, &pub_fn_names);
+            collect_module_import_bindings(mod_id, res, &pub_fn_names, compiled_haskell);
         inputs.push(PackageModuleInput {
             module_id: mod_id.to_string(),
             is_entry,
@@ -1190,17 +1403,30 @@ pub(crate) fn lower_parsed_modules_with_res(
         });
     }
 
-    lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone()))
+    match compiled_haskell {
+        Some(bundle) => lower_modules_to_mcore_with_haskell(
+            &inputs,
+            Some(resolved_class_sites.clone()),
+            Some(bundle),
+        ),
+        None => lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone())),
+    }
 }
 
-pub(crate) fn emit_mcore_ir_from_project_modules(
+pub(crate) fn emit_mcore_ir_from_project_modules_with_haskell(
     res: &ProjectResolution,
     parsed_modules: &BTreeMap<ModuleId, Module>,
     resolved_class_sites: &BTreeMap<String, ResolvedClassSites>,
     host_modules: &[HostModuleSpec],
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
     optimize: bool,
 ) -> Result<Vec<u8>, DiagnosticBag> {
-    let lowered = lower_parsed_modules_with_res(res, parsed_modules, resolved_class_sites)?;
+    let lowered = lower_parsed_modules_with_res_and_haskell(
+        res,
+        parsed_modules,
+        resolved_class_sites,
+        compiled_haskell,
+    )?;
     let cfg = BuildConfig {
         optimize,
         ..BuildConfig::default()
@@ -1282,10 +1508,11 @@ fn build_package_mcore_ir_profiled(
     let modules_count = parsed_modules.len();
 
     let lower_timer = ProfileTimer::start();
-    let mut lowered = lower_parsed_modules_with_res(
+    let mut lowered = lower_parsed_modules_with_res_and_haskell(
         &checked.resolution,
         &parsed_modules,
         &checked.resolved_class_sites,
+        Some(&checked.compiled_haskell),
     )
     .map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
@@ -1300,10 +1527,11 @@ fn build_package_mcore_ir_profiled(
     prof.frontend_timings_us.mcore_lower_and_opt_us = lower_timer.elapsed_us();
 
     let encode_timer = ProfileTimer::start();
-    let frontend = mcore_ir::lower_core_to_mcore_ir_with_options(
+    let frontend = mcore_ir::lower_core_to_mcore_ir_with_haskell(
         &lowered.program,
         &lowered.func_constraints,
         &[],
+        Some(&lowered.compiled_haskell),
     )
     .map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
@@ -1336,6 +1564,7 @@ fn collect_module_import_bindings(
     mod_id: &ModuleId,
     res: &ProjectResolution,
     pub_fn_names: &BTreeMap<ModuleId, BTreeSet<String>>,
+    compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut imported_symbols = BTreeMap::new();
     let mut qualified_aliases = BTreeMap::new();
@@ -1355,6 +1584,36 @@ fn collect_module_import_bindings(
             continue;
         };
         if matches!(dep_id.package, PackageOrigin::Std | PackageOrigin::Host) {
+            continue;
+        }
+        if let PackageOrigin::Dependency(dep_name) = &dep_id.package
+            && let Some(hs_dep) = compiled_haskell.and_then(|b| b.deps.get(dep_name))
+        {
+            if imp.relative_path.is_none() {
+                qualified_aliases.insert(dep_name.clone(), dep_name.clone());
+                qualified_aliases.insert(hs_dep.module_name.clone(), dep_name.clone());
+                if let Some(first) = dep_name.chars().next() {
+                    let mut rest = dep_name.chars();
+                    let _ = rest.next();
+                    let cap = format!("{}{}", first.to_ascii_uppercase(), rest.as_str());
+                    qualified_aliases.insert(cap, dep_name.clone());
+                }
+            }
+            match &imp.items {
+                ImportItems::Empty => {}
+                ImportItems::Named(names) => {
+                    for (sym, _) in names {
+                        if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
+                            imported_symbols.insert(sym.clone(), exp.wrapper_symbol.clone());
+                        }
+                    }
+                }
+                ImportItems::Module | ImportItems::All => {
+                    for exp in &hs_dep.exports {
+                        imported_symbols.insert(exp.name.clone(), exp.wrapper_symbol.clone());
+                    }
+                }
+            }
             continue;
         }
         let dep_is_entry = dep_id == res.entry_module;
@@ -1436,24 +1695,8 @@ fn resolve_import_target_id(
     Some(id)
 }
 
-fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), String> {
-    if let Some(path) = explicit {
-        if !path.exists() {
-            return Err(format!("input file `{}` does not exist", path.display()));
-        }
-        let search_dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let project_root = find_manifest_root(search_dir).ok().filter(|root| {
-            let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            abs_path.starts_with(&abs_root)
-        });
-        return Ok((path.to_path_buf(), project_root));
-    }
-    let cwd = std::env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
-    let root = find_manifest_root(&cwd).map_err(|bag| {
+fn resolve_project_dir_input(start_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let root = find_manifest_root(start_dir).map_err(|bag| {
         bag.resolve().first().map_or_else(
             || "missing emet.toml".to_owned(),
             |d| d.message().to_owned(),
@@ -1478,6 +1721,31 @@ fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathB
             candidate.display()
         ))
     }
+}
+
+fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(path) = explicit {
+        if !path.exists() {
+            return Err(format!("input file `{}` does not exist", path.display()));
+        }
+        if path.is_dir() {
+            return resolve_project_dir_input(path);
+        }
+        let search_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let project_root = find_manifest_root(search_dir).ok().filter(|root| {
+            let abs_root = crate::vfs::canonicalize_normalized(root)
+                .unwrap_or_else(|_| crate::vfs::normalize_fs_path(root));
+            let abs_path = crate::vfs::canonicalize_normalized(path)
+                .unwrap_or_else(|_| crate::vfs::normalize_fs_path(path));
+            abs_path.starts_with(&abs_root)
+        });
+        return Ok((path.to_path_buf(), project_root));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read working directory: {e}"))?;
+    resolve_project_dir_input(&cwd)
 }
 
 fn invoke_mimoid_mcore_ir(
@@ -1512,7 +1780,7 @@ fn invoke_mimoid_mcore_ir(
         .arg(cfg.target.as_str());
     if !cfg.emit.to_mimoid().is_library() && cfg.emit != EmitKind::Obj {
         if let Some(ext) = output.extension().and_then(|e| e.to_str())
-            && ext == "o"
+            && matches!(ext, "o" | "obj")
         {
             cmd.arg("--emit").arg("obj");
         }

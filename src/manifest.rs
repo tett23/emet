@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::vfs::{OsSourceProvider, SourceProvider};
+use crate::vfs::{
+    OsSourceProvider, SourceProvider, display_path_slashes, has_windows_drive_prefix,
+};
 
 const CODE_MISSING_MANIFEST: DiagnosticCode = DiagnosticCode::from_static("E03003");
 const CODE_TOML_SYNTAX: DiagnosticCode = DiagnosticCode::from_static("E03004");
@@ -98,11 +100,20 @@ impl Default for TargetsConfig {
     }
 }
 
+/// Language of a declared dependency package inside `[dependencies]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DependencyLang {
+    #[default]
+    Emet,
+    Haskell,
+}
+
 /// Dependency declaration inside `[dependencies]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencySpec {
     pub version: Option<String>,
     pub path: Option<String>,
+    pub lang: Option<DependencyLang>,
 }
 
 /// `[test]` section of `emet.toml`.
@@ -144,7 +155,7 @@ impl EmetManifest {
         root_dir: &Path,
         provider: &dyn SourceProvider,
     ) -> Result<Self, DiagnosticBag> {
-        let manifest_path = root_dir.join(MANIFEST_FILENAME);
+        let manifest_path = provider.join(root_dir, Path::new(MANIFEST_FILENAME));
         let source = match provider.read_file(&manifest_path) {
             Ok(text) => text,
             Err(err) => {
@@ -262,7 +273,7 @@ pub fn find_manifest_root_with_provider(
         .canonicalize(base)
         .unwrap_or_else(|_| base.to_path_buf());
     for candidate in search_start.ancestors() {
-        if provider.is_file(&candidate.join(MANIFEST_FILENAME)) {
+        if provider.is_file(&provider.join(candidate, Path::new(MANIFEST_FILENAME))) {
             let canonical = provider
                 .canonicalize(candidate)
                 .unwrap_or_else(|_| candidate.to_path_buf());
@@ -274,7 +285,7 @@ pub fn find_manifest_root_with_provider(
     bag.push(
         Diagnostic::error(
             CODE_MISSING_MANIFEST,
-            Span::new(start_dir.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+            Span::new(display_path_slashes(start_dir), 1, 1, ByteRange::new(0, 0)),
             format!(
                 "could not find `{MANIFEST_FILENAME}` in `{}` or any parent directory",
                 start_dir.display()
@@ -1459,6 +1470,7 @@ fn validate_dependencies_section(
                         DependencySpec {
                             version: Some(ver.clone()),
                             path: None,
+                            lang: None,
                         },
                     );
                 } else {
@@ -1472,6 +1484,7 @@ fn validate_dependencies_section(
             TomlValue::Table(spec_tbl) => {
                 let mut version = None;
                 let mut path = None;
+                let mut lang = None;
                 for (k, v) in spec_tbl {
                     match k.as_str() {
                         "version" => match &v.value {
@@ -1491,17 +1504,47 @@ fn validate_dependencies_section(
                             )),
                         },
                         "path" => match &v.value {
-                            TomlValue::String(s) if !s.trim().is_empty() => path = Some(s.clone()),
-                            TomlValue::String(_) => bag.push(Diagnostic::error(
+                            TomlValue::String(s) if is_valid_dependency_path(s) => {
+                                path = Some(s.clone())
+                            }
+                            TomlValue::String(s) if s.trim().is_empty() => bag.push(Diagnostic::error(
                                 CODE_MANIFEST_SCHEMA,
                                 v.span.clone(),
                                 format!("`dependencies.{name}.path` must not be empty"),
+                            )),
+                            TomlValue::String(s) => bag.push(Diagnostic::error(
+                                CODE_MANIFEST_SCHEMA,
+                                v.span.clone(),
+                                format!(
+                                    "invalid `dependencies.{name}.path` `{s}` (must be a forward-slash `/` relative path)"
+                                ),
                             )),
                             other => bag.push(Diagnostic::error(
                                 CODE_MANIFEST_SCHEMA,
                                 v.span.clone(),
                                 format!(
                                     "`dependencies.{name}.path` must be a string, found {}",
+                                    other.type_name()
+                                ),
+                            )),
+                        },
+                        "lang" => match &v.value {
+                            TomlValue::String(s) => match s.as_str() {
+                                "emet" => lang = Some(DependencyLang::Emet),
+                                "haskell" => lang = Some(DependencyLang::Haskell),
+                                _ => bag.push(Diagnostic::error(
+                                    CODE_MANIFEST_SCHEMA,
+                                    v.span.clone(),
+                                    format!(
+                                        "invalid `dependencies.{name}.lang` `{s}` (expected `\"emet\"` or `\"haskell\"`)"
+                                    ),
+                                )),
+                            },
+                            other => bag.push(Diagnostic::error(
+                                CODE_MANIFEST_SCHEMA,
+                                v.span.clone(),
+                                format!(
+                                    "`dependencies.{name}.lang` must be a string, found {}",
                                     other.type_name()
                                 ),
                             )),
@@ -1513,14 +1556,27 @@ fn validate_dependencies_section(
                         )),
                     }
                 }
-                if version.is_none() && path.is_none() {
+                if lang == Some(DependencyLang::Haskell) && path.is_none() {
+                    bag.push(Diagnostic::error(
+                        CODE_MANIFEST_SCHEMA,
+                        val.span.clone(),
+                        format!("Haskell dependency `{name}` must specify `path`"),
+                    ));
+                } else if version.is_none() && path.is_none() {
                     bag.push(Diagnostic::error(
                         CODE_MANIFEST_SCHEMA,
                         val.span.clone(),
                         format!("dependency `{name}` must specify `version` or `path`"),
                     ));
                 } else {
-                    deps.insert(name.clone(), DependencySpec { version, path });
+                    deps.insert(
+                        name.clone(),
+                        DependencySpec {
+                            version,
+                            path,
+                            lang,
+                        },
+                    );
                 }
             }
             other => bag.push(Diagnostic::error(
@@ -1662,8 +1718,25 @@ fn is_valid_edition(ed: &str) -> bool {
         && ed.parse::<u32>().is_ok_and(|year| year >= 2024)
 }
 
+fn is_valid_dependency_path(path_str: &str) -> bool {
+    if path_str.trim().is_empty()
+        || path_str.contains('\\')
+        || path_str.contains('\0')
+        || path_str.starts_with('/')
+        || has_windows_drive_prefix(path_str)
+    {
+        return false;
+    }
+    !Path::new(path_str).is_absolute()
+}
+
 fn is_valid_relative_path(path_str: &str) -> bool {
-    if path_str.is_empty() || path_str.contains('\\') {
+    if path_str.is_empty()
+        || path_str.contains('\\')
+        || path_str.contains('\0')
+        || path_str.starts_with('/')
+        || has_windows_drive_prefix(path_str)
+    {
         return false;
     }
     let path = Path::new(path_str);

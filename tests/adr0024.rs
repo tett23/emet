@@ -813,9 +813,9 @@ fn adr0025_i1_adr0024_a3_cargo_lib_crate_types_include_header_and_zero_deps() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(
-            key, "mimoid",
-            "only zero-dep `mimoid` is permitted in `[dependencies]`: {deps_section}"
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "only zero-dep `mimoid` / `mimoid-hs` are permitted in `[dependencies]`: {deps_section}"
         );
     }
 

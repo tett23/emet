@@ -642,10 +642,10 @@ thunkCaller n = t + t + work n
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.split('=').next().unwrap_or("").trim())
         .collect();
-    assert_eq!(dep_keys, vec!["mimoid"]);
+    assert_eq!(dep_keys, vec!["mimoid", "mimoid-hs"]);
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
-    assert_eq!(cargo_lock.matches("[[package]]").count(), 5);
+    assert_eq!(cargo_lock.matches("[[package]]").count(), 7);
 
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     assert!(ci_yml.contains("x86_64-unknown-linux-musl"));

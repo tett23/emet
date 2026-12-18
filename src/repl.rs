@@ -1077,6 +1077,8 @@ impl ReplModuleLoader {
         if rel_str.is_empty()
             || rel_str.contains('\0')
             || rel_str.contains('\\')
+            || rel_str.starts_with('/')
+            || crate::vfs::has_windows_drive_prefix(rel_str)
             || Path::new(rel_str).is_absolute()
         {
             bag.push(Diagnostic::error(
@@ -1087,7 +1089,7 @@ impl ReplModuleLoader {
             return None;
         }
 
-        let Ok(canon_root) = fs::canonicalize(&self.root_dir) else {
+        let Ok(canon_root) = crate::vfs::canonicalize_normalized(&self.root_dir) else {
             bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E03006"),
                 diag_span,
@@ -1099,8 +1101,8 @@ impl ReplModuleLoader {
         let caller_rel_dir = if caller_file == "<repl>" {
             PathBuf::new()
         } else {
-            let caller_path =
-                fs::canonicalize(caller_file).unwrap_or_else(|_| PathBuf::from(caller_file));
+            let caller_path = crate::vfs::canonicalize_normalized(Path::new(caller_file))
+                .unwrap_or_else(|_| crate::vfs::normalize_fs_path(Path::new(caller_file)));
             caller_path
                 .strip_prefix(&canon_root)
                 .ok()

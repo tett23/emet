@@ -232,7 +232,7 @@ struct PeghsVtable {
     peghs_version: PegHsVersionFn,
 }
 
-#[cfg(all(unix, not(target_env = "musl")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl")))]
 struct DlHandle(*mut std::ffi::c_void);
 
 #[cfg(all(unix, not(target_env = "musl")))]
@@ -247,7 +247,19 @@ impl Drop for DlHandle {
     }
 }
 
-#[cfg(not(all(unix, not(target_env = "musl"))))]
+#[cfg(windows)]
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                win_dl::FreeLibrary(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(all(any(unix, windows), not(target_env = "musl"))))]
 struct DlHandle;
 
 struct LibPegHsInner {
@@ -390,6 +402,27 @@ mod dlfcn {
     }
 }
 
+#[cfg(windows)]
+mod win_dl {
+    use std::ffi::{c_char, c_int, c_void};
+
+    pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+    pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn LoadLibraryW(lib_file_name: *const u16) -> *mut c_void;
+        pub fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+        pub fn FreeLibrary(module: *mut c_void) -> c_int;
+        pub fn GetModuleHandleExW(
+            flags: u32,
+            module_name: *const u16,
+            out_module: *mut *mut c_void,
+        ) -> c_int;
+        pub fn GetLastError() -> u32;
+    }
+}
+
 #[cfg(all(
     feature = "peghs",
     not(target_env = "musl"),
@@ -433,38 +466,57 @@ mod linked_peghs {
     }
 }
 
-#[cfg(all(unix, not(target_env = "musl")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl")))]
 fn lookup_raw_sym(
     handle: *mut std::ffi::c_void,
     symbol: &std::ffi::CStr,
     lib_path: &Path,
 ) -> Result<*mut std::ffi::c_void, DiagnosticBag> {
-    unsafe {
-        dlfcn::dlerror();
+    #[cfg(unix)]
+    {
+        unsafe {
+            dlfcn::dlerror();
+        }
+        let ptr = unsafe { dlfcn::dlsym(handle, symbol.as_ptr()) };
+        let err = unsafe { dlfcn::dlerror() };
+        if ptr.is_null() || !err.is_null() {
+            let detail = if err.is_null() {
+                "symbol resolved to null".to_owned()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "failed to resolve `{}` in `{}`: {detail}",
+                    symbol.to_string_lossy(),
+                    lib_path.display()
+                ),
+            ));
+        }
+        Ok(ptr)
     }
-    let ptr = unsafe { dlfcn::dlsym(handle, symbol.as_ptr()) };
-    let err = unsafe { dlfcn::dlerror() };
-    if ptr.is_null() || !err.is_null() {
-        let detail = if err.is_null() {
-            "symbol resolved to null".to_owned()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(err) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        return Err(cbor_diag_bag(
-            0,
-            format!(
-                "failed to resolve `{}` in `{}`: {detail}",
-                symbol.to_string_lossy(),
-                lib_path.display()
-            ),
-        ));
+    #[cfg(windows)]
+    {
+        let ptr = unsafe { win_dl::GetProcAddress(handle, symbol.as_ptr()) };
+        if ptr.is_null() {
+            let code = unsafe { win_dl::GetLastError() };
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "failed to resolve `{}` in `{}` (Win32 error {code})",
+                    symbol.to_string_lossy(),
+                    lib_path.display()
+                ),
+            ));
+        }
+        Ok(ptr)
     }
-    Ok(ptr)
 }
 
-#[cfg(all(unix, not(target_env = "musl")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl")))]
 fn read_version(vtable: PeghsVtable) -> String {
     let ptr = unsafe { (vtable.peghs_version)() };
     if ptr.is_null() {
@@ -476,7 +528,7 @@ fn read_version(vtable: PeghsVtable) -> String {
     }
 }
 
-#[cfg(all(unix, not(target_env = "musl")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl")))]
 fn dlopen_and_bind(path: &Path) -> Result<LibPegHs, DiagnosticBag> {
     if path.as_os_str().is_empty() {
         return Err(cbor_diag_bag(
@@ -484,44 +536,86 @@ fn dlopen_and_bind(path: &Path) -> Result<LibPegHs, DiagnosticBag> {
             "`libpeghs` library path must not be empty",
         ));
     }
-    let Some(path_str) = path.to_str() else {
-        return Err(cbor_diag_bag(
-            0,
-            format!("non-UTF-8 `libpeghs` path `{}`", path.display()),
-        ));
-    };
-    let c_path = std::ffi::CString::new(path_str).map_err(|_| {
-        cbor_diag_bag(
-            0,
-            format!(
-                "`libpeghs` path contains interior NUL byte: `{}`",
-                path.display()
-            ),
-        )
-    })?;
+    #[cfg(unix)]
+    let dl = {
+        let Some(path_str) = path.to_str() else {
+            return Err(cbor_diag_bag(
+                0,
+                format!("non-UTF-8 `libpeghs` path `{}`", path.display()),
+            ));
+        };
+        let c_path = std::ffi::CString::new(path_str).map_err(|_| {
+            cbor_diag_bag(
+                0,
+                format!(
+                    "`libpeghs` path contains interior NUL byte: `{}`",
+                    path.display()
+                ),
+            )
+        })?;
 
-    unsafe {
-        dlfcn::dlerror();
-    }
-    // Keep the GHC threaded RTS mapped across `dlclose` (`RTLD_NODELETE`) because
-    // `libpeghs` starts the RTS once per process and never calls `hs_exit`.
-    let handle = unsafe {
-        dlfcn::dlopen(
-            c_path.as_ptr(),
-            dlfcn::RTLD_LAZY | dlfcn::RTLD_LOCAL | dlfcn::RTLD_NODELETE,
-        )
+        unsafe {
+            dlfcn::dlerror();
+        }
+        // Keep the GHC threaded RTS mapped across `dlclose` (`RTLD_NODELETE`) because
+        // `libpeghs` starts the RTS once per process and never calls `hs_exit`.
+        let handle = unsafe {
+            dlfcn::dlopen(
+                c_path.as_ptr(),
+                dlfcn::RTLD_LAZY | dlfcn::RTLD_LOCAL | dlfcn::RTLD_NODELETE,
+            )
+        };
+        if handle.is_null() {
+            let detail = dlfcn::last_dlerror();
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "failed to load `libpeghs` at `{}`: {detail}",
+                    path.display()
+                ),
+            ));
+        }
+        DlHandle(handle)
     };
-    if handle.is_null() {
-        let detail = dlfcn::last_dlerror();
-        return Err(cbor_diag_bag(
-            0,
-            format!(
-                "failed to load `libpeghs` at `{}`: {detail}",
-                path.display()
-            ),
-        ));
-    }
-    let dl = DlHandle(handle);
+    #[cfg(windows)]
+    let dl = {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide_units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide_units.contains(&0) {
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "`libpeghs` path contains interior NUL byte: `{}`",
+                    path.display()
+                ),
+            ));
+        }
+        let mut wide = wide_units;
+        wide.push(0);
+        let handle = unsafe { win_dl::LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            let code = unsafe { win_dl::GetLastError() };
+            return Err(cbor_diag_bag(
+                0,
+                format!(
+                    "failed to load `libpeghs` at `{}` (Win32 error {code})",
+                    path.display()
+                ),
+            ));
+        }
+        // Pin `libpeghs.dll` so the GHC threaded RTS remains mapped for the process lifetime.
+        let mut pinned: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            win_dl::GetModuleHandleExW(
+                win_dl::GET_MODULE_HANDLE_EX_FLAG_PIN
+                    | win_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                handle.cast::<u16>(),
+                &mut pinned,
+            );
+        }
+        DlHandle(handle)
+    };
 
     let vtable = PeghsVtable {
         peghs_grammar_load: unsafe {
@@ -571,28 +665,32 @@ fn dlopen_and_bind(path: &Path) -> Result<LibPegHs, DiagnosticBag> {
     })
 }
 
-#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl"), not(feature = "peghs")))]
 fn platform_libpeghs_filename() -> &'static str {
     if cfg!(target_os = "macos") {
         "libpeghs.dylib"
+    } else if cfg!(windows) {
+        "libpeghs.dll"
     } else {
         "libpeghs.so"
     }
 }
 
-#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl"), not(feature = "peghs")))]
 fn find_in_peghs_dir(dir: &Path) -> Option<PathBuf> {
     let filename = platform_libpeghs_filename();
-    [
+    let mut candidates = vec![
         dir.join(filename),
         dir.join("shared").join(filename),
         dir.join("lib").join("shared").join(filename),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    ];
+    if cfg!(windows) {
+        candidates.push(dir.join("bin").join(filename));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-#[cfg(all(unix, not(target_env = "musl"), not(feature = "peghs")))]
+#[cfg(all(any(unix, windows), not(target_env = "musl"), not(feature = "peghs")))]
 fn open_from_env_and_defaults() -> Result<LibPegHs, DiagnosticBag> {
     if let Some(env_file) = std::env::var_os("LIBPEGHS")
         && !env_file.is_empty()
@@ -626,12 +724,14 @@ fn open_from_env_and_defaults() -> Result<LibPegHs, DiagnosticBag> {
         candidates.push(exe_dir.join("shared").join(filename));
     }
     if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
     {
         candidates.push(PathBuf::from(home).join(".local/lib").join(filename));
     }
     #[cfg(target_os = "macos")]
     candidates.push(PathBuf::from("/opt/homebrew/lib").join(filename));
+    #[cfg(unix)]
     candidates.push(PathBuf::from("/usr/local/lib").join(filename));
 
     for path in candidates {
@@ -802,7 +902,7 @@ impl LibPegHs {
     /// Opens `libpeghs` according to explicit path, linked feature, environment variables,
     /// and standard platform library search paths.
     pub fn open(explicit: Option<&Path>) -> Result<Self, DiagnosticBag> {
-        #[cfg(not(all(unix, not(target_env = "musl"))))]
+        #[cfg(not(all(any(unix, windows), not(target_env = "musl"))))]
         {
             let _ = explicit;
             Err(cbor_diag_bag(
@@ -811,7 +911,7 @@ impl LibPegHs {
             ))
         }
 
-        #[cfg(all(unix, not(target_env = "musl")))]
+        #[cfg(all(any(unix, windows), not(target_env = "musl")))]
         {
             if let Some(path) = explicit {
                 return dlopen_and_bind(path);
@@ -834,7 +934,11 @@ impl LibPegHs {
                 })
             }
 
-            #[cfg(not(feature = "peghs"))]
+            #[cfg(not(all(
+                feature = "peghs",
+                not(target_arch = "wasm32"),
+                any(target_os = "macos", target_os = "linux")
+            )))]
             {
                 open_from_env_and_defaults()
             }
@@ -1251,6 +1355,13 @@ fn validate_candidate_bin(candidate: &Path, source: &str) -> Result<PathBuf, Dia
         if candidate.is_file() {
             return Ok(candidate.to_path_buf());
         }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let exe = candidate.with_extension("exe");
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
         return Err(cbor_diag_bag(
             0,
             format!(
@@ -1261,6 +1372,13 @@ fn validate_candidate_bin(candidate: &Path, source: &str) -> Result<PathBuf, Dia
     }
     if candidate.is_file() {
         return Ok(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    if candidate.extension().is_none() {
+        let exe = candidate.with_extension("exe");
+        if exe.is_file() {
+            return Ok(exe);
+        }
     }
     if let Some(name) = candidate.to_str()
         && let Some(found) = find_in_path(name)
@@ -1621,6 +1739,95 @@ pub fn run_peg_hs_parse_cbor(
                 Err(err)
             } else {
                 run_external_peg_hs_cli(grammar_path, input_path, config)
+            }
+        }
+    }
+}
+
+/// Parses `input` with an arbitrary `.hpeg` `grammar_source` into raw `peg-hs` CBOR CST bytes,
+/// reusing `libpeghs` (`dlopen`) when available and falling back to the `peg-hs` CLI.
+pub fn parse_grammar_cbor_bytes(grammar_source: &str, input: &str) -> Result<Vec<u8>, String> {
+    use std::sync::Mutex;
+
+    static GRAMMAR_CACHE: std::sync::OnceLock<Mutex<BTreeMap<u64, Arc<LoadedPegGrammar>>>> =
+        std::sync::OnceLock::new();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let diag_to_string = |bag: DiagnosticBag| -> String {
+        bag.resolve()
+            .iter()
+            .map(Diagnostic::message)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let hash = crate::cst::source_hash(grammar_source);
+    let cache = GRAMMAR_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cached = cache.lock().ok().and_then(|map| map.get(&hash).cloned());
+    if let Some(grammar) = cached {
+        return grammar
+            .parse_cbor_payload(input.as_bytes())
+            .map_err(diag_to_string);
+    }
+
+    match LibPegHs::open(None) {
+        Ok(lib) => {
+            let loaded = Arc::new(
+                lib.load_grammar(grammar_source, None, &BTreeMap::new())
+                    .map_err(diag_to_string)?,
+            );
+            if let Ok(mut map) = cache.lock() {
+                map.entry(hash).or_insert_with(|| Arc::clone(&loaded));
+            }
+            loaded
+                .parse_cbor_payload(input.as_bytes())
+                .map_err(diag_to_string)
+        }
+        Err(err) => {
+            if env_libpeghs_explicitly_set() {
+                return Err(diag_to_string(err));
+            }
+            let bin = resolve_peg_hs_bin(None).map_err(diag_to_string)?;
+            let dir = std::env::temp_dir().join("emet-grammar");
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+            let grammar_path = dir.join(format!("Grammar-{hash:016x}.hpeg"));
+            if fs::read_to_string(&grammar_path).ok().as_deref() != Some(grammar_source) {
+                let tmp = dir.join(format!(
+                    ".Grammar-{}-{}.tmp",
+                    std::process::id(),
+                    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                fs::write(&tmp, grammar_source)
+                    .and_then(|()| fs::rename(&tmp, &grammar_path))
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("cannot write `{}`: {e}", grammar_path.display())
+                    })?;
+            }
+            let input_path = std::env::temp_dir().join(format!(
+                "emet-hs-parse-{}-{}.hs",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::write(&input_path, input)
+                .map_err(|e| format!("cannot write `{}`: {e}", input_path.display()))?;
+            let out = Command::new(&bin)
+                .args(["parse", "--format", "cbor", "--interpret"])
+                .arg(&grammar_path)
+                .arg(&input_path)
+                .stdin(Stdio::null())
+                .output();
+            let _ = fs::remove_file(&input_path);
+            let out = out.map_err(|e| format!("failed to execute `{}`: {e}", bin.display()))?;
+            if out.status.success() || (out.status.code() == Some(1) && !out.stdout.is_empty()) {
+                Ok(out.stdout)
+            } else {
+                let stderr_text = String::from_utf8_lossy(&out.stderr);
+                Err(format!(
+                    "`peg-hs parse --format cbor --interpret` failed: {}",
+                    stderr_text.trim()
+                ))
             }
         }
     }

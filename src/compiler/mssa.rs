@@ -1068,6 +1068,7 @@ enum VmIntrinsic {
     ShowValue,
     Optional,
     AlternativeFold { list: bool },
+    ReadInt,
     StringLength,
     SplitApply { kleisli: bool, fanout: bool },
     SplitReader,
@@ -1086,6 +1087,7 @@ impl VmIntrinsic {
             | Self::ShowValue
             | Self::Optional
             | Self::AlternativeFold { .. }
+            | Self::ReadInt
             | Self::StringLength => 1,
             Self::MfixReader
             | Self::PureFeedback
@@ -1195,6 +1197,7 @@ impl VmIntrinsic {
             "__typeclass_alternative_fold_maybe" => Self::AlternativeFold { list: false },
             "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
             "Alternative.optional" => Self::Optional,
+            "Read.readInt" | "Int.__read" => Self::ReadInt,
             "String.length" => Self::StringLength,
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 Self::CategoryKleisliId(monad)
@@ -1202,6 +1205,10 @@ impl VmIntrinsic {
             _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
         })
     }
+}
+
+pub(crate) fn is_vm_intrinsic(name: &str) -> bool {
+    VmIntrinsic::from_symbol(name).is_some()
 }
 
 enum VmCallTarget<'a> {
@@ -1536,6 +1543,9 @@ impl<'a> Vm<'a> {
                 let value = vm_to_value(value.clone());
                 Ok(VmVal::String(crate::eval::show_value(&value)))
             }
+            (VmIntrinsic::ReadInt, [VmVal::String(value)]) => Ok(bytes::maybe(
+                BigInt::from_decimal(value.trim()).ok().map(VmVal::Int),
+            )),
             (VmIntrinsic::StringLength, [VmVal::String(value)]) => {
                 Ok(VmVal::Int(BigInt::from_i64(value.chars().count() as i64)))
             }

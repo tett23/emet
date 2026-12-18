@@ -68,7 +68,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "755c17731763d79c7d50194cfd0f4f3ecce73952";
+    let expected_rev = "45927339e2e2198ea44bd4cac23609f2fff18eec";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -82,13 +82,18 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid", "unexpected dependency `{trimmed}`");
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "unexpected dependency `{trimmed}`"
+        );
         assert!(trimmed.contains("default-features = false"));
         assert!(
             trimmed.contains(expected_rev),
-            "Cargo.toml mimoid rev must be {expected_rev}: {trimmed}"
+            "Cargo.toml {key} rev must be {expected_rev}: {trimmed}"
         );
-        seen_mimoid = true;
+        if key == "mimoid" {
+            seen_mimoid = true;
+        }
     }
     assert!(seen_mimoid, "Cargo.toml must depend on mimoid");
 
@@ -100,7 +105,13 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
             assert!(
                 matches!(
                     name,
-                    "emet" | "mimoid" | "mimoid-ir" | "mimoid-native" | "mimoid-wasm"
+                    "emet"
+                        | "mimoid"
+                        | "mimoid-hs"
+                        | "mimoid-ir"
+                        | "mimoid-lang-common"
+                        | "mimoid-native"
+                        | "mimoid-wasm"
                 ),
                 "Cargo.lock must contain only emet and mimoid workspace crates, found `{name}`"
             );

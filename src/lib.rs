@@ -12,6 +12,7 @@ pub mod eval;
 pub mod explain;
 pub mod ffi;
 pub mod fmt;
+pub mod haskell_import;
 #[cfg(test)]
 mod inductive;
 mod inlay;
@@ -61,6 +62,7 @@ Options:
 
 Subcommands:
   build            Compile Emet sources via mCore/mSSA/Wasm or emetc
+  check            Check whether Emet sources compile without emitting artifacts
   test             Run tests, doctests, golden tests, or inspect test timings
   repl             Start an interactive evaluation session
   lint             Run static lint checks
@@ -136,6 +138,7 @@ fn dispatch_subcommand(
 ) -> i32 {
     match subcommand {
         "build" => crate::compiler::run_build_cli(rest, stdout, stderr),
+        "check" => crate::compiler::run_check_cli(rest, stdout, stderr),
         "test" => crate::testing::run_test_cli(rest, stdout, stderr),
         "repl" => crate::repl::run_repl_cli(rest, stdout, stderr),
         "lint" => crate::lint::run_lint_cli(rest, stdout, stderr),
@@ -205,6 +208,11 @@ fn run_help_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
         [target] => match target.as_str() {
             "build" => {
                 let _ = stdout.write_all(crate::compiler::BUILD_HELP.as_bytes());
+                let _ = stdout.flush();
+                0
+            }
+            "check" => {
+                let _ = stdout.write_all(crate::compiler::CHECK_HELP.as_bytes());
                 let _ = stdout.flush();
                 0
             }

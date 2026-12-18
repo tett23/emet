@@ -808,12 +808,12 @@ fn adr0040_a1_a2_wasi_staticlib_musl_and_single_dependency_contract() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.split('=').next().unwrap_or("").trim())
         .collect();
-    assert_eq!(dep_keys, vec!["mimoid"]);
+    assert_eq!(dep_keys, vec!["mimoid", "mimoid-hs"]);
 
     let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
     let pkg_count = cargo_lock.matches("[[package]]").count();
     assert_eq!(
-        pkg_count, 5,
+        pkg_count, 7,
         "Cargo.lock must only contain emet and mimoid workspace crates"
     );
 

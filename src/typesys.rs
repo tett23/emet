@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
+use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep};
 use crate::module::{
-    ImportItems, ModuleId, ProjectResolution, resolve_project_with_options_and_parallel,
+    ImportItems, ModuleId, PackageOrigin, ProjectResolution,
+    resolve_project_with_options_and_parallel,
 };
 use crate::numeric::{BigInt, BigRat, NumericTier, join_numeric_tier};
 use crate::pattern::{
@@ -1580,7 +1582,7 @@ pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
         ("Alternative" | "MonadPlus", "List") => "List",
         ("Applicative" | "Functor" | "Show", "Identity") => "Identity",
         ("Show", "Nat") => "Nat",
-        ("Show", "Int") => "Int",
+        ("Read" | "Show", "Int") => "Int",
         ("Show", "Rat") => "Rat",
         ("Arrow" | "ArrowApply", "__Fun") => "__Fun",
         ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => "Kleisli",
@@ -2909,6 +2911,88 @@ impl TypeEnv {
                 .entry(last_seg.to_owned())
                 .or_default()
                 .extend(mod_sigs);
+        }
+    }
+
+    fn load_haskell_dep(
+        &mut self,
+        dep: &CompiledHaskellDep,
+        items: &ImportItems,
+        register_qualified: bool,
+    ) {
+        if matches!(items, ImportItems::Empty) {
+            return;
+        }
+        let is_named_selected = |name: &str| -> bool {
+            match items {
+                ImportItems::All => true,
+                ImportItems::Named(list) => list.iter().any(|(n, _)| n == name),
+                ImportItems::Module | ImportItems::Empty => false,
+            }
+        };
+
+        let mut pub_kinds = BTreeMap::new();
+        for data in &dep.data_types {
+            pub_kinds.insert(data.name.clone(), data.kind_scheme.kind().clone());
+            let data_selected = matches!(items, ImportItems::All | ImportItems::Module)
+                || is_named_selected(&data.name)
+                || data.constructors.iter().any(|c| is_named_selected(&c.name));
+            if data_selected && !self.has_type(&data.name) {
+                self.types.insert(
+                    data.name.clone(),
+                    DataInfo {
+                        kind: data.kind_scheme.clone(),
+                        params: data.params.clone(),
+                        nonneg_indices: BTreeSet::new(),
+                    },
+                );
+            }
+            for ctor in &data.constructors {
+                let ctor_selected = matches!(items, ImportItems::All)
+                    || is_named_selected(&data.name)
+                    || is_named_selected(&ctor.name);
+                if ctor_selected && !self.ctors.contains_key(&ctor.name) {
+                    self.ctors.insert(
+                        ctor.name.clone(),
+                        CtorDef {
+                            type_name: data.name.clone(),
+                            type_module: Some(dep.dep_name.clone()),
+                            quantified_vars: ctor.quantified_vars.clone(),
+                            field_names: (!ctor.fields.is_empty()).then(|| ctor.fields.clone()),
+                            field_types: ctor.emet_field_tys.clone(),
+                            ret_type: ctor.emet_ret_ty.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut mod_sigs = BTreeMap::new();
+        for exp in &dep.exports {
+            mod_sigs.insert(exp.name.clone(), exp.emet_scheme.clone());
+            if is_named_selected(&exp.name) {
+                self.top_sigs
+                    .insert(exp.name.clone(), exp.emet_scheme.clone());
+            }
+        }
+
+        if register_qualified {
+            let mut aliases = vec![dep.dep_name.clone(), dep.module_name.clone()];
+            if let Some(first) = dep.dep_name.chars().next() {
+                let mut rest = dep.dep_name.chars();
+                let _ = rest.next();
+                aliases.push(format!("{}{}", first.to_ascii_uppercase(), rest.as_str()));
+            }
+            for alias in aliases {
+                self.qualified_sigs
+                    .entry(alias.clone())
+                    .or_default()
+                    .extend(mod_sigs.clone());
+                self.qualified_type_kinds
+                    .entry(alias)
+                    .or_default()
+                    .extend(pub_kinds.clone());
+            }
         }
     }
 }
@@ -12310,6 +12394,7 @@ pub(crate) struct ProjectCheckOutput {
     pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
     pub artifacts: BTreeMap<ModuleId, TypeCheckArtifacts>,
     pub(crate) resolved_class_sites: BTreeMap<String, ResolvedClassSites>,
+    pub compiled_haskell: CompiledHaskellBundle,
     pub bag: DiagnosticBag,
 }
 
@@ -12436,6 +12521,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
             parsed,
             artifacts: artifacts_map,
             resolved_class_sites,
+            compiled_haskell: CompiledHaskellBundle::default(),
             bag,
         };
     };
@@ -12445,11 +12531,15 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
     let to_parse: Vec<(ModuleId, String, &str)> = order
         .iter()
         .filter_map(|mod_id| {
-            let file_label = res
-                .module_files
-                .get(mod_id)
-                .cloned()
-                .unwrap_or_else(|| module_id_file_label(mod_id));
+            if matches!(
+                &mod_id.package,
+                PackageOrigin::Dependency(dep_name) if res.haskell_deps.contains_key(dep_name)
+            ) {
+                return None;
+            }
+            let file_label = res.module_files.get(mod_id).cloned().or_else(|| {
+                (mod_id.package == PackageOrigin::Current).then(|| module_id_file_label(mod_id))
+            })?;
             let src = res.sources.get(&file_label)?;
             Some((mod_id.clone(), file_label, src))
         })
@@ -12472,6 +12562,30 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         }
     }
 
+    let compiled_haskell = if res.haskell_deps.is_empty() {
+        CompiledHaskellBundle::default()
+    } else {
+        let ext_syms = crate::haskell_import::extract_emet_external_symbols(
+            &parsed,
+            &res.entry_module,
+            &res.manifest.package.name,
+        );
+        match crate::haskell_import::compile_haskell_deps(&res.haskell_deps, &ext_syms) {
+            Ok(bundle) => bundle,
+            Err(hs_bag) => {
+                bag.extend_bag(hs_bag);
+                return ProjectCheckOutput {
+                    resolution: res,
+                    parsed,
+                    artifacts: artifacts_map,
+                    resolved_class_sites,
+                    compiled_haskell: CompiledHaskellBundle::default(),
+                    bag,
+                };
+            }
+        }
+    };
+
     for mod_id in &order {
         let Some((file_label, src, module)) = parsed.get(mod_id) else {
             continue;
@@ -12487,60 +12601,68 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
                 if let Some(hspec) = host_by_name.get(key.as_str()) {
                     env.load_host_module(hspec, &imp.items);
                 }
-                if let Some(dep_id) = res.resolve_import_target(mod_id, imp, &host_names)
-                    && let (Some(dep_env), Some((_, _, dep_mod))) =
-                        (mod_envs.get(&dep_id), parsed.get(&dep_id))
-                {
-                    dep_env.export_public_into(&mut env, dep_mod);
-                    if imp.relative_path.is_none()
-                        && let Some(last_seg) = dep_id.segments.last()
+                if let Some(dep_id) = res.resolve_import_target(mod_id, imp, &host_names) {
+                    if let PackageOrigin::Dependency(dep_name) = &dep_id.package
+                        && let Some(hs_dep) = compiled_haskell.deps.get(dep_name)
                     {
-                        let mut pub_sigs = BTreeMap::new();
-                        for d in &dep_mod.decls {
-                            if let Decl::TypeSig { vis, name, .. } = &d.node
-                                && *vis != VisibilitySpec::Private
-                                && let Some(sc) = dep_env.top_sigs.get(name)
-                            {
-                                pub_sigs.insert(name.clone(), sc.clone());
-                            }
-                        }
-                        let mut pub_kinds = BTreeMap::new();
-                        for d in &dep_mod.decls {
-                            match &d.node {
-                                Decl::Data { vis, name, .. } if *vis != VisibilitySpec::Private => {
-                                    if let Some(info) = dep_env.get_type(name) {
-                                        pub_kinds.insert(name.clone(), info.kind.kind.clone());
-                                    }
-                                }
-                                Decl::TypeAlias { vis, name, .. }
-                                    if *vis != VisibilitySpec::Private =>
+                        env.load_haskell_dep(hs_dep, &imp.items, imp.relative_path.is_none());
+                    } else if let (Some(dep_env), Some((_, _, dep_mod))) =
+                        (mod_envs.get(&dep_id), parsed.get(&dep_id))
+                    {
+                        dep_env.export_public_into(&mut env, dep_mod);
+                        if imp.relative_path.is_none()
+                            && let Some(last_seg) = dep_id.segments.last()
+                        {
+                            let mut pub_sigs = BTreeMap::new();
+                            for d in &dep_mod.decls {
+                                if let Decl::TypeSig { vis, name, .. } = &d.node
+                                    && *vis != VisibilitySpec::Private
+                                    && let Some(sc) = dep_env.top_sigs.get(name)
                                 {
-                                    if let Some(syn) = dep_env.type_synonyms.get(name) {
-                                        pub_kinds.insert(name.clone(), syn.kind.clone());
-                                    }
+                                    pub_sigs.insert(name.clone(), sc.clone());
                                 }
-                                _ => {}
                             }
-                        }
-                        env.qualified_sigs
-                            .entry(last_seg.clone())
-                            .or_default()
-                            .extend(pub_sigs.clone());
-                        env.qualified_type_kinds
-                            .entry(last_seg.clone())
-                            .or_default()
-                            .extend(pub_kinds.clone());
-                        let mut chars = last_seg.chars();
-                        if let Some(first) = chars.next() {
-                            let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                            let mut pub_kinds = BTreeMap::new();
+                            for d in &dep_mod.decls {
+                                match &d.node {
+                                    Decl::Data { vis, name, .. }
+                                        if *vis != VisibilitySpec::Private =>
+                                    {
+                                        if let Some(info) = dep_env.get_type(name) {
+                                            pub_kinds.insert(name.clone(), info.kind.kind.clone());
+                                        }
+                                    }
+                                    Decl::TypeAlias { vis, name, .. }
+                                        if *vis != VisibilitySpec::Private =>
+                                    {
+                                        if let Some(syn) = dep_env.type_synonyms.get(name) {
+                                            pub_kinds.insert(name.clone(), syn.kind.clone());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             env.qualified_sigs
-                                .entry(cap.clone())
+                                .entry(last_seg.clone())
                                 .or_default()
-                                .extend(pub_sigs);
+                                .extend(pub_sigs.clone());
                             env.qualified_type_kinds
-                                .entry(cap)
+                                .entry(last_seg.clone())
                                 .or_default()
-                                .extend(pub_kinds);
+                                .extend(pub_kinds.clone());
+                            let mut chars = last_seg.chars();
+                            if let Some(first) = chars.next() {
+                                let cap =
+                                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                                env.qualified_sigs
+                                    .entry(cap.clone())
+                                    .or_default()
+                                    .extend(pub_sigs);
+                                env.qualified_type_kinds
+                                    .entry(cap)
+                                    .or_default()
+                                    .extend(pub_kinds);
+                            }
                         }
                     }
                 }
@@ -12585,6 +12707,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         parsed,
         artifacts: artifacts_map,
         resolved_class_sites,
+        compiled_haskell,
         bag,
     }
 }

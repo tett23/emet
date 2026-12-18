@@ -29,6 +29,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
         lsp["sh scripts/bench/lsp-budget.sh hover"]
         lsp["sh scripts/bench/lsp-budget.sh completion"]
         mock_ci = "sh scripts/ci/ci-latency.sh p95"
+        skip_budget = "sh scripts/ci/test-skip-count.sh"
     }
     function fail(message) {
         print "validate-budgets: " message > "/dev/stderr"
@@ -53,6 +54,10 @@ LC_ALL=C awk -F "$(printf '\037')" '
                 if ($5 != "300" || $8 + 0 != 300) {
                     fail("invalid simulated CI result: " $8)
                 }
+            } else if (command == skip_budget) {
+                if ($5 != "0" || $8 + 0 != 0) {
+                    fail("skipped test count must be 0, got: " $8)
+                }
             } else {
                 fail("unexpected measurement: " command)
             }
@@ -64,6 +69,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
             if (seen[command] != 1) fail("expected one measurement: " command)
         }
         if (seen[mock_ci] != 1) fail("expected one simulated CI measurement")
+        if (seen[skip_budget] != 1) fail("expected one skipped test count measurement")
         exit failed
     }
 ' "$tmp/result"

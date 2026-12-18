@@ -773,20 +773,29 @@ fn check_fun_equations_with_context(
         let uncond = check_body_guards(file, source, &eq.body, env, bag);
         is_unconditional.push(uncond);
         check_expr_cases(file, source, &eq.body, env, ctx, assumptions, bag);
+        let mut where_sigs: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
+        let mut where_grouped: Vec<(&str, Vec<(&FunEq, ByteRange)>)> = Vec::new();
         for wc in &eq.where_clauses {
             for item in &wc.node {
-                if let WhereItem::Eq(weq) = &item.node {
-                    check_fun_equations_with_context(
-                        file,
-                        source,
-                        &[(weq, item.span)],
-                        None,
-                        env,
-                        ctx,
-                        bag,
-                    );
+                match &item.node {
+                    WhereItem::Sig { name, ty, .. } => {
+                        where_sigs.insert(name.as_str(), &ty.node);
+                    }
+                    WhereItem::Eq(weq) => {
+                        if let Some((_, list)) =
+                            where_grouped.iter_mut().find(|(n, _)| *n == weq.name)
+                        {
+                            list.push((weq, item.span));
+                        } else {
+                            where_grouped.push((weq.name.as_str(), vec![(weq, item.span)]));
+                        }
+                    }
                 }
             }
+        }
+        for (wname, weq_group) in where_grouped {
+            let wsig = where_sigs.get(wname).copied();
+            check_fun_equations_with_context(file, source, &weq_group, wsig, env, ctx, bag);
         }
     }
 

@@ -9,11 +9,11 @@ use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreFunc, CoreProgram, CycleMode, LoweredPackage, OptimizationStats,
     Purity, mangle_module_symbol, optimize_mcore,
 };
-use crate::compiler::mcore_ir::{compile_source_to_mcore_ir, lower_core_to_mcore_ir_with_options};
+use crate::compiler::mcore_ir::{compile_source_to_mcore_ir, lower_core_to_mcore_ir_with_haskell};
 use crate::compiler::{
     BuildConfig as IrBuildConfig, TargetTriple, compile_mcore_bytes_with_mimoid,
-    emit_mcore_ir_from_project_modules, emit_package_mcore_ir_with_provider,
-    lower_parsed_modules_with_res, map_mimoid_error,
+    emit_mcore_ir_from_project_modules_with_haskell, emit_package_mcore_ir_with_provider,
+    lower_parsed_modules_with_res_and_haskell, map_mimoid_error,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
@@ -642,6 +642,7 @@ impl EmbedEngine {
             resolution: res,
             parsed_modules,
             resolved_class_sites: checked.resolved_class_sites,
+            compiled_haskell: checked.compiled_haskell,
             entry_module,
             imported,
             host_modules: active_host_modules,
@@ -831,6 +832,7 @@ pub struct LoadedProgram {
     resolution: ProjectResolution,
     parsed_modules: BTreeMap<ModuleId, Module>,
     resolved_class_sites: BTreeMap<String, ResolvedClassSites>,
+    compiled_haskell: crate::haskell_import::CompiledHaskellBundle,
     entry_module: Module,
     imported: Vec<ImportedEvalModule>,
     host_modules: Vec<HostModuleSpec>,
@@ -916,11 +918,12 @@ impl LoadedProgram {
     /// Lowers this loaded multi-module program including `HostModuleSpec` declarations and
     /// >64-bit exact integers to `MCOR` v2 (or v1 when no v2 features are used).
     pub fn emit_mcore_ir_v2(&self, optimize: bool) -> Result<Vec<u8>, DiagnosticBag> {
-        emit_mcore_ir_from_project_modules(
+        emit_mcore_ir_from_project_modules_with_haskell(
             &self.resolution,
             &self.parsed_modules,
             &self.resolved_class_sites,
             &self.host_modules,
+            Some(&self.compiled_haskell),
             optimize,
         )
     }
@@ -950,10 +953,11 @@ impl LoadedProgram {
 
         let total_timer = opts.enable_profiling.then(ProfileTimer::start);
         let lower_timer = opts.enable_profiling.then(ProfileTimer::start);
-        let mut lowered = lower_parsed_modules_with_res(
+        let mut lowered = lower_parsed_modules_with_res_and_haskell(
             &self.resolution,
             &self.parsed_modules,
             &self.resolved_class_sites,
+            Some(&self.compiled_haskell),
         )?;
 
         let entry_file = self
@@ -1013,10 +1017,11 @@ impl LoadedProgram {
         let mcore_lower_and_opt_us = lower_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
         let encode_timer = opts.enable_profiling.then(ProfileTimer::start);
-        let frontend = lower_core_to_mcore_ir_with_options(
+        let frontend = lower_core_to_mcore_ir_with_haskell(
             &lowered.program,
             &lowered.func_constraints,
             &self.host_modules,
+            Some(&lowered.compiled_haskell),
         )?;
         let mcor_bytes = frontend.to_binary_bytes()?;
         let mcore_ir_encode_us = encode_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
@@ -1843,10 +1848,7 @@ pub fn inlay_hints_at(
 }
 
 fn strip_mem_prefix(uri: &str) -> String {
-    uri.strip_prefix("mem:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri)
-        .to_owned()
+    crate::lsp::file_uri_to_path_str(uri).unwrap_or_else(|| uri.to_owned())
 }
 
 fn parse_pos(val: &JsonValue) -> Option<IdePosition> {

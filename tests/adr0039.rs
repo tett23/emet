@@ -903,7 +903,7 @@ fn adr0039_i5_wasi_staticlib_musl_and_zero_extra_deps_preserved() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.split('=').next().unwrap_or("").trim())
         .collect();
-    assert_eq!(dep_keys, vec!["mimoid"]);
+    assert_eq!(dep_keys, vec!["mimoid", "mimoid-hs"]);
     assert!(deps_section.contains("default-features = false"));
 
     // ProfileTimer must never panic on host/wasi and compiles cleanly on wasm32-wasip1.
@@ -933,7 +933,11 @@ fn adr0039_i5_wasi_staticlib_musl_and_zero_extra_deps_preserved() {
         "wasm32-wasip1 build failed:\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    assert!(root.join("target/wasm32-wasip1/debug/libemet.a").exists());
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    assert!(target_dir.join("wasm32-wasip1/debug/libemet.a").exists());
 }
 
 #[test]

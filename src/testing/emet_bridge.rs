@@ -88,19 +88,20 @@ impl TestSource {
 }
 
 fn package_relative_path(path: &Path) -> String {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let root = find_manifest_root(path)
-        .ok()
-        .or_else(|| std::env::current_dir().ok());
+    let canonical = crate::vfs::canonicalize_normalized(path)
+        .unwrap_or_else(|_| crate::vfs::normalize_fs_path(path));
+    let root = find_manifest_root(path).ok().or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .map(|p| crate::vfs::normalize_fs_path(&p))
+    });
     let relative = root
         .as_deref()
         .and_then(|dir| canonical.strip_prefix(dir).ok())
         .or_else(|| (!path.is_absolute()).then_some(path))
         .or_else(|| path.file_name().map(Path::new))
         .unwrap_or(path);
-    relative
-        .to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
+    crate::vfs::display_path_slashes(relative)
 }
 
 /// Discovers `.emet` files, compiles and typechecks them, builds a unified
@@ -185,7 +186,7 @@ pub fn run_emet_tests(paths: &[PathBuf], config: &TestConfig) -> EmetTestRunOutc
     let metadata = Arc::new(TestMetadata::default());
     let mut file_trees = Vec::new();
     for file_path in &files {
-        let display_path = file_path.display().to_string();
+        let display_path = crate::vfs::display_path_slashes(file_path);
         let src = match fs::read_to_string(file_path) {
             Ok(s) => s,
             Err(err) => {
@@ -464,7 +465,12 @@ fn collect_emet_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<Diagnostic>
             if !p.exists() {
                 return Err(Box::new(Diagnostic::error(
                     DiagnosticCode::from_static("E03006"),
-                    Span::new(p.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+                    Span::new(
+                        crate::vfs::display_path_slashes(p),
+                        1,
+                        1,
+                        ByteRange::new(0, 0),
+                    ),
                     format!("test path `{}` does not exist", p.display()),
                 )));
             }
@@ -482,7 +488,12 @@ fn walk_emet_dir(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), Box<Diag
     let entries = fs::read_dir(dir).map_err(|err| {
         Box::new(Diagnostic::error(
             DiagnosticCode::from_static("E03006"),
-            Span::new(dir.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+            Span::new(
+                crate::vfs::display_path_slashes(dir),
+                1,
+                1,
+                ByteRange::new(0, 0),
+            ),
             format!("failed to read directory `{}`: {err}", dir.display()),
         ))
     })?;
@@ -490,7 +501,12 @@ fn walk_emet_dir(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), Box<Diag
         let entry = entry.map_err(|err| {
             Box::new(Diagnostic::error(
                 DiagnosticCode::from_static("E03006"),
-                Span::new(dir.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+                Span::new(
+                    crate::vfs::display_path_slashes(dir),
+                    1,
+                    1,
+                    ByteRange::new(0, 0),
+                ),
                 format!("failed to read directory entry: {err}"),
             ))
         })?;

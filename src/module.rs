@@ -8,7 +8,6 @@
 //!   for declarations, constructors, and record fields (`E03002`, `E03007`, `E03008`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,10 +15,14 @@ use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
 };
 use crate::embed::HostModuleSpec;
-use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+use crate::haskell_import::{HaskellDepSources, collect_haskell_dep_sources};
+use crate::manifest::{DependencyLang, EmetManifest, find_manifest_root_with_provider};
 use crate::scope::ExportedModuleSymbols;
 use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
-use crate::vfs::{OsSourceProvider, SourceProvider};
+use crate::vfs::{
+    OsSourceProvider, SourceProvider, display_path_slashes, has_windows_drive_prefix,
+    normalize_fs_path,
+};
 
 const CODE_CYCLIC_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03001");
 const CODE_VISIBILITY_VIOLATION: DiagnosticCode = DiagnosticCode::from_static("E03002");
@@ -630,6 +633,7 @@ pub struct ProjectResolution {
     pub module_files: BTreeMap<ModuleId, String>,
     pub module_paths: BTreeMap<ModuleId, PathBuf>,
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
+    pub haskell_deps: BTreeMap<String, HaskellDepSources>,
 }
 
 impl ProjectResolution {
@@ -676,6 +680,7 @@ impl Default for ProjectResolution {
             module_files: BTreeMap::new(),
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
+            haskell_deps: BTreeMap::new(),
         }
     }
 }
@@ -844,6 +849,7 @@ struct ProjectLoader<'a> {
     module_files: BTreeMap<ModuleId, String>,
     module_paths: BTreeMap<ModuleId, PathBuf>,
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
+    haskell_deps: BTreeMap<String, HaskellDepSources>,
 }
 
 impl<'a> ProjectLoader<'a> {
@@ -915,6 +921,7 @@ impl<'a> ProjectLoader<'a> {
             module_files: BTreeMap::new(),
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
+            haskell_deps: BTreeMap::new(),
         }
     }
 
@@ -940,6 +947,7 @@ impl<'a> ProjectLoader<'a> {
         out.module_files = std::mem::take(&mut self.module_files);
         out.module_paths = std::mem::take(&mut self.module_paths);
         out.module_imports = std::mem::take(&mut self.module_imports);
+        out.haskell_deps = std::mem::take(&mut self.haskell_deps);
     }
 
     fn load_path_dependencies(&mut self) {
@@ -947,18 +955,35 @@ impl<'a> ProjectLoader<'a> {
             return;
         };
         let root_dir = root_pkg.root_dir.clone();
-        let deps: Vec<(String, Option<String>)> = root_pkg
+        let deps: Vec<(String, Option<String>, Option<DependencyLang>)> = root_pkg
             .manifest
             .dependencies
             .iter()
-            .map(|(k, v)| (k.clone(), v.path.clone()))
+            .map(|(k, v)| (k.clone(), v.path.clone(), v.lang))
             .collect();
 
-        for (dep_name, path_opt) in deps {
+        for (dep_name, path_opt, lang) in deps {
             let Some(rel_path) = path_opt else {
                 continue;
             };
-            let dep_dir_raw = root_dir.join(&rel_path);
+            if lang == Some(DependencyLang::Haskell) {
+                match collect_haskell_dep_sources(
+                    &root_dir,
+                    &dep_name,
+                    &rel_path,
+                    self.provider,
+                    &self.overlay,
+                ) {
+                    Ok(hs_sources) => {
+                        self.haskell_deps.insert(dep_name, hs_sources);
+                    }
+                    Err(err_bag) => {
+                        self.bag.extend_bag(err_bag);
+                    }
+                }
+                continue;
+            }
+            let dep_dir_raw = self.provider.join(&root_dir, Path::new(&rel_path));
             let dep_dir = self
                 .provider
                 .canonicalize(&dep_dir_raw)
@@ -1385,6 +1410,8 @@ impl<'a> ProjectLoader<'a> {
         if rel_str.is_empty()
             || rel_str.contains('\0')
             || rel_str.contains('\\')
+            || rel_str.starts_with('/')
+            || has_windows_drive_prefix(rel_str)
             || Path::new(rel_str).is_absolute()
         {
             return Err(Box::new(Diagnostic::error(
@@ -1430,7 +1457,7 @@ impl<'a> ProjectLoader<'a> {
             Ok(p) => p,
             Err(reason) => {
                 // Allow dirty overlay files whose parent exists inside canon_root when not a symlink escape.
-                let fallback = canon_root.join(&rel_from_root);
+                let fallback = self.provider.join(&canon_root, &rel_from_root);
                 let norm_fallback = normalize_overlay_path_with_provider(&fallback, self.provider);
                 if self.overlay.contains_key(&norm_fallback) && !reason.contains("symlink") {
                     norm_fallback
@@ -1620,6 +1647,10 @@ impl<'a> ProjectLoader<'a> {
                 if is_declared_dep {
                     let dep_origin = PackageOrigin::Dependency(other.to_owned());
                     let dep_id = ModuleId::new(dep_origin.clone(), rest.to_vec());
+                    if self.haskell_deps.contains_key(other) {
+                        self.graph.add_module(dep_id.clone());
+                        return Ok(dep_id);
+                    }
                     if self.packages.contains_key(&dep_origin) {
                         return self.ensure_module_loaded(&dep_origin, dep_id, span);
                     }
@@ -1689,11 +1720,12 @@ impl<'a> ProjectLoader<'a> {
 
         let mut dir = pkg.src_dir.clone();
         for seg in &id.segments[..id.segments.len() - 1] {
-            dir.push(seg);
+            dir = self.provider.join(&dir, Path::new(seg));
         }
         let leaf = &id.segments[id.segments.len() - 1];
-        let direct_file = dir.join(format!("{leaf}.emet"));
-        let mod_file = dir.join(leaf).join("mod.emet");
+        let direct_file = self.provider.join(&dir, Path::new(&format!("{leaf}.emet")));
+        let mod_dir = self.provider.join(&dir, Path::new(leaf));
+        let mod_file = self.provider.join(&mod_dir, Path::new("mod.emet"));
 
         let direct_exists = self.path_available(&direct_file);
         let mod_exists = self.path_available(&mod_file);
@@ -2311,23 +2343,21 @@ pub(crate) fn normalize_overlay_path_with_provider(
     provider: &dyn SourceProvider,
 ) -> PathBuf {
     if let Ok(canon) = provider.canonicalize(path) {
-        return canon;
+        return normalize_fs_path(&canon);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = provider.canonicalize(parent)
     {
-        return canon_parent.join(name);
+        return normalize_fs_path(&provider.join(&canon_parent, Path::new(name)));
     }
-    path.to_path_buf()
+    normalize_fs_path(path)
 }
 
 fn display_relative_path(root: &Path, full: &Path, prefix: &str) -> String {
-    let rel = full.strip_prefix(root).unwrap_or(full);
-    let normalized = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
+    let norm_root = normalize_fs_path(root);
+    let norm_full = normalize_fs_path(full);
+    let rel = norm_full.strip_prefix(&norm_root).unwrap_or(&norm_full);
+    let normalized = display_path_slashes(rel);
     format!("{prefix}{normalized}")
 }
 
@@ -2344,7 +2374,7 @@ fn collect_emet_files_with_provider(
         if name.starts_with('.') || name == "target" {
             continue;
         }
-        let path = dir.join(&name);
+        let path = provider.join(dir, Path::new(&name));
         if provider.is_dir(&path) {
             collect_emet_files_with_provider(&path, provider, out);
         } else if path.extension().and_then(|s| s.to_str()) == Some("emet") {
@@ -2354,7 +2384,9 @@ fn collect_emet_files_with_provider(
 }
 
 fn module_id_from_file(origin: &PackageOrigin, src_dir: &Path, file: &Path) -> Option<ModuleId> {
-    let rel = file.strip_prefix(src_dir).ok()?;
+    let norm_src = normalize_fs_path(src_dir);
+    let norm_file = normalize_fs_path(file);
+    let rel = norm_file.strip_prefix(&norm_src).ok()?;
     let mut parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -2401,23 +2433,28 @@ impl ImportTargetKey {
 }
 
 fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathBuf> {
-    if rel_str.is_empty() || rel_str.contains('\0') || rel_str.contains('\\') {
+    if rel_str.is_empty()
+        || rel_str.contains('\0')
+        || rel_str.contains('\\')
+        || rel_str.starts_with('/')
+        || has_windows_drive_prefix(rel_str)
+    {
         return None;
     }
     let rel_path = Path::new(rel_str);
     if rel_path.is_absolute() {
         return None;
     }
-    let mut segs: Vec<OsString> = caller_rel_dir
+    let mut segs: Vec<String> = caller_rel_dir
         .components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(s) => segs.push(s.to_os_string()),
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
             Component::CurDir => {}
             Component::ParentDir => {
                 segs.pop()?;
@@ -2428,11 +2465,7 @@ fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathB
     if segs.is_empty() {
         return None;
     }
-    let mut out = PathBuf::new();
-    for s in segs {
-        out.push(s);
-    }
-    Some(out)
+    Some(PathBuf::from(segs.join("/")))
 }
 
 fn normalize_unresolved_relative(caller_rel_dir: &Path, rel_str: &str) -> String {
