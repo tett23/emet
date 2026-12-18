@@ -39,10 +39,10 @@ The build needs Git, Cabal and the GHC version selected by the upstream project.
 The Linux build also needs `patchelf`.
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-3ed752b"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-15f8709"
 ```
 
-The script builds the CLI and libpeghs from `3ed752b7a09c9a9a02783a45ac112732677bf84f` and records the commit in `REVISION`.
+The script builds the CLI and libpeghs from `15f8709aed4616c6bd5f67639d371250540cf0a8` and records the commit in `REVISION`.
 Set `LIBPEGHS` to the shared library under `lib/shared/` (`libpeghs.so`, or `libpeghs.dylib` on macOS), or set `PEG_HS` to the installed `bin/peg-hs`.
 Callers of `emet::peg_json` can also select either path in `PegHsConfig`.
 
