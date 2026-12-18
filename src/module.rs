@@ -41,6 +41,8 @@ pub enum PackageOrigin {
     Current,
     /// Built-in standard library (`std::...`).
     Std,
+    /// Built-in mimoid Haskell standard library (`hs::...`).
+    HsStd,
     /// Host-registered module (`HostModuleSpec`, ADR 0024).
     Host,
     /// Declared external dependency package (`<dep>::...`).
@@ -137,6 +139,8 @@ impl ModuleId {
                 Some(Self::new(self.package.clone(), segs))
             }
             "std" => Some(Self::new(PackageOrigin::Std, rest.to_vec())),
+            "hs" => crate::haskell_import::resolve_hs_std_segments(rest)
+                .map(|m| Self::new(PackageOrigin::HsStd, m.module_segments)),
             other if declared_deps.contains(other) => Some(Self::new(
                 PackageOrigin::Dependency(other.to_owned()),
                 rest.to_vec(),
@@ -161,6 +165,7 @@ impl fmt::Display for ModuleId {
         let root_name = match &self.package {
             PackageOrigin::Current => "package",
             PackageOrigin::Std => "std",
+            PackageOrigin::HsStd => "hs",
             PackageOrigin::Host => "host",
             PackageOrigin::Dependency(name) => name.as_str(),
         };
@@ -634,6 +639,7 @@ pub struct ProjectResolution {
     pub module_paths: BTreeMap<ModuleId, PathBuf>,
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
     pub haskell_deps: BTreeMap<String, HaskellDepSources>,
+    pub hs_std_modules: BTreeSet<String>,
 }
 
 impl ProjectResolution {
@@ -681,6 +687,7 @@ impl Default for ProjectResolution {
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
             haskell_deps: BTreeMap::new(),
+            hs_std_modules: BTreeSet::new(),
         }
     }
 }
@@ -850,6 +857,7 @@ struct ProjectLoader<'a> {
     module_paths: BTreeMap<ModuleId, PathBuf>,
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
     haskell_deps: BTreeMap<String, HaskellDepSources>,
+    hs_std_modules: BTreeSet<String>,
 }
 
 impl<'a> ProjectLoader<'a> {
@@ -922,6 +930,7 @@ impl<'a> ProjectLoader<'a> {
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
             haskell_deps: BTreeMap::new(),
+            hs_std_modules: BTreeSet::new(),
         }
     }
 
@@ -948,6 +957,7 @@ impl<'a> ProjectLoader<'a> {
         out.module_paths = std::mem::take(&mut self.module_paths);
         out.module_imports = std::mem::take(&mut self.module_imports);
         out.haskell_deps = std::mem::take(&mut self.haskell_deps);
+        out.hs_std_modules = std::mem::take(&mut self.hs_std_modules);
     }
 
     fn load_path_dependencies(&mut self) {
@@ -1324,16 +1334,32 @@ impl<'a> ProjectLoader<'a> {
             for (imp_idx, imp) in imports.into_iter().enumerate() {
                 match self.resolve_import_decl(&origin, &mod_id, &imp) {
                     Ok(target_id) => {
+                        let trailing_named = (target_id.package == PackageOrigin::HsStd
+                            && imp.relative_path.is_none()
+                            && matches!(imp.items, ImportItems::Module)
+                            && imp.path.segments.len() > target_id.segments.len() + 1)
+                            .then(|| {
+                                imp.path.segments.last().map(|sym| {
+                                    ImportItems::Named(vec![(sym.clone(), imp.span.clone())])
+                                })
+                            })
+                            .flatten();
                         if let Some(list) = self.module_imports.get_mut(&mod_id)
                             && let Some(entry) = list.get_mut(imp_idx)
                         {
                             entry.resolved_module = Some(target_id.clone());
+                            if let Some(ref named) = trailing_named {
+                                entry.items = named.clone();
+                            }
                         }
                         if let Some(pkg_mut) = self.packages.get_mut(&origin)
                             && let Some(unit_mut) = pkg_mut.modules.get_mut(&mod_id)
                             && let Some(entry) = unit_mut.imports.get_mut(imp_idx)
                         {
                             entry.resolved_module = Some(target_id.clone());
+                            if let Some(named) = trailing_named {
+                                entry.items = named;
+                            }
                         }
                         self.graph
                             .add_edge(mod_id.clone(), target_id.clone(), imp.span);
@@ -1351,7 +1377,7 @@ impl<'a> ProjectLoader<'a> {
 
             let is_reachable_prefix = |loader: &ProjectLoader<'_>, mp: &ModulePath| -> bool {
                 mp.segments.first().is_some_and(|first| {
-                    matches!(first.as_str(), "package" | "self" | "super" | "std")
+                    matches!(first.as_str(), "package" | "self" | "super" | "std" | "hs")
                         || loader
                             .packages
                             .get(&origin)
@@ -1639,6 +1665,19 @@ impl<'a> ProjectLoader<'a> {
                 self.graph.add_module(std_id.clone());
                 return Ok(std_id);
             }
+            "hs" => {
+                let Some(hs_match) = crate::haskell_import::resolve_hs_std_segments(rest) else {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_UNRESOLVED_MODULE,
+                        span.clone(),
+                        format!("unknown Haskell standard library module `{path}`"),
+                    )));
+                };
+                let hs_id = ModuleId::new(PackageOrigin::HsStd, hs_match.module_segments);
+                self.graph.add_module(hs_id.clone());
+                self.hs_std_modules.insert(hs_match.module_name);
+                return Ok(hs_id);
+            }
             other => {
                 let is_declared_dep = self
                     .packages
@@ -1909,6 +1948,7 @@ impl<'a> ProjectLoader<'a> {
                             ExportedModuleSymbols::from_std_module(&imp.path.segments)
                                 .unwrap_or_default()
                         }
+                        PackageOrigin::HsStd => ExportedModuleSymbols::default(),
                         PackageOrigin::Host => {
                             let key = target_mod.segments.join("::");
                             self.host_specs

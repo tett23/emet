@@ -45,6 +45,9 @@
   コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
   正格 `ByteString`（`ByteString`、`Data.ByteString.ByteString`、および `Data.ByteString.Internal.ByteString`）と正格 `Text`（`Text`、`Data.Text.Text`、および `Data.Text.Internal.Text`）は `HsBoundaryTy::ByteString` および `HsBoundaryTy::Text` へ写し、`ByteString` は `ByteString.toBytes` と `ByteString.fromBytes` による `Bytes` 相互変換を、`Text` は `Text.Encoding.encodeUtf8` と `ByteString.toBytes` による `Data.Text.Internal.Text` 構築およびサンク強制後の `ByteString.fromBytes` と `ByteString.slice`（開始オフセットと終端オフセット）と `Text.Encoding.decodeUtf8Lenient` による復号を境界ラッパーに生成し、`List`、`Maybe`、`Either`、タプル、および代数的データ型フィールドにも再帰適用する（[ADR 0110](adr/0110-haskell-import-bytestring-text-boundary.md)）。
   なお、`Data.ByteString.Lazy.ByteString` と `Data.Text.Lazy.Text` は対象外とする。
+- **Haskell 標準ライブラリ名前空間 `hs::`**：`PackageOrigin::HsStd` により先頭セグメント `hs` を `mimoid_hs::program::BASE_LIBRARY` に対する最長一致で解決し、`emet.toml` への依存宣言なしに `hs::Data::List` や `hs::Data::Map::Strict` 等を取り込める（[ADR 0112](adr/0112-haskell-stdlib-namespace.md)）。
+  `RESERVED_PACKAGE_NAMES` に `"hs"` を追加して `[package].name` および `[dependencies]` での `"hs"` 指定を拒否し、`BASE_LIBRARY` 由来モジュールには `__hs_std__<sanitized_module>__` プレフィックスを付与して `std::...` および外部依存と分離する。
+  Haskell 側の型は正規 `qualified_name` へ写像し、`std::...` 等の Emet 型と型注釈上で区別しつつ `lang = "haskell"` 依存との間で同じ境界型として相互に受け渡す。
 
 ## 字句、レイアウト、および構文規則
 
@@ -834,5 +837,6 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0109: Emet mcore-ir への mimoid v2 プリミティブ（PrimOp 59..=65）と MCOR v2 フラグ（0x0020 / 0x0040）の統合](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)（`accepted`）
 - [ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加](adr/0110-haskell-import-bytestring-text-boundary.md)（`accepted`）
 - [ADR 0111: Haskell import における安全な構文糖衣の許可、.cabal 参照、および依存パス指定の整理](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)（`accepted`）
+- [ADR 0112: Haskell 標準ライブラリ専用名前空間 `hs::` の導入](adr/0112-haskell-stdlib-namespace.md)（`accepted`）
 - [ADR 0113: mimoid を 6400689 へ更新し mcore-ir の ValType タグ 6..=8 に対応する](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)（`accepted`）
 - [ADR 0114: ByteString、Bytes、Text、および Text.Encoding 組み込み演算のネイティブと Wasm 向け IR 降下](adr/0114-native-lowering-for-bytestring-and-text.md)（`accepted`）

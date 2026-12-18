@@ -551,7 +551,7 @@ impl EmbedEngine {
                 }
                 if dep_id.package == PackageOrigin::Host {
                     active_host_names.insert(dep_id.segments.join("::"));
-                } else if !matches!(dep_id.package, PackageOrigin::Std)
+                } else if !matches!(dep_id.package, PackageOrigin::Std | PackageOrigin::HsStd)
                     && reachable_non_empty.insert(dep_id.clone())
                 {
                     work.push(dep_id.clone());
@@ -562,7 +562,10 @@ impl EmbedEngine {
         let mut imported = Vec::new();
         for mod_id in order {
             if *mod_id == entry_id
-                || matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host)
+                || matches!(
+                    mod_id.package,
+                    PackageOrigin::Std | PackageOrigin::HsStd | PackageOrigin::Host
+                )
                 || !reachable_non_empty.contains(mod_id)
             {
                 continue;

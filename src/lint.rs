@@ -160,8 +160,10 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
     // parse all discovered project modules so per-file lint diagnostics still run.
     if res.topological_order.is_none() {
         for (mod_id, file_label) in &res.module_files {
-            if matches!(mod_id.package, PackageOrigin::Std | PackageOrigin::Host)
-                || parsed.contains_key(mod_id)
+            if matches!(
+                mod_id.package,
+                PackageOrigin::Std | PackageOrigin::HsStd | PackageOrigin::Host
+            ) || parsed.contains_key(mod_id)
             {
                 continue;
             }
