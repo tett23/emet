@@ -214,6 +214,9 @@ tests/fixtures/adr0063/sources/29189a572347682d.emet	main	(Maybe (Int, Bool), Ma
 tests/fixtures/adr0063/sources/29189a572347682d.emet	number	Int
 tests/fixtures/adr0063/sources/29189a572347682d.emet	step	(((Kleisli Maybe) Int) Int)
 tests/fixtures/adr0063/sources/29323936a71cd915.emet	id	Int -> Int
+tests/fixtures/adr0063/sources/29384b0d2c0716ae.emet	calcWithWhere	Int -> Int
+tests/fixtures/adr0063/sources/29384b0d2c0716ae.emet	cycleWhere	Int -> Int
+tests/fixtures/adr0063/sources/29384b0d2c0716ae.emet	main	Int
 tests/fixtures/adr0063/sources/297d349ba321f4d0.emet	f	Int -> Int
 tests/fixtures/adr0063/sources/29a584af4fc62f77.emet	_std	List List Nat
 tests/fixtures/adr0063/sources/29a7dbd57a2eaf33.emet	g	Int -> Int
@@ -358,6 +361,7 @@ tests/fixtures/adr0063/sources/41f897bdb5eeb0e1.emet	_std	(a -> (a -> Int)) -> L
 tests/fixtures/adr0063/sources/420cdd0668232a80.emet	_std	(path :: String) -> String -> <(File path)> Unit
 tests/fixtures/adr0063/sources/422196f107a3fdcb.emet	_std	Int -> Int32
 tests/fixtures/adr0063/sources/42420ea0bdb89328.emet	_std	Num a => a -> a -> a
+tests/fixtures/adr0063/sources/4332c92aba62dd4b.emet	main	Int
 tests/fixtures/adr0063/sources/441afdea2e07a40a.emet	bad_root_super	Int
 tests/fixtures/adr0063/sources/452c36d42f63f07f.emet	midFn	Int
 tests/fixtures/adr0063/sources/453eab37092013c6.emet	_std	(a -> c) -> (b -> c) -> ((Either a) b) -> c
@@ -1812,6 +1816,87 @@ stdlib/Integral.emet	divMod	Integral a => a -> a -> (a, a)
 stdlib/Integral.emet	gcd	Integral a => a -> a -> a
 stdlib/Integral.emet	lcm	Integral a => a -> a -> a
 stdlib/Integral.emet	quotRem	Integral a => a -> a -> (a, a)
+stdlib/List.emet	all	(a -> <|e> Bool) -> List a -> <|e> Bool
+stdlib/List.emet	and	List Bool -> Bool
+stdlib/List.emet	any	(a -> <|e> Bool) -> List a -> <|e> Bool
+stdlib/List.emet	append	List a -> List a -> List a
+stdlib/List.emet	at	Nat -> List a -> Maybe a
+stdlib/List.emet	break	(a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+stdlib/List.emet	concat	List List a -> List a
+stdlib/List.emet	concatMap	(a -> <|e> List b) -> List a -> <|e> List b
+stdlib/List.emet	delete	Eq a => a -> List a -> List a
+stdlib/List.emet	deleteBy	(a -> (a -> <|e> Bool)) -> a -> List a -> <|e> List a
+stdlib/List.emet	drop	Int -> List a -> List a
+stdlib/List.emet	dropWhile	(a -> <|e> Bool) -> List a -> <|e> List a
+stdlib/List.emet	elem	Eq a => a -> List a -> Bool
+stdlib/List.emet	elemIndex	Eq a => a -> List a -> Maybe Int
+stdlib/List.emet	elemIndices	Eq a => a -> List a -> List Int
+stdlib/List.emet	find	(a -> <|e> Bool) -> List a -> <|e> Maybe a
+stdlib/List.emet	findIndex	(a -> <|e> Bool) -> List a -> <|e> Maybe Int
+stdlib/List.emet	findIndices	(a -> <|e> Bool) -> List a -> <|e> List Int
+stdlib/List.emet	foldl	(b -> (a -> <|e> b)) -> b -> List a -> <|e> b
+stdlib/List.emet	foldl'	(b -> (a -> <|e> b)) -> b -> List a -> <|e> b
+stdlib/List.emet	foldr	(a -> (b -> <|e> b)) -> b -> List a -> <|e> b
+stdlib/List.emet	group	Eq a => List a -> List List a
+stdlib/List.emet	groupBy	(a -> (a -> <|e> Bool)) -> List a -> <|e> List List a
+stdlib/List.emet	head	List a -> Maybe a
+stdlib/List.emet	init	List a -> Maybe List a
+stdlib/List.emet	inits	List a -> List List a
+stdlib/List.emet	insert	Ord a => a -> List a -> List a
+stdlib/List.emet	insertBy	(a -> (a -> <|e> Ordering)) -> a -> List a -> <|e> List a
+stdlib/List.emet	intercalate	List a -> List List a -> List a
+stdlib/List.emet	intersect	Eq a => List a -> List a -> List a
+stdlib/List.emet	intersectBy	(a -> (a -> <|e> Bool)) -> List a -> List a -> <|e> List a
+stdlib/List.emet	intersperse	a -> List a -> List a
+stdlib/List.emet	isEmpty	List a -> Bool
+stdlib/List.emet	isInfixOf	Eq a => List a -> List a -> Bool
+stdlib/List.emet	isPrefixOf	Eq a => List a -> List a -> Bool
+stdlib/List.emet	isSuffixOf	Eq a => List a -> List a -> Bool
+stdlib/List.emet	iterateN	Int -> (a -> <|e> a) -> a -> <|e> List a
+stdlib/List.emet	last	List a -> Maybe a
+stdlib/List.emet	length	List a -> Int
+stdlib/List.emet	lookup	Eq a => a -> List (a, b) -> Maybe b
+stdlib/List.emet	map	(a -> <|e> b) -> List a -> <|e> List b
+stdlib/List.emet	mapMaybe	(a -> <|e> Maybe b) -> List a -> <|e> List b
+stdlib/List.emet	maximum	Ord a => List a -> Maybe a
+stdlib/List.emet	maximumBy	(a -> (a -> <|e> Ordering)) -> List a -> <|e> Maybe a
+stdlib/List.emet	minimum	Ord a => List a -> Maybe a
+stdlib/List.emet	minimumBy	(a -> (a -> <|e> Ordering)) -> List a -> <|e> Maybe a
+stdlib/List.emet	notElem	Eq a => a -> List a -> Bool
+stdlib/List.emet	nub	Eq a => List a -> List a
+stdlib/List.emet	nubBy	(a -> (a -> <|e> Bool)) -> List a -> <|e> List a
+stdlib/List.emet	null	List a -> Bool
+stdlib/List.emet	or	List Bool -> Bool
+stdlib/List.emet	partition	(a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+stdlib/List.emet	product	List Int -> Int
+stdlib/List.emet	range	Int -> Int -> List Int
+stdlib/List.emet	replicate	Int -> a -> List a
+stdlib/List.emet	reverse	List a -> List a
+stdlib/List.emet	scanl	(b -> (a -> <|e> b)) -> b -> List a -> <|e> List b
+stdlib/List.emet	scanl1	(a -> (a -> <|e> a)) -> List a -> <|e> List a
+stdlib/List.emet	scanr	(a -> (b -> <|e> b)) -> b -> List a -> <|e> List b
+stdlib/List.emet	scanr1	(a -> (a -> <|e> a)) -> List a -> <|e> List a
+stdlib/List.emet	select	(a -> <|e> Bool) -> List a -> <|e> List a
+stdlib/List.emet	sort	Ord a => List a -> List a
+stdlib/List.emet	sortBy	(a -> (a -> Int)) -> List a -> List a
+stdlib/List.emet	sortOn	Ord b => (a -> <|e> b) -> List a -> <|e> List a
+stdlib/List.emet	span	(a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+stdlib/List.emet	splitAt	Int -> List a -> (List a, List a)
+stdlib/List.emet	stripPrefix	Eq a => List a -> List a -> Maybe List a
+stdlib/List.emet	sum	List Int -> Int
+stdlib/List.emet	tail	List a -> Maybe List a
+stdlib/List.emet	tails	List a -> List List a
+stdlib/List.emet	take	Int -> List a -> List a
+stdlib/List.emet	takeWhile	(a -> <|e> Bool) -> List a -> <|e> List a
+stdlib/List.emet	unfoldr	(b -> <|e> Maybe (a, b)) -> b -> <|e> List a
+stdlib/List.emet	union	Eq a => List a -> List a -> List a
+stdlib/List.emet	unionBy	(a -> (a -> <|e> Bool)) -> List a -> List a -> <|e> List a
+stdlib/List.emet	unzip	List (a, b) -> (List a, List b)
+stdlib/List.emet	unzip3	List (a, b, c) -> (List a, List b, List c)
+stdlib/List.emet	zip	List a -> List b -> List (a, b)
+stdlib/List.emet	zip3	List a -> List b -> List c -> List (a, b, c)
+stdlib/List.emet	zipWith	(a -> (b -> <|e> c)) -> List a -> List b -> <|e> List c
+stdlib/List.emet	zipWith3	(a -> (b -> (c -> <|e> d))) -> List a -> List b -> List c -> <|e> List d
 stdlib/Map.emet	adjust	Ord k => (v -> v) -> k -> ((Map k) v) -> ((Map k) v)
 stdlib/Map.emet	alter	Ord k => (Maybe v -> Maybe v) -> k -> ((Map k) v) -> ((Map k) v)
 stdlib/Map.emet	delete	Ord k => k -> ((Map k) v) -> ((Map k) v)
@@ -1870,6 +1955,8 @@ stdlib/Ratio.emet	recip	Rat -> Rat
 stdlib/Ratio.emet	round	Rat -> Int
 stdlib/Ratio.emet	sub	Rat -> Rat -> Rat
 stdlib/Ratio.emet	truncate	Rat -> Int
+stdlib/Read.emet	readInt	String -> Maybe Int
+stdlib/Read.emet	readMaybe	Read a => String -> Maybe a
 stdlib/Set.emet	delete	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	difference	Ord a => (Set a) -> (Set a) -> (Set a)
 stdlib/Set.emet	disjoint	Ord a => (Set a) -> (Set a) -> Bool
