@@ -13,6 +13,7 @@ pub mod explain;
 pub mod ffi;
 pub mod fmt;
 pub mod haskell_import;
+pub mod help;
 #[cfg(test)]
 mod inductive;
 mod inlay;
@@ -48,7 +49,7 @@ pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-const GLOBAL_HELP: &str = "\
+pub(crate) const GLOBAL_HELP: &str = "\
 emet - A Haskell-like functional programming language
 
 Usage:
@@ -70,9 +71,12 @@ Subcommands:
   lsp              Start the Language Server Protocol server
   explain          List diagnostic codes or explain specific codes
   help             Print help for emet or a subcommand
+
+AI Help:
+  emet help [<SUBCOMMAND>...] --ai    Output machine-readable JSON help for AI agents
 ";
 
-const EXPLAIN_HELP: &str = "\
+pub(crate) const EXPLAIN_HELP: &str = "\
 List diagnostic codes or explain specific codes
 
 Usage:
@@ -85,11 +89,19 @@ Options:
   -h, --help   Print help information
 ";
 
-const HELP_HELP: &str = "\
+pub(crate) const HELP_HELP: &str = "\
 Print help for emet or a subcommand
 
 Usage:
-  emet help [<SUBCOMMAND>]
+  emet help [<SUBCOMMAND>...] [--human | --ai]
+
+Arguments:
+  [SUBCOMMAND]...  Target subcommand path (e.g. `test timings` or `build`)
+
+Options:
+      --human      Output human-readable help text (default)
+      --ai         Output machine-readable JSON for AI agents
+  -h, --help       Print help information
 ";
 
 /// Runs the `emet` CLI with explicit argument slice and output streams.
@@ -145,7 +157,7 @@ fn dispatch_subcommand(
         "fmt" => crate::fmt::run_fmt_cli(rest, stdout, stderr),
         "lsp" => crate::lsp::run_lsp_cli(rest, stdout, stderr),
         "explain" => run_explain_cli(rest, stdout, stderr),
-        "help" => run_help_cli(rest, stdout, stderr),
+        "help" => crate::help::run_help_cli(rest, stdout, stderr),
         other => {
             let _ = writeln!(stderr, "error: unknown subcommand '{other}'");
             let _ = stderr.flush();
@@ -191,78 +203,6 @@ fn run_explain_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         let _ = stderr.flush();
     }
     outcome.exit_code
-}
-
-fn run_help_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    match args {
-        [] => {
-            let _ = stdout.write_all(GLOBAL_HELP.as_bytes());
-            let _ = stdout.flush();
-            0
-        }
-        [flag] if flag == "-h" || flag == "--help" => {
-            let _ = stdout.write_all(HELP_HELP.as_bytes());
-            let _ = stdout.flush();
-            0
-        }
-        [target] => match target.as_str() {
-            "build" => {
-                let _ = stdout.write_all(crate::compiler::BUILD_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "check" => {
-                let _ = stdout.write_all(crate::compiler::CHECK_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "test" => {
-                let _ = stdout.write_all(crate::testing::TEST_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "repl" => {
-                let _ = stdout.write_all(crate::repl::REPL_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "lint" => {
-                let _ = stdout.write_all(crate::lint::LINT_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "fmt" => {
-                let _ = stdout.write_all(crate::fmt::FMT_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "lsp" => {
-                let _ = stdout.write_all(crate::lsp::LSP_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "explain" => {
-                let _ = stdout.write_all(EXPLAIN_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            "help" => {
-                let _ = stdout.write_all(HELP_HELP.as_bytes());
-                let _ = stdout.flush();
-                0
-            }
-            other => {
-                let _ = writeln!(stderr, "error: unknown subcommand '{other}'");
-                let _ = stderr.flush();
-                2
-            }
-        },
-        [_, extra, ..] => {
-            let _ = writeln!(stderr, "error: unexpected argument '{extra}' for 'help'");
-            let _ = stderr.flush();
-            2
-        }
-    }
 }
 
 #[cfg(test)]
