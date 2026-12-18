@@ -1,6 +1,6 @@
 # ADR 0106: peg-hs を HEAD（7b924e0）へ更新する
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
