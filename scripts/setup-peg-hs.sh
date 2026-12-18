@@ -20,8 +20,19 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
     exit 1
 fi
 
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+        is_windows=1
+        exe_ext=.exe
+        ;;
+    *)
+        is_windows=0
+        exe_ext=
+        ;;
+esac
+
 # The upstream library build expects paths without whitespace.
-work=$(mktemp -d /tmp/emet-peg-hs.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/emet-peg-hs.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -40,9 +51,11 @@ fi
     cd "$source"
     "$cabal" build exe:peg-hs
     executable=$("$cabal" list-bin exe:peg-hs)
-    CABAL="$cabal" sh scripts/build-peghs.sh "$stage"
-    mkdir "$stage/bin"
-    cp "$executable" "$stage/bin/peg-hs"
+    if [ "${EMET_PEG_HS_CLI_ONLY:-0}" != "1" ] && [ "$is_windows" -eq 0 ]; then
+        CABAL="$cabal" sh scripts/build-peghs.sh "$stage"
+    fi
+    mkdir -p "$stage/bin"
+    cp "$executable" "$stage/bin/peg-hs$exe_ext"
 )
 
 mkdir -p "$(dirname "$prefix")"

@@ -1,6 +1,6 @@
 # ADR 0105: Windows ネイティブ完全対応と import パス区切りの `/` 統一
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 

@@ -19,7 +19,10 @@ use crate::haskell_import::{HaskellDepSources, collect_haskell_dep_sources};
 use crate::manifest::{DependencyLang, EmetManifest, find_manifest_root_with_provider};
 use crate::scope::ExportedModuleSymbols;
 use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
-use crate::vfs::{OsSourceProvider, SourceProvider};
+use crate::vfs::{
+    OsSourceProvider, SourceProvider, display_path_slashes, has_windows_drive_prefix,
+    normalize_fs_path,
+};
 
 const CODE_CYCLIC_MODULE: DiagnosticCode = DiagnosticCode::from_static("E03001");
 const CODE_VISIBILITY_VIOLATION: DiagnosticCode = DiagnosticCode::from_static("E03002");
@@ -1407,6 +1410,8 @@ impl<'a> ProjectLoader<'a> {
         if rel_str.is_empty()
             || rel_str.contains('\0')
             || rel_str.contains('\\')
+            || rel_str.starts_with('/')
+            || has_windows_drive_prefix(rel_str)
             || Path::new(rel_str).is_absolute()
         {
             return Err(Box::new(Diagnostic::error(
@@ -2338,23 +2343,21 @@ pub(crate) fn normalize_overlay_path_with_provider(
     provider: &dyn SourceProvider,
 ) -> PathBuf {
     if let Ok(canon) = provider.canonicalize(path) {
-        return canon;
+        return normalize_fs_path(&canon);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(canon_parent) = provider.canonicalize(parent)
     {
-        return provider.join(&canon_parent, Path::new(name));
+        return normalize_fs_path(&provider.join(&canon_parent, Path::new(name)));
     }
-    path.to_path_buf()
+    normalize_fs_path(path)
 }
 
 fn display_relative_path(root: &Path, full: &Path, prefix: &str) -> String {
-    let rel = full.strip_prefix(root).unwrap_or(full);
-    let normalized = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
+    let norm_root = normalize_fs_path(root);
+    let norm_full = normalize_fs_path(full);
+    let rel = norm_full.strip_prefix(&norm_root).unwrap_or(&norm_full);
+    let normalized = display_path_slashes(rel);
     format!("{prefix}{normalized}")
 }
 
@@ -2381,7 +2384,9 @@ fn collect_emet_files_with_provider(
 }
 
 fn module_id_from_file(origin: &PackageOrigin, src_dir: &Path, file: &Path) -> Option<ModuleId> {
-    let rel = file.strip_prefix(src_dir).ok()?;
+    let norm_src = normalize_fs_path(src_dir);
+    let norm_file = normalize_fs_path(file);
+    let rel = norm_file.strip_prefix(&norm_src).ok()?;
     let mut parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -2428,7 +2433,12 @@ impl ImportTargetKey {
 }
 
 fn normalize_rel_from_root(caller_rel_dir: &Path, rel_str: &str) -> Option<PathBuf> {
-    if rel_str.is_empty() || rel_str.contains('\0') || rel_str.contains('\\') {
+    if rel_str.is_empty()
+        || rel_str.contains('\0')
+        || rel_str.contains('\\')
+        || rel_str.starts_with('/')
+        || has_windows_drive_prefix(rel_str)
+    {
         return None;
     }
     let rel_path = Path::new(rel_str);

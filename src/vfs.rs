@@ -5,6 +5,61 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) and normalizes
+/// path separators to `/`.
+#[must_use]
+pub fn normalize_windows_path_str(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4
+            && bytes[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(bytes[3], b'\\' | b'/')
+        {
+            return format!("//{}", rest[4..].replace('\\', "/"));
+        }
+        return rest.replace('\\', "/");
+    }
+    raw.replace('\\', "/")
+}
+
+/// Returns `true` when `path_str` begins with a Windows drive prefix such as `C:`.
+#[must_use]
+pub fn has_windows_drive_prefix(path_str: &str) -> bool {
+    let bytes = path_str.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Normalizes a filesystem [`Path`] by stripping Windows verbatim prefixes and
+/// unifying separators to `/` on Windows (or whenever a verbatim prefix is present).
+#[must_use]
+pub fn normalize_fs_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if cfg!(windows) || raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
+        PathBuf::from(normalize_windows_path_str(raw))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Canonicalizes `path` with `std::fs::canonicalize` and normalizes any Windows
+/// verbatim prefix and separator to `/`.
+pub fn canonicalize_normalized(path: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize `{}`: {e}", path.display()))?;
+    Ok(normalize_fs_path(&canon))
+}
+
+/// Formats `path` as a `/`-delimited string without Windows verbatim prefixes.
+#[must_use]
+pub fn display_path_slashes(path: &Path) -> String {
+    normalize_windows_path_str(&path.to_string_lossy())
+}
+
 /// Abstract source-file provider decoupling manifest, module, type-check, lint,
 /// compiler, and IDE passes from direct `std::fs` calls.
 pub trait SourceProvider: Send + Sync {
@@ -53,8 +108,7 @@ impl OsSourceProvider {
 
     /// Creates an OS filesystem provider confined to `root`.
     pub fn with_root(root: PathBuf) -> Result<Self, String> {
-        let canon = fs::canonicalize(&root)
-            .map_err(|e| format!("failed to canonicalize root `{}`: {e}", root.display()))?;
+        let canon = canonicalize_normalized(&root)?;
         Ok(Self {
             sandbox_root: Some(canon),
         })
@@ -62,14 +116,12 @@ impl OsSourceProvider {
 
     fn resolve_os_path(&self, path: &Path) -> Result<PathBuf, String> {
         let Some(root) = &self.sandbox_root else {
-            return Ok(path.to_path_buf());
+            return Ok(normalize_fs_path(path));
         };
         if path.is_absolute() {
             for ancestor in path.ancestors() {
                 if ancestor.exists() {
-                    let canon_anc = fs::canonicalize(ancestor).map_err(|e| {
-                        format!("failed to canonicalize `{}`: {e}", ancestor.display())
-                    })?;
+                    let canon_anc = canonicalize_normalized(ancestor)?;
                     if !canon_anc.starts_with(root) {
                         return Err(format!(
                             "path `{}` escapes sandbox root `{}`",
@@ -78,7 +130,7 @@ impl OsSourceProvider {
                         ));
                     }
                     let suffix = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
-                    return Ok(canon_anc.join(suffix));
+                    return Ok(normalize_fs_path(&canon_anc.join(suffix)));
                 }
             }
             return Err(format!(
@@ -126,8 +178,7 @@ impl SourceProvider for OsSourceProvider {
 
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, String> {
         let resolved = self.resolve_os_path(path)?;
-        let canon = fs::canonicalize(&resolved)
-            .map_err(|e| format!("failed to canonicalize `{}`: {e}", resolved.display()))?;
+        let canon = canonicalize_normalized(&resolved)?;
         if let Some(root) = &self.sandbox_root
             && !canon.starts_with(root)
         {
@@ -142,7 +193,11 @@ impl SourceProvider for OsSourceProvider {
 
     fn resolve_contained(&self, root: &Path, rel: &Path) -> Result<PathBuf, String> {
         let canon_root = self.canonicalize(root)?;
-        crate::runtime::resolve_contained_path(&canon_root, rel)
+        crate::runtime::resolve_contained_path(&canon_root, rel).map(|p| normalize_fs_path(&p))
+    }
+
+    fn join(&self, base: &Path, rel: &Path) -> PathBuf {
+        normalize_fs_path(&base.join(rel))
     }
 }
 

@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::vfs::{OsSourceProvider, SourceProvider};
+use crate::vfs::{
+    OsSourceProvider, SourceProvider, display_path_slashes, has_windows_drive_prefix,
+};
 
 const CODE_MISSING_MANIFEST: DiagnosticCode = DiagnosticCode::from_static("E03003");
 const CODE_TOML_SYNTAX: DiagnosticCode = DiagnosticCode::from_static("E03004");
@@ -283,7 +285,7 @@ pub fn find_manifest_root_with_provider(
     bag.push(
         Diagnostic::error(
             CODE_MISSING_MANIFEST,
-            Span::new(start_dir.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+            Span::new(display_path_slashes(start_dir), 1, 1, ByteRange::new(0, 0)),
             format!(
                 "could not find `{MANIFEST_FILENAME}` in `{}` or any parent directory",
                 start_dir.display()
@@ -1502,11 +1504,20 @@ fn validate_dependencies_section(
                             )),
                         },
                         "path" => match &v.value {
-                            TomlValue::String(s) if !s.trim().is_empty() => path = Some(s.clone()),
-                            TomlValue::String(_) => bag.push(Diagnostic::error(
+                            TomlValue::String(s) if is_valid_dependency_path(s) => {
+                                path = Some(s.clone())
+                            }
+                            TomlValue::String(s) if s.trim().is_empty() => bag.push(Diagnostic::error(
                                 CODE_MANIFEST_SCHEMA,
                                 v.span.clone(),
                                 format!("`dependencies.{name}.path` must not be empty"),
+                            )),
+                            TomlValue::String(s) => bag.push(Diagnostic::error(
+                                CODE_MANIFEST_SCHEMA,
+                                v.span.clone(),
+                                format!(
+                                    "invalid `dependencies.{name}.path` `{s}` (must be a forward-slash `/` relative path)"
+                                ),
                             )),
                             other => bag.push(Diagnostic::error(
                                 CODE_MANIFEST_SCHEMA,
@@ -1707,8 +1718,25 @@ fn is_valid_edition(ed: &str) -> bool {
         && ed.parse::<u32>().is_ok_and(|year| year >= 2024)
 }
 
+fn is_valid_dependency_path(path_str: &str) -> bool {
+    if path_str.trim().is_empty()
+        || path_str.contains('\\')
+        || path_str.contains('\0')
+        || path_str.starts_with('/')
+        || has_windows_drive_prefix(path_str)
+    {
+        return false;
+    }
+    !Path::new(path_str).is_absolute()
+}
+
 fn is_valid_relative_path(path_str: &str) -> bool {
-    if path_str.is_empty() || path_str.contains('\\') {
+    if path_str.is_empty()
+        || path_str.contains('\\')
+        || path_str.contains('\0')
+        || path_str.starts_with('/')
+        || has_windows_drive_prefix(path_str)
+    {
         return false;
     }
     let path = Path::new(path_str);

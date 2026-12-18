@@ -189,7 +189,7 @@ fn default_libpeghs() -> Result<Option<Arc<LoadedPegGrammar>>, DiagnosticBag> {
 
 const fn libpeghs_available() -> bool {
     cfg!(all(
-        unix,
+        any(unix, windows),
         not(target_env = "musl"),
         not(target_arch = "wasm32")
     ))

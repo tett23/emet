@@ -496,7 +496,7 @@ pub fn run_lint_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
     }
 
     for path in standalone_files {
-        let label = path.to_string_lossy().into_owned();
+        let label = crate::vfs::display_path_slashes(&path);
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {

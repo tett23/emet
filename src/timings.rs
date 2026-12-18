@@ -419,7 +419,12 @@ fn module_prefix(test_id: &str) -> &str {
 fn timings_err(path: &Path, message: String) -> Box<Diagnostic> {
     Box::new(Diagnostic::error(
         CODE_TIMINGS_CORRUPT,
-        Span::new(path.display().to_string(), 1, 1, ByteRange::new(0, 0)),
+        Span::new(
+            crate::vfs::display_path_slashes(path),
+            1,
+            1,
+            ByteRange::new(0, 0),
+        ),
         message,
     ))
 }

@@ -2039,7 +2039,7 @@ pub fn run_fmt_cli_with_stdin<R: Read>(
     let mut any_error = false;
 
     for path in targets {
-        let label = path.to_string_lossy().into_owned();
+        let label = crate::vfs::display_path_slashes(&path);
         let raw = match measure_opt_us(fmt_prof.as_mut().map(|p| &mut p.read_us), || {
             fs::read_to_string(&path)
         }) {

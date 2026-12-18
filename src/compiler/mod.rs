@@ -72,7 +72,7 @@ Usage:
 Options:
   -o <OUTPUT>            Write compiled output to <OUTPUT> (use `-` for stdout)
       --emit <KIND>      Output artifact kind: auto, wasm, mcore-ir, exe, obj, staticlib, or sharedlib (default: auto)
-      --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl)
+      --target <TRIPLE>  Target triple (wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, x86_64-pc-windows-gnu, x86_64-pc-windows-msvc)
       --release          Enable optimizations (default)
       --no-opt           Disable mCore optimizations
       --no-tail-call     Disable WebAssembly return_call tail-call emission
@@ -146,6 +146,8 @@ pub enum TargetTriple {
     Aarch64UnknownLinuxGnu,
     X86_64UnknownLinuxGnu,
     X86_64UnknownLinuxMusl,
+    X86_64PcWindowsGnu,
+    X86_64PcWindowsMsvc,
 }
 
 impl TargetTriple {
@@ -159,6 +161,8 @@ impl TargetTriple {
             "aarch64-unknown-linux-gnu" => Ok(Self::Aarch64UnknownLinuxGnu),
             "x86_64-unknown-linux-gnu" => Ok(Self::X86_64UnknownLinuxGnu),
             "x86_64-unknown-linux-musl" => Ok(Self::X86_64UnknownLinuxMusl),
+            "x86_64-pc-windows-gnu" => Ok(Self::X86_64PcWindowsGnu),
+            "x86_64-pc-windows-msvc" => Ok(Self::X86_64PcWindowsMsvc),
             other => Err(format!("unsupported target triple `{other}`")),
         }
     }
@@ -173,6 +177,8 @@ impl TargetTriple {
             Self::Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
             Self::X86_64UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
             Self::X86_64UnknownLinuxMusl => "x86_64-unknown-linux-musl",
+            Self::X86_64PcWindowsGnu => "x86_64-pc-windows-gnu",
+            Self::X86_64PcWindowsMsvc => "x86_64-pc-windows-msvc",
         }
     }
 
@@ -186,6 +192,8 @@ impl TargetTriple {
             Self::Aarch64UnknownLinuxGnu => mimoid::TargetTriple::Aarch64UnknownLinuxGnu,
             Self::X86_64UnknownLinuxGnu => mimoid::TargetTriple::X86_64UnknownLinuxGnu,
             Self::X86_64UnknownLinuxMusl => mimoid::TargetTriple::X86_64UnknownLinuxMusl,
+            Self::X86_64PcWindowsGnu => mimoid::TargetTriple::X86_64PcWindowsGnu,
+            Self::X86_64PcWindowsMsvc => mimoid::TargetTriple::X86_64PcWindowsMsvc,
         }
     }
 
@@ -198,9 +206,15 @@ impl TargetTriple {
     }
 
     #[must_use]
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc)
+    }
+
+    #[must_use]
     pub const fn default_extension(self) -> &'static str {
         match self {
             Self::Wasm32UnknownUnknown | Self::Wasm32WasiP1 | Self::Wasm32WasiP2 => "wasm",
+            Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc => "obj",
             _ => "o",
         }
     }
@@ -215,11 +229,27 @@ impl TargetTriple {
             return "wasm";
         }
         match emit {
-            EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm => "",
-            EmitKind::Obj => "o",
-            EmitKind::StaticLib => "a",
+            EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm => {
+                if self.is_windows() {
+                    "exe"
+                } else {
+                    ""
+                }
+            }
+            EmitKind::Obj => {
+                if self.is_windows() {
+                    "obj"
+                } else {
+                    "o"
+                }
+            }
+            EmitKind::StaticLib => match self {
+                Self::X86_64PcWindowsMsvc => "lib",
+                _ => "a",
+            },
             EmitKind::SharedLib => match self {
                 Self::Aarch64AppleDarwin => "dylib",
+                Self::X86_64PcWindowsGnu | Self::X86_64PcWindowsMsvc => "dll",
                 _ => "so",
             },
             EmitKind::McoreIr => "mcore",
@@ -459,7 +489,7 @@ pub fn compile_and_run_compiled(
 }
 
 fn derive_stdlib_module_name(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = crate::vfs::display_path_slashes(path);
     let mod_name = if let Some((_, after)) = raw.rsplit_once("/stdlib/") {
         after
             .strip_suffix(".emet")
@@ -1165,7 +1195,7 @@ fn parse_single_build_file_profiled(
     stderr: &mut dyn Write,
     mut profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<(String, String, SourceMap, Module), i32> {
-    let file_label = resolved_input.to_string_lossy().into_owned();
+    let file_label = crate::vfs::display_path_slashes(resolved_input);
     let mut bag = DiagnosticBag::new();
     let source = {
         let timer = profile.as_ref().map(|_| ProfileTimer::start());
@@ -1706,8 +1736,10 @@ fn resolve_build_input(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathB
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let project_root = find_manifest_root(search_dir).ok().filter(|root| {
-            let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let abs_root = crate::vfs::canonicalize_normalized(root)
+                .unwrap_or_else(|_| crate::vfs::normalize_fs_path(root));
+            let abs_path = crate::vfs::canonicalize_normalized(path)
+                .unwrap_or_else(|_| crate::vfs::normalize_fs_path(path));
             abs_path.starts_with(&abs_root)
         });
         return Ok((path.to_path_buf(), project_root));
@@ -1748,7 +1780,7 @@ fn invoke_mimoid_mcore_ir(
         .arg(cfg.target.as_str());
     if !cfg.emit.to_mimoid().is_library() && cfg.emit != EmitKind::Obj {
         if let Some(ext) = output.extension().and_then(|e| e.to_str())
-            && ext == "o"
+            && matches!(ext, "o" | "obj")
         {
             cmd.arg("--emit").arg("obj");
         }

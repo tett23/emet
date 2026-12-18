@@ -28,6 +28,10 @@ fn host_target() -> TargetTriple {
         TargetTriple::Aarch64UnknownLinuxGnu
     } else if cfg!(all(target_os = "linux", target_env = "musl")) {
         TargetTriple::X86_64UnknownLinuxMusl
+    } else if cfg!(all(target_os = "windows", target_env = "gnu")) {
+        TargetTriple::X86_64PcWindowsGnu
+    } else if cfg!(target_os = "windows") {
+        TargetTriple::X86_64PcWindowsMsvc
     } else {
         TargetTriple::X86_64UnknownLinuxGnu
     }
