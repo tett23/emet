@@ -431,7 +431,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 
 ## 診断コードと CLI
 
-単一バイナリ `emet` の配下に 8 つの主要サブコマンドを備え、すべての診断は前述の診断三原則（1 つの原因に 1 つのコード、diagnostics の決定性、一括収集）に従う（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）。
+単一バイナリ `emet` の配下に 9 つの主要サブコマンドを備え、すべての診断は前述の診断三原則（1 つの原因に 1 つのコード、diagnostics の決定性、一括収集）に従う（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md)、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）。
 
 ### 診断コードと出力規約
 
@@ -462,6 +462,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | サブコマンド | 役割 | 主な仕様と参照 ADR |
 | --- | --- | --- |
 | `emet build` | WebAssembly、ネイティブ実行形式、ライブラリ、または `.mcore` へビルドする | `emet.toml` 起点解決、`-o`（`-` で標準出力）、`--emit <auto\|wasm\|mcore-ir\|exe\|obj\|staticlib\|sharedlib>`、`--target`、`--concurrency <single-thread\|multi-thread>`（既定 `single-thread`）、内蔵 `mimoid` クレート、任意オーバーライド `--mimoid`（`MIMOID` 環境変数）および `--emetc` / `--emetc-mcore-ir`、`--link-mcor <PATH>`、`--no-opt`、`--dump-mcore`、`--dump-mssa`、`--stats`、`--profile`、`--profile-json`、`--format`、`OnceLock` 固定マップ共有と単一走査インプレース最適化（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0016](adr/0016-emit-binary-mcore-ir.md), [ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md), [ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md), [ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md), [ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md), [ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)） |
+| `emet check` | 成果物を出力せずにコンパイル可否を検査する | 単一 `.emet` または `emet.toml` プロジェクト（省略時 `.`）に対して型、効果、およびパターンの検査、`mCore` 降下（`--no-opt` 時は最適化省略）、および `mcore-ir` 降下までを実行し、`mimoid` コード生成とファイル出力は行わない。`--target`（既定 `wasm32-unknown-unknown`）、`--emit`（既定 `auto`）、`--stdlib`、`--no-opt`、および `--format human\|json`（既定 `human`）を受け付け、成功 `0`、コンパイルまたはターゲット不整合の診断 `1`、引数誤りまたは入力不在 `2` で終了する（[ADR 0101](adr/0101-add-check-subcommand.md)） |
 | `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | バイナリ履歴最適化、`--profile`、`--profile-json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、`--profile`、`--profile-json`、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
@@ -808,3 +809,4 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - [ADR 0096: peg-hs を HEAD（5d4e8fc）へ更新し highlight 生成機能に追従する](adr/0096-sync-peg-hs-head-and-highlight-generation.md)（`accepted`）
 - [ADR 0097: Windows ネイティブターゲット向け静的ライブラリ対応と CI 検証](adr/0097-support-windows-native-staticlib-and-ci.md)（`accepted`）
 - [ADR 0098: mimoid 最新 HEAD（755c177）への更新とマルチスレッド実行・並列コンパイル対応](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)（`accepted`）
+- [ADR 0101: コンパイル可否のみを検査する check サブコマンドを追加する](adr/0101-add-check-subcommand.md)（`accepted`）
