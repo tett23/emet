@@ -215,7 +215,6 @@ main = badLen (LocalBS 1)
 }
 
 #[test]
-#[ignore = "requires mimoid ADR 0134 (derived_instances_with_parser for Data.Char)"]
 fn adr0112_i2_separate_hs_std_text_from_emet_std_text() {
     let dir = unique_temp_dir("i2_distinct_text");
     let manifest_toml = r#"
