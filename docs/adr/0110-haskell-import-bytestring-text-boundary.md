@@ -1,6 +1,6 @@
 # ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
