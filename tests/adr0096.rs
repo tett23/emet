@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use emet::peg_json::resolve_peg_hs_bin;
 
-const EXPECTED_PEG_HS_REV: &str = "5d4e8fcb3013691b0b10afc52bbdef66b0ac9b24";
-const EXPECTED_PEG_HS_SHORT: &str = "5d4e8fc";
+const EXPECTED_PEG_HS_REV: &str = "3ed752b7a09c9a9a02783a45ac112732677bf84f";
+const EXPECTED_PEG_HS_SHORT: &str = "3ed752b";
 const OLD_PEG_HS_SHORT: &str = "5c9e704";
 
 fn repo_root() -> &'static Path {

@@ -1,6 +1,6 @@
 # ADR 0100: peg-hs を HEAD（3ed752b）へ更新する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
