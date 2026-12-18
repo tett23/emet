@@ -1154,32 +1154,51 @@ mod imp {
         strip_hs_qual(raw).to_owned()
     }
 
-    fn hs_ty_to_emet(ty: &hty::Ty, data_map: &BTreeMap<String, String>) -> EmetTy {
+    fn hs_ty_to_emet(
+        ty: &hty::Ty,
+        data_map: &BTreeMap<String, String>,
+        map_bytestring_text: bool,
+    ) -> EmetTy {
         match ty.spine() {
             (hty::Ty::Con(c), args) if c == "->" && args.len() == 2 => EmetTy::Fun {
                 multiplicity: Multiplicity::Many,
                 param_name: None,
-                param: Box::new(hs_ty_to_emet(args[0], data_map)),
+                param: Box::new(hs_ty_to_emet(args[0], data_map, map_bytestring_text)),
                 effect: EffRow::pure(),
-                ret: Box::new(hs_ty_to_emet(args[1], data_map)),
+                ret: Box::new(hs_ty_to_emet(args[1], data_map, map_bytestring_text)),
             },
             (hty::Ty::Con(c), args) if (c == "[]" || c == "Prelude.[]") && args.len() == 1 => {
-                EmetTy::List(Box::new(hs_ty_to_emet(args[0], data_map)))
+                EmetTy::List(Box::new(hs_ty_to_emet(
+                    args[0],
+                    data_map,
+                    map_bytestring_text,
+                )))
             }
             (hty::Ty::Con(c), args)
                 if (c == "Maybe" || c == "Prelude.Maybe") && args.len() == 1 =>
             {
-                EmetTy::Maybe(Box::new(hs_ty_to_emet(args[0], data_map)))
+                EmetTy::Maybe(Box::new(hs_ty_to_emet(
+                    args[0],
+                    data_map,
+                    map_bytestring_text,
+                )))
             }
             (hty::Ty::Con(c), args)
                 if c.starts_with("(,") && args.len() == c.len().saturating_sub(1) =>
             {
-                EmetTy::Tuple(args.iter().map(|a| hs_ty_to_emet(a, data_map)).collect())
+                EmetTy::Tuple(
+                    args.iter()
+                        .map(|a| hs_ty_to_emet(a, data_map, map_bytestring_text))
+                        .collect(),
+                )
             }
             (hty::Ty::Con(c), args) if !args.is_empty() => {
                 let head = EmetTy::Con(resolve_emet_hs_con_name(c, data_map));
                 args.iter().fold(head, |acc, arg| {
-                    EmetTy::App(Box::new(acc), Box::new(hs_ty_to_emet(arg, data_map)))
+                    EmetTy::App(
+                        Box::new(acc),
+                        Box::new(hs_ty_to_emet(arg, data_map, map_bytestring_text)),
+                    )
                 })
             }
             _ => match ty {
@@ -1192,17 +1211,39 @@ mod imp {
                     "String" => EmetTy::List(Box::new(EmetTy::Char)),
                     "()" => EmetTy::Unit,
                     "Double" | "Float" => EmetTy::Rat,
+                    _ if map_bytestring_text
+                        && matches!(
+                            c.as_str(),
+                            "ByteString"
+                                | "Data.ByteString.ByteString"
+                                | "Data.ByteString.Internal.ByteString"
+                        ) =>
+                    {
+                        EmetTy::Con("ByteString".to_owned())
+                    }
+                    _ if map_bytestring_text
+                        && matches!(
+                            c.as_str(),
+                            "Text" | "Data.Text.Text" | "Data.Text.Internal.Text"
+                        ) =>
+                    {
+                        EmetTy::Con("Text".to_owned())
+                    }
                     _ => EmetTy::Con(resolve_emet_hs_con_name(c, data_map)),
                 },
                 hty::Ty::App(f, a) => EmetTy::App(
-                    Box::new(hs_ty_to_emet(f, data_map)),
-                    Box::new(hs_ty_to_emet(a, data_map)),
+                    Box::new(hs_ty_to_emet(f, data_map, map_bytestring_text)),
+                    Box::new(hs_ty_to_emet(a, data_map, map_bytestring_text)),
                 ),
             },
         }
     }
 
-    fn hs_scheme_to_emet(scheme: &hty::Scheme, data_map: &BTreeMap<String, String>) -> EmetScheme {
+    fn hs_scheme_to_emet(
+        scheme: &hty::Scheme,
+        data_map: &BTreeMap<String, String>,
+        map_bytestring_text: bool,
+    ) -> EmetScheme {
         let mut var_kinds = BTreeMap::new();
         for i in 0..scheme.ngen {
             var_kinds.insert(hs_gen_var_name(i), Kind::Star);
@@ -1212,14 +1253,14 @@ mod imp {
             .iter()
             .map(|p| ClassConstraint {
                 class_name: strip_hs_qual(&p.class).to_owned(),
-                args: vec![hs_ty_to_emet(&p.ty, data_map)],
+                args: vec![hs_ty_to_emet(&p.ty, data_map, map_bytestring_text)],
             })
             .collect();
         EmetScheme {
             constraints,
             var_kinds,
             kind_vars: Vec::new(),
-            ty: hs_ty_to_emet(&scheme.ty, data_map),
+            ty: hs_ty_to_emet(&scheme.ty, data_map, map_bytestring_text),
         }
     }
 
@@ -1454,7 +1495,8 @@ mod imp {
                     .copied()
                     .unwrap_or_else(|| ctor_hash_u32(&hs_ctor_name));
                 let (param_b_tys, _) = split_hs_fun_ty(&c.scheme.ty, &data_map);
-                let emet_scheme = hs_scheme_to_emet(&c.scheme, &data_map);
+                let emet_scheme =
+                    hs_scheme_to_emet(&c.scheme, &data_map, !dep_name.starts_with("hs::"));
                 let (emet_field_tys, emet_ret_ty) = split_emet_fun_ty(&emet_scheme.ty);
                 let mut qvars = BTreeSet::new();
                 for i in 0..c.scheme.ngen {
@@ -1505,7 +1547,8 @@ mod imp {
             let wrapper_symbol = format!("{wrap_prefix}{}", sanitize_ident(&exp.name));
             let ret_wrapper_symbol = format!("{ret_prefix}{}", sanitize_ident(&exp.name));
             let (param_tys, ret_ty) = split_hs_fun_ty(&exp.scheme.ty, &data_map);
-            let emet_scheme = hs_scheme_to_emet(&exp.scheme, &data_map);
+            let emet_scheme =
+                hs_scheme_to_emet(&exp.scheme, &data_map, !dep_name.starts_with("hs::"));
 
             if exp.scheme.preds.is_empty() {
                 bridge_gen.emit_emet_to_hs_wrapper(

@@ -262,7 +262,7 @@ hs_bridge = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
 import hs::Data::Map::Strict::{Map, singleton}
-import hs::Data::ByteString::{ByteString, pack}
+import std::Data::ByteString
 import hs_bridge::{lookupMapOrZero, bsLen}
 
 k7 :: Int
@@ -274,8 +274,8 @@ v39 = 39
 mkMap :: hs::Data::Map::Strict::Map Int Int
 mkMap = singleton k7 v39
 
-mkBs :: hs::Data::ByteString::ByteString
-mkBs = pack [65, 66, 67]
+mkBs :: ByteString
+mkBs = ByteString.pack [65, 66, 67]
 
 pub main :: Int
 main = lookupMapOrZero 7 mkMap + bsLen mkBs
