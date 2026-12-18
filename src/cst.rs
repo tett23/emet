@@ -3367,7 +3367,8 @@ pub(crate) mod record {
             if seen.insert(super::source_hash(&source)) {
                 let name = f
                     .strip_prefix(&root)
-                    .map_or_else(|_| f.display().to_string(), |p| p.display().to_string());
+                    .map_or_else(|_| f.display().to_string(), |p| p.display().to_string())
+                    .replace('\\', "/");
                 out.push(Entry { name, source });
             }
         }
