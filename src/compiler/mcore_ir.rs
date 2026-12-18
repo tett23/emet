@@ -82,6 +82,9 @@ pub enum FrontendValType {
     Unknown,
     HostOpaque,
     Float64,
+    Bytes,
+    Simd128,
+    Simd256,
 }
 
 /// Classification for built-in runtime functions declared in `mcore-ir v1`.
@@ -864,19 +867,35 @@ impl FrontendCoreModule {
     fn has_v2_features(&self) -> bool {
         !self.host_effects.is_empty()
             || self.ctors.iter().any(|c| {
-                c.field_types
-                    .iter()
-                    .any(|vt| matches!(vt, FrontendValType::HostOpaque | FrontendValType::Float64))
+                c.field_types.iter().any(|vt| {
+                    matches!(
+                        vt,
+                        FrontendValType::HostOpaque
+                            | FrontendValType::Float64
+                            | FrontendValType::Bytes
+                            | FrontendValType::Simd128
+                            | FrontendValType::Simd256
+                    )
+                })
             })
             || self.funcs.iter().any(|f| {
                 matches!(
                     f.ret_type,
-                    FrontendValType::HostOpaque | FrontendValType::Float64
-                ) || f
-                    .param_types
-                    .iter()
-                    .any(|vt| matches!(vt, FrontendValType::HostOpaque | FrontendValType::Float64))
-                    || !f.unique_params.is_empty()
+                    FrontendValType::HostOpaque
+                        | FrontendValType::Float64
+                        | FrontendValType::Bytes
+                        | FrontendValType::Simd128
+                        | FrontendValType::Simd256
+                ) || f.param_types.iter().any(|vt| {
+                    matches!(
+                        vt,
+                        FrontendValType::HostOpaque
+                            | FrontendValType::Float64
+                            | FrontendValType::Bytes
+                            | FrontendValType::Simd128
+                            | FrontendValType::Simd256
+                    )
+                }) || !f.unique_params.is_empty()
                     || f.inline_hint != FrontendInlineHint::None
                     || expr_has_v2_only(&f.body)
             })
@@ -3221,6 +3240,9 @@ const fn val_type_tag(vt: FrontendValType) -> u8 {
         FrontendValType::Unknown => 3,
         FrontendValType::HostOpaque => 4,
         FrontendValType::Float64 => 5,
+        FrontendValType::Bytes => 6,
+        FrontendValType::Simd128 => 7,
+        FrontendValType::Simd256 => 8,
     }
 }
 
@@ -3232,6 +3254,9 @@ fn decode_val_type(tag: u8, version: u16) -> Result<FrontendValType, DiagnosticB
         3 => Ok(FrontendValType::Unknown),
         4 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::HostOpaque),
         5 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::Float64),
+        6 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::Bytes),
+        7 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::Simd128),
+        8 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => Ok(FrontendValType::Simd256),
         _ => Err(err_bag(
             CODE_INVALID_INDEX_OR_TAG,
             format!("invalid ValType tag {tag} for mcore-ir version {version}"),
