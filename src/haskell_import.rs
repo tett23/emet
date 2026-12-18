@@ -1399,13 +1399,18 @@ mod imp {
                 );
             }
 
+            let wrapper_arity = if exp.scheme.preds.is_empty() {
+                param_tys.len()
+            } else {
+                exp.arity
+            };
             exports.push(HaskellExportBridge {
                 name: exp.name,
                 raw_core_symbol: exp.core_symbol,
                 prefixed_core_symbol,
                 wrapper_symbol,
                 ret_wrapper_symbol,
-                arity: exp.arity,
+                arity: wrapper_arity,
                 core_params_len,
                 emet_scheme,
                 param_tys,
