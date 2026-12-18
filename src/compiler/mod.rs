@@ -1,6 +1,7 @@
 //! Compiler pipeline (`mCore` -> `mcore-ir` -> `mimoid`, plus `mSSA` VM)
 //! and `emet build` CLI driver (ADR 0006, ADR 0016, ADR 0017, ADR 0023, ADR 0025).
 
+mod byte_text_lowering;
 pub mod mcore;
 pub mod mcore_ir;
 pub mod mssa;

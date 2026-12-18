@@ -30,6 +30,190 @@ pub struct HaskellSourceFile {
 pub struct HaskellDepSources {
     pub dep_name: String,
     pub files: Vec<HaskellSourceFile>,
+    /// Verified extension names extracted from `.cabal` `default-extensions` and `default-language`.
+    pub default_extensions: Vec<String>,
+}
+
+const SAFE_SUGAR_EXTENSIONS: &[&str] = &[
+    "OverloadedStrings",
+    "LambdaCase",
+    "BangPatterns",
+    "ScopedTypeVariables",
+    "MultiWayIf",
+    "TupleSections",
+    "PatternSynonyms",
+    "ViewPatterns",
+    "Haskell2010",
+];
+
+const GHC2021_SAFE_SUGAR_EXTENSIONS: &[&str] = &["BangPatterns", "TupleSections"];
+
+fn is_harmless_negative_extension(ext: &str) -> bool {
+    ext.starts_with("No") && ext.len() > 2 && ext.as_bytes()[2].is_ascii_uppercase()
+}
+
+fn is_allowed_haskell_extension(ext: &str) -> bool {
+    SAFE_SUGAR_EXTENSIONS.contains(&ext) || is_harmless_negative_extension(ext)
+}
+
+fn push_unique_extension(out: &mut Vec<String>, ext: &str) {
+    if !out.iter().any(|existing| existing == ext) {
+        out.push(ext.to_owned());
+    }
+}
+
+/// Validates a Haskell source against `StrictHaskell2010SafeSugar` (ADR 0111):
+/// allows only safe-sugar `LANGUAGE` extensions and rejects `foreign import` / `foreign export`.
+pub fn validate_haskell_safe_sugar_source(
+    source: &str,
+    file_label: &str,
+) -> Result<(), Box<Diagnostic>> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut prev_word = String::new();
+    let mut prev_was_ident_char = false;
+
+    while i < len {
+        // Line comment `-- ...`
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment or pragma `{- ... -}` / `{-# ... #-}`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'-' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            if i + 2 < len && bytes[i + 2] == b'#' {
+                let pragma_start = i + 3;
+                if let Some(rel_end) = source[pragma_start..].find("#-}") {
+                    let pragma = &source[pragma_start..pragma_start + rel_end];
+                    let mut tokens = pragma
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|w| !w.is_empty());
+                    if tokens
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("LANGUAGE"))
+                    {
+                        let body = pragma.trim();
+                        let rest = body
+                            .get(8..)
+                            .unwrap_or("")
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                        for raw_ext in rest.split(',') {
+                            let ext = raw_ext.trim();
+                            if ext.is_empty() {
+                                continue;
+                            }
+                            if !is_allowed_haskell_extension(ext) {
+                                return Err(Box::new(Diagnostic::error(
+                                    CODE_HASKELL_IMPORT,
+                                    Span::new(file_label, 1, 1, ByteRange::new(0, 0)),
+                                    format!(
+                                        "StrictHaskell2010SafeSugar rejects GHC LANGUAGE extension `{ext}` in `{{-#{}#-}}`",
+                                        pragma.trim()
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+                    i = pragma_start + rel_end + 3;
+                    continue;
+                }
+            }
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'{' && bytes[i + 1] == b'-' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'-' && bytes[i + 1] == b'}' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                i = len;
+            }
+            continue;
+        }
+        // String literal
+        if bytes[i] == b'"' {
+            prev_word.clear();
+            prev_was_ident_char = false;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal (when `'` is not a prime suffix on an identifier)
+        if bytes[i] == b'\'' && !prev_was_ident_char {
+            prev_word.clear();
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Identifier / keyword token
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\'')
+            {
+                i += 1;
+            }
+            let word = &source[start..i];
+            if prev_word == "foreign" && (word == "import" || word == "export") {
+                return Err(Box::new(Diagnostic::error(
+                    CODE_HASKELL_IMPORT,
+                    Span::new(file_label, 1, 1, ByteRange::new(0, 0)),
+                    format!("StrictHaskell2010SafeSugar rejects FFI declaration 'foreign {word}'"),
+                )));
+            }
+            prev_word.clear();
+            prev_word.push_str(word);
+            prev_was_ident_char = true;
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() {
+            prev_was_ident_char = true;
+            prev_word.clear();
+            i += 1;
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            prev_word.clear();
+        }
+        prev_was_ident_char = false;
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Type-directed boundary representation used to bridge Emet strict values and
@@ -41,6 +225,8 @@ pub enum HsBoundaryTy {
     Char,
     Unit,
     Float,
+    ByteString,
+    Text,
     List(Box<HsBoundaryTy>),
     Maybe(Box<HsBoundaryTy>),
     Either(Box<HsBoundaryTy>, Box<HsBoundaryTy>),
@@ -200,32 +386,25 @@ pub fn collect_haskell_dep_sources(
     overlay: &BTreeMap<PathBuf, String>,
 ) -> Result<HaskellDepSources, DiagnosticBag> {
     let mut bag = DiagnosticBag::new();
+    if !crate::manifest::is_valid_dependency_path(rel_path) {
+        bag.push(Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+            format!(
+                "invalid path `{rel_path}` for Haskell dependency `{dep_name}`: must be a forward-slash `/` relative path"
+            ),
+        ));
+        return Err(bag);
+    }
+
     let canon_root = provider
         .canonicalize(root_dir)
         .unwrap_or_else(|_| crate::vfs::normalize_fs_path(root_dir));
-    let target = match provider.resolve_contained(&canon_root, Path::new(rel_path)) {
-        Ok(p) => p,
-        Err(reason) => {
-            let candidate = provider.join(root_dir, Path::new(rel_path));
-            let norm = normalize_path(&candidate);
-            if overlay.contains_key(&norm) && !reason.contains("symlink") {
-                norm
-            } else {
-                bag.push(Diagnostic::error(
-                    CODE_HASKELL_IMPORT,
-                    Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
-                    format!(
-                        "invalid path `{rel_path}` for Haskell dependency `{dep_name}`: {reason}"
-                    ),
-                ));
-                return Err(bag);
-            }
-        }
-    };
+    let target = resolve_haskell_dep_target(&canon_root, root_dir, rel_path, provider, overlay);
 
     let mut hs_paths = Vec::new();
     let norm_target = normalize_path(&target);
-    if provider.is_file(&target) || overlay.contains_key(&norm_target) {
+    let is_single_hs_file = if provider.is_file(&target) || overlay.contains_key(&norm_target) {
         if target.extension().and_then(|e| e.to_str()) != Some("hs") {
             bag.push(Diagnostic::error(
                 CODE_HASKELL_IMPORT,
@@ -237,6 +416,7 @@ pub fn collect_haskell_dep_sources(
             return Err(bag);
         }
         hs_paths.push(target.clone());
+        true
     } else if provider.is_dir(&target) {
         collect_hs_files_recursive(&target, provider, &mut hs_paths);
         for ov_path in overlay.keys() {
@@ -247,6 +427,7 @@ pub fn collect_haskell_dep_sources(
                 hs_paths.push(ov_path.clone());
             }
         }
+        false
     } else {
         // Check if overlay contains virtual files under `norm_target/`.
         let prefix = if norm_target.as_os_str().is_empty() {
@@ -262,7 +443,8 @@ pub fn collect_haskell_dep_sources(
                 hs_paths.push(ov_path.clone());
             }
         }
-    }
+        false
+    };
 
     hs_paths.sort();
     hs_paths.dedup();
@@ -274,6 +456,14 @@ pub fn collect_haskell_dep_sources(
         ));
         return Err(bag);
     }
+
+    let default_extensions = collect_and_validate_cabal_extensions(
+        &target,
+        is_single_hs_file,
+        dep_name,
+        provider,
+        overlay,
+    )?;
 
     let norm_root_dir = crate::vfs::normalize_fs_path(root_dir);
     let mut files = Vec::with_capacity(hs_paths.len());
@@ -300,6 +490,10 @@ pub fn collect_haskell_dep_sources(
                 }
             }
         };
+        if let Err(diag) = validate_haskell_safe_sugar_source(&source, &rel_display) {
+            bag.push(*diag);
+            return Err(bag);
+        }
         files.push(HaskellSourceFile {
             path,
             rel_path: rel_display,
@@ -310,7 +504,243 @@ pub fn collect_haskell_dep_sources(
     Ok(HaskellDepSources {
         dep_name: dep_name.to_owned(),
         files,
+        default_extensions,
     })
+}
+
+fn resolve_haskell_dep_target(
+    canon_root: &Path,
+    root_dir: &Path,
+    rel_path: &str,
+    provider: &dyn SourceProvider,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> PathBuf {
+    let primary = normalize_path(&provider.join(canon_root, Path::new(rel_path)));
+    if provider.exists(&primary) || overlay_has_target(&primary, overlay) {
+        return primary;
+    }
+    let fallback = normalize_path(&provider.join(root_dir, Path::new(rel_path)));
+    if provider.exists(&fallback) || overlay_has_target(&fallback, overlay) {
+        return fallback;
+    }
+    primary
+}
+
+fn overlay_has_target(target: &Path, overlay: &BTreeMap<PathBuf, String>) -> bool {
+    if overlay.contains_key(target) {
+        return true;
+    }
+    let prefix = if target.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!("{}/", target.to_string_lossy().trim_end_matches('/'))
+    };
+    overlay
+        .keys()
+        .any(|p| p.to_string_lossy().starts_with(&prefix))
+}
+
+fn collect_and_validate_cabal_extensions(
+    target: &Path,
+    is_single_hs_file: bool,
+    dep_name: &str,
+    provider: &dyn SourceProvider,
+    overlay: &BTreeMap<PathBuf, String>,
+) -> Result<Vec<String>, DiagnosticBag> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let base_dir = if is_single_hs_file {
+        target.parent()
+    } else {
+        Some(target)
+    };
+    if let Some(dir) = base_dir {
+        search_dirs.push(normalize_path(dir));
+        if let Some(parent) = dir.parent() {
+            let norm_parent = normalize_path(parent);
+            if !search_dirs.contains(&norm_parent) {
+                search_dirs.push(norm_parent);
+            }
+        }
+    }
+
+    let mut cabal_files: Vec<PathBuf> = Vec::new();
+    for dir in &search_dirs {
+        if let Ok(names) = provider.read_dir_names(dir) {
+            for name in names {
+                if name.ends_with(".cabal") {
+                    let child = normalize_path(&provider.join(dir, Path::new(&name)));
+                    if provider.is_file(&child) && !cabal_files.contains(&child) {
+                        cabal_files.push(child);
+                    }
+                }
+            }
+        }
+        for ov_path in overlay.keys() {
+            if ov_path.extension().and_then(|e| e.to_str()) == Some("cabal")
+                && ov_path.parent().map(normalize_path).as_ref() == Some(dir)
+                && !cabal_files.contains(ov_path)
+            {
+                cabal_files.push(ov_path.clone());
+            }
+        }
+    }
+
+    cabal_files.sort();
+    cabal_files.dedup();
+    if cabal_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cabal_files.len() > 1 {
+        let joined = cabal_files
+            .iter()
+            .map(|p| crate::vfs::display_path_slashes(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(DiagnosticBag::new().with(Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+            format!("ambiguous `.cabal` files for Haskell dependency `{dep_name}`: {joined}"),
+        )));
+    }
+
+    let cabal_path = &cabal_files[0];
+    let cabal_display = crate::vfs::display_path_slashes(cabal_path);
+    let cabal_text = if let Some(ov) = overlay.get(cabal_path) {
+        ov.clone()
+    } else {
+        provider.read_file(cabal_path).map_err(|err| {
+            DiagnosticBag::new().with(Diagnostic::error(
+                CODE_HASKELL_IMPORT,
+                Span::new(cabal_display.clone(), 1, 1, ByteRange::new(0, 0)),
+                format!("failed to read `.cabal` file: {err}"),
+            ))
+        })?
+    };
+
+    parse_cabal_default_extensions(&cabal_text, &cabal_display)
+        .map_err(|diag| DiagnosticBag::new().with(*diag))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CabalField {
+    DefaultExtensions,
+    DefaultLanguage,
+}
+
+fn parse_cabal_default_extensions(
+    cabal_text: &str,
+    cabal_label: &str,
+) -> Result<Vec<String>, Box<Diagnostic>> {
+    let mut active: Option<(CabalField, usize)> = None;
+    let mut extensions = Vec::new();
+    let mut has_ghc2021 = false;
+
+    for raw_line in cabal_text.lines() {
+        let without_comment = strip_cabal_line_comment(raw_line);
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = without_comment
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+
+        if let Some((field, field_indent)) = active {
+            if indent > field_indent {
+                apply_cabal_field_value(
+                    field,
+                    trimmed,
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+                continue;
+            }
+            active = None;
+        }
+
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key_trimmed = key.trim();
+            if key_trimmed.eq_ignore_ascii_case("default-extensions") {
+                active = Some((CabalField::DefaultExtensions, indent));
+                apply_cabal_field_value(
+                    CabalField::DefaultExtensions,
+                    val.trim(),
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+            } else if key_trimmed.eq_ignore_ascii_case("default-language") {
+                active = Some((CabalField::DefaultLanguage, indent));
+                apply_cabal_field_value(
+                    CabalField::DefaultLanguage,
+                    val.trim(),
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                )?;
+            }
+        }
+    }
+
+    if has_ghc2021 {
+        for ext in GHC2021_SAFE_SUGAR_EXTENSIONS {
+            push_unique_extension(&mut extensions, ext);
+        }
+    }
+
+    Ok(extensions)
+}
+
+fn strip_cabal_line_comment(line: &str) -> &str {
+    match line.find("--") {
+        Some(idx) => &line[..idx],
+        None => line,
+    }
+}
+
+fn apply_cabal_field_value(
+    field: CabalField,
+    value: &str,
+    cabal_label: &str,
+    extensions: &mut Vec<String>,
+    has_ghc2021: &mut bool,
+) -> Result<(), Box<Diagnostic>> {
+    for token in value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        match field {
+            CabalField::DefaultExtensions => {
+                if !is_allowed_haskell_extension(token) {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{token}`"
+                        ),
+                    )));
+                }
+                push_unique_extension(extensions, token);
+            }
+            CabalField::DefaultLanguage => {
+                if token.eq_ignore_ascii_case("GHC2021") {
+                    *has_ghc2021 = true;
+                } else if !token.eq_ignore_ascii_case("Haskell2010") {
+                    return Err(Box::new(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-language `{token}`"
+                        ),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -432,12 +862,33 @@ fn type_expr_to_boundary_ty(ty: &TypeExpr) -> Option<HsBoundaryTy> {
             "Bool" => Some(HsBoundaryTy::Bool),
             "Char" => Some(HsBoundaryTy::Char),
             "Rat" | "Float" | "Double" => Some(HsBoundaryTy::Float),
+            "ByteString" | "Data.ByteString.ByteString" | "Data.ByteString.Internal.ByteString" => {
+                Some(HsBoundaryTy::ByteString)
+            }
+            "Text" | "Data.Text.Text" | "Data.Text.Internal.Text" => Some(HsBoundaryTy::Text),
             _ => Some(HsBoundaryTy::Data {
                 name: c.clone(),
                 qualified_name: c.clone(),
                 args: Vec::new(),
             }),
         },
+        TypeExpr::QualifiedCon(segs) => {
+            let joined = segs.join(".");
+            match joined.as_str() {
+                "Data.ByteString.ByteString" | "Data.ByteString.Internal.ByteString" => {
+                    Some(HsBoundaryTy::ByteString)
+                }
+                "Data.Text.Text" | "Data.Text.Internal.Text" => Some(HsBoundaryTy::Text),
+                _ => {
+                    let name = segs.last().cloned().unwrap_or_else(|| joined.clone());
+                    Some(HsBoundaryTy::Data {
+                        name,
+                        qualified_name: joined,
+                        args: Vec::new(),
+                    })
+                }
+            }
+        }
         TypeExpr::Tuple(elems) => {
             let mut conv = Vec::with_capacity(elems.len());
             for e in elems {
@@ -512,9 +963,9 @@ fn type_expr_to_boundary_sig(ty: &TypeExpr) -> Option<(Vec<HsBoundaryTy>, HsBoun
 mod imp {
     use super::*;
     use mimoid::frontend_ir::{
-        CycleMode, FrontendAlt, FrontendCoreModule as MfeCore, FrontendCtor, FrontendExpr,
-        FrontendFunc, FrontendValType, InlineHint, force_thunk_boundary, wrap_strict_to_lazy_call,
-        wrap_thunk_boundary,
+        BuiltinKind, CycleMode, FrontendAlt, FrontendBuiltin, FrontendCoreModule as MfeCore,
+        FrontendCtor, FrontendExpr, FrontendFunc, FrontendValType, InlineHint, PrimOp,
+        force_thunk_boundary, wrap_strict_to_lazy_call, wrap_thunk_boundary,
     };
     use mimoid_hs::types as hty;
     use mimoid_hs::{
@@ -541,7 +992,7 @@ mod imp {
 
         let hs_externals = build_hs_external_symbols(external_symbols);
         let opts = HaskellCompileOptions {
-            policy: HaskellSubsetPolicy::StrictHaskell2010,
+            policy: HaskellSubsetPolicy::Standard,
             external_symbols: hs_externals,
         };
         let std_opts = HaskellCompileOptions {
@@ -558,11 +1009,33 @@ mod imp {
         };
 
         for (dep_name, dep_src) in deps {
-            let files: Vec<(PathBuf, String)> = dep_src
-                .files
+            for ext in &dep_src.default_extensions {
+                if !super::is_allowed_haskell_extension(ext) {
+                    return Err(DiagnosticBag::new().with(Diagnostic::error(
+                        CODE_HASKELL_IMPORT,
+                        Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{ext}`"
+                        ),
+                    )));
+                }
+            }
+            let has_cabal_overloaded_strings = dep_src
+                .default_extensions
                 .iter()
-                .map(|f| (f.path.clone(), f.source.clone()))
-                .collect();
+                .any(|ext| ext == "OverloadedStrings");
+            let mut files: Vec<(PathBuf, String)> = Vec::with_capacity(dep_src.files.len());
+            for f in &dep_src.files {
+                super::validate_haskell_safe_sugar_source(&f.source, &f.rel_path)
+                    .map_err(|diag| DiagnosticBag::new().with(*diag))?;
+                let effective_src =
+                    if has_cabal_overloaded_strings && !f.source.contains("OverloadedStrings") {
+                        format!("{{-# LANGUAGE OverloadedStrings #-}} {}", f.source)
+                    } else {
+                        f.source.clone()
+                    };
+                files.push((f.path.clone(), effective_src));
+            }
             let first_file = dep_src
                 .files
                 .first()
@@ -781,6 +1254,17 @@ mod imp {
             (hty::Ty::Con(c), args) => {
                 let short = strip_hs_qual(c);
                 if args.is_empty() {
+                    match c.as_str() {
+                        "ByteString"
+                        | "Data.ByteString.ByteString"
+                        | "Data.ByteString.Internal.ByteString" => {
+                            return HsBoundaryTy::ByteString;
+                        }
+                        "Text" | "Data.Text.Text" | "Data.Text.Internal.Text" => {
+                            return HsBoundaryTy::Text;
+                        }
+                        _ => {}
+                    }
                     match short {
                         "Int" | "Integer" => return HsBoundaryTy::Int,
                         "Bool" => return HsBoundaryTy::Bool,
@@ -1040,13 +1524,18 @@ mod imp {
                 );
             }
 
+            let wrapper_arity = if exp.scheme.preds.is_empty() {
+                param_tys.len()
+            } else {
+                exp.arity
+            };
             exports.push(HaskellExportBridge {
                 name: exp.name,
                 raw_core_symbol: exp.core_symbol,
                 prefixed_core_symbol,
                 wrapper_symbol,
                 ret_wrapper_symbol,
-                arity: exp.arity,
+                arity: wrapper_arity,
                 core_params_len,
                 emet_scheme,
                 param_tys,
@@ -1305,6 +1794,7 @@ mod imp {
         ctor_tags: &'a BTreeMap<String, u32>,
         extra_funcs: Vec<FrontendFunc>,
         extra_ctors: Vec<FrontendCtor>,
+        extra_builtins: Vec<FrontendBuiltin>,
         list_hs_to_emet_cache: BTreeMap<String, String>,
         list_emet_to_hs_cache: BTreeMap<String, String>,
         seq: usize,
@@ -1322,9 +1812,39 @@ mod imp {
                 ctor_tags,
                 extra_funcs: Vec::new(),
                 extra_ctors: Vec::new(),
+                extra_builtins: Vec::new(),
                 list_hs_to_emet_cache: BTreeMap::new(),
                 list_emet_to_hs_cache: BTreeMap::new(),
                 seq: 0,
+            }
+        }
+
+        fn ensure_builtin(&mut self, name: &str, arity: usize) {
+            if !self.extra_builtins.iter().any(|b| b.name == name) {
+                self.extra_builtins.push(FrontendBuiltin {
+                    name: name.to_owned(),
+                    arity,
+                    kind: BuiltinKind::Stub,
+                });
+            }
+        }
+
+        fn ensure_text_ctor(&mut self) {
+            const HS_TEXT_CTOR: &str = "Data.Text.Internal.Text";
+            if !self.extra_ctors.iter().any(|c| c.name == HS_TEXT_CTOR)
+                && !self.ctor_tags.contains_key(HS_TEXT_CTOR)
+            {
+                self.extra_ctors.push(FrontendCtor {
+                    name: HS_TEXT_CTOR.to_owned(),
+                    tag: self.hs_tag_for(HS_TEXT_CTOR),
+                    arity: 3,
+                    field_names: vec!["arr".to_owned(), "off".to_owned(), "len".to_owned()],
+                    field_types: vec![
+                        FrontendValType::HeapPtr,
+                        FrontendValType::Scalar,
+                        FrontendValType::Scalar,
+                    ],
+                });
             }
         }
 
@@ -1517,6 +2037,70 @@ mod imp {
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
                 | HsBoundaryTy::Poly => forced,
+                HsBoundaryTy::ByteString => {
+                    self.ensure_builtin("ByteString.fromBytes", 1);
+                    FrontendExpr::BuiltinCall {
+                        name: "ByteString.fromBytes".to_owned(),
+                        args: vec![forced],
+                    }
+                }
+                HsBoundaryTy::Text => {
+                    self.ensure_text_ctor();
+                    self.ensure_builtin("ByteString.fromBytes", 1);
+                    self.ensure_builtin("ByteString.slice", 3);
+                    self.ensure_builtin("Text.Encoding.decodeUtf8Lenient", 1);
+                    let hs_text_tag = self.hs_tag_for("Data.Text.Internal.Text");
+                    let seq = self.seq;
+                    self.seq += 1;
+                    let arr_var = format!("_hs_txt_arr_{seq}");
+                    let off_var = format!("_hs_txt_off_{seq}");
+                    let len_var = format!("_hs_txt_len_{seq}");
+                    let off_forced_var = format!("_hs_txt_off_f_{seq}");
+                    let len_forced_var = format!("_hs_txt_len_f_{seq}");
+
+                    let bs_expr = FrontendExpr::BuiltinCall {
+                        name: "ByteString.fromBytes".to_owned(),
+                        args: vec![force_thunk_boundary(FrontendExpr::Var(arr_var.clone()))],
+                    };
+                    let end_expr = FrontendExpr::Prim {
+                        op: PrimOp::Add,
+                        args: vec![
+                            FrontendExpr::Var(off_forced_var.clone()),
+                            FrontendExpr::Var(len_forced_var.clone()),
+                        ],
+                    };
+                    let sliced_expr = FrontendExpr::BuiltinCall {
+                        name: "ByteString.slice".to_owned(),
+                        args: vec![FrontendExpr::Var(off_forced_var.clone()), end_expr, bs_expr],
+                    };
+                    let decoded_expr = FrontendExpr::BuiltinCall {
+                        name: "Text.Encoding.decodeUtf8Lenient".to_owned(),
+                        args: vec![sliced_expr],
+                    };
+                    let body = FrontendExpr::Let {
+                        name: off_forced_var,
+                        value: Box::new(force_thunk_boundary(FrontendExpr::Var(off_var.clone()))),
+                        body: Box::new(FrontendExpr::Let {
+                            name: len_forced_var,
+                            value: Box::new(force_thunk_boundary(FrontendExpr::Var(
+                                len_var.clone(),
+                            ))),
+                            body: Box::new(decoded_expr),
+                            purity: None,
+                        }),
+                        purity: None,
+                    };
+                    FrontendExpr::Case {
+                        scrutinee: Box::new(forced),
+                        alts: vec![FrontendAlt {
+                            tag: hs_text_tag,
+                            ctor_name: "Data.Text.Internal.Text".to_owned(),
+                            bindings: vec![arr_var, off_var, len_var],
+                            body,
+                        }],
+                        default: None,
+                    }
+                }
                 HsBoundaryTy::List(elem) => {
                     let fn_name = self.ensure_list_hs_to_emet(elem);
                     FrontendExpr::App {
@@ -1667,6 +2251,48 @@ mod imp {
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
                 | HsBoundaryTy::Poly => expr,
+                HsBoundaryTy::ByteString => {
+                    self.ensure_builtin("ByteString.toBytes", 1);
+                    FrontendExpr::BuiltinCall {
+                        name: "ByteString.toBytes".to_owned(),
+                        args: vec![expr],
+                    }
+                }
+                HsBoundaryTy::Text => {
+                    self.ensure_text_ctor();
+                    self.ensure_builtin("Text.Encoding.encodeUtf8", 1);
+                    self.ensure_builtin("ByteString.toBytes", 1);
+                    let hs_text_tag = self.hs_tag_for("Data.Text.Internal.Text");
+                    let seq = self.seq;
+                    self.seq += 1;
+                    let bytes_var = format!("_emet_txt_bytes_{seq}");
+                    let encoded = FrontendExpr::BuiltinCall {
+                        name: "Text.Encoding.encodeUtf8".to_owned(),
+                        args: vec![expr],
+                    };
+                    let to_bytes = FrontendExpr::BuiltinCall {
+                        name: "ByteString.toBytes".to_owned(),
+                        args: vec![encoded],
+                    };
+                    let len_expr = FrontendExpr::Prim {
+                        op: PrimOp::BytesLen,
+                        args: vec![FrontendExpr::Var(bytes_var.clone())],
+                    };
+                    FrontendExpr::Let {
+                        name: bytes_var.clone(),
+                        value: Box::new(to_bytes),
+                        body: Box::new(FrontendExpr::MakeCon {
+                            tag: hs_text_tag,
+                            ctor_name: "Data.Text.Internal.Text".to_owned(),
+                            fields: vec![
+                                FrontendExpr::Var(bytes_var),
+                                FrontendExpr::IntLit(0),
+                                len_expr,
+                            ],
+                        }),
+                        purity: None,
+                    }
+                }
                 HsBoundaryTy::List(elem) => {
                     let fn_name = self.ensure_list_emet_to_hs(elem);
                     FrontendExpr::App {
@@ -1985,8 +2611,38 @@ mod imp {
                     core.ctors.push(ctor);
                 }
             }
+            for builtin in self.extra_builtins {
+                if !core.builtins.iter().any(|b| b.name == builtin.name) {
+                    core.builtins.push(builtin);
+                }
+            }
             core.funcs.extend(self.extra_funcs);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hs_ty_to_boundary_for_test(
+        ty: &hty::Ty,
+        data_map: &BTreeMap<String, String>,
+    ) -> HsBoundaryTy {
+        hs_ty_to_boundary(ty, data_map)
+    }
+
+    #[cfg(test)]
+    pub(super) fn emit_boundary_pair_for_test(
+        ty: &HsBoundaryTy,
+    ) -> (FrontendExpr, FrontendExpr, Vec<String>) {
+        let data_types = Vec::new();
+        let ctor_tags = BTreeMap::new();
+        let mut bridge_gen = BridgeGen::new("__test__", &data_types, &ctor_tags);
+        let hs_to_emet = bridge_gen.conv_hs_to_emet(ty, FrontendExpr::Var("x".to_owned()));
+        let emet_to_hs = bridge_gen.conv_emet_to_hs(ty, FrontendExpr::Var("y".to_owned()));
+        let builtins = bridge_gen
+            .extra_builtins
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        (hs_to_emet, emet_to_hs, builtins)
     }
 }
 
@@ -2072,4 +2728,152 @@ pub fn merge_haskell_into_frontend(
 
     emet_frontend.validate()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::Spanned;
+
+    fn sp(ty: TypeExpr) -> Spanned<TypeExpr> {
+        Spanned::new(ty, ByteRange::new(0, 0))
+    }
+
+    #[test]
+    fn type_expr_maps_strict_bytestring_and_text_only() {
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("ByteString".to_owned())),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.ByteString.ByteString".to_owned())),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::QualifiedCon(vec![
+                "Data".to_owned(),
+                "ByteString".to_owned(),
+                "Internal".to_owned(),
+                "ByteString".to_owned(),
+            ])),
+            Some(HsBoundaryTy::ByteString)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Text".to_owned())),
+            Some(HsBoundaryTy::Text)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.Text.Text".to_owned())),
+            Some(HsBoundaryTy::Text)
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::QualifiedCon(vec![
+                "Data".to_owned(),
+                "Text".to_owned(),
+                "Internal".to_owned(),
+                "Text".to_owned(),
+            ])),
+            Some(HsBoundaryTy::Text)
+        );
+        // Lazy variants must remain generic Data, not strict ByteString/Text.
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.ByteString.Lazy.ByteString".to_owned())),
+            Some(HsBoundaryTy::Data {
+                name: "Data.ByteString.Lazy.ByteString".to_owned(),
+                qualified_name: "Data.ByteString.Lazy.ByteString".to_owned(),
+                args: Vec::new(),
+            })
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&TypeExpr::Con("Data.Text.Lazy.Text".to_owned())),
+            Some(HsBoundaryTy::Data {
+                name: "Data.Text.Lazy.Text".to_owned(),
+                qualified_name: "Data.Text.Lazy.Text".to_owned(),
+                args: Vec::new(),
+            })
+        );
+        // Nested in List / Maybe.
+        let list_text = TypeExpr::App(
+            Box::new(sp(TypeExpr::Con("List".to_owned()))),
+            Box::new(sp(TypeExpr::Con("Text".to_owned()))),
+        );
+        assert_eq!(
+            type_expr_to_boundary_ty(&list_text),
+            Some(HsBoundaryTy::List(Box::new(HsBoundaryTy::Text)))
+        );
+    }
+
+    #[cfg(feature = "haskell-import")]
+    #[test]
+    fn hs_ty_maps_strict_bytestring_and_text_only() {
+        use mimoid_hs::types as hty;
+
+        let data_map = BTreeMap::new();
+        for name in [
+            "ByteString",
+            "Data.ByteString.ByteString",
+            "Data.ByteString.Internal.ByteString",
+        ] {
+            assert_eq!(
+                imp::hs_ty_to_boundary_for_test(&hty::Ty::Con(name.to_owned()), &data_map),
+                HsBoundaryTy::ByteString
+            );
+        }
+        for name in ["Text", "Data.Text.Text", "Data.Text.Internal.Text"] {
+            assert_eq!(
+                imp::hs_ty_to_boundary_for_test(&hty::Ty::Con(name.to_owned()), &data_map),
+                HsBoundaryTy::Text
+            );
+        }
+        assert_eq!(
+            imp::hs_ty_to_boundary_for_test(
+                &hty::Ty::Con("Data.ByteString.Lazy.ByteString".to_owned()),
+                &data_map
+            ),
+            HsBoundaryTy::Poly
+        );
+        assert_eq!(
+            imp::hs_ty_to_boundary_for_test(
+                &hty::Ty::Con("Data.Text.Lazy.Text".to_owned()),
+                &data_map
+            ),
+            HsBoundaryTy::Poly
+        );
+    }
+
+    #[cfg(feature = "haskell-import")]
+    #[test]
+    fn bridge_gen_emits_bytestring_and_text_wrappers() {
+        use mimoid::frontend_ir::FrontendExpr;
+
+        let (bs_hs_to_emet, bs_emet_to_hs, bs_builtins) =
+            imp::emit_boundary_pair_for_test(&HsBoundaryTy::ByteString);
+        assert!(matches!(
+            bs_hs_to_emet,
+            FrontendExpr::BuiltinCall { ref name, .. } if name == "ByteString.fromBytes"
+        ));
+        assert!(matches!(
+            bs_emet_to_hs,
+            FrontendExpr::BuiltinCall { ref name, .. } if name == "ByteString.toBytes"
+        ));
+        assert!(bs_builtins.contains(&"ByteString.fromBytes".to_owned()));
+        assert!(bs_builtins.contains(&"ByteString.toBytes".to_owned()));
+
+        let (txt_hs_to_emet, txt_emet_to_hs, txt_builtins) =
+            imp::emit_boundary_pair_for_test(&HsBoundaryTy::Text);
+        assert!(matches!(txt_hs_to_emet, FrontendExpr::Case { .. }));
+        assert!(matches!(txt_emet_to_hs, FrontendExpr::Let { .. }));
+        for expected in [
+            "ByteString.fromBytes",
+            "ByteString.slice",
+            "Text.Encoding.decodeUtf8Lenient",
+            "Text.Encoding.encodeUtf8",
+            "ByteString.toBytes",
+        ] {
+            assert!(
+                txt_builtins.contains(&expected.to_owned()),
+                "missing builtin {expected}"
+            );
+        }
+    }
 }
