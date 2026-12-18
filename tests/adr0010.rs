@@ -219,9 +219,9 @@ fn adr0025_i1_adr0010_i1_linux_artifacts_have_no_dynamic_c_library_deps() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(
-            key, "mimoid",
-            "only zero-dep `mimoid` is permitted in `[dependencies]`, got `{trimmed}`"
+        assert!(
+            matches!(key, "mimoid" | "mimoid-hs"),
+            "only zero-dep `mimoid` workspace crates are permitted in `[dependencies]`, got `{trimmed}`"
         );
     }
 

@@ -16,7 +16,8 @@ use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
 };
 use crate::embed::HostModuleSpec;
-use crate::manifest::{EmetManifest, find_manifest_root_with_provider};
+use crate::haskell_import::{HaskellDepSources, collect_haskell_dep_sources};
+use crate::manifest::{DependencyLang, EmetManifest, find_manifest_root_with_provider};
 use crate::scope::ExportedModuleSymbols;
 use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
 use crate::vfs::{OsSourceProvider, SourceProvider};
@@ -630,6 +631,7 @@ pub struct ProjectResolution {
     pub module_files: BTreeMap<ModuleId, String>,
     pub module_paths: BTreeMap<ModuleId, PathBuf>,
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
+    pub haskell_deps: BTreeMap<String, HaskellDepSources>,
 }
 
 impl ProjectResolution {
@@ -676,6 +678,7 @@ impl Default for ProjectResolution {
             module_files: BTreeMap::new(),
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
+            haskell_deps: BTreeMap::new(),
         }
     }
 }
@@ -844,6 +847,7 @@ struct ProjectLoader<'a> {
     module_files: BTreeMap<ModuleId, String>,
     module_paths: BTreeMap<ModuleId, PathBuf>,
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
+    haskell_deps: BTreeMap<String, HaskellDepSources>,
 }
 
 impl<'a> ProjectLoader<'a> {
@@ -915,6 +919,7 @@ impl<'a> ProjectLoader<'a> {
             module_files: BTreeMap::new(),
             module_paths: BTreeMap::new(),
             module_imports: BTreeMap::new(),
+            haskell_deps: BTreeMap::new(),
         }
     }
 
@@ -940,6 +945,7 @@ impl<'a> ProjectLoader<'a> {
         out.module_files = std::mem::take(&mut self.module_files);
         out.module_paths = std::mem::take(&mut self.module_paths);
         out.module_imports = std::mem::take(&mut self.module_imports);
+        out.haskell_deps = std::mem::take(&mut self.haskell_deps);
     }
 
     fn load_path_dependencies(&mut self) {
@@ -947,17 +953,34 @@ impl<'a> ProjectLoader<'a> {
             return;
         };
         let root_dir = root_pkg.root_dir.clone();
-        let deps: Vec<(String, Option<String>)> = root_pkg
+        let deps: Vec<(String, Option<String>, Option<DependencyLang>)> = root_pkg
             .manifest
             .dependencies
             .iter()
-            .map(|(k, v)| (k.clone(), v.path.clone()))
+            .map(|(k, v)| (k.clone(), v.path.clone(), v.lang))
             .collect();
 
-        for (dep_name, path_opt) in deps {
+        for (dep_name, path_opt, lang) in deps {
             let Some(rel_path) = path_opt else {
                 continue;
             };
+            if lang == Some(DependencyLang::Haskell) {
+                match collect_haskell_dep_sources(
+                    &root_dir,
+                    &dep_name,
+                    &rel_path,
+                    self.provider,
+                    &self.overlay,
+                ) {
+                    Ok(hs_sources) => {
+                        self.haskell_deps.insert(dep_name, hs_sources);
+                    }
+                    Err(err_bag) => {
+                        self.bag.extend_bag(err_bag);
+                    }
+                }
+                continue;
+            }
             let dep_dir_raw = root_dir.join(&rel_path);
             let dep_dir = self
                 .provider
@@ -1620,6 +1643,10 @@ impl<'a> ProjectLoader<'a> {
                 if is_declared_dep {
                     let dep_origin = PackageOrigin::Dependency(other.to_owned());
                     let dep_id = ModuleId::new(dep_origin.clone(), rest.to_vec());
+                    if self.haskell_deps.contains_key(other) {
+                        self.graph.add_module(dep_id.clone());
+                        return Ok(dep_id);
+                    }
                     if self.packages.contains_key(&dep_origin) {
                         return self.ensure_module_loaded(&dep_origin, dep_id, span);
                     }

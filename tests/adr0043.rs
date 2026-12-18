@@ -1210,7 +1210,7 @@ fn adr0043_i4_a1_a3_wasi_lsp_budget_and_docs_synced() {
             continue;
         }
         let key = trimmed.split('=').next().unwrap_or("").trim();
-        assert_eq!(key, "mimoid");
+        assert!(matches!(key, "mimoid" | "mimoid-hs"));
     }
 
     // 2. ADR 0043 Status: accepted and docs synced.
