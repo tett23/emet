@@ -44,6 +44,10 @@ const SAFE_SUGAR_EXTENSIONS: &[&str] = &[
     "PatternSynonyms",
     "ViewPatterns",
     "Haskell2010",
+    "MagicHash",
+    "UnboxedTuples",
+    "UnboxedSums",
+    "RankNTypes",
 ];
 
 const GHC2021_SAFE_SUGAR_EXTENSIONS: &[&str] = &["BangPatterns", "TupleSections"];
@@ -231,6 +235,7 @@ pub enum HsBoundaryTy {
     Maybe(Box<HsBoundaryTy>),
     Either(Box<HsBoundaryTy>, Box<HsBoundaryTy>),
     Tuple(Vec<HsBoundaryTy>),
+    Fun(Box<HsBoundaryTy>, Box<HsBoundaryTy>),
     Data {
         name: String,
         qualified_name: String,
@@ -288,7 +293,38 @@ pub struct CompiledHaskellDep {
     pub prefix: String,
     pub exports: Vec<HaskellExportBridge>,
     pub data_types: Vec<HaskellDataBridge>,
+    /// Exported Haskell names excluded from Emet boundary wrapper generation with diagnostic reasons.
+    pub ineligible_exports: BTreeMap<String, String>,
     pub core: FrontendCoreModule,
+}
+
+impl CompiledHaskellDep {
+    /// Returns `(aliases, hs_std_last_segment_alias)` for registering qualified lookups.
+    #[must_use]
+    pub fn qualified_aliases_for(&self) -> (Vec<String>, Option<String>) {
+        let mut aliases = vec![
+            self.dep_name.clone(),
+            self.module_name.clone(),
+            self.module_name.replace('.', "::"),
+        ];
+        let mut opt_last = None;
+        if self.dep_name.starts_with("hs::") {
+            if let Some(last_seg) = self.module_name.rsplit('.').next() {
+                opt_last = Some(last_seg.to_owned());
+            }
+        } else if let Some((base_dep, _)) = self.dep_name.split_once("::") {
+            let mod_colons = self.module_name.replace('.', "::");
+            aliases.push(format!("{base_dep}::{mod_colons}"));
+            if let Some(last_seg) = self.module_name.rsplit('.').next() {
+                aliases.push(format!("{base_dep}::{last_seg}"));
+            }
+        } else if let Some(first) = self.dep_name.chars().next() {
+            let mut rest = self.dep_name.chars();
+            let _ = rest.next();
+            aliases.push(format!("{}{}", first.to_ascii_uppercase(), rest.as_str()));
+        }
+        (aliases, opt_last)
+    }
 }
 
 /// All compiled Haskell dependencies and `hs::...` standard library modules for one build/check.
@@ -296,6 +332,8 @@ pub struct CompiledHaskellDep {
 pub struct CompiledHaskellBundle {
     pub deps: BTreeMap<String, CompiledHaskellDep>,
     pub hs_std_modules: BTreeMap<String, CompiledHaskellDep>,
+    /// Additional modules of multi-file `lang = "haskell"` dependencies, keyed by `(dep_name, module_name)`.
+    pub dep_submodules: BTreeMap<(String, String), CompiledHaskellDep>,
     pub wrapper_to_raw: BTreeMap<String, (String, String)>,
 }
 
@@ -303,12 +341,74 @@ impl CompiledHaskellBundle {
     /// Returns `true` when no Haskell dependencies or `hs::...` modules were compiled.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deps.is_empty() && self.hs_std_modules.is_empty()
+        self.deps.is_empty() && self.hs_std_modules.is_empty() && self.dep_submodules.is_empty()
     }
 
     /// Iterates over all compiled external Haskell dependencies and `hs::...` modules.
     pub fn all_deps(&self) -> impl Iterator<Item = &CompiledHaskellDep> {
-        self.deps.values().chain(self.hs_std_modules.values())
+        self.deps
+            .values()
+            .chain(self.hs_std_modules.values())
+            .chain(self.dep_submodules.values())
+    }
+
+    /// Resolves the primary and/or submodule entries for `dep_name` given `segments` after the dep name.
+    #[must_use]
+    pub fn resolve_dep_modules<'a>(
+        &'a self,
+        dep_name: &str,
+        segments: &[String],
+    ) -> Vec<&'a CompiledHaskellDep> {
+        let Some(primary) = self.deps.get(dep_name) else {
+            return Vec::new();
+        };
+        let mut all_for_dep: Vec<&'a CompiledHaskellDep> = vec![primary];
+        for ((dname, _), sub) in &self.dep_submodules {
+            if dname == dep_name {
+                all_for_dep.push(sub);
+            }
+        }
+        if segments.is_empty() {
+            return all_for_dep;
+        }
+        let seg_dot = segments.join(".");
+        let exact: Vec<&'a CompiledHaskellDep> = all_for_dep
+            .iter()
+            .copied()
+            .filter(|d| d.module_name == seg_dot)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let suffix = format!(".{seg_dot}");
+        all_for_dep
+            .into_iter()
+            .filter(|d| d.module_name.ends_with(&suffix))
+            .collect()
+    }
+
+    /// Returns `(module_name, reason)` when `sym` is not an eligible export/data/ctor
+    /// across `deps` and is listed in at least one module's `ineligible_exports`.
+    #[must_use]
+    pub fn find_ineligible_named_export<'a>(
+        deps: &[&'a CompiledHaskellDep],
+        sym: &str,
+    ) -> Option<(&'a str, &'a str)> {
+        let is_eligible = deps.iter().any(|dep| {
+            dep.exports.iter().any(|e| e.name == sym)
+                || dep
+                    .data_types
+                    .iter()
+                    .any(|d| d.name == sym || d.constructors.iter().any(|c| c.name == sym))
+        });
+        if is_eligible {
+            return None;
+        }
+        deps.iter().find_map(|dep| {
+            dep.ineligible_exports
+                .get(sym)
+                .map(|reason| (dep.module_name.as_str(), reason.as_str()))
+        })
     }
 }
 
@@ -999,13 +1099,21 @@ mod imp {
             policy: HaskellSubsetPolicy::StrictHaskell2010,
             external_symbols: Vec::new(),
         };
-        let parser = |grammar: &str, input: &str| -> Result<Vec<u8>, String> {
+        let parse_cache: std::cell::RefCell<BTreeMap<(String, String), Vec<u8>>> =
+            std::cell::RefCell::new(BTreeMap::new());
+        let parser = move |grammar: &str, input: &str| -> Result<Vec<u8>, String> {
             let effective_grammar = if grammar.trim().is_empty() {
                 HASKELL_GRAMMAR
             } else {
                 grammar
             };
-            crate::peg_json::parse_grammar_cbor_bytes(effective_grammar, input)
+            let key = (effective_grammar.to_owned(), input.to_owned());
+            if let Some(cached) = parse_cache.borrow().get(&key) {
+                return Ok(cached.clone());
+            }
+            let bytes = crate::peg_json::parse_grammar_cbor_bytes(effective_grammar, input)?;
+            parse_cache.borrow_mut().insert(key, bytes.clone());
+            Ok(bytes)
         };
 
         for (dep_name, dep_src) in deps {
@@ -1050,13 +1158,70 @@ mod imp {
                 })?;
 
             let sanitized_dep = sanitize_ident(dep_name);
-            let dep = build_compiled_dep_with_prefix(
+            let hs_prefix = format!("__hs_{sanitized_dep}__");
+            let mut sub_outputs: Vec<mimoid_hs::HaskellCompileOutput> = Vec::new();
+            let mut seen_mods: BTreeSet<String> = BTreeSet::new();
+            seen_mods.insert(compiled.interface.module_name.clone());
+            if files.len() > 1 {
+                for idx in 1..files.len() {
+                    let mut rotated = Vec::with_capacity(files.len());
+                    rotated.push(files[idx].clone());
+                    for (j, f) in files.iter().enumerate() {
+                        if j != idx {
+                            rotated.push(f.clone());
+                        }
+                    }
+                    let sub_compiled = compile_program_with_parser_and_options(
+                        &rotated, &opts, &parser,
+                    )
+                    .map_err(|msg| {
+                        let label = dep_src
+                            .files
+                            .get(idx)
+                            .map_or(first_file, |f| f.rel_path.as_str());
+                        DiagnosticBag::new().with(Diagnostic::error(
+                            CODE_HASKELL_IMPORT,
+                            Span::new(label, 1, 1, ByteRange::new(0, 0)),
+                            msg,
+                        ))
+                    })?;
+                    if seen_mods.insert(sub_compiled.interface.module_name.clone()) {
+                        sub_outputs.push(sub_compiled);
+                    }
+                }
+            }
+
+            let mut all_hs_data = compiled.interface.data_types.clone();
+            let mut seen_data_quals: BTreeSet<String> = all_hs_data
+                .iter()
+                .map(|d| d.qualified_name.clone())
+                .collect();
+            for sub in &sub_outputs {
+                for d in &sub.interface.data_types {
+                    if seen_data_quals.insert(d.qualified_name.clone()) {
+                        all_hs_data.push(d.clone());
+                    }
+                }
+            }
+
+            let (mfe_core, shared_meta) = prepare_primary_core_and_meta(compiled.core, &hs_prefix);
+            let shared_types = compute_shared_boundary_types(
+                &all_hs_data,
+                &shared_meta.ctor_tags,
+                !dep_name.starts_with("hs::"),
+            );
+
+            let dep = build_compiled_dep_from_parts(
                 dep_name,
-                &format!("__hs_{sanitized_dep}__"),
+                &hs_prefix,
                 &format!("__hs_wrap__{sanitized_dep}__"),
                 &format!("__hs_ret__{sanitized_dep}__"),
-                compiled,
+                compiled.interface,
+                mfe_core,
                 external_symbols,
+                &shared_meta,
+                &shared_types,
+                false,
             )?;
             for exp in &dep.exports {
                 bundle.wrapper_to_raw.insert(
@@ -1068,6 +1233,41 @@ mod imp {
                 );
             }
             bundle.deps.insert(dep_name.clone(), dep);
+
+            for sub_compiled in sub_outputs {
+                let sub_mod_name = sub_compiled.interface.module_name.clone();
+                let sanitized_mod = sanitize_ident(&sub_mod_name);
+                let sub_dep_key = format!("{dep_name}::{sub_mod_name}");
+                let mut empty_core = sub_compiled.core;
+                empty_core.ctors.clear();
+                empty_core.builtins.clear();
+                empty_core.host_effects.clear();
+                empty_core.funcs.clear();
+                let sub_dep = build_compiled_dep_from_parts(
+                    &sub_dep_key,
+                    &hs_prefix,
+                    &format!("__hs_wrap__{sanitized_dep}__{sanitized_mod}__"),
+                    &format!("__hs_ret__{sanitized_dep}__{sanitized_mod}__"),
+                    sub_compiled.interface,
+                    empty_core,
+                    &[],
+                    &shared_meta,
+                    &shared_types,
+                    true,
+                )?;
+                for exp in &sub_dep.exports {
+                    bundle.wrapper_to_raw.insert(
+                        exp.wrapper_symbol.clone(),
+                        (
+                            exp.prefixed_core_symbol.clone(),
+                            exp.ret_wrapper_symbol.clone(),
+                        ),
+                    );
+                }
+                bundle
+                    .dep_submodules
+                    .insert((dep_name.clone(), sub_mod_name), sub_dep);
+            }
         }
 
         for mod_name in hs_std_modules {
@@ -1266,6 +1466,10 @@ mod imp {
 
     fn hs_ty_to_boundary(ty: &hty::Ty, data_map: &BTreeMap<String, String>) -> HsBoundaryTy {
         match ty.spine() {
+            (hty::Ty::Con(c), args) if c == "->" && args.len() == 2 => HsBoundaryTy::Fun(
+                Box::new(hs_ty_to_boundary(args[0], data_map)),
+                Box::new(hs_ty_to_boundary(args[1], data_map)),
+            ),
             (hty::Ty::Con(c), args) if (c == "[]" || c == "Prelude.[]") && args.len() == 1 => {
                 HsBoundaryTy::List(Box::new(hs_ty_to_boundary(args[0], data_map)))
             }
@@ -1428,22 +1632,184 @@ mod imp {
         out
     }
 
-    fn build_compiled_dep_with_prefix(
-        dep_name: &str,
-        prefix: &str,
-        wrap_prefix: &str,
-        ret_prefix: &str,
-        compiled: mimoid_hs::HaskellCompileOutput,
-        external_symbols: &[ExternalEmetBridge],
-    ) -> Result<CompiledHaskellDep, DiagnosticBag> {
-        let HaskellInterface {
-            module_name,
-            exports: hs_exports,
-            data_types: hs_data,
-        } = compiled.interface;
-        let mut mfe_core = compiled.core;
-        let prefix = prefix.to_owned();
+    struct SharedCoreMeta {
+        defined_in_hs: BTreeSet<String>,
+        fn_param_counts: BTreeMap<String, usize>,
+        ctor_tags: BTreeMap<String, u32>,
+    }
 
+    fn check_ineligible_con_name(
+        c: &str,
+        data_map: &BTreeMap<String, String>,
+        ineligible_data: &BTreeSet<String>,
+    ) -> Option<String> {
+        if c == "->" {
+            return None;
+        }
+        let short = strip_hs_qual(c);
+        if matches!(
+            short,
+            "Int#"
+                | "Word#"
+                | "Word8#"
+                | "Word16#"
+                | "Word32#"
+                | "Word64#"
+                | "Int8#"
+                | "Int16#"
+                | "Int32#"
+                | "Int64#"
+                | "Float#"
+                | "Double#"
+                | "Char#"
+                | "Addr#"
+                | "ByteArray#"
+                | "MutableByteArray#"
+                | "MutableArray#"
+                | "SmallMutableArray#"
+                | "Array#"
+                | "State#"
+                | "RealWorld"
+        ) || short.ends_with('#')
+            || c.starts_with("_UTuple")
+            || short.starts_with("_UTuple")
+            || c.starts_with("_USum")
+            || short.starts_with("_USum")
+        {
+            return Some(format!("uses unboxed or internal Haskell type `{c}`"));
+        }
+        if c == "GHC.Exts.Any"
+            || c == "GHC.Prim.Any"
+            || (c == "Any" && !data_map.contains_key("Any"))
+        {
+            return Some(format!("uses unboxed or internal Haskell type `{c}`"));
+        }
+        if matches!(
+            c,
+            "IO" | "Prelude.IO"
+                | "GHC.IO.IO"
+                | "System.IO.IO"
+                | "ST"
+                | "Control.Monad.ST.ST"
+                | "GHC.ST.ST"
+                | "Handle"
+                | "System.IO.Handle"
+                | "GHC.IO.Handle.Types.Handle"
+                | "IORef"
+                | "Data.IORef.IORef"
+                | "STRef"
+                | "Data.STRef.STRef"
+                | "MutableArray"
+                | "SmallMutableArray"
+                | "Ptr"
+                | "Foreign.Ptr.Ptr"
+                | "GHC.Ptr.Ptr"
+                | "GHC.Exts.Ptr"
+                | "ForeignPtr"
+                | "Foreign.ForeignPtr.ForeignPtr"
+                | "GHC.ForeignPtr.ForeignPtr"
+                | "GHC.ForeignPtr.ForeignPtrContents"
+        ) || (!data_map.contains_key(c)
+            && !data_map.contains_key(short)
+            && matches!(
+                short,
+                "IO" | "ST"
+                    | "Handle"
+                    | "IORef"
+                    | "STRef"
+                    | "MutableArray"
+                    | "SmallMutableArray"
+                    | "Ptr"
+                    | "ForeignPtr"
+            ))
+        {
+            return Some(format!("uses effectful or low-level Haskell type `{c}`"));
+        }
+        if matches!(
+            c,
+            "Data.Array.Byte.ByteArray"
+                | "Data.Array.Byte.MutableByteArray"
+                | "Data.ByteString.Lazy.ByteString"
+                | "Data.Text.Lazy.Text"
+                | "Data.ByteString.Builder.Builder"
+                | "Data.ByteString.Builder.BufferRange"
+                | "Data.ByteString.Builder.BuildSignal"
+                | "Data.Text.Lazy.Builder.Builder"
+        ) {
+            return Some(format!("uses opaque low-level Haskell standard type `{c}`"));
+        }
+        if ineligible_data.contains(c) || (!c.contains('.') && ineligible_data.contains(short)) {
+            return Some(format!("uses boundary-ineligible Haskell data type `{c}`"));
+        }
+        None
+    }
+
+    fn hs_ty_boundary_ineligible_reason(
+        ty: &hty::Ty,
+        data_map: &BTreeMap<String, String>,
+        ineligible_data: &BTreeSet<String>,
+    ) -> Option<String> {
+        let mut stack = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                hty::Ty::Con(c) => {
+                    if let Some(reason) = check_ineligible_con_name(c, data_map, ineligible_data) {
+                        return Some(reason);
+                    }
+                }
+                hty::Ty::App(f, a) => {
+                    stack.push(a);
+                    stack.push(f);
+                }
+                hty::Ty::Var(_) | hty::Ty::Gen(_) => {}
+            }
+        }
+        None
+    }
+
+    fn hs_scheme_boundary_ineligible_reason_with_data(
+        scheme: &hty::Scheme,
+        data_map: &BTreeMap<String, String>,
+        ineligible_data: &BTreeSet<String>,
+    ) -> Option<String> {
+        for pred in &scheme.preds {
+            if let Some(reason) =
+                hs_ty_boundary_ineligible_reason(&pred.ty, data_map, ineligible_data)
+            {
+                return Some(reason);
+            }
+        }
+        hs_ty_boundary_ineligible_reason(&scheme.ty, data_map, ineligible_data)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hs_scheme_boundary_ineligible_reason(
+        scheme: &hty::Scheme,
+        data_map: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        hs_scheme_boundary_ineligible_reason_with_data(scheme, data_map, &BTreeSet::new())
+    }
+
+    fn split_hs_fun_params_raw(mut ty: &hty::Ty) -> Vec<&hty::Ty> {
+        let mut params = Vec::new();
+        while let Some((p, r)) = ty.as_fun() {
+            params.push(p);
+            ty = r;
+        }
+        params
+    }
+
+    struct SharedBoundaryTypes {
+        ineligible_data: BTreeSet<String>,
+        ineligible_data_reasons: BTreeMap<String, String>,
+        data_map: BTreeMap<String, String>,
+        all_data_types: Vec<HaskellDataBridge>,
+    }
+
+    fn prepare_primary_core_and_meta(
+        mut mfe_core: MfeCore,
+        prefix: &str,
+    ) -> (MfeCore, SharedCoreMeta) {
         // 1. Rename Haskell Nil/Cons (100/101) -> __HsNil/__HsCons so Emet Nil/Cons (0/1) never collide.
         rename_hs_list_ctors(&mut mfe_core);
 
@@ -1456,26 +1822,99 @@ mod imp {
         for func in &mut mfe_core.funcs {
             func.name = format!("{prefix}{}", func.name);
             func.is_pub = false;
-            rewrite_hs_func_refs(&mut func.body, &defined_in_hs, &prefix);
+            rewrite_hs_func_refs(&mut func.body, &defined_in_hs, prefix);
         }
 
-        // Lookup table of constructor tags emitted in `mfe_core.ctors`.
         let ctor_tags: BTreeMap<String, u32> = mfe_core
             .ctors
             .iter()
             .map(|c| (c.name.clone(), c.tag))
             .collect();
+        let fn_param_counts: BTreeMap<String, usize> = mfe_core
+            .funcs
+            .iter()
+            .map(|f| (f.name.clone(), f.params.len()))
+            .collect();
+        (
+            mfe_core,
+            SharedCoreMeta {
+                defined_in_hs,
+                fn_param_counts,
+                ctor_tags,
+            },
+        )
+    }
 
-        // Map data type names -> qualified_name.
+    fn compute_shared_boundary_types(
+        all_hs_data: &[mimoid_hs::HaskellDataSig],
+        ctor_tags: &BTreeMap<String, u32>,
+        map_bytestring_text: bool,
+    ) -> SharedBoundaryTypes {
+        let empty_data_map = BTreeMap::new();
+        let mut ineligible_data: BTreeSet<String> = BTreeSet::new();
+        let mut ineligible_data_reasons: BTreeMap<String, String> = BTreeMap::new();
+        loop {
+            let mut changed = false;
+            for d in all_hs_data {
+                if ineligible_data.contains(&d.qualified_name) {
+                    continue;
+                }
+                let mut bad_reason: Option<String> = None;
+                for c in &d.constructors {
+                    for pred in &c.scheme.preds {
+                        if let Some(reason) = hs_ty_boundary_ineligible_reason(
+                            &pred.ty,
+                            &empty_data_map,
+                            &ineligible_data,
+                        ) {
+                            bad_reason = Some(reason);
+                            break;
+                        }
+                    }
+                    if bad_reason.is_some() {
+                        break;
+                    }
+                    for arg_ty in split_hs_fun_params_raw(&c.scheme.ty) {
+                        if let Some(reason) = hs_ty_boundary_ineligible_reason(
+                            arg_ty,
+                            &empty_data_map,
+                            &ineligible_data,
+                        ) {
+                            bad_reason = Some(reason);
+                            break;
+                        }
+                    }
+                    if bad_reason.is_some() {
+                        break;
+                    }
+                }
+                if let Some(reason) = bad_reason {
+                    ineligible_data.insert(d.name.clone());
+                    ineligible_data.insert(d.qualified_name.clone());
+                    ineligible_data_reasons.insert(d.qualified_name.clone(), reason);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         let mut data_map = BTreeMap::new();
-        for d in &hs_data {
+        for d in all_hs_data {
+            if ineligible_data.contains(&d.qualified_name) {
+                continue;
+            }
             data_map.insert(d.name.clone(), d.qualified_name.clone());
             data_map.insert(d.qualified_name.clone(), d.qualified_name.clone());
         }
 
-        // Build HaskellDataBridge list.
-        let mut data_types = Vec::with_capacity(hs_data.len());
-        for d in &hs_data {
+        let mut all_data_types = Vec::with_capacity(all_hs_data.len());
+        for d in all_hs_data {
+            if ineligible_data.contains(&d.qualified_name) {
+                continue;
+            }
+            let def_module = d.qualified_name.rsplit_once('.').map_or("", |(m, _)| m);
             let mut kind = Kind::Star;
             let mut params = Vec::with_capacity(d.arity);
             for i in 0..d.arity {
@@ -1485,18 +1924,17 @@ mod imp {
             let kind_scheme = KindScheme::mono(kind);
             let mut ctors = Vec::with_capacity(d.constructors.len());
             for (emet_tag_idx, c) in d.constructors.iter().enumerate() {
-                let hs_ctor_name = if c.name.contains('.') {
+                let hs_ctor_name = if c.name.contains('.') || def_module.is_empty() {
                     c.name.clone()
                 } else {
-                    format!("{module_name}.{}", c.name)
+                    format!("{def_module}.{}", c.name)
                 };
                 let hs_tag = ctor_tags
                     .get(&hs_ctor_name)
                     .copied()
                     .unwrap_or_else(|| ctor_hash_u32(&hs_ctor_name));
                 let (param_b_tys, _) = split_hs_fun_ty(&c.scheme.ty, &data_map);
-                let emet_scheme =
-                    hs_scheme_to_emet(&c.scheme, &data_map, !dep_name.starts_with("hs::"));
+                let emet_scheme = hs_scheme_to_emet(&c.scheme, &data_map, map_bytestring_text);
                 let (emet_field_tys, emet_ret_ty) = split_emet_fun_ty(&emet_scheme.ty);
                 let mut qvars = BTreeSet::new();
                 for i in 0..c.scheme.ngen {
@@ -1515,7 +1953,7 @@ mod imp {
                     quantified_vars: qvars,
                 });
             }
-            data_types.push(HaskellDataBridge {
+            all_data_types.push(HaskellDataBridge {
                 name: d.name.clone(),
                 qualified_name: d.qualified_name.clone(),
                 arity: d.arity,
@@ -1525,30 +1963,129 @@ mod imp {
             });
         }
 
-        // Build HaskellExportBridge list and boundary wrapper functions inside `mfe_core`.
-        let fn_param_counts: BTreeMap<String, usize> = mfe_core
-            .funcs
+        SharedBoundaryTypes {
+            ineligible_data,
+            ineligible_data_reasons,
+            data_map,
+            all_data_types,
+        }
+    }
+
+    fn build_compiled_dep_with_prefix(
+        dep_name: &str,
+        prefix: &str,
+        wrap_prefix: &str,
+        ret_prefix: &str,
+        compiled: mimoid_hs::HaskellCompileOutput,
+        external_symbols: &[ExternalEmetBridge],
+    ) -> Result<CompiledHaskellDep, DiagnosticBag> {
+        let (mfe_core, meta) = prepare_primary_core_and_meta(compiled.core, prefix);
+        let shared_types = compute_shared_boundary_types(
+            &compiled.interface.data_types,
+            &meta.ctor_tags,
+            !dep_name.starts_with("hs::"),
+        );
+        build_compiled_dep_from_parts(
+            dep_name,
+            prefix,
+            wrap_prefix,
+            ret_prefix,
+            compiled.interface,
+            mfe_core,
+            external_symbols,
+            &meta,
+            &shared_types,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_compiled_dep_from_parts(
+        dep_name: &str,
+        prefix: &str,
+        wrap_prefix: &str,
+        ret_prefix: &str,
+        interface: HaskellInterface,
+        mut mfe_core: MfeCore,
+        external_symbols: &[ExternalEmetBridge],
+        meta: &SharedCoreMeta,
+        shared_types: &SharedBoundaryTypes,
+        is_submodule: bool,
+    ) -> Result<CompiledHaskellDep, DiagnosticBag> {
+        let HaskellInterface {
+            module_name,
+            exports: hs_exports,
+            data_types: hs_data,
+        } = interface;
+        let prefix = prefix.to_owned();
+
+        let mut ineligible_exports: BTreeMap<String, String> = BTreeMap::new();
+        let mut eligible_quals: BTreeSet<String> = BTreeSet::new();
+        for d in &hs_data {
+            if shared_types.ineligible_data.contains(&d.qualified_name) {
+                let reason = shared_types
+                    .ineligible_data_reasons
+                    .get(&d.qualified_name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "uses boundary-ineligible Haskell data type `{}`",
+                            d.qualified_name
+                        )
+                    });
+                ineligible_exports
+                    .entry(d.name.clone())
+                    .or_insert_with(|| reason.clone());
+                for c in &d.constructors {
+                    ineligible_exports
+                        .entry(c.name.clone())
+                        .or_insert_with(|| reason.clone());
+                }
+            } else {
+                eligible_quals.insert(d.qualified_name.clone());
+            }
+        }
+
+        let data_types: Vec<HaskellDataBridge> = shared_types
+            .all_data_types
             .iter()
-            .map(|f| (f.name.clone(), f.params.len()))
+            .filter(|d| eligible_quals.contains(&d.qualified_name))
+            .cloned()
             .collect();
-        let mut bridge_gen = BridgeGen::new(&prefix, &data_types, &ctor_tags);
+
+        // Build HaskellExportBridge list and boundary wrapper functions inside `mfe_core`.
+        let helper_prefix = if is_submodule { wrap_prefix } else { &prefix };
+        let mut bridge_gen =
+            BridgeGen::new(helper_prefix, &shared_types.all_data_types, &meta.ctor_tags);
 
         let mut exports = Vec::with_capacity(hs_exports.len());
         for exp in hs_exports {
-            let prefixed_core_symbol = if defined_in_hs.contains(&exp.core_symbol) {
+            if let Some(reason) = hs_scheme_boundary_ineligible_reason_with_data(
+                &exp.scheme,
+                &shared_types.data_map,
+                &shared_types.ineligible_data,
+            ) {
+                ineligible_exports.insert(exp.name, reason);
+                continue;
+            }
+            let prefixed_core_symbol = if meta.defined_in_hs.contains(&exp.core_symbol) {
                 format!("{prefix}{}", exp.core_symbol)
             } else {
                 exp.core_symbol.clone()
             };
-            let core_params_len = fn_param_counts
+            let core_params_len = meta
+                .fn_param_counts
                 .get(&prefixed_core_symbol)
                 .copied()
                 .unwrap_or(exp.arity);
             let wrapper_symbol = format!("{wrap_prefix}{}", sanitize_ident(&exp.name));
             let ret_wrapper_symbol = format!("{ret_prefix}{}", sanitize_ident(&exp.name));
-            let (param_tys, ret_ty) = split_hs_fun_ty(&exp.scheme.ty, &data_map);
-            let emet_scheme =
-                hs_scheme_to_emet(&exp.scheme, &data_map, !dep_name.starts_with("hs::"));
+            let (param_tys, ret_ty) = split_hs_fun_ty(&exp.scheme.ty, &shared_types.data_map);
+            let emet_scheme = hs_scheme_to_emet(
+                &exp.scheme,
+                &shared_types.data_map,
+                !dep_name.starts_with("hs::"),
+            );
 
             if exp.scheme.preds.is_empty() {
                 bridge_gen.emit_emet_to_hs_wrapper(
@@ -1602,6 +2139,7 @@ mod imp {
             prefix,
             exports,
             data_types,
+            ineligible_exports,
             core: emet_core,
         })
     }
@@ -1639,6 +2177,10 @@ mod imp {
             HsBoundaryTy::Tuple(elems) => elems
                 .iter()
                 .any(|e| boundary_mentions_data(e, qualified_name, name)),
+            HsBoundaryTy::Fun(p, r) => {
+                boundary_mentions_data(p, qualified_name, name)
+                    || boundary_mentions_data(r, qualified_name, name)
+            }
             HsBoundaryTy::Data {
                 name: d_name,
                 qualified_name: d_qual,
@@ -2250,6 +2792,13 @@ mod imp {
                         default: None,
                     }
                 }
+                HsBoundaryTy::Fun(param, ret) => {
+                    let fn_name = self.ensure_fn_hs_to_emet(param, ret);
+                    FrontendExpr::Closure {
+                        func: fn_name,
+                        captures: vec![forced],
+                    }
+                }
                 HsBoundaryTy::Data {
                     name,
                     qualified_name,
@@ -2458,6 +3007,13 @@ mod imp {
                         default: None,
                     }
                 }
+                HsBoundaryTy::Fun(param, ret) => {
+                    let fn_name = self.ensure_fn_emet_to_hs(param, ret);
+                    FrontendExpr::Closure {
+                        func: fn_name,
+                        captures: vec![expr],
+                    }
+                }
                 HsBoundaryTy::Data {
                     name,
                     qualified_name,
@@ -2640,6 +3196,66 @@ mod imp {
                 params: vec!["xs".to_owned()],
                 param_types: vec![FrontendValType::HeapPtr],
                 ret_type: FrontendValType::HeapPtr,
+                constraints: Vec::new(),
+                erased_params: BTreeSet::new(),
+                unique_params: BTreeSet::new(),
+                assumes: Vec::new(),
+                inline_hint: InlineHint::None,
+                body,
+            });
+            fn_name
+        }
+
+        fn ensure_fn_hs_to_emet(&mut self, param: &HsBoundaryTy, ret: &HsBoundaryTy) -> String {
+            let fn_name = format!("{}__fn_hs_to_emet_{}", self.prefix, self.seq);
+            self.seq += 1;
+            let hs_arg = wrap_thunk_boundary(
+                "_hs_fn_arg",
+                CycleMode::Blackhole,
+                self.conv_emet_to_hs(param, FrontendExpr::Var("emet_arg".to_owned())),
+            );
+            let call = force_thunk_boundary(FrontendExpr::CallClosure {
+                closure: Box::new(force_thunk_boundary(FrontendExpr::Var(
+                    "captured_hs_fn".to_owned(),
+                ))),
+                args: vec![hs_arg],
+                is_tail: false,
+            });
+            let body = self.conv_hs_to_emet(ret, call);
+            self.extra_funcs.push(FrontendFunc {
+                name: fn_name.clone(),
+                is_pub: false,
+                params: vec!["captured_hs_fn".to_owned(), "emet_arg".to_owned()],
+                param_types: vec![FrontendValType::Unknown, FrontendValType::Unknown],
+                ret_type: FrontendValType::Unknown,
+                constraints: Vec::new(),
+                erased_params: BTreeSet::new(),
+                unique_params: BTreeSet::new(),
+                assumes: Vec::new(),
+                inline_hint: InlineHint::None,
+                body,
+            });
+            fn_name
+        }
+
+        fn ensure_fn_emet_to_hs(&mut self, param: &HsBoundaryTy, ret: &HsBoundaryTy) -> String {
+            let fn_name = format!("{}__fn_emet_to_hs_{}", self.prefix, self.seq);
+            self.seq += 1;
+            let emet_arg = self.conv_hs_to_emet(param, FrontendExpr::Var("hs_arg".to_owned()));
+            let call = FrontendExpr::CallClosure {
+                closure: Box::new(force_thunk_boundary(FrontendExpr::Var(
+                    "captured_emet_fn".to_owned(),
+                ))),
+                args: vec![emet_arg],
+                is_tail: false,
+            };
+            let body = self.conv_emet_to_hs(ret, call);
+            self.extra_funcs.push(FrontendFunc {
+                name: fn_name.clone(),
+                is_pub: false,
+                params: vec!["captured_emet_fn".to_owned(), "hs_arg".to_owned()],
+                param_types: vec![FrontendValType::Unknown, FrontendValType::Unknown],
+                ret_type: FrontendValType::Unknown,
                 constraints: Vec::new(),
                 erased_params: BTreeSet::new(),
                 unique_params: BTreeSet::new(),
@@ -2918,6 +3534,50 @@ mod tests {
             assert!(
                 txt_builtins.contains(&expected.to_owned()),
                 "missing builtin {expected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "haskell-import")]
+    #[test]
+    fn hs_scheme_boundary_eligibility_filters_unboxed_and_effectful_types() {
+        use mimoid_hs::types as hty;
+
+        let mut data_map = BTreeMap::new();
+        data_map.insert("Pos".to_owned(), "Peg.Runtime.Position.Pos".to_owned());
+
+        let pure_scheme = hty::Scheme::mono(hty::fun(
+            hty::tcon("Peg.Runtime.Position.Pos"),
+            hty::tcon("Prelude.Int"),
+        ));
+        assert_eq!(
+            imp::hs_scheme_boundary_ineligible_reason(&pure_scheme, &data_map),
+            None
+        );
+
+        for ty in [
+            hty::tcon("GHC.Exts.Int#"),
+            hty::tapp(
+                hty::tcon("GHC.Prim.State#"),
+                hty::tcon("GHC.Prim.RealWorld"),
+            ),
+            hty::utuple(vec![hty::tcon("Prelude.Int"), hty::tcon("Prelude.Int")]),
+            hty::usum(vec![hty::tcon("Prelude.Int"), hty::tcon("Prelude.Bool")]),
+            hty::tcon("GHC.Exts.Any"),
+            hty::tapp(hty::tcon("GHC.IO.IO"), hty::tcon("()")),
+            hty::tapp(
+                hty::tapp(hty::tcon("Control.Monad.ST.ST"), hty::Ty::Gen(0)),
+                hty::tcon("Prelude.Int"),
+            ),
+            hty::tcon("System.IO.Handle"),
+            hty::tcon("Data.Array.Byte.ByteArray"),
+        ] {
+            let scheme = hty::Scheme::mono(ty);
+            let reason = imp::hs_scheme_boundary_ineligible_reason(&scheme, &data_map);
+            assert!(
+                reason.is_some(),
+                "expected ineligible reason for {:?}",
+                scheme.ty
             );
         }
     }

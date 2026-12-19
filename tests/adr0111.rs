@@ -97,15 +97,7 @@ fn adr0111_i1_reject_unsafe_or_type_system_extensions() {
             "TypeFamilies",
             "{-# LANGUAGE TypeFamilies #-}\nmodule M where\nx = 1\n",
         ),
-        (
-            "RankNTypes",
-            "{-# LANGUAGE RankNTypes #-}\nmodule M where\nx = 1\n",
-        ),
         ("CPP", "{-# LANGUAGE CPP #-}\nmodule M where\nx = 1\n"),
-        (
-            "MagicHash",
-            "{-# LANGUAGE MagicHash #-}\nmodule M where\nx = 1\n",
-        ),
         (
             "ForeignFunctionInterface",
             "{-# LANGUAGE ForeignFunctionInterface #-}\nmodule M where\nx = 1\n",

@@ -1399,7 +1399,7 @@ pub(crate) fn lower_parsed_modules_with_res_and_haskell(
         };
         let is_entry = *mod_id == res.entry_module;
         let (imported_symbols, qualified_aliases) =
-            collect_module_import_bindings(mod_id, res, &pub_fn_names, compiled_haskell);
+            collect_module_import_bindings(mod_id, res, &pub_fn_names, compiled_haskell)?;
         inputs.push(PackageModuleInput {
             module_id: mod_id.to_string(),
             is_entry,
@@ -1569,16 +1569,18 @@ fn build_package_mcore_ir_profiled(
     })
 }
 
+type ModuleImportBindings = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 fn collect_module_import_bindings(
     mod_id: &ModuleId,
     res: &ProjectResolution,
     pub_fn_names: &BTreeMap<ModuleId, BTreeSet<String>>,
     compiled_haskell: Option<&crate::haskell_import::CompiledHaskellBundle>,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+) -> Result<ModuleImportBindings, DiagnosticBag> {
     let mut imported_symbols = BTreeMap::new();
     let mut qualified_aliases = BTreeMap::new();
     let Some(imports) = res.module_imports.get(mod_id) else {
-        return (imported_symbols, qualified_aliases);
+        return Ok((imported_symbols, qualified_aliases));
     };
 
     for imp in imports {
@@ -1596,28 +1598,30 @@ fn collect_module_import_bindings(
             continue;
         }
         if let PackageOrigin::Dependency(dep_name) = &dep_id.package
-            && let Some(hs_dep) = compiled_haskell.and_then(|b| b.deps.get(dep_name))
+            && let Some(bundle) = compiled_haskell
+            && bundle.deps.contains_key(dep_name)
         {
-            register_haskell_import_bindings(
-                hs_dep,
+            let target_mods = bundle.resolve_dep_modules(dep_name, &dep_id.segments);
+            register_haskell_import_bindings_modules(
+                &target_mods,
                 &imp.items,
                 imp.relative_path.is_none(),
                 &mut imported_symbols,
                 &mut qualified_aliases,
-            );
+            )?;
             continue;
         }
         if dep_id.package == PackageOrigin::HsStd
             && let Some(hs_dep) =
                 compiled_haskell.and_then(|b| b.hs_std_modules.get(&dep_id.segments.join(".")))
         {
-            register_haskell_import_bindings(
-                hs_dep,
+            register_haskell_import_bindings_modules(
+                &[hs_dep],
                 &imp.items,
                 imp.relative_path.is_none(),
                 &mut imported_symbols,
                 &mut qualified_aliases,
-            );
+            )?;
             continue;
         }
         let dep_is_entry = dep_id == res.entry_module;
@@ -1660,48 +1664,71 @@ fn collect_module_import_bindings(
         }
     }
 
-    (imported_symbols, qualified_aliases)
+    Ok((imported_symbols, qualified_aliases))
 }
 
-fn register_haskell_import_bindings(
-    hs_dep: &crate::haskell_import::CompiledHaskellDep,
+fn register_haskell_import_bindings_modules(
+    hs_deps: &[&crate::haskell_import::CompiledHaskellDep],
     items: &ImportItems,
     allow_qualified: bool,
     imported_symbols: &mut BTreeMap<String, String>,
     qualified_aliases: &mut BTreeMap<String, String>,
-) {
-    if allow_qualified {
-        let key = &hs_dep.dep_name;
-        qualified_aliases.insert(key.clone(), key.clone());
-        qualified_aliases.insert(hs_dep.module_name.clone(), key.clone());
-        qualified_aliases.insert(hs_dep.module_name.replace('.', "::"), key.clone());
-        if key.starts_with("hs::") {
-            if let Some(last_seg) = hs_dep.module_name.rsplit('.').next() {
+) -> Result<(), DiagnosticBag> {
+    let mut bag = DiagnosticBag::new();
+    for hs_dep in hs_deps {
+        if allow_qualified {
+            let key = &hs_dep.dep_name;
+            let (aliases, opt_last) = hs_dep.qualified_aliases_for();
+            for alias in aliases {
+                qualified_aliases.insert(alias, key.clone());
+            }
+            if let Some(last_seg) = opt_last {
                 qualified_aliases
-                    .entry(last_seg.to_owned())
+                    .entry(last_seg)
                     .or_insert_with(|| key.clone());
             }
-        } else if let Some(first) = key.chars().next() {
-            let mut rest = key.chars();
-            let _ = rest.next();
-            let cap = format!("{}{}", first.to_ascii_uppercase(), rest.as_str());
-            qualified_aliases.insert(cap, key.clone());
         }
-    }
-    match items {
-        ImportItems::Empty => {}
-        ImportItems::Named(names) => {
-            for (sym, _) in names {
-                if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
-                    imported_symbols.insert(sym.clone(), exp.wrapper_symbol.clone());
+        match items {
+            ImportItems::Empty => {}
+            ImportItems::Named(names) => {
+                for (sym, _) in names {
+                    if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
+                        imported_symbols
+                            .entry(sym.clone())
+                            .or_insert_with(|| exp.wrapper_symbol.clone());
+                    }
+                }
+            }
+            ImportItems::Module | ImportItems::All => {
+                for exp in &hs_dep.exports {
+                    imported_symbols
+                        .entry(exp.name.clone())
+                        .or_insert_with(|| exp.wrapper_symbol.clone());
                 }
             }
         }
-        ImportItems::Module | ImportItems::All => {
-            for exp in &hs_dep.exports {
-                imported_symbols.insert(exp.name.clone(), exp.wrapper_symbol.clone());
+    }
+    if let ImportItems::Named(names) = items {
+        for (sym, item_span) in names {
+            if let Some((mod_name, reason)) =
+                crate::haskell_import::CompiledHaskellBundle::find_ineligible_named_export(
+                    hs_deps, sym,
+                )
+            {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E03006"),
+                    item_span.clone(),
+                    format!(
+                        "Haskell symbol `{sym}` from `{mod_name}` cannot cross the Emet boundary: {reason}"
+                    ),
+                ));
             }
         }
+    }
+    if bag.has_errors(false) {
+        Err(bag)
+    } else {
+        Ok(())
     }
 }
 
