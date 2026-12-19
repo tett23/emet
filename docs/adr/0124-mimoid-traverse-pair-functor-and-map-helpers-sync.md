@@ -1,6 +1,6 @@
 # ADR 0124: mimoid（`Prelude.traverse`、`Functor ((,) a)`、`Data.Map` と `Data.Text` 補完）追従
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
