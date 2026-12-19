@@ -1,6 +1,6 @@
 # ADR 0125: peg-hs を HEAD（758ba17）へ更新する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
