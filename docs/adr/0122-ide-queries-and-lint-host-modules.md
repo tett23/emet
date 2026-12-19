@@ -1,6 +1,6 @@
 # ADR 0122: IDE クエリと lint への host_modules および allowed_effects 伝播
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
