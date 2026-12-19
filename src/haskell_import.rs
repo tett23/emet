@@ -1,7 +1,7 @@
 //! Haskell 2010 module compilation, type-interface bridging, 2-pass mutual
 //! recursion, and transparent thunk boundary generation via `mimoid-hs` (ADR 0103).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::compiler::mcore_ir::FrontendCoreModule;
@@ -32,6 +32,365 @@ pub struct HaskellDepSources {
     pub files: Vec<HaskellSourceFile>,
     /// Verified extension names extracted from `.cabal` `default-extensions` and `default-language`.
     pub default_extensions: Vec<String>,
+}
+
+/// Normalized module metadata passed into Haskell compile error attribution and
+/// transitive import closure extraction (ADR 0121).
+#[derive(Debug, Clone)]
+pub struct HsModuleInput<'a> {
+    pub dep_name: &'a str,
+    pub path: PathBuf,
+    pub rel_path: &'a str,
+    pub module_name: String,
+    pub source: String,
+}
+
+fn strip_hs_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let ch = source[i..].chars().next().expect("valid utf-8 boundary");
+        let ch_len = ch.len_utf8();
+
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                out.push('\n');
+            }
+            i += ch_len;
+            continue;
+        }
+        if block_depth > 0 {
+            if ch == '{' && bytes.get(i + 1) == Some(&b'-') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if ch == '-' && bytes.get(i + 1) == Some(&b'}') {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if ch == '\n' {
+                out.push('\n');
+            }
+            i += ch_len;
+            continue;
+        }
+        if in_string {
+            if ch == '\\'
+                && let Some(next_ch) = source[i + ch_len..].chars().next()
+            {
+                if next_ch == '\n' {
+                    out.push('\n');
+                }
+                i += ch_len + next_ch.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+                out.push(' ');
+            } else if ch == '\n' {
+                out.push('\n');
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '-' && bytes.get(i + 1) == Some(&b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if ch == '{' && bytes.get(i + 1) == Some(&b'-') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(' ');
+            i += ch_len;
+            continue;
+        }
+        out.push(ch);
+        i += ch_len;
+    }
+    out
+}
+
+fn is_hs_mod_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '\''
+}
+
+fn extract_hs_module_name(source: &str, fallback_path: &Path) -> String {
+    let cleaned = strip_hs_comments_and_strings(source);
+    let mut tokens = cleaned.split_whitespace();
+    if tokens.next() == Some("module")
+        && let Some(raw_name) = tokens.next()
+    {
+        let trimmed: String = raw_name
+            .chars()
+            .take_while(|&c| is_hs_mod_id_char(c))
+            .collect();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    fallback_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Main")
+        .to_owned()
+}
+
+fn extract_hs_imports(source: &str) -> Vec<String> {
+    let cleaned = strip_hs_comments_and_strings(source);
+    let mut imports = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("import") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut mod_name = None;
+        for tok in rest.split_whitespace() {
+            if matches!(tok, "qualified" | "safe") {
+                continue;
+            }
+            let cand: String = tok.chars().take_while(|&c| is_hs_mod_id_char(c)).collect();
+            if !cand.is_empty() && cand.starts_with(|c: char| c.is_ascii_uppercase()) {
+                mod_name = Some(cand);
+                break;
+            }
+        }
+        if let Some(name) = mod_name {
+            imports.push(name);
+        }
+    }
+    imports
+}
+
+fn extract_quoted_after<'a>(msg: &'a str, prefix: &str) -> Option<&'a str> {
+    let start = msg.find(prefix)? + prefix.len();
+    let rest = &msg[start..];
+    let end = rest.find('\'')?;
+    Some(&rest[..end])
+}
+
+fn match_source_path_prefix<'a>(modules: &[HsModuleInput<'a>], error_msg: &str) -> Option<&'a str> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for m in modules {
+        let disp = m.path.display().to_string();
+        for cand in [disp.as_str(), m.rel_path] {
+            if cand.is_empty() {
+                continue;
+            }
+            if error_msg.starts_with(cand)
+                && error_msg[cand.len()..].starts_with(':')
+                && best.is_none_or(|(len, _)| cand.len() > len)
+            {
+                best = Some((cand.len(), m.rel_path));
+            }
+        }
+    }
+    best.map(|(_, rel)| rel)
+}
+
+fn dep_topo_order(modules: &[HsModuleInput<'_>]) -> (Vec<usize>, bool) {
+    let n = modules.len();
+    let mut name_to_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, m) in modules.iter().enumerate() {
+        name_to_indices
+            .entry(m.module_name.as_str())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    for (u, m) in modules.iter().enumerate() {
+        let mut seen_deps = BTreeSet::new();
+        for imp_name in extract_hs_imports(&m.source) {
+            if let Some(targets) = name_to_indices.get(imp_name.as_str()) {
+                for &dep in targets {
+                    if dep != u && seen_deps.insert(dep) {
+                        dependents[dep].push(u);
+                        in_degree[u] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready = BTreeSet::new();
+    for (u, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(u);
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(dep) = ready.pop_first() {
+        order.push(dep);
+        for &u in &dependents[dep] {
+            in_degree[u] -= 1;
+            if in_degree[u] == 0 {
+                ready.insert(u);
+            }
+        }
+    }
+    let is_dag = order.len() == n;
+    if !is_dag {
+        let in_order: BTreeSet<usize> = order.iter().copied().collect();
+        for idx in 0..n {
+            if !in_order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+    }
+    (order, is_dag)
+}
+
+fn is_spurious_unknown_module(sub_err: &str, orig_err: &str) -> bool {
+    sub_err.starts_with("unknown module '") && !orig_err.starts_with("unknown module '")
+}
+
+/// Returns the transitive import closure indices starting with `entry_idx`
+/// so `compile_program_with_parser_and_options` only receives required modules
+/// when extracting `entry_idx`'s `HaskellInterface` (ADR 0121).
+pub fn module_import_closure<'a>(modules: &'a [HsModuleInput<'a>], entry_idx: usize) -> Vec<usize> {
+    if entry_idx >= modules.len() {
+        return Vec::new();
+    }
+    let mut name_to_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, m) in modules.iter().enumerate() {
+        name_to_indices
+            .entry(m.module_name.as_str())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut visited = vec![false; modules.len()];
+    let mut queue = VecDeque::new();
+    let mut out = Vec::new();
+
+    visited[entry_idx] = true;
+    queue.push_back(entry_idx);
+    out.push(entry_idx);
+
+    while let Some(cur) = queue.pop_front() {
+        for imp_name in extract_hs_imports(&modules[cur].source) {
+            if let Some(targets) = name_to_indices.get(imp_name.as_str()) {
+                for &t in targets {
+                    if !visited[t] {
+                        visited[t] = true;
+                        queue.push_back(t);
+                        out.push(t);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Attributes a `mimoid-hs` compile error to the failing module's `rel_path`
+/// rather than blindly attributing every failure to `modules[0]` (ADR 0121).
+///
+/// `localize` is invoked only when path/module-name matching cannot identify
+/// the failing module directly, and never runs on successful compilations.
+pub fn attribute_hs_compile_error<'a>(
+    modules: &[HsModuleInput<'a>],
+    error_msg: &str,
+    localize: impl Fn(&[HsModuleInput<'a>]) -> Result<(), String>,
+) -> (&'a str, String) {
+    let Some(first) = modules.first() else {
+        return ("emet.toml", error_msg.to_owned());
+    };
+    if modules.len() == 1 {
+        return (first.rel_path, error_msg.to_owned());
+    }
+
+    if let Some(rel) = match_source_path_prefix(modules, error_msg) {
+        return (rel, error_msg.to_owned());
+    }
+
+    if let Some(mod_name) = extract_quoted_after(error_msg, "import cycle through module '")
+        && let Some(m) = modules.iter().find(|m| m.module_name == mod_name)
+    {
+        return (m.rel_path, error_msg.to_owned());
+    }
+    if let Some(mod_name) = extract_quoted_after(error_msg, "module '")
+        && error_msg.contains("is given twice")
+    {
+        let mut matching = modules.iter().filter(|m| m.module_name == mod_name);
+        let first_match = matching.next();
+        if let Some(m) = matching.next().or(first_match) {
+            return (m.rel_path, error_msg.to_owned());
+        }
+    }
+    if let Some(mod_name) = extract_quoted_after(error_msg, "unknown module '") {
+        let importers: Vec<&HsModuleInput<'a>> = modules
+            .iter()
+            .filter(|m| {
+                extract_hs_imports(&m.source)
+                    .iter()
+                    .any(|imp| imp == mod_name)
+            })
+            .collect();
+        if importers.len() == 1 {
+            return (importers[0].rel_path, error_msg.to_owned());
+        }
+    }
+
+    let (order, is_dag) = dep_topo_order(modules);
+    if is_dag {
+        let mut lo = 0usize;
+        let mut hi = order.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix: Vec<HsModuleInput<'a>> = order[..=mid]
+                .iter()
+                .map(|&idx| modules[idx].clone())
+                .collect();
+            match localize(&prefix) {
+                Ok(()) => lo = mid + 1,
+                Err(sub_err) if is_spurious_unknown_module(&sub_err, error_msg) => {
+                    lo = mid + 1;
+                }
+                Err(_) => {
+                    hi = mid;
+                }
+            }
+        }
+        if lo < order.len() {
+            return (modules[order[lo]].rel_path, error_msg.to_owned());
+        }
+    } else {
+        for &idx in &order {
+            let closure = module_import_closure(modules, idx);
+            let cand: Vec<HsModuleInput<'a>> =
+                closure.iter().map(|&c| modules[c].clone()).collect();
+            if let Err(sub_err) = localize(&cand)
+                && !is_spurious_unknown_module(&sub_err, error_msg)
+            {
+                return (modules[idx].rel_path, error_msg.to_owned());
+            }
+        }
+    }
+
+    (first.rel_path, error_msg.to_owned())
 }
 
 const SAFE_SUGAR_EXTENSIONS: &[&str] = &[
@@ -1145,16 +1504,33 @@ mod imp {
                     };
                 files.push((f.path.clone(), effective_src));
             }
-            let first_file = dep_src
+            let module_inputs: Vec<HsModuleInput<'_>> = dep_src
                 .files
-                .first()
-                .map_or("emet.toml", |f| f.rel_path.as_str());
+                .iter()
+                .zip(files.iter())
+                .map(|(f, (path, effective_src))| HsModuleInput {
+                    dep_name: dep_name.as_str(),
+                    path: path.clone(),
+                    rel_path: f.rel_path.as_str(),
+                    module_name: super::extract_hs_module_name(effective_src, path),
+                    source: effective_src.clone(),
+                })
+                .collect();
             let compiled = compile_program_with_parser_and_options(&files, &opts, &parser)
                 .map_err(|msg| {
+                    let (attr_file, attr_msg) =
+                        super::attribute_hs_compile_error(&module_inputs, &msg, |cand| {
+                            let cand_files: Vec<(PathBuf, String)> = cand
+                                .iter()
+                                .map(|m| (m.path.clone(), m.source.clone()))
+                                .collect();
+                            compile_program_with_parser_and_options(&cand_files, &opts, &parser)
+                                .map(|_| ())
+                        });
                     DiagnosticBag::new().with(Diagnostic::error(
                         CODE_HASKELL_IMPORT,
-                        Span::new(first_file, 1, 1, ByteRange::new(0, 0)),
-                        msg,
+                        Span::new(attr_file, 1, 1, ByteRange::new(0, 0)),
+                        attr_msg,
                     ))
                 })?;
 
@@ -1165,27 +1541,36 @@ mod imp {
             seen_mods.insert(compiled.interface.module_name.clone());
             if files.len() > 1 {
                 for idx in 1..files.len() {
-                    let mut rotated = Vec::with_capacity(files.len());
-                    rotated.push(files[idx].clone());
-                    for (j, f) in files.iter().enumerate() {
-                        if j != idx {
-                            rotated.push(f.clone());
-                        }
-                    }
-                    let sub_compiled = compile_program_with_parser_and_options(
-                        &rotated, &opts, &parser,
-                    )
-                    .map_err(|msg| {
-                        let label = dep_src
-                            .files
-                            .get(idx)
-                            .map_or(first_file, |f| f.rel_path.as_str());
-                        DiagnosticBag::new().with(Diagnostic::error(
-                            CODE_HASKELL_IMPORT,
-                            Span::new(label, 1, 1, ByteRange::new(0, 0)),
-                            msg,
-                        ))
-                    })?;
+                    let closure = super::module_import_closure(&module_inputs, idx);
+                    let subset_files: Vec<(PathBuf, String)> =
+                        closure.iter().map(|&i| files[i].clone()).collect();
+                    let sub_compiled =
+                        compile_program_with_parser_and_options(&subset_files, &opts, &parser)
+                            .map_err(|msg| {
+                                let subset_inputs: Vec<HsModuleInput<'_>> =
+                                    closure.iter().map(|&i| module_inputs[i].clone()).collect();
+                                let (attr_file, attr_msg) = super::attribute_hs_compile_error(
+                                    &subset_inputs,
+                                    &msg,
+                                    |cand| {
+                                        let cand_files: Vec<(PathBuf, String)> = cand
+                                            .iter()
+                                            .map(|m| (m.path.clone(), m.source.clone()))
+                                            .collect();
+                                        compile_program_with_parser_and_options(
+                                            &cand_files,
+                                            &opts,
+                                            &parser,
+                                        )
+                                        .map(|_| ())
+                                    },
+                                );
+                                DiagnosticBag::new().with(Diagnostic::error(
+                                    CODE_HASKELL_IMPORT,
+                                    Span::new(attr_file, 1, 1, ByteRange::new(0, 0)),
+                                    attr_msg,
+                                ))
+                            })?;
                     if seen_mods.insert(sub_compiled.interface.module_name.clone()) {
                         sub_outputs.push(sub_compiled);
                     }

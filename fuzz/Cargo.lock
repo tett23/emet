@@ -88,7 +88,7 @@ dependencies = [
 [[package]]
 name = "mimoid"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 dependencies = [
  "mimoid-ir",
  "mimoid-native",
@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "mimoid-hs"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 dependencies = [
  "mimoid",
  "mimoid-lang-common",
@@ -107,12 +107,12 @@ dependencies = [
 [[package]]
 name = "mimoid-ir"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 
 [[package]]
 name = "mimoid-lang-common"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 dependencies = [
  "mimoid",
 ]
@@ -120,7 +120,7 @@ dependencies = [
 [[package]]
 name = "mimoid-native"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 dependencies = [
  "mimoid-ir",
 ]
@@ -128,7 +128,7 @@ dependencies = [
 [[package]]
 name = "mimoid-wasm"
 version = "0.1.0"
-source = "git+https://github.com/tett23/mimoid.git?rev=9c65bcd342948c16261ede07be403573c7662865#9c65bcd342948c16261ede07be403573c7662865"
+source = "git+https://github.com/tett23/mimoid.git?rev=624c92b920c21b3acbce1a47a64f9b80b14337a7#624c92b920c21b3acbce1a47a64f9b80b14337a7"
 dependencies = [
  "mimoid-ir",
 ]

@@ -1,6 +1,6 @@
 # ADR 0121: mimoid（scanl と OverloadedStrings 文字列パターン）への追従および Haskell 診断帰属の修正
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
