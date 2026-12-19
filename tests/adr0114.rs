@@ -171,6 +171,7 @@ fn collect_builtin_calls_in_expr(expr: &FrontendExpr, out: &mut Vec<String>) {
         FrontendExpr::Jump { args, .. }
         | FrontendExpr::Prim { args, .. }
         | FrontendExpr::App { args, .. }
+        | FrontendExpr::HostCall { args, .. }
         | FrontendExpr::Perform { args, .. }
         | FrontendExpr::MakeCon { fields: args, .. }
         | FrontendExpr::Closure { captures: args, .. } => {

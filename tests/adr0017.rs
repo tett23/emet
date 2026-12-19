@@ -80,6 +80,7 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
         | FrontendExpr::Prim { args, .. }
         | FrontendExpr::App { args, .. }
         | FrontendExpr::BuiltinCall { args, .. }
+        | FrontendExpr::HostCall { args, .. }
         | FrontendExpr::Perform { args, .. } => {
             for a in args {
                 collect_handlers(a, out);
@@ -162,6 +163,7 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         | FrontendExpr::Prim { args, .. }
         | FrontendExpr::App { args, .. }
         | FrontendExpr::BuiltinCall { args, .. }
+        | FrontendExpr::HostCall { args, .. }
         | FrontendExpr::Perform { args, .. } => args.iter().any(expr_has_closure),
         FrontendExpr::MakeCon { fields, .. } => fields.iter().any(expr_has_closure),
         FrontendExpr::Case {

@@ -2235,6 +2235,7 @@ fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
         MimoidValType::Bytes => "bytes",
         MimoidValType::Simd128 => "simd128",
         MimoidValType::Simd256 => "simd256",
+        MimoidValType::TaggedImm63 => "tagged_imm63",
     }
 }
 

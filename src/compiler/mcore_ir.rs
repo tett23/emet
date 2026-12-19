@@ -27,13 +27,15 @@ pub const MCORE_BIN_FLAG_EXT_V2: u16 = 0x0008;
 pub const MCORE_BIN_FLAG_MUT_EXC_V2: u16 = 0x0010;
 pub const MCORE_BIN_FLAG_UNIQUE_V2: u16 = 0x0020;
 pub const MCORE_BIN_FLAG_INLINE_HINT_V2: u16 = 0x0040;
+pub const MCORE_BIN_FLAG_HOST_CALL_V2: u16 = 0x0080;
 pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_BIGINT_LITS
     | MCORE_BIN_FLAG_LETREC
     | MCORE_BIN_FLAG_EXT_V2
     | MCORE_BIN_FLAG_MUT_EXC_V2
     | MCORE_BIN_FLAG_UNIQUE_V2
-    | MCORE_BIN_FLAG_INLINE_HINT_V2;
+    | MCORE_BIN_FLAG_INLINE_HINT_V2
+    | MCORE_BIN_FLAG_HOST_CALL_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
 pub const MAX_EXACT_INT_WORDS: usize = 64;
 
@@ -348,6 +350,11 @@ pub enum FrontendExpr {
         closure: Box<FrontendExpr>,
         args: Vec<FrontendExpr>,
         is_tail: bool,
+    },
+    HostCall {
+        eff: Option<String>,
+        op: String,
+        args: Vec<FrontendExpr>,
     },
     Perform {
         eff: Option<String>,
@@ -673,6 +680,18 @@ impl PartialEq for FrontendExpr {
                     stack.push((c1, c2));
                 }
                 (
+                    Self::HostCall {
+                        eff: e1,
+                        op: o1,
+                        args: a1,
+                    },
+                    Self::HostCall {
+                        eff: e2,
+                        op: o2,
+                        args: a2,
+                    },
+                )
+                | (
                     Self::Perform {
                         eff: e1,
                         op: o1,
@@ -790,6 +809,7 @@ impl Drop for FrontendExpr {
                 | FrontendExpr::Prim { args, .. }
                 | FrontendExpr::App { args, .. }
                 | FrontendExpr::BuiltinCall { args, .. }
+                | FrontendExpr::HostCall { args, .. }
                 | FrontendExpr::Perform { args, .. } => {
                     work.extend(std::mem::take(args));
                 }
@@ -920,6 +940,7 @@ impl FrontendCoreModule {
             .funcs
             .iter()
             .any(|f| f.inline_hint != FrontendInlineHint::None);
+        let has_host_call_v2 = self.funcs.iter().any(|f| expr_has_host_call_v2(&f.body));
         let has_v2_only = self.has_v2_features();
         if has_v2_only {
             let mut flags = 0u16;
@@ -943,6 +964,9 @@ impl FrontendCoreModule {
             }
             if has_inline_hint_v2 {
                 flags |= MCORE_BIN_FLAG_INLINE_HINT_V2;
+            }
+            if has_host_call_v2 {
+                flags |= MCORE_BIN_FLAG_HOST_CALL_V2;
             }
             (MCORE_IR_SCHEMA_VERSION_V2 as u16, flags)
         } else {
@@ -1406,7 +1430,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         for _ in 0..assumes_len {
             assumes.push(decode_constraint_pred(&mut cursor, &strings)?);
         }
-        let body = decode_expr(&mut cursor, &strings, version)?;
+        let body = decode_expr(&mut cursor, &strings, version, flags)?;
         funcs.push(FrontendFunc {
             name,
             is_pub,
@@ -2370,6 +2394,12 @@ fn collect_uncaught_performs(root: &FrontendExpr, out: &mut BTreeSet<(Option<Str
     let mut stack: Vec<(&FrontendExpr, BTreeSet<String>)> = vec![(root, BTreeSet::new())];
     while let Some((expr, handled)) = stack.pop() {
         match expr {
+            FrontendExpr::HostCall { eff, op, args } => {
+                out.insert((eff.clone(), op.clone()));
+                for a in args {
+                    stack.push((a, handled.clone()));
+                }
+            }
             FrontendExpr::Perform { eff, op, args } => {
                 if !handled.contains(op) {
                     out.insert((eff.clone(), op.clone()));
@@ -2591,6 +2621,7 @@ fn expr_any(root: &FrontendExpr, pred: &dyn Fn(&FrontendExpr) -> bool) -> bool {
             | FrontendExpr::Prim { args, .. }
             | FrontendExpr::App { args, .. }
             | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::HostCall { args, .. }
             | FrontendExpr::Perform { args, .. } => {
                 stack.extend(args);
             }
@@ -2668,12 +2699,17 @@ fn expr_has_mut_exc_v2(root: &FrontendExpr) -> bool {
     })
 }
 
+fn expr_has_host_call_v2(root: &FrontendExpr) -> bool {
+    expr_any(root, &|e| matches!(e, FrontendExpr::HostCall { .. }))
+}
+
 fn expr_has_v2_only(root: &FrontendExpr) -> bool {
     expr_any(root, &|e| match e {
         FrontendExpr::BigIntLit { .. }
         | FrontendExpr::HostOpaqueLit { .. }
         | FrontendExpr::LetRec { .. }
         | FrontendExpr::FloatLit(_)
+        | FrontendExpr::HostCall { .. }
         | FrontendExpr::While { .. }
         | FrontendExpr::Throw(_)
         | FrontendExpr::TryCatch { .. } => true,
@@ -2741,6 +2777,7 @@ fn check_expr_letrec_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
             | FrontendExpr::Prim { args, .. }
             | FrontendExpr::App { args, .. }
             | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::HostCall { args, .. }
             | FrontendExpr::Perform { args, .. } => stack.extend(args),
             FrontendExpr::MakeCon { fields, .. } => stack.extend(fields),
             FrontendExpr::Case {
@@ -2844,6 +2881,7 @@ fn check_expr_bigint_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
             | FrontendExpr::Prim { args, .. }
             | FrontendExpr::App { args, .. }
             | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::HostCall { args, .. }
             | FrontendExpr::Perform { args, .. } => {
                 stack.extend(args);
             }
@@ -2984,6 +3022,7 @@ fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), Diagnos
             | FrontendExpr::Prim { args, .. }
             | FrontendExpr::App { args, .. }
             | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::HostCall { args, .. }
             | FrontendExpr::Perform { args, .. } => {
                 for a in args {
                     stack.push((a, next));
@@ -3170,7 +3209,7 @@ fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner
                 }
                 stack.push(closure);
             }
-            FrontendExpr::Perform { eff, op, args } => {
+            FrontendExpr::HostCall { eff, op, args } | FrontendExpr::Perform { eff, op, args } => {
                 if let Some(e) = eff {
                     strings.intern(e);
                 }
@@ -3750,6 +3789,21 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                     }
                     stack.push(EncodeWork::Expr(closure));
                 }
+                FrontendExpr::HostCall { eff, op, args } => {
+                    out.push(33);
+                    match eff {
+                        Some(e) => {
+                            out.push(1);
+                            encode_uleb128(strings.id(e) as u64, out);
+                        }
+                        None => out.push(0),
+                    }
+                    encode_uleb128(strings.id(op) as u64, out);
+                    encode_uleb128(args.len() as u64, out);
+                    for a in args.iter().rev() {
+                        stack.push(EncodeWork::Expr(a));
+                    }
+                }
                 FrontendExpr::Perform { eff, op, args } => {
                     out.push(19);
                     match eff {
@@ -4070,6 +4124,13 @@ enum DecodeFrame {
         total: usize,
         args: Vec<FrontendExpr>,
     },
+    HostCall {
+        depth: usize,
+        eff: Option<String>,
+        op: String,
+        total: usize,
+        args: Vec<FrontendExpr>,
+    },
     Perform {
         depth: usize,
         eff: Option<String>,
@@ -4115,6 +4176,7 @@ fn decode_expr(
     cursor: &mut BinaryCursor<'_>,
     strings: &[String],
     version: u16,
+    flags: u16,
 ) -> Result<FrontendExpr, DiagnosticBag> {
     let mut frames: Vec<DecodeFrame> = Vec::new();
     let mut next_depth = 1usize;
@@ -4433,6 +4495,39 @@ fn decode_expr(
                     body: None,
                 });
                 next_depth += 1;
+            }
+            33 => {
+                if u32::from(version) < MCORE_IR_SCHEMA_VERSION_V2
+                    || (flags & MCORE_BIN_FLAG_HOST_CALL_V2) == 0
+                {
+                    return Err(err_bag(
+                        CODE_INVALID_INDEX_OR_TAG,
+                        "HostCall opcode (33) requires v2 schema with MCORE_BIN_FLAG_HOST_CALL_V2",
+                    ));
+                }
+                let eff = if cursor.read_bool("HostCall.eff")? {
+                    Some(cursor.read_str(strings)?)
+                } else {
+                    None
+                };
+                let op = cursor.read_str(strings)?;
+                let count = cursor.read_count()?;
+                if count == 0 {
+                    completed = Some(FrontendExpr::HostCall {
+                        eff,
+                        op,
+                        args: Vec::new(),
+                    });
+                } else {
+                    frames.push(DecodeFrame::HostCall {
+                        depth: next_depth,
+                        eff,
+                        op,
+                        total: count,
+                        args: Vec::with_capacity(count),
+                    });
+                    next_depth += 1;
+                }
             }
             other => {
                 return Err(err_bag(
@@ -4869,6 +4964,27 @@ fn decode_expr(
                         is_tail,
                     };
                 }
+                DecodeFrame::HostCall {
+                    depth,
+                    eff,
+                    op,
+                    total,
+                    mut args,
+                } => {
+                    args.push(expr);
+                    if args.len() < total {
+                        frames.push(DecodeFrame::HostCall {
+                            depth,
+                            eff,
+                            op,
+                            total,
+                            args,
+                        });
+                        next_depth = depth + 1;
+                        continue 'outer;
+                    }
+                    expr = FrontendExpr::HostCall { eff, op, args };
+                }
                 DecodeFrame::Perform {
                     depth,
                     eff,
@@ -5159,6 +5275,7 @@ fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
             | FrontendExpr::Prim { args, .. }
             | FrontendExpr::BuiltinCall { args, .. }
             | FrontendExpr::App { args, .. }
+            | FrontendExpr::HostCall { args, .. }
             | FrontendExpr::Perform { args, .. } => {
                 for a in args {
                     stack.push(a);
@@ -5525,6 +5642,19 @@ fn collect_effect_escape_info(
                 );
             }
         }
+        FrontendExpr::HostCall { args, .. } => {
+            for a in args {
+                collect_effect_escape_info(
+                    a,
+                    defined_funcs,
+                    caught,
+                    shadowed,
+                    uncaught,
+                    refs,
+                    escaped,
+                );
+            }
+        }
         FrontendExpr::Perform { op, args, .. } => {
             if !caught.contains(op) {
                 uncaught.insert(op.clone());
@@ -5684,6 +5814,7 @@ fn demote_handlers_in_expr(expr: &mut FrontendExpr, escaped_ops: &BTreeSet<Strin
         | FrontendExpr::Prim { args, .. }
         | FrontendExpr::BuiltinCall { args, .. }
         | FrontendExpr::App { args, .. }
+        | FrontendExpr::HostCall { args, .. }
         | FrontendExpr::Perform { args, .. } => {
             for a in args {
                 demote_handlers_in_expr(a, escaped_ops);

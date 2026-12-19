@@ -7,7 +7,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::{HsModuleInput, attribute_hs_compile_error, module_import_closure};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "624c92b920c21b3acbce1a47a64f9b80b14337a7";
+const EXPECTED_MIMOID_REV: &str = "c2a6c70f708031b8a52cf21888286bac3a3fe52b";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
