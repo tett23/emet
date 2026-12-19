@@ -1,6 +1,6 @@
 # ADR 0118: peg-hs コアパッケージ群の Emet 組み込みと E2E 統合
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
