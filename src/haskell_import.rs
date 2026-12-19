@@ -266,6 +266,101 @@ fn is_spurious_unknown_module(sub_err: &str, orig_err: &str) -> bool {
     sub_err.starts_with("unknown module '") && !orig_err.starts_with("unknown module '")
 }
 
+fn strip_optional_line_col_prefix(mut rest: &str) -> &str {
+    // Strip optional `<line>:` and `<col>:` numeric prefixes.
+    for _ in 0..2 {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b':') {
+            rest = &rest[digits_len + 1..];
+        } else {
+            break;
+        }
+    }
+    rest.trim_start()
+}
+
+fn is_source_path_prefix(prefix: &str) -> bool {
+    if prefix.is_empty()
+        || prefix.contains('\n')
+        || prefix.contains('\r')
+        || prefix.contains('\'')
+        || prefix.contains('"')
+        || prefix.contains('[')
+        || prefix.contains(']')
+        || prefix.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    // Reject colons inside the path except for a Windows drive letter prefix like `C:\...`.
+    let after_drive = if prefix.len() >= 3
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && prefix.as_bytes()[1] == b':'
+        && (prefix.as_bytes()[2] == b'\\' || prefix.as_bytes()[2] == b'/')
+    {
+        &prefix[2..]
+    } else {
+        prefix
+    };
+    if after_drive.contains(':') {
+        return false;
+    }
+    prefix.ends_with(".hs")
+        || prefix.ends_with(".lhs")
+        || prefix.contains('/')
+        || prefix.contains('\\')
+}
+
+fn normalize_error_signature(err: &str) -> &str {
+    let trimmed = err.trim();
+    if trimmed.is_empty() || trimmed.starts_with("error[") {
+        return trimmed;
+    }
+
+    // Prefer stripping `<path>.hs:` / `<path>.lhs:` with optional `:<line>` / `:<col>`.
+    for ext in [".hs:", ".lhs:"] {
+        if let Some(pos) = trimmed.find(ext) {
+            let prefix = &trimmed[..pos + ext.len() - 1];
+            if is_source_path_prefix(prefix) {
+                let rest = strip_optional_line_col_prefix(&trimmed[pos + ext.len()..]);
+                return if rest.is_empty() { trimmed } else { rest };
+            }
+        }
+    }
+
+    // Also handle `<dir/file>:<line>:<col>: <msg>` or `<dir/file>: <msg>`.
+    let search_start = if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')
+    {
+        2
+    } else {
+        0
+    };
+    if let Some(rel_colon) = trimmed[search_start..].find(':') {
+        let colon = search_start + rel_colon;
+        let prefix = &trimmed[..colon];
+        let after_colon = &trimmed[colon + 1..];
+        let has_line_or_space = after_colon
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_whitespace());
+        if has_line_or_space && is_source_path_prefix(prefix) {
+            let rest = strip_optional_line_col_prefix(after_colon);
+            return if rest.is_empty() { trimmed } else { rest };
+        }
+    }
+
+    trimmed
+}
+
+fn matches_original_error(sub_err: &str, orig_err: &str) -> bool {
+    if is_spurious_unknown_module(sub_err, orig_err) {
+        return false;
+    }
+    normalize_error_signature(sub_err) == normalize_error_signature(orig_err)
+}
+
 /// Returns the transitive import closure indices starting with `entry_idx`
 /// so `compile_program_with_parser_and_options` only receives required modules
 /// when extracting `entry_idx`'s `HaskellInterface` (ADR 0121).
@@ -358,6 +453,7 @@ pub fn attribute_hs_compile_error<'a>(
     if is_dag {
         let mut lo = 0usize;
         let mut hi = order.len();
+        let mut matched: Option<usize> = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let prefix: Vec<HsModuleInput<'a>> = order[..=mid]
@@ -366,27 +462,26 @@ pub fn attribute_hs_compile_error<'a>(
                 .collect();
             match localize(&prefix) {
                 Ok(()) => lo = mid + 1,
-                Err(sub_err) if is_spurious_unknown_module(&sub_err, error_msg) => {
-                    lo = mid + 1;
-                }
-                Err(_) => {
+                Err(sub_err) if matches_original_error(&sub_err, error_msg) => {
+                    matched = Some(mid);
                     hi = mid;
                 }
+                Err(_) => {
+                    lo = mid + 1;
+                }
             }
         }
-        if lo < order.len() {
-            return (modules[order[lo]].rel_path, error_msg.to_owned());
+        if let Some(idx) = matched {
+            return (modules[order[idx]].rel_path, error_msg.to_owned());
         }
-    } else {
-        for &idx in &order {
-            let closure = module_import_closure(modules, idx);
-            let cand: Vec<HsModuleInput<'a>> =
-                closure.iter().map(|&c| modules[c].clone()).collect();
-            if let Err(sub_err) = localize(&cand)
-                && !is_spurious_unknown_module(&sub_err, error_msg)
-            {
-                return (modules[idx].rel_path, error_msg.to_owned());
-            }
+    }
+    for &idx in &order {
+        let closure = module_import_closure(modules, idx);
+        let cand: Vec<HsModuleInput<'a>> = closure.iter().map(|&c| modules[c].clone()).collect();
+        if let Err(sub_err) = localize(&cand)
+            && matches_original_error(&sub_err, error_msg)
+        {
+            return (modules[idx].rel_path, error_msg.to_owned());
         }
     }
 
@@ -863,46 +958,43 @@ pub fn collect_haskell_dep_sources(
 
     let mut hs_paths = Vec::new();
     let norm_target = normalize_path(&target);
-    let is_single_hs_file = if provider.is_file(&target) || overlay.contains_key(&norm_target) {
+    let (is_single_hs_file, cabal_config_opt) = if provider.is_file(&target)
+        || overlay.contains_key(&norm_target)
+    {
         if target.extension().and_then(|e| e.to_str()) != Some("hs") {
             bag.push(Diagnostic::error(
-                CODE_HASKELL_IMPORT,
-                Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
-                format!(
-                    "Haskell dependency `{dep_name}` path `{rel_path}` is not a `.hs` file or directory"
-                ),
-            ));
+                    CODE_HASKELL_IMPORT,
+                    Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+                    format!(
+                        "Haskell dependency `{dep_name}` path `{rel_path}` is not a `.hs` file or directory"
+                    ),
+                ));
             return Err(bag);
         }
         hs_paths.push(target.clone());
-        true
-    } else if provider.is_dir(&target) {
-        collect_hs_files_recursive(&target, provider, &mut hs_paths);
-        for ov_path in overlay.keys() {
-            if ov_path.starts_with(&norm_target)
-                && ov_path.extension().and_then(|e| e.to_str()) == Some("hs")
-                && !hs_paths.iter().any(|p| normalize_path(p) == *ov_path)
-            {
-                hs_paths.push(ov_path.clone());
-            }
-        }
-        false
+        (true, None)
     } else {
-        // Check if overlay contains virtual files under `norm_target/`.
-        let prefix = if norm_target.as_os_str().is_empty() {
-            String::new()
-        } else {
-            format!("{}/", norm_target.to_string_lossy().trim_end_matches('/'))
-        };
-        for ov_path in overlay.keys() {
-            let ov_str = ov_path.to_string_lossy();
-            if ov_str.starts_with(&prefix)
-                && ov_path.extension().and_then(|e| e.to_str()) == Some("hs")
-            {
-                hs_paths.push(ov_path.clone());
+        let cfg = collect_and_validate_cabal_config(&target, false, dep_name, provider, overlay)?;
+        let restricted_dirs = cfg.as_ref().and_then(|(cabal_path, cabal_cfg)| {
+            if cabal_path.parent().map(normalize_path).as_ref() == Some(&norm_target) {
+                cabal_cfg.library_source_dirs.as_deref()
+            } else {
+                None
             }
+        });
+        if let Some(src_dirs) = restricted_dirs {
+            for src_dir in src_dirs {
+                let scan_target = if src_dir == "." {
+                    target.clone()
+                } else {
+                    normalize_path(&provider.join(&target, Path::new(src_dir)))
+                };
+                collect_hs_files_in_dir(&scan_target, provider, overlay, &mut hs_paths);
+            }
+        } else {
+            collect_hs_files_in_dir(&target, provider, overlay, &mut hs_paths);
         }
-        false
+        (false, cfg)
     };
 
     hs_paths.sort();
@@ -916,13 +1008,15 @@ pub fn collect_haskell_dep_sources(
         return Err(bag);
     }
 
-    let default_extensions = collect_and_validate_cabal_extensions(
-        &target,
-        is_single_hs_file,
-        dep_name,
-        provider,
-        overlay,
-    )?;
+    let default_extensions = if is_single_hs_file {
+        collect_and_validate_cabal_config(&target, true, dep_name, provider, overlay)?
+            .map(|(_, cfg)| cfg.default_extensions)
+            .unwrap_or_default()
+    } else {
+        cabal_config_opt
+            .map(|(_, cfg)| cfg.default_extensions)
+            .unwrap_or_default()
+    };
 
     let norm_root_dir = crate::vfs::normalize_fs_path(root_dir);
     let mut files = Vec::with_capacity(hs_paths.len());
@@ -999,13 +1093,20 @@ fn overlay_has_target(target: &Path, overlay: &BTreeMap<PathBuf, String>) -> boo
         .any(|p| p.to_string_lossy().starts_with(&prefix))
 }
 
-fn collect_and_validate_cabal_extensions(
+struct CabalConfig {
+    default_extensions: Vec<String>,
+    /// `.cabal` に無名メイン `library` スタンザが存在する場合のみ `Some`。
+    /// 要素はパッケージルートからの相対パス（`hs-source-dirs` 省略時は `["."]`）。
+    library_source_dirs: Option<Vec<String>>,
+}
+
+fn collect_and_validate_cabal_config(
     target: &Path,
     is_single_hs_file: bool,
     dep_name: &str,
     provider: &dyn SourceProvider,
     overlay: &BTreeMap<PathBuf, String>,
-) -> Result<Vec<String>, DiagnosticBag> {
+) -> Result<Option<(PathBuf, CabalConfig)>, DiagnosticBag> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     let base_dir = if is_single_hs_file {
         target.parent()
@@ -1047,7 +1148,7 @@ fn collect_and_validate_cabal_extensions(
     cabal_files.sort();
     cabal_files.dedup();
     if cabal_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if cabal_files.len() > 1 {
         let joined = cabal_files
@@ -1062,12 +1163,12 @@ fn collect_and_validate_cabal_extensions(
         )));
     }
 
-    let cabal_path = &cabal_files[0];
-    let cabal_display = crate::vfs::display_path_slashes(cabal_path);
-    let cabal_text = if let Some(ov) = overlay.get(cabal_path) {
+    let cabal_path = cabal_files.remove(0);
+    let cabal_display = crate::vfs::display_path_slashes(&cabal_path);
+    let cabal_text = if let Some(ov) = overlay.get(&cabal_path) {
         ov.clone()
     } else {
-        provider.read_file(cabal_path).map_err(|err| {
+        provider.read_file(&cabal_path).map_err(|err| {
             DiagnosticBag::new().with(Diagnostic::error(
                 CODE_HASKELL_IMPORT,
                 Span::new(cabal_display.clone(), 1, 1, ByteRange::new(0, 0)),
@@ -1076,23 +1177,59 @@ fn collect_and_validate_cabal_extensions(
         })?
     };
 
-    parse_cabal_default_extensions(&cabal_text, &cabal_display)
-        .map_err(|diag| DiagnosticBag::new().with(*diag))
+    let cfg = parse_cabal_config(&cabal_text, &cabal_display)
+        .map_err(|diag| DiagnosticBag::new().with(*diag))?;
+    Ok(Some((cabal_path, cfg)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CabalField {
     DefaultExtensions,
     DefaultLanguage,
+    HsSourceDirs,
 }
 
-fn parse_cabal_default_extensions(
-    cabal_text: &str,
-    cabal_label: &str,
-) -> Result<Vec<String>, Box<Diagnostic>> {
+fn validate_cabal_source_dir(token: &str, cabal_label: &str) -> Result<(), Box<Diagnostic>> {
+    let invalid = |reason: &str| {
+        Box::new(Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+            format!("invalid `.cabal` library `hs-source-dirs` entry `{token}`: {reason}"),
+        ))
+    };
+    if token.contains('\0') {
+        return Err(invalid("must not contain NUL byte"));
+    }
+    if token.contains('\\') {
+        return Err(invalid("must not contain backslash `\\`"));
+    }
+    if token.starts_with('/') || Path::new(token).is_absolute() {
+        return Err(invalid("must be a relative path"));
+    }
+    let mut depth: isize = 0;
+    for seg in token.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return Err(invalid("must not escape package root via `..`"));
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    Ok(())
+}
+
+fn parse_cabal_config(cabal_text: &str, cabal_label: &str) -> Result<CabalConfig, Box<Diagnostic>> {
     let mut active: Option<(CabalField, usize)> = None;
     let mut extensions = Vec::new();
     let mut has_ghc2021 = false;
+    let mut in_main_library = false;
+    let mut has_main_library = false;
+    let mut hs_source_dirs = Vec::new();
 
     for raw_line in cabal_text.lines() {
         let without_comment = strip_cabal_line_comment(raw_line);
@@ -1113,10 +1250,20 @@ fn parse_cabal_default_extensions(
                     cabal_label,
                     &mut extensions,
                     &mut has_ghc2021,
+                    &mut hs_source_dirs,
                 )?;
                 continue;
             }
             active = None;
+        }
+
+        if indent == 0 {
+            if trimmed.eq_ignore_ascii_case("library") {
+                in_main_library = true;
+                has_main_library = true;
+                continue;
+            }
+            in_main_library = false;
         }
 
         if let Some((key, val)) = trimmed.split_once(':') {
@@ -1129,6 +1276,7 @@ fn parse_cabal_default_extensions(
                     cabal_label,
                     &mut extensions,
                     &mut has_ghc2021,
+                    &mut hs_source_dirs,
                 )?;
             } else if key_trimmed.eq_ignore_ascii_case("default-language") {
                 active = Some((CabalField::DefaultLanguage, indent));
@@ -1138,6 +1286,17 @@ fn parse_cabal_default_extensions(
                     cabal_label,
                     &mut extensions,
                     &mut has_ghc2021,
+                    &mut hs_source_dirs,
+                )?;
+            } else if in_main_library && key_trimmed.eq_ignore_ascii_case("hs-source-dirs") {
+                active = Some((CabalField::HsSourceDirs, indent));
+                apply_cabal_field_value(
+                    CabalField::HsSourceDirs,
+                    val.trim(),
+                    cabal_label,
+                    &mut extensions,
+                    &mut has_ghc2021,
+                    &mut hs_source_dirs,
                 )?;
             }
         }
@@ -1149,7 +1308,20 @@ fn parse_cabal_default_extensions(
         }
     }
 
-    Ok(extensions)
+    let library_source_dirs = if has_main_library {
+        if hs_source_dirs.is_empty() {
+            Some(vec![".".to_owned()])
+        } else {
+            Some(hs_source_dirs)
+        }
+    } else {
+        None
+    };
+
+    Ok(CabalConfig {
+        default_extensions: extensions,
+        library_source_dirs,
+    })
 }
 
 fn strip_cabal_line_comment(line: &str) -> &str {
@@ -1165,6 +1337,7 @@ fn apply_cabal_field_value(
     cabal_label: &str,
     extensions: &mut Vec<String>,
     has_ghc2021: &mut bool,
+    hs_source_dirs: &mut Vec<String>,
 ) -> Result<(), Box<Diagnostic>> {
     for token in value
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -1197,9 +1370,50 @@ fn apply_cabal_field_value(
                     )));
                 }
             }
+            CabalField::HsSourceDirs => {
+                validate_cabal_source_dir(token, cabal_label)?;
+                if !hs_source_dirs.iter().any(|existing| existing == token) {
+                    hs_source_dirs.push(token.to_owned());
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn collect_hs_files_in_dir(
+    target: &Path,
+    provider: &dyn SourceProvider,
+    overlay: &BTreeMap<PathBuf, String>,
+    out: &mut Vec<PathBuf>,
+) {
+    let norm_target = normalize_path(target);
+    if provider.is_dir(target) {
+        collect_hs_files_recursive(target, provider, out);
+        for ov_path in overlay.keys() {
+            if ov_path.starts_with(&norm_target)
+                && ov_path.extension().and_then(|e| e.to_str()) == Some("hs")
+                && !out.iter().any(|p| normalize_path(p) == *ov_path)
+            {
+                out.push(ov_path.clone());
+            }
+        }
+    } else {
+        // Check if overlay contains virtual files under `norm_target/`.
+        let prefix = if norm_target.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", norm_target.to_string_lossy().trim_end_matches('/'))
+        };
+        for ov_path in overlay.keys() {
+            let ov_str = ov_path.to_string_lossy();
+            if ov_str.starts_with(&prefix)
+                && ov_path.extension().and_then(|e| e.to_str()) == Some("hs")
+            {
+                out.push(ov_path.clone());
+            }
+        }
+    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -2683,6 +2897,7 @@ mod imp {
                 | FrontendExpr::Prim { args, .. }
                 | FrontendExpr::App { args, .. }
                 | FrontendExpr::BuiltinCall { args, .. }
+                | FrontendExpr::HostCall { args, .. }
                 | FrontendExpr::Perform { args, .. } => {
                     for a in args {
                         stack.push(a);

@@ -9,10 +9,10 @@ use emet::compiler::mcore::{
 use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendPrimOp, FrontendRecBinding,
     FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_EXT_V2,
-    MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
-    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC,
-    MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH,
-    compile_source_to_mcore_ir, lower_core_to_mcore_ir,
+    MCORE_BIN_FLAG_HOST_CALL_V2, MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2,
+    MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2,
+    MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
+    MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir, lower_core_to_mcore_ir,
 };
 use emet::compiler::mssa::lower_mcore_to_mssa;
 use emet::compiler::{
@@ -71,7 +71,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "624c92b920c21b3acbce1a47a64f9b80b14337a7";
+    let expected_rev = "c2a6c70f708031b8a52cf21888286bac3a3fe52b";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -177,6 +177,7 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     assert_eq!(MCORE_BIN_FLAG_MUT_EXC_V2, 0x0010);
     assert_eq!(MCORE_BIN_FLAG_UNIQUE_V2, 0x0020);
     assert_eq!(MCORE_BIN_FLAG_INLINE_HINT_V2, 0x0040);
+    assert_eq!(MCORE_BIN_FLAG_HOST_CALL_V2, 0x0080);
     assert_eq!(
         MCORE_BIN_KNOWN_FLAGS_V2,
         MCORE_BIN_FLAG_HOST_EFFECTS
@@ -186,8 +187,9 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             | MCORE_BIN_FLAG_MUT_EXC_V2
             | MCORE_BIN_FLAG_UNIQUE_V2
             | MCORE_BIN_FLAG_INLINE_HINT_V2
+            | MCORE_BIN_FLAG_HOST_CALL_V2
     );
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x007F);
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x00FF);
 
     // 1. Legacy module without v2 features stays schema_version = 1, flags = 0.
     let v1_bytes = compile_source_to_mcore_ir(
@@ -319,11 +321,11 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     // FloatLit equality follows to_bits(): +0.0 != -0.0.
     assert_ne!(FrontendExpr::FloatLit(0.0), FrontendExpr::FloatLit(-0.0));
 
-    // 3. Unknown v2 header flag >= 0x0080 rejected with E09004.
+    // 3. Unknown v2 header flag >= 0x0100 rejected with E09004.
     let mut bad_flag_bytes = encoded.clone();
-    bad_flag_bytes[6] = 0x80;
-    bad_flag_bytes[7] = 0x00;
-    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0080");
+    bad_flag_bytes[6] = 0x00;
+    bad_flag_bytes[7] = 0x01;
+    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0100");
     assert!(
         err.resolve()
             .iter()
