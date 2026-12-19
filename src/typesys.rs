@@ -1768,6 +1768,8 @@ struct TypeEnv {
     /// Maps unqualified Haskell type name -> canonical `Ty::Con` name when not shadowed (ADR 0112).
     unqualified_type_canonical: BTreeMap<String, String>,
     qualified_private: BTreeMap<String, BTreeSet<String>>,
+    /// Exported Haskell names excluded at the Emet boundary, per module alias (ADR 0115).
+    qualified_ineligible: BTreeMap<String, BTreeMap<String, String>>,
     default_types: Vec<Ty>,
     imported_typeclassopedia_data: BTreeSet<&'static str>,
     newtypes: BTreeMap<String, (Vec<String>, Ty)>,
@@ -1798,6 +1800,7 @@ impl TypeEnv {
             qualified_type_canonical: BTreeMap::new(),
             unqualified_type_canonical: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
+            qualified_ineligible: BTreeMap::new(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
             newtypes: BTreeMap::new(),
@@ -2951,6 +2954,50 @@ impl TypeEnv {
         }
     }
 
+    fn qualified_ineligible_reason(
+        &self,
+        primary_key: &str,
+        fallback_key: Option<&str>,
+        sym: &str,
+    ) -> Option<&str> {
+        self.qualified_ineligible
+            .get(primary_key)
+            .and_then(|m| m.get(sym))
+            .or_else(|| {
+                fallback_key
+                    .and_then(|fb| self.qualified_ineligible.get(fb))
+                    .and_then(|m| m.get(sym))
+            })
+            .map(String::as_str)
+    }
+
+    fn load_haskell_dep_modules(
+        &mut self,
+        deps: &[&CompiledHaskellDep],
+        items: &ImportItems,
+        register_qualified: bool,
+        bag: &mut DiagnosticBag,
+    ) {
+        for dep in deps {
+            self.load_haskell_dep(dep, items, register_qualified);
+        }
+        if let ImportItems::Named(list) = items {
+            for (sym, item_span) in list {
+                if let Some((mod_name, reason)) =
+                    CompiledHaskellBundle::find_ineligible_named_export(deps, sym)
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03006"),
+                        item_span.clone(),
+                        format!(
+                            "Haskell symbol `{sym}` from `{mod_name}` cannot cross the Emet boundary: {reason}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     fn load_haskell_dep(
         &mut self,
         dep: &CompiledHaskellDep,
@@ -3021,21 +3068,11 @@ impl TypeEnv {
         }
 
         if register_qualified {
-            let mut aliases = vec![
-                dep.dep_name.clone(),
-                dep.module_name.clone(),
-                dep.module_name.replace('.', "::"),
-            ];
-            if dep.dep_name.starts_with("hs::") {
-                if let Some(last_seg) = dep.module_name.rsplit('.').next()
-                    && !self.qualified_sigs.contains_key(last_seg)
-                {
-                    aliases.push(last_seg.to_owned());
-                }
-            } else if let Some(first) = dep.dep_name.chars().next() {
-                let mut rest = dep.dep_name.chars();
-                let _ = rest.next();
-                aliases.push(format!("{}{}", first.to_ascii_uppercase(), rest.as_str()));
+            let (mut aliases, opt_last) = dep.qualified_aliases_for();
+            if let Some(last_seg) = opt_last
+                && !self.qualified_sigs.contains_key(&last_seg)
+            {
+                aliases.push(last_seg);
             }
             for alias in aliases {
                 self.qualified_sigs
@@ -3046,6 +3083,12 @@ impl TypeEnv {
                     .entry(alias.clone())
                     .or_default()
                     .extend(pub_kinds.clone());
+                if !dep.ineligible_exports.is_empty() {
+                    self.qualified_ineligible
+                        .entry(alias.clone())
+                        .or_default()
+                        .extend(dep.ineligible_exports.clone());
+                }
                 for (short, canon) in &pub_canonical {
                     self.qualified_type_canonical
                         .insert((alias.clone(), short.clone()), canon.clone());
@@ -9081,29 +9124,50 @@ impl<'a> TypeEngine<'a> {
                 }
                 if segs.len() >= 2
                     && let Some(sym) = segs.last()
-                    && let Some(mod_map) = self
+                {
+                    let mod_key = segs[..segs.len() - 1].join("::");
+                    if let Some(mod_map) = self
                         .env
                         .qualified_sigs
-                        .get(&segs[..segs.len() - 1].join("::"))
+                        .get(&mod_key)
                         .or_else(|| self.env.qualified_sigs.get(&segs[0]))
-                {
-                    if let Some(scheme) = mod_map.get(sym) {
-                        let inst = self.instantiate_scheme(scheme, span);
-                        if let Ty::Eff(eff, inner) = inst {
-                            self.record_effect_site(span, &eff);
-                            if let Err(err) =
-                                self.unify_effect_site(scope, &eff, ambient, assumptions, local_eqs)
-                            {
-                                self.emit_type_err(span, err);
-                            }
-                            return *inner;
-                        }
-                        return inst;
-                    }
-                    if sym.chars().next().is_some_and(char::is_uppercase)
-                        && let Some(cdef) = self.env.get_ctor(sym)
                     {
-                        return self.instantiate_ctor_type(cdef);
+                        if let Some(scheme) = mod_map.get(sym) {
+                            let inst = self.instantiate_scheme(scheme, span);
+                            if let Ty::Eff(eff, inner) = inst {
+                                self.record_effect_site(span, &eff);
+                                if let Err(err) = self.unify_effect_site(
+                                    scope,
+                                    &eff,
+                                    ambient,
+                                    assumptions,
+                                    local_eqs,
+                                ) {
+                                    self.emit_type_err(span, err);
+                                }
+                                return *inner;
+                            }
+                            return inst;
+                        }
+                        if sym.chars().next().is_some_and(char::is_uppercase)
+                            && let Some(cdef) = self.env.get_ctor(sym)
+                        {
+                            return self.instantiate_ctor_type(cdef);
+                        }
+                    }
+                    if let Some(reason) =
+                        self.env
+                            .qualified_ineligible_reason(&mod_key, Some(&segs[0]), sym)
+                    {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E03006"),
+                            span_for(self.file, self.source, span),
+                            format!(
+                                "Haskell symbol `{}` cannot cross the Emet boundary: {reason}",
+                                segs.join(".")
+                            ),
+                        ));
+                        return self.fresh_meta();
                     }
                 }
                 self.bag.push(Diagnostic::error(
@@ -9419,6 +9483,20 @@ impl<'a> TypeEngine<'a> {
                                 DiagnosticCode::from_static("E03002"),
                                 span_for(self.file, self.source, span),
                                 format!("cannot access private symbol `{mod_key}.{field}`"),
+                            ));
+                            return self.fresh_meta();
+                        }
+                        if let Some(reason) = self.env.qualified_ineligible_reason(
+                            &mod_key,
+                            Some(fallback_alias),
+                            field,
+                        ) {
+                            self.bag.push(Diagnostic::error(
+                                DiagnosticCode::from_static("E03006"),
+                                span_for(self.file, self.source, span),
+                                format!(
+                                    "Haskell symbol `{mod_key}.{field}` cannot cross the Emet boundary: {reason}"
+                                ),
                             ));
                             return self.fresh_meta();
                         }
@@ -12677,15 +12755,27 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
                 }
                 if let Some(dep_id) = res.resolve_import_target(mod_id, imp, &host_names) {
                     if let PackageOrigin::Dependency(dep_name) = &dep_id.package
-                        && let Some(hs_dep) = compiled_haskell.deps.get(dep_name)
+                        && compiled_haskell.deps.contains_key(dep_name)
                     {
-                        env.load_haskell_dep(hs_dep, &imp.items, imp.relative_path.is_none());
+                        let target_mods =
+                            compiled_haskell.resolve_dep_modules(dep_name, &dep_id.segments);
+                        env.load_haskell_dep_modules(
+                            &target_mods,
+                            &imp.items,
+                            imp.relative_path.is_none(),
+                            &mut bag,
+                        );
                     } else if dep_id.package == PackageOrigin::HsStd
                         && let Some(hs_dep) = compiled_haskell
                             .hs_std_modules
                             .get(&dep_id.segments.join("."))
                     {
-                        env.load_haskell_dep(hs_dep, &imp.items, imp.relative_path.is_none());
+                        env.load_haskell_dep_modules(
+                            &[hs_dep],
+                            &imp.items,
+                            imp.relative_path.is_none(),
+                            &mut bag,
+                        );
                     } else if let (Some(dep_env), Some((_, _, dep_mod))) =
                         (mod_envs.get(&dep_id), parsed.get(&dep_id))
                     {

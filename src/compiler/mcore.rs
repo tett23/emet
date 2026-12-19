@@ -11,7 +11,7 @@ mod typeclassopedia;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use crate::diagnostic::{ByteRange, DiagnosticBag};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::haskell_import::{CompiledHaskellBundle, HsBoundaryTy};
@@ -551,6 +551,7 @@ struct LowerCtx {
     haskell_wrapper_to_raw: BTreeMap<String, (String, String)>,
     haskell_export_params: BTreeMap<String, Vec<HsBoundaryTy>>,
     haskell_qualified_symbols: BTreeMap<(String, String), String>,
+    haskell_ineligible_symbols: BTreeMap<(String, String), String>,
     /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
     current_fn: String,
 }
@@ -886,6 +887,7 @@ fn lower_modules_to_mcore_internal(
         haskell_wrapper_to_raw: BTreeMap::new(),
         haskell_export_params: BTreeMap::new(),
         haskell_qualified_symbols: BTreeMap::new(),
+        haskell_ineligible_symbols: BTreeMap::new(),
         current_fn: String::new(),
     };
 
@@ -944,6 +946,10 @@ fn lower_modules_to_mcore_internal(
                     ctx.fn_ret_types
                         .insert(exp.wrapper_symbol.clone(), rh.to_owned());
                 }
+            }
+            for (sym, reason) in &dep.ineligible_exports {
+                ctx.haskell_ineligible_symbols
+                    .insert((dep_name.clone(), sym.clone()), reason.clone());
             }
         }
     }
@@ -3103,6 +3109,32 @@ fn lower_expr(
             }
         }
         Expr::Qualified(segs) => {
+            if segs.len() >= 2
+                && let Some(sym) = segs.last()
+            {
+                let mod_part = segs[..segs.len() - 1].join("::");
+                if let Some(mod_id) = scope
+                    .qualified_aliases
+                    .get(&mod_part)
+                    .or_else(|| scope.qualified_aliases.get(&segs[0]))
+                    && !ctx
+                        .haskell_qualified_symbols
+                        .contains_key(&(mod_id.clone(), sym.clone()))
+                    && let Some(reason) = ctx
+                        .haskell_ineligible_symbols
+                        .get(&(mod_id.clone(), sym.clone()))
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03006"),
+                        Span::new("", 1, 1, span.unwrap_or(ByteRange::new(0, 0))),
+                        format!(
+                            "Haskell symbol `{}` cannot cross the Emet boundary: {reason}",
+                            segs.join(".")
+                        ),
+                    ));
+                    return Err(bag.clone());
+                }
+            }
             let (resolved, arity_opt) = resolve_qualified_symbol_arity(
                 segs,
                 scope,
@@ -3232,6 +3264,19 @@ fn lower_expr(
                         .get(&(mod_id.clone(), sym.clone()))
                     {
                         return Ok(CoreExpr::Var(hs_sym.clone()));
+                    }
+                    if let Some(reason) = ctx
+                        .haskell_ineligible_symbols
+                        .get(&(mod_id.clone(), sym.clone()))
+                    {
+                        bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E03006"),
+                            Span::new("", 1, 1, span.unwrap_or(ByteRange::new(0, 0))),
+                            format!(
+                                "Haskell symbol `{mod_key}.{sym}` cannot cross the Emet boundary: {reason}"
+                            ),
+                        ));
+                        return Err(bag.clone());
                     }
                     return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
                 }
@@ -4054,6 +4099,32 @@ fn lower_app_chain(
             })
         }
         Expr::Qualified(segs) => {
+            if segs.len() >= 2
+                && let Some(sym) = segs.last()
+            {
+                let mod_part = segs[..segs.len() - 1].join("::");
+                if let Some(mod_id) = scope
+                    .qualified_aliases
+                    .get(&mod_part)
+                    .or_else(|| scope.qualified_aliases.get(&segs[0]))
+                    && !ctx
+                        .haskell_qualified_symbols
+                        .contains_key(&(mod_id.clone(), sym.clone()))
+                    && let Some(reason) = ctx
+                        .haskell_ineligible_symbols
+                        .get(&(mod_id.clone(), sym.clone()))
+                {
+                    bag.push(Diagnostic::error(
+                        DiagnosticCode::from_static("E03006"),
+                        Span::new("", 1, 1, ByteRange::new(0, 0)),
+                        format!(
+                            "Haskell symbol `{}` cannot cross the Emet boundary: {reason}",
+                            segs.join(".")
+                        ),
+                    ));
+                    return Err(bag.clone());
+                }
+            }
             let (resolved, arity_opt) = resolve_qualified_symbol_arity(
                 segs,
                 scope,
