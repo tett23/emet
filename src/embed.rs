@@ -23,7 +23,7 @@ use crate::eval::{
 };
 use crate::fmt::format_source;
 use crate::json::JsonValue;
-use crate::lint::lint_project_with_provider as lint_project_provider_impl;
+use crate::lint::lint_project_with_provider_and_host_options as lint_project_provider_impl;
 use crate::lsp::LspServer;
 use crate::manifest::EmetManifest;
 use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
@@ -1584,9 +1584,24 @@ pub fn format_text(file: &str, source: &str) -> Result<String, DiagnosticBag> {
     format_source(file, source)
 }
 
+/// Optional host-module and policy configuration for in-memory IDE queries (ADR 0122).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IdeQueryOptions<'a> {
+    pub host_modules: &'a [HostModuleSpec],
+    pub closure_only: bool,
+    pub allowed_effects: Option<&'a BTreeSet<String>>,
+}
+
 /// Runs full static type, effect, and scope lint checks on an in-memory project.
 #[must_use]
 pub fn lint_project(files: &BTreeMap<String, String>) -> DiagnosticBag {
+    lint_project_with_options(files, IdeQueryOptions::default())
+}
+
+pub(crate) fn lint_project_with_options(
+    files: &BTreeMap<String, String>,
+    opts: IdeQueryOptions<'_>,
+) -> DiagnosticBag {
     let Ok(mem) = MemorySourceProvider::from_files(files.clone()) else {
         return DiagnosticBag::new().with(Diagnostic::error(
             DiagnosticCode::from_static("E03005"),
@@ -1594,12 +1609,23 @@ pub fn lint_project(files: &BTreeMap<String, String>) -> DiagnosticBag {
             "invalid virtual project file path",
         ));
     };
-    lint_project_provider_impl(Path::new(""), &mem)
+    lint_project_provider_impl(
+        Path::new(""),
+        &mem,
+        opts.host_modules,
+        opts.closure_only,
+        opts.allowed_effects,
+    )
 }
 
-fn open_memory_lsp(files: &BTreeMap<String, String>, file: &str) -> Option<(LspServer, String)> {
+fn open_memory_lsp(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    opts: IdeQueryOptions<'_>,
+) -> Option<(LspServer, String)> {
     let mem = MemorySourceProvider::from_files(files.clone()).ok()?;
     let mut server = LspServer::with_memory_provider(mem);
+    server.set_host_options(opts.host_modules, opts.closure_only, opts.allowed_effects);
     server.open_memory_files(files);
     let clean = file.trim_start_matches("./").trim_start_matches('/');
     Some((server, format!("mem:///{clean}")))
@@ -1608,7 +1634,15 @@ fn open_memory_lsp(files: &BTreeMap<String, String>, file: &str) -> Option<(LspS
 /// Returns LSP-compatible UTF-16 delta-encoded semantic tokens for `file`.
 #[must_use]
 pub fn semantic_tokens(files: &BTreeMap<String, String>, file: &str) -> Vec<u32> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    semantic_tokens_with_options(files, file, IdeQueryOptions::default())
+}
+
+pub(crate) fn semantic_tokens_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<u32> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_semantic_tokens(&uri);
@@ -1625,7 +1659,15 @@ pub fn semantic_tokens(files: &BTreeMap<String, String>, file: &str) -> Vec<u32>
 /// Returns hierarchical document outline symbols for `file`.
 #[must_use]
 pub fn document_symbols(files: &BTreeMap<String, String>, file: &str) -> Vec<IdeDocumentSymbol> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    document_symbols_with_options(files, file, IdeQueryOptions::default())
+}
+
+pub(crate) fn document_symbols_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeDocumentSymbol> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_document_symbols(&uri);
@@ -1642,7 +1684,17 @@ pub fn hover_at(
     line: usize,
     character: usize,
 ) -> Option<IdeHover> {
-    let (server, uri) = open_memory_lsp(files, file)?;
+    hover_at_with_options(files, file, line, character, IdeQueryOptions::default())
+}
+
+pub(crate) fn hover_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Option<IdeHover> {
+    let (server, uri) = open_memory_lsp(files, file, opts)?;
     let val = server.query_hover(&uri, line, character);
     if matches!(val, JsonValue::Null) {
         return None;
@@ -1664,7 +1716,17 @@ pub fn definition_at(
     line: usize,
     character: usize,
 ) -> Option<IdeLocation> {
-    let (server, uri) = open_memory_lsp(files, file)?;
+    definition_at_with_options(files, file, line, character, IdeQueryOptions::default())
+}
+
+pub(crate) fn definition_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Option<IdeLocation> {
+    let (server, uri) = open_memory_lsp(files, file, opts)?;
     let val = server.query_definition(&uri, line, character);
     parse_location(&val)
 }
@@ -1677,7 +1739,17 @@ pub fn type_definition_at(
     line: usize,
     character: usize,
 ) -> Vec<IdeLocation> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    type_definition_at_with_options(files, file, line, character, IdeQueryOptions::default())
+}
+
+pub(crate) fn type_definition_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeLocation> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_type_definition(&uri, line, character);
@@ -1697,7 +1769,25 @@ pub fn references_at(
     character: usize,
     include_declaration: bool,
 ) -> Vec<IdeLocation> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    references_at_with_options(
+        files,
+        file,
+        line,
+        character,
+        include_declaration,
+        IdeQueryOptions::default(),
+    )
+}
+
+pub(crate) fn references_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    include_declaration: bool,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeLocation> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_references(&uri, line, character, include_declaration);
@@ -1714,7 +1804,17 @@ pub fn completions_at(
     line: usize,
     character: usize,
 ) -> Vec<IdeCompletionItem> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    completions_at_with_options(files, file, line, character, IdeQueryOptions::default())
+}
+
+pub(crate) fn completions_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeCompletionItem> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_completions(&uri, line, character);
@@ -1752,7 +1852,25 @@ pub fn rename_at(
     character: usize,
     new_name: &str,
 ) -> Result<BTreeMap<String, Vec<IdeTextEdit>>, DiagnosticBag> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    rename_at_with_options(
+        files,
+        file,
+        line,
+        character,
+        new_name,
+        IdeQueryOptions::default(),
+    )
+}
+
+pub(crate) fn rename_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    line: usize,
+    character: usize,
+    new_name: &str,
+    opts: IdeQueryOptions<'_>,
+) -> Result<BTreeMap<String, Vec<IdeTextEdit>>, DiagnosticBag> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Err(DiagnosticBag::new().with(Diagnostic::error(
             DiagnosticCode::from_static("E03005"),
             Span::new(file, 1, 1, ByteRange::new(0, 0)),
@@ -1781,7 +1899,27 @@ pub fn code_actions_at(
     end_line: usize,
     end_character: usize,
 ) -> Vec<IdeCodeAction> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    code_actions_at_with_options(
+        files,
+        file,
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+        IdeQueryOptions::default(),
+    )
+}
+
+pub(crate) fn code_actions_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    start_line: usize,
+    start_character: usize,
+    end_line: usize,
+    end_character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeCodeAction> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_code_actions(&uri, start_line, start_character, end_line, end_character);
@@ -1825,7 +1963,27 @@ pub fn inlay_hints_at(
     end_line: usize,
     end_character: usize,
 ) -> Vec<IdeInlayHint> {
-    let Some((server, uri)) = open_memory_lsp(files, file) else {
+    inlay_hints_at_with_options(
+        files,
+        file,
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+        IdeQueryOptions::default(),
+    )
+}
+
+pub(crate) fn inlay_hints_at_with_options(
+    files: &BTreeMap<String, String>,
+    file: &str,
+    start_line: usize,
+    start_character: usize,
+    end_line: usize,
+    end_character: usize,
+    opts: IdeQueryOptions<'_>,
+) -> Vec<IdeInlayHint> {
+    let Some((server, uri)) = open_memory_lsp(files, file, opts) else {
         return Vec::new();
     };
     let val = server.query_inlay_hints(&uri, start_line, start_character, end_line, end_character);

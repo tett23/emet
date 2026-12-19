@@ -771,6 +771,23 @@ pub fn resolve_module_scope_with_deps(
     )
 }
 
+/// Builds `(ModuleId, ExportedModuleSymbols)` entries for registered host modules (ADR 0122).
+#[must_use]
+pub(crate) fn host_module_exports(
+    host_modules: &[HostModuleSpec],
+) -> Vec<(ModuleId, ExportedModuleSymbols)> {
+    host_modules
+        .iter()
+        .map(|spec| {
+            let segs: Vec<String> = spec.module_name.split("::").map(str::to_owned).collect();
+            (
+                ModuleId::new(PackageOrigin::Host, segs),
+                ExportedModuleSymbols::from_host_module(spec),
+            )
+        })
+        .collect()
+}
+
 /// Resolves scopes with declared dependencies and resolved relative path targets.
 #[must_use]
 pub fn resolve_module_scope_with_deps_and_rel(
@@ -781,6 +798,30 @@ pub fn resolve_module_scope_with_deps_and_rel(
     declared_deps: &BTreeSet<String>,
     relative_targets: &BTreeMap<String, ModuleId>,
 ) -> ScopeIndex {
+    let empty_hosts = BTreeSet::new();
+    resolve_module_scope_with_deps_rel_and_host(
+        module_id,
+        source,
+        module,
+        external_exports,
+        declared_deps,
+        relative_targets,
+        &empty_hosts,
+    )
+}
+
+/// Resolves scopes with declared dependencies, relative path targets, and
+/// registered host module names (ADR 0122).
+#[must_use]
+pub fn resolve_module_scope_with_deps_rel_and_host(
+    module_id: &ModuleId,
+    source: Option<&str>,
+    module: &Module,
+    external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
+    declared_deps: &BTreeSet<String>,
+    relative_targets: &BTreeMap<String, ModuleId>,
+    host_modules: &BTreeSet<String>,
+) -> ScopeIndex {
     let mut resolver = ScopeResolver::new(module_id.clone());
     resolver.collect_imports(
         source,
@@ -788,6 +829,7 @@ pub fn resolve_module_scope_with_deps_and_rel(
         external_exports,
         declared_deps,
         relative_targets,
+        host_modules,
     );
     resolver.collect_top_levels(module);
     resolver.resolve_decls(module);
@@ -980,6 +1022,7 @@ impl ScopeResolver {
         external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
         declared_deps: &BTreeSet<String>,
         relative_targets: &BTreeMap<String, ModuleId>,
+        host_modules: &BTreeSet<String>,
     ) {
         for decl in &module.decls {
             let Decl::Import {
@@ -1004,7 +1047,8 @@ impl ScopeResolver {
             let (resolved_module, is_prelude, aliases, exports, has_known_exports) = if is_empty {
                 let resolved = match target {
                     ImportTarget::ModulePath(segs) => {
-                        self.module_id.resolve_import(segs, declared_deps)
+                        self.module_id
+                            .resolve_import_with_host(segs, declared_deps, host_modules)
                     }
                     ImportTarget::RelativePath(p) => relative_targets.get(p).cloned(),
                 };
@@ -1020,7 +1064,11 @@ impl ScopeResolver {
                     ImportTarget::ModulePath(segs) => {
                         let is_prelude =
                             segs.as_slice() == ["std", "Prelude"] || segs.as_slice() == ["Prelude"];
-                        let resolved = self.module_id.resolve_import(segs, declared_deps);
+                        let resolved = self.module_id.resolve_import_with_host(
+                            segs,
+                            declared_deps,
+                            host_modules,
+                        );
                         let mut aliases = build_module_aliases(segs, resolved.as_ref());
 
                         let (exports, has_known_exports) = if resolved

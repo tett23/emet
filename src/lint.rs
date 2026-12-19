@@ -17,6 +17,7 @@ use crate::diagnostic::{
     Diagnostic, DiagnosticBag, DiagnosticCode, OutputFormat, Severity, SourceLineIndex, SourceMap,
     format_diagnostics,
 };
+use crate::embed::HostModuleSpec;
 use crate::fmt::discover_emet_files;
 use crate::manifest::find_manifest_root;
 use crate::module::{ModuleId, PackageOrigin, ProjectResolution};
@@ -25,12 +26,12 @@ use crate::profiler::{
     write_profile_stderr,
 };
 use crate::scope::{
-    ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, resolve_module_scope,
-    resolve_module_scope_with_deps_and_rel,
+    ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, host_module_exports,
+    resolve_module_scope, resolve_module_scope_with_deps_rel_and_host,
 };
 use crate::syntax::{Module, parse_module};
 use crate::typesys::{
-    TypeCheckArtifacts, check_module_with_artifacts_profiled,
+    TypeCheckArtifacts, check_module_with_host_and_allowed_profiled,
     check_project_modules_with_provider_overlay_host_options_and_profile, test_tree_binding_names,
 };
 use crate::vfs::{OsSourceProvider, SourceProvider};
@@ -104,6 +105,31 @@ pub fn lint_project_with_provider(dir: &Path, provider: &dyn SourceProvider) -> 
     lint_project_with_provider_and_overlay(dir, &BTreeMap::new(), provider).bag
 }
 
+/// Resolves, typechecks, and lints an entire `emet.toml` project via `provider`
+/// with registered host modules, `closure_only`, and optional `allowed_effects`
+/// enforcement (ADR 0122).
+#[must_use]
+pub fn lint_project_with_provider_and_host_options(
+    dir: &Path,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+    closure_only: bool,
+    allowed_effects: Option<&BTreeSet<String>>,
+) -> DiagnosticBag {
+    lint_project_with_provider_overlay_host_options_profiled(
+        dir,
+        &BTreeMap::new(),
+        provider,
+        host_modules,
+        closure_only,
+        allowed_effects,
+        None,
+        None,
+        None,
+    )
+    .bag
+}
+
 pub(crate) struct WorkspaceLintAnalysis {
     pub resolution: ProjectResolution,
     pub parsed: BTreeMap<ModuleId, (String, String, Module)>,
@@ -137,6 +163,31 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
     dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
     provider: &dyn SourceProvider,
+    typecheck_profile: Option<&mut TypeCheckProfile>,
+    scope_resolve_us: Option<&mut u64>,
+    scope_lint_us: Option<&mut u64>,
+) -> WorkspaceLintAnalysis {
+    lint_project_with_provider_overlay_host_options_profiled(
+        dir,
+        overlay,
+        provider,
+        &[],
+        false,
+        None,
+        typecheck_profile,
+        scope_resolve_us,
+        scope_lint_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
+    dir: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    provider: &dyn SourceProvider,
+    host_modules: &[HostModuleSpec],
+    closure_only: bool,
+    allowed_effects: Option<&BTreeSet<String>>,
     mut typecheck_profile: Option<&mut TypeCheckProfile>,
     scope_resolve_us: Option<&mut u64>,
     scope_lint_us: Option<&mut u64>,
@@ -145,9 +196,9 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
         dir,
         overlay,
         provider,
-        &[],
-        false,
-        None,
+        host_modules,
+        closure_only,
+        allowed_effects,
         typecheck_profile.as_deref_mut(),
     );
     let mut bag = checked.bag;
@@ -155,6 +206,8 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
     let mut parsed = checked.parsed;
     let mut artifacts = checked.artifacts;
     let declared_deps: BTreeSet<String> = res.manifest.dependencies.keys().cloned().collect();
+    let host_names: BTreeSet<String> = host_modules.iter().map(|h| h.module_name.clone()).collect();
+    let host_exports = host_module_exports(host_modules);
 
     // Even when a cycle or unresolved module prevented full topological checking,
     // parse all discovered project modules so per-file lint diagnostics still run.
@@ -174,10 +227,13 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
             let parsed_mod = parse_module(file_label, src, &mut parse_bag);
             bag.extend_bag(parse_bag);
             if let Some(m) = parsed_mod {
-                let art = check_module_with_artifacts_profiled(
+                let art = check_module_with_host_and_allowed_profiled(
                     file_label,
                     src,
                     &m,
+                    Some(mod_id),
+                    host_modules,
+                    allowed_effects,
                     &mut bag,
                     typecheck_profile.as_deref_mut(),
                 );
@@ -190,6 +246,9 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
     let mut resolved_scopes: Vec<(ModuleId, String, String, Module, ScopeIndex)> = Vec::new();
     let mut scopes_map = BTreeMap::new();
     let mut exports_map = BTreeMap::new();
+    for (host_id, exp) in &host_exports {
+        exports_map.insert(host_id.clone(), exp.clone());
+    }
     for (mod_id, (_, _, dep_mod)) in &parsed {
         exports_map.insert(
             mod_id.clone(),
@@ -203,6 +262,9 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
                 continue;
             }
             let mut external_exports = BTreeMap::new();
+            for (host_id, exp) in &host_exports {
+                external_exports.insert(host_id.clone(), exp.clone());
+            }
             for (dep_id, (_, _, dep_mod)) in &parsed {
                 if dep_id != mod_id {
                     external_exports.insert(
@@ -224,13 +286,14 @@ pub(crate) fn lint_project_with_provider_and_overlay_profiled(
                     }
                 }
             }
-            let scope = resolve_module_scope_with_deps_and_rel(
+            let scope = resolve_module_scope_with_deps_rel_and_host(
                 mod_id,
                 Some(src.as_str()),
                 module,
                 &external_exports,
                 &declared_deps,
                 &relative_targets,
+                &host_names,
             );
             scopes_map.insert(mod_id.clone(), scope.clone());
             resolved_scopes.push((

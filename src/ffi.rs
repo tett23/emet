@@ -15,10 +15,12 @@ use crate::embed::{
     AbiManifest, AnnotationInfo, CompileConstraints, EmbedCompileOptions, EmbedEmitKind,
     EmbedEngine, ExportInfo, HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback,
     HostFunctionSpec, HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem,
-    IdeDocumentSymbol, IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeRange, IdeTextEdit,
-    LoadedProgram, MeteringMode, MimoidValType, TrapMode, TypeStruct, code_actions_at,
-    completions_at, definition_at, document_symbols, format_text, hover_at, inlay_hints_at,
-    lint_project, references_at, rename_at, semantic_tokens, type_definition_at,
+    IdeDocumentSymbol, IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeQueryOptions, IdeRange,
+    IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode, TypeStruct,
+    code_actions_at_with_options, completions_at_with_options, definition_at_with_options,
+    document_symbols_with_options, format_text, hover_at_with_options, inlay_hints_at_with_options,
+    lint_project_with_options, references_at_with_options, rename_at_with_options,
+    semantic_tokens_with_options, type_definition_at_with_options,
 };
 use crate::eval::{EvalConfig, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
@@ -881,6 +883,13 @@ fn dispatch_ide_query(
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
 
+    let cfg = parse_eval_config(req, engine.eval_config());
+    let opts = IdeQueryOptions {
+        host_modules: engine.host_modules(),
+        closure_only: cfg.closure_only,
+        allowed_effects: cfg.allowed_effects.as_ref(),
+    };
+
     match kind {
         "format" => {
             let src = req
@@ -893,11 +902,11 @@ fn dispatch_ide_query(
                 .map_err(|bag| (1, "format error".to_owned(), Some(bag)))
         }
         "lint" => {
-            let bag = lint_project(&files);
+            let bag = lint_project_with_options(&files, opts);
             Ok(diagnostics_to_json(&bag))
         }
         "semantic_tokens" => {
-            let tokens = semantic_tokens(&files, file);
+            let tokens = semantic_tokens_with_options(&files, file, opts);
             Ok(JsonValue::Array(
                 tokens
                     .into_iter()
@@ -906,19 +915,19 @@ fn dispatch_ide_query(
             ))
         }
         "document_symbols" => {
-            let syms = document_symbols(&files, file);
+            let syms = document_symbols_with_options(&files, file, opts);
             Ok(JsonValue::Array(
                 syms.iter().map(doc_symbol_to_json).collect(),
             ))
         }
-        "hover" => {
-            Ok(hover_at(&files, file, line, character)
-                .map_or(JsonValue::Null, |h| hover_to_json(&h)))
-        }
-        "definition" => Ok(definition_at(&files, file, line, character)
-            .map_or(JsonValue::Null, |l| location_to_json(&l))),
+        "hover" => Ok(hover_at_with_options(&files, file, line, character, opts)
+            .map_or(JsonValue::Null, |h| hover_to_json(&h))),
+        "definition" => Ok(
+            definition_at_with_options(&files, file, line, character, opts)
+                .map_or(JsonValue::Null, |l| location_to_json(&l)),
+        ),
         "type_definition" => {
-            let locs = type_definition_at(&files, file, line, character);
+            let locs = type_definition_at_with_options(&files, file, line, character, opts);
             Ok(JsonValue::Array(
                 locs.iter().map(location_to_json).collect(),
             ))
@@ -928,13 +937,14 @@ fn dispatch_ide_query(
                 .get("include_declaration")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true);
-            let locs = references_at(&files, file, line, character, include_decl);
+            let locs =
+                references_at_with_options(&files, file, line, character, include_decl, opts);
             Ok(JsonValue::Array(
                 locs.iter().map(location_to_json).collect(),
             ))
         }
         "completions" => {
-            let items = completions_at(&files, file, line, character);
+            let items = completions_at_with_options(&files, file, line, character, opts);
             Ok(JsonValue::Array(
                 items.iter().map(completion_to_json).collect(),
             ))
@@ -944,20 +954,24 @@ fn dispatch_ide_query(
                 .get("new_name")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| (2, "missing `new_name` for rename query".to_owned(), None))?;
-            rename_at(&files, file, line, character, new_name)
+            rename_at_with_options(&files, file, line, character, new_name, opts)
                 .map(|m| changes_to_json(&m))
                 .map_err(|bag| (1, "rename failed".to_owned(), Some(bag)))
         }
         "code_actions" => {
             let (end_line, end_char) = range_end(req, line, character);
-            let actions = code_actions_at(&files, file, line, character, end_line, end_char);
+            let actions = code_actions_at_with_options(
+                &files, file, line, character, end_line, end_char, opts,
+            );
             Ok(JsonValue::Array(
                 actions.iter().map(code_action_to_json).collect(),
             ))
         }
         "inlay_hints" => {
             let (end_line, end_char) = range_end(req, line, character);
-            let hints = inlay_hints_at(&files, file, line, character, end_line, end_char);
+            let hints = inlay_hints_at_with_options(
+                &files, file, line, character, end_line, end_char, opts,
+            );
             Ok(JsonValue::Array(
                 hints.iter().map(inlay_hint_to_json).collect(),
             ))

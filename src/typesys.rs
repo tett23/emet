@@ -12438,6 +12438,69 @@ pub(crate) fn check_module_with_artifacts_profiled(
     check_module_artifacts_internal(file, source, module, bag, profile, false).0
 }
 
+/// Runs static checking on a single module with registered host modules and
+/// optional load-time `allowed_effects` enforcement (ADR 0122).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_module_with_host_and_allowed_profiled(
+    file: &str,
+    source: &str,
+    module: &Module,
+    mod_id: Option<&ModuleId>,
+    host_modules: &[HostModuleSpec],
+    allowed_effects: Option<&BTreeSet<String>>,
+    bag: &mut DiagnosticBag,
+    mut profile: Option<&mut TypeCheckProfile>,
+) -> TypeCheckArtifacts {
+    let total_timer = profile
+        .as_ref()
+        .map(|_| crate::profiler::ProfileTimer::start());
+    let mut env = TypeEnv::new(mod_id.cloned());
+    if !host_modules.is_empty() {
+        let host_by_name: BTreeMap<&str, &HostModuleSpec> = host_modules
+            .iter()
+            .map(|h| (h.module_name.as_str(), h))
+            .collect();
+        for decl in &module.decls {
+            if let Decl::Import {
+                target: ImportTarget::ModulePath(segs),
+                items,
+                empty,
+                ..
+            } = &decl.node
+                && !*empty
+                && let Some(hspec) = host_by_name.get(segs.join("::").as_str())
+            {
+                let sp = span_for(file, source, decl.span);
+                let mod_items = match items {
+                    crate::syntax::ImportItems::Module => ImportItems::Module,
+                    crate::syntax::ImportItems::All => ImportItems::All,
+                    crate::syntax::ImportItems::Named(names) => {
+                        ImportItems::Named(names.iter().map(|n| (n.clone(), sp.clone())).collect())
+                    }
+                    crate::syntax::ImportItems::Empty => ImportItems::Empty,
+                };
+                if !matches!(mod_items, ImportItems::Empty) {
+                    env.load_host_module(hspec, &mod_items);
+                }
+            }
+        }
+    }
+    let artifacts = check_module_with_env_repl_allowed_and_profile(
+        file,
+        source,
+        module,
+        &mut env,
+        bag,
+        None,
+        allowed_effects,
+        profile.as_deref_mut(),
+    );
+    if let (Some(t), Some(p)) = (total_timer, profile) {
+        p.total_us = p.total_us.saturating_add(t.elapsed_us());
+    }
+    artifacts
+}
+
 pub(crate) fn check_module_for_lowering(
     file: &str,
     source: &str,

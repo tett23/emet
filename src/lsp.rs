@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, Severity, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, BuiltinHostOp};
+use crate::embed::HostModuleSpec;
 use crate::fmt::format_source;
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::lint::{
-    WorkspaceLintAnalysis, emit_scope_lints, lint_project_with_provider_and_overlay,
-    lint_project_with_provider_and_overlay_profiled,
+    WorkspaceLintAnalysis, emit_scope_lints,
+    lint_project_with_provider_overlay_host_options_profiled,
 };
 use crate::manifest::find_manifest_root_with_provider;
 use crate::module::{
@@ -27,7 +28,7 @@ use crate::profiler::{
 use crate::reparse::{ElementTable, full_parse, reparse};
 use crate::scope::{
     BinderId, BinderKind, ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey,
-    TopLevelKind, resolve_module_scope,
+    TopLevelKind, host_module_exports, resolve_module_scope_with_deps_rel_and_host,
 };
 use crate::stdlib::{
     all_module_names, lookup_qualified_segs, module_exports, normalize_module_name, prelude_exports,
@@ -38,8 +39,8 @@ use crate::syntax::{
     TypeExpr, WhereItem,
 };
 use crate::typesys::{
-    Scheme, Ty, TypeCheckArtifacts, check_module_with_artifacts_profiled, format_scheme_for_hover,
-    format_ty_for_hover,
+    Scheme, Ty, TypeCheckArtifacts, check_module_with_host_and_allowed_profiled,
+    format_scheme_for_hover, format_ty_for_hover,
 };
 use crate::vfs::{
     MemorySourceProvider, OsSourceProvider, SourceProvider, has_windows_drive_prefix,
@@ -488,6 +489,9 @@ pub struct LspServer {
     pub exit_code: i32,
     enable_profiling: bool,
     profile: Option<LspProfile>,
+    host_modules: Vec<HostModuleSpec>,
+    closure_only: bool,
+    allowed_effects: Option<BTreeSet<String>>,
 }
 
 impl Default for LspServer {
@@ -503,6 +507,9 @@ impl Default for LspServer {
             exit_code: 0,
             enable_profiling: false,
             profile: None,
+            host_modules: Vec::new(),
+            closure_only: false,
+            allowed_effects: None,
         }
     }
 }
@@ -566,7 +573,21 @@ impl LspServer {
             exit_code: 0,
             enable_profiling: false,
             profile: None,
+            host_modules: Vec::new(),
+            closure_only: false,
+            allowed_effects: None,
         }
+    }
+
+    pub(crate) fn set_host_options(
+        &mut self,
+        host_modules: &[HostModuleSpec],
+        closure_only: bool,
+        allowed_effects: Option<&BTreeSet<String>>,
+    ) {
+        self.host_modules = host_modules.to_vec();
+        self.closure_only = closure_only;
+        self.allowed_effects = allowed_effects.cloned();
     }
 
     fn resolve_manifest_root_cached(&mut self, uri: &str) -> Option<PathBuf> {
@@ -1059,6 +1080,19 @@ impl LspServer {
         let mut scope_us = 0u64;
         let mut diag_us = 0u64;
 
+        let host_names: BTreeSet<String> = self
+            .host_modules
+            .iter()
+            .map(|h| h.module_name.clone())
+            .collect();
+        let host_exports = host_module_exports(&self.host_modules);
+        let empty_deps = BTreeSet::new();
+        let empty_rel = BTreeMap::new();
+        let mut host_ext = BTreeMap::new();
+        for (host_id, exp) in &host_exports {
+            host_ext.insert(host_id.clone(), exp.clone());
+        }
+
         let Some(doc) = self.docs.get_mut(uri) else {
             return Vec::new();
         };
@@ -1071,20 +1105,26 @@ impl LspServer {
                     &doc.prefix.module,
                     &mut bag,
                 );
-                let artifacts = check_module_with_artifacts_profiled(
+                let mod_id = ModuleId::root(PackageOrigin::Current);
+                let artifacts = check_module_with_host_and_allowed_profiled(
                     uri,
                     &doc.text,
                     &doc.prefix.module,
+                    Some(&mod_id),
+                    &self.host_modules,
+                    self.allowed_effects.as_ref(),
                     &mut bag,
                     tc_prof.as_mut(),
                 );
-                let mod_id = ModuleId::root(PackageOrigin::Current);
                 let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
-                    resolve_module_scope(
+                    resolve_module_scope_with_deps_rel_and_host(
                         &mod_id,
                         Some(&doc.text),
                         &doc.prefix.module,
-                        &BTreeMap::new(),
+                        &host_ext,
+                        &empty_deps,
+                        &empty_rel,
+                        &host_names,
                     )
                 });
                 emit_scope_lints(uri, &doc.text, &doc.prefix.module, &scope, None, &mut bag);
@@ -1094,10 +1134,13 @@ impl LspServer {
                 doc.last_checked_artifacts = Some(artifacts);
                 doc.last_checked_scope = Some(scope);
             } else {
-                let _ = check_module_with_artifacts_profiled(
+                let _ = check_module_with_host_and_allowed_profiled(
                     uri,
                     &doc.prefix.prefix_source,
                     &doc.prefix.module,
+                    None,
+                    &self.host_modules,
+                    self.allowed_effects.as_ref(),
                     &mut bag,
                     tc_prof.as_mut(),
                 );
@@ -1108,11 +1151,14 @@ impl LspServer {
             // type checking stays on the declarations before the first (Emet ADR 0075).
             let mod_id = ModuleId::root(PackageOrigin::Current);
             let scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
-                resolve_module_scope(
+                resolve_module_scope_with_deps_rel_and_host(
                     &mod_id,
                     Some(&doc.text),
                     &doc.prefix.recovered,
-                    &BTreeMap::new(),
+                    &host_ext,
+                    &empty_deps,
+                    &empty_rel,
+                    &host_names,
                 )
             });
             doc.set_scope(scope);
@@ -1159,18 +1205,24 @@ impl LspServer {
             }
         }
 
-        let analysis: WorkspaceLintAnalysis = if enable_prof {
-            lint_project_with_provider_and_overlay_profiled(
+        let host_names: BTreeSet<String> = self
+            .host_modules
+            .iter()
+            .map(|h| h.module_name.clone())
+            .collect();
+        let host_exports = host_module_exports(&self.host_modules);
+        let analysis: WorkspaceLintAnalysis =
+            lint_project_with_provider_overlay_host_options_profiled(
                 root,
                 &overlay,
                 self.provider.as_ref(),
+                &self.host_modules,
+                self.closure_only,
+                self.allowed_effects.as_ref(),
                 tc_prof.as_mut(),
-                Some(&mut scope_us),
+                enable_prof.then_some(&mut scope_us),
                 None,
-            )
-        } else {
-            lint_project_with_provider_and_overlay(root, &overlay, self.provider.as_ref())
-        };
+            );
         let all_diags = analysis.bag.resolve();
 
         let mut mod_by_uri: BTreeMap<String, ModuleId> = BTreeMap::new();
@@ -1219,6 +1271,9 @@ impl LspServer {
             if has_syntax_err {
                 let mut bag = doc.prefix.syntax_errors.clone();
                 let mut ext = BTreeMap::new();
+                for (host_id, exp) in &host_exports {
+                    ext.insert(host_id.clone(), exp.clone());
+                }
                 for (dep_id, (_, _, dep_mod)) in &analysis.parsed {
                     if dep_id != &mod_id {
                         ext.insert(
@@ -1233,21 +1288,27 @@ impl LspServer {
                     }
                 }
                 if !doc.prefix.prefix_source.is_empty() {
-                    let _ = check_module_with_artifacts_profiled(
+                    let _ = check_module_with_host_and_allowed_profiled(
                         &open_uri,
                         &doc.prefix.prefix_source,
                         &doc.prefix.module,
+                        Some(&mod_id),
+                        &self.host_modules,
+                        self.allowed_effects.as_ref(),
                         &mut bag,
                         tc_prof.as_mut(),
                     );
                 }
+                let empty_rel = BTreeMap::new();
                 let resolved_scope = measure_opt_us(enable_prof.then_some(&mut scope_us), || {
-                    crate::scope::resolve_module_scope_with_deps(
+                    resolve_module_scope_with_deps_rel_and_host(
                         &mod_id,
                         Some(&doc.text),
                         &doc.prefix.recovered,
                         &ext,
                         &declared_deps,
+                        &empty_rel,
+                        &host_names,
                     )
                 });
                 doc.set_scope(resolved_scope);
@@ -1264,13 +1325,22 @@ impl LspServer {
                     doc.last_checked_artifacts = analysis.artifacts.get(&mod_id).cloned();
                     doc.last_checked_scope = Some(ws_scope.clone());
                 } else {
+                    let mut host_ext = BTreeMap::new();
+                    for (host_id, exp) in &host_exports {
+                        host_ext.insert(host_id.clone(), exp.clone());
+                    }
+                    let empty_deps = BTreeSet::new();
+                    let empty_rel = BTreeMap::new();
                     let resolved_scope =
                         measure_opt_us(enable_prof.then_some(&mut scope_us), || {
-                            resolve_module_scope(
+                            resolve_module_scope_with_deps_rel_and_host(
                                 &mod_id,
                                 Some(&doc.prefix.prefix_source),
                                 &doc.prefix.module,
-                                &BTreeMap::new(),
+                                &host_ext,
+                                &empty_deps,
+                                &empty_rel,
+                                &host_names,
                             )
                         });
                     doc.set_scope(resolved_scope);
@@ -3012,6 +3082,8 @@ impl LspServer {
             } => {
                 if module_id.package == PackageOrigin::Std {
                     collect_std_hover(&module_id, &name, &mut hover_lines);
+                } else if module_id.package == PackageOrigin::Host {
+                    collect_host_hover(&self.host_modules, &module_id, &name, &mut hover_lines);
                 } else if Some(&module_id) == doc.module_id.as_ref()
                     || (doc.module_id.is_none()
                         && module_id == ModuleId::root(PackageOrigin::Current))
@@ -4199,6 +4271,46 @@ fn collect_module_decl_hover(
         && let Some(sc) = art.top_level_schemes.get(name)
     {
         hover_lines.push(format!("`{name} :: {}`", format_scheme_for_hover(sc)));
+    }
+}
+
+fn collect_host_hover(
+    host_modules: &[HostModuleSpec],
+    mod_id: &ModuleId,
+    name: &str,
+    hover_lines: &mut Vec<String>,
+) {
+    let mod_name = mod_id.segments.join("::");
+    let Some(spec) = host_modules.iter().find(|h| h.module_name == mod_name) else {
+        return;
+    };
+    if let Some(func) = spec.functions.iter().find(|f| f.name == name) {
+        hover_lines.push(format!("`{mod_name}::{} :: {}`", func.name, func.signature));
+        return;
+    }
+    if let Some(opaque) = spec.opaque_types.iter().find(|t| t.name == name) {
+        let params = if opaque.type_params.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", opaque.type_params.join(" "))
+        };
+        hover_lines.push(format!("`data {}{params}` (host opaque)", opaque.name));
+        return;
+    }
+    for eff in &spec.effects {
+        if eff.name == name {
+            hover_lines.push(format!("`effect {}` (host)", eff.name));
+            return;
+        }
+        if let Some(op) = eff.ops.iter().find(|o| o.op == name) {
+            let sig = if op.args.is_empty() {
+                op.ret.clone()
+            } else {
+                format!("{} -> {}", op.args.join(" -> "), op.ret)
+            };
+            hover_lines.push(format!("`{}.{} :: {sig}`", eff.name, op.op));
+            return;
+        }
     }
 }
 
