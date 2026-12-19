@@ -1,6 +1,6 @@
 # ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
