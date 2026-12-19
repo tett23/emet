@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "3602e64ba470ff0429453415f20d2705c6162e0c";
+const EXPECTED_MIMOID_REV: &str = "9c65bcd342948c16261ede07be403573c7662865";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -159,27 +159,28 @@ main = checkPermissionErr 0 + checkTryIoError 0 * 100 + checkFileExist 0 + check
         "wasm32-wasip1 artifact must import rt_path_is_symlink"
     );
 
-    // Standalone native EmitKind::Exe lacks __mimoid_set_host_ctx host dispatch in mimoid-native,
-    // so executing rt_does_file_exist / rt_path_is_symlink traps (e.g. SIGTRAP / wait status 5
-    // on aarch64-apple-darwin from `asm.brk()` after storing NATIVE_ERR_HOST_EFFECT = 5).
+    // Per ADR 0120, standalone native EmitKind::Exe registers __mimoid_standalone_host_dispatch,
+    // so executing rt_does_file_exist / rt_path_is_symlink succeeds without trapping.
     let out = compile_and_run_native(&dir);
     assert!(
-        !out.status.success(),
-        "expected standalone native exe to fail without host dispatch, got {:?} stdout={:?} stderr={:?}",
+        out.status.success(),
+        "expected standalone native exe to succeed with host dispatch (ADR 0120), got {:?} stdout={:?} stderr={:?}",
         out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    #[cfg(all(unix, target_arch = "aarch64"))]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            out.status.signal(),
-            Some(5),
-            "expected SIGTRAP (5) from mimoid-native brk on aarch64, got {:?}",
-            out.status
-        );
-    }
+    let expected = if cfg!(unix) {
+        // checkPermissionErr(10001) + checkTryIoError(7)*100 + doesFileExist("/etc/hosts")(1) + pathIsSymbolicLink(missing->DoesNotExistError=2)
+        "10704"
+    } else {
+        // On Windows x86_64 standalone stub: doesFileExist -> False(0), pathIsSymbolicLink -> UnsupportedOperation(3)
+        "10704"
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        expected,
+        "unexpected stdout from standalone native exe"
+    );
     let _ = fs::remove_dir_all(&dir);
 
     // Pure System.IO.Error + Control.Exception (try/ioError) without System.Directory runs on native.
@@ -252,9 +253,24 @@ main = 42
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
     let _ = fs::remove_dir_all(&dir);
 
-    // Direct hs::System::Directory import is currently rejected because src/haskell_import.rs
-    // compiles BASE_LIBRARY source with is_lib = false, tripping the prim' reserved-name check.
-    let sym_dir = unique_temp_dir("i2_hs_std_dir_rejected");
+    // Per ADR 0120, hs::System::Directory is compiled via compile_base_library_module_with_parser_and_options
+    // (is_lib: true), so prim'doesFileExist is no longer rejected as a reserved name.
+    // Explicitly referencing `doesFileExist :: FilePath -> IO Bool` still hits ADR 0115's
+    // Prelude.IO boundary check rather than the old prim' reserved-name error.
+    let mut std_mods = std::collections::BTreeSet::new();
+    std_mods.insert("System.Directory".to_owned());
+    let bundle = emet::haskell_import::compile_haskell_deps_and_std(
+        &std::collections::BTreeMap::new(),
+        &std_mods,
+        &[],
+    )
+    .expect("hs::System::Directory must compile under ADR 0120 is_lib: true");
+    assert!(
+        bundle.hs_std_modules.contains_key("System.Directory"),
+        "expected compiled System.Directory module in bundle"
+    );
+
+    let sym_dir = unique_temp_dir("i2_hs_std_dir_io_boundary");
     let sym_main = r#"
 import hs::System::Directory::{doesFileExist}
 
@@ -263,10 +279,6 @@ main = 0
 "#;
     write_project(&sym_dir, manifest, sym_main, &[]);
     let sym_bag = check_project_dir(&sym_dir);
-    assert!(
-        sym_bag.has_errors(false),
-        "expected current hs::System::Directory prim' rejection"
-    );
     let sym_msgs: String = sym_bag
         .resolve()
         .iter()
@@ -274,8 +286,12 @@ main = 0
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        sym_msgs.contains("prim'doesFileExist"),
-        "expected prim'doesFileExist diagnostic, got: {sym_msgs}"
+        !sym_msgs.contains("reserved name 'prim'"),
+        "hs::System::Directory must not fail with prim' reserved-name error under ADR 0120: {sym_msgs}"
+    );
+    assert!(
+        sym_msgs.contains("cannot cross the Emet boundary") && sym_msgs.contains("Prelude.IO"),
+        "expected ADR 0115 Prelude.IO boundary rejection for explicit doesFileExist import, got: {sym_msgs}"
     );
     let _ = fs::remove_dir_all(&sym_dir);
 }
