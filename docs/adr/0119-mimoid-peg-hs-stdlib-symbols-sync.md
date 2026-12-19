@@ -1,6 +1,6 @@
 # ADR 0119: mimoid（peg-hs 向け純粋標準ライブラリシンボル補完）への Emet 追従
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

@@ -7,7 +7,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::validate_haskell_safe_sugar_source;
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "5461df6169866caa2138de9234c82baba53793d2";
+const EXPECTED_MIMOID_REV: &str = "3602e64ba470ff0429453415f20d2705c6162e0c";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
