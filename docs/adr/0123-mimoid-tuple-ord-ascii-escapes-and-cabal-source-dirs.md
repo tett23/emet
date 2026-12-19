@@ -1,6 +1,6 @@
 # ADR 0123: mimoid（タプル Eq/Ord と ASCII 制御名エスケープ）追従、.cabal の library ソース範囲制限、および診断帰属の一致判定
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
