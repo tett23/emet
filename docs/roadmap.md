@@ -22,6 +22,11 @@
 - **`ADR 0071` 向けの `mimoid` 側テキストおよびスタック基盤修正**：[ADR 0071](adr/0071-embed-the-parser-compiled-by-mimoid.md)（未実装）のブロッカーである `mimoid` 側の `unescape_string`（`\969` 等の Unicode 10 進エスケープ対応）およびネイティブスタック消費を解消する。
 - **任意境界注釈と Haskell ソース位置マッピング**：`lang = "haskell"` で取り込んだ関数にエフェクト行（`<Eff>`）や線形多重度（`%1`）を明示したい場合のための任意境界注釈と、Haskell ソース上の診断位置マッピングを追加する（詳細は [調査報告（2026-12-18）](research/2026-12-18-haskell-import-feasibility-and-roadmap.md) を参照）。
 
+### 性能目標（GHC 比較）
+
+- **`peg-hs` および `golem` の実行性能で GHC を上回る**：`lang = "haskell"` 連携（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)）で取り込んだ `peg-hs` および `golem` を Emet / `mimoid` 経由でビルドし、最終的には同じ入力に対する実行速度で GHC ビルドを上回ることを目標とする。
+  - 先行する `peg-hs` 取り込み完了後に、GHC ビルドと Emet / `mimoid` ビルドの同一入力ベンチマークを `docs/benchmarks/` に記録し、律速箇所ごとの最適化と性能予算を ADR（および `docs/budgets.md`）として定める。
+
 ### 形式検証（Lean 4 および TLA+）
 
 - **Lean 4 によるコンパイラ全体の完全停止性証明**：`mCore` の有界最適化パスに関する停止性モデル（`formal/Termination.lean`、[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md)）を拡張し、全最適化パスおよび `mSSA` 降下全体の停止性を完全証明する。
