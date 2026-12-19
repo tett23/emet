@@ -11,8 +11,8 @@ name = "emet"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-mimoid = { git = "https://github.com/tett23/mimoid.git", rev = "d4b79a609a6dfab525bdac4ede615b00af3d18ce", default-features = false }
-mimoid-hs = { git = "https://github.com/tett23/mimoid.git", rev = "d4b79a609a6dfab525bdac4ede615b00af3d18ce", default-features = false, optional = true }
+mimoid = { git = "https://github.com/tett23/mimoid.git", rev = "5461df6169866caa2138de9234c82baba53793d2", default-features = false }
+mimoid-hs = { git = "https://github.com/tett23/mimoid.git", rev = "5461df6169866caa2138de9234c82baba53793d2", default-features = false, optional = true }
 
 [features]
 default = ["haskell-import"]
