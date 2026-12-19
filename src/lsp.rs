@@ -3231,6 +3231,7 @@ impl LspServer {
         };
 
         let mut type_names = Vec::new();
+        let mut owner_mod: Option<ModuleId> = None;
         match resolved {
             ResolvedTarget::Local { def_span, name, .. } => {
                 if let Some((_, ty)) = art.local_types.get(&def_span) {
@@ -3245,18 +3246,26 @@ impl LspServer {
                 name,
                 ..
             } => {
-                if let Some(sc) = self.resolve_module_scheme(doc, ws, &module_id, &name) {
-                    collect_ty_con_names(&sc.ty, &mut type_names);
-                } else if matches!(
+                if matches!(
                     namespace,
                     Namespace::Type | Namespace::Class | Namespace::Effect
                 ) {
                     type_names.push(name);
-                } else if let Some((_, _, target_mod)) =
-                    self.resolve_module_text_and_ast(doc, ws, &module_id)
-                {
-                    collect_decl_type_names(target_mod, namespace, &name, &mut type_names);
+                } else {
+                    // Prefer declared AST type names so type aliases (e.g. `type Price = Nat`)
+                    // are preserved instead of being lost to scheme expansion.
+                    if let Some((_, _, target_mod)) =
+                        self.resolve_module_text_and_ast(doc, ws, &module_id)
+                    {
+                        collect_decl_type_names(target_mod, namespace, &name, &mut type_names);
+                    }
+                    if type_names.is_empty()
+                        && let Some(sc) = self.resolve_module_scheme(doc, ws, &module_id, &name)
+                    {
+                        collect_ty_con_names(&sc.ty, &mut type_names);
+                    }
                 }
+                owner_mod = Some(module_id);
             }
             _ => {}
         }
@@ -3264,7 +3273,7 @@ impl LspServer {
         let mut locs = Vec::new();
         let mut seen = BTreeSet::new();
         for tname in type_names {
-            if let Some(loc) = self.find_type_decl_location(doc, ws, &tname)
+            if let Some(loc) = self.find_type_decl_location(doc, ws, owner_mod.as_ref(), &tname)
                 && seen.insert(render_json(&loc))
             {
                 locs.push(loc);
@@ -3455,8 +3464,20 @@ impl LspServer {
         &self,
         current_doc: &DocumentState,
         ws: Option<&WorkspaceSnapshot>,
+        owner_mod: Option<&ModuleId>,
         type_name: &str,
     ) -> Option<JsonValue> {
+        let find_in_module = |mod_id: &ModuleId, snap: &WorkspaceSnapshot| {
+            let (target_uri, target_text, target_mod) =
+                self.resolve_module_text_and_ast(current_doc, Some(snap), mod_id)?;
+            for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
+                let spans = find_top_level_decl_spans(target_text, target_mod, ns, type_name);
+                if let Some(sp) = spans.first() {
+                    return Some(make_location(&target_uri, target_text, *sp));
+                }
+            }
+            None
+        };
         for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
             let spans = find_top_level_decl_spans(
                 &current_doc.text,
@@ -3469,18 +3490,25 @@ impl LspServer {
             }
         }
         if let Some(snap) = ws {
-            for imp in &current_doc.scope.imports {
-                if let Some(ref tid) = imp.resolved_module
-                    && let Some((target_uri, target_text, target_mod)) =
-                        self.resolve_module_text_and_ast(current_doc, Some(snap), tid)
-                {
-                    for ns in [Namespace::Type, Namespace::Class, Namespace::Effect] {
-                        let spans =
-                            find_top_level_decl_spans(target_text, target_mod, ns, type_name);
-                        if let Some(sp) = spans.first() {
-                            return Some(make_location(&target_uri, target_text, *sp));
+            if let Some(owner_id) = owner_mod {
+                if let Some(loc) = find_in_module(owner_id, snap) {
+                    return Some(loc);
+                }
+                if let Some(imports) = snap.resolution.module_imports.get(owner_id) {
+                    for imp in imports {
+                        if let Some(ref tid) = imp.resolved_module
+                            && let Some(loc) = find_in_module(tid, snap)
+                        {
+                            return Some(loc);
                         }
                     }
+                }
+            }
+            for imp in &current_doc.scope.imports {
+                if let Some(ref tid) = imp.resolved_module
+                    && let Some(loc) = find_in_module(tid, snap)
+                {
+                    return Some(loc);
                 }
             }
         }

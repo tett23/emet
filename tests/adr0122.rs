@@ -626,3 +626,106 @@ fn adr0122_i5_topological_fallback_preserves_host_modules() {
     );
     unsafe { emet_engine_free(engine) };
 }
+
+#[test]
+fn type_definition_preserves_type_aliases_with_host_modules() {
+    let engine = new_golem_engine();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "emet.toml".to_owned(),
+        "[package]\nname = \"user\"\nversion = \"0.1.0\"\nentry = \"src/prices.emet\"\n\n[dependencies]\ngolem = { path = \"deps/golem\" }\n".to_owned(),
+    );
+    files.insert(
+        "deps/golem/emet.toml".to_owned(),
+        "[package]\nname = \"golem\"\nversion = \"0.1.0\"\nentry = \"src/prelude.emet\"\n"
+            .to_owned(),
+    );
+    files.insert(
+        "deps/golem/src/prelude.emet".to_owned(),
+        "import golem_host::*\n\npub makeText :: String -> Inline\nmakeText s = mkInline s\n"
+            .to_owned(),
+    );
+    files.insert(
+        "src/cost.emet".to_owned(),
+        "pub type Price = Nat\npub type Count = Nat\n".to_owned(),
+    );
+    files.insert(
+        "src/prices.emet".to_owned(),
+        "import golem_host::*\nimport package::cost\n\npub total :: Price -> Count -> Price\ntotal p c = p * c\n\npub renderTotal :: String -> Inline\nrenderTotal s = mkInline s\n".to_owned(),
+    );
+    files.insert(
+        "src/caller.emet".to_owned(),
+        "import package::prices\n\npub sample :: Nat\nsample = total 10 2\n".to_owned(),
+    );
+    let files_val = files_to_json(&files);
+
+    // 1. Inside `src/prices.emet`, type_definition on `total` (line 3, char 4) returns [Price, Count].
+    let (rc, resp) = query_ide(
+        engine,
+        &JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("type_definition".into())),
+            ("file".into(), JsonValue::String("src/prices.emet".into())),
+            ("files".into(), files_val.clone()),
+            ("line".into(), JsonValue::Number("3".into())),
+            ("character".into(), JsonValue::Number("4".into())),
+        ]),
+    );
+    assert_eq!(rc, 0, "type_definition on total failed: {resp:?}");
+    let locs = resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("result array");
+    let summary: Vec<(&str, Option<u64>)> = locs
+        .iter()
+        .map(|l| {
+            let file = l.get("file").and_then(JsonValue::as_str).unwrap_or("");
+            let line = l
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|p| p.get("line"))
+                .and_then(JsonValue::as_u64);
+            (file, line)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("src/cost.emet", Some(0)), ("src/cost.emet", Some(1))],
+        "expected [Price@0, Count@1] in src/cost.emet, got: {resp:?}"
+    );
+
+    // 2. From `src/caller.emet` (which does NOT import `src/cost.emet`), type_definition on `total` (line 3, char 9) also returns [Price, Count].
+    let (rc2, resp2) = query_ide(
+        engine,
+        &JsonValue::Object(vec![
+            ("kind".into(), JsonValue::String("type_definition".into())),
+            ("file".into(), JsonValue::String("src/caller.emet".into())),
+            ("files".into(), files_val),
+            ("line".into(), JsonValue::Number("3".into())),
+            ("character".into(), JsonValue::Number("9".into())),
+        ]),
+    );
+    assert_eq!(rc2, 0, "type_definition from caller failed: {resp2:?}");
+    let locs2 = resp2
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("result array");
+    let summary2: Vec<(&str, Option<u64>)> = locs2
+        .iter()
+        .map(|l| {
+            let file = l.get("file").and_then(JsonValue::as_str).unwrap_or("");
+            let line = l
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|p| p.get("line"))
+                .and_then(JsonValue::as_u64);
+            (file, line)
+        })
+        .collect();
+    assert_eq!(
+        summary2,
+        vec![("src/cost.emet", Some(0)), ("src/cost.emet", Some(1))],
+        "expected [Price@0, Count@1] from caller, got: {resp2:?}"
+    );
+
+    unsafe { emet_engine_free(engine) };
+}
