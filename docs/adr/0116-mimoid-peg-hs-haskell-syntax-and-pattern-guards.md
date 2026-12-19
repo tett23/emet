@@ -1,6 +1,6 @@
 # ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
