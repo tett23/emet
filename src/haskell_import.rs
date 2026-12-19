@@ -1070,7 +1070,8 @@ mod imp {
     use mimoid_hs::types as hty;
     use mimoid_hs::{
         HASKELL_GRAMMAR, HaskellCompileOptions, HaskellExternalSymbol, HaskellInterface,
-        HaskellSubsetPolicy, compile_program_with_parser_and_options,
+        HaskellSubsetPolicy, compile_base_library_module_with_parser_and_options,
+        compile_program_with_parser_and_options,
     };
 
     const HS_TAG_NIL: u32 = 100;
@@ -1271,20 +1272,19 @@ mod imp {
         }
 
         for mod_name in hs_std_modules {
-            let Some((_, src)) = mimoid_hs::program::BASE_LIBRARY
+            if !mimoid_hs::program::BASE_LIBRARY
                 .iter()
-                .find(|(name, _)| *name == mod_name)
-            else {
+                .any(|(name, _)| *name == mod_name)
+            {
                 return Err(DiagnosticBag::new().with(Diagnostic::error(
                     CODE_HASKELL_IMPORT,
                     Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
                     format!("unknown Haskell standard library module `{mod_name}`"),
                 )));
-            };
-            let virtual_path = PathBuf::from(format!("hs_std/{}.hs", mod_name.replace('.', "/")));
-            let files = vec![(virtual_path, (*src).to_owned())];
-            let compiled = compile_program_with_parser_and_options(&files, &std_opts, &parser)
-                .map_err(|msg| {
+            }
+            let compiled =
+                compile_base_library_module_with_parser_and_options(mod_name, &std_opts, &parser)
+                    .map_err(|msg| {
                     DiagnosticBag::new().with(Diagnostic::error(
                         CODE_HASKELL_IMPORT,
                         Span::new(mod_name.as_str(), 1, 1, ByteRange::new(0, 0)),

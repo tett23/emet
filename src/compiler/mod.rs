@@ -1033,8 +1033,14 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             if cfg.stats {
                 let _ = stderr.write_all(format_stats(&art.stats).as_bytes());
             }
-            let code =
-                write_build_output(&resolved_output, write_stdout, &art.binary, stdout, stderr);
+            let code = write_build_output(
+                &resolved_output,
+                write_stdout,
+                false,
+                &art.binary,
+                stdout,
+                stderr,
+            );
             if code == 0
                 && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
             {
@@ -1053,7 +1059,14 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                 return 1;
             }
         };
-        let code = write_build_output(&resolved_output, write_stdout, &merged, stdout, stderr);
+        let code = write_build_output(
+            &resolved_output,
+            write_stdout,
+            false,
+            &merged,
+            stdout,
+            stderr,
+        );
         if code == 0
             && let (Some(t), Some(mut prof)) = (total_timer, pipe_prof)
         {
@@ -1109,9 +1122,12 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         let _ = stderr.write_all(format_mimoid_stats(&mimoid_out.stats).as_bytes());
     }
 
+    let executable =
+        cfg.emit == EmitKind::Exe || (cfg.emit == EmitKind::Auto && !cfg.target.is_wasm());
     let code = write_build_output(
         &resolved_output,
         write_stdout,
+        executable,
         &mimoid_out.artifact,
         stdout,
         stderr,
@@ -1162,6 +1178,7 @@ fn format_stats(stats: &OptimizationStats) -> String {
 fn write_build_output(
     resolved_output: &Path,
     write_stdout: bool,
+    executable: bool,
     output_bytes: &[u8],
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -1185,6 +1202,25 @@ fn write_build_output(
             );
             return 2;
         }
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            let result = fs::metadata(resolved_output).and_then(|meta| {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(resolved_output, perms)
+            });
+            if let Err(err) = result {
+                let _ = writeln!(
+                    stderr,
+                    "error: failed to set executable permission on `{}`: {err}",
+                    resolved_output.display()
+                );
+                return 2;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
     }
     let _ = stderr.flush();
     0

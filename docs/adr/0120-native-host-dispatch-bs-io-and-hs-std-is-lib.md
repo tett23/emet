@@ -1,6 +1,6 @@
 # ADR 0120: スタンドアロンネイティブのホストディスパッチ、ByteString I/O、`hs::` 標準モジュール `is_lib` 扱い、および実行権限付与
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
