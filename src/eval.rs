@@ -540,10 +540,63 @@ struct CapturedCont {
 }
 
 #[derive(Debug, Clone)]
-enum ListCell {
+enum ListCellInner {
     Nil,
     Cons(RuntimeVal, Rc<ListCell>),
     Append(Rc<ListCell>, Rc<ListCell>),
+}
+
+#[derive(Debug, Clone)]
+struct ListCell(ListCellInner);
+
+impl ListCell {
+    #[inline]
+    fn nil() -> Self {
+        Self(ListCellInner::Nil)
+    }
+
+    #[inline]
+    fn cons(head: RuntimeVal, tail: Rc<Self>) -> Self {
+        Self(ListCellInner::Cons(head, tail))
+    }
+
+    #[inline]
+    fn append(left: Rc<Self>, right: Rc<Self>) -> Self {
+        Self(ListCellInner::Append(left, right))
+    }
+}
+
+impl Drop for ListCell {
+    fn drop(&mut self) {
+        if matches!(self.0, ListCellInner::Nil) {
+            return;
+        }
+        let mut stack = Vec::new();
+        let mut current = std::mem::replace(&mut self.0, ListCellInner::Nil);
+        loop {
+            match current {
+                ListCellInner::Nil => {}
+                ListCellInner::Cons(_head, tail) => {
+                    stack.push(tail);
+                }
+                ListCellInner::Append(left, right) => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+            loop {
+                match stack.pop() {
+                    Some(rc) => {
+                        if let Ok(mut cell) = Rc::try_unwrap(rc) {
+                            current = std::mem::replace(&mut cell.0, ListCellInner::Nil);
+                            break;
+                        }
+                    }
+                    None => return,
+                }
+            }
+        }
+    }
 }
 
 /// State of a memo cell (Emet ADR 0081).
@@ -3653,9 +3706,9 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
         Value::Symbol(s) => RuntimeVal::Symbol(s),
         Value::Tuple(xs) => RuntimeVal::Tuple(xs.into_iter().map(value_to_runtime).collect()),
         Value::List(xs) => {
-            let mut acc = Rc::new(ListCell::Nil);
+            let mut acc = Rc::new(ListCell::nil());
             for item in xs.into_iter().rev() {
-                acc = Rc::new(ListCell::Cons(value_to_runtime(item), acc));
+                acc = Rc::new(ListCell::cons(value_to_runtime(item), acc));
             }
             RuntimeVal::List(acc)
         }
@@ -5624,7 +5677,7 @@ impl<'a> Machine<'a> {
                     })
                 } else {
                     Ok(Control::ApplyVal {
-                        val: RuntimeVal::List(Rc::new(ListCell::Nil)),
+                        val: RuntimeVal::List(Rc::new(ListCell::nil())),
                         tail,
                     })
                 }
@@ -7129,9 +7182,9 @@ impl<'a> Machine<'a> {
                         tail: false,
                     }))
                 } else {
-                    let mut acc = Rc::new(ListCell::Nil);
+                    let mut acc = Rc::new(ListCell::nil());
                     for item in done.into_iter().rev() {
-                        acc = Rc::new(ListCell::Cons(item, acc));
+                        acc = Rc::new(ListCell::cons(item, acc));
                     }
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::List(acc),
@@ -8334,14 +8387,14 @@ impl<'a> Machine<'a> {
                         }
                     }
                 }
-                Work::List(cell) => match &*cell {
-                    ListCell::Nil => {}
-                    ListCell::Cons(h, t) => {
+                Work::List(cell) => match &cell.0 {
+                    ListCellInner::Nil => {}
+                    ListCellInner::Cons(h, t) => {
                         charge(&mut budget, 1)?;
                         work.push(Work::List(Rc::clone(t)));
                         work.push(Work::Val(h.clone()));
                     }
-                    ListCell::Append(l, r) => {
+                    ListCellInner::Append(l, r) => {
                         work.push(Work::List(Rc::clone(r)));
                         work.push(Work::List(Rc::clone(l)));
                     }
@@ -13133,7 +13186,7 @@ impl<'a> Machine<'a> {
                 let mut cur = Rc::clone(c);
                 for _ in 0..count {
                     let Some((_, t)) = list_uncons(&cur) else {
-                        return Ok(RuntimeVal::List(Rc::new(ListCell::Nil)));
+                        return Ok(RuntimeVal::List(Rc::new(ListCell::nil())));
                     };
                     cur = t;
                 }
@@ -13446,7 +13499,7 @@ impl<'a> Machine<'a> {
                 let RuntimeVal::List(tail) = &fields[1] else {
                     return Err(Self::err("E02101", "invalid NonEmpty tail"));
                 };
-                Ok(RuntimeVal::List(Rc::new(ListCell::Cons(
+                Ok(RuntimeVal::List(Rc::new(ListCell::cons(
                     fields[0].clone(),
                     Rc::clone(tail),
                 ))))
@@ -17281,22 +17334,22 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
     let mut stack: Vec<Rc<ListCell>> = Vec::new();
     let mut cur = Rc::clone(cell);
     loop {
-        match &*cur {
-            ListCell::Nil => {
+        match &cur.0 {
+            ListCellInner::Nil => {
                 let next = stack.pop()?;
                 cur = next;
             }
-            ListCell::Cons(h, t) => {
+            ListCellInner::Cons(h, t) => {
                 let tail = if stack.is_empty() {
                     Rc::clone(t)
                 } else {
                     let mut acc = Rc::clone(t);
                     while let Some(rhs) = stack.pop() {
-                        if !matches!(&*rhs, ListCell::Nil) {
-                            acc = if matches!(&*acc, ListCell::Nil) {
+                        if !matches!(&rhs.0, ListCellInner::Nil) {
+                            acc = if matches!(&acc.0, ListCellInner::Nil) {
                                 rhs
                             } else {
-                                Rc::new(ListCell::Append(acc, rhs))
+                                Rc::new(ListCell::append(acc, rhs))
                             };
                         }
                     }
@@ -17304,7 +17357,7 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
                 };
                 return Some((h.clone(), tail));
             }
-            ListCell::Append(left, right) => {
+            ListCellInner::Append(left, right) => {
                 stack.push(Rc::clone(right));
                 cur = Rc::clone(left);
             }
@@ -17316,13 +17369,13 @@ fn list_cell_to_vec(cell: &Rc<ListCell>) -> Vec<RuntimeVal> {
     let mut out = Vec::new();
     let mut stack = vec![Rc::clone(cell)];
     while let Some(cur) = stack.pop() {
-        match &*cur {
-            ListCell::Nil => {}
-            ListCell::Cons(h, t) => {
+        match &cur.0 {
+            ListCellInner::Nil => {}
+            ListCellInner::Cons(h, t) => {
                 out.push(h.clone());
                 stack.push(Rc::clone(t));
             }
-            ListCell::Append(l, r) => {
+            ListCellInner::Append(l, r) => {
                 stack.push(Rc::clone(r));
                 stack.push(Rc::clone(l));
             }
@@ -17408,9 +17461,9 @@ fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()
                     rem -= 1;
                 }
             },
-            Item::List(cell) => match &**cell {
-                ListCell::Nil => {}
-                ListCell::Cons(h, t) => {
+            Item::List(cell) => match &cell.0 {
+                ListCellInner::Nil => {}
+                ListCellInner::Cons(h, t) => {
                     if rem == 0 {
                         return Err(Machine::err(
                             "E04107",
@@ -17421,7 +17474,7 @@ fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()
                     stack.push(Item::List(t));
                     stack.push(Item::Val(h));
                 }
-                ListCell::Append(l, r) => {
+                ListCellInner::Append(l, r) => {
                     stack.push(Item::List(r));
                     stack.push(Item::List(l));
                 }
@@ -17432,9 +17485,9 @@ fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()
 }
 
 fn vec_to_list_val(items: Vec<RuntimeVal>) -> RuntimeVal {
-    let mut acc = Rc::new(ListCell::Nil);
+    let mut acc = Rc::new(ListCell::nil());
     for item in items.into_iter().rev() {
-        acc = Rc::new(ListCell::Cons(item, acc));
+        acc = Rc::new(ListCell::cons(item, acc));
     }
     RuntimeVal::List(acc)
 }
@@ -18176,18 +18229,18 @@ fn eval_binop(
                 Ok(RuntimeVal::String(format!("{a}{b}")))
             }
             (RuntimeVal::List(a), RuntimeVal::List(b)) => {
-                if matches!(&*a, ListCell::Nil) {
+                if matches!(&a.0, ListCellInner::Nil) {
                     Ok(RuntimeVal::List(b))
-                } else if matches!(&*b, ListCell::Nil) {
+                } else if matches!(&b.0, ListCellInner::Nil) {
                     Ok(RuntimeVal::List(a))
                 } else {
-                    Ok(RuntimeVal::List(Rc::new(ListCell::Append(a, b))))
+                    Ok(RuntimeVal::List(Rc::new(ListCell::append(a, b))))
                 }
             }
             _ => Err(Machine::err("E02101", "`++` operands must match")),
         },
         BinOp::Cons => match rhs {
-            RuntimeVal::List(tail) => Ok(RuntimeVal::List(Rc::new(ListCell::Cons(lhs, tail)))),
+            RuntimeVal::List(tail) => Ok(RuntimeVal::List(Rc::new(ListCell::cons(lhs, tail)))),
             _ => Err(Machine::err("E02101", "right operand of `:` must be List")),
         },
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -20901,3 +20954,6 @@ mod packed_bytes_tests;
 
 #[cfg(test)]
 mod packed_types_tests;
+
+#[cfg(test)]
+mod list_drop_tests;
