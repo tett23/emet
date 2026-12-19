@@ -1,6 +1,6 @@
 # ADR 0115: peg-runtime 無改造取り込みのための非ボックス化拡張と RankNTypes の許可および境界エクスポート制御
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
