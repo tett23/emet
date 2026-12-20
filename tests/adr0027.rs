@@ -692,12 +692,15 @@ fn adr0027_i4_formal_mcore_ir_v2_mask_31_and_tag_29_termination_without_sorry() 
     assert!(!lean_src.contains("admit"));
 
     for sym in [
-        "def v2KnownFlagsMask : Nat := 127",
+        "def v2KnownFlagsMask : Nat := 255",
         "validHeaderFlags",
         "v2_flags_within_known_mask",
         "invalid_v2_flags_rejected",
         "validValTypeTag",
         "validPrimOpTag",
+        "validHostCallFlag",
+        "hostCall_requires_v2_and_flag",
+        "v1_rejects_hostCall_flag",
         "decodeExprFuel",
         "decodeExprFuel_depth_le",
         "validBigIntWords",
@@ -712,10 +715,12 @@ fn adr0027_i4_formal_mcore_ir_v2_mask_31_and_tag_29_termination_without_sorry() 
     }
 
     assert!(
-        lean_src.contains("flags ≤ 127") && lean_src.contains("127 < flags"),
-        "McoreIr.lean theorems must verify mask 127"
+        lean_src.contains("flags ≤ 255") && lean_src.contains("255 < flags"),
+        "McoreIr.lean theorems must verify mask 255"
     );
-    for tag_marker in ["tag = 25", "tag = 26", "tag = 27", "tag = 28", "tag = 29"] {
+    for tag_marker in [
+        "tag = 25", "tag = 26", "tag = 27", "tag = 28", "tag = 29", "tag = 33",
+    ] {
         assert!(
             lean_src.contains(tag_marker),
             "decodeExprFuel must model `{tag_marker}`"
@@ -940,15 +945,18 @@ fn adr0038_a3_adr0027_a3_docs_specifications_formal_table_and_readme_synced() {
 
     assert!(adr27.contains("Status: superseded ["));
     assert!(specs.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md)（`superseded`"));
-    assert!(specs.contains("0x007F") || specs.contains("0x007f"));
+    assert!(specs.contains("0x00FF") || specs.contains("0x00ff"));
     assert!(specs.contains("--link-mcor"));
     assert!(specs.contains("link_and_compile_mcore_binaries"));
     assert!(!roadmap.contains("0027-mimoid-poc-sync-and-mcor-v2-extensions.md"));
 
     assert!(!formal_doc.contains("flags <= 3）"));
-    assert!(formal_doc.contains("flags <= 31"));
-    assert!(formal_doc.contains("0x001F"));
+    assert!(!formal_doc.contains("flags <= 31"));
+    assert!(!formal_doc.contains("0x001F"));
+    assert!(formal_doc.contains("flags <= 255"));
+    assert!(formal_doc.contains("0x00FF"));
     assert!(formal_doc.contains("29"));
+    assert!(formal_doc.contains("33"));
 
     assert!(readme.contains("--link-mcor"));
     assert!(readme.contains("link_and_compile_mcore_binaries"));

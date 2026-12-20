@@ -9,8 +9,9 @@
   - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding including
     `Closure`, `CallClosure`, `Perform`, `Handle`, `Resume`, `HostOpaqueLit` (23),
     `BigIntLit` (24), `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28),
-    and `TryCatch` (29) (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`,
-    `validValTypeTag`, `validPrimOpTag`, `validBigIntWords`)
+    `TryCatch` (29), and `HostCall` (33; tags `30..=32` unassigned)
+    (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`, `validHostCallFlag`,
+    `validValTypeTag`, `validPrimOpTag`, `validInlineHintTag`, `validBigIntWords`)
 -/
 
 namespace Emet.McoreIr
@@ -157,7 +158,7 @@ theorem uleb128_roundtrip (n : Nat) (tail : List Nat) (hBound : n < 2 ^ 64) :
 /-- Maximum expression nesting depth matching `MCORE_MAX_EXPR_DEPTH` in `src/compiler/mcore_ir.rs`. -/
 def maxExprDepth : Nat := 4096
 
-/-- Core expression shape modeling leaf, unary, binary, ternary, effect/closure, and `LetRec` nodes. -/
+/-- Core expression shape modeling leaf, unary, binary, ternary, effect/closure, `LetRec`, and `HostCall` nodes. -/
 inductive ExprNode where
   | leaf (tag : Nat)
   | unary (tag : Nat) (inner : ExprNode)
@@ -167,6 +168,7 @@ inductive ExprNode where
   | handleNode (body handler ret : ExprNode)
   | closureNode (capture : ExprNode)
   | letRecNode (bindings : List ExprNode) (body : ExprNode)
+  | hostCallNode (args : List ExprNode)
   deriving Repr
 
 mutual
@@ -180,6 +182,7 @@ mutual
     | .handleNode body handler ret => 1 + max body.depth (max handler.depth ret.depth)
     | .closureNode capture => 1 + capture.depth
     | .letRecNode bindings body => 1 + max (ExprNode.listDepth bindings) body.depth
+    | .hostCallNode args => 1 + ExprNode.listDepth args
 
   /-- Maximum nesting depth across a list of sibling `ExprNode` bindings. -/
   def ExprNode.listDepth : List ExprNode → Nat
@@ -231,9 +234,10 @@ theorem decodeExprListAux_depth_le (f : List Nat → Option (ExprNode × List Na
   Fuel-bounded expression decoder matching the iterative stack decoder's depth bound:
   each recursion decrements remaining depth `fuel` by 1 (`fuel + 1 → fuel`), and `fuel = 0`
   immediately rejects with `none`, guaranteeing termination on arbitrary byte streams.
-  Covers tags `0..=29` including `Closure` (17), `CallClosure` (18), `Perform` (19),
-  `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23), `BigIntLit` (24),
-  `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28), and `TryCatch` (29).
+  Covers tags `0..=29` and `HostCall` (33) including `Closure` (17), `CallClosure` (18),
+  `Perform` (19), `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23),
+  `BigIntLit` (24), `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28),
+  and `TryCatch` (29). Unassigned tags `30..=32` are rejected with `none`.
 -/
 def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | 0, _ => none
@@ -290,6 +294,13 @@ def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
                 match decodeExprFuel fuel rem1 with
                 | none => none
                 | some (body, rem2) => some (.letRecNode bindings body, rem2)
+      else if tag = 33 then
+        match rest with
+        | [] => none
+        | count :: rem0 =>
+            match decodeExprListAux (decodeExprFuel fuel) count rem0 with
+            | none => none
+            | some (args, rem1) => some (.hostCallNode args, rem1)
       else
         none
 
@@ -439,7 +450,23 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                                       have hd2 := ih r1 body r2 h2
                                       simp only [ExprNode.depth]
                                       omega
-                        · simp [hletrec] at h
+                        · simp only [hletrec, ↓reduceIte] at h
+                          by_cases hhost : tag = 33
+                          · simp only [hhost, ↓reduceIte] at h
+                            cases rest with
+                            | nil => simp at h
+                            | cons count rem0 =>
+                                cases h1 : decodeExprListAux (decodeExprFuel k) count rem0 with
+                                | none => simp [h1] at h
+                                | some res1 =>
+                                    rcases res1 with ⟨args, r1⟩
+                                    simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
+                                    rcases h with ⟨rfl, _⟩
+                                    have hd1 := decodeExprListAux_depth_le (decodeExprFuel k) k
+                                      (fun ts x r hx => ih ts x r hx) count rem0 args r1 h1
+                                    simp only [ExprNode.depth]
+                                    omega
+                          · simp [hhost] at h
 
 /-- Under initial budget `maxExprDepth = 4096`, decoding terminates and bounds depth by `4096`. -/
 theorem mcoreIr_depth_4096_bounded (tokens : List Nat) (node : ExprNode) (rem : List Nat)
@@ -535,8 +562,8 @@ theorem handlerKind_unique (e : ClauseExpr) :
 /-- Maximum 64-bit limbs allowed in `FrontendExpr::BigIntLit` (`src/compiler/mcore_ir.rs::MAX_EXACT_INT_WORDS`). -/
 def maxExactIntWords : Nat := 64
 
-/-- Known v2 flag mask (`0x007F = 127`). -/
-def v2KnownFlagsMask : Nat := 127
+/-- Known v2 flag mask (`0x00FF = 255`). -/
+def v2KnownFlagsMask : Nat := 255
 
 /-- Models `parse_frontend_core_binary` header `(schema_version, flags)` validation. -/
 def validHeaderFlags (ver flags : Nat) : Bool :=
@@ -549,15 +576,42 @@ theorem v1_flags_must_be_zero (flags : Nat) :
   exact h
 
 theorem v2_flags_within_known_mask (flags : Nat) :
-    validHeaderFlags 2 flags = true → flags ≤ 127 := by
+    validHeaderFlags 2 flags = true → flags ≤ 255 := by
   intro h
   simp [validHeaderFlags, v2KnownFlagsMask] at h
   exact h
 
-theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 127 < flags) :
+theorem invalid_v2_flags_rejected (flags : Nat) (hgt : 255 < flags) :
     validHeaderFlags 2 flags = false := by
   simp [validHeaderFlags, v2KnownFlagsMask]
   omega
+
+/-- Models `HostCall` (tag `33`) header guard: `version >= 2 && (flags & 0x0080) != 0`. -/
+def validHostCallFlag (ver flags : Nat) : Bool :=
+  (ver == 2) && ((flags / 128) % 2 == 1)
+
+theorem hostCall_requires_v2_and_flag (ver flags : Nat) :
+    validHostCallFlag ver flags = true → ver = 2 ∧ (flags / 128) % 2 = 1 := by
+  intro h
+  simp [validHostCallFlag] at h
+  exact h
+
+theorem v1_rejects_hostCall_flag (flags : Nat) :
+    validHostCallFlag 1 flags = false := by
+  simp [validHostCallFlag]
+
+theorem unassigned_tags_30_to_32_rejected (fuel tag : Nat) (rest : List Nat)
+    (htag : tag = 30 ∨ tag = 31 ∨ tag = 32) :
+    decodeExprFuel fuel (tag :: rest) = none := by
+  cases fuel with
+  | zero => rfl
+  | succ k =>
+      unfold decodeExprFuel
+      rcases htag with rfl | rfl | rfl <;> simp
+
+theorem hostCall_zero_args_decode (fuel : Nat) (rest : List Nat) :
+    decodeExprFuel (fuel + 1) (33 :: 0 :: rest) = some (.hostCallNode [], rest) := by
+  simp [decodeExprFuel, decodeExprListAux]
 
 theorem unsupported_schema_version_rejected (ver flags : Nat) (hne1 : ver ≠ 1) (hne2 : ver ≠ 2) :
     validHeaderFlags ver flags = false := by

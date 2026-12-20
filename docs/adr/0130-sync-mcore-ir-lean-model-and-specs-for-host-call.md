@@ -1,6 +1,6 @@
 # ADR 0130: `formal/McoreIr.lean` と仕様文書の `HostCall`（`0x0080` / `0x00FF` / タグ `33`）同期
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
