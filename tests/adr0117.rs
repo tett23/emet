@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "66476f65f6cb443a185c2b7211dcc1b29bec4eba";
+const EXPECTED_MIMOID_REV: &str = "af958d02e85949973180b9a657d05c744cbb6edf";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
