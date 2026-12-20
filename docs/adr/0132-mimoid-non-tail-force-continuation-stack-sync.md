@@ -1,6 +1,6 @@
 # ADR 0132: mimoid（非末尾 `Force` を含む深いサンク連鎖の反復継続スタック）追従
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
