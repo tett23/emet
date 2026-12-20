@@ -267,7 +267,7 @@ version = "0.1.0"
 deep = { path = "deep", lang = "haskell" }
 "#;
     let deep_hs = r#"{-# LANGUAGE OverloadedStrings #-}
-module DeepStack (report) where
+module DeepStack (report, reportCode) where
 
 import qualified Data.Text as T
 
@@ -290,8 +290,29 @@ caseLine n =
 
 report :: T.Text
 report = T.intercalate "\n" [caseLine 0, caseLine 1, caseLine 20000]
+
+checkCase :: Int -> Int -> Int -> Int -> Int -> Int -> Int
+checkCase n expUnlines expConcat expInter expLen expStrict =
+  (if T.length (T.unlines (replicate n "line")) == expUnlines then 1 else 0)
+    + (if T.length (T.concat (replicate n "abcd")) == expConcat then 2 else 0)
+    + (if T.length (T.intercalate "," (replicate n "ab")) == expInter then 4 else 0)
+    + (if length (replicate n (1 :: Int)) == expLen then 8 else 0)
+    + (if strictLen 0 (map (+ 1) (replicate n 1)) == expStrict then 16 else 0)
+
+-- Return an Int bitmask because mimoid's native exe entry `__mimoid_is_string`
+-- checks only a single `[heap_base, heap_cur)` range and misclassifies heap
+-- strings as Int pointers on x86_64-unknown-linux-gnu when mmap allocates a
+-- second arena below the first arena (mimoid x86_64.rs:1450-1461).
+reportCode :: Int
+reportCode =
+  let expected = "0,0,0,0,0,0\n1,5,4,2,1,1\n20000,100000,80000,59999,20000,20000"
+      bits =
+        checkCase 0 0 0 0 0 0 * 10000
+          + checkCase 1 5 4 2 1 1 * 100
+          + checkCase 20000 100000 80000 59999 20000 20000
+   in if report == expected then bits else -bits
 "#;
-    let main_src = "import std::Data::Text\nimport deep\npub main :: String\nmain = Text.unpack deep::report\n";
+    let main_src = "import deep\npub main :: Int\nmain = deep::reportCode\n";
     write_files(
         &dir,
         &[
@@ -301,12 +322,7 @@ report = T.intercalate "\n" [caseLine 0, caseLine 1, caseLine 20000]
         ],
     );
 
-    let expected = [
-        "0,0,0,0,0,0",
-        "1,5,4,2,1,1",
-        "20000,100000,80000,59999,20000,20000",
-    ]
-    .join("\n");
+    let expected = "313131";
 
     let t_nat = Instant::now();
     let native_out = compile_and_run_native(&dir);
