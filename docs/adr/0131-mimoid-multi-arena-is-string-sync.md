@@ -1,6 +1,6 @@
 # ADR 0131: mimoid（ネイティブ `__mimoid_is_string` の複数アリーナ所属判定）追従
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
