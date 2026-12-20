@@ -1654,6 +1654,72 @@ mod imp {
     const EMET_TAG_NIL: u32 = 0;
     const EMET_TAG_CONS: u32 = 1;
 
+    /// Combined input for resolving modules across multiple `lang = "haskell"`
+    /// dependencies in a single compilation space (ADR 0118).
+    struct CombinedHaskellProgram<'a> {
+        /// Normalized module entries; duplicate fully-qualified module names
+        /// are rejected with `E03006` during construction.
+        modules: Vec<HsModuleInput<'a>>,
+    }
+
+    impl<'a> CombinedHaskellProgram<'a> {
+        fn from_deps(deps: &'a BTreeMap<String, HaskellDepSources>) -> Result<Self, DiagnosticBag> {
+            let mut modules = Vec::new();
+            let mut seen_module_owners: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+
+            for (dep_name, dep_src) in deps {
+                for ext in &dep_src.default_extensions {
+                    if !super::is_allowed_haskell_extension(ext) {
+                        return Err(DiagnosticBag::new().with(Diagnostic::error(
+                            CODE_HASKELL_IMPORT,
+                            Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
+                            format!(
+                                "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{ext}`"
+                            ),
+                        )));
+                    }
+                }
+                let has_cabal_overloaded_strings = dep_src
+                    .default_extensions
+                    .iter()
+                    .any(|ext| ext == "OverloadedStrings");
+                for f in &dep_src.files {
+                    super::validate_haskell_safe_sugar_source(&f.source, &f.rel_path)
+                        .map_err(|diag| DiagnosticBag::new().with(*diag))?;
+                    let effective_src = if has_cabal_overloaded_strings
+                        && !f.source.contains("OverloadedStrings")
+                    {
+                        format!("{{-# LANGUAGE OverloadedStrings #-}} {}", f.source)
+                    } else {
+                        f.source.clone()
+                    };
+                    let mod_name = super::extract_hs_module_name(&effective_src, &f.path);
+                    if let Some((prev_dep, prev_path)) = seen_module_owners
+                        .insert(mod_name.clone(), (dep_name.as_str(), f.rel_path.as_str()))
+                    {
+                        return Err(DiagnosticBag::new().with(Diagnostic::error(
+                            CODE_HASKELL_IMPORT,
+                            Span::new(f.rel_path.as_str(), 1, 1, ByteRange::new(0, 0)),
+                            format!(
+                                "duplicate Haskell module `{mod_name}` defined in dependency `{prev_dep}` ({prev_path}) and `{dep_name}` ({})",
+                                f.rel_path
+                            ),
+                        )));
+                    }
+                    modules.push(HsModuleInput {
+                        dep_name: dep_name.as_str(),
+                        path: f.path.clone(),
+                        rel_path: f.rel_path.as_str(),
+                        module_name: mod_name,
+                        source: effective_src,
+                    });
+                }
+            }
+
+            Ok(Self { modules })
+        }
+    }
+
     pub fn compile_bundle(
         deps: &BTreeMap<String, HaskellDepSources>,
         hs_std_modules: &BTreeSet<String>,
@@ -1690,50 +1756,17 @@ mod imp {
             Ok(bytes)
         };
 
-        for (dep_name, dep_src) in deps {
-            for ext in &dep_src.default_extensions {
-                if !super::is_allowed_haskell_extension(ext) {
-                    return Err(DiagnosticBag::new().with(Diagnostic::error(
-                        CODE_HASKELL_IMPORT,
-                        Span::new("emet.toml", 1, 1, ByteRange::new(0, 0)),
-                        format!(
-                            "StrictHaskell2010SafeSugar rejects `.cabal` default-extension `{ext}`"
-                        ),
-                    )));
-                }
-            }
-            let has_cabal_overloaded_strings = dep_src
-                .default_extensions
+        let combined = CombinedHaskellProgram::from_deps(deps)?;
+        if !combined.modules.is_empty() {
+            let files: Vec<(PathBuf, String)> = combined
+                .modules
                 .iter()
-                .any(|ext| ext == "OverloadedStrings");
-            let mut files: Vec<(PathBuf, String)> = Vec::with_capacity(dep_src.files.len());
-            for f in &dep_src.files {
-                super::validate_haskell_safe_sugar_source(&f.source, &f.rel_path)
-                    .map_err(|diag| DiagnosticBag::new().with(*diag))?;
-                let effective_src =
-                    if has_cabal_overloaded_strings && !f.source.contains("OverloadedStrings") {
-                        format!("{{-# LANGUAGE OverloadedStrings #-}} {}", f.source)
-                    } else {
-                        f.source.clone()
-                    };
-                files.push((f.path.clone(), effective_src));
-            }
-            let module_inputs: Vec<HsModuleInput<'_>> = dep_src
-                .files
-                .iter()
-                .zip(files.iter())
-                .map(|(f, (path, effective_src))| HsModuleInput {
-                    dep_name: dep_name.as_str(),
-                    path: path.clone(),
-                    rel_path: f.rel_path.as_str(),
-                    module_name: super::extract_hs_module_name(effective_src, path),
-                    source: effective_src.clone(),
-                })
+                .map(|m| (m.path.clone(), m.source.clone()))
                 .collect();
             let compiled = compile_program_with_parser_and_options(&files, &opts, &parser)
                 .map_err(|msg| {
                     let (attr_file, attr_msg) =
-                        super::attribute_hs_compile_error(&module_inputs, &msg, |cand| {
+                        super::attribute_hs_compile_error(&combined.modules, &msg, |cand| {
                             let cand_files: Vec<(PathBuf, String)> = cand
                                 .iter()
                                 .map(|m| (m.path.clone(), m.source.clone()))
@@ -1748,21 +1781,31 @@ mod imp {
                     ))
                 })?;
 
-            let sanitized_dep = sanitize_ident(dep_name);
-            let hs_prefix = format!("__hs_{sanitized_dep}__");
-            let mut sub_outputs: Vec<mimoid_hs::HaskellCompileOutput> = Vec::new();
+            let hs_prefix = if deps.len() == 1 {
+                let only_dep = deps.keys().next().map_or("", String::as_str);
+                format!("__hs_{}__", sanitize_ident(only_dep))
+            } else {
+                "__hs_combined__".to_owned()
+            };
+
+            let mut entry_outputs: Vec<(&str, mimoid_hs::HaskellInterface)> =
+                Vec::with_capacity(files.len());
             let mut seen_mods: BTreeSet<String> = BTreeSet::new();
             seen_mods.insert(compiled.interface.module_name.clone());
+            entry_outputs.push((combined.modules[0].dep_name, compiled.interface));
+
             if files.len() > 1 {
                 for idx in 1..files.len() {
-                    let closure = super::module_import_closure(&module_inputs, idx);
+                    let closure = super::module_import_closure(&combined.modules, idx);
                     let subset_files: Vec<(PathBuf, String)> =
                         closure.iter().map(|&i| files[i].clone()).collect();
                     let sub_compiled =
                         compile_program_with_parser_and_options(&subset_files, &opts, &parser)
                             .map_err(|msg| {
-                                let subset_inputs: Vec<HsModuleInput<'_>> =
-                                    closure.iter().map(|&i| module_inputs[i].clone()).collect();
+                                let subset_inputs: Vec<HsModuleInput<'_>> = closure
+                                    .iter()
+                                    .map(|&i| combined.modules[i].clone())
+                                    .collect();
                                 let (attr_file, attr_msg) = super::attribute_hs_compile_error(
                                     &subset_inputs,
                                     &msg,
@@ -1786,87 +1829,102 @@ mod imp {
                                 ))
                             })?;
                     if seen_mods.insert(sub_compiled.interface.module_name.clone()) {
-                        sub_outputs.push(sub_compiled);
+                        entry_outputs
+                            .push((combined.modules[idx].dep_name, sub_compiled.interface));
                     }
                 }
             }
 
-            let mut all_hs_data = compiled.interface.data_types.clone();
-            let mut seen_data_quals: BTreeSet<String> = all_hs_data
-                .iter()
-                .map(|d| d.qualified_name.clone())
-                .collect();
-            for sub in &sub_outputs {
-                for d in &sub.interface.data_types {
+            let mut all_hs_data = Vec::new();
+            let mut seen_data_quals: BTreeSet<String> = BTreeSet::new();
+            for (_, iface) in &entry_outputs {
+                for d in &iface.data_types {
                     if seen_data_quals.insert(d.qualified_name.clone()) {
                         all_hs_data.push(d.clone());
                     }
                 }
             }
 
+            let mut empty_core_template = compiled.core.clone();
+            empty_core_template.ctors.clear();
+            empty_core_template.builtins.clear();
+            empty_core_template.host_effects.clear();
+            empty_core_template.funcs.clear();
+
             let (mfe_core, shared_meta) = prepare_primary_core_and_meta(compiled.core, &hs_prefix);
-            let shared_types = compute_shared_boundary_types(
-                &all_hs_data,
-                &shared_meta.ctor_tags,
-                !dep_name.starts_with("hs::"),
-            );
+            let shared_types =
+                compute_shared_boundary_types(&all_hs_data, &shared_meta.ctor_tags, true);
 
-            let dep = build_compiled_dep_from_parts(
-                dep_name,
-                &hs_prefix,
-                &format!("__hs_wrap__{sanitized_dep}__"),
-                &format!("__hs_ret__{sanitized_dep}__"),
-                compiled.interface,
-                mfe_core,
-                external_symbols,
-                &shared_meta,
-                &shared_types,
-                false,
-            )?;
-            for exp in &dep.exports {
-                bundle.wrapper_to_raw.insert(
-                    exp.wrapper_symbol.clone(),
-                    (
-                        exp.prefixed_core_symbol.clone(),
-                        exp.ret_wrapper_symbol.clone(),
-                    ),
-                );
-            }
-            bundle.deps.insert(dep_name.clone(), dep);
+            let mut primary_core_slot = Some(mfe_core);
+            for (idx, (dep_name, iface)) in entry_outputs.into_iter().enumerate() {
+                let sanitized_dep = sanitize_ident(dep_name);
+                let is_primary_for_dep = !bundle.deps.contains_key(dep_name);
+                let use_primary_core = idx == 0;
+                let core_for_entry = if use_primary_core {
+                    primary_core_slot
+                        .take()
+                        .unwrap_or_else(|| empty_core_template.clone())
+                } else {
+                    empty_core_template.clone()
+                };
+                let externals_for_entry = if use_primary_core {
+                    external_symbols
+                } else {
+                    &[]
+                };
 
-            for sub_compiled in sub_outputs {
-                let sub_mod_name = sub_compiled.interface.module_name.clone();
-                let sanitized_mod = sanitize_ident(&sub_mod_name);
-                let sub_dep_key = format!("{dep_name}::{sub_mod_name}");
-                let mut empty_core = sub_compiled.core;
-                empty_core.ctors.clear();
-                empty_core.builtins.clear();
-                empty_core.host_effects.clear();
-                empty_core.funcs.clear();
-                let sub_dep = build_compiled_dep_from_parts(
-                    &sub_dep_key,
-                    &hs_prefix,
-                    &format!("__hs_wrap__{sanitized_dep}__{sanitized_mod}__"),
-                    &format!("__hs_ret__{sanitized_dep}__{sanitized_mod}__"),
-                    sub_compiled.interface,
-                    empty_core,
-                    &[],
-                    &shared_meta,
-                    &shared_types,
-                    true,
-                )?;
-                for exp in &sub_dep.exports {
-                    bundle.wrapper_to_raw.insert(
-                        exp.wrapper_symbol.clone(),
-                        (
-                            exp.prefixed_core_symbol.clone(),
-                            exp.ret_wrapper_symbol.clone(),
-                        ),
-                    );
+                if is_primary_for_dep {
+                    let dep = build_compiled_dep_from_parts(
+                        dep_name,
+                        &hs_prefix,
+                        &format!("__hs_wrap__{sanitized_dep}__"),
+                        &format!("__hs_ret__{sanitized_dep}__"),
+                        iface,
+                        core_for_entry,
+                        externals_for_entry,
+                        &shared_meta,
+                        &shared_types,
+                        !use_primary_core,
+                    )?;
+                    for exp in &dep.exports {
+                        bundle.wrapper_to_raw.insert(
+                            exp.wrapper_symbol.clone(),
+                            (
+                                exp.prefixed_core_symbol.clone(),
+                                exp.ret_wrapper_symbol.clone(),
+                            ),
+                        );
+                    }
+                    bundle.deps.insert(dep_name.to_owned(), dep);
+                } else {
+                    let sub_mod_name = iface.module_name.clone();
+                    let sanitized_mod = sanitize_ident(&sub_mod_name);
+                    let sub_dep_key = format!("{dep_name}::{sub_mod_name}");
+                    let sub_dep = build_compiled_dep_from_parts(
+                        &sub_dep_key,
+                        &hs_prefix,
+                        &format!("__hs_wrap__{sanitized_dep}__{sanitized_mod}__"),
+                        &format!("__hs_ret__{sanitized_dep}__{sanitized_mod}__"),
+                        iface,
+                        core_for_entry,
+                        externals_for_entry,
+                        &shared_meta,
+                        &shared_types,
+                        true,
+                    )?;
+                    for exp in &sub_dep.exports {
+                        bundle.wrapper_to_raw.insert(
+                            exp.wrapper_symbol.clone(),
+                            (
+                                exp.prefixed_core_symbol.clone(),
+                                exp.ret_wrapper_symbol.clone(),
+                            ),
+                        );
+                    }
+                    bundle
+                        .dep_submodules
+                        .insert((dep_name.to_owned(), sub_mod_name), sub_dep);
                 }
-                bundle
-                    .dep_submodules
-                    .insert((dep_name.clone(), sub_mod_name), sub_dep);
             }
         }
 
