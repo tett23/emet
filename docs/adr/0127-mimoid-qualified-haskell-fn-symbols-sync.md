@@ -1,6 +1,6 @@
 # ADR 0127: mimoid（公開 Haskell 関数シンボルの常時モジュール修飾）追従
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
