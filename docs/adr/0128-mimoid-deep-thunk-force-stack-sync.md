@@ -1,6 +1,6 @@
 # ADR 0128: mimoid（深いサンク強制と文字列連結のスタック消費削減）追従
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
