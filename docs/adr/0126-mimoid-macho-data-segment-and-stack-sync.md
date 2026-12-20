@@ -1,6 +1,6 @@
 # ADR 0126: mimoid（Mach-O `__DATA` と `__DATA_CONST` 動的サイズ化および既定スタック確保）追従
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
