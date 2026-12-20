@@ -1,6 +1,6 @@
 # ADR 0129: プロセス全体のパーサコールバックの解放後参照防止と単体テストの分離
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

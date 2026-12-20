@@ -819,8 +819,11 @@ pub unsafe extern "C" fn emet_buffer_free(buf: EmetBytes) {
 ///
 /// # Safety
 ///
-/// `parse` and `free` must be callable from any thread with `user` until the callback is
-/// cleared or replaced.
+/// `parse` and `free` must be callable from any thread with `user` until
+/// `emet_clear_parser_callback` or a replacing `emet_set_parser_callback` returns.
+/// Neither `parse` nor `free` may call `emet_set_parser_callback` or
+/// `emet_clear_parser_callback` re-entrantly on the same thread; those functions wait for
+/// in-flight `parse_source` callback calls to finish and would deadlock (Emet ADR 0129).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emet_set_parser_callback(
     parse: Option<crate::parser_backend::EmetParserCallback>,
@@ -839,6 +842,9 @@ pub unsafe extern "C" fn emet_set_parser_callback(
 }
 
 /// Removes the parser callback of the host (Emet ADR 0063). Returns 0.
+///
+/// Waits for any in-flight `parse_source` callback call to finish before returning. Must
+/// not be called re-entrantly from inside the callback on the same thread (Emet ADR 0129).
 #[unsafe(no_mangle)]
 pub extern "C" fn emet_clear_parser_callback() -> i32 {
     crate::parser_backend::clear_parser_callback();

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::cst::{GRAMMAR_SOURCE, source_hash};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -132,24 +132,67 @@ fn backend_error(message: impl Into<String>) -> DiagnosticBag {
     bag
 }
 
-static CALLBACK: Mutex<Option<HostParser>> = Mutex::new(None);
+struct CallbackSlot(RwLock<Option<HostParser>>);
 
-/// Registers the host parser callback for the whole process, replacing any earlier one.
-pub fn set_parser_callback(host: HostParser) {
-    if let Ok(mut slot) = CALLBACK.lock() {
+impl CallbackSlot {
+    const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+
+    fn set(&self, host: HostParser) {
+        let mut slot = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(host);
     }
+
+    fn clear(&self) {
+        let mut slot = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+    }
+
+    fn get(&self) -> Option<HostParser> {
+        *self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn with_callback<R>(&self, f: impl FnOnce(&HostParser) -> R) -> Option<R> {
+        let guard = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(f)
+    }
+}
+
+static CALLBACK: CallbackSlot = CallbackSlot::new();
+
+/// Registers the host parser callback for the whole process, replacing any earlier one.
+///
+/// Waits for any in-flight [`parse_source`] callback call to finish before returning.
+/// Must not be called re-entrantly from inside the callback on the same thread, or it
+/// will deadlock (Emet ADR 0129).
+pub fn set_parser_callback(host: HostParser) {
+    CALLBACK.set(host);
 }
 
 /// Removes the host parser callback.
+///
+/// Waits for any in-flight [`parse_source`] callback call to finish before returning.
+/// Must not be called re-entrantly from inside the callback on the same thread, or it
+/// will deadlock (Emet ADR 0129).
 pub fn clear_parser_callback() {
-    if let Ok(mut slot) = CALLBACK.lock() {
-        *slot = None;
-    }
+    CALLBACK.clear();
 }
 
 fn registered_callback() -> Option<HostParser> {
-    CALLBACK.lock().ok().and_then(|slot| *slot)
+    CALLBACK.get()
 }
 
 /// Loads the embedded grammar into `libpeghs` at `path` (or the default search).
@@ -208,6 +251,10 @@ pub fn select_backend(discovery: &Discovery) -> Result<ParserBackend, Diagnostic
     if let Some(host) = registered_callback() {
         return Ok(ParserBackend::Callback(host));
     }
+    select_non_callback_backend(discovery)
+}
+
+fn select_non_callback_backend(discovery: &Discovery) -> Result<ParserBackend, DiagnosticBag> {
     let lib = match &discovery.libpeghs {
         None => default_libpeghs()?,
         Some(None) => None,
@@ -237,8 +284,16 @@ pub fn select_backend(discovery: &Discovery) -> Result<ParserBackend, Diagnostic
 }
 
 /// Parses `source` with the backend of this process.
+///
+/// When a host callback is registered, the callback runs while holding the shared lock on
+/// the callback slot so that [`set_parser_callback`] and [`clear_parser_callback`] wait
+/// until it returns. Callbacks must not call either function re-entrantly on the same
+/// thread (Emet ADR 0129).
 pub fn parse_source(source: &str) -> Result<PegParseOutput, DiagnosticBag> {
-    select_backend(&Discovery::default())?.parse(source)
+    if let Some(result) = CALLBACK.with_callback(|host| host.parse(source)) {
+        return result;
+    }
+    select_non_callback_backend(&Discovery::default())?.parse(source)
 }
 
 /// Writes the embedded grammar under the temporary directory, named by its hash.
@@ -278,4 +333,117 @@ fn parse_with_cli(config: &PegHsConfig, source: &str) -> Result<PegParseOutput, 
     let result = run_peg_hs_cli_on_file(&grammar, &input, config);
     let _ = std::fs::remove_file(&input);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    unsafe extern "C" fn noop_parse(
+        _user: *mut c_void,
+        _source: *const u8,
+        _source_len: usize,
+        _out_cbor: *mut *mut u8,
+        _out_len: *mut usize,
+    ) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn noop_free(_user: *mut c_void, _ptr: *mut u8, _len: usize) {}
+
+    fn dummy_host(tag: usize) -> HostParser {
+        HostParser::new(noop_parse, noop_free, std::ptr::without_provenance_mut(tag))
+    }
+
+    #[test]
+    fn adr0129_i1_callback_slot_clear_waits_for_inflight_call() {
+        let slot = CallbackSlot::new();
+        slot.set(dummy_host(1));
+        let entered = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        let clear_done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let ran = slot.with_callback(|host| {
+                    assert_eq!(host.user.addr(), 1);
+                    entered.wait();
+                    std::thread::sleep(Duration::from_millis(120));
+                    finished.store(true, Ordering::Release);
+                });
+                assert!(ran.is_some());
+            });
+
+            let clearer = scope.spawn(|| {
+                entered.wait();
+                slot.clear();
+                let finished_before_clear_returned = finished.load(Ordering::Acquire);
+                clear_done.store(true, Ordering::Release);
+                assert!(
+                    finished_before_clear_returned,
+                    "clear() returned while with_callback() was still running"
+                );
+            });
+
+            reader.join().expect("reader thread");
+            clearer.join().expect("clearer thread");
+        });
+
+        assert!(clear_done.load(Ordering::Acquire));
+        assert!(slot.get().is_none());
+    }
+
+    #[test]
+    fn adr0129_i1_callback_slot_set_waits_for_inflight_call() {
+        let slot = CallbackSlot::new();
+        slot.set(dummy_host(1));
+        let entered = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        let set_done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let ran = slot.with_callback(|host| {
+                    assert_eq!(host.user.addr(), 1);
+                    entered.wait();
+                    std::thread::sleep(Duration::from_millis(120));
+                    finished.store(true, Ordering::Release);
+                });
+                assert!(ran.is_some());
+            });
+
+            let setter = scope.spawn(|| {
+                entered.wait();
+                slot.set(dummy_host(2));
+                let finished_before_set_returned = finished.load(Ordering::Acquire);
+                set_done.store(true, Ordering::Release);
+                assert!(
+                    finished_before_set_returned,
+                    "set() returned while with_callback() was still running"
+                );
+            });
+
+            reader.join().expect("reader thread");
+            setter.join().expect("setter thread");
+        });
+
+        assert!(set_done.load(Ordering::Acquire));
+        assert_eq!(slot.get().map(|h| h.user.addr()), Some(2));
+    }
+
+    #[test]
+    fn adr0129_i2_empty_callback_slot_returns_none() {
+        let slot = CallbackSlot::new();
+        let called = AtomicBool::new(false);
+        let out = slot.with_callback(|_| {
+            called.store(true, Ordering::SeqCst);
+        });
+        assert!(out.is_none());
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(slot.get().is_none());
+    }
 }

@@ -283,6 +283,34 @@ pub fn parse_module_peg(file: &str, source: &str, bag: &mut DiagnosticBag) -> Op
     })
 }
 
+fn convert_parse_output(
+    file: &str,
+    source: &str,
+    out: &crate::peg_json::PegParseOutput,
+    bag: &mut DiagnosticBag,
+) -> Option<Module> {
+    remember_tokens(source, &out.cst);
+    cst_to_module(file, source, &out.cst, &out.errors, bag)
+}
+
+/// Parses `source` with `backend` and converts the tree without consulting or mutating
+/// the process-wide parser callback (Emet ADR 0129).
+#[cfg(test)]
+pub(crate) fn parse_module_with_backend(
+    file: &str,
+    source: &str,
+    backend: &crate::parser_backend::ParserBackend,
+    bag: &mut DiagnosticBag,
+) -> Option<Module> {
+    match backend.parse(source) {
+        Ok(out) => convert_parse_output(file, source, &out, bag),
+        Err(errors) => {
+            bag.extend_bag(errors);
+            None
+        }
+    }
+}
+
 /// Parses `source` with the backend of this process and converts the tree.
 ///
 /// Returns `Err` with the `E01014` diagnostics of the backend when no syntax tree could
@@ -293,8 +321,7 @@ pub fn try_parse_module(
     bag: &mut DiagnosticBag,
 ) -> Result<Option<Module>, DiagnosticBag> {
     let out = crate::parser_backend::parse_source(source)?;
-    remember_tokens(source, &out.cst);
-    Ok(cst_to_module(file, source, &out.cst, &out.errors, bag))
+    Ok(convert_parse_output(file, source, &out, bag))
 }
 
 /// Token kinds of `grammar/Emet.hpeg` that only recovery and rejected lexemes produce;
@@ -3449,15 +3476,12 @@ mod adr0063 {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock};
 
     use super::record::{self, Record};
     use crate::diagnostic::{ByteRange, DiagnosticBag};
     use crate::parser_backend::{self, Discovery, HostParser, ParserBackend};
     use crate::peg_json::{CstElementType, CstNode, PegHsConfig, PegParseOutput, PegPos, PegRange};
-
-    /// Serializes the tests that change the process-wide parser callback.
-    static GLOBAL: Mutex<()> = Mutex::new(());
 
     fn libpeghs_path() -> Option<PathBuf> {
         std::env::var_os("LIBPEGHS")
@@ -3625,10 +3649,6 @@ mod adr0063 {
 
     #[test]
     fn adr0063_i5_no_backend() {
-        let _guard = GLOBAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        parser_backend::clear_parser_callback();
         let err = parser_backend::select_backend(&Discovery::none()).expect_err("no backend");
         assert!(
             err.resolve()
@@ -3653,10 +3673,6 @@ mod adr0063 {
     /// libpeghs that is not set and not found falls back.
     #[test]
     fn adr0026_i3_explicit_libpeghs_failure_does_not_fall_back_to_cli() {
-        let _guard = GLOBAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        parser_backend::clear_parser_callback();
         // Any existing file stands for the CLI: it is only selected, never run.
         let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let missing = std::env::temp_dir().join("adr0026-i3-no-such-libpeghs.so");
@@ -3835,9 +3851,6 @@ mod adr0063 {
 
     #[test]
     fn adr0063_i7_callback_errors_reach_caller() {
-        let _guard = GLOBAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = Box::new(CallbackState {
             cbor: cbor_with_error(),
             status: 1,
@@ -3847,10 +3860,9 @@ mod adr0063 {
         let user = std::ptr::from_ref(state.as_ref())
             .cast_mut()
             .cast::<c_void>();
-        parser_backend::set_parser_callback(HostParser::new(test_parse, test_free, user));
+        let backend = ParserBackend::Callback(HostParser::new(test_parse, test_free, user));
         let mut bag = DiagnosticBag::new();
-        let _ = super::parse_module_peg("input.emet", "f = 1", &mut bag);
-        parser_backend::clear_parser_callback();
+        let _ = super::parse_module_with_backend("input.emet", "f = 1", &backend, &mut bag);
         let diags = bag.resolve();
         assert!(
             diags
