@@ -553,7 +553,7 @@ emitRustLen =
     let has_raw_libc = wasm_bytes.windows(4).any(|w| w == b"libc");
     let wasm_path = dir.join("codegen_report.wasm");
     fs::write(&wasm_path, &wasm_bytes).expect("write codegen_report.wasm");
-    if let Some(wasi_raw) = run_wasmtime(&wasm_path, &["--wasm", "max-wasm-stack=16777216"]) {
+    if let Some(wasi_raw) = run_wasmtime(&wasm_path, &[]) {
         let (wasi_lsp, wasi_rt, wasi_hs_code) = parse_report(&wasi_raw);
         assert_eq!(
             wasi_lsp, nat_lsp,
