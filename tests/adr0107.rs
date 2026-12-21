@@ -59,8 +59,14 @@ fn adr0107_i2_help_defaults_to_human_and_rejects_conflicting_flags() {
     assert!(t_err.is_empty());
     assert!(th_err.is_empty());
     assert_eq!(t_out, th_out);
-    assert!(t_out.contains("Subcommands:"), "test help missing Subcommands:\n{t_out}");
-    assert!(t_out.contains("timings"), "test help missing timings:\n{t_out}");
+    assert!(
+        t_out.contains("Subcommands:"),
+        "test help missing Subcommands:\n{t_out}"
+    );
+    assert!(
+        t_out.contains("timings"),
+        "test help missing timings:\n{t_out}"
+    );
 
     let (hh_code, hh_out, hh_err) = run_cli_captured(&["help", "--help"]);
     assert_eq!(hh_code, 0);
@@ -70,7 +76,10 @@ fn adr0107_i2_help_defaults_to_human_and_rejects_conflicting_flags() {
 
     let (c_code, c_out, c_err) = run_cli_captured(&["help", "--human", "--ai"]);
     assert_ne!(c_code, 0, "conflicting --human --ai must fail");
-    assert!(c_out.is_empty(), "stdout must be empty on conflict: {c_out}");
+    assert!(
+        c_out.is_empty(),
+        "stdout must be empty on conflict: {c_out}"
+    );
     assert!(!c_err.is_empty(), "stderr must report conflict error");
 
     let (c2_code, c2_out, c2_err) = run_cli_captured(&["help", "--ai", "test", "--human"]);
@@ -106,7 +115,11 @@ fn assert_common_ai_schema(doc: &JsonValue, expected_path: &[&str]) {
     );
     assert!(doc.get("args").and_then(JsonValue::as_array).is_some());
     assert!(doc.get("options").and_then(JsonValue::as_array).is_some());
-    assert!(doc.get("subcommands").and_then(JsonValue::as_array).is_some());
+    assert!(
+        doc.get("subcommands")
+            .and_then(JsonValue::as_array)
+            .is_some()
+    );
     assert!(doc.get("examples").and_then(JsonValue::as_array).is_some());
 }
 
@@ -214,9 +227,6 @@ fn adr0107_i4_help_unknown_subcommand_fails_with_nonzero_exit() {
             stdout.is_empty(),
             "expected empty stdout for {args:?}, got: {stdout}"
         );
-        assert!(
-            !stderr.is_empty(),
-            "expected non-empty stderr for {args:?}"
-        );
+        assert!(!stderr.is_empty(), "expected non-empty stderr for {args:?}");
     }
 }

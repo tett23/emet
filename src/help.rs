@@ -66,7 +66,10 @@ impl HelpAiDocument {
                 "schema_version".to_owned(),
                 JsonValue::String(self.schema_version.to_owned()),
             ),
-            ("command".to_owned(), JsonValue::String(self.command.clone())),
+            (
+                "command".to_owned(),
+                JsonValue::String(self.command.clone()),
+            ),
             ("path".to_owned(), str_array(&self.path)),
             ("about".to_owned(), opt_str(self.about.as_deref())),
             ("usage".to_owned(), JsonValue::String(self.usage.clone())),
@@ -289,7 +292,15 @@ const BUILD_OPTIONS: &[OptSpec] = &[
         None,
         "KIND",
         "Output artifact kind: auto, wasm, mcore-ir, exe, obj, staticlib, or sharedlib (default: auto)",
-        &["auto", "wasm", "mcore-ir", "exe", "obj", "staticlib", "sharedlib"],
+        &[
+            "auto",
+            "wasm",
+            "mcore-ir",
+            "exe",
+            "obj",
+            "staticlib",
+            "sharedlib",
+        ],
         None,
     ),
     opt(
@@ -410,7 +421,15 @@ const CHECK_OPTIONS: &[OptSpec] = &[
         None,
         "KIND",
         "Emit kind to validate against (auto, wasm, mcore-ir, exe, obj, staticlib, sharedlib)",
-        &["auto", "wasm", "mcore-ir", "exe", "obj", "staticlib", "sharedlib"],
+        &[
+            "auto",
+            "wasm",
+            "mcore-ir",
+            "exe",
+            "obj",
+            "staticlib",
+            "sharedlib",
+        ],
         None,
     ),
     flag(
@@ -519,11 +538,7 @@ const TEST_OPTIONS: &[OptSpec] = &[
         &["never", "onpass", "always"],
         None,
     ),
-    flag(
-        "list",
-        None,
-        "List matching test_ids without running tests",
-    ),
+    flag("list", None, "List matching test_ids without running tests"),
     flag("profile", None, "Print test run profile table to stderr"),
     flag(
         "profile-json",
@@ -845,9 +860,7 @@ fn parse_help_args(args: &[String]) -> Result<ParseOutcome, String> {
     Ok(ParseOutcome::Args(HelpArgs { subcommands, mode }))
 }
 
-fn resolve_command<'a>(
-    subcommands: &[String],
-) -> Result<(&'a CommandSpec, Vec<&'a str>), String> {
+fn resolve_command<'a>(subcommands: &[String]) -> Result<(&'a CommandSpec, Vec<&'a str>), String> {
     let mut current = &ROOT_COMMAND;
     let mut path = vec![ROOT_COMMAND.name];
 
