@@ -1,6 +1,6 @@
 # ADR 0138: 標準ライブラリの型シグネチャを一度の解析でまとめて読み、`emet check` の解析の回数を予算にする
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 

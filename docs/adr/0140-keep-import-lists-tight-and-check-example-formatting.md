@@ -1,6 +1,6 @@
 # ADR 0140: 名前を選ぶ `import` の波括弧の内側に空白を入れず、見本の整形を CI で確かめる
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
