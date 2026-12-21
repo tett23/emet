@@ -511,10 +511,12 @@ headPair _x = case a of {
     );
     if let CoreExpr::LetRec { bindings, .. } = &head_fn.body {
         assert_eq!(bindings.len(), 2);
+        // Emet ADR 0134: bindings that request each other are `Blackhole`
+        // thunks, so that the cycle is `E04102` instead of a cyclic value.
         assert!(
             bindings
                 .iter()
-                .all(|b| b.cycle_mode == CycleMode::StrictCycleError)
+                .all(|b| b.cycle_mode == CycleMode::Blackhole)
         );
     }
 
@@ -534,9 +536,9 @@ headPair _x = case a of {
             .expect("compile mutually recursive where with mimoid");
     assert!(art.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
 
-    // 2. VM path (lower_mcore_to_mssa and compile_and_run_compiled) explicitly rejects LetRec with structured error.
-    let mssa_err = lower_mcore_to_mssa(&lowered.program).expect_err("VM must reject LetRec");
-    assert!(mssa_err.has_errors(false));
+    // 2. VM path runs LetRec (Emet ADR 0134); the strict constructor cycle
+    //    is requested while it is evaluated, which is E04102.
+    lower_mcore_to_mssa(&lowered.program).expect("VM lowers LetRec");
     let vm_err = compile_and_run_compiled(
         "Mutual.emet",
         mutual_src,
@@ -545,8 +547,13 @@ headPair _x = case a of {
         &EvalConfig::default(),
         &BuildConfig::default(),
     )
-    .expect_err("compile_and_run_compiled must reject LetRec");
-    assert!(vm_err.has_errors(false));
+    .expect_err("the strict constructor cycle is E04102");
+    assert!(
+        vm_err
+            .resolve()
+            .iter()
+            .any(|d| d.code() == DiagnosticCode::from_static("E04102"))
+    );
 
     // 3. Single where binding & non-forward bindings preserve LetThunk (no LetRec flag).
     let single_src = "\
@@ -568,7 +575,8 @@ f x = x + y
         0
     );
 
-    // 4. Cyclic computed expressions in mutually recursive where are rejected with E09008.
+    // 4. Cyclic computed expressions in mutually recursive where compile, and
+    //    the cycle is E04102 at run time (Emet ADR 0134).
     let cyclic_calc_src = "\
 pub bad :: Int -> Int
 bad _x = a
@@ -584,12 +592,22 @@ bad _x = a
         &cyclic_mod,
         &BuildConfig::default(),
     )
-    .expect_err("cyclic computation must fail");
+    .map(|_| ());
+    assert!(cyclic_err.is_ok(), "cyclic computation compiles");
+    let cyclic_run = compile_and_run_compiled(
+        "CyclicCalc.emet",
+        cyclic_calc_src,
+        "bad",
+        vec![emet::eval::Value::Int(emet::numeric::BigInt::from_i64(0))],
+        &EvalConfig::default(),
+        &BuildConfig::default(),
+    )
+    .expect_err("cyclic computation is E04102");
     assert!(
-        cyclic_err
+        cyclic_run
             .resolve()
             .iter()
-            .any(|d| d.code() == DiagnosticCode::from_static("E09008"))
+            .any(|d| d.code() == DiagnosticCode::from_static("E04102"))
     );
 
     // 5. Multi-module .mcor linking via link_mcore_binaries_with_mimoid, CLI `--link-mcor`,

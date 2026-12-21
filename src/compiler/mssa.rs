@@ -373,11 +373,10 @@ fn lower_tail(
             sub_env.insert(name.clone(), slot);
             lower_tail(b, body, &sub_env)
         }
-        CoreExpr::LetRec { .. } => Err(DiagnosticBag::new().with(Diagnostic::error(
-            DiagnosticCode::from_static("E09009"),
-            Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
-            "mutually recursive `LetRec` is not supported by the built-in mSSA VM; use AOT compilation via `mimoid`",
-        ))),
+        CoreExpr::LetRec { bindings, body } => {
+            let sub_env = emit_letrec_bindings(b, bindings, env)?;
+            lower_tail(b, body, &sub_env)
+        }
         CoreExpr::Join {
             name,
             params,
@@ -578,11 +577,10 @@ fn lower_val(
             sub_env.insert(name.clone(), slot);
             lower_val(b, body, &sub_env)
         }
-        CoreExpr::LetRec { .. } => Err(DiagnosticBag::new().with(Diagnostic::error(
-            DiagnosticCode::from_static("E09009"),
-            Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),
-            "mutually recursive `LetRec` is not supported by the built-in mSSA VM; use AOT compilation via `mimoid`",
-        ))),
+        CoreExpr::LetRec { bindings, body } => {
+            let sub_env = emit_letrec_bindings(b, bindings, env)?;
+            lower_val(b, body, &sub_env)
+        }
         CoreExpr::Join {
             name,
             params,
@@ -892,7 +890,41 @@ fn emit_thunk_binding(
 
     let mut thunk_env = env.clone();
     thunk_env.insert(name.to_owned(), slot);
+    emit_thunk_init(b, name, slot, value, &thunk_env)?;
+    Ok(slot)
+}
 
+/// Lowers the thunks of a `LetRec`: every slot is allocated first, so that
+/// each thunk can capture all of them (Emet ADR 0134).
+fn emit_letrec_bindings(
+    b: &mut SsaBuilder,
+    bindings: &[crate::compiler::mcore::CoreRecBinding],
+    env: &BTreeMap<String, VReg>,
+) -> Result<BTreeMap<String, VReg>, DiagnosticBag> {
+    let mut rec_env = env.clone();
+    let mut slots = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let slot = b.fresh_vreg();
+        b.emit(SsaInst::AllocThunk {
+            dst: slot,
+            cycle_mode: binding.cycle_mode,
+        });
+        rec_env.insert(binding.name.clone(), slot);
+        slots.push(slot);
+    }
+    for (binding, slot) in bindings.iter().zip(slots) {
+        emit_thunk_init(b, &binding.name, slot, &binding.value, &rec_env)?;
+    }
+    Ok(rec_env)
+}
+
+fn emit_thunk_init(
+    b: &mut SsaBuilder,
+    name: &str,
+    slot: VReg,
+    value: &CoreExpr,
+    thunk_env: &BTreeMap<String, VReg>,
+) -> Result<(), DiagnosticBag> {
     let capture_names: Vec<String> = thunk_env.keys().cloned().collect();
     let capture_regs: Vec<VReg> = capture_names.iter().map(|k| thunk_env[k]).collect();
 
@@ -921,7 +953,7 @@ fn emit_thunk_binding(
         func: thunk_fn_name,
         captures: capture_regs,
     });
-    Ok(slot)
+    Ok(())
 }
 
 /// Renders a textual dump of an [`SsaProgram`] for `--dump-mssa`.
@@ -1027,6 +1059,12 @@ enum VmVal {
     ReuseToken(Option<(Rc<Cell<usize>>, Rc<LiveCellGuard>)>),
     Thunk(Rc<RefCell<VmThunkState>>),
     Feedback(Rc<RefCell<VmThunkState>>),
+    /// An explicit `lazy` thunk (or a cyclic `where` binding), kept where it
+    /// is put until a value is demanded (Emet ADR 0134).
+    Lazy(Rc<RefCell<VmThunkState>>),
+    /// A list cell whose rest is not a `Vec`, because the rest is a `Lazy`
+    /// thunk or another such cell (Emet ADR 0134).
+    LazyCons(Rc<(VmVal, VmVal)>),
 }
 
 #[derive(Debug, Clone)]
@@ -1241,6 +1279,8 @@ struct Vm<'a> {
     max_depth: usize,
     live_heap_cells: Rc<Cell<usize>>,
     reuse_hits: usize,
+    /// Memo cells of the top-level 0-arity bindings (Emet ADR 0134).
+    cafs: BTreeMap<String, Rc<RefCell<VmThunkState>>>,
 }
 
 /// Executes a compiled [`SsaProgram`] function deterministically.
@@ -1300,6 +1340,7 @@ impl<'a> Vm<'a> {
             max_depth: 0,
             live_heap_cells: Rc::new(Cell::new(0)),
             reuse_hits: 0,
+            cafs: BTreeMap::new(),
         }
     }
 
@@ -1327,9 +1368,129 @@ impl<'a> Vm<'a> {
     ) -> Result<(), Box<Diagnostic>> {
         prefix.reserve(args.len());
         for reg in args {
-            prefix.push(self.force(regs[*reg].clone(), depth)?);
+            prefix.push(self.force_keeping_lazy(regs[*reg].clone(), depth)?);
         }
         Ok(())
+    }
+
+    /// Forces a value put in a strict place (an argument, a field, an
+    /// element), but keeps an explicit `lazy` thunk as it is (Emet ADR 0134).
+    fn force_keeping_lazy(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        match val {
+            VmVal::Lazy(cell) => match &*cell.borrow() {
+                VmThunkState::Done(done) => Ok(done.clone()),
+                _ => Ok(VmVal::Lazy(Rc::clone(&cell))),
+            },
+            other => self.force(other, depth),
+        }
+    }
+
+    /// Turns a list with a `lazy` rest into a `Vec` list, forcing every
+    /// rest; each rest costs a step (Emet ADR 0134).
+    fn force_list_spine(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
+        let VmVal::LazyCons(_) = val else {
+            return Ok(val);
+        };
+        let mut out = Vec::new();
+        let mut cur = val;
+        loop {
+            self.step()?;
+            match self.force(cur, depth)? {
+                VmVal::LazyCons(cell) => {
+                    let (head, tail) = (*cell).clone();
+                    out.push(head);
+                    cur = tail;
+                }
+                VmVal::List(rest) => {
+                    out.extend(rest);
+                    return Ok(VmVal::List(out));
+                }
+                _ => return Err(vm_err("E02101", "the rest of a list is not a list")),
+            }
+        }
+    }
+
+    /// Builtins and intrinsics read lists as `Vec`s, so a list with a `lazy`
+    /// rest is forced before it is passed to them (Emet ADR 0134).
+    fn lists_for_builtin(
+        &mut self,
+        target: &VmCallTarget<'a>,
+        args: Vec<VmVal>,
+        depth: usize,
+    ) -> Result<Vec<VmVal>, Box<Diagnostic>> {
+        if matches!(target, VmCallTarget::Function(_))
+            || !args.iter().any(|a| matches!(a, VmVal::LazyCons(_)))
+        {
+            return Ok(args);
+        }
+        args.into_iter()
+            .map(|a| self.force_list_spine(a, depth))
+            .collect()
+    }
+
+    /// Builds `head : tail`. A tail that is an explicit `lazy` thunk or a
+    /// list with such a tail makes a `LazyCons` cell (Emet ADR 0134).
+    fn cons_keeping_lazy(
+        &mut self,
+        head: VmVal,
+        tail: VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let head = self.force_keeping_lazy(head, depth)?;
+        let tail = self.force_keeping_lazy(tail, depth)?;
+        match tail {
+            VmVal::Lazy(_) | VmVal::LazyCons(_) => Ok(VmVal::LazyCons(Rc::new((head, tail)))),
+            tail => eval_vm_prim(PrimOp::Cons, &[head, tail], &self.ctor_order),
+        }
+    }
+
+    /// Calls a top-level 0-arity binding. A binding whose declared type is a
+    /// plain value type is a CAF: it is evaluated once per run, and
+    /// requesting it while it is evaluated is `E04102` (Emet ADR 0134).
+    fn call_zero_arity(
+        &mut self,
+        function: &'a SsaFunc,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        if !function
+            .return_type
+            .as_ref()
+            .is_some_and(TypeExpr::is_caf_value_type)
+        {
+            return self.call_func(function, Vec::new(), depth);
+        }
+        let cell = Rc::clone(
+            self.cafs
+                .entry(function.name.clone())
+                .or_insert_with(|| Rc::new(RefCell::new(VmThunkState::Uninit))),
+        );
+        match &*cell.borrow() {
+            VmThunkState::Done(val) => return Ok(val.clone()),
+            VmThunkState::Busy => {
+                return Err(vm_err(
+                    "E04102",
+                    format!(
+                        "cyclic evaluation detected in top-level binding `{}`",
+                        function.name
+                    ),
+                ));
+            }
+            VmThunkState::Uninit | VmThunkState::Pending { .. } => {}
+        }
+        *cell.borrow_mut() = VmThunkState::Busy;
+        match self
+            .call_func(function, Vec::new(), depth)
+            .and_then(|val| self.force(val, depth))
+        {
+            Ok(val) => {
+                *cell.borrow_mut() = VmThunkState::Done(val.clone());
+                Ok(val)
+            }
+            Err(err) => {
+                *cell.borrow_mut() = VmThunkState::Uninit;
+                Err(err)
+            }
+        }
     }
 
     fn dispatch_call(
@@ -1338,7 +1499,11 @@ impl<'a> Vm<'a> {
         args: Vec<VmVal>,
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
+        let args = self.lists_for_builtin(&target, args, depth)?;
         match target {
+            VmCallTarget::Function(function) if args.is_empty() && function.params.is_empty() => {
+                self.call_zero_arity(function, depth)
+            }
             VmCallTarget::Function(function) => self.call_func(function, args, depth),
             VmCallTarget::BytesBuiltin(name) => bytes::eval_builtin(name, &args),
             VmCallTarget::PackedBuiltin(name, _) => self.call_packed_builtin(name, &args, depth),
@@ -1424,7 +1589,7 @@ impl<'a> Vm<'a> {
 
     fn force(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
         let mut cur = val;
-        while let VmVal::Thunk(cell) | VmVal::Feedback(cell) = cur {
+        while let VmVal::Thunk(cell) | VmVal::Feedback(cell) | VmVal::Lazy(cell) = cur {
             let action = {
                 let mut state = cell.borrow_mut();
                 match &*state {
@@ -1472,6 +1637,11 @@ impl<'a> Vm<'a> {
                     out.push(self.deep_force(x, depth)?);
                 }
                 Ok(VmVal::List(out))
+            }
+            VmVal::LazyCons(cell) => {
+                // Deep forcing demands the `lazy` rest too (Emet ADR 0134).
+                let list = self.force_list_spine(VmVal::LazyCons(cell), depth)?;
+                self.deep_force(list, depth)
             }
             VmVal::Data {
                 type_name,
@@ -1720,9 +1890,18 @@ impl<'a> Vm<'a> {
                             op,
                             args: pargs,
                         } => {
+                            if let (PrimOp::Cons, [h, t]) = (op, pargs.as_slice()) {
+                                regs[*dst] = self.cons_keeping_lazy(
+                                    regs[*h].clone(),
+                                    regs[*t].clone(),
+                                    depth,
+                                )?;
+                                continue;
+                            }
                             let mut vals = Vec::with_capacity(pargs.len());
                             for r in pargs {
-                                vals.push(self.force(regs[*r].clone(), depth)?);
+                                let val = self.force(regs[*r].clone(), depth)?;
+                                vals.push(self.force_list_spine(val, depth)?);
                             }
                             regs[*dst] = eval_vm_prim(*op, &vals, &self.ctor_order)?;
                         }
@@ -1741,7 +1920,7 @@ impl<'a> Vm<'a> {
                                 if ctor_name == "__Closure" && matches!(val, VmVal::Feedback(_)) {
                                     fvals.push(val);
                                 } else {
-                                    fvals.push(self.force(val, depth)?);
+                                    fvals.push(self.force_keeping_lazy(val, depth)?);
                                 }
                             }
                             regs[*dst] = VmVal::Data {
@@ -1771,7 +1950,7 @@ impl<'a> Vm<'a> {
                                 if ctor_name == "__Closure" && matches!(val, VmVal::Feedback(_)) {
                                     fvals.push(val);
                                 } else {
-                                    fvals.push(self.force(val, depth)?);
+                                    fvals.push(self.force_keeping_lazy(val, depth)?);
                                 }
                             }
                             let reused_rc = match std::mem::replace(&mut regs[*token], VmVal::Unit)
@@ -1796,14 +1975,14 @@ impl<'a> Vm<'a> {
                         SsaInst::AllocTuple { dst, items } => {
                             let mut vals = Vec::with_capacity(items.len());
                             for r in items {
-                                vals.push(self.force(regs[*r].clone(), depth)?);
+                                vals.push(self.force_keeping_lazy(regs[*r].clone(), depth)?);
                             }
                             regs[*dst] = VmVal::Tuple(vals);
                         }
                         SsaInst::AllocList { dst, items } => {
                             let mut vals = Vec::with_capacity(items.len());
                             for r in items {
-                                vals.push(self.force(regs[*r].clone(), depth)?);
+                                vals.push(self.force_keeping_lazy(regs[*r].clone(), depth)?);
                             }
                             regs[*dst] = VmVal::List(vals);
                         }
@@ -1871,8 +2050,14 @@ impl<'a> Vm<'a> {
                                 regs[*dst] = self.call_packed_callback(cval, args, depth + 1)?;
                             }
                         }
-                        SsaInst::AllocThunk { dst, .. } => {
-                            regs[*dst] = VmVal::Thunk(Rc::new(RefCell::new(VmThunkState::Uninit)));
+                        SsaInst::AllocThunk { dst, cycle_mode } => {
+                            let cell = Rc::new(RefCell::new(VmThunkState::Uninit));
+                            // A `Blackhole` thunk is an explicit `lazy` thunk
+                            // or a cyclic `where` binding (Emet ADR 0134).
+                            regs[*dst] = match cycle_mode {
+                                CycleMode::Blackhole => VmVal::Lazy(cell),
+                                CycleMode::StrictCycleError => VmVal::Thunk(cell),
+                            };
                         }
                         SsaInst::InitThunk {
                             slot,
@@ -1881,7 +2066,7 @@ impl<'a> Vm<'a> {
                         } => {
                             let cap_vals: Vec<VmVal> =
                                 captures.iter().map(|r| regs[*r].clone()).collect();
-                            if let VmVal::Thunk(cell) = &regs[*slot] {
+                            if let VmVal::Thunk(cell) | VmVal::Lazy(cell) = &regs[*slot] {
                                 *cell.borrow_mut() = VmThunkState::Pending {
                                     func: tfunc.clone(),
                                     captures: cap_vals,
@@ -1986,7 +2171,13 @@ impl<'a> Vm<'a> {
                         let mut cvals = Vec::new();
                         self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
                         self.tail_calls += 1;
+                        let cvals = self.lists_for_builtin(&target, cvals, depth)?;
                         match target {
+                            VmCallTarget::Function(function)
+                                if cvals.is_empty() && function.params.is_empty() =>
+                            {
+                                return self.call_zero_arity(function, depth);
+                            }
                             VmCallTarget::Function(function) => func = function,
                             VmCallTarget::BytesBuiltin(name) => {
                                 return bytes::eval_builtin(name, &cvals);
@@ -2010,6 +2201,7 @@ impl<'a> Vm<'a> {
                         let target = self.resolve_call_target(&target_name)?;
                         self.append_forced_args(&mut cvals, &regs, call_args, depth)?;
                         self.tail_calls += 1;
+                        let cvals = self.lists_for_builtin(&target, cvals, depth)?;
                         match target {
                             VmCallTarget::Function(function) => func = function,
                             VmCallTarget::BytesBuiltin(name) => {
@@ -2198,7 +2390,11 @@ fn vm_to_value(val: VmVal) -> Value {
             fields: fields.into_iter().map(vm_to_value).collect(),
             field_names,
         },
-        VmVal::ReuseToken(_) | VmVal::Thunk(_) | VmVal::Feedback(_) => Value::Unit,
+        VmVal::ReuseToken(_)
+        | VmVal::Thunk(_)
+        | VmVal::Feedback(_)
+        | VmVal::Lazy(_)
+        | VmVal::LazyCons(_) => Value::Unit,
     }
 }
 
@@ -2458,6 +2654,8 @@ fn match_alt_tag(
         (VmVal::Tuple(xs), CoreAltTag::Tuple { arity }) => Ok(xs.len() == *arity),
         (VmVal::List(xs), CoreAltTag::ListNil) => Ok(xs.is_empty()),
         (VmVal::List(xs), CoreAltTag::ListCons) => Ok(!xs.is_empty()),
+        (VmVal::LazyCons(_), CoreAltTag::ListNil) => Ok(false),
+        (VmVal::LazyCons(_), CoreAltTag::ListCons) => Ok(true),
         (v, CoreAltTag::Lit(lit)) => {
             let lv = lit_to_vm(lit);
             Ok(compare_vm_vals(v, &lv, ctor_order)? == Ordering::Equal)
@@ -2485,6 +2683,11 @@ fn extract_alt_field(
             .get(index)
             .cloned()
             .ok_or_else(|| vm_err("E04105", "tuple element index out of bounds")),
+        (VmVal::LazyCons(cell), CoreAltTag::ListCons) => match index {
+            0 => Ok(cell.0.clone()),
+            1 => Ok(cell.1.clone()),
+            _ => Err(vm_err("E04105", "list cons field index out of bounds")),
+        },
         (VmVal::List(items), CoreAltTag::ListCons) if !items.is_empty() => match index {
             0 => Ok(items[0].clone()),
             1 => Ok(VmVal::List(items[1..].to_vec())),

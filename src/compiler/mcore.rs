@@ -6,6 +6,7 @@
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
 mod evidence;
+mod lazy;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -554,6 +555,9 @@ struct LowerCtx {
     haskell_ineligible_symbols: BTreeMap<(String, String), String>,
     /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
     current_fn: String,
+    /// Whether the program writes `lazy e`, whose thunk can then be any value
+    /// that an operation demands (Emet ADR 0134).
+    keeps_lazy_thunks: bool,
 }
 
 impl LowerCtx {
@@ -889,6 +893,7 @@ fn lower_modules_to_mcore_internal(
         haskell_qualified_symbols: BTreeMap::new(),
         haskell_ineligible_symbols: BTreeMap::new(),
         current_fn: String::new(),
+        keeps_lazy_thunks: false,
     };
 
     if let Some(bundle) = haskell_bundle {
@@ -1381,6 +1386,9 @@ fn lower_modules_to_mcore_internal(
         let mut func_constraints = ctx.func_constraints;
         if resolve_stdlib_refs {
             resolve_reachable_stdlib_funcs(&mut funcs, &mut ctors, &mut func_constraints);
+        }
+        if ctx.keeps_lazy_thunks {
+            lazy::force_demanded_values_in(&mut funcs);
         }
         Ok(LoweredPackage {
             program: CoreProgram { funcs, ctors },
@@ -2198,13 +2206,18 @@ fn lower_function_body(
         }
     }
 
+    let cyclic_where = lazy::cyclic_where_names(&where_thunks);
     let has_forward_or_mutual_where = where_thunks.len() >= 2
         && where_thunks.iter().enumerate().any(|(i, (_, val))| {
             where_thunks[i + 1..]
                 .iter()
                 .any(|(later_name, _)| expr_mentions_var(val, later_name))
         });
-    if has_forward_or_mutual_where {
+    if !cyclic_where.is_empty() {
+        // A binding that requests itself is a thunk whose references are
+        // forced, so that a cycle is `E04102` (Emet ADR 0134).
+        body = lazy::cyclic_where_letrec(where_thunks, &cyclic_where, body);
+    } else if has_forward_or_mutual_where {
         let bindings = where_thunks
             .into_iter()
             .map(|(wname, wval)| CoreRecBinding {
@@ -3300,13 +3313,15 @@ fn lower_expr(
             }
         }
         Expr::Lazy(inner) => {
+            // `lazy e` is a thunk kept where it is put (Emet ADR 0134).
             let val = lower_spanned_expr(ctx, inner, scope, false, bag)?;
-            let tname = ctx.fresh("lazy");
+            let tname = ctx.fresh(lazy::LAZY_THUNK_PREFIX);
+            ctx.keeps_lazy_thunks = true;
             Ok(CoreExpr::LetThunk {
                 name: tname.clone(),
-                cycle_mode: CycleMode::StrictCycleError,
+                cycle_mode: CycleMode::Blackhole,
                 value: Box::new(val),
-                body: Box::new(CoreExpr::Force(Box::new(CoreExpr::Var(tname)))),
+                body: Box::new(CoreExpr::Var(tname)),
             })
         }
         Expr::App(_, _) => lower_app_chain(ctx, expr, scope, tail_pos, bag),
@@ -4282,7 +4297,10 @@ fn optimize_expr(
                 }
                 parent_fv.extend(val_fv);
             }
-            if v.purity() == Purity::TotalPure && !references_any_thunk {
+            if v.purity() == Purity::TotalPure
+                && !references_any_thunk
+                && !lazy::is_explicit_lazy_thunk(&name)
+            {
                 stats.promoted_thunks += 1;
                 return (
                     CoreExpr::Let {

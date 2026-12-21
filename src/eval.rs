@@ -544,6 +544,9 @@ enum ListCellInner {
     Nil,
     Cons(RuntimeVal, Rc<ListCell>),
     Append(Rc<ListCell>, Rc<ListCell>),
+    /// The rest of a list kept as an explicit `lazy` thunk, as in the tail
+    /// of `1 : lazy xs` (Emet ADR 0134). Its value is a `RuntimeVal::List`.
+    Lazy(ResolvedThunk),
 }
 
 #[derive(Debug, Clone)]
@@ -564,6 +567,53 @@ impl ListCell {
     fn append(left: Rc<Self>, right: Rc<Self>) -> Self {
         Self(ListCellInner::Append(left, right))
     }
+
+    /// A list whose cells are produced by an explicit `lazy` thunk
+    /// (Emet ADR 0134).
+    fn lazy(thunk: ResolvedThunk) -> Self {
+        LAZY_LIST_CELLS_CREATED.with(|created| created.set(true));
+        Self(ListCellInner::Lazy(thunk))
+    }
+}
+
+thread_local! {
+    /// Set once a `ListCellInner::Lazy` cell is created on this thread, so
+    /// that programs without a `lazy` list tail skip the retry bookkeeping
+    /// of list builtins (Emet ADR 0134).
+    static LAZY_LIST_CELLS_CREATED: Cell<bool> = const { Cell::new(false) };
+    /// The first pending `lazy` list tail that a list operation outside the
+    /// machine reached. The machine forces it and runs the operation again
+    /// (Emet ADR 0134).
+    static PENDING_LAZY_LIST: RefCell<Option<ResolvedThunk>> = const { RefCell::new(None) };
+}
+
+fn lazy_list_cells_created() -> bool {
+    LAZY_LIST_CELLS_CREATED.with(Cell::get)
+}
+
+fn note_pending_lazy_list(thunk: ResolvedThunk) {
+    PENDING_LAZY_LIST.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.is_none() {
+            *pending = Some(thunk);
+        }
+    });
+}
+
+fn take_pending_lazy_list() -> Option<ResolvedThunk> {
+    PENDING_LAZY_LIST.with(|pending| pending.borrow_mut().take())
+}
+
+/// Resolves the cells of a `lazy` list tail. Returns the thunk when it has
+/// not been evaluated yet.
+fn resolve_lazy_list(thunk: &ResolvedThunk) -> Result<Rc<ListCell>, ResolvedThunk> {
+    match thunk.map_done(Clone::clone) {
+        Some(RuntimeVal::List(cell)) => Ok(cell),
+        // The type checker gives a `lazy` list tail a list type, so another
+        // value cannot be written; an empty list keeps the walk total.
+        Some(_) => Ok(Rc::new(ListCell::nil())),
+        None => Err(thunk.clone()),
+    }
 }
 
 impl Drop for ListCell {
@@ -582,6 +632,14 @@ impl Drop for ListCell {
                 ListCellInner::Append(left, right) => {
                     stack.push(right);
                     stack.push(left);
+                }
+                ListCellInner::Lazy(thunk) => {
+                    // Take the evaluated rest out of a thunk that only this
+                    // cell holds, so that a long stream is dropped in this
+                    // loop instead of by recursion (Emet ADR 0134).
+                    if let Some(rest) = thunk.take_unique_list() {
+                        stack.push(rest);
+                    }
                 }
             }
             loop {
@@ -691,6 +749,8 @@ impl Drop for ForceGuard {
 enum LazySpec {
     Expr(LazyExpr),
     Knot,
+    /// A top-level 0-arity binding evaluated once per run (Emet ADR 0134).
+    Caf(Rc<FnDef>),
 }
 
 #[derive(Debug)]
@@ -714,9 +774,13 @@ enum ThunkUpdate {
     Local(MemoCell<EvalWhereThunkSpec>),
 }
 
+enum ThunkBody {
+    Expr { expr: EvalExprRef, env: Env },
+    Caf(Rc<FnDef>),
+}
+
 struct ThunkCode {
-    expr: EvalExprRef,
-    env: Env,
+    body: ThunkBody,
     trace_name: Option<Rc<str>>,
     type_hint: Option<TypeHint>,
 }
@@ -809,8 +873,15 @@ impl ResolvedThunk {
                     ThunkUpdate::Lazy(Arc::clone(cell)),
                     |spec| match spec {
                         LazySpec::Expr(lazy) => Some(ThunkCode {
-                            expr: lazy.expr.clone(),
-                            env: lazy.env.clone(),
+                            body: ThunkBody::Expr {
+                                expr: lazy.expr.clone(),
+                                env: lazy.env.clone(),
+                            },
+                            trace_name: None,
+                            type_hint: None,
+                        }),
+                        LazySpec::Caf(fn_def) => Some(ThunkCode {
+                            body: ThunkBody::Caf(Rc::clone(fn_def)),
                             trace_name: None,
                             type_hint: None,
                         }),
@@ -821,13 +892,32 @@ impl ResolvedThunk {
             Self::Local { cell, defining } => {
                 start_cell(cell, ThunkUpdate::Local(Arc::clone(cell)), |spec| {
                     Some(ThunkCode {
-                        expr: spec.expr.clone(),
-                        env: defining.clone(),
+                        body: ThunkBody::Expr {
+                            expr: spec.expr.clone(),
+                            env: defining.clone(),
+                        },
                         trace_name: Some(Rc::clone(&spec.trace_name)),
                         type_hint: spec.type_hint.clone(),
                     })
                 })
             }
+        }
+    }
+
+    /// Takes the evaluated list out of a `lazy` thunk that no one else
+    /// holds. Used by `ListCell::drop` (Emet ADR 0134).
+    fn take_unique_list(self) -> Option<Rc<ListCell>> {
+        let Self::Lazy(cell) = self else {
+            return None;
+        };
+        let inner = Arc::try_unwrap(cell).ok()?;
+        let state = inner
+            .state
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        match state {
+            ThunkState::Done(RuntimeVal::List(rest)) => Some(rest),
+            _ => None,
         }
     }
 
@@ -3975,6 +4065,21 @@ enum Frame {
         op: BinOp,
         lhs: RuntimeVal,
     },
+    /// Runs an operator again after forcing the `lazy` list tail that it
+    /// reached (Emet ADR 0134).
+    RetryBinOp {
+        op: BinOp,
+        lhs: RuntimeVal,
+        rhs: RuntimeVal,
+    },
+    /// Runs a builtin again after forcing the `lazy` list tail that it
+    /// reached (Emet ADR 0134).
+    RetryBuiltin {
+        range: Option<ByteRange>,
+        name: String,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    },
     ShortCircuit {
         is_or: bool,
         rhs: EvalExprRef,
@@ -4077,6 +4182,7 @@ enum Frame {
         tail: bool,
     },
     ResumeCaseMatch {
+        scrutinee: RuntimeVal,
         branches: Rc<[EvalCaseBranch]>,
         branch_idx: usize,
         env: Env,
@@ -4091,6 +4197,7 @@ enum Frame {
         handler: HandlerFrame,
         saved_hint_len: usize,
         tail: bool,
+        val: RuntimeVal,
     },
     PerformArgs {
         effect: Option<Rc<str>>,
@@ -5049,6 +5156,9 @@ struct Machine<'a> {
     kont: Vec<Frame>,
     target_type_hints: Vec<TypeHint>,
     exit_code: Option<i64>,
+    /// Memo cells of the top-level 0-arity bindings of this run, keyed by
+    /// the address of their `FnDef` (Emet ADR 0134).
+    cafs: Rc<RefCell<BTreeMap<usize, ResolvedThunk>>>,
 }
 
 type EvalRes<T> = Result<T, Box<Diagnostic>>;
@@ -5080,6 +5190,7 @@ impl<'a> Machine<'a> {
             kont: Vec::new(),
             target_type_hints: Vec::new(),
             exit_code: None,
+            cafs: Rc::default(),
         }
     }
 
@@ -5098,6 +5209,7 @@ impl<'a> Machine<'a> {
             kont: Vec::new(),
             target_type_hints: Vec::new(),
             exit_code: None,
+            cafs: Rc::clone(&self.cafs),
         }
     }
 
@@ -5268,8 +5380,7 @@ impl<'a> Machine<'a> {
                     code:
                         ThunkCode {
                             trace_name,
-                            expr,
-                            env,
+                            body,
                             type_hint,
                         },
                     update,
@@ -5293,11 +5404,16 @@ impl<'a> Machine<'a> {
                         saved_hint_len,
                         tail,
                     });
-                    return Ok(Control::Eval {
-                        expr,
-                        env,
-                        tail: true,
-                    });
+                    return match body {
+                        ThunkBody::Expr { expr, env } => Ok(Control::Eval {
+                            expr,
+                            env,
+                            tail: true,
+                        }),
+                        ThunkBody::Caf(fn_def) => {
+                            self.invoke_fn_control(fn_def, None, Vec::new(), true)
+                        }
+                    };
                 }
             }
         }
@@ -5333,7 +5449,7 @@ impl<'a> Machine<'a> {
     fn resolve_global_by_name(&mut self, name: &str, tail: bool) -> EvalRes<Control> {
         if let Some(fn_def) = self.program.functions.get(name).cloned() {
             if fn_def.arity == 0 {
-                self.invoke_fn_control(fn_def, None, Vec::new(), tail)
+                self.invoke_top_level_zero_arity(fn_def, tail)
             } else {
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::PartialFn {
@@ -6094,9 +6210,36 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Evaluates a reference to a top-level 0-arity binding. A binding whose
+    /// declared type is a plain value type is a CAF: it is evaluated once per
+    /// run, and requesting it while it is evaluated is `E04102` (Emet ADR
+    /// 0134). Other 0-arity bindings (effectful, constrained, or polymorphic
+    /// ones, or ones without a signature) are evaluated at each reference.
+    fn invoke_top_level_zero_arity(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
+        if !fn_def
+            .return_type
+            .as_ref()
+            .is_some_and(TypeExpr::is_caf_value_type)
+        {
+            return self.invoke_fn_control(fn_def, None, Vec::new(), tail);
+        }
+        let key = Rc::as_ptr(&fn_def) as usize;
+        let thunk = self
+            .cafs
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                ResolvedThunk::Lazy(MemoCellInner::new_cell(ThunkState::Pending(LazySpec::Caf(
+                    Rc::clone(&fn_def),
+                ))))
+            })
+            .clone();
+        self.force_or_continue(RuntimeVal::Thunk(thunk), tail)
+    }
+
     fn invoke_or_partial_fn(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
         if fn_def.arity == 0 {
-            self.invoke_fn_control(fn_def, None, Vec::new(), tail)
+            self.invoke_top_level_zero_arity(fn_def, tail)
         } else {
             Ok(Control::ApplyVal {
                 val: RuntimeVal::PartialFn {
@@ -6463,6 +6606,7 @@ impl<'a> Machine<'a> {
                     handler,
                     saved_hint_len,
                     tail: handle_tail,
+                    val,
                 });
                 self.force_or_continue(RuntimeVal::Thunk(cell), false)
             }
@@ -6886,6 +7030,7 @@ impl<'a> Machine<'a> {
             }),
             MatchIntoStep::NeedForce(cell) => {
                 self.kont.push(Frame::ResumeCaseMatch {
+                    scrutinee,
                     branches,
                     branch_idx,
                     env,
@@ -7010,7 +7155,7 @@ impl<'a> Machine<'a> {
                 Ok(StepResult::Next(Control::ApplyVal { val: negated, tail }))
             }
             Frame::BinOpLhs { op, rhs, env } => {
-                if matches!(val, RuntimeVal::Thunk(_)) {
+                if matches!(val, RuntimeVal::Thunk(_)) && !keeps_lazy_operand(op, &val) {
                     self.kont.push(Frame::BinOpLhs { op, rhs, env });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
@@ -7022,19 +7167,37 @@ impl<'a> Machine<'a> {
                 }))
             }
             Frame::BinOpRhs { op, lhs } => {
+                if let RuntimeVal::Thunk(thunk) = &val
+                    && keeps_lazy_operand(op, &val)
+                {
+                    // `x : lazy xs` keeps the explicit thunk as the tail
+                    // (Emet ADR 0134).
+                    let rest = match resolve_lazy_list(thunk) {
+                        Ok(cell) => cell,
+                        Err(thunk) => Rc::new(ListCell::lazy(thunk)),
+                    };
+                    return Ok(StepResult::Next(Control::ApplyVal {
+                        val: RuntimeVal::List(Rc::new(ListCell::cons(lhs, rest))),
+                        tail,
+                    }));
+                }
                 if matches!(val, RuntimeVal::Thunk(_)) {
                     self.kont.push(Frame::BinOpRhs { op, lhs });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                let res = eval_binop(
-                    op,
-                    lhs,
-                    val,
-                    &self.program.ctor_order,
-                    self.effective_config.max_return_spread,
-                )?;
-                Ok(StepResult::Next(Control::ApplyVal { val: res, tail }))
+                Ok(StepResult::Next(self.apply_binop(op, lhs, val, tail)?))
             }
+            Frame::RetryBinOp { op, lhs, rhs } => {
+                Ok(StepResult::Next(self.apply_binop(op, lhs, rhs, tail)?))
+            }
+            Frame::RetryBuiltin {
+                range,
+                name,
+                args,
+                tail: b_tail,
+            } => Ok(StepResult::Next(
+                self.eval_builtin_fn_control_at(&name, args, b_tail, range)?,
+            )),
             Frame::ShortCircuit {
                 is_or,
                 rhs,
@@ -7522,7 +7685,8 @@ impl<'a> Machine<'a> {
                 fn_env,
                 tail: eq_tail,
             } => {
-                args[arg_idx] = val;
+                args[arg_idx] =
+                    value_after_force(std::mem::replace(&mut args[arg_idx], RuntimeVal::Unit));
                 Ok(StepResult::Next(Control::MatchEqs {
                     fn_def,
                     eq_idx,
@@ -7532,12 +7696,13 @@ impl<'a> Machine<'a> {
                 }))
             }
             Frame::ResumeCaseMatch {
+                scrutinee,
                 branches,
                 branch_idx,
                 env,
                 tail: case_tail,
             } => Ok(StepResult::Next(Control::MatchCase {
-                scrutinee: val,
+                scrutinee: value_after_force(scrutinee),
                 branches,
                 branch_idx,
                 env,
@@ -7587,11 +7752,12 @@ impl<'a> Machine<'a> {
                 handler,
                 saved_hint_len,
                 tail: handle_tail,
+                val: matched,
             } => Ok(StepResult::Next(self.finish_handle_return(
                 handler,
                 saved_hint_len,
                 handle_tail,
-                val,
+                value_after_force(matched),
             )?)),
             Frame::PerformArgs {
                 effect,
@@ -7672,7 +7838,8 @@ impl<'a> Machine<'a> {
                 arg_idx,
                 acc_bindings,
             } => {
-                args[arg_idx] = val;
+                args[arg_idx] =
+                    value_after_force(std::mem::replace(&mut args[arg_idx], RuntimeVal::Unit));
                 Ok(StepResult::Next(self.step_match_op_clauses(
                     handler,
                     saved_hint_len,
@@ -8317,6 +8484,41 @@ impl<'a> Machine<'a> {
         res
     }
 
+    /// Applies a strict operator. When the operator reaches a `lazy` list
+    /// tail that has not been evaluated, the tail is forced and the operator
+    /// runs again (Emet ADR 0134).
+    fn apply_binop(
+        &mut self,
+        op: BinOp,
+        lhs: RuntimeVal,
+        rhs: RuntimeVal,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        if !lazy_list_cells_created() {
+            let val = eval_binop(
+                op,
+                lhs,
+                rhs,
+                &self.program.ctor_order,
+                self.effective_config.max_return_spread,
+            )?;
+            return Ok(Control::ApplyVal { val, tail });
+        }
+        let _ = take_pending_lazy_list();
+        let res = eval_binop(
+            op,
+            lhs.clone(),
+            rhs.clone(),
+            &self.program.ctor_order,
+            self.effective_config.max_return_spread,
+        );
+        if let Some(thunk) = take_pending_lazy_list() {
+            self.kont.push(Frame::RetryBinOp { op, lhs, rhs });
+            return self.force_or_continue(RuntimeVal::Thunk(thunk), false);
+        }
+        Ok(Control::ApplyVal { val: res?, tail })
+    }
+
     fn deep_force_runtime(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
         self.deep_force_and_check_spread(val, None)
     }
@@ -8389,6 +8591,16 @@ impl<'a> Machine<'a> {
                 }
                 Work::List(cell) => match &cell.0 {
                     ListCellInner::Nil => {}
+                    ListCellInner::Lazy(thunk) => {
+                        // Deep forcing demands the whole list, including a
+                        // `lazy` tail (Emet ADR 0134). Each tail costs a step,
+                        // so a cyclic stream stops at the step limit.
+                        self.tick()?;
+                        match self.force_single_thunk(RuntimeVal::Thunk(thunk.clone()))? {
+                            RuntimeVal::List(rest) => work.push(Work::List(rest)),
+                            other => work.push(Work::Val(other)),
+                        }
+                    }
                     ListCellInner::Cons(h, t) => {
                         charge(&mut budget, 1)?;
                         work.push(Work::List(Rc::clone(t)));
@@ -8570,12 +8782,43 @@ impl<'a> Machine<'a> {
         }
 
         let b_start_us = self.profiler.as_mut().map(|p| p.charge_current());
-        let res = self.eval_builtin_fn_control_inner(name, args, tail);
+        let res = if lazy_list_cells_created() {
+            self.eval_builtin_retrying_lazy_lists(range, name, args, tail)
+        } else {
+            self.eval_builtin_fn_control_inner(name, args, tail)
+        };
         if let (Some(start_us), Some(p)) = (b_start_us, self.profiler.as_mut()) {
             let end_us = p.charge_current();
             p.record_builtin(name, end_us.saturating_sub(start_us));
         }
         res
+    }
+
+    /// Runs a builtin, and runs it again after forcing a `lazy` list tail
+    /// that it reached before the tail was evaluated (Emet ADR 0134). The
+    /// frames that the first run pushed are dropped; the list builtins do
+    /// not perform effects before they return.
+    fn eval_builtin_retrying_lazy_lists(
+        &mut self,
+        range: Option<ByteRange>,
+        name: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        let _ = take_pending_lazy_list();
+        let kont_len = self.kont.len();
+        let res = self.eval_builtin_fn_control_inner(name, args.clone(), tail);
+        let Some(thunk) = take_pending_lazy_list() else {
+            return res;
+        };
+        self.kont.truncate(kont_len);
+        self.kont.push(Frame::RetryBuiltin {
+            range,
+            name: name.to_owned(),
+            args,
+            tail,
+        });
+        self.force_or_continue(RuntimeVal::Thunk(thunk), false)
     }
 
     fn eval_builtin_fn_control_inner(
@@ -17330,14 +17573,68 @@ fn pop_list_vec(args: &mut Vec<RuntimeVal>) -> Vec<RuntimeVal> {
     }
 }
 
+/// Splits a list into its head and rest for a list operation outside the
+/// machine. A pending `lazy` tail is noted for the machine, which forces it
+/// and runs the operation again (Emet ADR 0134).
 fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
+    match list_uncons_step(cell) {
+        Ok(step) => step,
+        Err(thunk) => {
+            note_pending_lazy_list(thunk);
+            None
+        }
+    }
+}
+
+/// Whether an operator keeps an explicit `lazy` thunk as its operand: the
+/// head and tail of `:` are constructor fields (Emet ADR 0134).
+fn keeps_lazy_operand(op: BinOp, val: &RuntimeVal) -> bool {
+    matches!(op, BinOp::Cons) && matches!(val, RuntimeVal::Thunk(ResolvedThunk::Lazy(_)))
+}
+
+/// The value to match again after a pattern forced a thunk. The forced
+/// thunk is either this value or one below it (a `lazy` field, Emet ADR
+/// 0134); in both cases the outer value is kept, with a forced thunk
+/// replaced by its value.
+fn value_after_force(val: RuntimeVal) -> RuntimeVal {
+    if let RuntimeVal::Thunk(thunk) = &val
+        && let Some(done) = thunk.map_done(Clone::clone)
+    {
+        return done;
+    }
+    val
+}
+
+/// The value bound to the rest of a cons pattern. A `lazy` rest that has
+/// not been evaluated stays a thunk, so that binding it does not demand it
+/// (Emet ADR 0134).
+fn list_rest_value(rest: Rc<ListCell>) -> RuntimeVal {
+    match &rest.0 {
+        ListCellInner::Lazy(thunk) => match resolve_lazy_list(thunk) {
+            Ok(cell) => RuntimeVal::List(cell),
+            Err(thunk) => RuntimeVal::Thunk(thunk),
+        },
+        _ => RuntimeVal::List(rest),
+    }
+}
+
+/// Splits a list into its head and rest, or returns the pending `lazy`
+/// thunk that must be forced first (Emet ADR 0134).
+fn list_uncons_step(
+    cell: &Rc<ListCell>,
+) -> Result<Option<(RuntimeVal, Rc<ListCell>)>, ResolvedThunk> {
     let mut stack: Vec<Rc<ListCell>> = Vec::new();
     let mut cur = Rc::clone(cell);
     loop {
         match &cur.0 {
             ListCellInner::Nil => {
-                let next = stack.pop()?;
+                let Some(next) = stack.pop() else {
+                    return Ok(None);
+                };
                 cur = next;
+            }
+            ListCellInner::Lazy(thunk) => {
+                cur = resolve_lazy_list(thunk)?;
             }
             ListCellInner::Cons(h, t) => {
                 let tail = if stack.is_empty() {
@@ -17355,7 +17652,7 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
                     }
                     acc
                 };
-                return Some((h.clone(), tail));
+                return Ok(Some((h.clone(), tail)));
             }
             ListCellInner::Append(left, right) => {
                 stack.push(Rc::clone(right));
@@ -17371,6 +17668,13 @@ fn list_cell_to_vec(cell: &Rc<ListCell>) -> Vec<RuntimeVal> {
     while let Some(cur) = stack.pop() {
         match &cur.0 {
             ListCellInner::Nil => {}
+            ListCellInner::Lazy(thunk) => match resolve_lazy_list(thunk) {
+                Ok(rest) => stack.push(rest),
+                Err(thunk) => {
+                    note_pending_lazy_list(thunk);
+                    return out;
+                }
+            },
             ListCellInner::Cons(h, t) => {
                 out.push(h.clone());
                 stack.push(Rc::clone(t));
@@ -17463,6 +17767,9 @@ fn check_runtime_spread(val: &RuntimeVal, max_spread: Option<u64>) -> EvalRes<()
             },
             Item::List(cell) => match &cell.0 {
                 ListCellInner::Nil => {}
+                // This check sees unapplied functions only; a `lazy` tail
+                // (Emet ADR 0134) is counted when the value is deep forced.
+                ListCellInner::Lazy(_) => {}
                 ListCellInner::Cons(h, t) => {
                     if rem == 0 {
                         return Err(Machine::err(
@@ -18026,7 +18333,13 @@ fn try_match_pattern_into(
         EvalPattern::Lazy(inner) => try_match_pattern_into(inner, val, out),
         _ => {
             if let RuntimeVal::Thunk(cell) = val {
-                return MatchIntoStep::NeedForce(cell.clone());
+                // A thunk below the matched value (a `lazy` field, Emet ADR
+                // 0134) is forced in place and matched again; the resume
+                // frames keep the outer value, so read the written value.
+                return match cell.map_done(Clone::clone) {
+                    Some(done) => try_match_pattern_into(pat, &done, out),
+                    None => MatchIntoStep::NeedForce(cell.clone()),
+                };
             }
             match (pat, val) {
                 (EvalPattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
@@ -18059,8 +18372,10 @@ fn try_match_pattern_into(
                 (EvalPattern::List(ps), RuntimeVal::List(cell)) => {
                     let mut cur = Rc::clone(cell);
                     for p in ps.iter() {
-                        let Some((h, t)) = list_uncons(&cur) else {
-                            return MatchIntoStep::Mismatch;
+                        let (h, t) = match list_uncons_step(&cur) {
+                            Ok(Some(split)) => split,
+                            Ok(None) => return MatchIntoStep::Mismatch,
+                            Err(thunk) => return MatchIntoStep::NeedForce(thunk),
                         };
                         match try_match_pattern_into(p, &h, out) {
                             MatchIntoStep::Matched => {}
@@ -18068,22 +18383,25 @@ fn try_match_pattern_into(
                         }
                         cur = t;
                     }
-                    if list_uncons(&cur).is_none() {
-                        MatchIntoStep::Matched
-                    } else {
-                        MatchIntoStep::Mismatch
+                    match list_uncons_step(&cur) {
+                        Ok(None) => MatchIntoStep::Matched,
+                        Ok(Some(_)) => MatchIntoStep::Mismatch,
+                        Err(thunk) => MatchIntoStep::NeedForce(thunk),
                     }
                 }
-                (EvalPattern::Cons(hp, tp), RuntimeVal::List(cell)) => match list_uncons(cell) {
-                    Some((h, t)) => {
-                        match try_match_pattern_into(hp, &h, out) {
-                            MatchIntoStep::Matched => {}
-                            other => return other,
+                (EvalPattern::Cons(hp, tp), RuntimeVal::List(cell)) => {
+                    match list_uncons_step(cell) {
+                        Ok(Some((h, t))) => {
+                            match try_match_pattern_into(hp, &h, out) {
+                                MatchIntoStep::Matched => {}
+                                other => return other,
+                            }
+                            try_match_pattern_into(tp, &list_rest_value(t), out)
                         }
-                        try_match_pattern_into(tp, &RuntimeVal::List(t), out)
+                        Ok(None) => MatchIntoStep::Mismatch,
+                        Err(thunk) => MatchIntoStep::NeedForce(thunk),
                     }
-                    None => MatchIntoStep::Mismatch,
-                },
+                }
                 (EvalPattern::Con { name, args }, RuntimeVal::Bytes(bytes))
                     if name.as_ref() == "Bytes" && args.len() == 1 =>
                 {

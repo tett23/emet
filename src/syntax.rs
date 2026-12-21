@@ -449,6 +449,36 @@ pub enum TypeExpr {
     },
 }
 
+impl TypeExpr {
+    /// Whether a top-level 0-arity binding of this declared type is a CAF,
+    /// evaluated once per run (Emet ADR 0134). The type must be a plain
+    /// value type: no effect row, no constraint, no type variable, and no
+    /// function, so that evaluating it once cannot change what it does.
+    #[must_use]
+    pub fn is_caf_value_type(&self) -> bool {
+        match self {
+            Self::Unit | Self::Con(_) | Self::QualifiedCon(_) => true,
+            Self::App(f, a) => f.node.is_caf_value_type() && a.node.is_caf_value_type(),
+            Self::Tuple(items) => items.iter().all(|t| t.node.is_caf_value_type()),
+            Self::Lazy(inner) => inner.node.is_caf_value_type(),
+            Self::Refined { base, .. } => base.node.is_caf_value_type(),
+            Self::Record { fields, tail } => {
+                tail.is_none() && fields.iter().all(|(_, t)| t.node.is_caf_value_type())
+            }
+            Self::Var(_)
+            | Self::Fun { .. }
+            | Self::DepFun { .. }
+            | Self::EffectAnnotated { .. }
+            | Self::Constrained { .. }
+            | Self::IntLit(_)
+            | Self::Arith { .. }
+            | Self::Lit(_)
+            | Self::Forall { .. }
+            | Self::RowArg(_) => false,
+        }
+    }
+}
+
 /// Literal argument of an effect row element other than an integer (ADR 0064).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeLit {
