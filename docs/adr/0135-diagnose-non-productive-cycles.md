@@ -1,6 +1,6 @@
 # ADR 0135: 生産的でない循環を静的に診断し、実行時の `E04102` を全バックエンドでそろえる
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
 
 ## 文脈
 
