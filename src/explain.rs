@@ -499,6 +499,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "Pass the linear variable directly to a `%1 ->` parameter instead of capturing it inside a non-linear closure.",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02126"),
+        title: "Non-productive binding cycle",
+        cause: "A 0-arity binding certainly demands itself, directly or through other 0-arity bindings, before producing a value",
+        explanation: "The binding can never produce a value; evaluating it always fails with E04102 or an earlier error. Delay the reference with `lazy` (for example `1 : lazy xs`) or put it inside a lambda (Emet ADR 0135).",
+        example: "xs = 1 : xs",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E03001"),
         title: "Cyclic module dependency",
         cause: "Module import graph contains a self-import or multi-module cycle",

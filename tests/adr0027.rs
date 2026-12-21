@@ -531,13 +531,21 @@ headPair _x = case a of {
         0
     );
 
-    let art =
+    // Emet ADR 0135: the strict constructor cycle is `E02126` in type
+    // checking, before mimoid and the VM; the run-time `E04102` of cycles the
+    // check does not prove is tested in `tests/adr0135.rs`.
+    let has_e02126 = |bag: &emet::diagnostic::DiagnosticBag| {
+        bag.resolve()
+            .iter()
+            .any(|d| d.code() == DiagnosticCode::from_static("E02126"))
+    };
+    let art_err =
         compile_module_to_artifacts("Mutual.emet", mutual_src, &parsed, &BuildConfig::default())
-            .expect("compile mutually recursive where with mimoid");
-    assert!(art.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+            .map(|_| ())
+            .expect_err("the strict constructor cycle is E02126");
+    assert!(has_e02126(&art_err), "{:?}", art_err.resolve());
 
-    // 2. VM path runs LetRec (Emet ADR 0134); the strict constructor cycle
-    //    is requested while it is evaluated, which is E04102.
+    // 2. VM path lowers LetRec (Emet ADR 0134).
     lower_mcore_to_mssa(&lowered.program).expect("VM lowers LetRec");
     let vm_err = compile_and_run_compiled(
         "Mutual.emet",
@@ -547,13 +555,8 @@ headPair _x = case a of {
         &EvalConfig::default(),
         &BuildConfig::default(),
     )
-    .expect_err("the strict constructor cycle is E04102");
-    assert!(
-        vm_err
-            .resolve()
-            .iter()
-            .any(|d| d.code() == DiagnosticCode::from_static("E04102"))
-    );
+    .expect_err("the strict constructor cycle is E02126");
+    assert!(has_e02126(&vm_err), "{:?}", vm_err.resolve());
 
     // 3. Single where binding & non-forward bindings preserve LetThunk (no LetRec flag).
     let single_src = "\
@@ -575,8 +578,8 @@ f x = x + y
         0
     );
 
-    // 4. Cyclic computed expressions in mutually recursive where compile, and
-    //    the cycle is E04102 at run time (Emet ADR 0134).
+    // 4. Cyclic computed expressions in mutually recursive where are E02126
+    //    in type checking (Emet ADR 0135).
     let cyclic_calc_src = "\
 pub bad :: Int -> Int
 bad _x = a
@@ -592,8 +595,9 @@ bad _x = a
         &cyclic_mod,
         &BuildConfig::default(),
     )
-    .map(|_| ());
-    assert!(cyclic_err.is_ok(), "cyclic computation compiles");
+    .map(|_| ())
+    .expect_err("cyclic computation is E02126");
+    assert!(has_e02126(&cyclic_err), "{:?}", cyclic_err.resolve());
     let cyclic_run = compile_and_run_compiled(
         "CyclicCalc.emet",
         cyclic_calc_src,
@@ -602,13 +606,8 @@ bad _x = a
         &EvalConfig::default(),
         &BuildConfig::default(),
     )
-    .expect_err("cyclic computation is E04102");
-    assert!(
-        cyclic_run
-            .resolve()
-            .iter()
-            .any(|d| d.code() == DiagnosticCode::from_static("E04102"))
-    );
+    .expect_err("cyclic computation is E02126");
+    assert!(has_e02126(&cyclic_run), "{:?}", cyclic_run.resolve());
 
     // 5. Multi-module .mcor linking via link_mcore_binaries_with_mimoid, CLI `--link-mcor`,
     //    and EmbedEngine::link_and_compile_mcore_binaries, plus E09008 on definition conflict.

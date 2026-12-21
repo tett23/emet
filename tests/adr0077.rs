@@ -503,7 +503,11 @@ fn top_level_types() -> String {
             continue;
         };
         let artifacts = check_module_with_artifacts(&rel, &src, &module, &mut bag);
-        if bag.has_errors(false) {
+        // `E02126` (Emet ADR 0135) rejects a non-productive cycle and leaves
+        // the types as they were.
+        if bag.resolve().iter().any(|d| {
+            d.severity() == emet::diagnostic::Severity::Error && d.code().as_str() != "E02126"
+        }) {
             continue;
         }
         for (name, scheme) in &artifacts.top_level_schemes {

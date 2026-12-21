@@ -341,6 +341,13 @@ impl Diagnostic {
         self
     }
 
+    /// Replaces the primary span.
+    #[must_use]
+    pub(crate) fn with_span(mut self, span: Span) -> Self {
+        self.span = span;
+        self
+    }
+
     /// Attaches a secondary related span.
     #[must_use]
     pub fn with_related(mut self, related: RelatedSpan) -> Self {

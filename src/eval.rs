@@ -794,8 +794,37 @@ struct ThunkEval {
 /// Result of requesting a memo cell (Emet ADR 0081, steps 1 to 3).
 enum ThunkStart {
     Done(RuntimeVal),
-    Cycle,
+    /// The cell is being evaluated; the binding it belongs to, when known.
+    Cycle(Option<CycleSite>),
     Eval(ThunkEval),
+}
+
+/// The binding of a cell found in a cycle: its name and the source range of
+/// its right-hand side (Emet ADR 0135).
+struct CycleSite {
+    name: String,
+    range: ByteRange,
+}
+
+impl CycleSite {
+    fn of_where(spec: &EvalWhereThunkSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            range: spec.raw_expr.span,
+        }
+    }
+
+    fn of_caf(fn_def: &FnDef) -> Option<Self> {
+        let range = match &fn_def.raw_equations.first()?.body {
+            EqBody::Simple(expr) => expr.span,
+            EqBody::Guarded(branches) => branches.first()?.span,
+            EqBody::With { scrutinee, .. } => scrutinee.span,
+        };
+        Some(Self {
+            name: fn_def.name.clone(),
+            range,
+        })
+    }
 }
 
 impl ResolvedThunk {
@@ -816,15 +845,16 @@ impl ResolvedThunk {
             cell: &MemoCell<P>,
             update: ThunkUpdate,
             eval: impl FnOnce(&P) -> Option<ThunkCode>,
+            site: impl Fn(&P) -> Option<CycleSite>,
         ) -> ThunkStart {
             let me = thread::current().id();
             let mut state = cell.lock();
             loop {
                 match &*state {
                     ThunkState::Done(val) => return ThunkStart::Done(val.clone()),
-                    ThunkState::Busy { owner, guard, .. } if guard_alive(guard) => {
+                    ThunkState::Busy { owner, guard, spec } if guard_alive(guard) => {
                         if *owner == me {
-                            return ThunkStart::Cycle;
+                            return ThunkStart::Cycle(site(spec));
                         }
                         // Step 4: another thread owns the evaluation, so wait
                         // until it writes the value or drops its guard, then
@@ -839,7 +869,7 @@ impl ResolvedThunk {
                     }
                     ThunkState::Pending(spec) | ThunkState::Busy { spec, .. } => {
                         let Some(code) = eval(spec) else {
-                            return ThunkStart::Cycle;
+                            return ThunkStart::Cycle(None);
                         };
                         let guard = Arc::new(ForceGuard {
                             cell: update.clone(),
@@ -867,30 +897,34 @@ impl ResolvedThunk {
         }
 
         match self {
-            Self::Lazy(cell) => {
-                start_cell(
-                    cell,
-                    ThunkUpdate::Lazy(Arc::clone(cell)),
-                    |spec| match spec {
-                        LazySpec::Expr(lazy) => Some(ThunkCode {
-                            body: ThunkBody::Expr {
-                                expr: lazy.expr.clone(),
-                                env: lazy.env.clone(),
-                            },
-                            trace_name: None,
-                            type_hint: None,
-                        }),
-                        LazySpec::Caf(fn_def) => Some(ThunkCode {
-                            body: ThunkBody::Caf(Rc::clone(fn_def)),
-                            trace_name: None,
-                            type_hint: None,
-                        }),
-                        LazySpec::Knot => None,
-                    },
-                )
-            }
-            Self::Local { cell, defining } => {
-                start_cell(cell, ThunkUpdate::Local(Arc::clone(cell)), |spec| {
+            Self::Lazy(cell) => start_cell(
+                cell,
+                ThunkUpdate::Lazy(Arc::clone(cell)),
+                |spec| match spec {
+                    LazySpec::Expr(lazy) => Some(ThunkCode {
+                        body: ThunkBody::Expr {
+                            expr: lazy.expr.clone(),
+                            env: lazy.env.clone(),
+                        },
+                        trace_name: None,
+                        type_hint: None,
+                    }),
+                    LazySpec::Caf(fn_def) => Some(ThunkCode {
+                        body: ThunkBody::Caf(Rc::clone(fn_def)),
+                        trace_name: None,
+                        type_hint: None,
+                    }),
+                    LazySpec::Knot => None,
+                },
+                |spec| match spec {
+                    LazySpec::Caf(fn_def) => CycleSite::of_caf(fn_def),
+                    LazySpec::Expr(_) | LazySpec::Knot => None,
+                },
+            ),
+            Self::Local { cell, defining } => start_cell(
+                cell,
+                ThunkUpdate::Local(Arc::clone(cell)),
+                |spec| {
                     Some(ThunkCode {
                         body: ThunkBody::Expr {
                             expr: spec.expr.clone(),
@@ -899,8 +933,9 @@ impl ResolvedThunk {
                         trace_name: Some(Rc::clone(&spec.trace_name)),
                         type_hint: spec.type_hint.clone(),
                     })
-                })
-            }
+                },
+                |spec| Some(CycleSite::of_where(spec)),
+            ),
         }
     }
 
@@ -3655,7 +3690,21 @@ fn compile_and_eval_inner(
         host,
         Some(&class_sites),
     )
-    .map_err(|diag| DiagnosticBag::new().with(diag))
+    .map_err(|diag| DiagnosticBag::new().with(locate_eval_span(diag, file, source)))
+}
+
+/// The file name of a run-time diagnostic whose source is not known.
+const EVAL_FILE: &str = "<eval>";
+
+/// Gives a run-time diagnostic that carries a source range of the entry
+/// module the file name and the line and column (Emet ADR 0135).
+fn locate_eval_span(diag: Diagnostic, file: &str, source: &str) -> Diagnostic {
+    let span = diag.span();
+    if span.file != EVAL_FILE || span.range.end == 0 || span.range.end > source.len() {
+        return diag;
+    }
+    let located = Span::from_source(file, source, span.range.start, span.range.end);
+    diag.with_span(located)
 }
 
 /// Evaluates `fn_name` with the given forced `args` against a parsed [`Module`].
@@ -5370,11 +5419,24 @@ impl<'a> Machine<'a> {
                     }
                     return self.force_or_continue(v, tail);
                 }
-                ThunkStart::Cycle => {
+                ThunkStart::Cycle(None) => {
                     return Err(Self::err(
                         "E04102",
                         "cyclic evaluation detected in `where` or `lazy` thunk",
                     ));
+                }
+                // The binding and its right-hand side (Emet ADR 0135). The
+                // range is mapped to a line and column by the caller that
+                // knows the source; see `locate_eval_span`.
+                ThunkStart::Cycle(Some(site)) => {
+                    return Err(Box::new(Diagnostic::error(
+                        DiagnosticCode::from_static("E04102"),
+                        Span::new(EVAL_FILE, 1, 1, site.range),
+                        format!(
+                            "cyclic evaluation detected: `{}` is demanded while it is being evaluated",
+                            site.name
+                        ),
+                    )));
                 }
                 ThunkStart::Eval(ThunkEval {
                     code:

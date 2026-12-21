@@ -290,7 +290,7 @@ fn adr0081_i6_owner_recorded() {
         panic!("expected the evaluation to start");
     };
     assert_eq!(busy_owner(cell), Some((me, true)));
-    assert!(matches!(thunk.start(), ThunkStart::Cycle));
+    assert!(matches!(thunk.start(), ThunkStart::Cycle(Some(_))));
 
     drop(first);
     assert_eq!(busy_owner(cell), Some((me, false)));

@@ -123,19 +123,21 @@ main = enc (tk 10 fibs)
         },
         Row {
             name: "where_strict_cons_self",
-            decls: "pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    xs = 1 : xs\n  }\n",
+            // `xs = 1 : xs` is `E02126` before the run (Emet ADR 0135); the
+            // reference through `mk` is left to the run.
+            decls: "pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    xs = 1 : mk 0\n    mk n = xs\n  }\n",
             expected: Outcome::Code("E04102"),
             a2: false,
         },
         Row {
             name: "where_lazy_binding_strict_cons_self",
-            decls: "pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    lazy xs = 1 : xs\n  }\n",
+            decls: "pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    lazy xs = 1 : mk 0\n    mk n = xs\n  }\n",
             expected: Outcome::Code("E04102"),
             a2: false,
         },
         Row {
             name: "where_int_self",
-            decls: "pub main :: Int\nmain = x\n  where {\n    x = x + 1\n  }\n",
+            decls: "pub main :: Int\nmain = x\n  where {\n    x = g 1\n    g n = x + n\n  }\n",
             expected: Outcome::Code("E04102"),
             a2: false,
         },
@@ -257,14 +259,19 @@ fn adr0134_i1_no_lazy_behaviour_unchanged() {
     assert_tree(&src, "main", int(9));
     assert_eq!(vm_eval(&src, "main").expect("vm"), int(9));
 
-    let cyclic = source("pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    xs = 1 : xs\n  }\n");
+    // The direct cycles `xs = 1 : xs` and `x = x + 1` are `E02126` before the
+    // run (Emet ADR 0135); these reach themselves through a function body.
+    let cyclic = source(
+        "pub main :: Int\nmain = enc (tk 3 xs)\n  where {\n    xs = 1 : mk 0\n    mk n = xs\n  }\n",
+    );
     assert_tree_code(&cyclic, "main", "E04102");
     assert_eq!(
         first_code(&vm_eval(&cyclic, "main").expect_err("vm must fail")),
         "E04102"
     );
 
-    let int_cycle = source("pub main :: Int\nmain = x\n  where {\n    x = x + 1\n  }\n");
+    let int_cycle =
+        source("pub main :: Int\nmain = x\n  where {\n    x = g 1\n    g n = x + n\n  }\n");
     assert_tree_code(&int_cycle, "main", "E04102");
     assert_eq!(
         first_code(&vm_eval(&int_cycle, "main").expect_err("vm must fail")),
@@ -457,9 +464,11 @@ fn adr0134_i5_non_productive_cycles_are_e04102() {
         }
     }
     for top in [
-        "xs :: List Int\nxs = 1 : xs\n\npub main :: Int\nmain = enc (tk 3 xs)\n",
+        // Through a function body, which the check of Emet ADR 0135 leaves
+        // to the run.
+        "mk :: Int -> List Int\nmk n = xs\n\nxs :: List Int\nxs = 1 : mk 0\n\npub main :: Int\nmain = enc (tk 3 xs)\n",
         "xs :: List Int\nxs = lazy xs\n\npub main :: Int\nmain = enc (tk 3 xs)\n",
-        "x :: Int\nx = x + 1\n\npub main :: Int\nmain = x\n",
+        "g :: Int -> Int\ng n = x + n\n\nx :: Int\nx = g 1\n\npub main :: Int\nmain = x\n",
     ] {
         let src = source(top);
         assert_tree_code(&src, "main", "E04102");
