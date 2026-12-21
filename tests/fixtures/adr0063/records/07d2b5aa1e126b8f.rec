@@ -1,4 +1,4 @@
 module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "parent", "child"]), items: Named(["for_super"]), empty: false }, span: ByteRange { start: 0, end: 42 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "parent", "sub", "inner"]), items: Named(["scoped_fn"]), empty: false }, span: ByteRange { start: 43, end: 90 } }] })
 format: ok
-import package::parent::child::{ for_super }
-import package::parent::sub::inner::{ scoped_fn }
+import package::parent::child::{for_super}
+import package::parent::sub::inner::{scoped_fn}

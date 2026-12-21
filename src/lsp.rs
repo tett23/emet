@@ -14,8 +14,8 @@ use crate::embed::HostModuleSpec;
 use crate::fmt::format_source;
 use crate::json::{JsonValue, parse_json, render_json};
 use crate::lint::{
-    WorkspaceLintAnalysis, emit_scope_lints,
-    lint_project_with_provider_overlay_host_options_profiled,
+    WorkspaceLintAnalysis, doctest_inputs, doctest_uses, emit_scope_lints,
+    lint_project_with_provider_overlay_host_options_profiled, parse_doctest_decls,
 };
 use crate::manifest::find_manifest_root_with_provider;
 use crate::module::{
@@ -36,7 +36,7 @@ use crate::stdlib::{
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, CORE_KEYWORDS, CtorKind, DISALLOWED_KEYWORDS, Decl,
     EqBody, Expr, FunEq, GuardCond, ImportTarget, LosslessTokKind, LosslessToken, Module, Pattern,
-    TypeExpr, WhereItem,
+    Spanned, TypeExpr, WhereItem,
 };
 use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_host_and_allowed_profiled,
@@ -449,6 +449,9 @@ struct DocumentState {
     last_checked_text: Option<String>,
     last_checked_artifacts: Option<TypeCheckArtifacts>,
     last_checked_scope: Option<ScopeIndex>,
+    /// The doctest inputs and their parsed declarations, reused while the inputs
+    /// stay the same (Emet ADR 0139).
+    doctest_decls: Option<(Vec<String>, Vec<Spanned<Decl>>)>,
     cached_semantic_tokens: OnceCell<Vec<u32>>,
 }
 
@@ -632,6 +635,7 @@ impl LspServer {
                     last_checked_text: None,
                     last_checked_artifacts: None,
                     last_checked_scope: None,
+                    doctest_decls: None,
                     cached_semantic_tokens: OnceCell::new(),
                 },
             );
@@ -1043,6 +1047,7 @@ impl LspServer {
         let last_checked_text = prev_doc.and_then(|d| d.last_checked_text.clone());
         let last_checked_artifacts = prev_doc.and_then(|d| d.last_checked_artifacts.clone());
         let last_checked_scope = prev_doc.and_then(|d| d.last_checked_scope.clone());
+        let doctest_decls = prev_doc.and_then(|d| d.doctest_decls.clone());
 
         let empty_scope = ScopeIndex::empty(ModuleId::root(PackageOrigin::Current));
 
@@ -1063,6 +1068,7 @@ impl LspServer {
                 last_checked_text,
                 last_checked_artifacts,
                 last_checked_scope,
+                doctest_decls,
                 cached_semantic_tokens: OnceCell::new(),
             },
         );
@@ -1127,7 +1133,32 @@ impl LspServer {
                         &host_names,
                     )
                 });
-                emit_scope_lints(uri, &doc.text, &doc.prefix.module, &scope, None, &mut bag);
+                let inputs = doctest_inputs(uri, &doc.text);
+                let decls = match doc.doctest_decls.take() {
+                    Some((cached, decls)) if cached == inputs => decls,
+                    _ => parse_doctest_decls(&inputs),
+                };
+                let doctest = doctest_uses(&doc.prefix.module, &decls, |m| {
+                    resolve_module_scope_with_deps_rel_and_host(
+                        &mod_id,
+                        Some(&doc.text),
+                        m,
+                        &host_ext,
+                        &empty_deps,
+                        &empty_rel,
+                        &host_names,
+                    )
+                });
+                doc.doctest_decls = Some((inputs, decls));
+                emit_scope_lints(
+                    uri,
+                    &doc.text,
+                    &doc.prefix.module,
+                    &scope,
+                    None,
+                    &doctest,
+                    &mut bag,
+                );
                 doc.set_scope(scope.clone());
                 doc.module_id = Some(mod_id);
                 doc.last_checked_text = Some(doc.text.clone());
@@ -6637,5 +6668,152 @@ fn read_lsp_frame<R: BufRead>(input: &mut R) -> FrameReadResult {
     match String::from_utf8(buf) {
         Ok(s) => FrameReadResult::Message(s),
         Err(_) => FrameReadResult::Error(-32700, "invalid UTF-8 in LSP frame payload".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod adr0139_tests {
+    use super::LspServer;
+    use crate::json::JsonValue;
+    use crate::lint::lint_source;
+    use std::collections::BTreeSet;
+
+    fn notif(method: &str, params: JsonValue) -> JsonValue {
+        JsonValue::Object(vec![
+            ("jsonrpc".into(), JsonValue::String("2.0".into())),
+            ("method".into(), JsonValue::String(method.to_owned())),
+            ("params".into(), params),
+        ])
+    }
+
+    fn pos(line: usize, ch: usize) -> JsonValue {
+        JsonValue::Object(vec![
+            ("line".into(), JsonValue::Number(line.to_string())),
+            ("character".into(), JsonValue::Number(ch.to_string())),
+        ])
+    }
+
+    fn lsp_codes(out: &[JsonValue], uri: &str) -> BTreeSet<String> {
+        out.iter()
+            .rev()
+            .find(|n| {
+                n.get("method").and_then(JsonValue::as_str)
+                    == Some("textDocument/publishDiagnostics")
+                    && n.get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(JsonValue::as_str)
+                        == Some(uri)
+            })
+            .and_then(|n| n.get("params"))
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(JsonValue::as_array)
+            .expect("publishDiagnostics for the document")
+            .iter()
+            .filter_map(|d| d.get("code").and_then(JsonValue::as_str))
+            .filter(|c| matches!(*c, "E07101" | "E07103"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn lint_codes(source: &str) -> BTreeSet<String> {
+        lint_source("adr0139.emet", source)
+            .resolve()
+            .iter()
+            .map(|d| d.code().as_str().to_owned())
+            .filter(|c| matches!(c.as_str(), "E07101" | "E07103"))
+            .collect()
+    }
+
+    /// ADR 0139 I5, A2: 言語サーバーと lint の E07101 と E07103 が一致する
+    #[test]
+    fn adr0139_i5_a2_lsp_and_lint_agree_on_doctest_uses() {
+        let sources = [
+            "import std::String::{trim}\n\n-- >>> trim \"  a  \"\n-- \"a\"\n",
+            "import std::String::{trim}\n\n-- >>> 1 + 1\n-- 2\n",
+            "helper :: Int -> Int\nhelper n = n + 1\n\n-- >>> helper 1\n-- 2\n",
+        ];
+        for (i, source) in sources.iter().enumerate() {
+            let uri = format!("file:///adr0139_i5_{i}.emet");
+            let mut lsp = LspServer::new();
+            let out = lsp.handle_message(&notif(
+                "textDocument/didOpen",
+                JsonValue::Object(vec![(
+                    "textDocument".into(),
+                    JsonValue::Object(vec![
+                        ("uri".into(), JsonValue::String(uri.clone())),
+                        ("languageId".into(), JsonValue::String("emet".into())),
+                        ("version".into(), JsonValue::Number("1".into())),
+                        ("text".into(), JsonValue::String((*source).to_owned())),
+                    ]),
+                )]),
+            ));
+            assert_eq!(lsp_codes(&out, &uri), lint_codes(source), "{source:?}");
+        }
+        assert!(lint_codes(sources[0]).is_empty());
+        assert!(lint_codes(sources[1]).contains("E07101"));
+        assert!(lint_codes(sources[2]).is_empty());
+
+        let removes_import = |source: &str| {
+            code_action_titles(source)
+                .iter()
+                .any(|t| t.starts_with("Remove unused import"))
+        };
+        assert!(!removes_import(sources[0]));
+        assert!(removes_import(sources[1]));
+    }
+
+    fn code_action_titles(source: &str) -> Vec<String> {
+        let uri = "file:///adr0139_a2.emet";
+        let mut lsp = LspServer::new();
+        lsp.handle_message(&notif(
+            "textDocument/didOpen",
+            JsonValue::Object(vec![(
+                "textDocument".into(),
+                JsonValue::Object(vec![
+                    ("uri".into(), JsonValue::String(uri.to_owned())),
+                    ("languageId".into(), JsonValue::String("emet".into())),
+                    ("version".into(), JsonValue::Number("1".into())),
+                    ("text".into(), JsonValue::String(source.to_owned())),
+                ]),
+            )]),
+        ));
+        let resp = lsp.handle_message(&JsonValue::Object(vec![
+            ("jsonrpc".into(), JsonValue::String("2.0".into())),
+            ("id".into(), JsonValue::Number("2".into())),
+            (
+                "method".into(),
+                JsonValue::String("textDocument/codeAction".into()),
+            ),
+            (
+                "params".into(),
+                JsonValue::Object(vec![
+                    (
+                        "textDocument".into(),
+                        JsonValue::Object(vec![("uri".into(), JsonValue::String(uri.into()))]),
+                    ),
+                    (
+                        "range".into(),
+                        JsonValue::Object(vec![
+                            ("start".into(), pos(0, 0)),
+                            ("end".into(), pos(0, 26)),
+                        ]),
+                    ),
+                    (
+                        "context".into(),
+                        JsonValue::Object(vec![(
+                            "diagnostics".into(),
+                            JsonValue::Array(Vec::new()),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]));
+        resp.iter()
+            .find_map(|r| r.get("result").and_then(JsonValue::as_array))
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.get("title").and_then(JsonValue::as_str))
+            .map(str::to_owned)
+            .collect()
     }
 }

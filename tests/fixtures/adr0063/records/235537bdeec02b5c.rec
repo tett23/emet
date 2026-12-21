@@ -1,7 +1,7 @@
 module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "parent", "child"]), items: Named(["for_super"]), empty: false }, span: ByteRange { start: 0, end: 42 } }, Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "parent", "sub", "inner"]), items: Named(["scoped_fn"]), empty: false }, span: ByteRange { start: 43, end: 90 } }, Spanned { node: TypeSig { annotations: [], vis: Private, name: "ok_super", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 104, end: 107 } } }, span: ByteRange { start: 92, end: 107 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "ok_super", is_lazy: false, params: [], body: Simple(Spanned { node: BinOp { op: Add, lhs: Spanned { node: Var("for_super"), span: ByteRange { start: 119, end: 128 } }, rhs: Spanned { node: Var("scoped_fn"), span: ByteRange { start: 131, end: 140 } } }, span: ByteRange { start: 119, end: 140 } }), where_clauses: [] }), span: ByteRange { start: 108, end: 140 } }] })
 format: ok
-import package::parent::child::{ for_super }
-import package::parent::sub::inner::{ scoped_fn }
+import package::parent::child::{for_super}
+import package::parent::sub::inner::{scoped_fn}
 
 ok_super :: Int
 ok_super = for_super + scoped_fn
