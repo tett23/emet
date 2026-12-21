@@ -5860,19 +5860,13 @@ fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, Synonym
     use std::sync::OnceLock;
     static PARSED_CACHE: OnceLock<BTreeMap<String, TypeExpr>> = OnceLock::new();
     let cache = PARSED_CACHE.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for spec in crate::stdlib::all_exported_signatures() {
-            if !map.contains_key(spec.signature) {
-                let src = format!("_std :: {}\n", spec.signature);
-                let mut bag = DiagnosticBag::new();
-                if let Some(m) = parse_module("<stdlib>", &src, &mut bag)
-                    && let Some(Decl::TypeSig { ty, .. }) = m.decls.first().map(|d| &d.node)
-                {
-                    map.insert(spec.signature.to_owned(), ty.node.clone());
-                }
-            }
-        }
-        map
+        let sigs: Vec<&str> = crate::stdlib::all_exported_signatures()
+            .iter()
+            .map(|spec| spec.signature)
+            .collect();
+        parse_stdlib_signatures(&sigs, &mut |src: &str, bag: &mut DiagnosticBag| {
+            parse_module("<stdlib>", src, bag)
+        })
     });
     if let Some(ty_expr) = cache.get(sig_str) {
         return lower_scheme_aliases(ty_expr, type_synonyms);
@@ -5889,6 +5883,84 @@ fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, Synonym
         kind_vars: Vec::new(),
         constraints: Vec::new(),
         ty: Ty::Unit,
+    }
+}
+
+/// Parses the given type signatures into a cache keyed by the signature text.
+///
+/// The distinct signatures are joined into one source of `_std<i> :: <sig>`
+/// lines and parsed once (Emet ADR 0138). When that parse reports any
+/// diagnostic or misses a `_std<i>` declaration, every signature is parsed on
+/// its own instead, so the cache equals the one built one by one.
+fn parse_stdlib_signatures<P>(sigs: &[&str], parse: &mut P) -> BTreeMap<String, TypeExpr>
+where
+    P: FnMut(&str, &mut DiagnosticBag) -> Option<Module>,
+{
+    let distinct: Vec<&str> = sigs.iter().fold(Vec::new(), |mut acc, sig| {
+        if !acc.contains(sig) {
+            acc.push(*sig);
+        }
+        acc
+    });
+    if distinct.is_empty() {
+        return BTreeMap::new();
+    }
+    parse_stdlib_signatures_joined(&distinct, parse).unwrap_or_else(|| {
+        distinct
+            .iter()
+            .filter_map(|sig| {
+                parse_stdlib_signature_alone(sig, parse).map(|ty| ((*sig).to_owned(), ty))
+            })
+            .collect()
+    })
+}
+
+fn parse_stdlib_signatures_joined<P>(
+    distinct: &[&str],
+    parse: &mut P,
+) -> Option<BTreeMap<String, TypeExpr>>
+where
+    P: FnMut(&str, &mut DiagnosticBag) -> Option<Module>,
+{
+    let src: String = distinct
+        .iter()
+        .enumerate()
+        .map(|(i, sig)| format!("_std{} :: {sig}\n", i + 1))
+        .collect();
+    let mut bag = DiagnosticBag::new();
+    let module = parse(&src, &mut bag)?;
+    if !bag.resolve().is_empty() {
+        return None;
+    }
+    let by_name: BTreeMap<&str, &TypeExpr> = module
+        .decls
+        .iter()
+        .filter_map(|d| match &d.node {
+            Decl::TypeSig { name, ty, .. } => Some((name.as_str(), &ty.node)),
+            _ => None,
+        })
+        .collect();
+    distinct
+        .iter()
+        .enumerate()
+        .map(|(i, sig)| {
+            by_name
+                .get(format!("_std{}", i + 1).as_str())
+                .map(|ty| ((*sig).to_owned(), (*ty).clone()))
+        })
+        .collect()
+}
+
+fn parse_stdlib_signature_alone<P>(sig: &str, parse: &mut P) -> Option<TypeExpr>
+where
+    P: FnMut(&str, &mut DiagnosticBag) -> Option<Module>,
+{
+    let src = format!("_std :: {sig}\n");
+    let mut bag = DiagnosticBag::new();
+    let module = parse(&src, &mut bag)?;
+    match module.decls.first().map(|d| &d.node) {
+        Some(Decl::TypeSig { ty, .. }) => Some(ty.node.clone()),
+        _ => None,
     }
 }
 
@@ -16734,6 +16806,96 @@ fn unify_gadt_reachability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn adr0138_counting_parse() -> (
+        std::rc::Rc<std::cell::Cell<usize>>,
+        impl FnMut(&str, &mut DiagnosticBag) -> Option<Module>,
+    ) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&calls);
+        let parse = move |src: &str, bag: &mut DiagnosticBag| {
+            counter.set(counter.get() + 1);
+            parse_module("<stdlib>", src, bag)
+        };
+        (calls, parse)
+    }
+
+    /// Parses each signature alone, spread over threads to keep the test short.
+    fn adr0138_one_by_one(sigs: &[&str]) -> BTreeMap<String, TypeExpr> {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let chunk = sigs.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = sigs
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut parse =
+                            |src: &str, bag: &mut DiagnosticBag| parse_module("<stdlib>", src, bag);
+                        part.iter()
+                            .filter_map(|sig| {
+                                parse_stdlib_signature_alone(sig, &mut parse)
+                                    .map(|ty| ((*sig).to_owned(), ty))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("parse thread"))
+                .collect()
+        })
+    }
+
+    fn adr0138_all_signatures() -> Vec<&'static str> {
+        crate::stdlib::all_exported_signatures()
+            .iter()
+            .map(|spec| spec.signature)
+            .collect()
+    }
+
+    /// ADR 0138 I1, I3: 全シグネチャを一度で解析し、1 件ずつの結果と一致する
+    #[test]
+    fn adr0138_i1_i3_parses_all_signatures_at_once() {
+        let sigs = adr0138_all_signatures();
+        let (calls, mut parse) = adr0138_counting_parse();
+        let joined = parse_stdlib_signatures(&sigs, &mut parse);
+        assert_eq!(calls.get(), 1);
+        let expected = adr0138_one_by_one(&sigs);
+        assert!(!expected.is_empty());
+        assert_eq!(joined, expected);
+
+        let one = &sigs[..1];
+        let (calls, mut parse) = adr0138_counting_parse();
+        assert_eq!(
+            parse_stdlib_signatures(one, &mut parse),
+            adr0138_one_by_one(one)
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// ADR 0138 I2: 解析できないシグネチャを含むと 1 件ずつの解析に戻る
+    #[test]
+    fn adr0138_i2_falls_back_when_a_signature_does_not_parse() {
+        let sigs: Vec<&str> = adr0138_all_signatures()
+            .into_iter()
+            .take(20)
+            .chain(["Int -> -> Int"])
+            .collect();
+        let (calls, mut parse) = adr0138_counting_parse();
+        let cache = parse_stdlib_signatures(&sigs, &mut parse);
+        assert!(calls.get() > 1);
+        assert_eq!(cache, adr0138_one_by_one(&sigs));
+        assert!(!cache.contains_key("Int -> -> Int"));
+    }
+
+    /// ADR 0138 I3: シグネチャが 0 件なら解析を呼ばない
+    #[test]
+    fn adr0138_i3_no_signatures_no_parse() {
+        let (calls, mut parse) = adr0138_counting_parse();
+        assert!(parse_stdlib_signatures(&[], &mut parse).is_empty());
+        assert_eq!(calls.get(), 0);
+    }
 
     fn elem(name: &str, arg: &str) -> Ty {
         Ty::App(

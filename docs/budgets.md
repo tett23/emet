@@ -12,3 +12,4 @@
 | `LSP completion 応答時間` | `中央値 (ms)` | `<=` | `16` | `sh scripts/bench/lsp-budget.sh completion` | `ADR 0030 A1` |
 | `プルリクエスト CI 所要時間` | `直近 20 件の第 95 百分位 (秒)` | `<=` | `300` | `sh scripts/ci/ci-latency.sh p95` | `ADR 0030 A2`、`ADR 0060 A4`、`ADR 0065 A8` |
 | `テストの skip 件数` | `件` | `<=` | `0` | `sh scripts/ci/test-skip-count.sh` | `ADR 0102 A1` |
+| `emet check の標準ライブラリのモジュールのほかの解析の回数` | `回` | `<=` | `2` | `sh scripts/bench/check-parse-count.sh` | `ADR 0138 A1` |

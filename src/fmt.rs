@@ -1070,15 +1070,32 @@ fn render_line_tokens_with_angle(tokens: &[FmtTokKind], initial_angle_depth: usi
     let mut in_type_ctx = initial_angle_depth > 0
         || matches!(tokens.first(), Some(FmtTokKind::Word(w)) if w == "type");
     let mut unary_minus_pending = false;
+    // One entry per open `{` on the line: whether it opens the name list of an
+    // `import` (`import M::{a, b}`, Emet ADR 0140).
+    let mut brace_is_import_list: Vec<bool> = Vec::new();
+    let mut seen_import = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let prev = idx.checked_sub(1).and_then(|p| tokens.get(p));
         let prev2 = idx.checked_sub(2).and_then(|p| tokens.get(p));
+        let in_import_list = brace_is_import_list.last().copied().unwrap_or(false);
 
-        if idx > 0 && !unary_minus_pending && needs_space(prev, prev2, tok, angle_depth) {
+        if idx > 0
+            && !unary_minus_pending
+            && needs_space(prev, prev2, tok, angle_depth, in_import_list)
+        {
             out.push(' ');
         }
         unary_minus_pending = false;
+        match tok {
+            FmtTokKind::Word(w) if w == "import" => seen_import = true,
+            FmtTokKind::LBrace => brace_is_import_list
+                .push(seen_import && matches!(prev, Some(FmtTokKind::QualColonColon))),
+            FmtTokKind::RBrace => {
+                brace_is_import_list.pop();
+            }
+            _ => {}
+        }
 
         match tok {
             FmtTokKind::Word(w) | FmtTokKind::Other(w) => out.push_str(w),
@@ -1153,6 +1170,7 @@ fn needs_space(
     prev2: Option<&FmtTokKind>,
     cur: &FmtTokKind,
     angle_depth: usize,
+    in_import_list: bool,
 ) -> bool {
     let Some(prev) = prev else {
         return false;
@@ -1222,6 +1240,12 @@ fn needs_space(
         cur,
         FmtTokKind::RParen | FmtTokKind::RBracket | FmtTokKind::Comma | FmtTokKind::Semi
     ) {
+        return false;
+    }
+
+    // The name list of an `import` stays tight inside its braces:
+    // `import M::{a, b}` (Emet ADR 0140).
+    if in_import_list && (matches!(prev, FmtTokKind::LBrace) || matches!(cur, FmtTokKind::RBrace)) {
         return false;
     }
 
@@ -2113,4 +2137,65 @@ fn collect_emet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod adr0140_tests {
+    use super::format_source;
+
+    fn fmt(src: &str) -> String {
+        format_source("adr0140.emet", src).expect("formats")
+    }
+
+    fn import_line(src: &str) -> String {
+        fmt(src)
+            .lines()
+            .find(|l| l.starts_with("import"))
+            .expect("import line")
+            .to_owned()
+    }
+
+    /// ADR 0140 I1, I3: import の名前の一覧の波括弧を詰める
+    #[test]
+    fn adr0140_i1_i3_import_name_list_braces_are_tight() {
+        let cases = [
+            ("import std::String::{trim}\n", "import std::String::{trim}"),
+            (
+                "import std::String::{ trim }\n",
+                "import std::String::{trim}",
+            ),
+            (
+                "import std::String::{trim,append}\n",
+                "import std::String::{trim, append}",
+            ),
+            (
+                "import std::String::{  trim ,  append  }\n",
+                "import std::String::{trim, append}",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(import_line(input), expected, "input: {input:?}");
+            let once = fmt(input);
+            assert_eq!(fmt(&once), once, "idempotent: {input:?}");
+        }
+    }
+
+    /// ADR 0140 I2: レコードと空の波括弧の整形は変わらない
+    #[test]
+    fn adr0140_i2_record_and_empty_braces_unchanged() {
+        assert_eq!(fmt("p = {x = 1}\n"), "p = { x = 1 }\n");
+        assert_eq!(fmt("p = {}\n"), "p = {}\n");
+        let mixed = "import std::String::{trim}\n\np = {x = 1}\n";
+        assert_eq!(fmt(mixed), "import std::String::{trim}\n\np = { x = 1 }\n");
+    }
+
+    /// ADR 0140 I3: 改行した名前の一覧の整形が冪等である
+    #[test]
+    fn adr0140_i3_multiline_import_name_list_is_idempotent() {
+        let input = "import std::String::{\n  trim,\n  append\n}\n";
+        let once = fmt(input);
+        assert_eq!(fmt(&once), once);
+        assert!(!once.contains("{ "), "{once:?}");
+        assert!(!once.contains(" }"), "{once:?}");
+    }
 }
