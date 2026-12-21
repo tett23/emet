@@ -1,6 +1,6 @@
 # ADR 0133: mimoid（サンク本体の先頭の `Force` の反復継続スタック）追従と `strictLen` の回帰テスト
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
