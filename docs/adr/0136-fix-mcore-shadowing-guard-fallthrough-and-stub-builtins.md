@@ -1,6 +1,6 @@
 # ADR 0136: mCore への変換で、局所の定義の優先、ガードの外れ、Foldable のメソッドを直し、未解決の組み込みを 0 にしない
 
-Status: proposed
+Status: accepted-pending {"depends":["https://github.com/tett23/mimoid/blob/main/docs/adr/0163-reject-unknown-builtins-and-abort-on-match-failure.md"]}
 
 ## 文脈
 
