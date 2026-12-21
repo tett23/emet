@@ -1,5 +1,5 @@
 module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["self", "arith"]), items: Named(["add_one"]), empty: false }, span: ByteRange { start: 0, end: 29 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "calc", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Int"), span: ByteRange { start: 42, end: 45 } }, effect: None, ret: Spanned { node: Con("Int"), span: ByteRange { start: 49, end: 52 } } }, span: ByteRange { start: 42, end: 52 } } }, span: ByteRange { start: 30, end: 52 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "calc", is_lazy: false, params: [Spanned { node: Var("x"), span: ByteRange { start: 58, end: 59 } }], body: Simple(Spanned { node: App(Spanned { node: Var("add_one"), span: ByteRange { start: 62, end: 69 } }, Spanned { node: Var("x"), span: ByteRange { start: 70, end: 71 } }), span: ByteRange { start: 62, end: 71 } }), where_clauses: [] }), span: ByteRange { start: 53, end: 71 } }] })
 format: ok
-import self::arith::{ add_one }
+import self::arith::{add_one}
 pub calc :: Int -> Int
 calc x = add_one x

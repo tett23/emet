@@ -4,7 +4,7 @@ format: ok
 -- Run: emet test examples/tests/Append.emet --seed 7 --no-history --format json
 -- To see a failure, copy this file and change the expected output to "goodbye".
 
-import std::String::{ append }
+import std::String::{append}
 
 -- >>> append "" "hello"
 -- "goodbye"

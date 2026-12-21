@@ -61,6 +61,7 @@ row() {
     fi
     row CI 300 'sh scripts/ci/ci-latency.sh p95' "${MOCK_CI_RESULT:-300}"
     row skip 0 'sh scripts/ci/test-skip-count.sh' "${MOCK_SKIP_RESULT:-0}"
+    row parse 2 'sh scripts/bench/check-parse-count.sh' "${MOCK_PARSE_RESULT:-2}"
 } > "$2"
 BUDGET
     validate() {
@@ -104,6 +105,10 @@ BUDGET
     fi
     if validate MOCK_SKIP_RESULT=1; then
         printf '%s\n' 'Expected validation to reject a non-zero skipped test count' >&2
+        return 1
+    fi
+    if validate MOCK_PARSE_RESULT=3; then
+        printf '%s\n' 'Expected validation to reject an emet check parse count above 2 (Emet ADR 0138)' >&2
         return 1
     fi
     if validate MOCK_CI_RESULT=299; then
