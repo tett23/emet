@@ -68,6 +68,9 @@ Options:
       --profile-json          Print test run profile as single-line JSON to stderr
       --format <FMT>  Output format: human (default), json or ai (failures and summary as JSON Lines)
   -h, --help                  Print help information
+
+Subcommands:
+  timings                     Inspect binary test-timings cache (`target/emet/test-timings.bin`)
 ";
 
 pub const TEST_TIMINGS_HELP: &str = "\
