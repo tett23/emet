@@ -1,6 +1,6 @@
 # ADR 0132: mimoid（非末尾 `Force` を含む深いサンク連鎖の反復継続スタック）追従
 
-Status: accepted-pending
+Status: superseded [{"part":null,"by":["docs/adr/0133-mimoid-thunk-yield-strictlen-sync.md"],"kind":"replace"}]
 
 ## 文脈
 
