@@ -691,7 +691,7 @@ pub fn validate_haskell_safe_sugar_source(
 
 /// Type-directed boundary representation used to bridge Emet strict values and
 /// Haskell lazy thunks/constructors across `FrontendCoreModule`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HsBoundaryTy {
     Int,
     Bool,
@@ -710,7 +710,149 @@ pub enum HsBoundaryTy {
         qualified_name: String,
         args: Vec<HsBoundaryTy>,
     },
+    /// The `i`-th type parameter of the enclosing data declaration. It only appears in
+    /// `HaskellCtorBridge::field_tys` and is replaced by the `i`-th argument of `Data` (ADR 0141).
+    Param(u32),
     Poly,
+}
+
+impl HsBoundaryTy {
+    /// Replaces every `Param(i)` with `args[i]`.
+    #[must_use]
+    pub fn instantiate(&self, args: &[Self]) -> Self {
+        let sub = |t: &Self| Box::new(t.instantiate(args));
+        let sub_all = |ts: &[Self]| ts.iter().map(|t| t.instantiate(args)).collect();
+        match self {
+            Self::Param(i) => usize::try_from(*i)
+                .ok()
+                .and_then(|i| args.get(i))
+                .cloned()
+                .unwrap_or(Self::Poly),
+            Self::List(e) => Self::List(sub(e)),
+            Self::Maybe(e) => Self::Maybe(sub(e)),
+            Self::Either(l, r) => Self::Either(sub(l), sub(r)),
+            Self::Tuple(ts) => Self::Tuple(sub_all(ts)),
+            Self::Fun(p, r) => Self::Fun(sub(p), sub(r)),
+            Self::Data {
+                name,
+                qualified_name,
+                args: data_args,
+            } => Self::Data {
+                name: name.clone(),
+                qualified_name: qualified_name.clone(),
+                args: sub_all(data_args),
+            },
+            Self::Int
+            | Self::Bool
+            | Self::Char
+            | Self::Unit
+            | Self::Float
+            | Self::ByteString
+            | Self::Text
+            | Self::Poly => self.clone(),
+        }
+    }
+
+    /// Whether a value of this type crosses the boundary without being rebuilt.
+    /// `transparent` holds the qualified names of the data types that are rebuilt.
+    fn is_unconverted(&self, transparent: &BTreeSet<String>) -> bool {
+        match self {
+            Self::Int
+            | Self::Bool
+            | Self::Char
+            | Self::Unit
+            | Self::Float
+            | Self::Param(_)
+            | Self::Poly => true,
+            Self::Data { qualified_name, .. } => !transparent.contains(qualified_name),
+            _ => false,
+        }
+    }
+
+    /// Whether a raw Haskell value returned at type `ret` can be passed to a Haskell parameter
+    /// of type `self` without going through Emet. A type variable carries the Emet
+    /// representation, so it only matches a type that is not converted (ADR 0141).
+    #[must_use]
+    pub fn accepts_raw(&self, ret: &Self, transparent: &BTreeSet<String>) -> bool {
+        match (self, ret) {
+            (Self::Poly, t) | (t, Self::Poly) => t.is_unconverted(transparent),
+            (Self::List(a), Self::List(b)) | (Self::Maybe(a), Self::Maybe(b)) => {
+                a.accepts_raw(b, transparent)
+            }
+            (Self::Either(a, b), Self::Either(c, d)) | (Self::Fun(a, b), Self::Fun(c, d)) => {
+                a.accepts_raw(c, transparent) && b.accepts_raw(d, transparent)
+            }
+            (Self::Tuple(xs), Self::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys)
+                        .all(|(x, y)| x.accepts_raw(y, transparent))
+            }
+            (
+                Self::Data {
+                    qualified_name: q1,
+                    args: a1,
+                    ..
+                },
+                Self::Data {
+                    qualified_name: q2,
+                    args: a2,
+                    ..
+                },
+            ) => {
+                q1 == q2
+                    && (!transparent.contains(q1)
+                        || (a1.len() == a2.len()
+                            && a1
+                                .iter()
+                                .zip(a2)
+                                .all(|(x, y)| x.accepts_raw(y, transparent))))
+            }
+            _ => self == ret,
+        }
+    }
+}
+
+/// Why a Haskell name cannot be used from Emet, and what to do instead (ADR 0115, ADR 0141).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaskellIneligible {
+    pub reason: String,
+    pub help: Option<&'static str>,
+}
+
+/// Help for the types that a wrapper with a concrete type in the Haskell module avoids.
+const HELP_CONCRETE_WRAPPER: &str = "export a wrapper with a concrete type from the Haskell module";
+/// Help for a type variable stored inside an opaque Haskell type.
+pub(crate) const HELP_CONCRETE_FUNCTION: &str =
+    "export a function with a concrete type from the Haskell module";
+
+impl HaskellIneligible {
+    fn new(reason: String) -> Self {
+        Self { reason, help: None }
+    }
+
+    fn wrapper(reason: String) -> Self {
+        Self {
+            reason,
+            help: Some(HELP_CONCRETE_WRAPPER),
+        }
+    }
+
+    /// Adds the help text, if any, to `diag`.
+    #[must_use]
+    pub fn annotate(&self, diag: Diagnostic) -> Diagnostic {
+        match self.help {
+            Some(help) => diag.with_help(help),
+            None => diag,
+        }
+    }
+}
+
+impl std::fmt::Display for HaskellIneligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 /// Exported Haskell function metadata prepared for Emet type checking and lowering.
@@ -726,6 +868,9 @@ pub struct HaskellExportBridge {
     pub emet_scheme: EmetScheme,
     pub param_tys: Vec<HsBoundaryTy>,
     pub ret_ty: HsBoundaryTy,
+    /// Type variables of `emet_scheme` stored inside an opaque Haskell type, with the name of
+    /// that type. They only accept types with the same representation on both sides (ADR 0141).
+    pub opaque_vars: BTreeMap<String, String>,
 }
 
 /// Exported Haskell constructor metadata.
@@ -737,6 +882,7 @@ pub struct HaskellCtorBridge {
     pub emet_tag: u32,
     pub arity: usize,
     pub fields: Vec<String>,
+    /// Field types, with the `i`-th type variable of the data type as `HsBoundaryTy::Param(i)`.
     pub field_tys: Vec<HsBoundaryTy>,
     pub emet_field_tys: Vec<EmetTy>,
     pub emet_ret_ty: EmetTy,
@@ -751,7 +897,16 @@ pub struct HaskellDataBridge {
     pub arity: usize,
     pub params: Vec<(String, Kind)>,
     pub kind_scheme: KindScheme,
+    /// Empty for an opaque data type, whose values Emet never looks into (ADR 0141).
     pub constructors: Vec<HaskellCtorBridge>,
+}
+
+impl HaskellDataBridge {
+    /// Whether values of this type are rebuilt at the boundary.
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        !self.constructors.is_empty()
+    }
 }
 
 /// Compiled Haskell dependency ready for Emet type checking and `FrontendCoreModule` merge.
@@ -763,7 +918,9 @@ pub struct CompiledHaskellDep {
     pub exports: Vec<HaskellExportBridge>,
     pub data_types: Vec<HaskellDataBridge>,
     /// Exported Haskell names excluded from Emet boundary wrapper generation with diagnostic reasons.
-    pub ineligible_exports: BTreeMap<String, String>,
+    pub ineligible_exports: BTreeMap<String, HaskellIneligible>,
+    /// Emet names of the opaque Haskell types that the exports mention (ADR 0141).
+    pub opaque_types: BTreeSet<String>,
     pub core: FrontendCoreModule,
 }
 
@@ -905,7 +1062,7 @@ impl CompiledHaskellBundle {
     pub fn find_ineligible_named_export<'a>(
         deps: &[&'a CompiledHaskellDep],
         sym: &str,
-    ) -> Option<(&'a str, &'a str)> {
+    ) -> Option<(&'a str, &'a HaskellIneligible)> {
         let is_eligible = deps.iter().any(|dep| {
             dep.exports.iter().any(|e| e.name == sym)
                 || dep
@@ -919,7 +1076,7 @@ impl CompiledHaskellBundle {
         deps.iter().find_map(|dep| {
             dep.ineligible_exports
                 .get(sym)
-                .map(|reason| (dep.module_name.as_str(), reason.as_str()))
+                .map(|reason| (dep.module_name.as_str(), reason))
         })
     }
 }
@@ -1902,12 +2059,21 @@ mod imp {
                 }
             }
 
-            let mut all_hs_data = Vec::new();
-            let mut seen_data_quals: BTreeSet<String> = BTreeSet::new();
+            // A type can be abstract in one module and exported with its constructors in another:
+            // keep the signature with the constructors, so that every module converts it alike.
+            let mut all_hs_data: Vec<mimoid_hs::HaskellDataSig> = Vec::new();
+            let mut data_index: BTreeMap<String, usize> = BTreeMap::new();
             for (_, iface) in &entry_outputs {
                 for d in &iface.data_types {
-                    if seen_data_quals.insert(d.qualified_name.clone()) {
-                        all_hs_data.push(d.clone());
+                    match data_index.get(&d.qualified_name) {
+                        Some(&i) if all_hs_data[i].constructors.len() < d.constructors.len() => {
+                            all_hs_data[i] = d.clone();
+                        }
+                        Some(_) => {}
+                        None => {
+                            data_index.insert(d.qualified_name.clone(), all_hs_data.len());
+                            all_hs_data.push(d.clone());
+                        }
                     }
                 }
             }
@@ -2065,11 +2231,19 @@ mod imp {
         }
     }
 
+    /// The data type that `raw` names. A qualified name only matches the same qualified name,
+    /// so that types of the same name in two modules stay apart (ADR 0141).
+    fn lookup_data<'m>(raw: &str, data_map: &'m BTreeMap<String, String>) -> Option<&'m String> {
+        data_map.get(raw)
+    }
+
+    /// Whether `raw` is a data type of a user module that reuses the name of a builtin type.
+    fn is_user_data(raw: &str, data_map: &BTreeMap<String, String>) -> bool {
+        lookup_data(raw, data_map).is_some_and(|q| q.contains('.') && !is_std_module_type(q))
+    }
+
     fn resolve_emet_hs_con_name(raw: &str, data_map: &BTreeMap<String, String>) -> String {
-        if let Some(qual) = data_map
-            .get(raw)
-            .or_else(|| data_map.get(strip_hs_qual(raw)))
-        {
+        if let Some(qual) = lookup_data(raw, data_map) {
             return qual.clone();
         }
         if raw.contains('.') && !raw.starts_with("Prelude.") {
@@ -2128,6 +2302,9 @@ mod imp {
             _ => match ty {
                 hty::Ty::Gen(i) => EmetTy::Var(hs_gen_var_name(*i)),
                 hty::Ty::Var(v) => EmetTy::Var(format!("_hv{v}")),
+                hty::Ty::Con(c) if is_user_data(c, data_map) => {
+                    EmetTy::Con(resolve_emet_hs_con_name(c, data_map))
+                }
                 hty::Ty::Con(c) => match strip_hs_qual(c) {
                     "Int" | "Integer" => EmetTy::Int,
                     "Bool" => EmetTy::Bool,
@@ -2188,27 +2365,34 @@ mod imp {
         }
     }
 
-    fn hs_ty_to_boundary(ty: &hty::Ty, data_map: &BTreeMap<String, String>) -> HsBoundaryTy {
+    /// The boundary type of `ty`, with `var` as the type of its type variables:
+    /// `HsBoundaryTy::Param` in a data declaration and `HsBoundaryTy::Poly` in a function.
+    fn hs_ty_to_boundary(
+        ty: &hty::Ty,
+        data_map: &BTreeMap<String, String>,
+        var: fn(u32) -> HsBoundaryTy,
+    ) -> HsBoundaryTy {
         match ty.spine() {
+            (hty::Ty::Gen(i), args) if args.is_empty() => var(*i),
             (hty::Ty::Con(c), args) if c == "->" && args.len() == 2 => HsBoundaryTy::Fun(
-                Box::new(hs_ty_to_boundary(args[0], data_map)),
-                Box::new(hs_ty_to_boundary(args[1], data_map)),
+                Box::new(hs_ty_to_boundary(args[0], data_map, var)),
+                Box::new(hs_ty_to_boundary(args[1], data_map, var)),
             ),
             (hty::Ty::Con(c), args) if (c == "[]" || c == "Prelude.[]") && args.len() == 1 => {
-                HsBoundaryTy::List(Box::new(hs_ty_to_boundary(args[0], data_map)))
+                HsBoundaryTy::List(Box::new(hs_ty_to_boundary(args[0], data_map, var)))
             }
             (hty::Ty::Con(c), args)
                 if (c == "Maybe" || c == "Prelude.Maybe") && args.len() == 1 =>
             {
-                HsBoundaryTy::Maybe(Box::new(hs_ty_to_boundary(args[0], data_map)))
+                HsBoundaryTy::Maybe(Box::new(hs_ty_to_boundary(args[0], data_map, var)))
             }
             (hty::Ty::Con(c), args)
                 if (c == "Either" || c == "Prelude.Either" || c == "Data.Either.Either")
                     && args.len() == 2 =>
             {
                 HsBoundaryTy::Either(
-                    Box::new(hs_ty_to_boundary(args[0], data_map)),
-                    Box::new(hs_ty_to_boundary(args[1], data_map)),
+                    Box::new(hs_ty_to_boundary(args[0], data_map, var)),
+                    Box::new(hs_ty_to_boundary(args[1], data_map, var)),
                 )
             }
             (hty::Ty::Con(c), args)
@@ -2216,13 +2400,13 @@ mod imp {
             {
                 HsBoundaryTy::Tuple(
                     args.iter()
-                        .map(|a| hs_ty_to_boundary(a, data_map))
+                        .map(|a| hs_ty_to_boundary(a, data_map, var))
                         .collect(),
                 )
             }
             (hty::Ty::Con(c), args) => {
                 let short = strip_hs_qual(c);
-                if args.is_empty() {
+                if args.is_empty() && !is_user_data(c, data_map) {
                     match c.as_str() {
                         "ByteString"
                         | "Data.ByteString.ByteString"
@@ -2244,13 +2428,13 @@ mod imp {
                         _ => {}
                     }
                 }
-                if let Some(qual) = data_map.get(c).or_else(|| data_map.get(short)) {
+                if let Some(qual) = lookup_data(c, data_map) {
                     return HsBoundaryTy::Data {
                         name: short.to_owned(),
                         qualified_name: qual.clone(),
                         args: args
                             .iter()
-                            .map(|a| hs_ty_to_boundary(a, data_map))
+                            .map(|a| hs_ty_to_boundary(a, data_map, var))
                             .collect(),
                     };
                 }
@@ -2260,16 +2444,21 @@ mod imp {
         }
     }
 
+    fn poly_var(_: u32) -> HsBoundaryTy {
+        HsBoundaryTy::Poly
+    }
+
     fn split_hs_fun_ty(
         mut ty: &hty::Ty,
         data_map: &BTreeMap<String, String>,
+        var: fn(u32) -> HsBoundaryTy,
     ) -> (Vec<HsBoundaryTy>, HsBoundaryTy) {
         let mut params = Vec::new();
         while let Some((p, r)) = ty.as_fun() {
-            params.push(hs_ty_to_boundary(p, data_map));
+            params.push(hs_ty_to_boundary(p, data_map, var));
             ty = r;
         }
-        (params, hs_ty_to_boundary(ty, data_map))
+        (params, hs_ty_to_boundary(ty, data_map, var))
     }
 
     fn emet_type_expr_to_hs_ty(
@@ -2525,9 +2714,11 @@ mod imp {
 
     struct SharedBoundaryTypes {
         ineligible_data: BTreeSet<String>,
-        ineligible_data_reasons: BTreeMap<String, String>,
+        ineligible_data_reasons: BTreeMap<String, HaskellIneligible>,
         data_map: BTreeMap<String, String>,
         all_data_types: Vec<HaskellDataBridge>,
+        /// Field types of the transparent data types, by qualified name.
+        transparent_fields: BTreeMap<String, Vec<hty::Ty>>,
     }
 
     fn prepare_primary_core_and_meta(
@@ -2576,7 +2767,28 @@ mod imp {
     ) -> SharedBoundaryTypes {
         let empty_data_map = BTreeMap::new();
         let mut ineligible_data: BTreeSet<String> = BTreeSet::new();
-        let mut ineligible_data_reasons: BTreeMap<String, String> = BTreeMap::new();
+        let mut ineligible_data_reasons: BTreeMap<String, HaskellIneligible> = BTreeMap::new();
+        let transparent_fields: BTreeMap<String, Vec<hty::Ty>> = all_hs_data
+            .iter()
+            .filter(|d| !d.constructors.is_empty() && !is_opaque_hs_std_type(&d.qualified_name))
+            .map(|d| {
+                let fields = d
+                    .constructors
+                    .iter()
+                    .flat_map(|c| split_hs_fun_params_raw(&c.scheme.ty))
+                    .cloned()
+                    .collect();
+                (d.qualified_name.clone(), fields)
+            })
+            .collect();
+        for d in all_hs_data {
+            if let Some(reason) = unsupported_data_reason(d, &transparent_fields) {
+                ineligible_data.insert(d.name.clone());
+                ineligible_data.insert(d.qualified_name.clone());
+                ineligible_data_reasons
+                    .insert(d.qualified_name.clone(), HaskellIneligible::wrapper(reason));
+            }
+        }
         loop {
             let mut changed = false;
             for d in all_hs_data {
@@ -2615,7 +2827,8 @@ mod imp {
                 if let Some(reason) = bad_reason {
                     ineligible_data.insert(d.name.clone());
                     ineligible_data.insert(d.qualified_name.clone());
-                    ineligible_data_reasons.insert(d.qualified_name.clone(), reason);
+                    ineligible_data_reasons
+                        .insert(d.qualified_name.clone(), HaskellIneligible::new(reason));
                     changed = true;
                 }
             }
@@ -2647,7 +2860,13 @@ mod imp {
             }
             let kind_scheme = KindScheme::mono(kind);
             let mut ctors = Vec::with_capacity(d.constructors.len());
-            for (emet_tag_idx, c) in d.constructors.iter().enumerate() {
+            // Emet neither builds nor matches a value of an opaque type (ADR 0141).
+            let visible_ctors = if transparent_fields.contains_key(&d.qualified_name) {
+                d.constructors.as_slice()
+            } else {
+                &[]
+            };
+            for (emet_tag_idx, c) in visible_ctors.iter().enumerate() {
                 let hs_ctor_name = if c.name.contains('.') || def_module.is_empty() {
                     c.name.clone()
                 } else {
@@ -2657,7 +2876,8 @@ mod imp {
                     .get(&hs_ctor_name)
                     .copied()
                     .unwrap_or_else(|| ctor_hash_u32(&hs_ctor_name));
-                let (param_b_tys, _) = split_hs_fun_ty(&c.scheme.ty, &data_map);
+                let (param_b_tys, _) =
+                    split_hs_fun_ty(&c.scheme.ty, &data_map, HsBoundaryTy::Param);
                 let emet_scheme = hs_scheme_to_emet(&c.scheme, &data_map, map_bytestring_text);
                 let (emet_field_tys, emet_ret_ty) = split_emet_fun_ty(&emet_scheme.ty);
                 let mut qvars = BTreeSet::new();
@@ -2692,7 +2912,147 @@ mod imp {
             ineligible_data_reasons,
             data_map,
             all_data_types,
+            transparent_fields,
         }
+    }
+
+    /// Why a data type cannot cross the boundary because of the shape of its declaration.
+    fn unsupported_data_reason(
+        d: &mimoid_hs::HaskellDataSig,
+        transparent_fields: &BTreeMap<String, Vec<hty::Ty>>,
+    ) -> Option<String> {
+        let qual = &d.qualified_name;
+        let fields = transparent_fields.get(qual)?;
+        if fields.iter().any(|f| {
+            any_subterm(
+                f,
+                &mut |t| matches!(t.spine(), (hty::Ty::Gen(_), args) if !args.is_empty()),
+            )
+        }) {
+            return Some(format!("data type {qual} takes a type constructor"));
+        }
+        // The type arguments of the declaration itself: `Gen(0) .. Gen(arity - 1)`.
+        let is_own_vars = |args: &[&hty::Ty]| {
+            args.len() == d.arity
+                && args
+                    .iter()
+                    .enumerate()
+                    .all(|(i, a)| matches!(a, hty::Ty::Gen(g) if usize::try_from(*g) == Ok(i)))
+        };
+        fields
+            .iter()
+            .any(|f| {
+                any_subterm(f, &mut |t| match t.spine() {
+                    (hty::Ty::Con(c), args) => {
+                        !is_own_vars(&args) && data_reaches(c, qual, transparent_fields)
+                    }
+                    _ => false,
+                })
+            })
+            .then(|| format!("data type {qual} recurses at a different type argument"))
+    }
+
+    /// Whether `pred` holds for `ty` or one of the types it is made of. The head of an
+    /// application is only seen together with its arguments.
+    fn any_subterm(ty: &hty::Ty, pred: &mut dyn FnMut(&hty::Ty) -> bool) -> bool {
+        pred(ty) || ty.spine().1.into_iter().any(|a| any_subterm(a, pred))
+    }
+
+    /// Whether the declaration of `from` mentions `to`, directly or through other data types.
+    fn data_reaches(from: &str, to: &str, fields: &BTreeMap<String, Vec<hty::Ty>>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![from.to_owned()];
+        while let Some(cur) = stack.pop() {
+            if cur == to {
+                return true;
+            }
+            for f in fields.get(&cur).into_iter().flatten() {
+                any_subterm(f, &mut |t| {
+                    if let (hty::Ty::Con(c), _) = t.spine()
+                        && seen.insert(c.clone())
+                    {
+                        stack.push(c.clone());
+                    }
+                    false
+                });
+            }
+        }
+        false
+    }
+
+    /// Replaces the type variables of a field type with the arguments of its data type.
+    fn subst_gens(ty: &hty::Ty, args: &[&hty::Ty]) -> hty::Ty {
+        match ty {
+            hty::Ty::Gen(i) => usize::try_from(*i)
+                .ok()
+                .and_then(|i| args.get(i))
+                .map_or_else(|| ty.clone(), |a| (*a).clone()),
+            hty::Ty::App(f, a) => hty::tapp(subst_gens(f, args), subst_gens(a, args)),
+            hty::Ty::Con(_) | hty::Ty::Var(_) => ty.clone(),
+        }
+    }
+
+    /// The opaque types that a type mentions, and the type variables stored inside them.
+    #[derive(Default)]
+    struct OpaqueUses {
+        /// Emet names of the opaque types.
+        types: BTreeSet<String>,
+        /// Emet name of a type variable to the display name of the opaque type around it.
+        vars: BTreeMap<String, String>,
+        /// Data types already expanded, with their arguments.
+        expanded: BTreeSet<String>,
+    }
+
+    impl OpaqueUses {
+        /// Walks `ty`, with the transparent data types expanded down to their fields.
+        /// It terminates because a data type that recurses at other arguments is ineligible.
+        fn visit(&mut self, ty: &hty::Ty, shared: &SharedBoundaryTypes) {
+            let (head, args) = ty.spine();
+            let hty::Ty::Con(c) = head else {
+                for a in args {
+                    self.visit(a, shared);
+                }
+                return;
+            };
+            if let Some(fields) = shared.transparent_fields.get(c) {
+                if self.expanded.insert(format!("{ty:?}")) {
+                    for f in fields {
+                        self.visit(&subst_gens(f, &args), shared);
+                    }
+                }
+                return;
+            }
+            for a in &args {
+                self.visit(a, shared);
+            }
+            if !matches!(
+                hs_ty_to_boundary(ty, &shared.data_map, poly_var),
+                HsBoundaryTy::Poly | HsBoundaryTy::Data { .. }
+            ) {
+                return;
+            }
+            self.types
+                .insert(resolve_emet_hs_con_name(c, &shared.data_map));
+            for a in args {
+                any_subterm(a, &mut |t| {
+                    if let hty::Ty::Gen(i) = t.spine().0 {
+                        self.vars
+                            .entry(hs_gen_var_name(*i))
+                            .or_insert_with(|| opaque_display_name(c));
+                    }
+                    false
+                });
+            }
+        }
+    }
+
+    /// The name to show for an opaque type: `Data.Map.Map` for `Data.Map.Internal.Map`.
+    fn opaque_display_name(qualified_name: &str) -> String {
+        qualified_name
+            .rsplit_once('.')
+            .and_then(|(m, t)| Some((m.strip_suffix(".Internal")?, t)))
+            .filter(|(m, _)| is_std_module(m))
+            .map_or_else(|| qualified_name.to_owned(), |(m, t)| format!("{m}.{t}"))
     }
 
     fn build_compiled_dep_with_prefix(
@@ -2743,7 +3103,8 @@ mod imp {
         } = interface;
         let prefix = prefix.to_owned();
 
-        let mut ineligible_exports: BTreeMap<String, String> = BTreeMap::new();
+        let mut ineligible_exports: BTreeMap<String, HaskellIneligible> = BTreeMap::new();
+        let mut opaque_types: BTreeSet<String> = BTreeSet::new();
         let mut eligible_quals: BTreeSet<String> = BTreeSet::new();
         for d in &hs_data {
             if shared_types.ineligible_data.contains(&d.qualified_name) {
@@ -2752,10 +3113,10 @@ mod imp {
                     .get(&d.qualified_name)
                     .cloned()
                     .unwrap_or_else(|| {
-                        format!(
+                        HaskellIneligible::new(format!(
                             "uses boundary-ineligible Haskell data type `{}`",
                             d.qualified_name
-                        )
+                        ))
                     });
                 ineligible_exports
                     .entry(d.name.clone())
@@ -2768,6 +3129,15 @@ mod imp {
             } else {
                 eligible_quals.insert(d.qualified_name.clone());
             }
+        }
+
+        // Emet can reach an opaque type through a field, too.
+        for q in &eligible_quals {
+            let mut opaque = OpaqueUses::default();
+            for f in shared_types.transparent_fields.get(q).into_iter().flatten() {
+                opaque.visit(f, shared_types);
+            }
+            opaque_types.extend(opaque.types);
         }
 
         let data_types: Vec<HaskellDataBridge> = shared_types
@@ -2789,9 +3159,23 @@ mod imp {
                 &shared_types.data_map,
                 &shared_types.ineligible_data,
             ) {
-                ineligible_exports.insert(exp.name, reason);
+                let ineligible = unsupported_data_in(&exp.scheme.ty, shared_types)
+                    .unwrap_or_else(|| HaskellIneligible::new(reason));
+                ineligible_exports.insert(exp.name, ineligible);
                 continue;
             }
+            if let Some(pred) = exp.scheme.preds.first() {
+                let arg = hs_ty_to_emet(&pred.ty, &shared_types.data_map, true);
+                let reason = format!(
+                    "class constraint {} {arg} is not supported at the Emet boundary",
+                    strip_hs_qual(&pred.class)
+                );
+                ineligible_exports.insert(exp.name, HaskellIneligible::wrapper(reason));
+                continue;
+            }
+            let mut opaque = OpaqueUses::default();
+            opaque.visit(&exp.scheme.ty, shared_types);
+            opaque_types.extend(opaque.types);
             let prefixed_core_symbol = if meta.defined_in_hs.contains(&exp.core_symbol) {
                 format!("{prefix}{}", exp.core_symbol)
             } else {
@@ -2804,46 +3188,40 @@ mod imp {
                 .unwrap_or(exp.arity);
             let wrapper_symbol = format!("{wrap_prefix}{}", sanitize_ident(&exp.name));
             let ret_wrapper_symbol = format!("{ret_prefix}{}", sanitize_ident(&exp.name));
-            let (param_tys, ret_ty) = split_hs_fun_ty(&exp.scheme.ty, &shared_types.data_map);
+            let (param_tys, ret_ty) =
+                split_hs_fun_ty(&exp.scheme.ty, &shared_types.data_map, poly_var);
             let emet_scheme = hs_scheme_to_emet(
                 &exp.scheme,
                 &shared_types.data_map,
                 !dep_name.starts_with("hs::"),
             );
 
-            if exp.scheme.preds.is_empty() {
-                bridge_gen.emit_emet_to_hs_wrapper(
-                    &wrapper_symbol,
-                    &prefixed_core_symbol,
-                    core_params_len,
-                    &param_tys,
-                    &ret_ty,
-                );
-                bridge_gen.emit_hs_ret_only_wrapper(
-                    &ret_wrapper_symbol,
-                    &prefixed_core_symbol,
-                    core_params_len,
-                    param_tys.len(),
-                    &ret_ty,
-                );
-            }
-
-            let wrapper_arity = if exp.scheme.preds.is_empty() {
-                param_tys.len()
-            } else {
-                exp.arity
-            };
+            bridge_gen.emit_emet_to_hs_wrapper(
+                &wrapper_symbol,
+                &prefixed_core_symbol,
+                core_params_len,
+                &param_tys,
+                &ret_ty,
+            );
+            bridge_gen.emit_hs_ret_only_wrapper(
+                &ret_wrapper_symbol,
+                &prefixed_core_symbol,
+                core_params_len,
+                param_tys.len(),
+                &ret_ty,
+            );
             exports.push(HaskellExportBridge {
                 name: exp.name,
                 raw_core_symbol: exp.core_symbol,
                 prefixed_core_symbol,
                 wrapper_symbol,
                 ret_wrapper_symbol,
-                arity: wrapper_arity,
+                arity: param_tys.len(),
                 core_params_len,
                 emet_scheme,
                 param_tys,
                 ret_ty,
+                opaque_vars: opaque.vars,
             });
         }
 
@@ -2864,6 +3242,7 @@ mod imp {
             exports,
             data_types,
             ineligible_exports,
+            opaque_types,
             core: emet_core,
         })
     }
@@ -2877,54 +3256,38 @@ mod imp {
         (params, ty.clone())
     }
 
-    fn is_opaque_hs_std_type(qualified_name: &str) -> bool {
-        let Some((mod_name, _)) = qualified_name.rsplit_once('.') else {
-            return false;
-        };
-        if qualified_name == "Prelude.Ordering" {
-            return false;
-        }
+    fn is_std_module(mod_name: &str) -> bool {
         mimoid_hs::program::BASE_LIBRARY
             .iter()
             .any(|(m, _)| *m == mod_name)
     }
 
-    fn boundary_mentions_data(ty: &HsBoundaryTy, qualified_name: &str, name: &str) -> bool {
-        match ty {
-            HsBoundaryTy::List(e) | HsBoundaryTy::Maybe(e) => {
-                boundary_mentions_data(e, qualified_name, name)
+    fn is_std_module_type(qualified_name: &str) -> bool {
+        qualified_name
+            .rsplit_once('.')
+            .is_some_and(|(mod_name, _)| is_std_module(mod_name))
+    }
+
+    fn is_opaque_hs_std_type(qualified_name: &str) -> bool {
+        qualified_name != "Prelude.Ordering" && is_std_module_type(qualified_name)
+    }
+
+    /// The first data type in `ty` whose declaration has an unsupported shape (ADR 0141).
+    fn unsupported_data_in(
+        ty: &hty::Ty,
+        shared: &SharedBoundaryTypes,
+    ) -> Option<HaskellIneligible> {
+        let mut found = None;
+        any_subterm(ty, &mut |t| {
+            if let (hty::Ty::Con(c), _) = t.spine()
+                && let Some(why) = shared.ineligible_data_reasons.get(c)
+                && why.help.is_some()
+            {
+                found = Some(why.clone());
             }
-            HsBoundaryTy::Either(l, r) => {
-                boundary_mentions_data(l, qualified_name, name)
-                    || boundary_mentions_data(r, qualified_name, name)
-            }
-            HsBoundaryTy::Tuple(elems) => elems
-                .iter()
-                .any(|e| boundary_mentions_data(e, qualified_name, name)),
-            HsBoundaryTy::Fun(p, r) => {
-                boundary_mentions_data(p, qualified_name, name)
-                    || boundary_mentions_data(r, qualified_name, name)
-            }
-            HsBoundaryTy::Data {
-                name: d_name,
-                qualified_name: d_qual,
-                args,
-            } => {
-                d_qual == qualified_name
-                    || d_name == name
-                    || args
-                        .iter()
-                        .any(|a| boundary_mentions_data(a, qualified_name, name))
-            }
-            HsBoundaryTy::Int
-            | HsBoundaryTy::Bool
-            | HsBoundaryTy::Char
-            | HsBoundaryTy::Unit
-            | HsBoundaryTy::Float
-            | HsBoundaryTy::ByteString
-            | HsBoundaryTy::Text
-            | HsBoundaryTy::Poly => false,
-        }
+            found.is_some()
+        });
+        found
     }
 
     fn ctor_hash_u32(name: &str) -> u32 {
@@ -3102,14 +3465,24 @@ mod imp {
 
     struct BridgeGen<'a> {
         prefix: &'a str,
-        data_types: &'a [HaskellDataBridge],
+        /// The data types that are rebuilt at the boundary, by qualified name.
+        transparent: BTreeMap<&'a str, &'a HaskellDataBridge>,
         ctor_tags: &'a BTreeMap<String, u32>,
         extra_funcs: Vec<FrontendFunc>,
         extra_ctors: Vec<FrontendCtor>,
         extra_builtins: Vec<FrontendBuiltin>,
         list_hs_to_emet_cache: BTreeMap<String, String>,
         list_emet_to_hs_cache: BTreeMap<String, String>,
+        /// Conversion functions of data types, by direction, qualified name, and type arguments.
+        data_conv_cache: BTreeMap<(ConvDir, String, Vec<HsBoundaryTy>), String>,
         seq: usize,
+    }
+
+    /// Direction of a boundary conversion.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ConvDir {
+        HsToEmet,
+        EmetToHs,
     }
 
     impl<'a> BridgeGen<'a> {
@@ -3120,13 +3493,18 @@ mod imp {
         ) -> Self {
             Self {
                 prefix,
-                data_types,
+                transparent: data_types
+                    .iter()
+                    .filter(|d| d.is_transparent())
+                    .map(|d| (d.qualified_name.as_str(), d))
+                    .collect(),
                 ctor_tags,
                 extra_funcs: Vec::new(),
                 extra_ctors: Vec::new(),
                 extra_builtins: Vec::new(),
                 list_hs_to_emet_cache: BTreeMap::new(),
                 list_emet_to_hs_cache: BTreeMap::new(),
+                data_conv_cache: BTreeMap::new(),
                 seq: 0,
             }
         }
@@ -3348,6 +3726,7 @@ mod imp {
                 | HsBoundaryTy::Char
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
+                | HsBoundaryTy::Param(_)
                 | HsBoundaryTy::Poly => forced,
                 HsBoundaryTy::ByteString => {
                     self.ensure_builtin("ByteString.fromBytes", 1);
@@ -3424,8 +3803,7 @@ mod imp {
                 HsBoundaryTy::Maybe(inner) => {
                     let hs_nothing = self.hs_tag_for("Prelude.Nothing");
                     let hs_just = self.hs_tag_for("Prelude.Just");
-                    let inner_body =
-                        self.conv_hs_to_emet(inner, FrontendExpr::Var("_v".to_owned()));
+                    let inner_body = self.conv_field_hs_to_emet(inner, "_v");
                     FrontendExpr::Case {
                         scrutinee: Box::new(forced),
                         alts: vec![
@@ -3462,8 +3840,8 @@ mod imp {
                         };
                     let hs_left = self.hs_tag_for(hs_left_name);
                     let hs_right = self.hs_tag_for(hs_right_name);
-                    let l_body = self.conv_hs_to_emet(l, FrontendExpr::Var("_v".to_owned()));
-                    let r_body = self.conv_hs_to_emet(r, FrontendExpr::Var("_v".to_owned()));
+                    let l_body = self.conv_field_hs_to_emet(l, "_v");
+                    let r_body = self.conv_field_hs_to_emet(r, "_v");
                     FrontendExpr::Case {
                         scrutinee: Box::new(forced),
                         alts: vec![
@@ -3500,7 +3878,7 @@ mod imp {
                     let fields: Vec<FrontendExpr> = bindings
                         .iter()
                         .zip(elems)
-                        .map(|(b, ety)| self.conv_hs_to_emet(ety, FrontendExpr::Var(b.clone())))
+                        .map(|(b, ety)| self.conv_field_hs_to_emet(ety, b))
                         .collect();
                     FrontendExpr::Case {
                         scrutinee: Box::new(forced),
@@ -3525,40 +3903,17 @@ mod imp {
                     }
                 }
                 HsBoundaryTy::Data {
-                    name,
                     qualified_name,
+                    args,
                     ..
-                } => {
-                    let Some(data) = self.transparent_data(name, qualified_name) else {
-                        return forced;
-                    };
-                    let mut alts = Vec::with_capacity(data.constructors.len());
-                    for c in &data.constructors {
-                        let bindings: Vec<String> =
-                            (0..c.arity).map(|i| format!("_f{i}")).collect();
-                        let fields: Vec<FrontendExpr> = (0..c.arity)
-                            .map(|i| {
-                                let bty = c.field_tys.get(i).unwrap_or(&HsBoundaryTy::Poly);
-                                self.conv_hs_to_emet(bty, FrontendExpr::Var(bindings[i].clone()))
-                            })
-                            .collect();
-                        alts.push(FrontendAlt {
-                            tag: c.hs_tag,
-                            ctor_name: c.hs_ctor_name.clone(),
-                            bindings,
-                            body: FrontendExpr::MakeCon {
-                                tag: c.emet_tag,
-                                ctor_name: c.name.clone(),
-                                fields,
-                            },
-                        });
-                    }
-                    FrontendExpr::Case {
-                        scrutinee: Box::new(forced),
-                        alts,
-                        default: None,
-                    }
-                }
+                } => match self.ensure_data_conv(ConvDir::HsToEmet, qualified_name, args) {
+                    Some(fn_name) => FrontendExpr::App {
+                        func: fn_name,
+                        args: vec![forced],
+                        is_tail: false,
+                    },
+                    None => forced,
+                },
             }
         }
 
@@ -3569,6 +3924,7 @@ mod imp {
                 | HsBoundaryTy::Char
                 | HsBoundaryTy::Unit
                 | HsBoundaryTy::Float
+                | HsBoundaryTy::Param(_)
                 | HsBoundaryTy::Poly => expr,
                 HsBoundaryTy::ByteString => {
                     self.ensure_builtin("ByteString.toBytes", 1);
@@ -3623,8 +3979,7 @@ mod imp {
                 HsBoundaryTy::Maybe(inner) => {
                     let hs_nothing = self.hs_tag_for("Prelude.Nothing");
                     let hs_just = self.hs_tag_for("Prelude.Just");
-                    let inner_body =
-                        self.conv_emet_to_hs(inner, FrontendExpr::Var("_v".to_owned()));
+                    let inner_body = self.conv_field_emet_to_hs(inner, "_v", "_hs_just");
                     FrontendExpr::Case {
                         scrutinee: Box::new(expr),
                         alts: vec![
@@ -3645,11 +4000,7 @@ mod imp {
                                 body: FrontendExpr::MakeCon {
                                     tag: hs_just,
                                     ctor_name: "Prelude.Just".to_owned(),
-                                    fields: vec![wrap_thunk_boundary(
-                                        "_hs_just",
-                                        CycleMode::Blackhole,
-                                        inner_body,
-                                    )],
+                                    fields: vec![inner_body],
                                 },
                             },
                         ],
@@ -3665,8 +4016,8 @@ mod imp {
                         };
                     let hs_left = self.hs_tag_for(hs_left_name);
                     let hs_right = self.hs_tag_for(hs_right_name);
-                    let l_body = self.conv_emet_to_hs(l, FrontendExpr::Var("_v".to_owned()));
-                    let r_body = self.conv_emet_to_hs(r, FrontendExpr::Var("_v".to_owned()));
+                    let l_body = self.conv_field_emet_to_hs(l, "_v", "_hs_left");
+                    let r_body = self.conv_field_emet_to_hs(r, "_v", "_hs_right");
                     FrontendExpr::Case {
                         scrutinee: Box::new(expr),
                         alts: vec![
@@ -3677,11 +4028,7 @@ mod imp {
                                 body: FrontendExpr::MakeCon {
                                     tag: hs_left,
                                     ctor_name: hs_left_name.to_owned(),
-                                    fields: vec![wrap_thunk_boundary(
-                                        "_hs_left",
-                                        CycleMode::Blackhole,
-                                        l_body,
-                                    )],
+                                    fields: vec![l_body],
                                 },
                             },
                             FrontendAlt {
@@ -3691,11 +4038,7 @@ mod imp {
                                 body: FrontendExpr::MakeCon {
                                     tag: hs_right,
                                     ctor_name: hs_right_name.to_owned(),
-                                    fields: vec![wrap_thunk_boundary(
-                                        "_hs_right",
-                                        CycleMode::Blackhole,
-                                        r_body,
-                                    )],
+                                    fields: vec![r_body],
                                 },
                             },
                         ],
@@ -3713,8 +4056,7 @@ mod imp {
                         .zip(elems)
                         .enumerate()
                         .map(|(i, (b, ety))| {
-                            let c = self.conv_emet_to_hs(ety, FrontendExpr::Var(b.clone()));
-                            wrap_thunk_boundary(format!("_hs_tf_{i}"), CycleMode::Blackhole, c)
+                            self.conv_field_emet_to_hs(ety, b, format!("_hs_tf_{i}"))
                         })
                         .collect();
                     FrontendExpr::Case {
@@ -3740,63 +4082,113 @@ mod imp {
                     }
                 }
                 HsBoundaryTy::Data {
-                    name,
                     qualified_name,
+                    args,
                     ..
-                } => {
-                    let Some(data) = self.transparent_data(name, qualified_name) else {
-                        return expr;
-                    };
-                    let mut alts = Vec::with_capacity(data.constructors.len());
-                    for c in &data.constructors {
-                        let bindings: Vec<String> =
-                            (0..c.arity).map(|i| format!("_f{i}")).collect();
-                        let fields: Vec<FrontendExpr> = (0..c.arity)
-                            .map(|i| {
-                                let bty = c.field_tys.get(i).unwrap_or(&HsBoundaryTy::Poly);
-                                let conv = self
-                                    .conv_emet_to_hs(bty, FrontendExpr::Var(bindings[i].clone()));
-                                wrap_thunk_boundary(
-                                    format!("_hs_df_{i}"),
-                                    CycleMode::Blackhole,
-                                    conv,
-                                )
-                            })
-                            .collect();
-                        alts.push(FrontendAlt {
-                            tag: c.emet_tag,
-                            ctor_name: c.name.clone(),
-                            bindings,
-                            body: FrontendExpr::MakeCon {
-                                tag: c.hs_tag,
-                                ctor_name: c.hs_ctor_name.clone(),
-                                fields,
-                            },
-                        });
-                    }
-                    FrontendExpr::Case {
-                        scrutinee: Box::new(expr),
-                        alts,
-                        default: None,
-                    }
-                }
+                } => match self.ensure_data_conv(ConvDir::EmetToHs, qualified_name, args) {
+                    Some(fn_name) => FrontendExpr::App {
+                        func: fn_name,
+                        args: vec![expr],
+                        is_tail: false,
+                    },
+                    None => expr,
+                },
             }
         }
 
-        fn transparent_data(&self, name: &str, qualified_name: &str) -> Option<HaskellDataBridge> {
-            let data = self
-                .data_types
-                .iter()
-                .find(|d| d.qualified_name == qualified_name || d.name == name)?;
-            if data.constructors.is_empty() || is_opaque_hs_std_type(&data.qualified_name) {
-                return None;
+        /// Converts one constructor field, bound to `var`, from Haskell to Emet.
+        fn conv_field_hs_to_emet(&mut self, ty: &HsBoundaryTy, var: &str) -> FrontendExpr {
+            self.conv_hs_to_emet(ty, FrontendExpr::Var(var.to_owned()))
+        }
+
+        /// Converts one constructor field, bound to `var`, from Emet to a Haskell thunk.
+        fn conv_field_emet_to_hs(
+            &mut self,
+            ty: &HsBoundaryTy,
+            var: &str,
+            thunk_name: impl Into<String>,
+        ) -> FrontendExpr {
+            let conv = self.conv_emet_to_hs(ty, FrontendExpr::Var(var.to_owned()));
+            wrap_thunk_boundary(thunk_name, CycleMode::Blackhole, conv)
+        }
+
+        /// The function that converts the data type `qualified_name` at `args`, or `None` when
+        /// the type is opaque. The name is registered before the body is made, so that a
+        /// recursive field calls the function itself (ADR 0141).
+        fn ensure_data_conv(
+            &mut self,
+            dir: ConvDir,
+            qualified_name: &str,
+            args: &[HsBoundaryTy],
+        ) -> Option<String> {
+            let data = *self.transparent.get(qualified_name)?;
+            let key = (dir, qualified_name.to_owned(), args.to_vec());
+            if let Some(existing) = self.data_conv_cache.get(&key) {
+                return Some(existing.clone());
             }
-            let self_recursive = data.constructors.iter().any(|c| {
-                c.field_tys
-                    .iter()
-                    .any(|f| boundary_mentions_data(f, &data.qualified_name, &data.name))
+            let label = match dir {
+                ConvDir::HsToEmet => "hs_to_emet",
+                ConvDir::EmetToHs => "emet_to_hs",
+            };
+            let fn_name = format!("{}__data_{label}_{}", self.prefix, self.seq);
+            self.seq += 1;
+            self.data_conv_cache.insert(key, fn_name.clone());
+
+            let alts = data
+                .constructors
+                .iter()
+                .map(|c| {
+                    let bindings: Vec<String> = (0..c.arity).map(|i| format!("_f{i}")).collect();
+                    let fields: Vec<FrontendExpr> = bindings
+                        .iter()
+                        .zip(&c.field_tys)
+                        .enumerate()
+                        .map(|(i, (b, ty))| {
+                            let ty = ty.instantiate(args);
+                            match dir {
+                                ConvDir::HsToEmet => self.conv_field_hs_to_emet(&ty, b),
+                                ConvDir::EmetToHs => {
+                                    self.conv_field_emet_to_hs(&ty, b, format!("_hs_df_{i}"))
+                                }
+                            }
+                        })
+                        .collect();
+                    let hs = (c.hs_tag, c.hs_ctor_name.clone());
+                    let emet = (c.emet_tag, c.name.clone());
+                    let (from, to) = match dir {
+                        ConvDir::HsToEmet => (hs, emet),
+                        ConvDir::EmetToHs => (emet, hs),
+                    };
+                    FrontendAlt {
+                        tag: from.0,
+                        ctor_name: from.1,
+                        bindings,
+                        body: FrontendExpr::MakeCon {
+                            tag: to.0,
+                            ctor_name: to.1,
+                            fields,
+                        },
+                    }
+                })
+                .collect();
+            self.extra_funcs.push(FrontendFunc {
+                name: fn_name.clone(),
+                is_pub: false,
+                params: vec!["x".to_owned()],
+                param_types: vec![FrontendValType::Unknown],
+                ret_type: FrontendValType::Unknown,
+                constraints: Vec::new(),
+                erased_params: BTreeSet::new(),
+                unique_params: BTreeSet::new(),
+                assumes: Vec::new(),
+                inline_hint: InlineHint::None,
+                body: FrontendExpr::Case {
+                    scrutinee: Box::new(FrontendExpr::Var("x".to_owned())),
+                    alts,
+                    default: None,
+                },
             });
-            (!self_recursive).then(|| data.clone())
+            Some(fn_name)
         }
 
         fn ensure_list_hs_to_emet(&mut self, elem: &HsBoundaryTy) -> String {
@@ -3809,7 +4201,7 @@ mod imp {
             self.seq += 1;
             self.list_hs_to_emet_cache.insert(key, fn_name.clone());
 
-            let head_conv = self.conv_hs_to_emet(elem, FrontendExpr::Var("h".to_owned()));
+            let head_conv = self.conv_field_hs_to_emet(elem, "h");
             let tail_conv = FrontendExpr::App {
                 func: fn_name.clone(),
                 args: vec![FrontendExpr::Var("t".to_owned())],
@@ -3880,7 +4272,7 @@ mod imp {
             self.seq += 1;
             self.list_emet_to_hs_cache.insert(key, fn_name.clone());
 
-            let head_conv = self.conv_emet_to_hs(elem, FrontendExpr::Var("h".to_owned()));
+            let head_conv = self.conv_field_emet_to_hs(elem, "h", "_hh");
             let tail_conv = FrontendExpr::App {
                 func: fn_name.clone(),
                 args: vec![FrontendExpr::Var("t".to_owned())],
@@ -3907,7 +4299,7 @@ mod imp {
                             tag: HS_TAG_CONS,
                             ctor_name: HS_CONS.to_owned(),
                             fields: vec![
-                                wrap_thunk_boundary("_hh", CycleMode::Blackhole, head_conv),
+                                head_conv,
                                 wrap_thunk_boundary("_ht", CycleMode::Blackhole, tail_conv),
                             ],
                         },
@@ -4011,7 +4403,7 @@ mod imp {
         ty: &hty::Ty,
         data_map: &BTreeMap<String, String>,
     ) -> HsBoundaryTy {
-        hs_ty_to_boundary(ty, data_map)
+        hs_ty_to_boundary(ty, data_map, poly_var)
     }
 
     #[cfg(test)]

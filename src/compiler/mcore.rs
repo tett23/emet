@@ -637,7 +637,10 @@ struct LowerCtx {
     generated_typeclass_funcs: BTreeSet<String>,
     constructor_funcs: BTreeMap<(Option<String>, String), String>,
     haskell_wrapper_to_raw: BTreeMap<String, (String, String)>,
-    haskell_export_params: BTreeMap<String, Vec<HsBoundaryTy>>,
+    /// Parameter types and return type of each wrapper.
+    haskell_export_tys: BTreeMap<String, (Vec<HsBoundaryTy>, HsBoundaryTy)>,
+    /// Qualified names of the Haskell data types that are rebuilt at the boundary (ADR 0141).
+    haskell_transparent_data: BTreeSet<String>,
     haskell_qualified_symbols: BTreeMap<(String, String), String>,
     haskell_ineligible_symbols: BTreeMap<(String, String), String>,
     /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
@@ -1005,7 +1008,8 @@ fn lower_modules_to_mcore_internal(
         generated_typeclass_funcs: BTreeSet::new(),
         constructor_funcs: BTreeMap::new(),
         haskell_wrapper_to_raw: BTreeMap::new(),
-        haskell_export_params: BTreeMap::new(),
+        haskell_export_tys: BTreeMap::new(),
+        haskell_transparent_data: BTreeSet::new(),
         haskell_qualified_symbols: BTreeMap::new(),
         haskell_ineligible_symbols: BTreeMap::new(),
         current_fn: String::new(),
@@ -1020,6 +1024,10 @@ fn lower_modules_to_mcore_internal(
         for dep in bundle.all_deps() {
             let dep_name = &dep.dep_name;
             for data in &dep.data_types {
+                if data.is_transparent() {
+                    ctx.haskell_transparent_data
+                        .insert(data.qualified_name.clone());
+                }
                 for ctor in &data.constructors {
                     ctx.ctors
                         .entry(ctor.name.clone())
@@ -1048,8 +1056,10 @@ fn lower_modules_to_mcore_internal(
                         exp.ret_wrapper_symbol.clone(),
                     ),
                 );
-                ctx.haskell_export_params
-                    .insert(exp.wrapper_symbol.clone(), exp.param_tys.clone());
+                ctx.haskell_export_tys.insert(
+                    exp.wrapper_symbol.clone(),
+                    (exp.param_tys.clone(), exp.ret_ty.clone()),
+                );
                 ctx.haskell_qualified_symbols.insert(
                     (dep_name.clone(), exp.name.clone()),
                     exp.wrapper_symbol.clone(),
@@ -1074,7 +1084,7 @@ fn lower_modules_to_mcore_internal(
             }
             for (sym, reason) in &dep.ineligible_exports {
                 ctx.haskell_ineligible_symbols
-                    .insert((dep_name.clone(), sym.clone()), reason.clone());
+                    .insert((dep_name.clone(), sym.clone()), reason.to_string());
             }
         }
     }
@@ -4025,7 +4035,14 @@ fn resolve_haskell_call_sym<'a>(
         .flatten()
 }
 
-fn is_direct_haskell_app(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> bool {
+/// Whether `expr` is a Haskell call whose raw result can be passed to a Haskell parameter of
+/// type `expected` without converting it to the Emet representation and back.
+fn is_direct_haskell_app(
+    ctx: &LowerCtx,
+    expr: &Expr,
+    scope: &FnLowerScope,
+    expected: &HsBoundaryTy,
+) -> bool {
     let mut rev_args = Vec::new();
     let mut head = expr;
     while let Expr::App(f, a) = head {
@@ -4036,22 +4053,24 @@ fn is_direct_haskell_app(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> b
     let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope) else {
         return false;
     };
-    let Some(param_tys) = ctx.haskell_export_params.get(wrapper_sym) else {
+    let Some((param_tys, ret_ty)) = ctx.haskell_export_tys.get(wrapper_sym) else {
         return false;
     };
     rev_args.len() == param_tys.len()
+        && expected.accepts_raw(ret_ty, &ctx.haskell_transparent_data)
         && rev_args.iter().zip(param_tys).all(|(a, pty)| {
-            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
+            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope, pty)
         })
 }
 
 fn lower_haskell_arg_thunked(
     ctx: &mut LowerCtx,
     expr: &crate::syntax::Spanned<Expr>,
+    expected: &HsBoundaryTy,
     scope: &FnLowerScope,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
-    if is_direct_haskell_app(ctx, &expr.node, scope) {
+    if is_direct_haskell_app(ctx, &expr.node, scope, expected) {
         lower_haskell_thunk_arg(ctx, &expr.node, scope, bag)
     } else {
         let lowered = lower_spanned_expr(ctx, expr, scope, false, bag)?;
@@ -4082,9 +4101,10 @@ fn lower_haskell_thunk_arg(
         .expect("verified Haskell call")
         .to_owned();
     let (raw_sym, _) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
+    let (param_tys, _) = ctx.haskell_export_tys[&wrapper_sym].clone();
     let mut call_args = Vec::with_capacity(rev_args.len());
-    for a in rev_args {
-        call_args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
+    for (a, pty) in rev_args.into_iter().zip(&param_tys) {
+        call_args.push(lower_haskell_arg_thunked(ctx, a, pty, scope, bag)?);
     }
     let tname = ctx.fresh("hs_thunk");
     Ok(CoreExpr::LetThunk {
@@ -4162,19 +4182,20 @@ fn lower_app_chain(
     rev_args.reverse();
 
     if let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope).map(str::to_owned)
-        && let Some(param_tys) = ctx.haskell_export_params.get(&wrapper_sym).cloned()
+        && let Some((param_tys, _)) = ctx.haskell_export_tys.get(&wrapper_sym).cloned()
         && rev_args.len() == param_tys.len()
         && rev_args
             .iter()
-            .any(|a| is_direct_haskell_app(ctx, &a.node, scope))
+            .zip(&param_tys)
+            .any(|(a, pty)| is_direct_haskell_app(ctx, &a.node, scope, pty))
         && rev_args.iter().zip(&param_tys).all(|(a, pty)| {
-            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
+            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope, pty)
         })
     {
         let (_, ret_wrapper) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
         let mut args = Vec::with_capacity(rev_args.len());
-        for a in &rev_args {
-            args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
+        for (a, pty) in rev_args.iter().zip(&param_tys) {
+            args.push(lower_haskell_arg_thunked(ctx, a, pty, scope, bag)?);
         }
         return Ok(CoreExpr::App {
             func: ret_wrapper,

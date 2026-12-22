@@ -8,11 +8,12 @@ mod typeclassopedia;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
-use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep};
+use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep, HaskellIneligible};
 use crate::module::{
     ImportItems, ModuleId, PackageOrigin, ProjectResolution,
     resolve_project_with_options_and_parallel,
@@ -1410,6 +1411,26 @@ pub(crate) struct ResolvedClassSites {
     /// References to constrained functions: type variable of the referenced
     /// scheme to the type it was instantiated with.
     pub(crate) calls: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
+    /// References to Haskell functions that have type variables (Emet ADR 0141).
+    pub(crate) haskell_refs: BTreeMap<ByteRange, HaskellRefSite>,
+}
+
+/// A polymorphic function of a Haskell module, as an imported name refers to it (Emet ADR 0141).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HaskellRef {
+    pub(crate) module_name: String,
+    pub(crate) name: String,
+    /// Type variables stored inside an opaque Haskell type, with the name of that type.
+    pub(crate) opaque_vars: BTreeMap<String, String>,
+}
+
+/// One reference to a polymorphic Haskell function (Emet ADR 0141).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HaskellRefSite {
+    pub(crate) target: Arc<HaskellRef>,
+    /// Type variable of the Haskell signature to the type it stands for at this reference.
+    /// `Ty::Meta` is left where the program does not decide the type.
+    pub(crate) type_args: BTreeMap<String, Ty>,
 }
 
 impl ResolvedClassSites {
@@ -1418,6 +1439,7 @@ impl ResolvedClassSites {
             && self.instances.is_empty()
             && self.params.is_empty()
             && self.calls.is_empty()
+            && self.haskell_refs.is_empty()
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
@@ -1425,6 +1447,7 @@ impl ResolvedClassSites {
         self.instances.extend(other.instances);
         self.params.extend(other.params);
         self.calls.extend(other.calls);
+        self.haskell_refs.extend(other.haskell_refs);
     }
 
     /// The head type constructor of the instance selected for `class_name` at `span`,
@@ -1770,7 +1793,13 @@ struct TypeEnv {
     unqualified_type_canonical: BTreeMap<String, String>,
     qualified_private: BTreeMap<String, BTreeSet<String>>,
     /// Exported Haskell names excluded at the Emet boundary, per module alias (ADR 0115).
-    qualified_ineligible: BTreeMap<String, BTreeMap<String, String>>,
+    qualified_ineligible: BTreeMap<String, BTreeMap<String, HaskellIneligible>>,
+    /// The polymorphic Haskell functions among `top_sigs` (Emet ADR 0141).
+    haskell_refs: BTreeMap<String, Arc<HaskellRef>>,
+    /// The polymorphic Haskell functions among `qualified_sigs` (Emet ADR 0141).
+    qualified_haskell_refs: BTreeMap<String, BTreeMap<String, Arc<HaskellRef>>>,
+    /// `Ty::Con` names of the opaque Haskell types of the project (Emet ADR 0141).
+    haskell_opaque_types: Arc<BTreeSet<String>>,
     default_types: Vec<Ty>,
     imported_typeclassopedia_data: BTreeSet<&'static str>,
     newtypes: BTreeMap<String, (Vec<String>, Ty)>,
@@ -1802,6 +1831,9 @@ impl TypeEnv {
             unqualified_type_canonical: BTreeMap::new(),
             qualified_private: BTreeMap::new(),
             qualified_ineligible: BTreeMap::new(),
+            haskell_refs: BTreeMap::new(),
+            qualified_haskell_refs: BTreeMap::new(),
+            haskell_opaque_types: Arc::default(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
             newtypes: BTreeMap::new(),
@@ -2960,7 +2992,7 @@ impl TypeEnv {
         primary_key: &str,
         fallback_key: Option<&str>,
         sym: &str,
-    ) -> Option<&str> {
+    ) -> Option<&HaskellIneligible> {
         self.qualified_ineligible
             .get(primary_key)
             .and_then(|m| m.get(sym))
@@ -2969,7 +3001,37 @@ impl TypeEnv {
                     .and_then(|fb| self.qualified_ineligible.get(fb))
                     .and_then(|m| m.get(sym))
             })
-            .map(String::as_str)
+    }
+
+    /// The Haskell function that `sym` refers to in the module that `qualified_sigs` finds
+    /// under `primary_key` or `fallback_key` (Emet ADR 0141).
+    fn qualified_haskell_ref(
+        &self,
+        primary_key: &str,
+        fallback_key: &str,
+        sym: &str,
+    ) -> Option<Arc<HaskellRef>> {
+        let key = if self.qualified_sigs.contains_key(primary_key) {
+            primary_key
+        } else {
+            fallback_key
+        };
+        self.qualified_haskell_refs.get(key)?.get(sym).cloned()
+    }
+
+    /// Whether Emet and Haskell represent the values of `ty` alike (Emet ADR 0141).
+    fn has_shared_haskell_form(&self, ty: &Ty) -> bool {
+        match ty.strip_refined() {
+            Ty::Int | Ty::Nat | Ty::Bool | Ty::Char | Ty::Unit => true,
+            ty @ (Ty::Con(_) | Ty::App(..)) => {
+                let mut head = ty;
+                while let Ty::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, Ty::Con(name) if self.haskell_opaque_types.contains(name))
+            }
+            _ => false,
+        }
     }
 
     fn load_haskell_dep_modules(
@@ -2987,13 +3049,13 @@ impl TypeEnv {
                 if let Some((mod_name, reason)) =
                     CompiledHaskellBundle::find_ineligible_named_export(deps, sym)
                 {
-                    bag.push(Diagnostic::error(
+                    bag.push(reason.annotate(Diagnostic::error(
                         DiagnosticCode::from_static("E03006"),
                         item_span.clone(),
                         format!(
                             "Haskell symbol `{sym}` from `{mod_name}` cannot cross the Emet boundary: {reason}"
                         ),
-                    ));
+                    )));
                 }
             }
         }
@@ -3060,11 +3122,26 @@ impl TypeEnv {
         }
 
         let mut mod_sigs = BTreeMap::new();
+        let mut mod_refs = BTreeMap::new();
         for exp in &dep.exports {
             mod_sigs.insert(exp.name.clone(), exp.emet_scheme.clone());
+            let haskell_ref = (!exp.emet_scheme.var_kinds.is_empty()).then(|| {
+                Arc::new(HaskellRef {
+                    module_name: dep.module_name.clone(),
+                    name: exp.name.clone(),
+                    opaque_vars: exp.opaque_vars.clone(),
+                })
+            });
+            if let Some(r) = &haskell_ref {
+                mod_refs.insert(exp.name.clone(), Arc::clone(r));
+            }
             if is_named_selected(&exp.name) {
                 self.top_sigs
                     .insert(exp.name.clone(), exp.emet_scheme.clone());
+                match haskell_ref {
+                    Some(r) => self.haskell_refs.insert(exp.name.clone(), r),
+                    None => self.haskell_refs.remove(&exp.name),
+                };
             }
         }
 
@@ -3080,6 +3157,12 @@ impl TypeEnv {
                     .entry(alias.clone())
                     .or_default()
                     .extend(mod_sigs.clone());
+                let refs = self
+                    .qualified_haskell_refs
+                    .entry(alias.clone())
+                    .or_default();
+                refs.retain(|name, _| !mod_sigs.contains_key(name));
+                refs.extend(mod_refs.clone());
                 self.qualified_type_kinds
                     .entry(alias.clone())
                     .or_default()
@@ -4156,6 +4239,7 @@ impl TypeEnv {
                 target.classes.insert(cls_name.clone(), cinfo.clone());
                 for mname in cinfo.methods.keys() {
                     if let Some(sig) = self.top_sigs.get(mname) {
+                        target.haskell_refs.remove(mname);
                         target.top_sigs.insert(mname.clone(), sig.clone());
                     }
                 }
@@ -4171,6 +4255,7 @@ impl TypeEnv {
         }
         for sname in &pub_sigs {
             if let Some(sig) = self.top_sigs.get(sname) {
+                target.haskell_refs.remove(sname);
                 target.top_sigs.insert(sname.clone(), sig.clone());
             }
         }
@@ -6657,6 +6742,12 @@ struct TypeEngine<'a> {
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
     pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
     resolved_class_sites: ResolvedClassSites,
+    /// References to polymorphic Haskell functions, with the inference variables of their
+    /// type variables (Emet ADR 0141).
+    pending_haskell_refs: Vec<(ByteRange, HaskellRefSite)>,
+    /// Inference variables that became the type variables of a local or top-level function
+    /// without a signature (Emet ADR 0141).
+    generalized_metas: BTreeSet<usize>,
     pending_indices: Vec<PendingIndexObligation>,
     numeric_metas: BTreeSet<usize>,
     case_scrutinees: BTreeMap<ByteRange, TypeExpr>,
@@ -6713,6 +6804,8 @@ impl<'a> TypeEngine<'a> {
             pending_classes: Vec::new(),
             pending_calls: Vec::new(),
             resolved_class_sites: ResolvedClassSites::default(),
+            pending_haskell_refs: Vec::new(),
+            generalized_metas: BTreeSet::new(),
             pending_indices: Vec::new(),
             numeric_metas: BTreeSet::new(),
             case_scrutinees: BTreeMap::new(),
@@ -7528,6 +7621,31 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn instantiate_scheme(&mut self, scheme: &Scheme, span: ByteRange) -> Ty {
+        self.instantiate_scheme_with_args(scheme, span).0
+    }
+
+    /// Instantiates the scheme of a name that may be a Haskell function, and records the
+    /// types its type variables stand for (Emet ADR 0141).
+    fn instantiate_imported(
+        &mut self,
+        scheme: &Scheme,
+        span: ByteRange,
+        target: Option<Arc<HaskellRef>>,
+    ) -> Ty {
+        let (ty, type_args) = self.instantiate_scheme_with_args(scheme, span);
+        if let Some(target) = target {
+            self.pending_haskell_refs
+                .push((span, HaskellRefSite { target, type_args }));
+        }
+        ty
+    }
+
+    /// Instantiates `scheme`, and returns the inference variable of each of its type variables.
+    fn instantiate_scheme_with_args(
+        &mut self,
+        scheme: &Scheme,
+        span: ByteRange,
+    ) -> (Ty, BTreeMap<String, Ty>) {
         let mut vars = BTreeSet::new();
         collect_free_vars(&scheme.ty, &mut vars);
         for c in &scheme.constraints {
@@ -7565,7 +7683,7 @@ impl<'a> TypeEngine<'a> {
         // A variable of a `forall` type, such as a rank-2 parameter, is instantiated
         // where it is used (Emet ADR 0076).
         let inst = self.instantiate_forall(&inst);
-        self.freshen_dep_effect_labels(&inst)
+        (self.freshen_dep_effect_labels(&inst), map)
     }
 
     /// Renames dependent parameters that label effects to fresh names, so that a reference
@@ -7810,7 +7928,7 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn generalize(
-        &self,
+        &mut self,
         ty: &Ty,
         env_metas: &BTreeSet<usize>,
         env_row_metas: &BTreeSet<usize>,
@@ -7821,6 +7939,7 @@ impl<'a> TypeEngine<'a> {
         for (idx, m) in ty_metas.difference(env_metas).enumerate() {
             map.insert(*m, Ty::Var(format!("__g{idx}")));
         }
+        self.generalized_metas.extend(map.keys().copied());
         let mut row_ids = BTreeSet::new();
         self.collect_all_row_meta_ids(ty, &mut row_ids);
         let row_map: BTreeMap<usize, RowTail> = row_ids
@@ -9151,7 +9270,16 @@ impl<'a> TypeEngine<'a> {
             Expr::Var(name) => {
                 refs.insert(name.clone());
                 if let Some(scheme) = scope.get(name) {
-                    let inst = self.instantiate_scheme(scheme, span);
+                    // A local binding hides the imported name, so compare the scheme itself.
+                    let is_top = self
+                        .env
+                        .top_sigs
+                        .get(name)
+                        .is_some_and(|top| std::ptr::eq(top, scheme));
+                    let target = is_top
+                        .then(|| self.env.haskell_refs.get(name).cloned())
+                        .flatten();
+                    let inst = self.instantiate_imported(scheme, span, target);
                     if let Ty::Eff(eff, inner) = inst {
                         self.record_effect_site(span, &eff);
                         if let Err(err) =
@@ -9206,7 +9334,8 @@ impl<'a> TypeEngine<'a> {
                         .or_else(|| self.env.qualified_sigs.get(&segs[0]))
                     {
                         if let Some(scheme) = mod_map.get(sym) {
-                            let inst = self.instantiate_scheme(scheme, span);
+                            let target = self.env.qualified_haskell_ref(&mod_key, &segs[0], sym);
+                            let inst = self.instantiate_imported(scheme, span, target);
                             if let Ty::Eff(eff, inner) = inst {
                                 self.record_effect_site(span, &eff);
                                 if let Err(err) = self.unify_effect_site(
@@ -9232,14 +9361,14 @@ impl<'a> TypeEngine<'a> {
                         self.env
                             .qualified_ineligible_reason(&mod_key, Some(&segs[0]), sym)
                     {
-                        self.bag.push(Diagnostic::error(
+                        self.bag.push(reason.annotate(Diagnostic::error(
                             DiagnosticCode::from_static("E03006"),
                             span_for(self.file, self.source, span),
                             format!(
                                 "Haskell symbol `{}` cannot cross the Emet boundary: {reason}",
                                 segs.join(".")
                             ),
-                        ));
+                        )));
                         return self.fresh_meta();
                     }
                 }
@@ -9524,7 +9653,10 @@ impl<'a> TypeEngine<'a> {
                         .or_else(|| self.env.qualified_sigs.get(fallback_alias))
                     {
                         if let Some(scheme) = mod_map.get(field) {
-                            let inst = self.instantiate_scheme(scheme, span);
+                            let target =
+                                self.env
+                                    .qualified_haskell_ref(&mod_key, fallback_alias, field);
+                            let inst = self.instantiate_imported(scheme, span, target);
                             if let Ty::Eff(eff, inner) = inst {
                                 self.record_effect_site(span, &eff);
                                 if let Err(err) = self.unify_effect_site(
@@ -9564,13 +9696,13 @@ impl<'a> TypeEngine<'a> {
                             Some(fallback_alias),
                             field,
                         ) {
-                            self.bag.push(Diagnostic::error(
+                            self.bag.push(reason.annotate(Diagnostic::error(
                                 DiagnosticCode::from_static("E03006"),
                                 span_for(self.file, self.source, span),
                                 format!(
                                     "Haskell symbol `{mod_key}.{field}` cannot cross the Emet boundary: {reason}"
                                 ),
-                            ));
+                            )));
                             return self.fresh_meta();
                         }
                         self.bag.push(Diagnostic::error(
@@ -11655,6 +11787,42 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// Resolves the types that the type variables of the referenced Haskell functions stand
+    /// for, and rejects a type that would be stored inside an opaque Haskell type in the Emet
+    /// representation (Emet ADR 0141 I6).
+    fn resolve_haskell_refs(&mut self) {
+        for (span, mut site) in std::mem::take(&mut self.pending_haskell_refs) {
+            for ty in site.type_args.values_mut() {
+                *ty = self.resolve(ty);
+            }
+            let rejected = site.target.opaque_vars.iter().find_map(|(var, opaque)| {
+                let ty = site.type_args.get(var)?;
+                let allowed = match ty {
+                    // An undecided type has no value, unless a caller of the enclosing
+                    // function chooses it.
+                    Ty::Meta { id, .. } => !self.generalized_metas.contains(id),
+                    _ => self.env.has_shared_haskell_form(ty),
+                };
+                (!allowed).then_some((var, opaque, ty))
+            });
+            if let Some((var, opaque, ty)) = rejected {
+                let name = &site.target.name;
+                let shown = normalize_display_ty(self, ty);
+                self.bag.push(
+                    Diagnostic::error(
+                        DiagnosticCode::from_static("E03006"),
+                        span_for(self.file, self.source, span),
+                        format!(
+                            "Haskell symbol `{name}` cannot cross the Emet boundary: type variable {var} of {name} is {shown} here, but it is stored inside opaque Haskell type {opaque}"
+                        ),
+                    )
+                    .with_help(crate::haskell_import::HELP_CONCRETE_FUNCTION),
+                );
+            }
+            self.resolved_class_sites.haskell_refs.insert(span, site);
+        }
+    }
+
     fn entails_class(
         &self,
         goal: &ClassConstraint,
@@ -12884,11 +13052,18 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         }
     };
 
+    let haskell_opaque_types: Arc<BTreeSet<String>> = Arc::new(
+        compiled_haskell
+            .all_deps()
+            .flat_map(|dep| dep.opaque_types.iter().cloned())
+            .collect(),
+    );
     for mod_id in &order {
         let Some((file_label, src, module)) = parsed.get(mod_id) else {
             continue;
         };
         let mut env = TypeEnv::new(Some(mod_id.clone()));
+        env.haskell_opaque_types = Arc::clone(&haskell_opaque_types);
         env.resolved_class_sites = Some(ResolvedClassSites::default());
         if let Some(imports) = res.module_imports.get(mod_id) {
             for imp in imports {
@@ -14136,6 +14311,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                         dedup.push(v);
                     }
                 }
+                env.haskell_refs.remove(mname);
                 env.top_sigs.insert(
                     mname.clone(),
                     Scheme {
@@ -14442,6 +14618,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 ));
             } else {
                 let scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
+                env.haskell_refs.remove(name);
                 env.top_sigs.insert(name.clone(), scheme);
                 top_sig_exprs.insert(name.clone(), (ty.node.clone(), decl.span));
             }
@@ -15155,6 +15332,13 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_pending_applications();
     engine.resolve_pending_indices();
     engine.resolve_class_constraints(&assumed_classes);
+    if let Some(fn_ty) = &inferred_top_fn_ty {
+        // The caller chooses the types left undecided in a function without a signature.
+        let mut undecided = BTreeSet::new();
+        engine.collect_metas(fn_ty, &mut undecided);
+        engine.generalized_metas.extend(undecided);
+    }
+    engine.resolve_haskell_refs();
 
     // 3b. Higher-order QTT multiplicity & closure capture checks (ADR 0092)
     {

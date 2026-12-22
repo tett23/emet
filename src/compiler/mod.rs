@@ -1762,13 +1762,13 @@ fn register_haskell_import_bindings_modules(
                     hs_deps, sym,
                 )
             {
-                bag.push(Diagnostic::error(
+                bag.push(reason.annotate(Diagnostic::error(
                     DiagnosticCode::from_static("E03006"),
                     item_span.clone(),
                     format!(
                         "Haskell symbol `{sym}` from `{mod_name}` cannot cross the Emet boundary: {reason}"
                     ),
-                ));
+                )));
             }
         }
     }
