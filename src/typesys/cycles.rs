@@ -8,7 +8,9 @@
 //! `E02126`. Only the strict positions of ADR 0135 make edges, so the check
 //! never rejects a binding that could produce a value.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::TypeEnv;
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, Span};
 use crate::syntax::{
@@ -52,8 +54,37 @@ enum Binding {
 
 type Frame = BTreeMap<String, Binding>;
 
-#[derive(Default)]
-struct Graph {
+/// The calls of Haskell functions, whose arguments are deferred (Emet ADR 0142).
+#[derive(Clone, Copy)]
+struct HaskellCalls<'a> {
+    env: &'a TypeEnv,
+    /// The arguments that may have an effect, which are evaluated before the call.
+    eager_args: &'a BTreeSet<ByteRange>,
+}
+
+impl HaskellCalls<'_> {
+    /// Whether the application of `head` defers its argument `arg` at the position `index`.
+    fn defers(self, head: &Expr, scopes: &[Frame], index: usize, arg: &Spanned<Expr>) -> bool {
+        let is_deferred_position = match head {
+            Expr::Var(name) => {
+                lookup(scopes, name).is_none() && self.env.haskell_refs.contains_key(name)
+            }
+            Expr::Con(name) => self
+                .env
+                .haskell_ctors
+                .get(name)
+                .is_some_and(|strict| !strict.get(index).copied().unwrap_or(false)),
+            Expr::Qualified(_) | Expr::FieldAccess { .. } => {
+                self.env.names_haskell_function(head).is_some()
+            }
+            _ => false,
+        };
+        is_deferred_position && !self.eager_args.contains(&arg.span)
+    }
+}
+
+struct Graph<'a> {
+    haskell: HaskellCalls<'a>,
     nodes: Vec<Node>,
     edges: Vec<Vec<Edge>>,
 }
@@ -63,9 +94,15 @@ pub(super) fn check_non_productive_cycles(
     file: &str,
     source: &str,
     module: &Module,
+    env: &TypeEnv,
+    eager_args: &BTreeSet<ByteRange>,
     bag: &mut DiagnosticBag,
 ) {
-    let mut graph = Graph::default();
+    let mut graph = Graph {
+        haskell: HaskellCalls { env, eager_args },
+        nodes: Vec::new(),
+        edges: Vec::new(),
+    };
     let top_items: Vec<(&FunEq, ByteRange)> = module
         .decls
         .iter()
@@ -98,7 +135,7 @@ pub(super) fn check_non_productive_cycles(
 /// node it defines (only the first equation of a 0-arity name defines one).
 /// `sigs` are the top-level signatures, which can declare `lazy` parameters.
 fn bind_frame(
-    graph: &mut Graph,
+    graph: &mut Graph<'_>,
     source: &str,
     items: &[(&FunEq, ByteRange)],
     sigs: &[(&str, &TypeExpr)],
@@ -135,7 +172,13 @@ fn bind_frame(
 
 /// Records the edges of `owner` (when `eq` defines a node) and visits the
 /// `where` bindings of `eq`.
-fn visit_eq(graph: &mut Graph, source: &str, eq: &FunEq, outer: &[Frame], owner: Option<usize>) {
+fn visit_eq(
+    graph: &mut Graph<'_>,
+    source: &str,
+    eq: &FunEq,
+    outer: &[Frame],
+    owner: Option<usize>,
+) {
     let params: Frame = eq
         .params
         .iter()
@@ -157,7 +200,7 @@ fn visit_eq(graph: &mut Graph, source: &str, eq: &FunEq, outer: &[Frame], owner:
     let scopes: Vec<Frame> = outer.iter().cloned().chain([params, where_frame]).collect();
     if let Some(id) = owner {
         let mut out = Vec::new();
-        strict_body(&eq.body, &scopes, &mut out);
+        strict_body(&eq.body, graph.haskell, &scopes, &mut out);
         graph.edges[id].extend(out);
     }
     for ((weq, _), owner) in where_items.iter().zip(owners) {
@@ -196,21 +239,27 @@ fn lookup<'a>(scopes: &'a [Frame], name: &str) -> Option<&'a Binding> {
 
 /// The strict positions of a right-hand side: the whole expression, the
 /// condition of the first guard, or the scrutinee of `with`.
-fn strict_body(body: &EqBody, scopes: &[Frame], out: &mut Vec<Edge>) {
+fn strict_body(body: &EqBody, haskell: HaskellCalls<'_>, scopes: &[Frame], out: &mut Vec<Edge>) {
     match body {
-        EqBody::Simple(expr) => strict(expr, scopes, None, out),
+        EqBody::Simple(expr) => strict(expr, haskell, scopes, None, out),
         EqBody::Guarded(branches) => {
             if let Some(GuardCond::Expr(cond)) = branches.first().map(|b| &b.node.cond.node) {
-                strict(cond, scopes, None, out);
+                strict(cond, haskell, scopes, None, out);
             }
         }
-        EqBody::With { scrutinee, .. } => strict(scrutinee, scopes, None, out),
+        EqBody::With { scrutinee, .. } => strict(scrutinee, haskell, scopes, None, out),
     }
 }
 
 /// Collects the references to nodes in the strict positions of `expr`.
 /// `field` is the innermost constructor field that contains `expr`.
-fn strict(expr: &Spanned<Expr>, scopes: &[Frame], field: Option<Field>, out: &mut Vec<Edge>) {
+fn strict(
+    expr: &Spanned<Expr>,
+    haskell: HaskellCalls<'_>,
+    scopes: &[Frame],
+    field: Option<Field>,
+    out: &mut Vec<Edge>,
+) {
     let as_field = |inner: &Spanned<Expr>| {
         Some(Field {
             ctor: expr.span,
@@ -230,7 +279,7 @@ fn strict(expr: &Spanned<Expr>, scopes: &[Frame], field: Option<Field>, out: &mu
         }
         Expr::App(..) => {
             let (head, args) = spine(expr);
-            strict(head, scopes, field, out);
+            strict(head, haskell, scopes, field, out);
             let lazy = match &head.node {
                 Expr::Var(name) => match lookup(scopes, name) {
                     Some(Binding::Fun(lazy)) => lazy.clone(),
@@ -240,7 +289,9 @@ fn strict(expr: &Spanned<Expr>, scopes: &[Frame], field: Option<Field>, out: &mu
             };
             let is_ctor = matches!(head.node, Expr::Con(_));
             for (i, arg) in args.into_iter().enumerate() {
-                if lazy.get(i).copied().unwrap_or(false) {
+                if lazy.get(i).copied().unwrap_or(false)
+                    || haskell.defers(&head.node, scopes, i, arg)
+                {
                     continue;
                 }
                 let ctx = if is_ctor {
@@ -252,47 +303,48 @@ fn strict(expr: &Spanned<Expr>, scopes: &[Frame], field: Option<Field>, out: &mu
                 } else {
                     field
                 };
-                strict(arg, scopes, ctx, out);
+                strict(arg, haskell, scopes, ctx, out);
             }
         }
         Expr::BinOp { op, lhs, rhs } => match op {
-            BinOp::And | BinOp::Or => strict(lhs, scopes, field, out),
+            BinOp::And | BinOp::Or => strict(lhs, haskell, scopes, field, out),
             BinOp::Cons => {
-                strict(lhs, scopes, as_field(lhs), out);
-                strict(rhs, scopes, as_field(rhs), out);
+                strict(lhs, haskell, scopes, as_field(lhs), out);
+                strict(rhs, haskell, scopes, as_field(rhs), out);
             }
             _ => {
-                strict(lhs, scopes, field, out);
-                strict(rhs, scopes, field, out);
+                strict(lhs, haskell, scopes, field, out);
+                strict(rhs, haskell, scopes, field, out);
             }
         },
-        Expr::Ternary { cond, .. } => strict(cond, scopes, field, out),
-        Expr::Case { scrutinee, .. } => strict(scrutinee, scopes, field, out),
+        Expr::Ternary { cond, .. } => strict(cond, haskell, scopes, field, out),
+        Expr::Case { scrutinee, .. } => strict(scrutinee, haskell, scopes, field, out),
         Expr::Tuple(items) | Expr::List(items) => {
             for item in items {
-                strict(item, scopes, as_field(item), out);
+                strict(item, haskell, scopes, as_field(item), out);
             }
         }
+        Expr::Record { name, .. } if haskell.env.haskell_ctors.contains_key(name) => {}
         Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             for (_, value) in fields {
-                strict(value, scopes, as_field(value), out);
+                strict(value, haskell, scopes, as_field(value), out);
             }
         }
         Expr::RecordUpdate { base, ops } => {
-            strict(base, scopes, field, out);
+            strict(base, haskell, scopes, field, out);
             for op in ops {
-                strict(&op.value, scopes, as_field(&op.value), out);
+                strict(&op.value, haskell, scopes, as_field(&op.value), out);
             }
         }
-        Expr::FieldAccess { target, .. } => strict(target, scopes, field, out),
-        Expr::Neg(inner) => strict(inner, scopes, field, out),
-        Expr::Assume { body, .. } => strict(body, scopes, field, out),
+        Expr::FieldAccess { target, .. } => strict(target, haskell, scopes, field, out),
+        Expr::Neg(inner) => strict(inner, haskell, scopes, field, out),
+        Expr::Assume { body, .. } => strict(body, haskell, scopes, field, out),
         Expr::Perform { args, .. } => {
             for arg in args {
-                strict(arg, scopes, field, out);
+                strict(arg, haskell, scopes, field, out);
             }
         }
-        Expr::Handle { body, .. } => strict(body, scopes, field, out),
+        Expr::Handle { body, .. } => strict(body, haskell, scopes, field, out),
         Expr::Lazy(_)
         | Expr::Lambda { .. }
         | Expr::Qualified(_)
@@ -334,7 +386,7 @@ fn name_range(source: &str, span: ByteRange, name: &str) -> ByteRange {
 }
 
 /// Tarjan's strongly connected components, in the order they complete.
-fn strongly_connected(graph: &Graph) -> Vec<Vec<usize>> {
+fn strongly_connected(graph: &Graph<'_>) -> Vec<Vec<usize>> {
     struct State {
         index: Vec<Option<usize>>,
         low: Vec<usize>,
@@ -343,7 +395,7 @@ fn strongly_connected(graph: &Graph) -> Vec<Vec<usize>> {
         next: usize,
         comps: Vec<Vec<usize>>,
     }
-    fn visit(graph: &Graph, st: &mut State, v: usize) {
+    fn visit(graph: &Graph<'_>, st: &mut State, v: usize) {
         st.index[v] = Some(st.next);
         st.low[v] = st.next;
         st.next += 1;
@@ -389,7 +441,7 @@ fn strongly_connected(graph: &Graph) -> Vec<Vec<usize>> {
 }
 
 /// The shortest cycle through `start` inside `comp`, as `(from, edge)` pairs.
-fn shortest_cycle(graph: &Graph, comp: &[usize], start: usize) -> Option<Vec<(usize, Edge)>> {
+fn shortest_cycle(graph: &Graph<'_>, comp: &[usize], start: usize) -> Option<Vec<(usize, Edge)>> {
     let mut parent: BTreeMap<usize, (usize, Edge)> = BTreeMap::new();
     let mut queue = VecDeque::from([start]);
     while let Some(u) = queue.pop_front() {
@@ -425,7 +477,12 @@ fn span_at(file: &str, source: &str, range: ByteRange) -> Span {
     }
 }
 
-fn cycle_diagnostic(graph: &Graph, file: &str, source: &str, comp: &[usize]) -> Option<Diagnostic> {
+fn cycle_diagnostic(
+    graph: &Graph<'_>,
+    file: &str,
+    source: &str,
+    comp: &[usize],
+) -> Option<Diagnostic> {
     let start = *comp
         .iter()
         .min_by_key(|&&v| graph.nodes[v].name_range.start)?;

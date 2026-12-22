@@ -1779,6 +1779,37 @@ stdlib/Function.emet	withLinear	(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1
 stdlib/Function.emet	withLinearEither	(Unit -> <|e> r) -> (r %1 -> <|e> Unit) -> (r %1 -> <|e> ((Either (r, b)) (r, a))) -> <|e> ((Either b) a)
 stdlib/Functor.emet	replace	Functor f => a -> (f b) -> (f a)
 stdlib/Functor.emet	void	Functor f => (f a) -> (f Unit)
+stdlib/Haskell.emet	fromBool	Bool -> hs::Prelude::Bool
+stdlib/Haskell.emet	fromByteString	ByteString -> hs::Data::ByteString::ByteString
+stdlib/Haskell.emet	fromChar	Char -> hs::Prelude::Char
+stdlib/Haskell.emet	fromEither	((Either a) b) -> ((hs::Prelude::Either a) b)
+stdlib/Haskell.emet	fromFun	(a -> b) -> ((hs::Prelude::Fn a) b)
+stdlib/Haskell.emet	fromFun2	(a -> (b -> c)) -> ((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c))
+stdlib/Haskell.emet	fromInt	Int -> hs::Prelude::Int
+stdlib/Haskell.emet	fromList	List a -> (hs::Prelude::List a)
+stdlib/Haskell.emet	fromMaybe	Maybe a -> (hs::Prelude::Maybe a)
+stdlib/Haskell.emet	fromOrdering	Int -> hs::Prelude::Ordering
+stdlib/Haskell.emet	fromPair	(a, b) -> ((hs::Prelude::Tuple2 a) b)
+stdlib/Haskell.emet	fromString	String -> (hs::Prelude::List hs::Prelude::Char)
+stdlib/Haskell.emet	fromText	Text -> hs::Data::Text::Text
+stdlib/Haskell.emet	fromTriple	(a, b, c) -> (((hs::Prelude::Tuple3 a) b) c)
+stdlib/Haskell.emet	fromUnit	Unit -> hs::Prelude::Unit
+stdlib/Haskell.emet	toBool	hs::Prelude::Bool -> Bool
+stdlib/Haskell.emet	toByteString	hs::Data::ByteString::ByteString -> ByteString
+stdlib/Haskell.emet	toChar	hs::Prelude::Char -> Char
+stdlib/Haskell.emet	toEither	((hs::Prelude::Either a) b) -> ((Either a) b)
+stdlib/Haskell.emet	toFun	((hs::Prelude::Fn a) b) -> a -> b
+stdlib/Haskell.emet	toFun2	((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c)) -> a -> b -> c
+stdlib/Haskell.emet	toInt	hs::Prelude::Int -> Int
+stdlib/Haskell.emet	toList	(hs::Prelude::List a) -> List a
+stdlib/Haskell.emet	toMaybe	(hs::Prelude::Maybe a) -> Maybe a
+stdlib/Haskell.emet	toOrdering	hs::Prelude::Ordering -> Int
+stdlib/Haskell.emet	toPair	((hs::Prelude::Tuple2 a) b) -> (a, b)
+stdlib/Haskell.emet	toString	(hs::Prelude::List hs::Prelude::Char) -> String
+stdlib/Haskell.emet	toText	hs::Data::Text::Text -> Text
+stdlib/Haskell.emet	toTriple	(((hs::Prelude::Tuple3 a) b) c) -> (a, b, c)
+stdlib/Haskell.emet	toUnit	hs::Prelude::Unit -> Unit
+stdlib/Haskell.emet	uncons	(hs::Prelude::List a) -> Maybe (a, (hs::Prelude::List a))
 stdlib/Identity.emet	runIdentity	(Identity a) -> a
 stdlib/Int.emet	abs	Int -> Int
 stdlib/Int.emet	add16	Int16 -> Int16 -> Int16

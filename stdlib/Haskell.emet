@@ -1,0 +1,67 @@
+-- Conversions between the types of Emet and the types of Haskell (ADR 0153).
+-- `from…` makes a Haskell value from an Emet value, and `to…` the other way around.
+-- A type variable stands for a type of Haskell: these functions change the outer shape only.
+
+pub fromInt :: Int -> hs::Prelude::Int
+
+pub toInt :: hs::Prelude::Int -> Int
+
+pub fromChar :: Char -> hs::Prelude::Char
+
+-- Stops the program on a number that is not a Unicode scalar value.
+pub toChar :: hs::Prelude::Char -> Char
+
+pub fromBool :: Bool -> hs::Prelude::Bool
+
+pub toBool :: hs::Prelude::Bool -> Bool
+
+pub fromOrdering :: Int -> hs::Prelude::Ordering
+
+pub toOrdering :: hs::Prelude::Ordering -> Int
+
+pub fromUnit :: () -> hs::Prelude::Unit
+
+pub toUnit :: hs::Prelude::Unit -> ()
+
+pub fromString :: String -> hs::Prelude::String
+
+-- Stops the program like `toChar`.
+pub toString :: hs::Prelude::String -> String
+
+pub fromText :: Text -> hs::Data::Text::Text
+
+pub toText :: hs::Data::Text::Text -> Text
+
+pub fromByteString :: ByteString -> hs::Data::ByteString::ByteString
+
+pub toByteString :: hs::Data::ByteString::ByteString -> ByteString
+
+pub fromList :: List a -> hs::Prelude::List a
+
+pub toList :: hs::Prelude::List a -> List a
+
+pub uncons :: hs::Prelude::List a -> Maybe (a, hs::Prelude::List a)
+
+pub fromMaybe :: Maybe a -> hs::Prelude::Maybe a
+
+pub toMaybe :: hs::Prelude::Maybe a -> Maybe a
+
+pub fromEither :: Either a b -> hs::Prelude::Either a b
+
+pub toEither :: hs::Prelude::Either a b -> Either a b
+
+pub fromPair :: (a, b) -> hs::Prelude::Tuple2 a b
+
+pub toPair :: hs::Prelude::Tuple2 a b -> (a, b)
+
+pub fromTriple :: (a, b, c) -> hs::Prelude::Tuple3 a b c
+
+pub toTriple :: hs::Prelude::Tuple3 a b c -> (a, b, c)
+
+pub fromFun :: (a -> b) -> hs::Prelude::Fn a b
+
+pub toFun :: hs::Prelude::Fn a b -> a -> b
+
+pub fromFun2 :: (a -> b -> c) -> hs::Prelude::Fn a (hs::Prelude::Fn b c)
+
+pub toFun2 :: hs::Prelude::Fn a (hs::Prelude::Fn b c) -> a -> b -> c

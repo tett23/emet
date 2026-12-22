@@ -1738,6 +1738,16 @@ fn register_haskell_import_bindings_modules(
         match items {
             ImportItems::Empty => {}
             ImportItems::Named(names) => {
+                for data in &hs_dep.data_types {
+                    let is_named = |name: &str| names.iter().any(|(n, _)| n == name);
+                    for ctor in &data.constructors {
+                        if is_named(&data.name) || is_named(&ctor.name) {
+                            imported_symbols
+                                .entry(ctor.name.clone())
+                                .or_insert_with(|| ctor.hs_ctor_name.clone());
+                        }
+                    }
+                }
                 for (sym, _) in names {
                     if let Some(exp) = hs_dep.exports.iter().find(|e| e.name == *sym) {
                         imported_symbols
@@ -1747,6 +1757,14 @@ fn register_haskell_import_bindings_modules(
                 }
             }
             ImportItems::Module | ImportItems::All => {
+                // `import h` brings the constructors only through `import h::{..}`.
+                if matches!(items, ImportItems::All) {
+                    for ctor in hs_dep.data_types.iter().flat_map(|d| &d.constructors) {
+                        imported_symbols
+                            .entry(ctor.name.clone())
+                            .or_insert_with(|| ctor.hs_ctor_name.clone());
+                    }
+                }
                 for exp in &hs_dep.exports {
                     imported_symbols
                         .entry(exp.name.clone())
@@ -1762,13 +1780,13 @@ fn register_haskell_import_bindings_modules(
                     hs_deps, sym,
                 )
             {
-                bag.push(Diagnostic::error(
+                bag.push(reason.annotate(Diagnostic::error(
                     DiagnosticCode::from_static("E03006"),
                     item_span.clone(),
                     format!(
                         "Haskell symbol `{sym}` from `{mod_name}` cannot cross the Emet boundary: {reason}"
                     ),
-                ));
+                )));
             }
         }
     }

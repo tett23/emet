@@ -489,16 +489,30 @@ impl Program {
         } else {
             "function"
         };
-        let diagnostic = Machine::err(
-            "E08007",
-            format!("Haskell {kind} `{qualified}` cannot run in `emet test`"),
-        )
-        .with_help(
-            "`emet test` uses the Emet evaluator, which cannot run Haskell code; test this function through a program built with `emet build`",
-        );
-        HASKELL_FAILURE.set(Some(diagnostic.clone()));
-        Some(Box::new(diagnostic))
+        Some(haskell_failure_of(kind, qualified))
     }
+}
+
+/// The failure of a test that calls `name`, the canonical name of a function of the standard
+/// library, when it is a function of `std::Haskell` (Emet ADR 0153).
+pub(super) fn std_haskell_failure(name: &str) -> Option<Box<Diagnostic>> {
+    let function = name.strip_prefix("Haskell.")?;
+    Some(haskell_failure_of(
+        "function",
+        &format!("std::Haskell::{function}"),
+    ))
+}
+
+fn haskell_failure_of(kind: &str, qualified: &str) -> Box<Diagnostic> {
+    let diagnostic = Machine::err(
+        "E08007",
+        format!("Haskell {kind} `{qualified}` cannot run in `emet test`"),
+    )
+    .with_help(
+        "`emet test` uses the Emet evaluator, which cannot run Haskell code; test this function through a program built with `emet build`",
+    );
+    HASKELL_FAILURE.set(Some(diagnostic.clone()));
+    Box::new(diagnostic)
 }
 
 impl ModuleScope {
