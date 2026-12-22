@@ -1,6 +1,6 @@
 # ADR 0001: 言語核と構文および数値と評価モデルの確定
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md","docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"パーサ再帰深度上限 MAX_SYNTAX_DEPTH、Lean 4 停止性検証、peg-hs rc8 CBOR 復号、および空の取り込み構文 import M () を追加"},{"part":"実装すること","by":["docs/adr/0031-complete-stdlib-and-unreserve-golem-types.md"],"kind":"replace","note":"Golem固有修飾語および組版IR型E01013除外の撤廃"},{"part":"実装しないこと","by":["docs/adr/0079-lambda-expressions.md"],"kind":"replace","note":"無名ラムダ式を実装しないことから外し、式のラムダを足す"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0009-sandbox-path-containment-and-recursion-bounds.md","docs/adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md","docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"パーサ再帰深度上限 MAX_SYNTAX_DEPTH、Lean 4 停止性検証、peg-hs rc8 CBOR 復号、および空の取り込み構文 import M () を追加"},{"part":"実装すること","by":["docs/adr/0031-complete-stdlib-and-unreserve-golem-types.md"],"kind":"replace","note":"Golem固有修飾語および組版IR型E01013除外の撤廃"},{"part":"実装しないこと","by":["docs/adr/0079-lambda-expressions.md"],"kind":"replace","note":"無名ラムダ式を実装しないことから外し、式のラムダを足す"},{"part":"実装すること 4 と実装しないこと","by":["docs/adr/0146-add-float-and-double-types.md"],"kind":"replace","note":"浮動小数点数を言語仕様から除く部分を置き換え、Float と Double を加える。Nat <: Int <: Rat の階層と正確さは変えない"}]
 
 ## 文脈
 

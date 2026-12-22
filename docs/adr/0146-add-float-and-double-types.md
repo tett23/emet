@@ -1,6 +1,6 @@
 # ADR 0146: 浮動小数点数の型 `Float` と `Double` を加える
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

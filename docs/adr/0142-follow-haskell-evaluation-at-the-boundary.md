@@ -1,6 +1,6 @@
 # ADR 0142: Haskell の値と引数を、Haskell の評価戦略のまま境界で受け渡す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
