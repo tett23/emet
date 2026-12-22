@@ -1569,6 +1569,7 @@ fn is_lowered_standard_class(class: &str) -> bool {
             | "ArrowApply"
             | "ArrowZero"
             | "Category"
+            | "Foldable"
     )
 }
 
@@ -1588,6 +1589,7 @@ pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
         ("Arrow" | "ArrowApply", "__Fun") => "__Fun",
         ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => "Kleisli",
         ("Category", "Op") => "Op",
+        ("Foldable", "List") => "List",
         (_, "ByteString") => "ByteString",
         (_, "Text") => "Text",
         _ => return Vec::new(),
