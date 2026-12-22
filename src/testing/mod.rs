@@ -5,6 +5,7 @@ pub mod doc;
 pub mod emet_bridge;
 pub mod exhaustive;
 pub mod golden;
+mod project;
 pub mod prop;
 pub mod runner;
 pub mod sandbox;

@@ -12758,11 +12758,14 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_and_profi
         allowed_effects,
         profile,
         true,
+        &[],
     )
 }
 
 /// Resolves and typechecks all modules in an `emet.toml` project with optional
 /// phase profiling (`ADR 0039`) and explicit parallel parsing control (`ADR 0098`).
+/// When `roots` is not empty, only the modules reachable from those files are checked
+/// (Emet ADR 0145).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
     dir: &Path,
@@ -12773,6 +12776,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
     allowed_effects: Option<&BTreeSet<String>>,
     mut profile: Option<&mut TypeCheckProfile>,
     parallel_parse: bool,
+    roots: &[PathBuf],
 ) -> ProjectCheckOutput {
     let total_timer = profile
         .as_ref()
@@ -12782,13 +12786,14 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         .iter()
         .map(|h| (h.module_name.as_str(), h))
         .collect();
-    let res = resolve_project_with_options_and_parallel(
+    let mut res = resolve_project_with_options_and_parallel(
         dir,
         overlay,
         provider,
         host_modules,
         closure_only,
         parallel_parse,
+        roots,
     );
     let mut bag = res.diagnostics.clone();
     let mut parsed: BTreeMap<ModuleId, (String, String, Module)> = BTreeMap::new();
@@ -12806,6 +12811,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
     };
 
     let mut mod_envs: BTreeMap<ModuleId, TypeEnv> = BTreeMap::new();
+    let mut root_asts = std::mem::take(&mut res.roots.asts);
 
     let to_parse: Vec<(ModuleId, String, &str)> = order
         .iter()
@@ -12820,6 +12826,10 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
                 (mod_id.package == PackageOrigin::Current).then(|| module_id_file_label(mod_id))
             })?;
             let src = res.sources.get(&file_label)?;
+            if let Some(ast) = root_asts.remove(mod_id) {
+                parsed.insert(mod_id.clone(), (file_label, src.to_owned(), ast));
+                return None;
+            }
             Some((mod_id.clone(), file_label, src))
         })
         .collect();

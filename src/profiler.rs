@@ -643,6 +643,8 @@ pub struct TestCaseProfileEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TestRunProfile {
     pub files_count: usize,
+    /// Modules parsed for the run, imported ones included (Emet ADR 0145).
+    pub parsed_modules: usize,
     pub cases_count: usize,
     pub passed_count: usize,
     pub failed_count: usize,
@@ -704,8 +706,9 @@ impl TestRunProfile {
         let mut out = String::with_capacity(768);
         let _ = write!(
             out,
-            "{{\"files_count\":{},\"cases_count\":{},\"passed_count\":{},\"failed_count\":{},\"skipped_count\":{},\"list_only\":{},\"discovery_us\":{},\"parse_us\":{},\"typecheck\":",
+            "{{\"files_count\":{},\"parsed_modules\":{},\"cases_count\":{},\"passed_count\":{},\"failed_count\":{},\"skipped_count\":{},\"list_only\":{},\"discovery_us\":{},\"parse_us\":{},\"typecheck\":",
             self.files_count,
+            self.parsed_modules,
             self.cases_count,
             self.passed_count,
             self.failed_count,

@@ -464,6 +464,7 @@ impl EmbedEngine {
             self.eval_config.allowed_effects.as_ref(),
             None,
             parallel_parse,
+            &[],
         );
         if checked.bag.has_errors(false) || checked.resolution.topological_order.is_none() {
             return Err(checked.bag);
@@ -573,49 +574,10 @@ impl EmbedEngine {
             let Some(m) = parsed_modules.get(mod_id) else {
                 continue;
             };
-            let mut aliases = vec![mod_id.to_string()];
-            if !mod_id.segments.is_empty() {
-                aliases.push(mod_id.segments.join("::"));
-            }
-            if let Some(last) = mod_id.segments.last() {
-                aliases.push(last.clone());
-                let mut chars = last.chars();
-                if let Some(first) = chars.next() {
-                    aliases.push(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
-                }
-            }
-            aliases.sort();
-            aliases.dedup();
-            let mut resolved_imports = Vec::new();
-            if let Some(imports) = res.module_imports.get(mod_id) {
-                for imp in imports {
-                    if matches!(imp.items, ImportItems::Empty) {
-                        continue;
-                    }
-                    if let Some(target_id) = res.resolve_import_target(mod_id, imp, &host_names) {
-                        let syn_items = match &imp.items {
-                            ImportItems::Module => SyntaxImportItems::Module,
-                            ImportItems::All => SyntaxImportItems::All,
-                            ImportItems::Named(list) => SyntaxImportItems::Named(
-                                list.iter().map(|(n, _)| n.clone()).collect(),
-                            ),
-                            ImportItems::Empty => SyntaxImportItems::Empty,
-                        };
-                        resolved_imports.push(ResolvedEvalImport {
-                            target_key: target_id.to_string(),
-                            items: syn_items,
-                        });
-                    }
-                }
-            }
             imported.push(ImportedEvalModule {
-                module_key: mod_id.to_string(),
-                aliases,
-                module: m.clone(),
                 import_all: entry_import_all.contains(mod_id),
                 import_named: entry_import_named.get(mod_id).cloned(),
-                export_unqualified: false,
-                resolved_imports,
+                ..imported_eval_module(&res, mod_id, m.clone(), &host_names)
             });
         }
 
@@ -825,6 +787,61 @@ impl EmbedEngine {
             abi: out.abi,
             profile,
         })
+    }
+}
+
+/// The evaluation input for `module`, with its imports resolved. The entry names that
+/// an [`EmbedEngine`] program imports from it are left out.
+pub(crate) fn imported_eval_module(
+    res: &ProjectResolution,
+    mod_id: &ModuleId,
+    module: Module,
+    host_names: &BTreeSet<String>,
+) -> ImportedEvalModule {
+    let mut aliases = vec![mod_id.to_string()];
+    if !mod_id.segments.is_empty() {
+        aliases.push(mod_id.segments.join("::"));
+    }
+    if let Some(last) = mod_id.segments.last() {
+        aliases.push(last.clone());
+        let mut chars = last.chars();
+        if let Some(first) = chars.next() {
+            aliases.push(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    let mut resolved_imports = Vec::new();
+    if let Some(imports) = res.module_imports.get(mod_id) {
+        for imp in imports {
+            if matches!(imp.items, ImportItems::Empty) {
+                continue;
+            }
+            if let Some(target_id) = res.resolve_import_target(mod_id, imp, host_names) {
+                let syn_items = match &imp.items {
+                    ImportItems::Module => SyntaxImportItems::Module,
+                    ImportItems::All => SyntaxImportItems::All,
+                    ImportItems::Named(list) => {
+                        SyntaxImportItems::Named(list.iter().map(|(n, _)| n.clone()).collect())
+                    }
+                    ImportItems::Empty => SyntaxImportItems::Empty,
+                };
+                resolved_imports.push(ResolvedEvalImport {
+                    target_key: target_id.to_string(),
+                    items: syn_items,
+                    qualified: imp.relative_path.is_none(),
+                });
+            }
+        }
+    }
+    ImportedEvalModule {
+        module_key: mod_id.to_string(),
+        aliases,
+        module,
+        import_all: false,
+        import_named: None,
+        export_unqualified: false,
+        resolved_imports,
     }
 }
 
