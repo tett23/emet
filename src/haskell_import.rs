@@ -2740,6 +2740,7 @@ mod imp {
             module_name,
             exports: hs_exports,
             data_types: hs_data,
+            instances: _,
         } = interface;
         let prefix = prefix.to_owned();
 
