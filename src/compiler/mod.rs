@@ -1318,6 +1318,7 @@ fn build_single_file_mcore_ir_profiled(
             let _ = stderr.write_all(rendered.as_bytes());
             1
         })?;
+    mcore_ir::render_single_file_origins(&mut lowered.program, &file_label, &source);
     let stats = if cfg.optimize {
         optimize_mcore(&mut lowered.program)
     } else {
@@ -1445,14 +1446,24 @@ pub(crate) fn lower_parsed_modules_with_res_and_haskell(
         });
     }
 
-    match compiled_haskell {
+    let mut lowered = match compiled_haskell {
         Some(bundle) => lower_modules_to_mcore_with_haskell(
             &inputs,
             Some(resolved_class_sites.clone()),
             Some(bundle),
         ),
         None => lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone())),
-    }
+    }?;
+    // Each cycle origin names its file and position (Emet ADR 0135).
+    crate::compiler::mcore::render_cyclic_origins(&mut lowered.program, &|module_id| {
+        let (_, file) = res
+            .module_files
+            .iter()
+            .find(|(id, _)| id.to_string() == module_id)?;
+        let source = res.sources.get(file)?;
+        Some((file.clone(), source.to_owned()))
+    });
+    Ok(lowered)
 }
 
 pub(crate) fn emit_mcore_ir_from_project_modules_with_haskell(

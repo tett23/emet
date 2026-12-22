@@ -605,6 +605,8 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                 }),
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
 
     let mut prog_a = program.clone();

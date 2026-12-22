@@ -9,7 +9,7 @@ use emet::compiler::mcore_ir::{
 };
 use emet::diagnostic::DiagnosticCode;
 
-const EXPECTED_MIMOID_REV: &str = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+const EXPECTED_MIMOID_REV: &str = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 
 fn has_diag_code(err: &emet::diagnostic::DiagnosticBag, code: &'static str) -> bool {
     let expected = DiagnosticCode::from_static(code);
@@ -36,6 +36,8 @@ fn minimal_func_with_ret_type(ret_type: FrontendValType) -> FrontendCoreModule {
             inline_hint: FrontendInlineHint::None,
             body: FrontendExpr::IntLit(0),
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     }
 }
 
@@ -114,6 +116,8 @@ fn adr0113_i2_valtype_bytes_and_simd_v2_roundtrip() {
                 inline_hint: FrontendInlineHint::None,
                 body: FrontendExpr::Var("x".to_owned()),
             }],
+            origins: Vec::new(),
+            cafs: Default::default(),
         };
 
         let bytes = module.to_binary_bytes().expect("encode v2 module");

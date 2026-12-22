@@ -17,7 +17,7 @@ use emet::haskell_import::{
 use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
 
-const EXPECTED_MIMOID_REV: &str = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+const EXPECTED_MIMOID_REV: &str = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -551,7 +551,8 @@ main = checkAll
 #[test]
 fn adr0123_host_call_v2_roundtrip_and_flag_guard() {
     assert_eq!(MCORE_BIN_FLAG_HOST_CALL_V2, 0x0080);
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x00FF);
+    // Emet ADR 0135 adds the origins (0x0100) and CAF (0x0200) tables.
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
 
     let module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION_V2,
@@ -576,6 +577,8 @@ fn adr0123_host_call_v2_roundtrip_and_flag_guard() {
                 args: vec![FrontendExpr::Var("x".to_owned())],
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let bytes = module.to_binary_bytes().expect("encode HostCall v2");
     assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 2);

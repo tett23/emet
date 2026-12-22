@@ -60,6 +60,83 @@ impl Purity {
 pub enum CycleMode {
     StrictCycleError,
     Blackhole,
+    /// A `Blackhole` thunk whose cycle is reported with the text of the
+    /// origin at this index of [`CoreProgram::origins`] (mimoid root ADR 0161,
+    /// Emet ADR 0135).
+    BlackholeAt(u32),
+}
+
+impl CycleMode {
+    /// Whether the thunk detects a cycle at run time (`Blackhole` or
+    /// `BlackholeAt`).
+    #[must_use]
+    pub const fn is_blackhole(self) -> bool {
+        matches!(self, Self::Blackhole | Self::BlackholeAt(_))
+    }
+}
+
+/// The binding a run-time cycle is reported for (Emet ADR 0135). `site` is the
+/// binding's name and the source range of its right-hand side in the module
+/// `module_id`; an origin without a site is an explicit `lazy` thunk outside
+/// any 0-arity binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreOrigin {
+    pub module_id: String,
+    pub site: Option<(String, ByteRange)>,
+    /// The text a compiled program writes to standard error when the cycle is
+    /// detected. It names the binding, and holds its file and position once
+    /// [`render_cyclic_origins`] has seen the source.
+    pub message: String,
+}
+
+impl CoreOrigin {
+    fn new(module_id: &str, site: Option<(String, ByteRange)>) -> Self {
+        let message = format!("error[E04102]: {}\n", cyclic_origin_message(site.as_ref()));
+        Self {
+            module_id: module_id.to_owned(),
+            site,
+            message,
+        }
+    }
+}
+
+/// The message of the tree evaluator's `E04102` for the binding `site`.
+fn cyclic_origin_message(site: Option<&(String, ByteRange)>) -> String {
+    site.map_or_else(
+        || "cyclic evaluation detected in `where` or `lazy` thunk".to_owned(),
+        |(name, _)| {
+            format!("cyclic evaluation detected: `{name}` is demanded while it is being evaluated")
+        },
+    )
+}
+
+/// Renders each origin of `program` as the `E04102` diagnostic of the tree
+/// evaluator, with the file and position that `locate` gives for the
+/// origin's module (Emet ADR 0135). `locate` returns the file label and the
+/// source text; an origin it cannot locate keeps the message without a
+/// position.
+pub fn render_cyclic_origins(
+    program: &mut CoreProgram,
+    locate: &dyn Fn(&str) -> Option<(String, String)>,
+) {
+    for origin in &mut program.origins {
+        let Some((_, range)) = &origin.site else {
+            continue;
+        };
+        let Some((file, source)) = locate(&origin.module_id) else {
+            continue;
+        };
+        if range.end > source.len() || range.start > range.end {
+            continue;
+        }
+        let diag = Diagnostic::error(
+            DiagnosticCode::from_static("E04102"),
+            Span::from_source(&file, &source, range.start, range.end),
+            cyclic_origin_message(origin.site.as_ref()),
+        );
+        let sources = crate::diagnostic::SourceMap::new().with(file, source);
+        origin.message = crate::diagnostic::format_human(&[diag], &sources, false);
+    }
 }
 
 /// Primitive operations in `mCore`.
@@ -435,6 +512,11 @@ pub struct CoreFunc {
 pub struct CoreProgram {
     pub funcs: Vec<CoreFunc>,
     pub ctors: BTreeMap<String, CtorMeta>,
+    /// Origins of the `BlackholeAt` thunks and of the CAFs (Emet ADR 0135).
+    pub origins: Vec<CoreOrigin>,
+    /// Top-level 0-arity bindings that are CAFs (Emet ADR 0134), by function
+    /// name, with the index of their origin in `origins`.
+    pub cafs: BTreeMap<String, u32>,
 }
 
 /// Optimization pass telemetry reported by `--stats`.
@@ -558,9 +640,37 @@ struct LowerCtx {
     /// Whether the program writes `lazy e`, whose thunk can then be any value
     /// that an operation demands (Emet ADR 0134).
     keeps_lazy_thunks: bool,
+    /// Origins recorded while lowering (Emet ADR 0135).
+    origins: Vec<CoreOrigin>,
+    /// The CAFs found so far, by function name, with their origin.
+    cafs: BTreeMap<String, u32>,
+    /// The origin of the 0-arity binding whose right-hand side is being
+    /// lowered, which an explicit `lazy` thunk in it reports.
+    current_origin: Option<u32>,
+    /// The origin without a site, shared by the other `lazy` thunks.
+    generic_origin: Option<u32>,
 }
 
 impl LowerCtx {
+    fn push_origin(&mut self, module_id: &str, site: Option<(String, ByteRange)>) -> u32 {
+        let id = u32::try_from(self.origins.len()).unwrap_or(u32::MAX);
+        self.origins.push(CoreOrigin::new(module_id, site));
+        id
+    }
+
+    /// The origin an explicit `lazy` thunk reports.
+    fn lazy_origin(&mut self) -> u32 {
+        if let Some(id) = self.current_origin {
+            return id;
+        }
+        if let Some(id) = self.generic_origin {
+            return id;
+        }
+        let id = self.push_origin("", None);
+        self.generic_origin = Some(id);
+        id
+    }
+
     fn lower_ctor_application(
         &mut self,
         module_id: &str,
@@ -894,6 +1004,10 @@ fn lower_modules_to_mcore_internal(
         haskell_ineligible_symbols: BTreeMap::new(),
         current_fn: String::new(),
         keeps_lazy_thunks: false,
+        origins: Vec::new(),
+        cafs: BTreeMap::new(),
+        current_origin: None,
+        generic_origin: None,
     };
 
     if let Some(bundle) = haskell_bundle {
@@ -1288,6 +1402,7 @@ fn lower_modules_to_mcore_internal(
     }
 
     for pfn in pending_fns {
+        ctx.current_origin = None;
         let arity = pfn.eqs.first().map_or(0, |e| e.params.len());
         let return_type = pfn
             .full_sig
@@ -1313,6 +1428,19 @@ fn lower_modules_to_mcore_internal(
         }
 
         if pfn.constraints.is_empty() {
+            // A top-level 0-arity binding of a plain value type is a CAF
+            // (Emet ADR 0134); its cycle reports its name (Emet ADR 0135).
+            let caf_origin = (arity == 0
+                && return_type
+                    .as_ref()
+                    .is_some_and(TypeExpr::is_caf_value_type))
+            .then(|| pfn.eqs.first().and_then(|eq| eq_body_range(&eq.body)))
+            .flatten()
+            .map(|range| ctx.push_origin(&pfn.module_id, Some((pfn.source_name.clone(), range))));
+            if let Some(origin) = caf_origin {
+                ctx.cafs.insert(pfn.core_name.clone(), origin);
+            }
+            ctx.current_origin = caf_origin;
             let scope = FnLowerScope {
                 module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
@@ -1391,7 +1519,12 @@ fn lower_modules_to_mcore_internal(
             lazy::force_demanded_values_in(&mut funcs);
         }
         Ok(LoweredPackage {
-            program: CoreProgram { funcs, ctors },
+            program: CoreProgram {
+                funcs,
+                ctors,
+                origins: ctx.origins,
+                cafs: ctx.cafs,
+            },
             func_constraints,
             compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
         })
@@ -2056,6 +2189,12 @@ fn lower_function(
         .map(|i| format!("_arg_{i}"))
         .collect();
     let outer_fn = std::mem::replace(&mut ctx.current_fn, name.to_owned());
+    // A `lazy` thunk in a function with parameters belongs to no 0-arity
+    // binding (Emet ADR 0135).
+    let outer_origin = ctx.current_origin;
+    if arity > 0 {
+        ctx.current_origin = None;
+    }
     let lowered = lower_function_body(
         ctx,
         name,
@@ -2067,7 +2206,18 @@ fn lower_function(
         bag,
     );
     ctx.current_fn = outer_fn;
+    ctx.current_origin = outer_origin;
     lowered
+}
+
+/// The source range of the right-hand side of an equation, which the tree
+/// evaluator's `E04102` points at (Emet ADR 0135).
+fn eq_body_range(body: &EqBody) -> Option<ByteRange> {
+    match body {
+        EqBody::Simple(expr) => Some(expr.span),
+        EqBody::Guarded(branches) => branches.first().map(|b| b.span),
+        EqBody::With { scrutinee, .. } => Some(scrutinee.span),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2083,6 +2233,7 @@ fn lower_function_body(
 ) -> Result<CoreFunc, DiagnosticBag> {
     // Collect where bindings from the last equation (visible across all equations).
     let mut where_thunks: Vec<(String, CoreExpr)> = Vec::new();
+    let mut where_origins: BTreeMap<String, u32> = BTreeMap::new();
     let mut fn_scope = parent_scope.clone();
 
     if let Some(last_eq) = eqs.last() {
@@ -2146,8 +2297,16 @@ fn lower_function_body(
                 {
                     fn_scope.var_types.insert(wname.clone(), ty);
                 }
-                let val = lower_eq_body(ctx, &weqs[0].body, &fn_scope, true, bag)?;
-                where_thunks.push((wname.clone(), val));
+                let origin = eq_body_range(&weqs[0].body).map(|range| {
+                    ctx.push_origin(&fn_scope.module_id, Some((wname.clone(), range)))
+                });
+                let outer_origin = std::mem::replace(&mut ctx.current_origin, origin);
+                let val = lower_eq_body(ctx, &weqs[0].body, &fn_scope, true, bag);
+                ctx.current_origin = outer_origin;
+                if let Some(origin) = origin {
+                    where_origins.insert(wname.clone(), origin);
+                }
+                where_thunks.push((wname.clone(), val?));
             }
         }
 
@@ -2216,7 +2375,7 @@ fn lower_function_body(
     if !cyclic_where.is_empty() {
         // A binding that requests itself is a thunk whose references are
         // forced, so that a cycle is `E04102` (Emet ADR 0134).
-        body = lazy::cyclic_where_letrec(where_thunks, &cyclic_where, body);
+        body = lazy::cyclic_where_letrec(where_thunks, &cyclic_where, &where_origins, body);
     } else if has_forward_or_mutual_where {
         let bindings = where_thunks
             .into_iter()
@@ -3319,7 +3478,7 @@ fn lower_expr(
             ctx.keeps_lazy_thunks = true;
             Ok(CoreExpr::LetThunk {
                 name: tname.clone(),
-                cycle_mode: CycleMode::Blackhole,
+                cycle_mode: CycleMode::BlackholeAt(ctx.lazy_origin()),
                 value: Box::new(val),
                 body: Box::new(CoreExpr::Var(tname)),
             })

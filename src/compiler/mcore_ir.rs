@@ -28,6 +28,11 @@ pub const MCORE_BIN_FLAG_MUT_EXC_V2: u16 = 0x0010;
 pub const MCORE_BIN_FLAG_UNIQUE_V2: u16 = 0x0020;
 pub const MCORE_BIN_FLAG_INLINE_HINT_V2: u16 = 0x0040;
 pub const MCORE_BIN_FLAG_HOST_CALL_V2: u16 = 0x0080;
+/// The module carries an `origins` table and may use `CycleMode::BlackholeAt`
+/// (mimoid root ADR 0161).
+pub const MCORE_BIN_FLAG_ORIGINS_V2: u16 = 0x0100;
+/// The module carries a `cafs` table (mimoid root ADR 0162).
+pub const MCORE_BIN_FLAG_CAFS_V2: u16 = 0x0200;
 pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_BIGINT_LITS
     | MCORE_BIN_FLAG_LETREC
@@ -35,7 +40,9 @@ pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_MUT_EXC_V2
     | MCORE_BIN_FLAG_UNIQUE_V2
     | MCORE_BIN_FLAG_INLINE_HINT_V2
-    | MCORE_BIN_FLAG_HOST_CALL_V2;
+    | MCORE_BIN_FLAG_HOST_CALL_V2
+    | MCORE_BIN_FLAG_ORIGINS_V2
+    | MCORE_BIN_FLAG_CAFS_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
 pub const MAX_EXACT_INT_WORDS: usize = 64;
 
@@ -215,6 +222,26 @@ pub struct FrontendCoreModule {
     pub builtins: Vec<FrontendBuiltin>,
     pub host_effects: Vec<FrontendHostEffect>,
     pub funcs: Vec<FrontendFunc>,
+    /// Texts written when a `BlackholeAt` thunk or a CAF is found in a cycle,
+    /// indexed by origin (mimoid root ADR 0161, Emet ADR 0135).
+    pub origins: Vec<FrontendOrigin>,
+    /// 0-arity functions evaluated once per run (mimoid root ADR 0162, Emet
+    /// ADR 0134).
+    pub cafs: Vec<FrontendCafDecl>,
+}
+
+/// The text a compiled program writes for a cycle (mimoid root ADR 0161).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendOrigin {
+    pub cyclic_message: String,
+}
+
+/// A 0-arity function that is a CAF, with the origin its cycle reports
+/// (mimoid root ADR 0162).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendCafDecl {
+    pub func: String,
+    pub origin: Option<u32>,
 }
 
 /// Function inlining hint in `mcore-ir v2` (wire flag `0x0040`).
@@ -919,6 +946,12 @@ impl FrontendCoreModule {
                     || f.inline_hint != FrontendInlineHint::None
                     || expr_has_v2_only(&f.body)
             })
+            || self.has_origins_v2()
+            || !self.cafs.is_empty()
+    }
+
+    fn has_origins_v2(&self) -> bool {
+        !self.origins.is_empty() || self.funcs.iter().any(|f| expr_has_blackhole_at(&f.body))
     }
 
     fn effective_binary_header(&self) -> (u16, u16) {
@@ -967,6 +1000,12 @@ impl FrontendCoreModule {
             }
             if has_host_call_v2 {
                 flags |= MCORE_BIN_FLAG_HOST_CALL_V2;
+            }
+            if self.has_origins_v2() {
+                flags |= MCORE_BIN_FLAG_ORIGINS_V2;
+            }
+            if !self.cafs.is_empty() {
+                flags |= MCORE_BIN_FLAG_CAFS_V2;
             }
             (MCORE_IR_SCHEMA_VERSION_V2 as u16, flags)
         } else {
@@ -1071,9 +1110,54 @@ impl FrontendCoreModule {
             }
             check_expr_bigint_bounds(&f.body)?;
             check_expr_letrec_bounds(&f.body)?;
+            if expr_has_origin_out_of_range(&f.body, self.origins.len()) {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "func '{}' uses a BlackholeAt origin out of range for {} origin(s)",
+                        f.name,
+                        self.origins.len()
+                    ),
+                ));
+            }
         }
+        self.validate_cafs()?;
 
         self.validate_expr_depth(MCORE_MAX_EXPR_DEPTH)
+    }
+
+    /// Rejects CAFs naming a missing function, a function with parameters,
+    /// a function named twice, or an origin out of range (mimoid root ADR
+    /// 0162).
+    fn validate_cafs(&self) -> Result<(), DiagnosticBag> {
+        let mut seen = BTreeSet::new();
+        for caf in &self.cafs {
+            let Some(func) = self.funcs.iter().find(|f| f.name == caf.func) else {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!("CAF '{}' names no function", caf.func),
+                ));
+            };
+            if !func.params.is_empty() {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!("CAF '{}' has parameters", caf.func),
+                ));
+            }
+            if !seen.insert(caf.func.as_str()) {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!("CAF '{}' is declared twice", caf.func),
+                ));
+            }
+            if caf.origin.is_some_and(|o| o as usize >= self.origins.len()) {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!("CAF '{}' has an origin out of range", caf.func),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Verifies iteratively that all function bodies stay within `max_depth`.
@@ -1126,6 +1210,16 @@ impl FrontendCoreModule {
                 strings.intern(constraint_pred_var(a));
             }
             collect_expr_strings(&f.body, &mut strings);
+        }
+        if flags & MCORE_BIN_FLAG_ORIGINS_V2 != 0 {
+            for o in &self.origins {
+                strings.intern(&o.cyclic_message);
+            }
+        }
+        if flags & MCORE_BIN_FLAG_CAFS_V2 != 0 {
+            for c in &self.cafs {
+                strings.intern(&c.func);
+            }
         }
 
         let mut out = Vec::new();
@@ -1232,6 +1326,26 @@ impl FrontendCoreModule {
                 encode_constraint_pred(pred, &strings, &mut out);
             }
             encode_expr(&f.body, &strings, &mut out);
+        }
+
+        if flags & MCORE_BIN_FLAG_ORIGINS_V2 != 0 {
+            encode_uleb128(self.origins.len() as u64, &mut out);
+            for o in &self.origins {
+                encode_uleb128(strings.id(&o.cyclic_message) as u64, &mut out);
+            }
+        }
+        if flags & MCORE_BIN_FLAG_CAFS_V2 != 0 {
+            encode_uleb128(self.cafs.len() as u64, &mut out);
+            for c in &self.cafs {
+                encode_uleb128(strings.id(&c.func) as u64, &mut out);
+                match c.origin {
+                    Some(o) => {
+                        out.push(1);
+                        encode_uleb128(u64::from(o), &mut out);
+                    }
+                    None => out.push(0),
+                }
+            }
         }
 
         Ok(out)
@@ -1446,6 +1560,32 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         });
     }
 
+    let is_v2 = u32::from(version) == MCORE_IR_SCHEMA_VERSION_V2;
+    let mut origins = Vec::new();
+    if is_v2 && (flags & MCORE_BIN_FLAG_ORIGINS_V2) != 0 {
+        let count = cursor.read_count()?;
+        origins.reserve(count);
+        for _ in 0..count {
+            origins.push(FrontendOrigin {
+                cyclic_message: cursor.read_str(&strings)?,
+            });
+        }
+    }
+    let mut cafs = Vec::new();
+    if is_v2 && (flags & MCORE_BIN_FLAG_CAFS_V2) != 0 {
+        let count = cursor.read_count()?;
+        cafs.reserve(count);
+        for _ in 0..count {
+            let func = cursor.read_str(&strings)?;
+            let origin = if cursor.read_bool("CafDecl.origin")? {
+                Some(cursor.read_u32()?)
+            } else {
+                None
+            };
+            cafs.push(FrontendCafDecl { func, origin });
+        }
+    }
+
     if cursor.remaining() != 0 {
         return Err(err_bag(
             CODE_MALFORMED_PAYLOAD,
@@ -1463,6 +1603,8 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         builtins,
         host_effects,
         funcs,
+        origins,
+        cafs,
     };
     module.validate()?;
     Ok(module)
@@ -1573,6 +1715,37 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
 
     demote_escaped_tail_resumptive_handlers(&mut funcs);
     let host_effects = collect_declared_host_effects(&funcs, host_modules, &opaque_names);
+    // A CAF shows only at a reference, so a 0-arity function that no body
+    // refers to, such as `main`, is not listed, and a module without
+    // `BlackholeAt` thunks or listed CAFs carries no origins and keeps its
+    // bytes (Emet ADR 0134, 0135).
+    let referenced = referenced_func_names(&funcs);
+    let cafs: Vec<FrontendCafDecl> = program
+        .funcs
+        .iter()
+        .filter(|cf| {
+            cf.params.is_empty()
+                && cf.purity != Purity::MutOrHostEffect
+                && referenced.contains(&cf.name)
+        })
+        .filter_map(|cf| {
+            program.cafs.get(&cf.name).map(|o| FrontendCafDecl {
+                func: cf.name.clone(),
+                origin: Some(*o),
+            })
+        })
+        .collect();
+    let origins = if cafs.is_empty() && !funcs.iter().any(|f| expr_has_blackhole_at(&f.body)) {
+        Vec::new()
+    } else {
+        program
+            .origins
+            .iter()
+            .map(|o| FrontendOrigin {
+                cyclic_message: o.message.clone(),
+            })
+            .collect()
+    };
     let mut module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION,
         source_lang: Some("emet".to_owned()),
@@ -1580,6 +1753,8 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         builtins: ctx.builtins.into_values().collect(),
         host_effects,
         funcs,
+        origins,
+        cafs,
     };
     if let Some(bundle) = haskell_bundle {
         crate::haskell_import::merge_haskell_into_frontend(&mut module, bundle)?;
@@ -1658,8 +1833,19 @@ pub fn emit_mcore_ir_artifacts(
         return Err(bag);
     }
 
-    let lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
+    let mut lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
+    render_single_file_origins(&mut lowered.program, file, source);
     emit_mcore_ir_from_lowered(lowered, config)
+}
+
+/// Renders the cycle origins of a program lowered from the one file `file`
+/// (Emet ADR 0135).
+pub(crate) fn render_single_file_origins(program: &mut CoreProgram, file: &str, source: &str) {
+    crate::compiler::mcore::render_cyclic_origins(program, &|module_id| {
+        module_id
+            .is_empty()
+            .then(|| (file.to_owned(), source.to_owned()))
+    });
 }
 
 /// Emits `MCOR` v1 binary bytes from a parsed Emet [`Module`].
@@ -2699,6 +2885,44 @@ fn expr_has_mut_exc_v2(root: &FrontendExpr) -> bool {
     })
 }
 
+/// Names of the functions that a body refers to by `Var` or by `App`.
+fn referenced_func_names(funcs: &[FrontendFunc]) -> BTreeSet<String> {
+    let names = std::cell::RefCell::new(BTreeSet::new());
+    for f in funcs {
+        expr_any(&f.body, &|e| {
+            match e {
+                FrontendExpr::Var(name) | FrontendExpr::App { func: name, .. } => {
+                    names.borrow_mut().insert(name.clone());
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+    names.into_inner()
+}
+
+fn expr_has_blackhole_at(root: &FrontendExpr) -> bool {
+    expr_any(root, &|e| match e {
+        FrontendExpr::LetThunk { cycle_mode, .. } => {
+            matches!(cycle_mode, CycleMode::BlackholeAt(_))
+        }
+        FrontendExpr::LetRec { bindings, .. } => bindings
+            .iter()
+            .any(|b| matches!(b.cycle_mode, CycleMode::BlackholeAt(_))),
+        _ => false,
+    })
+}
+
+fn expr_has_origin_out_of_range(root: &FrontendExpr, origin_count: usize) -> bool {
+    let out = |m: CycleMode| matches!(m, CycleMode::BlackholeAt(o) if o as usize >= origin_count);
+    expr_any(root, &|e| match e {
+        FrontendExpr::LetThunk { cycle_mode, .. } => out(*cycle_mode),
+        FrontendExpr::LetRec { bindings, .. } => bindings.iter().any(|b| out(b.cycle_mode)),
+        _ => false,
+    })
+}
+
 fn expr_has_host_call_v2(root: &FrontendExpr) -> bool {
     expr_any(root, &|e| matches!(e, FrontendExpr::HostCall { .. }))
 }
@@ -3343,18 +3567,30 @@ fn decode_purity(tag: u8) -> Result<Purity, DiagnosticBag> {
     }
 }
 
-const fn cycle_mode_tag(mode: CycleMode) -> u8 {
+/// Writes the tag of `mode`, followed by the origin of `BlackholeAt` (mimoid
+/// root ADR 0161).
+fn encode_cycle_mode(mode: CycleMode, out: &mut Vec<u8>) {
     match mode {
-        CycleMode::StrictCycleError => 0,
-        CycleMode::Blackhole => 1,
+        CycleMode::StrictCycleError => out.push(0),
+        CycleMode::Blackhole => out.push(1),
+        CycleMode::BlackholeAt(o) => {
+            out.push(2);
+            encode_uleb128(u64::from(o), out);
+        }
     }
 }
 
-fn decode_cycle_mode(tag: u8) -> Result<CycleMode, DiagnosticBag> {
-    match tag {
+fn decode_cycle_mode(
+    cursor: &mut BinaryCursor<'_>,
+    flags: u16,
+) -> Result<CycleMode, DiagnosticBag> {
+    match cursor.read_u8()? {
         0 => Ok(CycleMode::StrictCycleError),
         1 => Ok(CycleMode::Blackhole),
-        _ => Err(err_bag(
+        2 if flags & MCORE_BIN_FLAG_ORIGINS_V2 != 0 => {
+            Ok(CycleMode::BlackholeAt(cursor.read_u32()?))
+        }
+        tag => Err(err_bag(
             CODE_INVALID_INDEX_OR_TAG,
             format!("invalid CycleMode tag {tag}"),
         )),
@@ -3621,7 +3857,7 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
             }
             EncodeWork::RecBinding(rb) => {
                 encode_uleb128(strings.id(&rb.name) as u64, out);
-                out.push(cycle_mode_tag(rb.cycle_mode));
+                encode_cycle_mode(rb.cycle_mode, out);
                 stack.push(EncodeWork::Expr(&rb.value));
             }
             EncodeWork::Expr(expr) => match expr {
@@ -3669,7 +3905,7 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                 } => {
                     out.push(7);
                     encode_uleb128(strings.id(name) as u64, out);
-                    out.push(cycle_mode_tag(*cycle_mode));
+                    encode_cycle_mode(*cycle_mode, out);
                     stack.push(EncodeWork::Expr(body));
                     stack.push(EncodeWork::Expr(value));
                 }
@@ -4218,7 +4454,7 @@ fn decode_expr(
             }
             7 => {
                 let name = cursor.read_str(strings)?;
-                let cycle_mode = decode_cycle_mode(cursor.read_u8()?)?;
+                let cycle_mode = decode_cycle_mode(cursor, flags)?;
                 frames.push(DecodeFrame::LetThunk {
                     depth: next_depth,
                     name,
@@ -4458,7 +4694,7 @@ fn decode_expr(
                     });
                 } else {
                     let name = cursor.read_str(strings)?;
-                    let cycle_mode = decode_cycle_mode(cursor.read_u8()?)?;
+                    let cycle_mode = decode_cycle_mode(cursor, flags)?;
                     frames.push(DecodeFrame::LetRec {
                         depth: next_depth,
                         total: count,
@@ -4614,7 +4850,7 @@ fn decode_expr(
                         });
                         if bindings.len() < total {
                             let next_name = cursor.read_str(strings)?;
-                            let next_mode = decode_cycle_mode(cursor.read_u8()?)?;
+                            let next_mode = decode_cycle_mode(cursor, flags)?;
                             frames.push(DecodeFrame::LetRec {
                                 depth,
                                 total,

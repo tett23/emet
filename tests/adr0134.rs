@@ -40,11 +40,6 @@ static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 enum Outcome {
     Int(i64),
     Code(&'static str),
-    /// A native `brk` (SIGTRAP) or a wasm `unreachable` trap. mimoid detects
-    /// a cyclic thunk at run time and stores its error code 3 before the
-    /// trap, but the executable and the wasm command print no diagnostic,
-    /// so `E04102` cannot be read from the run.
-    Trap,
     Other(String),
 }
 
@@ -441,7 +436,8 @@ fn adr0134_i2_mcore_lazy_not_forced_on_creation() {
         }
     }
     let (mode, body) = find_lazy(&main.body).expect("`lazy` lowers to a thunk binding");
-    assert_eq!(*mode, CycleMode::Blackhole);
+    // The thunk detects a cycle and names its origin (Emet ADR 0135).
+    assert!(mode.is_blackhole(), "{mode:?}");
     assert!(
         matches!(body, CoreExpr::Var(_)),
         "the thunk is the value, not forced on creation: {body:?}"
@@ -631,11 +627,10 @@ fn compiled_outcome(
             elapsed,
         );
     }
-    if stderr.contains("E04102") || stdout.contains("E04102") {
+    // A cycle ends the run with the `E04102` diagnostic on standard error and
+    // exit code 70 (mimoid root ADR 0161, Emet ADR 0135).
+    if out.status.code() == Some(70) && stderr.starts_with("error[E04102]: ") {
         return (Outcome::Code("E04102"), elapsed);
-    }
-    if stderr.contains("wasm trap: wasm `unreachable`") || killed_by_sigtrap(&out.status) {
-        return (Outcome::Trap, elapsed);
     }
     (
         Outcome::Other(format!(
@@ -644,26 +639,6 @@ fn compiled_outcome(
         )),
         elapsed,
     )
-}
-
-#[cfg(unix)]
-fn killed_by_sigtrap(status: &std::process::ExitStatus) -> bool {
-    use std::os::unix::process::ExitStatusExt;
-    status.signal() == Some(5)
-}
-
-#[cfg(not(unix))]
-fn killed_by_sigtrap(_status: &std::process::ExitStatus) -> bool {
-    false
-}
-
-/// The outcome a compiled run must have. A cycle is detected at run time,
-/// but the compiled program reports it only as a trap (see `Outcome::Trap`).
-fn compiled_expectation(expected: &Outcome) -> Outcome {
-    match expected {
-        Outcome::Code("E04102") => Outcome::Trap,
-        other => other.clone(),
-    }
 }
 
 struct CompiledRuns {
@@ -703,12 +678,11 @@ fn adr0134_a1_backend_agreement() {
         let compiled = compiled_runs(&row);
         let native = compiled.native.map(|(o, _)| o);
         let wasm = compiled.wasm.map(|(o, _)| o);
-        let compiled_expected = compiled_expectation(&row.expected);
         let all = [
             ("tree", Some(tree), &row.expected),
             ("vm", Some(vm), &row.expected),
-            ("native", native, &compiled_expected),
-            ("wasm", wasm, &compiled_expected),
+            ("native", native, &row.expected),
+            ("wasm", wasm, &row.expected),
         ];
         for (backend, got, expected) in all {
             if let Some(got) = got
