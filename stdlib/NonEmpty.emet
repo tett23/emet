@@ -1,3 +1,5 @@
+import std::List
+
 pub data NonEmpty a = NonEmpty a (List a)
 
 pub fromList :: List a -> Maybe (NonEmpty a)
@@ -14,28 +16,61 @@ pub tail :: NonEmpty a -> List a
 tail (NonEmpty _ xs) = xs
 
 pub last :: NonEmpty a -> a
+last (NonEmpty x xs) = go x xs
+  where {
+    go y [] = y
+    go _ (z : zs) = go z zs
+  }
 
 pub init :: NonEmpty a -> List a
+init (NonEmpty x xs) = go [] x xs
+  where {
+    go acc _ [] = List.reverse acc
+    go acc y (z : zs) = go (y : acc) z zs
+  }
 
 pub length :: NonEmpty a -> Int
+length (NonEmpty _ xs) = List.length xs + 1
 
 pub reverse :: NonEmpty a -> NonEmpty a
+reverse (NonEmpty x xs) = go x [] xs
+  where {
+    go y acc [] = NonEmpty y acc
+    go y acc (z : zs) = go z (y : acc) zs
+  }
 
 pub map :: (a -> <|e> b) -> NonEmpty a -> <|e> NonEmpty b
+map f (NonEmpty x xs) = go f (f x) [] xs
+  where {
+    go _ y acc [] = NonEmpty y (List.reverse acc)
+    go g y acc (z : zs) = go g y (g z : acc) zs
+  }
 
 pub foldl1 :: (a -> a -> <|e> a) -> NonEmpty a -> <|e> a
+foldl1 f (NonEmpty x xs) = List.foldl' f x xs
 
 pub foldr1 :: (a -> a -> <|e> a) -> NonEmpty a -> <|e> a
+foldr1 f ne = case reverse ne of {
+  NonEmpty y ys -> go f y ys
+}
+  where {
+    go _ acc [] = acc
+    go g acc (z : zs) = go g (g z acc) zs
+  }
 
 pub minimum :: Ord a => NonEmpty a -> a
 
 pub maximum :: Ord a => NonEmpty a -> a
 
 pub cons :: a -> NonEmpty a -> NonEmpty a
+cons x (NonEmpty y ys) = NonEmpty x (y : ys)
 
 pub uncons :: NonEmpty a -> (a, Maybe (NonEmpty a))
+uncons (NonEmpty x []) = (x, Nothing)
+uncons (NonEmpty x (y : ys)) = (x, Just (NonEmpty y ys))
 
 pub append :: NonEmpty a -> NonEmpty a -> NonEmpty a
+append (NonEmpty x xs) (NonEmpty y ys) = NonEmpty x (List.append xs (y : ys))
 
 pub sort1 :: Ord a => NonEmpty a -> NonEmpty a
 

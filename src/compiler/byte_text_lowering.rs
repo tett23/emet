@@ -1,6 +1,7 @@
 //! Lowering pass for `Bytes.*`, `ByteString.*`, `Text.*`, and `Text.Encoding.*` builtins
 //! into `FrontendPrimOp` primitives and on-demand synthetic helper functions (ADR 0114),
 //! and for the conversions of `std::Haskell` (ADR 0153).
+//! [`std_helpers`] does the same for `String.*`, `Char.*`, and `Symbol.*` (ADR 0157).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -11,6 +12,7 @@ use crate::compiler::mcore_ir::{
 };
 
 mod haskell_conversions;
+pub(crate) mod std_helpers;
 
 /// Lowers `Bytes.*`, `ByteString.*`, `Text.*`, `Text.Encoding.*`, and `Haskell.*` `BuiltinCall` and
 /// `Closure` references into `FrontendPrimOp` expressions and synthetic helper functions.
@@ -196,8 +198,9 @@ impl LowerCtx {
     fn lower_call(&mut self, name: &str, args: &[FrontendExpr]) -> Option<FrontendExpr> {
         match (name, args) {
             // Inline 0-arg / 1-arg / 2-arg operations
+            // A call, because a constant may not allocate a buffer in its own body.
             ("Bytes.empty" | "ByteString.empty", []) => {
-                Some(prim(FrontendPrimOp::BytesNew, vec![int(0)]))
+                Some(app(self.need("__emet_bytes_empty"), Vec::new()))
             }
             ("Bytes.length" | "ByteString.length", [b]) => {
                 Some(prim(FrontendPrimOp::BytesLen, vec![b.clone()]))
@@ -375,7 +378,10 @@ impl LowerCtx {
             "Text.__max" => "__emet_text_max",
             "Text.__show" => "__emet_text_show",
 
-            _ => return haskell_conversions::helper(name).map(|(helper, _)| helper),
+            _ => match std_helpers::std_helper(name) {
+                Some(std) => std.helper,
+                None => return haskell_conversions::helper(name).map(|(helper, _)| helper),
+            },
         })
     }
 }
@@ -525,7 +531,9 @@ fn expected_arity(name: &str) -> Option<usize> {
         "Bytes.slice" | "ByteString.slice" | "ByteString.foldl'" | "ByteString.foldr"
         | "Text.foldl'" | "Text.foldr" | "Text.replace" | "Text.justifyLeft"
         | "Text.justifyRight" | "Text.center" => Some(3),
-        _ => haskell_conversions::helper(name).map(|(_, arity)| arity),
+        _ => std_helpers::std_helper(name)
+            .map(|h| h.params.len())
+            .or_else(|| haskell_conversions::helper(name).map(|(_, arity)| arity)),
     }
 }
 
@@ -805,6 +813,14 @@ fn char_to_str(cp: FrontendExpr) -> FrontendExpr {
 
 fn int_to_str(n: FrontendExpr) -> FrontendExpr {
     prim(FrontendPrimOp::IntToStr, vec![n])
+}
+
+/// The strings of the list `reversed`, joined from its end to its start.
+fn concat_reversed(reversed: FrontendExpr) -> FrontendExpr {
+    app(
+        "__emet_text_concat",
+        vec![app("__emet_list_prepend_reversed", vec![reversed, nil()])],
+    )
 }
 
 fn str_append(a: FrontendExpr, b: FrontendExpr) -> FrontendExpr {
@@ -2351,6 +2367,8 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                 ),
             ),
         ),
+        // Joins neighbours until one string is left. Appending each string to the result
+        // would copy the result for each of them.
         "__emet_text_concat" => func(
             name,
             &["xs"],
@@ -2359,12 +2377,42 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                 &["cur", "acc"],
                 case_list(
                     var("cur"),
-                    var("acc"),
+                    case_list(
+                        var("acc"),
+                        str_lit(""),
+                        "only",
+                        "more",
+                        case_list(
+                            var("more"),
+                            var("only"),
+                            "_next",
+                            "_rest",
+                            jump(
+                                "loop",
+                                vec![
+                                    app("__emet_list_prepend_reversed", vec![var("acc"), nil()]),
+                                    nil(),
+                                ],
+                            ),
+                        ),
+                    ),
                     "hd",
                     "tl",
-                    jump("loop", vec![var("tl"), str_append(var("acc"), var("hd"))]),
+                    case_list(
+                        var("tl"),
+                        jump("loop", vec![nil(), cons(var("hd"), var("acc"))]),
+                        "hd2",
+                        "tl2",
+                        jump(
+                            "loop",
+                            vec![
+                                var("tl2"),
+                                cons(str_append(var("hd"), var("hd2")), var("acc")),
+                            ],
+                        ),
+                    ),
                 ),
-                jump("loop", vec![var("xs"), str_lit("")]),
+                jump("loop", vec![var("xs"), nil()]),
             ),
         ),
         "__emet_text_intercalate" => func(
@@ -2380,18 +2428,15 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                     &["cur", "acc"],
                     case_list(
                         var("cur"),
-                        var("acc"),
+                        concat_reversed(var("acc")),
                         "hd",
                         "tl",
                         jump(
                             "loop",
-                            vec![
-                                var("tl"),
-                                str_append(var("acc"), str_append(var("sep"), var("hd"))),
-                            ],
+                            vec![var("tl"), cons(var("hd"), cons(var("sep"), var("acc")))],
                         ),
                     ),
-                    jump("loop", vec![var("tl0"), var("hd0")]),
+                    jump("loop", vec![var("tl0"), cons(var("hd0"), nil())]),
                 ),
             ),
         ),
@@ -2406,7 +2451,7 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                     &["i", "acc"],
                     if_(
                         ge(var("i"), var("len")),
-                        var("acc"),
+                        app("__emet_text_concat", vec![var("acc")]),
                         let_(
                             "w",
                             app(
@@ -2417,12 +2462,12 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                                 "loop",
                                 vec![
                                     add(var("i"), var("w")),
-                                    str_append(str_slice(var("s"), var("i"), var("w")), var("acc")),
+                                    cons(str_slice(var("s"), var("i"), var("w")), var("acc")),
                                 ],
                             ),
                         ),
                     ),
-                    jump("loop", vec![int(0), str_lit("")]),
+                    jump("loop", vec![int(0), nil()]),
                 ),
             ),
         ),
@@ -3063,18 +3108,18 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                 &["cur", "acc"],
                 case_list(
                     var("cur"),
-                    var("acc"),
+                    concat_reversed(var("acc")),
                     "hd",
                     "tl",
                     jump(
                         "loop",
                         vec![
                             var("tl"),
-                            str_append(var("acc"), str_append(var("hd"), str_lit("\n"))),
+                            cons(str_append(var("hd"), str_lit("\n")), var("acc")),
                         ],
                     ),
                 ),
-                jump("loop", vec![var("xs"), str_lit("")]),
+                jump("loop", vec![var("xs"), nil()]),
             ),
         ),
         "__emet_text_words" => func(
@@ -3403,30 +3448,30 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
                                 ),
                                 if_(
                                     lt(var("found"), int(0)),
-                                    str_append(
-                                        var("acc"),
+                                    concat_reversed(cons(
                                         str_slice(var("s"), var("pos"), sub(var("sl"), var("pos"))),
-                                    ),
+                                        var("acc"),
+                                    )),
                                     jump(
                                         "loop",
                                         vec![
                                             add(var("found"), var("nl")),
-                                            str_append(
-                                                var("acc"),
-                                                str_append(
+                                            cons(
+                                                var("repl"),
+                                                cons(
                                                     str_slice(
                                                         var("s"),
                                                         var("pos"),
                                                         sub(var("found"), var("pos")),
                                                     ),
-                                                    var("repl"),
+                                                    var("acc"),
                                                 ),
                                             ),
                                         ],
                                     ),
                                 ),
                             ),
-                            jump("loop", vec![int(0), str_lit("")]),
+                            jump("loop", vec![int(0), nil()]),
                         ),
                     ),
                 ),
@@ -3720,7 +3765,7 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
             ),
         ),
         "__emet_text_show" => build_text_show(),
-        _ => return haskell_conversions::build(name),
+        _ => return std_helpers::build(name).or_else(|| haskell_conversions::build(name)),
     })
 }
 

@@ -1862,6 +1862,7 @@ stdlib/List.emet	dropWhile	(a -> <|e> Bool) -> List a -> <|e> List a
 stdlib/List.emet	elem	Eq a => a -> List a -> Bool
 stdlib/List.emet	elemIndex	Eq a => a -> List a -> Maybe Int
 stdlib/List.emet	elemIndices	Eq a => a -> List a -> List Int
+stdlib/List.emet	elementAt	Int -> List a -> Maybe a
 stdlib/List.emet	find	(a -> <|e> Bool) -> List a -> <|e> Maybe a
 stdlib/List.emet	findIndex	(a -> <|e> Bool) -> List a -> <|e> Maybe Int
 stdlib/List.emet	findIndices	(a -> <|e> Bool) -> List a -> <|e> List Int
@@ -1871,6 +1872,7 @@ stdlib/List.emet	foldl'	(b -> (a -> <|e> b)) -> b -> List a -> <|e> b
 stdlib/List.emet	foldr	(a -> (b -> <|e> b)) -> b -> List a -> <|e> b
 stdlib/List.emet	group	Eq a => List a -> List List a
 stdlib/List.emet	groupBy	(a -> (a -> <|e> Bool)) -> List a -> <|e> List List a
+stdlib/List.emet	halve	List a -> List a -> List a -> (List a, List a)
 stdlib/List.emet	head	List a -> Maybe a
 stdlib/List.emet	init	List a -> Maybe List a
 stdlib/List.emet	inits	List a -> List List a
@@ -1885,13 +1887,16 @@ stdlib/List.emet	isInfixOf	Eq a => List a -> List a -> Bool
 stdlib/List.emet	isPrefixOf	Eq a => List a -> List a -> Bool
 stdlib/List.emet	isSuffixOf	Eq a => List a -> List a -> Bool
 stdlib/List.emet	iterateN	Int -> (a -> <|e> a) -> a -> <|e> List a
+stdlib/List.emet	iterateOnto	(a -> <|e> a) -> List a -> Int -> a -> <|e> List a
 stdlib/List.emet	last	List a -> Maybe a
 stdlib/List.emet	length	List a -> Int
 stdlib/List.emet	lookup	Eq a => a -> List (a, b) -> Maybe b
 stdlib/List.emet	map	(a -> <|e> b) -> List a -> <|e> List b
 stdlib/List.emet	mapMaybe	(a -> <|e> Maybe b) -> List a -> <|e> List b
+stdlib/List.emet	mapMaybeOnto	(a -> <|e> Maybe b) -> List b -> List a -> <|e> List b
 stdlib/List.emet	maximum	Ord a => List a -> Maybe a
 stdlib/List.emet	maximumBy	(a -> (a -> <|e> Ordering)) -> List a -> <|e> Maybe a
+stdlib/List.emet	mergeBy	(a -> (a -> Int)) -> List a -> List a -> List a -> List a
 stdlib/List.emet	minimum	Ord a => List a -> Maybe a
 stdlib/List.emet	minimumBy	(a -> (a -> <|e> Ordering)) -> List a -> <|e> Maybe a
 stdlib/List.emet	notElem	Eq a => a -> List a -> Bool
@@ -1900,6 +1905,7 @@ stdlib/List.emet	nubBy	(a -> (a -> <|e> Bool)) -> List a -> <|e> List a
 stdlib/List.emet	null	List a -> Bool
 stdlib/List.emet	or	List Bool -> Bool
 stdlib/List.emet	partition	(a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+stdlib/List.emet	prependReversed	List a -> List a -> List a
 stdlib/List.emet	product	List Int -> Int
 stdlib/List.emet	range	Int -> Int -> List Int
 stdlib/List.emet	replicate	Int -> a -> List a
@@ -1914,12 +1920,14 @@ stdlib/List.emet	sortBy	(a -> (a -> Int)) -> List a -> List a
 stdlib/List.emet	sortOn	Ord b => (a -> <|e> b) -> List a -> <|e> List a
 stdlib/List.emet	span	(a -> <|e> Bool) -> List a -> <|e> (List a, List a)
 stdlib/List.emet	splitAt	Int -> List a -> (List a, List a)
+stdlib/List.emet	splitOnto	List a -> Int -> List a -> (List a, List a)
 stdlib/List.emet	stripPrefix	Eq a => List a -> List a -> Maybe List a
 stdlib/List.emet	sum	List Int -> Int
 stdlib/List.emet	tail	List a -> Maybe List a
 stdlib/List.emet	tails	List a -> List List a
 stdlib/List.emet	take	Int -> List a -> List a
 stdlib/List.emet	takeWhile	(a -> <|e> Bool) -> List a -> <|e> List a
+stdlib/List.emet	unfoldOnto	(b -> <|e> Maybe (a, b)) -> List a -> b -> <|e> List a
 stdlib/List.emet	unfoldr	(b -> <|e> Maybe (a, b)) -> b -> <|e> List a
 stdlib/List.emet	union	Eq a => List a -> List a -> List a
 stdlib/List.emet	unionBy	(a -> (a -> <|e> Bool)) -> List a -> List a -> <|e> List a
@@ -1989,6 +1997,30 @@ stdlib/Ratio.emet	sub	Rat -> Rat -> Rat
 stdlib/Ratio.emet	truncate	Rat -> Int
 stdlib/Read.emet	readInt	String -> Maybe Int
 stdlib/Read.emet	readMaybe	Read a => String -> Maybe a
+stdlib/Sequence.emet	adjust	(a -> a) -> Int -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	append	(Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	balance	a -> (Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	bin	a -> (Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	cons	a -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	drop	Int -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	empty	(Seq a)
+stdlib/Sequence.emet	fromList	List a -> (Seq a)
+stdlib/Sequence.emet	index	(Seq a) -> Int -> Maybe a
+stdlib/Sequence.emet	length	(Seq a) -> Int
+stdlib/Sequence.emet	link	a -> (Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	null	(Seq a) -> Bool
+stdlib/Sequence.emet	prependTo	(Seq a) -> List a -> List a
+stdlib/Sequence.emet	reverse	(Seq a) -> (Seq a)
+stdlib/Sequence.emet	rotateLeft	a -> (Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	rotateRight	a -> (Seq a) -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	singleton	a -> (Seq a)
+stdlib/Sequence.emet	snoc	(Seq a) -> a -> (Seq a)
+stdlib/Sequence.emet	splitAt	Int -> (Seq a) -> ((Seq a), (Seq a))
+stdlib/Sequence.emet	take	Int -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	toList	(Seq a) -> List a
+stdlib/Sequence.emet	update	Int -> a -> (Seq a) -> (Seq a)
+stdlib/Sequence.emet	viewl	(Seq a) -> (ViewL a)
+stdlib/Sequence.emet	viewr	(Seq a) -> (ViewR a)
 stdlib/Set.emet	delete	Ord a => a -> (Set a) -> (Set a)
 stdlib/Set.emet	difference	Ord a => (Set a) -> (Set a) -> (Set a)
 stdlib/Set.emet	disjoint	Ord a => (Set a) -> (Set a) -> Bool
@@ -2193,6 +2225,7 @@ stdlib/Traversable.emet	mapM	(Traversable t, Monad m) => (a -> <|e> (m b)) -> (t
 stdlib/Traversable.emet	mapMaybe	(a -> <|e> b) -> Maybe a -> <|e> Maybe b
 stdlib/Traversable.emet	sequence	(Traversable t, Monad m) => (t (m a)) -> (m (t a))
 stdlib/Tree.emet	flatten	(Tree a) -> List a
+stdlib/Tree.emet	flattenOnto	List a -> List (Tree a) -> List a
 stdlib/Tree.emet	levels	(Tree a) -> List List a
 stdlib/Tree.emet	rootLabel	(Tree a) -> a
 stdlib/Tree.emet	subForest	(Tree a) -> List (Tree a)
@@ -2215,7 +2248,9 @@ stdlib/Vec.emet	init	((Vec (n + 1)) a) -> ((Vec n) a)
 stdlib/Vec.emet	last	((Vec (n + 1)) a) -> a
 stdlib/Vec.emet	length	((Vec n) a) -> Int
 stdlib/Vec.emet	map	(a -> <|e> b) -> ((Vec n) a) -> <|e> ((Vec n) b)
+stdlib/Vec.emet	prependReversed	((Vec m) a) -> ((Vec n) a) -> ((Vec (m + n)) a)
 stdlib/Vec.emet	replicate	(SNat n) -> a -> ((Vec n) a)
+stdlib/Vec.emet	replicateOnto	Int -> a -> ((Vec m) a) -> (forall n. (((Vec n) a) -> <|e> r)) -> <|e> r
 stdlib/Vec.emet	reverse	((Vec n) a) -> ((Vec n) a)
 stdlib/Vec.emet	safeIndex	((Vec n) a) -> Int -> Maybe a
 stdlib/Vec.emet	snoc	((Vec n) a) -> a -> ((Vec (n + 1)) a)

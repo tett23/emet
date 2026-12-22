@@ -1,39 +1,139 @@
+data Seq a = SeqTip | SeqBin Int a (Seq a) (Seq a)
+
 pub data ViewL a = EmptyL | ConsL a (Seq a)
 
 pub data ViewR a = EmptyR | SnocR (Seq a) a
 
 pub empty :: Seq a
+empty = SeqTip
 
 pub singleton :: a -> Seq a
+singleton x = SeqBin 1 x SeqTip SeqTip
 
 pub cons :: a -> Seq a -> Seq a
+cons x SeqTip = singleton x
+cons x (SeqBin _ y l r) = balance y (cons x l) r
 
 pub snoc :: Seq a -> a -> Seq a
+snoc SeqTip x = singleton x
+snoc (SeqBin _ y l r) x = balance y l (snoc r x)
 
 pub append :: Seq a -> Seq a -> Seq a
+append SeqTip r = r
+append l r = case viewl r of {
+  EmptyL -> l
+  ConsL x rest -> link x l rest
+}
 
 pub length :: Seq a -> Int
+length SeqTip = 0
+length (SeqBin n _ _ _) = n
 
 pub null :: Seq a -> Bool
+null SeqTip = True
+null (SeqBin _ _ _ _) = False
 
 pub viewl :: Seq a -> ViewL a
+viewl SeqTip = EmptyL
+viewl (SeqBin _ x l r) = case viewl l of {
+  EmptyL -> ConsL x r
+  ConsL y rest -> ConsL y (balance x rest r)
+}
 
 pub viewr :: Seq a -> ViewR a
+viewr SeqTip = EmptyR
+viewr (SeqBin _ x l r) = case viewr r of {
+  EmptyR -> SnocR l x
+  SnocR rest y -> SnocR (balance x l rest) y
+}
 
 pub index :: Seq a -> Int -> Maybe a
+index SeqTip _ = Nothing
+index (SeqBin _ x l r) i = i == length l
+  ? Just x
+  : (i < length l ? index l i : index r (i - length l - 1))
 
 pub update :: Int -> a -> Seq a -> Seq a
+update _ _ SeqTip = SeqTip
+update i y (SeqBin n x l r) = i == length l
+  ? SeqBin n y l r
+  : (i < length l ? SeqBin n x (update i y l) r : SeqBin n x l (update (i - length l - 1) y r))
 
 pub adjust :: (a -> a) -> Int -> Seq a -> Seq a
+adjust f i xs = case index xs i of {
+  Nothing -> xs
+  Just x -> update i (f x) xs
+}
 
 pub take :: Int -> Seq a -> Seq a
+take n xs = case splitAt n xs of {
+  (l, _) -> l
+}
 
 pub drop :: Int -> Seq a -> Seq a
+drop n xs = case splitAt n xs of {
+  (_, r) -> r
+}
 
 pub splitAt :: Int -> Seq a -> (Seq a, Seq a)
+splitAt _ SeqTip = (SeqTip, SeqTip)
+splitAt n (SeqBin size x l r) = n <= 0
+  ? (SeqTip, SeqBin size x l r)
+  : (n <= length l
+    ? case splitAt n l of {
+        (before, after) -> (before, link x after r)
+      }
+    : case splitAt (n - length l - 1) r of {
+        (before, after) -> (link x l before, after)
+      })
 
 pub reverse :: Seq a -> Seq a
+reverse SeqTip = SeqTip
+reverse (SeqBin n x l r) = SeqBin n x (reverse r) (reverse l)
 
 pub fromList :: List a -> Seq a
+fromList xs = go SeqTip xs
+  where {
+    go acc [] = acc
+    go acc (y : ys) = go (snoc acc y) ys
+  }
 
 pub toList :: Seq a -> List a
+toList xs = prependTo xs []
+
+bin :: a -> Seq a -> Seq a -> Seq a
+bin x l r = SeqBin (length l + length r + 1) x l r
+
+balance :: a -> Seq a -> Seq a -> Seq a
+balance x l r = length l + length r <= 1
+  ? bin x l r
+  : (length r > 3 * length l
+    ? rotateLeft x l r
+    : (length l > 3 * length r ? rotateRight x l r : bin x l r))
+
+rotateLeft :: a -> Seq a -> Seq a -> Seq a
+rotateLeft x l SeqTip = bin x l SeqTip
+rotateLeft x l (SeqBin _ y SeqTip rr) = bin y (bin x l SeqTip) rr
+rotateLeft x l (SeqBin _ y (SeqBin n z a b) rr) = n < 2 * length rr
+  ? bin y (bin x l (SeqBin n z a b)) rr
+  : bin z (bin x l a) (bin y b rr)
+
+rotateRight :: a -> Seq a -> Seq a -> Seq a
+rotateRight x SeqTip r = bin x SeqTip r
+rotateRight x (SeqBin _ y ll SeqTip) r = bin y ll (bin x SeqTip r)
+rotateRight x (SeqBin _ y ll (SeqBin n z a b)) r = n < 2 * length ll
+  ? bin y ll (bin x (SeqBin n z a b) r)
+  : bin z (bin y ll a) (bin x b r)
+
+link :: a -> Seq a -> Seq a -> Seq a
+link x SeqTip r = cons x r
+link x l SeqTip = snoc l x
+link x (SeqBin n y ll lr) (SeqBin m z rl rr) = 3 * n < m
+  ? balance z (link x (SeqBin n y ll lr) rl) rr
+  : (3 * m < n
+    ? balance y ll (link x lr (SeqBin m z rl rr))
+    : bin x (SeqBin n y ll lr) (SeqBin m z rl rr))
+
+prependTo :: Seq a -> List a -> List a
+prependTo SeqTip acc = acc
+prependTo (SeqBin _ x l r) acc = prependTo l (x : prependTo r acc)

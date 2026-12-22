@@ -5,23 +5,34 @@ pub data Vec (n :: Int) a where {
   Cons :: a -> Vec n a -> Vec (n + 1) a
 }
 
+-- The checker does not accept bodies of `head`, `tail`, `init`, `last`, `zip`, `zipWith`,
+-- and `index`, so the compiler supplies them.
 pub head :: Vec (n + 1) a -> a
 
 pub tail :: Vec (n + 1) a -> Vec n a
 
 pub append :: Vec m a -> Vec n a -> Vec (m + n) a
+append Nil ys = ys
+append (Cons x xs) ys = Cons x (append xs ys)
 
 pub zipWith :: (a -> b -> c) -> Vec n a -> Vec n b -> Vec n c
 
 pub index :: Vec n a -> Fin n -> a
 
 pub toList :: Vec n a -> List a
+toList Nil = []
+toList (Cons x xs) = x : toList xs
 
 pub length :: Vec n a -> Int
+length Nil = 0
+length (Cons _ xs) = length xs + 1
 
 pub map :: (a -> <|e> b) -> Vec n a -> <|e> Vec n b
+map _ Nil = Nil
+map f (Cons x xs) = Cons (f x) (map f xs)
 
 pub reverse :: Vec n a -> Vec n a
+reverse xs = prependReversed xs Nil
 
 pub init :: Vec (n + 1) a -> Vec n a
 
@@ -30,13 +41,31 @@ pub last :: Vec (n + 1) a -> a
 pub zip :: Vec n a -> Vec n b -> Vec n (a, b)
 
 pub foldl :: (b -> a -> <|e> b) -> b -> Vec n a -> <|e> b
+foldl _ acc Nil = acc
+foldl f acc (Cons x xs) = foldl f (f acc x) xs
 
 pub foldr :: (a -> b -> <|e> b) -> b -> Vec n a -> <|e> b
+foldr _ acc Nil = acc
+foldr f acc (Cons x xs) = f x (foldr f acc xs)
 
 pub snoc :: Vec n a -> a -> Vec (n + 1) a
+snoc Nil y = Cons y Nil
+snoc (Cons x xs) y = Cons x (snoc xs y)
 
 pub replicate :: SNat n -> a -> Vec n a
+replicate SZ _ = Nil
+replicate (SS n) x = Cons x (replicate n x)
 
 pub withReplicate :: Int -> a -> (forall n. Vec n a -> <|e> r) -> <|e> Maybe r
+withReplicate n x use = n < 0 ? Nothing : Just (replicateOnto n x Nil use)
 
 pub safeIndex :: Vec n a -> Int -> Maybe a
+safeIndex Nil _ = Nothing
+safeIndex (Cons x xs) i = i == 0 ? Just x : (i < 0 ? Nothing : safeIndex xs (i - 1))
+
+prependReversed :: Vec m a -> Vec n a -> Vec (m + n) a
+prependReversed Nil ys = ys
+prependReversed (Cons x xs) ys = prependReversed xs (Cons x ys)
+
+replicateOnto :: Int -> a -> Vec m a -> (forall n. Vec n a -> <|e> r) -> <|e> r
+replicateOnto n x xs use = n <= 0 ? use xs : replicateOnto (n - 1) x (Cons x xs) use

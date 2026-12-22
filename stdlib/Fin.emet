@@ -9,11 +9,21 @@ pub data SNat (n :: Int) where {
 }
 
 pub toInt :: Fin n -> Int
+toInt FZ = 0
+toInt (FS n) = toInt n + 1
 
 pub fromInt :: Int -> Int -> Maybe (Fin n)
 
 pub weaken :: Fin n -> Fin (n + 1)
+weaken FZ = FZ
+weaken (FS n) = FS (weaken n)
 
 pub absurd0 :: Fin 0 -> a
+absurd0 n = absurd0 n
 
 pub fromIntBounded :: SNat n -> Int -> Maybe (Fin n)
+fromIntBounded SZ _ = Nothing
+fromIntBounded (SS n) i = i == 0 ? Just FZ : (i < 0 ? Nothing : case fromIntBounded n (i - 1) of {
+  Nothing -> Nothing
+  Just j -> Just (FS j)
+})

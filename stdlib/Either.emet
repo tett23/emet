@@ -1,3 +1,5 @@
+import std::List
+
 pub data Either a b = Left a | Right b
 
 pub either :: (a -> <|e> c) -> (b -> <|e> c) -> Either a b -> <|e> c
@@ -31,9 +33,21 @@ rights (Left _ : xs) = rights xs
 rights (Right y : xs) = y : rights xs
 
 pub partitionEithers :: List (Either a b) -> (List a, List b)
+partitionEithers es = partitionOnto [] [] es
 
 pub mapLeft :: (a -> <|e> c) -> Either a b -> <|e> Either c b
+mapLeft f (Left x) = Left (f x)
+mapLeft _ (Right y) = Right y
 
 pub fromLeftWith :: (b -> <|e> a) -> Either a b -> <|e> a
+fromLeftWith _ (Left x) = x
+fromLeftWith f (Right y) = f y
 
 pub fromRightWith :: (a -> <|e> b) -> Either a b -> <|e> b
+fromRightWith f (Left x) = f x
+fromRightWith _ (Right y) = y
+
+partitionOnto :: List a -> List b -> List (Either a b) -> (List a, List b)
+partitionOnto ls rs [] = (List.reverse ls, List.reverse rs)
+partitionOnto ls rs (Left x : rest) = partitionOnto (x : ls) rs rest
+partitionOnto ls rs (Right y : rest) = partitionOnto ls (y : rs) rest

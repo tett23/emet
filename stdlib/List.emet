@@ -20,6 +20,11 @@ select p (x : xs) = p x ? (x : select p xs) : select p xs
 pub sort :: Ord a => List a -> List a
 
 pub sortBy :: (a -> a -> Int) -> List a -> List a
+sortBy _ [] = []
+sortBy _ [x] = [x]
+sortBy cmp xs = case halve [] xs xs of {
+  (left, right) -> mergeBy cmp [] (sortBy cmp left) (sortBy cmp right)
+}
 
 pub length :: List a -> Int
 length xs = go 0 xs
@@ -62,11 +67,11 @@ reverse xs = go [] xs
 
 pub concat :: List (List a) -> List a
 concat [] = []
-concat (xs : xss) = xs ++ concat xss
+concat (xs : xss) = append xs (concat xss)
 
 pub concatMap :: (a -> <|e> List b) -> List a -> <|e> List b
 concatMap _ [] = []
-concatMap f (x : xs) = f x ++ concatMap f xs
+concatMap f (x : xs) = append (f x) (concatMap f xs)
 
 pub foldMap :: Monoid m => (a -> <|e> m) -> List a -> <|e> m
 foldMap f xs = mconcat (map f xs)
@@ -164,9 +169,11 @@ replicate n _ | n <= 0 = []
 replicate n x = x : replicate (n - 1) x
 
 pub append :: List a -> List a -> List a
-append xs ys = xs ++ ys
+append [] ys = ys
+append (x : xs) ys = x : append xs ys
 
 pub at :: Nat -> List a -> Maybe a
+at n xs = elementAt n xs
 
 pub isEmpty :: List a -> Bool
 isEmpty [] = True
@@ -175,42 +182,107 @@ isEmpty (_ : _) = False
 pub range :: Int -> Int -> List Int
 
 pub scanl :: (b -> a -> <|e> b) -> b -> List a -> <|e> List b
+scanl f start xs = go f [] start xs
+  where {
+    go _ acc cur [] = reverse (cur : acc)
+    go g acc cur (y : ys) = go g (cur : acc) (g cur y) ys
+  }
 
 pub scanl1 :: (a -> a -> <|e> a) -> List a -> <|e> List a
+scanl1 _ [] = []
+scanl1 f (x : xs) = scanl f x xs
 
 pub scanr :: (a -> b -> <|e> b) -> b -> List a -> <|e> List b
+scanr f start xs = go f [] start (reverse xs)
+  where {
+    go _ acc cur [] = cur : acc
+    go g acc cur (y : ys) = go g (cur : acc) (g y cur) ys
+  }
 
 pub scanr1 :: (a -> a -> <|e> a) -> List a -> <|e> List a
+scanr1 f xs = case reverse xs of {
+  [] -> []
+  (y : ys) -> scanr f y (reverse ys)
+}
 
 pub splitAt :: Int -> List a -> (List a, List a)
+splitAt n xs = splitOnto [] n xs
 
 pub span :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+span p xs = go p [] xs
+  where {
+    go _ acc [] = (reverse acc, [])
+    go q acc (y : ys) = q y ? go q (y : acc) ys : (reverse acc, y : ys)
+  }
 
 pub break :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+break p xs = go p [] xs
+  where {
+    go _ acc [] = (reverse acc, [])
+    go q acc (y : ys) = q y ? (reverse acc, y : ys) : go q (y : acc) ys
+  }
 
 pub notElem :: Eq a => a -> List a -> Bool
 
 pub lookup :: Eq a => a -> List (a, b) -> Maybe b
 
 pub zip3 :: List a -> List b -> List c -> List (a, b, c)
+zip3 xs ys zs = go [] xs ys zs
+  where {
+    go acc (a : r) (b : s) (c : t) = go ((a, b, c) : acc) r s t
+    go acc _ _ _ = reverse acc
+  }
 
 pub zipWith3 :: (a -> b -> c -> <|e> d) -> List a -> List b -> List c -> <|e> List d
+zipWith3 f xs ys zs = go f [] xs ys zs
+  where {
+    go g acc (a : r) (b : s) (c : t) = go g (g a b c : acc) r s t
+    go _ acc _ _ _ = reverse acc
+  }
 
 pub unzip3 :: List (a, b, c) -> (List a, List b, List c)
+unzip3 ts = go [] [] [] ts
+  where {
+    go r s t [] = (reverse r, reverse s, reverse t)
+    go r s t ((a, b, c) : rest) = go (a : r) (b : s) (c : t) rest
+  }
 
 pub minimum :: Ord a => List a -> Maybe a
 
 pub maximum :: Ord a => List a -> Maybe a
 
 pub partition :: (a -> <|e> Bool) -> List a -> <|e> (List a, List a)
+partition p xs = go p [] [] xs
+  where {
+    go _ yes no [] = (reverse yes, reverse no)
+    go q yes no (y : ys) = q y ? go q (y : yes) no ys : go q yes (y : no) ys
+  }
 
 pub group :: Eq a => List a -> List (List a)
 
 pub groupBy :: (a -> a -> <|e> Bool) -> List a -> <|e> List (List a)
+groupBy _ [] = []
+groupBy same (x : xs) = go same [] x [] xs
+  where {
+    go _ done first members [] = reverse ((first : reverse members) : done)
+    go eq2 done first members (y : ys) = eq2 first y
+      ? go eq2 done first (y : members) ys
+      : go eq2 ((first : reverse members) : done) y [] ys
+  }
 
 pub inits :: List a -> List (List a)
+inits xs = go [] [] xs
+  where {
+    go done prefix [] = reverse (reverse prefix : done)
+    go done prefix (y : ys) = go (reverse prefix : done) (y : prefix) ys
+  }
 
 pub tails :: List a -> List (List a)
+tails xs = go [] xs
+  where {
+    go done [] = reverse ([] : done)
+    go done (y : ys) = go ((y : ys) : done) ys
+  }
 
 pub isPrefixOf :: Eq a => List a -> List a -> Bool
 
@@ -221,39 +293,137 @@ pub isInfixOf :: Eq a => List a -> List a -> Bool
 pub stripPrefix :: Eq a => List a -> List a -> Maybe (List a)
 
 pub nubBy :: (a -> a -> <|e> Bool) -> List a -> <|e> List a
+nubBy same xs = go same [] xs
+  where {
+    go _ kept [] = kept
+    go eq2 kept (y : ys) = any (\k -> eq2 k y) kept ? go eq2 kept ys : go eq2 (append kept [y]) ys
+  }
 
 pub delete :: Eq a => a -> List a -> List a
 
 pub deleteBy :: (a -> a -> <|e> Bool) -> a -> List a -> <|e> List a
+deleteBy same target xs = go same target [] xs
+  where {
+    go _ _ acc [] = reverse acc
+    go eq2 x acc (y : ys) = eq2 x y ? prependReversed acc ys : go eq2 x (y : acc) ys
+  }
 
 pub union :: Eq a => List a -> List a -> List a
 
 pub unionBy :: (a -> a -> <|e> Bool) -> List a -> List a -> <|e> List a
+unionBy same xs ys = append xs (go same xs [] (nubBy same ys))
+  where {
+    go _ _ acc [] = reverse acc
+    go eq2 us acc (z : zs) = any (\u -> eq2 u z) us ? go eq2 us acc zs : go eq2 us (z : acc) zs
+  }
 
 pub intersect :: Eq a => List a -> List a -> List a
 
 pub intersectBy :: (a -> a -> <|e> Bool) -> List a -> List a -> <|e> List a
+intersectBy same xs ys = go same ys [] xs
+  where {
+    go _ _ acc [] = reverse acc
+    go eq2 us acc (z : zs) = any (\u -> eq2 z u) us ? go eq2 us (z : acc) zs : go eq2 us acc zs
+  }
 
 pub insert :: Ord a => a -> List a -> List a
 
 pub insertBy :: (a -> a -> <|e> Ordering) -> a -> List a -> <|e> List a
+insertBy cmp x xs = go cmp x [] xs
+  where {
+    go _ z acc [] = reverse (z : acc)
+    go c z acc (y : ys) = case c z y of {
+      GT -> go c z (y : acc) ys
+      _ -> prependReversed acc (z : y : ys)
+    }
+  }
 
 pub sortOn :: Ord b => (a -> <|e> b) -> List a -> <|e> List a
 
 pub findIndex :: (a -> <|e> Bool) -> List a -> <|e> Maybe Int
+findIndex p xs = go p 0 xs
+  where {
+    go _ _ [] = Nothing
+    go q i (y : ys) = q y ? Just i : go q (i + 1) ys
+  }
 
 pub findIndices :: (a -> <|e> Bool) -> List a -> <|e> List Int
+findIndices p xs = go p [] 0 xs
+  where {
+    go _ acc _ [] = reverse acc
+    go q acc i (y : ys) = q y ? go q (i : acc) (i + 1) ys : go q acc (i + 1) ys
+  }
 
 pub elemIndex :: Eq a => a -> List a -> Maybe Int
 
 pub elemIndices :: Eq a => a -> List a -> List Int
 
 pub minimumBy :: (a -> a -> <|e> Ordering) -> List a -> <|e> Maybe a
+minimumBy _ [] = Nothing
+minimumBy cmp (x : xs) = go cmp x xs
+  where {
+    go _ best [] = Just best
+    go c best (y : ys) = case c best y of {
+      GT -> go c y ys
+      _ -> go c best ys
+    }
+  }
 
 pub maximumBy :: (a -> a -> <|e> Ordering) -> List a -> <|e> Maybe a
+maximumBy _ [] = Nothing
+maximumBy cmp (x : xs) = go cmp x xs
+  where {
+    go _ best [] = Just best
+    go c best (y : ys) = case c best y of {
+      LT -> go c y ys
+      _ -> go c best ys
+    }
+  }
 
 pub unfoldr :: (b -> <|e> Maybe (a, b)) -> b -> <|e> List a
+unfoldr f start = unfoldOnto f [] start
 
 pub iterateN :: Int -> (a -> <|e> a) -> a -> <|e> List a
+iterateN n f start = n <= 0 ? [] : iterateOnto f [] n start
 
 pub mapMaybe :: (a -> <|e> Maybe b) -> List a -> <|e> List b
+mapMaybe f xs = mapMaybeOnto f [] xs
+
+halve :: List a -> List a -> List a -> (List a, List a)
+halve acc (x : slow) (_ : _ : fast) = halve (x : acc) slow fast
+halve acc slow _ = (reverse acc, slow)
+
+mergeBy :: (a -> a -> Int) -> List a -> List a -> List a -> List a
+mergeBy _ acc [] ys = prependReversed acc ys
+mergeBy _ acc xs [] = prependReversed acc xs
+mergeBy cmp acc (x : xs) (y : ys) = cmp x y > 0
+  ? mergeBy cmp (y : acc) (x : xs) ys
+  : mergeBy cmp (x : acc) xs (y : ys)
+
+prependReversed :: List a -> List a -> List a
+prependReversed [] ys = ys
+prependReversed (x : xs) ys = prependReversed xs (x : ys)
+
+elementAt :: Int -> List a -> Maybe a
+elementAt _ [] = Nothing
+elementAt n (x : xs) = n == 0 ? Just x : (n < 0 ? Nothing : elementAt (n - 1) xs)
+
+splitOnto :: List a -> Int -> List a -> (List a, List a)
+splitOnto acc _ [] = (reverse acc, [])
+splitOnto acc n (x : xs) = n <= 0 ? (reverse acc, x : xs) : splitOnto (x : acc) (n - 1) xs
+
+unfoldOnto :: (b -> <|e> Maybe (a, b)) -> List a -> b -> <|e> List a
+unfoldOnto f acc seed = case f seed of {
+  Nothing -> reverse acc
+  Just (x, next) -> unfoldOnto f (x : acc) next
+}
+
+iterateOnto :: (a -> <|e> a) -> List a -> Int -> a -> <|e> List a
+iterateOnto f acc n x = n <= 1 ? reverse (x : acc) : iterateOnto f (x : acc) (n - 1) (f x)
+
+mapMaybeOnto :: (a -> <|e> Maybe b) -> List b -> List a -> <|e> List b
+mapMaybeOnto _ acc [] = reverse acc
+mapMaybeOnto f acc (x : xs) = case f x of {
+  Nothing -> mapMaybeOnto f acc xs
+  Just y -> mapMaybeOnto f (y : acc) xs
+}
