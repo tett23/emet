@@ -1,0 +1,25 @@
+# Temporary measurement on this branch only. Never merged.
+name: Measure Windows grammar file
+
+on:
+  push:
+    branches: [measure/windows-grammar-file]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the pinned peg-hs CLI
+        run: sh scripts/ci/peg-hs-env.sh cli "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Measure
+        run: cargo test --locked --lib measure_first_parses -- --nocapture
