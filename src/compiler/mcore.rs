@@ -2649,20 +2649,17 @@ fn compile_single_pattern(
             Ok(acc)
         }
         Pattern::Unit => Ok(on_match),
+        // A `Bool` is a raw `0` or `1`, not a constructor (Emet ADR 0148).
         Pattern::Bool(b) => {
-            let ctor_name = if *b { "True" } else { "False" };
-            let tag = u32::from(*b);
-            Ok(CoreExpr::Case {
-                scrutinee: Box::new(scrut),
-                alts: vec![CoreAlt {
-                    pat: CoreAltTag::Ctor {
-                        ctor_name: ctor_name.to_owned(),
-                        tag,
-                    },
-                    bindings: Vec::new(),
-                    body: on_match,
-                }],
-                default: Some(Box::new(on_fail)),
+            let (then_br, else_br) = if *b {
+                (on_match, on_fail)
+            } else {
+                (on_fail, on_match)
+            };
+            Ok(CoreExpr::If {
+                cond: Box::new(scrut),
+                then_br: Box::new(then_br),
+                else_br: Box::new(else_br),
             })
         }
         Pattern::Nat(n) => Ok(lit_match(scrut, CoreLit::Nat(n.clone()), on_match, on_fail)),

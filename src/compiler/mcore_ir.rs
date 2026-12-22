@@ -1110,6 +1110,12 @@ impl FrontendCoreModule {
             }
             check_expr_bigint_bounds(&f.body)?;
             check_expr_letrec_bounds(&f.body)?;
+            if expr_matches_bool_as_ctor(&f.body) {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    "internal error: Bool matched as a constructor".to_owned(),
+                ));
+            }
             if expr_has_origin_out_of_range(&f.body, self.origins.len()) {
                 return Err(err_bag(
                     CODE_INVALID_MODULE,
@@ -2910,6 +2916,18 @@ fn expr_has_blackhole_at(root: &FrontendExpr) -> bool {
         FrontendExpr::LetRec { bindings, .. } => bindings
             .iter()
             .any(|b| matches!(b.cycle_mode, CycleMode::BlackholeAt(_))),
+        _ => false,
+    })
+}
+
+/// Whether an alternative of a `Case` is `True` or `False`. A `Bool` is a raw value, so no
+/// such alternative is right (Emet ADR 0148). A constructor of a Haskell module has the name
+/// of the module in front.
+fn expr_matches_bool_as_ctor(root: &FrontendExpr) -> bool {
+    expr_any(root, &|e| match e {
+        FrontendExpr::Case { alts, .. } => alts
+            .iter()
+            .any(|a| a.bindings.is_empty() && matches!(a.ctor_name.as_str(), "True" | "False")),
         _ => false,
     })
 }
