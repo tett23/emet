@@ -27,8 +27,8 @@ use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::packed::builtins::{
-    append_bytes, append_text, dispatch_packed_builtin, read_bytes, read_text, show_bytes,
-    show_text,
+    append_bytes, append_text, dispatch_packed_builtin, is_evaluator_builtin, read_bytes,
+    read_text, show_bytes, show_text,
 };
 use crate::packed::{ByteSlice, TextSlice};
 
@@ -13914,20 +13914,13 @@ impl<'a> Machine<'a> {
             ("NonEmpty.group1", [ne]) => {
                 eval_nonempty_group1(&unpack_non_empty(ne)?, &self.program.ctor_order)
             }
-            ("Char.ord", [RuntimeVal::Char(c)]) => {
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(u32::from(*c)))))
-            }
-            ("Char.chr", [n]) => {
-                let Some(v) = runtime_int_to_i64(n) else {
-                    return Ok(make_nothing());
-                };
-                match u32::try_from(v).ok().and_then(char::from_u32) {
-                    Some(c) => Ok(make_just(RuntimeVal::Char(c))),
-                    None => Ok(make_nothing()),
-                }
+            _ if is_evaluator_builtin(name) => {
+                dispatch_packed_builtin(name, args, |callback, values| {
+                    self.eval_pure_subcall(callback.clone(), values)
+                })
+                .ok_or_else(|| Self::err("E02102", format!("unknown builtin `{name}`")))?
             }
             ("Char.isAlpha", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphabetic())),
-            ("Char.isDigit", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_ascii_digit())),
             ("Char.isAlphaNum", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphanumeric())),
             ("Char.isSpace", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_whitespace())),
             ("Char.isUpper", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_uppercase())),
@@ -13938,152 +13931,10 @@ impl<'a> Machine<'a> {
             ("Char.toLower", [RuntimeVal::Char(c)]) => {
                 Ok(RuntimeVal::Char(c.to_lowercase().next().unwrap_or(*c)))
             }
-            ("Char.isHexDigit", [RuntimeVal::Char(c)]) => {
-                Ok(RuntimeVal::Bool(c.is_ascii_hexdigit()))
-            }
-            ("Char.isOctDigit", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_digit(8))),
             ("Char.isControl", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_control())),
             ("Char.isPrint", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(!c.is_control())),
-            ("Char.digitToInt", [RuntimeVal::Char(c)]) => match c.to_digit(16) {
-                Some(d) => Ok(make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(d))))),
-                None => Ok(make_nothing()),
-            },
-            ("Char.intToDigit", [n]) => {
-                let Some(v) = runtime_int_to_i64(n) else {
-                    return Ok(make_nothing());
-                };
-                match u32::try_from(v)
-                    .ok()
-                    .filter(|&d| d < 16)
-                    .and_then(|d| char::from_digit(d, 16))
-                {
-                    Some(c) => Ok(make_just(RuntimeVal::Char(c))),
-                    None => Ok(make_nothing()),
-                }
-            }
-            ("String.length", [RuntimeVal::String(s)]) => {
-                Ok(RuntimeVal::Int(BigInt::from_i64(s.chars().count() as i64)))
-            }
-            ("String.null", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Bool(s.is_empty())),
-            ("String.concat", [RuntimeVal::List(c)]) => {
-                let mut out = String::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::String(s) = item else {
-                        return Err(Self::err("E02101", "String.concat expects List String"));
-                    };
-                    out.push_str(&s);
-                }
-                Ok(RuntimeVal::String(out))
-            }
-            ("String.intercalate", [RuntimeVal::String(sep), RuntimeVal::List(c)]) => {
-                let mut parts = Vec::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::String(s) = item else {
-                        return Err(Self::err(
-                            "E02101",
-                            "String.intercalate expects List String",
-                        ));
-                    };
-                    parts.push(s);
-                }
-                Ok(RuntimeVal::String(parts.join(sep)))
-            }
-            ("String.split", [RuntimeVal::String(sep), RuntimeVal::String(s)]) => {
-                let parts: Vec<RuntimeVal> = if sep.is_empty() {
-                    s.chars()
-                        .map(|ch| RuntimeVal::String(ch.to_string()))
-                        .collect()
-                } else {
-                    s.split(sep.as_str())
-                        .map(|p| RuntimeVal::String(p.to_owned()))
-                        .collect()
-                };
-                Ok(vec_to_list_val(parts))
-            }
-            ("String.lines", [RuntimeVal::String(s)]) => {
-                let parts: Vec<RuntimeVal> = s
-                    .lines()
-                    .map(|l| RuntimeVal::String(l.to_owned()))
-                    .collect();
-                Ok(vec_to_list_val(parts))
-            }
-            ("String.unlines", [RuntimeVal::List(c)]) => {
-                let mut out = String::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::String(s) = item else {
-                        return Err(Self::err("E02101", "String.unlines expects List String"));
-                    };
-                    out.push_str(&s);
-                    out.push('\n');
-                }
-                Ok(RuntimeVal::String(out))
-            }
-            ("String.words", [RuntimeVal::String(s)]) => {
-                let parts: Vec<RuntimeVal> = s
-                    .split_whitespace()
-                    .map(|w| RuntimeVal::String(w.to_owned()))
-                    .collect();
-                Ok(vec_to_list_val(parts))
-            }
-            ("String.unwords", [RuntimeVal::List(c)]) => {
-                let mut parts = Vec::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::String(s) = item else {
-                        return Err(Self::err("E02101", "String.unwords expects List String"));
-                    };
-                    parts.push(s);
-                }
-                Ok(RuntimeVal::String(parts.join(" ")))
-            }
-            ("String.trim", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.trim().to_owned())),
             ("String.toUpper", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_uppercase())),
             ("String.toLower", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_lowercase())),
-            ("String.startsWith", [RuntimeVal::String(pfx), RuntimeVal::String(s)]) => {
-                Ok(RuntimeVal::Bool(s.starts_with(pfx.as_str())))
-            }
-            ("String.endsWith", [RuntimeVal::String(sfx), RuntimeVal::String(s)]) => {
-                Ok(RuntimeVal::Bool(s.ends_with(sfx.as_str())))
-            }
-            ("String.contains", [RuntimeVal::String(sub), RuntimeVal::String(s)]) => {
-                Ok(RuntimeVal::Bool(s.contains(sub.as_str())))
-            }
-            (
-                "String.replace",
-                [
-                    RuntimeVal::String(from),
-                    RuntimeVal::String(to),
-                    RuntimeVal::String(s),
-                ],
-            ) => Ok(RuntimeVal::String(s.replace(from.as_str(), to.as_str()))),
-            ("String.chars", [RuntimeVal::String(s)]) => {
-                let cs: Vec<RuntimeVal> = s.chars().map(RuntimeVal::Char).collect();
-                Ok(vec_to_list_val(cs))
-            }
-            ("String.fromChars", [RuntimeVal::List(c)]) => {
-                let mut out = String::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::Char(ch) = item else {
-                        return Err(Self::err("E02101", "String.fromChars expects List Char"));
-                    };
-                    out.push(ch);
-                }
-                Ok(RuntimeVal::String(out))
-            }
-            ("String.take", [n, RuntimeVal::String(s)]) => {
-                let count = runtime_int_to_usize(n);
-                Ok(RuntimeVal::String(s.chars().take(count).collect()))
-            }
-            ("String.drop", [n, RuntimeVal::String(s)]) => {
-                let count = runtime_int_to_usize(n);
-                Ok(RuntimeVal::String(s.chars().skip(count).collect()))
-            }
-            ("String.reverse", [RuntimeVal::String(s)]) => {
-                Ok(RuntimeVal::String(s.chars().rev().collect()))
-            }
-            ("String.append", [RuntimeVal::String(a), RuntimeVal::String(b)]) => {
-                Ok(RuntimeVal::String(format!("{a}{b}")))
-            }
-            ("String.fromChar", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::String(c.to_string())),
             ("String.fromInt", [v]) => Ok(RuntimeVal::String(expect_int(v)?.to_string())),
             ("String.fromNat", [v]) => match v {
                 RuntimeVal::Nat(n) => Ok(RuntimeVal::String(n.to_string())),
@@ -14096,16 +13947,6 @@ impl<'a> Machine<'a> {
                 let r = expect_rat(v)?;
                 Ok(RuntimeVal::String(format_rat_golem(&r)?))
             }
-            ("String.join", [RuntimeVal::String(sep), RuntimeVal::List(c)]) => {
-                let mut parts = Vec::new();
-                for item in list_cell_to_vec(c) {
-                    let RuntimeVal::String(s) = item else {
-                        return Err(Self::err("E02101", "String.join expects List String"));
-                    };
-                    parts.push(s);
-                }
-                Ok(RuntimeVal::String(parts.join(sep)))
-            }
             ("String.toNat", [RuntimeVal::String(s)]) => {
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     Ok(make_nothing())
@@ -14117,8 +13958,6 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            ("Symbol.name", [RuntimeVal::Symbol(s)]) => Ok(RuntimeVal::String(s.clone())),
-            ("Symbol.fromString", [RuntimeVal::String(s)]) => Ok(RuntimeVal::Symbol(s.clone())),
             ("Bytes.empty", []) => Ok(pack_bytes(&[][..])),
             ("Bytes.singleton", [b]) => {
                 let byte = runtime_int_to_u8(b)?;
@@ -14965,151 +14804,6 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::IntSetTree(tree))
             }
             // ---- Sequence ----
-            ("Sequence.empty", []) => {
-                Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()))
-            }
-            ("Sequence.singleton", [x]) => Ok(RuntimeVal::SeqTree(
-                crate::containers::AvlSeqNode::singleton(x.clone()),
-            )),
-            ("Sequence.cons", [x, RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::SeqTree(
-                crate::containers::AvlSeqNode::cons(x.clone(), tree),
-            )),
-            ("Sequence.snoc", [RuntimeVal::SeqTree(tree), x]) => Ok(RuntimeVal::SeqTree(
-                crate::containers::AvlSeqNode::snoc(tree, x.clone()),
-            )),
-            ("Sequence.append", [RuntimeVal::SeqTree(a), RuntimeVal::SeqTree(b)]) => Ok(
-                RuntimeVal::SeqTree(crate::containers::AvlSeqNode::append(a, b)),
-            ),
-            ("Sequence.length", [RuntimeVal::SeqTree(tree)]) => {
-                Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
-            }
-            ("Sequence.null", [RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::Bool(tree.is_empty())),
-            ("Sequence.viewl", [RuntimeVal::SeqTree(tree)]) => {
-                match crate::containers::AvlSeqNode::view_l(tree) {
-                    Some((head, tail)) => Ok(RuntimeVal::Data {
-                        type_name: "ViewL".to_owned(),
-                        ctor_name: "ConsL".to_owned(),
-                        type_module: None,
-                        fields: vec![head, RuntimeVal::SeqTree(tail)],
-                        field_names: None,
-                        test_registration: None,
-                    }),
-                    None => Ok(RuntimeVal::Data {
-                        type_name: "ViewL".to_owned(),
-                        ctor_name: "EmptyL".to_owned(),
-                        type_module: None,
-                        fields: Vec::new(),
-                        field_names: None,
-                        test_registration: None,
-                    }),
-                }
-            }
-            ("Sequence.viewr", [RuntimeVal::SeqTree(tree)]) => {
-                match crate::containers::AvlSeqNode::view_r(tree) {
-                    Some((init, last)) => Ok(RuntimeVal::Data {
-                        type_name: "ViewR".to_owned(),
-                        ctor_name: "SnocR".to_owned(),
-                        type_module: None,
-                        fields: vec![RuntimeVal::SeqTree(init), last],
-                        field_names: None,
-                        test_registration: None,
-                    }),
-                    None => Ok(RuntimeVal::Data {
-                        type_name: "ViewR".to_owned(),
-                        ctor_name: "EmptyR".to_owned(),
-                        type_module: None,
-                        fields: Vec::new(),
-                        field_names: None,
-                        test_registration: None,
-                    }),
-                }
-            }
-            ("Sequence.index", [RuntimeVal::SeqTree(tree), idx]) => {
-                let Some(i) = runtime_int_to_i64(idx) else {
-                    return Ok(make_nothing());
-                };
-                if i < 0 || (i as usize) >= tree.len() {
-                    Ok(make_nothing())
-                } else {
-                    match tree.get(i as usize) {
-                        Some(v) => Ok(make_just(v)),
-                        None => Ok(make_nothing()),
-                    }
-                }
-            }
-            ("Sequence.update", [idx, x, RuntimeVal::SeqTree(tree)]) => {
-                let Some(i) = runtime_int_to_i64(idx) else {
-                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
-                };
-                if i < 0 || (i as usize) >= tree.len() {
-                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
-                } else {
-                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::update(
-                        tree,
-                        i as usize,
-                        x.clone(),
-                    )))
-                }
-            }
-            ("Sequence.adjust", [f, idx, RuntimeVal::SeqTree(tree)]) => {
-                let Some(i) = runtime_int_to_i64(idx) else {
-                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
-                };
-                if i < 0 || (i as usize) >= tree.len() {
-                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
-                } else if let Some(cur) = tree.get(i as usize) {
-                    let nv = self.eval_pure_subcall(f.clone(), vec![cur])?;
-                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::update(
-                        tree, i as usize, nv,
-                    )))
-                } else {
-                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
-                }
-            }
-            ("Sequence.take", [n, RuntimeVal::SeqTree(tree)]) => {
-                let Some(i) = runtime_int_to_i64(n) else {
-                    return Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()));
-                };
-                if i <= 0 {
-                    Ok(RuntimeVal::SeqTree(crate::containers::AvlSeqNode::empty()))
-                } else {
-                    let (l, _) = crate::containers::AvlSeqNode::split_at(tree, i as usize);
-                    Ok(RuntimeVal::SeqTree(l))
-                }
-            }
-            ("Sequence.drop", [n, RuntimeVal::SeqTree(tree)]) => {
-                let Some(i) = runtime_int_to_i64(n) else {
-                    return Ok(RuntimeVal::SeqTree(Rc::clone(tree)));
-                };
-                if i <= 0 {
-                    Ok(RuntimeVal::SeqTree(Rc::clone(tree)))
-                } else {
-                    let (_, r) = crate::containers::AvlSeqNode::split_at(tree, i as usize);
-                    Ok(RuntimeVal::SeqTree(r))
-                }
-            }
-            ("Sequence.splitAt", [n, RuntimeVal::SeqTree(tree)]) => {
-                let i = runtime_int_to_i64(n).unwrap_or(0);
-                let (l, r) = if i <= 0 {
-                    (crate::containers::AvlSeqNode::empty(), Rc::clone(tree))
-                } else {
-                    crate::containers::AvlSeqNode::split_at(tree, i as usize)
-                };
-                Ok(RuntimeVal::Tuple(vec![
-                    RuntimeVal::SeqTree(l),
-                    RuntimeVal::SeqTree(r),
-                ]))
-            }
-            ("Sequence.reverse", [RuntimeVal::SeqTree(tree)]) => Ok(RuntimeVal::SeqTree(
-                crate::containers::AvlSeqNode::reverse(tree),
-            )),
-            ("Sequence.fromList", [RuntimeVal::List(c)]) => {
-                let items = list_cell_to_vec(c);
-                Ok(RuntimeVal::SeqTree(
-                    crate::containers::AvlSeqNode::from_slice(&items),
-                ))
-            }
-            ("Sequence.toList", [RuntimeVal::SeqTree(tree)]) => Ok(vec_to_list_val(tree.to_vec())),
             // ---- Tree ----
             (
                 "Tree.rootLabel",

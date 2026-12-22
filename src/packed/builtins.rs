@@ -1,7 +1,9 @@
 //! Shared operations for the evaluator and mSSA VM packed values.
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
+use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
 use crate::numeric::{BigInt, BigNat};
 
@@ -9,9 +11,11 @@ use super::{ByteSlice, TextSlice};
 
 mod bytes;
 mod case_folding;
+mod standard;
 mod text;
 
 pub(crate) use bytes::{append as append_bytes, read_bytes, show_bytes};
+pub(crate) use standard::{is_evaluator_builtin, vm_builtin};
 pub(crate) use text::{append as append_text, read_text, show_text};
 
 pub(crate) enum PackedRef<'a> {
@@ -19,6 +23,7 @@ pub(crate) enum PackedRef<'a> {
     ByteString(&'a ByteSlice),
     Text(&'a TextSlice),
     String(&'a str),
+    Symbol(&'a str),
     Nat(&'a BigNat),
     Int(&'a BigInt),
     Char(char),
@@ -31,6 +36,7 @@ pub(crate) enum PackedAtom<V> {
     ByteString(ByteSlice),
     Text(TextSlice),
     String(String),
+    Symbol(String),
     Nat(BigNat),
     Int(BigInt),
     Char(char),
@@ -45,6 +51,13 @@ pub(crate) trait PackedValue: Clone {
     fn packed_ref(&self) -> PackedRef<'_>;
     fn list_items(&self) -> Option<Vec<Self>>;
     fn from_packed(atom: PackedAtom<Self>) -> Self;
+    fn tuple_items(&self) -> Option<&[Self]>;
+    /// The constructor and the fields of a value of a data type.
+    fn data(&self) -> Option<(&str, &[Self])>;
+    /// A value of the standard data type `type_name`.
+    fn from_data(type_name: &str, ctor_name: &str, tag: u32, fields: Vec<Self>) -> Self;
+    fn seq(&self) -> Option<&Rc<AvlSeqNode<Self>>>;
+    fn from_seq(tree: Rc<AvlSeqNode<Self>>) -> Self;
 }
 
 type PackedResult<V> = Result<V, Box<Diagnostic>>;
@@ -60,6 +73,16 @@ pub(crate) fn dispatch_packed_builtin<V: PackedValue>(
         "ByteString.Char8" => bytes::char8(op, args),
         "Text" => text::text(op, args, &mut invoke),
         "Text.Encoding" => text::encoding(op, args),
+        "String" => standard::string_fn(name, op, args, &mut invoke),
+        "Char" => standard::char_fn(name, op, args),
+        "Symbol" => standard::symbol_fn(name, op, args),
+        "List" => standard::list_fn(name, op, args, &mut invoke),
+        "NonEmpty" => standard::non_empty_fn(name, op, args, &mut invoke),
+        "Either" => standard::partition_eithers(name, args),
+        "Tree" => standard::tree_fn(name, op, args, &mut invoke),
+        "Vec" => standard::vec_fn(name, op, args, &mut invoke),
+        "Fin" => standard::fin_fn(name, op, args),
+        "Sequence" => standard::sequence_fn(name, op, args, &mut invoke),
         _ => return None,
     })
 }
@@ -74,7 +97,7 @@ fn packed_order<V: PackedValue>(op: &str, a: &V, b: &V, ordering: Ordering) -> V
     }
 }
 
-fn packed_error(message: &'static str) -> Box<Diagnostic> {
+fn packed_error(message: impl Into<String>) -> Box<Diagnostic> {
     Box::new(Diagnostic::error(
         DiagnosticCode::from_static("E02101"),
         Span::new("<packed>", 1, 1, ByteRange::new(0, 0)),

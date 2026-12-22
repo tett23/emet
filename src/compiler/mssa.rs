@@ -16,10 +16,11 @@ use std::rc::Rc;
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, PrimOp,
 };
+use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
-use crate::packed::builtins::dispatch_packed_builtin;
+use crate::packed::builtins::{dispatch_packed_builtin, vm_builtin};
 use crate::packed::{ByteSlice, TextSlice};
 use crate::syntax::TypeExpr;
 
@@ -1059,6 +1060,8 @@ enum VmVal {
     ReuseToken(Option<(Rc<Cell<usize>>, Rc<LiveCellGuard>)>),
     Thunk(Rc<RefCell<VmThunkState>>),
     Feedback(Rc<RefCell<VmThunkState>>),
+    /// A `Seq` (Emet ADR 0157).
+    Seq(Rc<AvlSeqNode<VmVal>>),
     /// An explicit `lazy` thunk (or a cyclic `where` binding), kept where it
     /// is put until a value is demanded (Emet ADR 0134).
     Lazy(Rc<RefCell<VmThunkState>>),
@@ -1345,6 +1348,11 @@ impl<'a> Vm<'a> {
     }
 
     fn resolve_call_target(&self, name: &str) -> Result<VmCallTarget<'a>, Box<Diagnostic>> {
+        // A compiled body of these functions would copy a list for each element
+        // (Emet ADR 0157).
+        if let Some((name, arity)) = vm_builtin(name) {
+            return Ok(VmCallTarget::PackedBuiltin(name, arity));
+        }
         if let Some(&function) = self.funcs.get(name) {
             return Ok(VmCallTarget::Function(function));
         }
@@ -2364,6 +2372,15 @@ fn value_to_vm(val: Value) -> VmVal {
 
 fn vm_to_value(val: VmVal) -> Value {
     match val {
+        VmVal::Seq(tree) => Value::Data {
+            type_name: "Seq".to_owned(),
+            type_module: None,
+            ctor_name: "Seq".to_owned(),
+            field_names: None,
+            fields: vec![Value::List(
+                tree.to_vec().into_iter().map(vm_to_value).collect(),
+            )],
+        },
         VmVal::Bytes(bytes) => crate::runtime::bytes_to_value(bytes.as_slice()),
         VmVal::ByteString(bytes) => Value::ByteString(bytes.as_slice().to_vec()),
         VmVal::Text(text) => Value::Text(text.as_str().to_owned()),

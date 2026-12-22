@@ -1,6 +1,9 @@
+use std::rc::Rc;
+
 use super::{
     RuntimeVal, list_cell_to_vec, make_just, make_nothing, make_ordering, vec_to_list_val,
 };
+use crate::containers::AvlSeqNode;
 use crate::packed::builtins::{PackedAtom, PackedRef, PackedValue};
 
 impl PackedValue for RuntimeVal {
@@ -10,6 +13,7 @@ impl PackedValue for RuntimeVal {
             Self::ByteString(value) => PackedRef::ByteString(value),
             Self::Text(value) => PackedRef::Text(value),
             Self::String(value) => PackedRef::String(value),
+            Self::Symbol(value) => PackedRef::Symbol(value),
             Self::Nat(value) => PackedRef::Nat(value),
             Self::Int(value) => PackedRef::Int(value),
             Self::Char(value) => PackedRef::Char(*value),
@@ -31,6 +35,7 @@ impl PackedValue for RuntimeVal {
             PackedAtom::ByteString(value) => Self::ByteString(value),
             PackedAtom::Text(value) => Self::Text(value),
             PackedAtom::String(value) => Self::String(value),
+            PackedAtom::Symbol(value) => Self::Symbol(value),
             PackedAtom::Nat(value) => Self::Nat(value),
             PackedAtom::Int(value) => Self::Int(value),
             PackedAtom::Char(value) => Self::Char(value),
@@ -44,5 +49,43 @@ impl PackedValue for RuntimeVal {
                 std::cmp::Ordering::Greater => "GT",
             }),
         }
+    }
+
+    fn tuple_items(&self) -> Option<&[Self]> {
+        match self {
+            Self::Tuple(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn data(&self) -> Option<(&str, &[Self])> {
+        match self {
+            Self::Data {
+                ctor_name, fields, ..
+            } => Some((ctor_name, fields)),
+            _ => None,
+        }
+    }
+
+    fn from_data(type_name: &str, ctor_name: &str, _tag: u32, fields: Vec<Self>) -> Self {
+        Self::Data {
+            type_name: type_name.to_owned(),
+            ctor_name: ctor_name.to_owned(),
+            type_module: None,
+            fields,
+            field_names: None,
+            test_registration: None,
+        }
+    }
+
+    fn seq(&self) -> Option<&Rc<AvlSeqNode<Self>>> {
+        match self {
+            Self::SeqTree(tree) => Some(tree),
+            _ => None,
+        }
+    }
+
+    fn from_seq(tree: Rc<AvlSeqNode<Self>>) -> Self {
+        Self::SeqTree(tree)
     }
 }
