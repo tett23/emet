@@ -1,6 +1,6 @@
 # ADR 0145: `emet test` で、プロジェクトのほかのモジュールの import を解決する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
