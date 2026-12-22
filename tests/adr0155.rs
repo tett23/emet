@@ -161,18 +161,23 @@ fn run_limited(mut cmd: Command) -> Result<std::process::Output, String> {
     child.wait_with_output().map_err(|e| e.to_string())
 }
 
+/// Builds in this process, which parses the standard library once for all programs.
 fn build(input: &Path, emit: &str, target: &str, out: &Path) -> Result<(), String> {
-    let res = Command::new(env!("CARGO_BIN_EXE_emet"))
-        .arg("build")
-        .arg(input)
-        .args(["--emit", emit, "--target", target, "-o"])
-        .arg(out)
-        .output()
-        .expect("run emet build");
-    if res.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&res.stderr).into_owned())
+    let path = |p: &Path| p.to_str().expect("UTF-8 path").to_owned();
+    let args = [
+        "build".to_owned(),
+        path(input),
+        "--emit".to_owned(),
+        emit.to_owned(),
+        "--target".to_owned(),
+        target.to_owned(),
+        "-o".to_owned(),
+        path(out),
+    ];
+    let mut stderr = Vec::new();
+    match emet::run_cli(&args, &mut std::io::sink(), &mut stderr) {
+        0 => Ok(()),
+        _ => Err(String::from_utf8_lossy(&stderr).into_owned()),
     }
 }
 
@@ -691,12 +696,16 @@ fn check_copy_limits() {
         ),
         ("depth_1024", deep("size x"), 1),
         (
+            // No tail calls: the analysis of a long chain of them is slow in mimoid.
             "chain_1600",
             sized("", "f0 one").replace(
                 "\npub main",
-                &format!("{}\npub main", chain(1600, "x", "size x")),
+                &format!(
+                    "{}\npub main",
+                    chain(1600, "x", "size x").replace("x = f", "x = 1 + f")
+                ),
             ),
-            1,
+            1601,
         ),
     ]);
     assert_only_tree(
@@ -894,12 +903,7 @@ fn adr0155_a2_random_instances() {
                             continue;
                         }
                         let name = format!("random_{i}");
-                        // The native and wasm backends compile the mCore that the VM runs.
-                        let got = if i % 10 == 0 {
-                            results(&name, src)
-                        } else {
-                            vec![("tree", tree_eval(src)), ("vm", vm_eval(src))]
-                        };
+                        let got = results(&name, src);
                         for failure in failures(&name, *want, got) {
                             failed.push(format!("{failure}\n{src}"));
                         }
