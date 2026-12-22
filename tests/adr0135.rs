@@ -357,13 +357,10 @@ fn adr0135_i3_productive_definitions_not_flagged() {
             failures.push(format!("{name}: check gave {diags:?}"));
             continue;
         }
-        let mut runs = vec![("tree", tree_eval(&src, "main"))];
-        // The mSSA VM evaluates a `lazy` parameter at the call, so it reports
-        // `y = k 5 y` as `E04102`; only the static check and the tree
-        // evaluator are compared for that row.
-        if name != "lazy_parameter" {
-            runs.push(("vm", vm_eval(&src, "main")));
-        }
+        let runs = [
+            ("tree", tree_eval(&src, "main")),
+            ("vm", vm_eval(&src, "main")),
+        ];
         for (backend, res) in runs {
             let ok = match (&expected, &res) {
                 (Some(want), Ok(got)) => want == got,

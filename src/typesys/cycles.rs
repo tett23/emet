@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, Span};
 use crate::syntax::{
     BinOp, Decl, EqBody, Expr, FunEq, GuardCond, Module, Pattern, Spanned, TypeExpr, WhereItem,
+    declared_lazy_params,
 };
 
 /// A 0-arity binding, a node of the graph.
@@ -95,6 +96,7 @@ pub(super) fn check_non_productive_cycles(
 
 /// Binds the equations of one scope. Returns the frame and, per equation, the
 /// node it defines (only the first equation of a 0-arity name defines one).
+/// `sigs` are the top-level signatures, which can declare `lazy` parameters.
 fn bind_frame(
     graph: &mut Graph,
     source: &str,
@@ -118,58 +120,17 @@ fn bind_frame(
                 frame.insert(eq.name.clone(), Binding::Node(id));
                 Some(id)
             } else {
+                let eqs = items.iter().map(|(e, _)| *e).filter(|e| e.name == eq.name);
+                let sig = sigs.iter().find(|(n, _)| *n == eq.name).map(|(_, ty)| *ty);
                 frame.insert(
                     eq.name.clone(),
-                    Binding::Fun(lazy_params(&eq.name, items, sigs)),
+                    Binding::Fun(declared_lazy_params(eqs, sig)),
                 );
                 None
             }
         })
         .collect();
     (frame, owners)
-}
-
-/// The parameters of `name` declared `lazy` by a pattern or the signature.
-fn lazy_params(name: &str, items: &[(&FunEq, ByteRange)], sigs: &[(&str, &TypeExpr)]) -> Vec<bool> {
-    let from_sig = sigs
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, ty)| sig_laziness(ty))
-        .unwrap_or_default();
-    let arity = items
-        .iter()
-        .filter(|(eq, _)| eq.name == name)
-        .map(|(eq, _)| eq.params.len())
-        .max()
-        .unwrap_or(0)
-        .max(from_sig.len());
-    (0..arity)
-        .map(|i| {
-            from_sig.get(i).copied().unwrap_or(false)
-                || items.iter().any(|(eq, _)| {
-                    eq.name == name
-                        && eq
-                            .params
-                            .get(i)
-                            .is_some_and(|p| matches!(p.node, Pattern::Lazy(_)))
-                })
-        })
-        .collect()
-}
-
-fn sig_laziness(ty: &TypeExpr) -> Vec<bool> {
-    match ty {
-        TypeExpr::Constrained { ty, .. } | TypeExpr::EffectAnnotated { ty, .. } => {
-            sig_laziness(&ty.node)
-        }
-        TypeExpr::Forall { ty, .. } => sig_laziness(&ty.node),
-        TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
-            std::iter::once(matches!(param.node, TypeExpr::Lazy(_)))
-                .chain(sig_laziness(&ret.node))
-                .collect()
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Records the edges of `owner` (when `eq` defines a node) and visits the
@@ -190,16 +151,9 @@ fn visit_eq(graph: &mut Graph, source: &str, eq: &FunEq, outer: &[Frame], owner:
             WhereItem::Sig { .. } => None,
         })
         .collect();
-    let where_sigs: Vec<(&str, &TypeExpr)> = eq
-        .where_clauses
-        .iter()
-        .flat_map(|wc| wc.node.iter())
-        .filter_map(|item| match &item.node {
-            WhereItem::Sig { name, ty, .. } => Some((name.as_str(), &ty.node)),
-            WhereItem::Eq(_) => None,
-        })
-        .collect();
-    let (where_frame, owners) = bind_frame(graph, source, &where_items, &where_sigs);
+    // A `lazy T` in the signature of a `where` function does not defer the
+    // argument, so it makes no exception here (Emet ADR 0137).
+    let (where_frame, owners) = bind_frame(graph, source, &where_items, &[]);
     let scopes: Vec<Frame> = outer.iter().cloned().chain([params, where_frame]).collect();
     if let Some(id) = owner {
         let mut out = Vec::new();
