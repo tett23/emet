@@ -301,6 +301,9 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 0 引数束縛のうち全等式で未参照のものは情報診断の対象とする。
 - **分岐と網羅性**：`if` を持たず、引数パターンマッチ、ガード、`case ... of { }`、および三項演算子 `c ? t : f` を用いる。
 パターン網羅性と到達不能分岐は Maranget のベクトル有用性アルゴリズムで検査し、ガード列の末尾は後続無条件等式がない限り `otherwise` を必須とする。
+or パターンは、入れ子の深さによらず、枝ごとに等式を分けて書いたときと同じに判定する。
+名前の無いレコードのパターンは、書いたフィールドも調べ、書いていないフィールドと `| rest` は何にでも合うとみなす。
+漏れの例は Emet のパターンとして読め、名前の無いレコードでは、何にでも合うフィールドを省く（[ADR 0150](adr/0150-check-or-and-record-pattern-exhaustiveness.md)）。
 `where` 節の局所関数定義もトップレベル関数と同様に名前別に等式および型シグネチャをグループ化して網羅性と到達不能分岐を検査する（[ADR 0099](adr/0099-where-equation-exhaustiveness-and-read-int.md)）。
 取り込んだ外部モジュールの `data` 型およびホストモジュール由来のデータ構成子定義も `PatternCheckContext` 経由で網羅性検査へ登録し、全網羅 `case` に対する誤診を防ぐ（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
 
