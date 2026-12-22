@@ -1,6 +1,6 @@
 # ADR 0134: 明示した `lazy` のサンクを、置いた場所で保ち、全バックエンドの結果をそろえる
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

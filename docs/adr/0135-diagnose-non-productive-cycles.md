@@ -1,6 +1,6 @@
 # ADR 0135: 生産的でない循環を静的に診断し、実行時の `E04102` を全バックエンドでそろえる
 
-Status: superseded-pending {"changes":[{"part":"実装すること / 静的な検査","by":["docs/adr/0137-defer-lazy-parameters-in-mcore.md"],"kind":"replace","note":"Arguments passed to parameters the callee declares lazy (top-level type lazy T or pattern lazy p) do not create cycle edges; where-function type annotations no longer exempt arguments."}],"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
+Status: superseded {"changes":[{"part":"実装すること / 静的な検査","by":["docs/adr/0137-defer-lazy-parameters-in-mcore.md"],"kind":"replace","note":"Arguments passed to parameters the callee declares lazy (top-level type lazy T or pattern lazy p) do not create cycle edges; where-function type annotations no longer exempt arguments."}],"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
 
 ## 文脈
 
