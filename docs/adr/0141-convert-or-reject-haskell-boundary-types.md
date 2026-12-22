@@ -1,6 +1,6 @@
 # ADR 0141: Haskell との境界の値を実際の型で変換し、渡せない型は検査で拒む
 
-Status: superseded-pending [{"part":"実装すること","by":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"],"kind":"replace","note":"値を最後まで評価して作り直す変換を、要求されたときに評価する変換に置き換える"},{"part":null,"by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"実装せずに、Haskell の型を別の型とする決定に置き換える"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"],"kind":"replace","note":"値を最後まで評価して作り直す変換を、要求されたときに評価する変換に置き換える"},{"part":null,"by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"実装せずに、Haskell の型を別の型とする決定に置き換える"}]
 
 ## 文脈
 
