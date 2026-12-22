@@ -1242,12 +1242,13 @@ fn lower_modules_to_mcore_internal(
             }
         }
 
-        // Compute mangled names for local functions in this module.
+        // Compute mangled names for local functions in this module. A local
+        // definition takes precedence over a Prelude or imported name of the
+        // same name, even when its mangled name equals the source name
+        // (Emet ADR 0136).
         for name in &local_order {
             let core_name = mangle_module_symbol(&m_in.module_id, m_in.is_entry, name);
-            if core_name != *name {
-                mod_renames.insert(name.clone(), core_name.clone());
-            }
+            mod_renames.insert(name.clone(), core_name.clone());
             if let Some(eqs) = local_eqs.get(name)
                 && let Some(first) = eqs.first()
             {
@@ -2301,7 +2302,14 @@ fn lower_function_body(
                     ctx.push_origin(&fn_scope.module_id, Some((wname.clone(), range)))
                 });
                 let outer_origin = std::mem::replace(&mut ctx.current_origin, origin);
-                let val = lower_eq_body(ctx, &weqs[0].body, &fn_scope, true, bag);
+                let val = lower_eq_body(
+                    ctx,
+                    &weqs[0].body,
+                    &fn_scope,
+                    true,
+                    &CoreExpr::MatchFail,
+                    bag,
+                );
                 ctx.current_origin = outer_origin;
                 if let Some(origin) = origin {
                     where_origins.insert(wname.clone(), origin);
@@ -2327,7 +2335,7 @@ fn lower_function_body(
     }
 
     let mut body = CoreExpr::MatchFail;
-    for eq in eqs.iter().rev() {
+    for (rev_idx, eq) in eqs.iter().rev().enumerate() {
         let mut eq_scope = fn_scope.clone();
         for (p_idx, pat) in eq.params.iter().enumerate() {
             let arg_name = format!("_arg_{p_idx}");
@@ -2338,7 +2346,12 @@ fn lower_function_body(
                 bind_pattern_type_exprs(&pat.node, &arg_te, &mut eq_scope);
             }
         }
-        let on_match = lower_eq_body(ctx, &eq.body, &eq_scope, true, bag)?;
+        // The failure continuation of this equation: the next equation, or
+        // the match failure after the last one. A guard that fails takes
+        // the same continuation as a pattern that fails (Emet ADR 0136).
+        let fail_join = (rev_idx > 0).then(|| ctx.fresh("eq_next"));
+        let on_fail = fail_continuation(fail_join.as_deref());
+        let on_match = lower_eq_body(ctx, &eq.body, &eq_scope, true, &on_fail, bag)?;
         let erased = ctx.fn_erased_params.get(name).cloned().unwrap_or_default();
         let param_pairs: Vec<(CoreExpr, &Pattern)> = eq
             .params
@@ -2347,22 +2360,8 @@ fn lower_function_body(
             .filter(|(i, _)| !erased.get(*i).copied().unwrap_or(false))
             .map(|(i, pat)| (CoreExpr::Var(format!("_arg_{i}")), &pat.node))
             .collect();
-        if matches!(body, CoreExpr::MatchFail) {
-            body = compile_pattern_sequence(ctx, &param_pairs, on_match, CoreExpr::MatchFail, bag)?;
-        } else {
-            let fail_join = ctx.fresh("eq_next");
-            let jump_fail = CoreExpr::Jump {
-                name: fail_join.clone(),
-                args: Vec::new(),
-            };
-            let matched = compile_pattern_sequence(ctx, &param_pairs, on_match, jump_fail, bag)?;
-            body = CoreExpr::Join {
-                name: fail_join,
-                params: Vec::new(),
-                body: Box::new(body),
-                cont: Box::new(matched),
-            };
-        }
+        let matched = compile_pattern_sequence(ctx, &param_pairs, on_match, on_fail, bag)?;
+        body = join_next(fail_join, body, matched);
     }
 
     let cyclic_where = lazy::cyclic_where_names(&where_thunks);
@@ -2509,11 +2508,39 @@ fn bind_pattern_type_exprs(pat: &Pattern, ty: &TypeExpr, scope: &mut FnLowerScop
     }
 }
 
+/// The continuation taken when an equation or a `case` arm does not match:
+/// a jump to the join point of the next one, or the match failure after the
+/// last one (Emet ADR 0136).
+fn fail_continuation(next_join: Option<&str>) -> CoreExpr {
+    next_join.map_or(CoreExpr::MatchFail, |name| CoreExpr::Jump {
+        name: name.to_owned(),
+        args: Vec::new(),
+    })
+}
+
+/// Binds `next` as the join point `next_join`, which `matched` jumps to when
+/// it does not match. Without a join point, `matched` is the whole result.
+fn join_next(next_join: Option<String>, next: CoreExpr, matched: CoreExpr) -> CoreExpr {
+    match next_join {
+        Some(name) => CoreExpr::Join {
+            name,
+            params: Vec::new(),
+            body: Box::new(next),
+            cont: Box::new(matched),
+        },
+        None => matched,
+    }
+}
+
+/// Lowers the body of an equation or a `case` arm. When every guard of a
+/// guarded body fails, the body continues with `on_fail`, the same
+/// continuation as a failed pattern (Emet ADR 0136).
 fn lower_eq_body(
     ctx: &mut LowerCtx,
     body: &EqBody,
     scope: &FnLowerScope,
     tail_pos: bool,
+    on_fail: &CoreExpr,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
     match body {
@@ -2529,7 +2556,7 @@ fn lower_eq_body(
             lower_expr(ctx, &fake_case, Some(scrutinee.span), scope, tail_pos, bag)
         }
         EqBody::Guarded(branches) => {
-            let mut acc = CoreExpr::MatchFail;
+            let mut acc = on_fail.clone();
             for br in branches.iter().rev() {
                 let rhs = lower_spanned_expr(ctx, &br.node.body, scope, tail_pos, bag)?;
                 match &br.node.cond.node {
@@ -3571,7 +3598,7 @@ fn lower_expr(
             };
             let scrut_var = ctx.fresh("scrut");
             let mut acc = CoreExpr::MatchFail;
-            for br in branches.iter().rev() {
+            for (rev_idx, br) in branches.iter().rev().enumerate() {
                 let mut br_scope = scope.clone();
                 if let Some(ty) = &scrut_ty {
                     bind_pattern_var_types(&br.node.pat.node, ty, &mut br_scope.var_types);
@@ -3579,37 +3606,21 @@ fn lower_expr(
                 if let Some(te) = &scrut_te {
                     bind_pattern_type_exprs(&br.node.pat.node, te, &mut br_scope);
                 }
-                let arm_body = lower_eq_body(ctx, &br.node.body, &br_scope, tail_pos, bag)?;
-                if matches!(acc, CoreExpr::MatchFail) {
-                    acc = compile_single_pattern(
-                        ctx,
-                        CoreExpr::Var(scrut_var.clone()),
-                        &br.node.pat.node,
-                        arm_body,
-                        CoreExpr::MatchFail,
-                        bag,
-                    )?;
-                } else {
-                    let next_j = ctx.fresh("case_next");
-                    let jump_next = CoreExpr::Jump {
-                        name: next_j.clone(),
-                        args: Vec::new(),
-                    };
-                    let matched = compile_single_pattern(
-                        ctx,
-                        CoreExpr::Var(scrut_var.clone()),
-                        &br.node.pat.node,
-                        arm_body,
-                        jump_next,
-                        bag,
-                    )?;
-                    acc = CoreExpr::Join {
-                        name: next_j,
-                        params: Vec::new(),
-                        body: Box::new(acc),
-                        cont: Box::new(matched),
-                    };
-                }
+                // A guard that fails continues with the next arm, like a
+                // pattern that fails (Emet ADR 0136).
+                let next_j = (rev_idx > 0).then(|| ctx.fresh("case_next"));
+                let on_fail = fail_continuation(next_j.as_deref());
+                let arm_body =
+                    lower_eq_body(ctx, &br.node.body, &br_scope, tail_pos, &on_fail, bag)?;
+                let matched = compile_single_pattern(
+                    ctx,
+                    CoreExpr::Var(scrut_var.clone()),
+                    &br.node.pat.node,
+                    arm_body,
+                    on_fail,
+                    bag,
+                )?;
+                acc = join_next(next_j, acc, matched);
             }
             Ok(CoreExpr::Let {
                 name: scrut_var,
@@ -3966,6 +3977,12 @@ fn class_method_target(
         "Functor.fmap" if sites.get("Functor") == Some(&"Identity") => {
             Some(("__typeclass_fmap_identity", 2))
         }
+        // `Foldable` methods on a list use the `List` definitions (Emet ADR 0136).
+        "Foldable.foldr" if sites.get("Foldable") == Some(&"List") => Some(("List.foldr", 3)),
+        "Foldable.foldl'" if sites.get("Foldable") == Some(&"List") => Some(("List.foldl'", 3)),
+        "Foldable.foldMap" if sites.get("Foldable") == Some(&"List") => {
+            Some((list_fold_map_target(ctx, span, scope), 2))
+        }
         _ => crate::stdlib::alternative_target(&name, sites),
     };
     if let Some((func, arity)) = target {
@@ -3985,6 +4002,26 @@ fn class_method_target(
     };
     let ty = sites.get(class)?;
     Some((format!("{ty}.{op}"), arity))
+}
+
+/// The definition that `foldMap` on a list calls (Emet ADR 0136). When the
+/// monoid is itself a list, `foldMap f` is `List.concatMap f`, which needs no
+/// `Monoid` methods; otherwise it is `List.foldMap`.
+fn list_fold_map_target(
+    ctx: &LowerCtx,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+) -> &'static str {
+    let monoid = span.and_then(|sp| {
+        ctx.class_sites
+            .get(&scope.module_id)?
+            .instance_head(sp, "Monoid", &scope.evidence)
+    });
+    if monoid.as_deref() == Some("List") {
+        "List.concatMap"
+    } else {
+        "List.foldMap"
+    }
 }
 
 fn is_scalar_hs_boundary_ty(ty: &HsBoundaryTy) -> bool {
