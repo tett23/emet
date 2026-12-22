@@ -494,6 +494,11 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
         if effect_mods.contains(sig.module) || sig.module.starts_with("Test") {
             continue;
         }
+        // The evaluator does not run Haskell, so the functions of `std::Haskell` fail with
+        // `E08007` in it (Emet ADR 0142 and 0153).
+        if sig.module == "Haskell" {
+            continue;
+        }
         let (implementation, symbol) = match sig.module {
             "ByteString" | "ByteString.Char8" => {
                 (include_str!("../src/packed/builtins/bytes.rs"), sig.name)
