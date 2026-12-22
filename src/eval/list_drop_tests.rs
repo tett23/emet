@@ -56,3 +56,24 @@ fn drop_shared_tail_preserves_surviving_list() {
     let vals = list_cell_to_vec(&branch_b);
     assert_eq!(vals.len(), 10_001);
 }
+
+#[test]
+fn adr0134_drop_long_lazy_stream_on_small_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut list = Rc::new(ListCell::nil());
+            for _ in 0..200_000 {
+                let rest = ResolvedThunk::Lazy(MemoCellInner::new_cell(ThunkState::Done(
+                    RuntimeVal::List(list),
+                )));
+                list = Rc::new(ListCell::cons(
+                    RuntimeVal::Unit,
+                    Rc::new(ListCell::lazy(rest)),
+                ));
+            }
+            drop(list);
+        })
+        .expect("spawn test thread");
+    handle.join().expect("thread should not stack overflow");
+}

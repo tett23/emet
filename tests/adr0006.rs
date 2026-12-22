@@ -167,11 +167,14 @@ main = badDiv 0
     );
     assert_eq!(first_error_code(&comp_err), first_error_code(&eval_err));
 
+    // `x = x + 1` is `E02126` before the run (Emet ADR 0135); the cycle
+    // through the body of `g` is left to the run-time check.
     let cycle_src = "\
 loopVal :: Int
 loopVal = x
   where {
-    x = x + 1
+    x = g 1
+    g n = x + n
   }
 ";
     let eval_cycle = compile_and_eval("cycle.emet", cycle_src, "loopVal", vec![], &eval_cfg)

@@ -8,11 +8,12 @@ use emet::compiler::mcore::{
 };
 use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendPrimOp, FrontendRecBinding,
-    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_EXT_V2,
+    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_CAFS_V2, MCORE_BIN_FLAG_EXT_V2,
     MCORE_BIN_FLAG_HOST_CALL_V2, MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2,
-    MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_UNIQUE_V2,
-    MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
-    MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir, lower_core_to_mcore_ir,
+    MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_ORIGINS_V2,
+    MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
+    MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir,
+    lower_core_to_mcore_ir,
 };
 use emet::compiler::mssa::lower_mcore_to_mssa;
 use emet::compiler::{
@@ -63,6 +64,8 @@ fn empty_module_with_body(name: &str, body: FrontendExpr) -> FrontendCoreModule 
             inline_hint: Default::default(),
             body,
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     }
 }
 
@@ -71,7 +74,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+    let expected_rev = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -154,6 +157,8 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
             inline_hint: Default::default(),
             body: FrontendExpr::Var("x".to_owned()),
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let bin = f64_mod.to_binary_bytes().expect("encode f64 module");
     let engine = EmbedEngine::new();
@@ -188,8 +193,12 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             | MCORE_BIN_FLAG_UNIQUE_V2
             | MCORE_BIN_FLAG_INLINE_HINT_V2
             | MCORE_BIN_FLAG_HOST_CALL_V2
+            | MCORE_BIN_FLAG_ORIGINS_V2
+            | MCORE_BIN_FLAG_CAFS_V2
     );
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x00FF);
+    // Emet ADR 0135: the origins and CAF tables of mimoid root ADR 0161 and
+    // 0162.
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
 
     // 1. Legacy module without v2 features stays schema_version = 1, flags = 0.
     let v1_bytes = compile_source_to_mcore_ir(
@@ -304,6 +313,8 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             inline_hint: Default::default(),
             body,
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let encoded = full_v2.to_binary_bytes().expect("encode full v2");
     assert_eq!(&encoded[0..4], MCORE_BIN_MAGIC);
@@ -321,11 +332,12 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     // FloatLit equality follows to_bits(): +0.0 != -0.0.
     assert_ne!(FrontendExpr::FloatLit(0.0), FrontendExpr::FloatLit(-0.0));
 
-    // 3. Unknown v2 header flag >= 0x0100 rejected with E09004.
+    // 3. Unknown v2 header flag >= 0x0400 rejected with E09004 (0x0100 and
+    // 0x0200 are the origins and CAF tables of Emet ADR 0135).
     let mut bad_flag_bytes = encoded.clone();
     bad_flag_bytes[6] = 0x00;
-    bad_flag_bytes[7] = 0x01;
-    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0100");
+    bad_flag_bytes[7] = 0x04;
+    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0400");
     assert!(
         err.resolve()
             .iter()
@@ -406,6 +418,8 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             inline_hint: Default::default(),
             body: FrontendExpr::UnitLit,
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let f64_as_v1 = build_v1_header(f64_sig.to_binary_bytes().unwrap());
     let err_v1_f64 = FrontendCoreModule::from_binary_bytes(&f64_as_v1).expect_err("v1 Float64");
@@ -511,11 +525,10 @@ headPair _x = case a of {
     );
     if let CoreExpr::LetRec { bindings, .. } = &head_fn.body {
         assert_eq!(bindings.len(), 2);
-        assert!(
-            bindings
-                .iter()
-                .all(|b| b.cycle_mode == CycleMode::StrictCycleError)
-        );
+        // Emet ADR 0134: bindings that request each other are `Blackhole`
+        // thunks, so that the cycle is `E04102` instead of a cyclic value.
+        // Emet ADR 0135: each names its origin (`BlackholeAt`).
+        assert!(bindings.iter().all(|b| b.cycle_mode.is_blackhole()));
     }
 
     let frontend = lower_core_to_mcore_ir(&lowered.program).expect("lower to mcore-ir");
@@ -529,14 +542,22 @@ headPair _x = case a of {
         0
     );
 
-    let art =
+    // Emet ADR 0135: the strict constructor cycle is `E02126` in type
+    // checking, before mimoid and the VM; the run-time `E04102` of cycles the
+    // check does not prove is tested in `tests/adr0135.rs`.
+    let has_e02126 = |bag: &emet::diagnostic::DiagnosticBag| {
+        bag.resolve()
+            .iter()
+            .any(|d| d.code() == DiagnosticCode::from_static("E02126"))
+    };
+    let art_err =
         compile_module_to_artifacts("Mutual.emet", mutual_src, &parsed, &BuildConfig::default())
-            .expect("compile mutually recursive where with mimoid");
-    assert!(art.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+            .map(|_| ())
+            .expect_err("the strict constructor cycle is E02126");
+    assert!(has_e02126(&art_err), "{:?}", art_err.resolve());
 
-    // 2. VM path (lower_mcore_to_mssa and compile_and_run_compiled) explicitly rejects LetRec with structured error.
-    let mssa_err = lower_mcore_to_mssa(&lowered.program).expect_err("VM must reject LetRec");
-    assert!(mssa_err.has_errors(false));
+    // 2. VM path lowers LetRec (Emet ADR 0134).
+    lower_mcore_to_mssa(&lowered.program).expect("VM lowers LetRec");
     let vm_err = compile_and_run_compiled(
         "Mutual.emet",
         mutual_src,
@@ -545,8 +566,8 @@ headPair _x = case a of {
         &EvalConfig::default(),
         &BuildConfig::default(),
     )
-    .expect_err("compile_and_run_compiled must reject LetRec");
-    assert!(vm_err.has_errors(false));
+    .expect_err("the strict constructor cycle is E02126");
+    assert!(has_e02126(&vm_err), "{:?}", vm_err.resolve());
 
     // 3. Single where binding & non-forward bindings preserve LetThunk (no LetRec flag).
     let single_src = "\
@@ -568,7 +589,8 @@ f x = x + y
         0
     );
 
-    // 4. Cyclic computed expressions in mutually recursive where are rejected with E09008.
+    // 4. Cyclic computed expressions in mutually recursive where are E02126
+    //    in type checking (Emet ADR 0135).
     let cyclic_calc_src = "\
 pub bad :: Int -> Int
 bad _x = a
@@ -584,13 +606,19 @@ bad _x = a
         &cyclic_mod,
         &BuildConfig::default(),
     )
-    .expect_err("cyclic computation must fail");
-    assert!(
-        cyclic_err
-            .resolve()
-            .iter()
-            .any(|d| d.code() == DiagnosticCode::from_static("E09008"))
-    );
+    .map(|_| ())
+    .expect_err("cyclic computation is E02126");
+    assert!(has_e02126(&cyclic_err), "{:?}", cyclic_err.resolve());
+    let cyclic_run = compile_and_run_compiled(
+        "CyclicCalc.emet",
+        cyclic_calc_src,
+        "bad",
+        vec![emet::eval::Value::Int(emet::numeric::BigInt::from_i64(0))],
+        &EvalConfig::default(),
+        &BuildConfig::default(),
+    )
+    .expect_err("cyclic computation is E02126");
+    assert!(has_e02126(&cyclic_run), "{:?}", cyclic_run.resolve());
 
     // 5. Multi-module .mcor linking via link_mcore_binaries_with_mimoid, CLI `--link-mcor`,
     //    and EmbedEngine::link_and_compile_mcore_binaries, plus E09008 on definition conflict.
@@ -625,6 +653,8 @@ bad _x = a
                 ],
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let bytes_a = mod_a.to_binary_bytes().unwrap();
     let bytes_b = mod_b.to_binary_bytes().unwrap();
@@ -844,6 +874,8 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
                 },
             },
         ],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
 
     let main_mod = FrontendCoreModule {
@@ -897,6 +929,8 @@ fn adr0027_a2_float64_letrec_while_throw_and_link_mimoid_compile_integration() {
                 }),
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
 
     let lib_bytes = lib_mod.to_binary_bytes().expect("encode lib_mod");

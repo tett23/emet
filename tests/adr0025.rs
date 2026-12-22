@@ -308,6 +308,8 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
                 words: vec![u64::MAX; MAX_EXACT_INT_WORDS],
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let max_bytes = max_ok.to_binary_bytes().expect("64 words encode");
     assert_eq!(
@@ -335,6 +337,8 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
             metered: true,
         }],
         funcs: Vec::new(),
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     assert!(pure_he.validate().is_err());
 }
@@ -632,6 +636,8 @@ fn adr0025_a2_mcor_v2_host_effects_host_opaque_and_4096_bit_roundtrip() {
                 purity: Some(Purity::TotalPure),
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let bytes = module.to_binary_bytes().expect("encode v2 module");
     let decoded = FrontendCoreModule::from_binary_bytes(&bytes).expect("decode v2 module");

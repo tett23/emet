@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::compiler::mcore::{
-    CoreAltTag, CoreExpr, CoreFunc, CoreProgram, CycleMode, LoweredPackage, OptimizationStats,
-    Purity, mangle_module_symbol, optimize_mcore,
+    CoreAltTag, CoreExpr, CoreFunc, CoreProgram, LoweredPackage, OptimizationStats, Purity,
+    mangle_module_symbol, optimize_mcore,
 };
 use crate::compiler::mcore_ir::{compile_source_to_mcore_ir, lower_core_to_mcore_ir_with_haskell};
 use crate::compiler::{
@@ -3471,7 +3471,7 @@ fn core_expr_has_lazy_thunk(expr: &CoreExpr) -> bool {
             value,
             body,
         } => {
-            *cycle_mode == CycleMode::Blackhole
+            cycle_mode.is_blackhole()
                 || name.starts_with("_lazy_")
                 || core_expr_has_lazy_thunk(value)
                 || core_expr_has_lazy_thunk(body)

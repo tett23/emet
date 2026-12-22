@@ -17,7 +17,7 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+const EXPECTED_MIMOID_REV: &str = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 const OLD_MIMOID_REV: &str = "755c17731763d79c7d50194cfd0f4f3ecce73952";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
@@ -286,6 +286,8 @@ tagNum c = case c of {
                 fields: vec![FrontendExpr::Var("x".to_owned())],
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let bin = mcor_mod.to_binary_bytes().expect("encode mcor_mod");
     let linked = engine

@@ -112,6 +112,8 @@ main = add 10 20
 #[test]
 fn adr0001_i2_where_zero_arg_and_lazy_memoize_once_and_detect_cycles() {
     // Left-to-right strict argument evaluation order + short-circuit && / ||.
+    // `loopVal` reaches itself through `g`, which the check of Emet ADR 0135
+    // leaves to the run (`loopVal = loopVal` is `E02126` before the run).
     let strict_order_src = "\
 pair :: Int -> Int -> (Int, Int)
 pair x y = (x, y)
@@ -125,7 +127,8 @@ shortOr b n = b || (n % 0 == 0)
 leftFirst :: Int
 leftFirst = fstPair (pair (1 % 0) loopVal)
   where {
-    loopVal = loopVal
+    loopVal = g 0
+    g n = loopVal + n
   }
 
 fstPair :: (Int, Int) -> Int
@@ -271,11 +274,14 @@ testLazyOnce n = useTwice (fib n)
     );
 
     // Cycle detection in where 0-arg binding and explicit lazy binding.
+    // `loop = loop` and `lazy x = y; lazy y = x` are `E02126` before the run
+    // and are tested in `tests/adr0135.rs` (Emet ADR 0135); these cycles
+    // pass through `lazy` or a function body, which only the run finds.
     let cycle_where_src = "\
 badWhere :: Int
 badWhere = loop
   where {
-    loop = loop
+    loop = lazy loop
   }
 ";
     let cycle_where_err = compile_and_eval(
@@ -292,7 +298,8 @@ badWhere = loop
 badLazy :: Int
 badLazy = x
   where {
-    lazy x = y
+    lazy x = h 0
+    h n = y + n
     lazy y = x
   }
 ";

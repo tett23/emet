@@ -120,13 +120,16 @@ main = (handle x with {{
 
 #[test]
 fn adr0081_i2_true_cycle() {
+    // `x = y; y = x` is `E02126` before the run (Emet ADR 0135); the cycle
+    // through the body of `g` is found at run time.
     let src = "
 pub main :: Int
 main = x
   where {
     x :: Int
     y :: Int
-    x = y
+    x = g 0
+    g n = y + n
     y = x
   }
 ";

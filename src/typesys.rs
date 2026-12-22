@@ -2,6 +2,7 @@
 //! GADT local equality refinement, and decidable linear integer arithmetic (LIA)
 //! solver for refinements, dependent types, and `assume` (ADR 0003).
 
+mod cycles;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13588,6 +13589,8 @@ fn check_module_with_env_repl_allowed_and_profile(
         p.checked_modules = p.checked_modules.saturating_add(1);
         p.checked_decls = p.checked_decls.saturating_add(module.decls.len());
     }
+    // Non-productive cycles between 0-arity bindings (Emet ADR 0135).
+    cycles::check_non_productive_cycles(file, source, module, bag);
     let mut kc = KindChecker::new();
     let mut defined_types_here = BTreeSet::new();
     let mut defined_classes_here = BTreeSet::new();
