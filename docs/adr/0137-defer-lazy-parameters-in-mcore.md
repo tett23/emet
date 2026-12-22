@@ -1,6 +1,6 @@
 # ADR 0137: `lazy` を付けた引数を、mCore を通るバックエンドでも呼び出しの時点で評価しない
 
-Status: accepted-pending {"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
+Status: accepted {"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
 
 ## 文脈
 
