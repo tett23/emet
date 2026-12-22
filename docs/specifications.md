@@ -918,4 +918,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)（`accepted`）
 - [ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)（`accepted`）
 - [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`accepted`）
-- [ADR 0141: Haskell との境界の値を実際の型で変換し、渡せない型は検査で拒む](adr/0141-convert-or-reject-haskell-boundary-types.md)（`accepted-pending`）
+- [ADR 0141: Haskell との境界の値を実際の型で変換し、渡せない型は検査で拒む](adr/0141-convert-or-reject-haskell-boundary-types.md)（`accepted`）

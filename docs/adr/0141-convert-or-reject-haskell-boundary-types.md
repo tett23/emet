@@ -1,6 +1,6 @@
 # ADR 0141: Haskell との境界の値を実際の型で変換し、渡せない型は検査で拒む
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
