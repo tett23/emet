@@ -2,6 +2,9 @@
 //! selected by the types that the type checker resolved, and the evidence of an
 //! instance's context reaches the body of the method on every backend.
 
+#[cfg(feature = "haskell-import")]
+mod haskell_project;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -534,6 +537,39 @@ fn adr0155_i2_haskell_types_are_distinct() {
         .collect();
     let failed = failures(name, 113, got);
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A name of Haskell hides the method of an imported class. The method has an instance for
+/// the same type, so a call that still selected an instance would give 107.
+#[cfg(feature = "haskell-import")]
+#[test]
+fn adr0155_i2_haskell_name_hides_class_method() {
+    let hs = "module Measure (size) where\nsize :: Int -> Int\nsize n = n + 40\n";
+    let shapes = "pub class Size a where {
+  size :: a -> Int
+}
+
+instance Size Int where {
+  size n = n * 100
+}
+
+instance Size hs::Prelude::Int where {
+  size _ = 7
+}
+
+pub sizeOf :: Int -> Int
+sizeOf n = size n
+";
+    let main = "import std::Haskell
+import shapes::*
+import h::{size}
+
+pub main :: Int
+main = Haskell.toInt (size (Haskell.fromInt 2)) + sizeOf 1
+";
+    haskell_project::Project::new(&[("Measure.hs", hs)], main)
+        .with_module("shapes", shapes)
+        .assert_runs("Haskell name over a class method", "142");
 }
 
 #[test]
