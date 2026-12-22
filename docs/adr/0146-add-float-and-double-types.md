@@ -1,6 +1,6 @@
 # ADR 0146: 浮動小数点数の型 `Float` と `Double` を加える
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"Haskell の境界","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"Double と Float を自動で対応させず、std::Haskell の関数で変換する"}]
 
 ## 文脈
 

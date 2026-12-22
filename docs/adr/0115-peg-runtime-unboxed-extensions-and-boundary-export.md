@@ -1,6 +1,6 @@
 # ADR 0115: peg-runtime 無改造取り込みのための非ボックス化拡張と RankNTypes の許可および境界エクスポート制御
 
-Status: accepted
+Status: superseded [{"part":"境界の型の適格性","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"既知の境界の型に対応するかを、拒む条件に使わない"}]
 
 ## 文脈
 

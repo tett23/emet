@@ -1,6 +1,6 @@
 # ADR 0110: Haskell import 境界への ByteString と Text の型マッピングと変換ラッパの追加
 
-Status: accepted
+Status: superseded [{"part":"ByteString と Text の境界の変換","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"自動の変換をやめ、std::Haskell の関数の中身に使う"}]
 
 ## 文脈
 
