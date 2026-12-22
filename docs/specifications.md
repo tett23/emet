@@ -46,6 +46,16 @@
   正格 `ByteString`（`ByteString`、`Data.ByteString.ByteString`、および `Data.ByteString.Internal.ByteString`）と正格 `Text`（`Text`、`Data.Text.Text`、および `Data.Text.Internal.Text`）は `HsBoundaryTy::ByteString` および `HsBoundaryTy::Text` へ写し、`ByteString` は `ByteString.toBytes` と `ByteString.fromBytes` による `Bytes` 相互変換を、`Text` は `Text.Encoding.encodeUtf8` と `ByteString.toBytes` による `Data.Text.Internal.Text` 構築およびサンク強制後の `ByteString.fromBytes` と `ByteString.slice`（開始オフセットと終端オフセット）と `Text.Encoding.decodeUtf8Lenient` による復号を境界ラッパーに生成し、`List`、`Maybe`、`Either`、タプル、および代数的データ型フィールドにも再帰適用する（[ADR 0110](adr/0110-haskell-import-bytestring-text-boundary.md)）。
   なお、`Data.ByteString.Lazy.ByteString` と `Data.Text.Lazy.Text` は対象外とする。
   非ボックス化型およびアンリフテッド型（`Int#`、`State#`、`_UTuple*`、`_USum*` 等）、ランク 2 多相消去型 `GHC.Exts.Any`、エフェクトモナドおよび低レベル I/O 抽象型（`IO`、`ST`、`Handle`、`IORef`、`STRef`、`MutableArray`、`SmallMutableArray`、`Ptr`、`ForeignPtr`）、ならびに低レベル不透明型（`Data.Array.Byte.ByteArray` 等）を含む関数とデータ型は Emet 境界のラッパー生成と公開対象から除外し、同一バンドル内の Haskell モジュール間での参照を許容しつつ、Emet 側からの名前指定 `import` または修飾参照時のみ診断コード `E03006` で拒否する（[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)）。
+  コンストラクタを公開したデータ型の値は、フィールドの型に実際の型引数を入れてから双方向に変換する。自分を含む型と互いに含み合う型も変換し、向き、修飾名、型引数の組ごとに一つの補助関数を生成する。データ型の定義は修飾名の完全一致で探す（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
+  型変数の値は変換せず、Emet の形のまま Haskell に渡して受け取る。Haskell 呼び出しの戻り値を別の Haskell 呼び出しへ直接渡すのは、一方の型が型変数である位置に、変換の要る型が来ないときに限る（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
+  コンストラクタを公開しないデータ型と Haskell 標準ライブラリのデータ型（`Prelude.Ordering` を除く）は、中を見ない型とする。その値は変換せずに渡し、中身はいつも Haskell の形とする。Emet には中を見ない型のコンストラクタを公開しない（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
+  次の公開関数とデータ型も、名前指定 `import` または修飾参照で使ったときに `E03006` で拒否し、help に回避の方法を示す（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
+  - 型クラス制約を持つ関数。
+  - 型構築子を引数に取るデータ型と、それを型に含む関数。
+  - 互いに含み合うデータ型の組の中で、型引数を変えながら再帰するデータ型と、それを型に含む関数。
+  - 中を見ない型の型引数の中に自分の型変数を持つ関数のうち、その型変数に、Emet の `Int`、`Nat`、`Bool`、`Char`、`()` と中を見ない型のほかの型か、呼び出し元の型変数を入れる参照。判定は参照ごとに行う。
+  型構築子の引数と型引数の変わる再帰は、中を見ない型には調べない。変換しないので、その値を渡しても形が食い違わないためである（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
+  診断の型変数の名前は、Haskell のソースの名前ではなく、Emet が取り込むときに現れる順に `a`、`b` と付けた名前である。標準ライブラリの `Data.Map.Internal.Map` のような内部のモジュールの型は、`Data.Map.Map` のように公開のモジュールの名前で示す（[ADR 0141](adr/0141-convert-or-reject-haskell-boundary-types.md)）。
 - **Haskell 標準ライブラリ名前空間 `hs::`**：`PackageOrigin::HsStd` により先頭セグメント `hs` を `mimoid_hs::program::BASE_LIBRARY` に対する最長一致で解決し、`emet.toml` への依存宣言なしに `hs::Data::List` や `hs::Data::Map::Strict` 等を取り込める（[ADR 0112](adr/0112-haskell-stdlib-namespace.md)）。
   `RESERVED_PACKAGE_NAMES` に `"hs"` を追加して `[package].name` および `[dependencies]` での `"hs"` 指定を拒否し、`BASE_LIBRARY` 由来モジュールには `__hs_std__<sanitized_module>__` プレフィックスを付与して `std::...` および外部依存と分離する。
   Haskell 側の型は正規 `qualified_name` へ写像し、`std::...` 等の Emet 型と型注釈上で区別しつつ `lang = "haskell"` 依存との間で同じ境界型として相互に受け渡す。
@@ -908,3 +918,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)（`accepted`）
 - [ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)（`accepted`）
 - [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`accepted`）
+- [ADR 0141: Haskell との境界の値を実際の型で変換し、渡せない型は検査で拒む](adr/0141-convert-or-reject-haskell-boundary-types.md)（`accepted-pending`）
