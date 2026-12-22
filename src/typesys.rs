@@ -15,6 +15,7 @@ use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effec
 use crate::embed::HostModuleSpec;
 use crate::haskell_import::names::{self, HaskellTypes};
 use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep, HaskellIneligible};
+use crate::instances::{CheckedInstance, DeclaredClasses, Evidence};
 use crate::module::{
     ImportItems, ModuleId, PackageOrigin, ProjectResolution,
     resolve_project_with_options_and_parallel,
@@ -29,6 +30,7 @@ use crate::syntax::{
     KindExpr, Module, Multiplicity, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr,
     TypeLit, TypeParam, VisibilitySpec, WhereItem, is_effect_literal_arg, parse_module,
 };
+use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
 
 // ============================================================================
@@ -1447,6 +1449,9 @@ struct ClassInfo {
     kind_vars: Vec<usize>,
     methods: BTreeMap<String, Ty>,
     defaults: BTreeSet<String>,
+    /// The [`declared_name`] of a class that is not of the standard library (Emet ADR
+    /// 0155).
+    declared: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1457,6 +1462,23 @@ struct InstanceInfo {
     span: ByteRange,
 }
 
+/// The name of a class or a type together with the module that declares it, so that
+/// two modules can declare the same name (Emet ADR 0155). The names of the standard
+/// library stay as they are.
+fn declared_name(name: &str, module: &str) -> String {
+    format!("{name}@{module}")
+}
+
+/// The name in the source of a class or a type.
+pub(crate) fn bare_name(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(bare, _)| bare)
+}
+
+/// Whether `name` is the [`declared_name`] of a class.
+pub(crate) fn is_declared_class(name: &str) -> bool {
+    name.contains('@')
+}
+
 /// Standard instances chosen for one method reference: class name to instance type name.
 pub(crate) type ClassSite = BTreeMap<String, &'static str>;
 
@@ -1465,52 +1487,71 @@ pub(crate) type ClassSite = BTreeMap<String, &'static str>;
 pub(crate) struct ResolvedClassSites {
     /// Method references whose standard instances are known concretely.
     pub(crate) concrete: BTreeMap<ByteRange, ClassSite>,
-    /// Method references whose class argument head constructor is known concretely.
-    pub(crate) instances: BTreeMap<ByteRange, BTreeMap<String, String>>,
-    /// Method references whose class argument contains a skolem of the
-    /// enclosing constrained function: class name to that argument.
-    pub(crate) params: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
+    /// Method references: the classes, by the [`declared_name`] unless they are of the
+    /// standard library, and their arguments (Emet ADR 0155).
+    pub(crate) methods: BTreeMap<ByteRange, BTreeMap<String, Vec<Ty>>>,
     /// References to constrained functions: type variable of the referenced
     /// scheme to the type it was instantiated with.
     pub(crate) calls: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
     /// Arguments of Haskell functions and constructors that may have an effect, which are
     /// evaluated before the call (Emet ADR 0142).
     pub(crate) eager_args: BTreeSet<ByteRange>,
+    pub(crate) declared: DeclaredClasses,
 }
 
 impl ResolvedClassSites {
     pub(crate) fn is_empty(&self) -> bool {
         self.concrete.is_empty()
-            && self.instances.is_empty()
-            && self.params.is_empty()
+            && self.methods.is_empty()
             && self.calls.is_empty()
             && self.eager_args.is_empty()
+            && self.declared.is_empty()
     }
 
+    /// Adds the references that `other` has.
     pub(crate) fn extend(&mut self, other: Self) {
         self.concrete.extend(other.concrete);
-        self.instances.extend(other.instances);
-        self.params.extend(other.params);
+        self.methods.extend(other.methods);
         self.calls.extend(other.calls);
         self.eager_args.extend(other.eager_args);
     }
 
-    /// The head type constructor of the instance selected for `class_name` at `span`,
-    /// using `evidence` for the skolems of the enclosing constrained function.
+    /// The argument of the standard class `class_name` at `span`.
+    fn standard_arg(&self, span: ByteRange, class_name: &str) -> Option<&Ty> {
+        self.methods.get(&span)?.get(class_name)?.first()
+    }
+
+    /// The arguments of the standard classes at `span` that contain a skolem of the
+    /// enclosing constrained function.
+    pub(crate) fn standard_params(&self, span: ByteRange) -> impl Iterator<Item = (&String, &Ty)> {
+        self.methods
+            .get(&span)
+            .into_iter()
+            .flatten()
+            .filter(|(class, _)| !is_declared_class(class))
+            .filter_map(|(class, args)| Some((class, args.first()?)))
+            .filter(|(_, ty)| ty_has_skolem(ty))
+    }
+
+    /// The head type constructor of the instance of the standard class `class_name` at
+    /// `span`, using `evidence` for the skolems of the enclosing constrained function.
     pub(crate) fn instance_head(
         &self,
         span: ByteRange,
         class_name: &str,
-        evidence: &BTreeMap<String, Ty>,
+        types: &mut TypeTable,
+        evidence: &Evidence,
     ) -> Option<String> {
-        if let Some(head) = self.instances.get(&span).and_then(|m| m.get(class_name)) {
-            return Some(head.clone());
+        let ty = self.standard_arg(span, class_name)?;
+        if !ty_has_skolem(ty) {
+            return head_con_name(ty).map(|head| bare_name(&head).to_owned());
         }
-        let ty = self.params.get(&span)?.get(class_name)?;
         if evidence.is_empty() {
             return None;
         }
-        head_con_name(&subst_evidence(ty, evidence))
+        let ty = types.intern(ty);
+        let ty = types.substitute(ty, evidence);
+        types.head_name(ty).map(str::to_owned)
     }
 
     /// The standard instances of the method reference at `span`, using
@@ -1518,37 +1559,43 @@ impl ResolvedClassSites {
     pub(crate) fn site(
         &self,
         span: ByteRange,
-        evidence: &BTreeMap<String, Ty>,
+        types: &mut TypeTable,
+        evidence: &Evidence,
     ) -> Option<ClassSite> {
         if let Some(site) = self.concrete.get(&span) {
             return Some(site.clone());
         }
-        let params = self.params.get(&span)?;
         if evidence.is_empty() {
             return None;
         }
-        let site: ClassSite = params
-            .iter()
-            .flat_map(|(class, ty)| concretize(class, &subst_evidence(ty, evidence)))
-            .collect();
+        let mut site = ClassSite::new();
+        for (class, ty) in self.standard_params(span) {
+            let ty = types.intern(ty);
+            let ty = types.substitute(ty, evidence);
+            site.extend(concretize_type(class, ty, types));
+        }
         (!site.is_empty()).then_some(site)
     }
 }
 
-/// Replaces skolems named in `evidence` by their instantiated types.
-pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
+/// The type `ty` in which the types that a package declares have their
+/// [`declared_name`].
+fn with_declared_names(ty: &Ty, modules: &BTreeMap<String, String>) -> Ty {
+    let go = |t: &Ty| with_declared_names(t, modules);
+    let boxed = |t: &Ty| Box::new(with_declared_names(t, modules));
+    if modules.is_empty() {
+        return ty.clone();
+    }
     match ty {
-        Ty::Skolem { name, .. } | Ty::Var(name) => {
-            evidence.get(name).cloned().unwrap_or_else(|| ty.clone())
-        }
-        Ty::List(a) => Ty::List(Box::new(subst_evidence(a, evidence))),
-        Ty::Maybe(a) => Ty::Maybe(Box::new(subst_evidence(a, evidence))),
-        Ty::Lazy(a) => Ty::Lazy(Box::new(subst_evidence(a, evidence))),
-        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| subst_evidence(x, evidence)).collect()),
-        Ty::App(f, a) => Ty::App(
-            Box::new(subst_evidence(f, evidence)),
-            Box::new(subst_evidence(a, evidence)),
-        ),
+        Ty::Con(name) => match modules.get(name) {
+            Some(module) => Ty::Con(declared_name(name, module)),
+            None => ty.clone(),
+        },
+        Ty::List(a) => Ty::List(boxed(a)),
+        Ty::Maybe(a) => Ty::Maybe(boxed(a)),
+        Ty::Lazy(a) => Ty::Lazy(boxed(a)),
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(go).collect()),
+        Ty::App(f, a) => Ty::App(boxed(f), boxed(a)),
         Ty::Fun {
             multiplicity,
             param_name,
@@ -1558,47 +1605,16 @@ pub(crate) fn subst_evidence(ty: &Ty, evidence: &BTreeMap<String, Ty>) -> Ty {
         } => Ty::Fun {
             multiplicity: *multiplicity,
             param_name: param_name.clone(),
-            param: Box::new(subst_evidence(param, evidence)),
+            param: boxed(param),
             effect: effect.clone(),
-            ret: Box::new(subst_evidence(ret, evidence)),
+            ret: boxed(ret),
         },
         Ty::Refined { var, base, pred } => Ty::Refined {
             var: var.clone(),
-            base: Box::new(subst_evidence(base, evidence)),
+            base: boxed(base),
             pred: pred.clone(),
         },
-        Ty::Forall { binders, body } => {
-            let mut inner = evidence.clone();
-            for (b, _) in binders {
-                inner.remove(b);
-            }
-            Ty::Forall {
-                binders: binders.clone(),
-                body: Box::new(subst_evidence(body, &inner)),
-            }
-        }
-        Ty::SynApp { name, args } => Ty::SynApp {
-            name: name.clone(),
-            args: args.iter().map(|a| subst_evidence(a, evidence)).collect(),
-        },
         other => other.clone(),
-    }
-}
-
-/// Whether `ty` still mentions a skolem or a meta variable.
-pub(crate) fn ty_is_open(ty: &Ty) -> bool {
-    match ty {
-        Ty::Skolem { .. }
-        | Ty::Meta { .. }
-        | Ty::Var(_)
-        | Ty::Forall { .. }
-        | Ty::SynApp { .. }
-        | Ty::Lam { .. } => true,
-        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_is_open(a),
-        Ty::Tuple(xs) => xs.iter().any(ty_is_open),
-        Ty::App(f, a) => ty_is_open(f) || ty_is_open(a),
-        Ty::Fun { param, ret, .. } => ty_is_open(param) || ty_is_open(ret),
-        _ => false,
     }
 }
 
@@ -1643,11 +1659,30 @@ fn is_lowered_standard_class(class: &str) -> bool {
 
 /// The standard instance that `class ty` selects, with the `Monad` instance a
 /// `Kleisli m` instance requires. Empty when no lowered instance applies.
-pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
-    let Some(name) = head_con_name(ty) else {
-        return Vec::new();
+fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
+    let arg = match ty.strip_refined() {
+        Ty::App(_, arg) => head_con_name(arg),
+        _ => None,
     };
-    let concrete = match (class, name.as_str()) {
+    head_con_name(ty).map_or_else(Vec::new, |head| {
+        concretize_head(class, &head, arg.as_deref())
+    })
+}
+
+/// [`concretize`] for a type of `types`.
+pub(crate) fn concretize_type(
+    class: &str,
+    ty: TypeId,
+    types: &TypeTable,
+) -> Vec<(String, &'static str)> {
+    let arg = types.last_arg(ty).and_then(|arg| types.head_name(arg));
+    types
+        .head_name(ty)
+        .map_or_else(Vec::new, |head| concretize_head(class, head, arg))
+}
+
+fn concretize_head(class: &str, head: &str, arg: Option<&str>) -> Vec<(String, &'static str)> {
+    let concrete = match (class, head) {
         ("Alternative" | "MonadPlus", "Maybe") => "Maybe",
         ("Alternative" | "MonadPlus", "List") => "List",
         ("Applicative" | "Functor" | "Show", "Identity") => "Identity",
@@ -1664,11 +1699,10 @@ pub(crate) fn concretize(class: &str, ty: &Ty) -> Vec<(String, &'static str)> {
     };
     let mut out = vec![(class.to_owned(), concrete)];
     if concrete == "Kleisli"
-        && let Ty::App(_, monad) = ty.strip_refined()
-        && let Some(monad) = head_con_name(monad)
+        && let Some(monad) = arg
         && let Some((_, monad)) = crate::stdlib::ARROW_ARR_KLEISLI_TARGETS
             .iter()
-            .find(|(_, concrete)| *concrete == monad.as_str())
+            .find(|(_, concrete)| *concrete == monad)
     {
         out.push(("Monad".to_owned(), monad));
     }
@@ -1863,6 +1897,11 @@ struct TypeEnv {
     newtypes: BTreeMap<String, (Vec<String>, Ty)>,
     derived_via: BTreeMap<(String, String), Ty>,
     empty_adts: BTreeSet<String>,
+    /// The modules that declare the types of a package (Emet ADR 0155).
+    type_modules: BTreeMap<String, String>,
+    /// The classes of the methods in scope that are not of the standard library, by
+    /// their [`declared_name`] (Emet ADR 0155).
+    method_classes: BTreeMap<String, String>,
 }
 
 impl TypeEnv {
@@ -1901,6 +1940,8 @@ impl TypeEnv {
             newtypes: BTreeMap::new(),
             derived_via: BTreeMap::new(),
             empty_adts: BTreeSet::new(),
+            type_modules: BTreeMap::new(),
+            method_classes: BTreeMap::new(),
         }
     }
 
@@ -3333,6 +3374,7 @@ impl TypeEnv {
                 self.top_sigs
                     .insert(exp.name.clone(), exp.emet_scheme.clone());
                 self.haskell_refs.insert(exp.name.clone(), path);
+                self.method_classes.remove(&exp.name);
             }
         }
 
@@ -3508,6 +3550,7 @@ impl BaseTypeEnv {
                     kind_vars: Vec::new(),
                     methods: method_map,
                     defaults: defaults.iter().map(|s| (*s).to_owned()).collect(),
+                    declared: None,
                 },
             );
         };
@@ -4435,6 +4478,9 @@ impl TypeEnv {
                         target.haskell_refs.remove(mname);
                         target.top_sigs.insert(mname.clone(), sig.clone());
                     }
+                    if let Some(class) = &cinfo.declared {
+                        target.method_classes.insert(mname.clone(), class.clone());
+                    }
                 }
             }
             if self.cleared_base_instances.contains(cls_name) {
@@ -4450,6 +4496,17 @@ impl TypeEnv {
             if let Some(sig) = self.top_sigs.get(sname) {
                 target.haskell_refs.remove(sname);
                 target.top_sigs.insert(sname.clone(), sig.clone());
+                target.method_classes.remove(sname);
+            }
+        }
+        for (name, module) in &self.type_modules {
+            if pub_types.contains(name) {
+                target.type_modules.insert(name.clone(), module.clone());
+            } else {
+                target
+                    .type_modules
+                    .entry(name.clone())
+                    .or_insert_with(|| module.clone());
             }
         }
         for (cls_name, insts) in &self.instances {
@@ -6803,7 +6860,7 @@ impl<'a> ScopeEnv<'a> {
     }
 }
 
-fn ty_has_meta(ty: &Ty) -> bool {
+pub(crate) fn ty_has_meta(ty: &Ty) -> bool {
     match ty {
         Ty::Meta { .. } => true,
         Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => ty_has_meta(a),
@@ -12111,8 +12168,13 @@ impl<'a> TypeEngine<'a> {
         for (span, vars) in std::mem::take(&mut self.pending_calls) {
             let resolved: BTreeMap<String, Ty> = vars
                 .iter()
-                .map(|(var, ty)| (var.clone(), self.resolve(ty)))
-                .filter(|(_, ty)| !ty_has_meta(ty))
+                .map(|(var, ty)| {
+                    let ty = self.resolve(ty);
+                    (
+                        var.clone(),
+                        with_declared_names(&ty, &self.env.type_modules),
+                    )
+                })
                 .collect();
             if !resolved.is_empty() {
                 self.resolved_class_sites.calls.insert(span, resolved);
@@ -12126,38 +12188,48 @@ impl<'a> TypeEngine<'a> {
                 class_name: ob.constraint.class_name,
                 args: resolved_args,
             };
+            let declared = self
+                .env
+                .get_class(&c.class_name)
+                .and_then(|class| class.declared.as_ref());
+            let recorded = self.env.resolved_class_sites.is_some();
+            if recorded && let Some(class) = declared {
+                let args = c
+                    .args
+                    .iter()
+                    .map(|ty| with_declared_names(ty, &self.env.type_modules))
+                    .collect();
+                self.resolved_class_sites
+                    .methods
+                    .entry(ob.span)
+                    .or_default()
+                    .entry(class.clone())
+                    .or_insert(args);
+            }
             // Skip if any arg is still an unresolved meta (could be unconstrained phantom)
             if c.args.iter().any(|a| matches!(a, Ty::Meta { .. })) {
                 continue;
             }
-            if self.env.resolved_class_sites.is_some()
+            if recorded
+                && declared.is_none()
                 && let [ty] = c.args.as_slice()
             {
-                if ty_has_skolem(ty) {
-                    self.resolved_class_sites
-                        .params
-                        .entry(ob.span)
-                        .or_default()
-                        .insert(c.class_name.clone(), ty.clone());
-                } else {
-                    if let Some(head) = head_con_name(ty) {
+                let ty = with_declared_names(ty, &self.env.type_modules);
+                if !ty_has_skolem(&ty) && is_lowered_standard_class(&c.class_name) {
+                    let concrete = concretize(&c.class_name, &ty);
+                    if !concrete.is_empty() {
                         self.resolved_class_sites
-                            .instances
+                            .concrete
                             .entry(ob.span)
                             .or_default()
-                            .insert(c.class_name.clone(), head);
-                    }
-                    if is_lowered_standard_class(&c.class_name) {
-                        let concrete = concretize(&c.class_name, ty);
-                        if !concrete.is_empty() {
-                            self.resolved_class_sites
-                                .concrete
-                                .entry(ob.span)
-                                .or_default()
-                                .extend(concrete);
-                        }
+                            .extend(concrete);
                     }
                 }
+                self.resolved_class_sites
+                    .methods
+                    .entry(ob.span)
+                    .or_default()
+                    .insert(c.class_name.clone(), vec![ty]);
             }
             if !self.entails_class(&c, assumed, 0) {
                 let args_str: Vec<String> = c.args.iter().map(ToString::to_string).collect();
@@ -14267,6 +14339,52 @@ struct DeclKindScope {
     kind_var_names: BTreeMap<String, Kind>,
 }
 
+/// `constraints` with the [`declared_name`]s of their classes and types.
+fn declared_constraints(constraints: &[ClassConstraint], env: &TypeEnv) -> Vec<(String, Vec<Ty>)> {
+    constraints
+        .iter()
+        .map(|c| {
+            let class = env
+                .get_class(&c.class_name)
+                .and_then(|class| class.declared.as_ref())
+                .unwrap_or(&c.class_name);
+            let args = c
+                .args
+                .iter()
+                .map(|ty| with_declared_names(ty, &env.type_modules))
+                .collect();
+            (class.clone(), args)
+        })
+        .collect()
+}
+
+/// Records for the lowerings which classes the names of a module mean (Emet ADR 0155).
+fn record_declared_classes(
+    file: &str,
+    source: &str,
+    signatures: &BTreeMap<String, Scheme>,
+    env: &mut TypeEnv,
+) {
+    if env.resolved_class_sites.is_none() {
+        return;
+    }
+    let functions = signatures
+        .iter()
+        .map(|(name, scheme)| (name.clone(), declared_constraints(&scheme.constraints, env)))
+        .filter(|(_, constraints)| {
+            constraints
+                .iter()
+                .any(|(class, _)| is_declared_class(class))
+        })
+        .collect();
+    let methods = env.method_classes.clone();
+    if let Some(sites) = env.resolved_class_sites.as_mut() {
+        sites.declared.functions = functions;
+        sites.declared.methods = methods;
+        sites.declared.source = Some((file.to_owned(), Arc::from(source)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_module_with_env_repl_allowed_and_profile(
     file: &str,
@@ -14336,6 +14454,11 @@ fn check_module_with_env_repl_allowed_and_profile(
     let mut seen_local_types = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::TypeAlias { name, .. } | Decl::Data { name, .. } = &decl.node {
+            if matches!(decl.node, Decl::Data { .. })
+                && let Some(module) = &env.current_module
+            {
+                env.type_modules.insert(name.clone(), module.clone());
+            }
             if !seen_local_types.insert(name.clone()) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02104"),
@@ -14704,6 +14827,7 @@ fn check_module_with_env_repl_allowed_and_profile(
     // 2b. Collect `class` declarations, each after its local superclasses, so that the
     // kinds do not depend on the order of the declarations (Emet ADR 0076)
     let mut seen_local_classes = BTreeSet::new();
+    let mut default_methods: Vec<(Scheme, Vec<(&FunEq, ByteRange)>)> = Vec::new();
     for decl in class_decls_in_dependency_order(module) {
         if let Decl::Class {
             supers,
@@ -14797,6 +14921,10 @@ fn check_module_with_env_repl_allowed_and_profile(
 
             let default_names: BTreeSet<String> =
                 defaults.iter().map(|d| d.node.name.clone()).collect();
+            // The classes that the standard library declares keep their names, also when it
+            // compiles itself.
+            let declared = (env.boundary == CompileBoundary::Standard)
+                .then(|| declared_name(name, env.current_module.as_deref().unwrap_or_default()));
 
             // Register each method into `top_sigs` with the class constraint prefixed
             let class_constraint = ClassConstraint {
@@ -14827,15 +14955,24 @@ fn check_module_with_env_repl_allowed_and_profile(
                     }
                 }
                 env.haskell_refs.remove(mname);
-                env.top_sigs.insert(
-                    mname.clone(),
-                    Scheme {
-                        var_kinds,
-                        kind_vars: dedup,
-                        constraints,
-                        ty: mty.clone(),
-                    },
-                );
+                let scheme = Scheme {
+                    var_kinds,
+                    kind_vars: dedup,
+                    constraints,
+                    ty: mty.clone(),
+                };
+                if let Some(class) = &declared {
+                    env.method_classes.insert(mname.clone(), class.clone());
+                    let bodies: Vec<(&FunEq, ByteRange)> = defaults
+                        .iter()
+                        .filter(|d| d.node.name == *mname)
+                        .map(|d| (&d.node, d.span))
+                        .collect();
+                    if !bodies.is_empty() {
+                        default_methods.push((scheme.clone(), bodies));
+                    }
+                }
+                env.top_sigs.insert(mname.clone(), scheme);
             }
 
             let _ = temp_kind;
@@ -14848,8 +14985,14 @@ fn check_module_with_env_repl_allowed_and_profile(
                     kind_vars: class_kind_vars,
                     methods: method_map,
                     defaults: default_names,
+                    declared: declared.clone(),
                 },
             );
+            if let Some(class) = declared
+                && let Some(sites) = env.resolved_class_sites.as_mut()
+            {
+                sites.declared.classes.insert(decl.span, class);
+            }
             defined_classes_here.insert(name.clone());
         }
     }
@@ -15045,6 +15188,21 @@ fn check_module_with_env_repl_allowed_and_profile(
                         args: lowered_args.clone(),
                         span: decl.span,
                     });
+                if let Some(class) = &cinfo.declared
+                    && env.resolved_class_sites.is_some()
+                {
+                    let instance = CheckedInstance {
+                        class: class.clone(),
+                        head: lowered_args
+                            .iter()
+                            .map(|ty| with_declared_names(ty, &env.type_modules))
+                            .collect(),
+                        context: declared_constraints(&lowered_constraints, env),
+                    };
+                    if let Some(sites) = env.resolved_class_sites.as_mut() {
+                        sites.declared.instances.insert(decl.span, instance);
+                    }
+                }
             }
 
             // Check superclasses are satisfied
@@ -15135,6 +15293,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                 let scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
                 env.haskell_refs.remove(name);
                 env.top_sigs.insert(name.clone(), scheme);
+                env.method_classes.remove(name);
                 top_sig_exprs.insert(name.clone(), (ty.node.clone(), decl.span));
             }
         }
@@ -15154,6 +15313,8 @@ fn check_module_with_env_repl_allowed_and_profile(
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
         pt.record(&mut p.top_sigs_collect_us);
     }
+
+    record_declared_classes(file, source, &top_level_schemes, env);
 
     // 6. Type-check instance method implementations
     for (cinfo, param_map, inst_constraints, methods) in instance_items {
@@ -15204,6 +15365,29 @@ fn check_module_with_env_repl_allowed_and_profile(
     }
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
         pt.record(&mut p.instance_methods_check_us);
+    }
+
+    // 6b. Type-check the default methods, whether or not an instance uses them (Emet ADR
+    // 0155). The signature is the one of the method, so its constraints hold.
+    for (scheme, group) in default_methods {
+        if let Some(allowed) = allowed_effects {
+            check_ty_allowed_effects(file, source, group[0].1, &scheme.ty, allowed, bag);
+        }
+        let fun_out = check_fun_group_with_ambient_and_allowed(
+            file,
+            source,
+            &group,
+            Some(&scheme),
+            env,
+            bag,
+            None,
+            allowed_effects,
+        );
+        all_case_scrutinees.extend(fun_out.case_scrutinees);
+        local_types.extend(fun_out.local_types);
+        if let Some(sites) = env.resolved_class_sites.as_mut() {
+            sites.extend(fun_out.resolved_class_sites);
+        }
     }
 
     // 7. Check top-level equation contiguity, missing sigs, arity, `where`, and types

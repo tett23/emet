@@ -1,0 +1,322 @@
+//! The selection of the instances of the classes that a program declares, by the
+//! types that the type checker resolved (Emet ADR 0155).
+//!
+//! The names of these classes and of the types that a package declares carry the
+//! module that declares them (see [`crate::typesys::declared_name`]), so two
+//! modules can declare the same name.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::diagnostic::{ByteRange, Span};
+use crate::type_table::{HeadMatch, TypeId, TypeTable};
+use crate::typesys::{Ty, is_declared_class};
+
+/// The types of the type variables of a class, an instance, or a function.
+pub(crate) type Evidence = BTreeMap<String, TypeId>;
+
+/// A class and its arguments.
+pub(crate) type Constraint<T> = (String, Vec<T>);
+
+/// The most contexts that a selection follows, as in the type checker.
+const MAX_CONTEXTS: usize = 16;
+
+/// An instance that the type checker accepted.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedInstance {
+    pub(crate) class: String,
+    pub(crate) head: Vec<Ty>,
+    pub(crate) context: Vec<Constraint<Ty>>,
+}
+
+/// What the lowerings need to know about the classes that a module declares or
+/// uses. `data` and `class` declarations of the standard library are not here.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeclaredClasses {
+    /// From the name of a method in the scope of the module to its class.
+    pub(crate) methods: BTreeMap<String, String>,
+    /// The classes that the module declares, by the position of the declaration.
+    pub(crate) classes: BTreeMap<ByteRange, String>,
+    /// The instances that the module declares, by the position of the declaration.
+    pub(crate) instances: BTreeMap<ByteRange, CheckedInstance>,
+    /// The constraints of the functions of the module that name a declared class.
+    pub(crate) functions: BTreeMap<String, Vec<Constraint<Ty>>>,
+    /// The file and the text of the module, for the diagnostics of the lowering.
+    pub(crate) source: Option<(String, Arc<str>)>,
+}
+
+impl DeclaredClasses {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.methods.is_empty()
+            && self.classes.is_empty()
+            && self.instances.is_empty()
+            && self.functions.is_empty()
+    }
+
+    pub(crate) fn span(&self, range: ByteRange) -> Span {
+        match &self.source {
+            Some((file, text)) => Span::from_source(file.clone(), text, range.start, range.end),
+            None => Span::new("", 1, 1, range),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InstanceId {
+    /// The module that declares the instance.
+    module: String,
+    /// The name of the class, with the module that declares it.
+    class: String,
+    /// The types that the instance is for, with its type variables.
+    head: Vec<TypeId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InstanceDecl {
+    pub(crate) id: InstanceId,
+    declaration: ByteRange,
+    pub(crate) context: Vec<Constraint<TypeId>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct InstanceTable {
+    by_class: BTreeMap<String, Vec<InstanceDecl>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum Selection<'a> {
+    /// The instance, and the types of the variables of its context.
+    Found(&'a InstanceDecl, Evidence),
+    /// A type variable leaves open which instance applies, for this constraint.
+    Undetermined(Constraint<TypeId>),
+    Missing,
+}
+
+impl InstanceTable {
+    /// The instances of the modules, by the names that the lowering gives them.
+    pub(crate) fn new<'a>(
+        modules: impl Iterator<Item = (&'a String, &'a DeclaredClasses)>,
+        types: &mut TypeTable,
+    ) -> Self {
+        let mut table = Self::default();
+        for (module, declared) in modules {
+            for (&declaration, instance) in &declared.instances {
+                let intern = |types: &mut TypeTable, tys: &[Ty]| {
+                    tys.iter().map(|t| types.intern(t)).collect()
+                };
+                let decl = InstanceDecl {
+                    id: InstanceId {
+                        module: module.clone(),
+                        class: instance.class.clone(),
+                        head: intern(types, &instance.head),
+                    },
+                    declaration,
+                    context: instance
+                        .context
+                        .iter()
+                        .map(|(class, args)| (class.clone(), intern(types, args)))
+                        .collect(),
+                };
+                table
+                    .by_class
+                    .entry(instance.class.clone())
+                    .or_default()
+                    .push(decl);
+            }
+        }
+        table
+    }
+
+    /// The instance that `module` declares at `declaration`.
+    pub(crate) fn declared_at(
+        &self,
+        module: &str,
+        class: &str,
+        declaration: ByteRange,
+    ) -> Option<&InstanceDecl> {
+        self.by_class
+            .get(class)?
+            .iter()
+            .find(|decl| decl.id.module == module && decl.declaration == declaration)
+    }
+
+    /// The instance of `class` whose head applies to `args`.
+    pub(crate) fn select(
+        &self,
+        types: &mut TypeTable,
+        class: &str,
+        args: &[TypeId],
+    ) -> Selection<'_> {
+        self.select_within(types, class, args, 0)
+    }
+
+    fn select_within(
+        &self,
+        types: &mut TypeTable,
+        class: &str,
+        args: &[TypeId],
+        contexts: usize,
+    ) -> Selection<'_> {
+        let goal = || (class.to_owned(), args.to_vec());
+        let mut open = false;
+        for decl in self.by_class.get(class).into_iter().flatten() {
+            let mut bound = Evidence::new();
+            let matched =
+                decl.id
+                    .head
+                    .iter()
+                    .zip(args)
+                    .fold(HeadMatch::Yes, |acc, (&pattern, &arg)| {
+                        match types.match_head(pattern, arg, &mut bound) {
+                            HeadMatch::No => HeadMatch::No,
+                            found if acc == HeadMatch::Yes => found,
+                            _ => acc,
+                        }
+                    });
+            match matched {
+                HeadMatch::No => {}
+                HeadMatch::Open => open = true,
+                HeadMatch::Yes => {
+                    if let Err(goal) = self.solve(types, &decl.context, &bound, contexts) {
+                        return Selection::Undetermined(goal);
+                    }
+                    let mut evidence = Evidence::new();
+                    for (_, args) in &decl.context {
+                        for (var, &ty) in &bound {
+                            if args.iter().any(|&arg| types.mentions(arg, var)) {
+                                evidence.insert(var.clone(), types.detach(ty));
+                            }
+                        }
+                    }
+                    return Selection::Found(decl, evidence);
+                }
+            }
+        }
+        if open {
+            Selection::Undetermined(goal())
+        } else {
+            Selection::Missing
+        }
+    }
+
+    /// Checks that `constraints` select instances under `evidence`. The type
+    /// checker has solved those without a type variable. An error is the
+    /// constraint that a type variable leaves open.
+    pub(crate) fn solve(
+        &self,
+        types: &mut TypeTable,
+        constraints: &[Constraint<TypeId>],
+        evidence: &Evidence,
+        contexts: usize,
+    ) -> Result<(), Constraint<TypeId>> {
+        for (class, args) in constraints {
+            let args: Vec<TypeId> = args
+                .iter()
+                .map(|&arg| types.substitute(arg, evidence))
+                .collect();
+            if !args.iter().any(|&arg| types.is_open(arg)) {
+                continue;
+            }
+            if !is_declared_class(class) || contexts >= MAX_CONTEXTS {
+                return Err((class.clone(), args));
+            }
+            match self.select_within(types, class, &args, contexts + 1) {
+                Selection::Found(..) => {}
+                Selection::Undetermined(goal) => return Err(goal),
+                Selection::Missing => return Err((class.clone(), args)),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn con(name: &str) -> Ty {
+        Ty::Con(name.to_owned())
+    }
+
+    fn var(name: &str) -> Ty {
+        Ty::Var(name.to_owned())
+    }
+
+    fn boxed(ty: Ty) -> Ty {
+        Ty::App(Box::new(con("Box@")), Box::new(ty))
+    }
+
+    fn list(ty: Ty) -> Ty {
+        Ty::List(Box::new(ty))
+    }
+
+    /// `Size Int`, `Size (List a)`, `Size a => Size (Box a)`, and `Size (a, a)`.
+    fn table(types: &mut TypeTable) -> InstanceTable {
+        let size_of_a = vec![("Size@".to_owned(), vec![var("a")])];
+        let heads = [
+            (Ty::Int, vec![]),
+            (list(var("a")), vec![]),
+            (boxed(var("a")), size_of_a),
+            (Ty::Tuple(vec![var("a"), var("a")]), vec![]),
+        ];
+        let instances = heads
+            .into_iter()
+            .enumerate()
+            .map(|(i, (head, context))| {
+                let instance = CheckedInstance {
+                    class: "Size@".to_owned(),
+                    head: vec![head],
+                    context,
+                };
+                (ByteRange::new(i, i + 1), instance)
+            })
+            .collect();
+        let declared = DeclaredClasses {
+            instances,
+            ..DeclaredClasses::default()
+        };
+        let module = String::new();
+        InstanceTable::new(std::iter::once((&module, &declared)), types)
+    }
+
+    /// The position of the selected instance and its evidence, or the open constraint.
+    fn select(ty: &Ty) -> Result<(usize, String), String> {
+        let mut types = TypeTable::default();
+        let table = table(&mut types);
+        let arg = types.intern(ty);
+        match table.select(&mut types, "Size@", &[arg]) {
+            Selection::Found(decl, evidence) => {
+                let at = decl.declaration.start;
+                let shown: Vec<String> = evidence
+                    .iter()
+                    .map(|(var, &ty)| format!("{var} = {}", types.show(ty)))
+                    .collect();
+                Ok((at, shown.join(", ")))
+            }
+            Selection::Undetermined((_, args)) => Err(types.show(args[0])),
+            Selection::Missing => Err("missing".to_owned()),
+        }
+    }
+
+    #[test]
+    fn adr0155_i4_select_with_type_variables() {
+        assert_eq!(select(&boxed(Ty::Int)), Ok((2, "a = Int".to_owned())));
+        assert_eq!(select(&list(var("b"))), Ok((1, String::new())));
+        // The context of `Box` has an instance whatever `b` is.
+        assert_eq!(
+            select(&boxed(list(var("b")))),
+            Ok((2, "a = (List _)".to_owned()))
+        );
+        assert_eq!(select(&boxed(var("b"))), Err("b".to_owned()));
+        assert_eq!(select(&var("b")), Err("b".to_owned()));
+        assert_eq!(select(&Ty::Bool), Err("missing".to_owned()));
+    }
+
+    #[test]
+    fn adr0155_i4_repeated_variable_needs_equal_types() {
+        let pair = |a: Ty, b: Ty| Ty::Tuple(vec![a, b]);
+        assert_eq!(select(&pair(var("b"), var("b"))), Ok((3, String::new())));
+        assert_eq!(select(&pair(var("b"), var("c"))), Err("(b, c)".to_owned()));
+        assert_eq!(select(&pair(Ty::Int, Ty::Bool)), Err("missing".to_owned()));
+    }
+}

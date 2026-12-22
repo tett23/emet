@@ -35,7 +35,7 @@ use crate::testing::tree::{
     AfterScope, DependencyType, ResourceSpec, TestEffectClass, TestFailure, TestMetadata,
     TestResult, TestTree,
 };
-use crate::typesys::test_tree_binding_names;
+use crate::typesys::{ResolvedClassSites, test_tree_binding_names};
 
 /// Outcome of running `emet test` across one or more `.emet` paths or a project.
 #[derive(Debug, Clone)]
@@ -1207,7 +1207,10 @@ fn lower_frozen_tree(
                     let mut parse_bag = DiagnosticBag::new();
                     let parsed_mod = parse_module(&path_owned, &src, &mut parse_bag)
                         .map_or_else(|| Arc::clone(&fallback_mod), Arc::new);
-                    let unit = Arc::new(EvalUnit::standalone(parsed_mod));
+                    let unit = Arc::new(EvalUnit::standalone(
+                        parsed_mod,
+                        ResolvedClassSites::default(),
+                    ));
                     let cfg = EvalConfig {
                         seed: ctx.seed,
                         enable_profiling: acc.is_some(),

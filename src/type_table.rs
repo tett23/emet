@@ -1,0 +1,377 @@
+//! Types that share their equal parts (Emet ADR 0155).
+//!
+//! Each structure exists once, so a type such as `(a, a)` nested `n` times takes
+//! `n` entries, and two types are equal when their [`TypeId`]s are.
+
+use std::collections::BTreeMap;
+
+use crate::instances::Evidence;
+use crate::syntax::Multiplicity;
+use crate::typesys::{Ty, bare_name};
+
+/// The most characters of a type in a diagnostic.
+const MAX_SHOWN: usize = 200;
+
+/// The constructor of pairs.
+const PAIR: &str = "__Tuple2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TypeId(u32);
+
+/// `List a`, `Maybe a`, pairs, and pure functions are applications of their
+/// constructors, as in the matching of instance heads by the type checker.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TypeNode {
+    /// A type variable that the enclosing function does not fix.
+    Var(String),
+    /// A type that another function does not fix. It equals no type, not even
+    /// another hole.
+    Hole,
+    Con(String),
+    App(TypeId, TypeId),
+    /// A larger tuple, or a function with an effect or a multiplicity.
+    Node(String, Vec<TypeId>),
+    /// A type without parts to select an instance by, by its text.
+    Opaque(String),
+}
+
+/// What a type contains.
+#[derive(Debug, Clone, Copy, Default)]
+struct Facts {
+    /// The nesting of the type arguments.
+    depth: u32,
+    has_var: bool,
+    has_hole: bool,
+    /// A type whose variables are not listed, such as `forall a. T`.
+    unknown: bool,
+}
+
+/// Whether an instance head applies to a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadMatch {
+    Yes,
+    No,
+    /// It depends on a type variable.
+    Open,
+}
+
+impl HeadMatch {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, _) | (_, Self::No) => Self::No,
+            (Self::Open, _) | (_, Self::Open) => Self::Open,
+            (Self::Yes, Self::Yes) => Self::Yes,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TypeTable {
+    nodes: Vec<TypeNode>,
+    facts: Vec<Facts>,
+    index: BTreeMap<TypeNode, TypeId>,
+}
+
+impl TypeTable {
+    fn add(&mut self, node: TypeNode) -> TypeId {
+        if let Some(&id) = self.index.get(&node) {
+            return id;
+        }
+        let facts = self.facts_of(&node);
+        let id = TypeId(u32::try_from(self.nodes.len()).expect("fewer than 2^32 types"));
+        self.nodes.push(node.clone());
+        self.facts.push(facts);
+        self.index.insert(node, id);
+        id
+    }
+
+    fn facts_of(&self, node: &TypeNode) -> Facts {
+        let join = |a: Facts, b: Facts| Facts {
+            depth: a.depth.max(b.depth),
+            has_var: a.has_var || b.has_var,
+            has_hole: a.has_hole || b.has_hole,
+            unknown: a.unknown || b.unknown,
+        };
+        let nested = |id: &TypeId| {
+            let facts = self.fact(*id);
+            Facts {
+                depth: facts.depth + 1,
+                ..facts
+            }
+        };
+        match node {
+            TypeNode::Var(_) => Facts {
+                has_var: true,
+                ..Facts::default()
+            },
+            TypeNode::Hole => Facts {
+                has_hole: true,
+                ..Facts::default()
+            },
+            TypeNode::Con(_) | TypeNode::Opaque(_) => Facts::default(),
+            TypeNode::App(f, a) => join(self.fact(*f), nested(a)),
+            TypeNode::Node(_, parts) => parts.iter().map(nested).fold(Facts::default(), join),
+        }
+    }
+
+    fn node(&self, id: TypeId) -> &TypeNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    fn fact(&self, id: TypeId) -> Facts {
+        self.facts[id.0 as usize]
+    }
+
+    /// The nesting of the type arguments of `id`.
+    pub(crate) fn depth(&self, id: TypeId) -> u32 {
+        self.fact(id).depth
+    }
+
+    /// Whether `id` has a type variable.
+    pub(crate) fn is_open(&self, id: TypeId) -> bool {
+        let facts = self.fact(id);
+        facts.has_var || facts.has_hole || facts.unknown
+    }
+
+    fn con(&mut self, name: &str) -> TypeId {
+        self.add(TypeNode::Con(name.to_owned()))
+    }
+
+    fn apply(&mut self, head: &str, args: &[&Ty]) -> TypeId {
+        let mut id = self.con(head);
+        for arg in args {
+            let arg = self.intern(arg);
+            id = self.add(TypeNode::App(id, arg));
+        }
+        id
+    }
+
+    pub(crate) fn intern(&mut self, ty: &Ty) -> TypeId {
+        match ty.strip_refined() {
+            Ty::Nat => self.con("Nat"),
+            Ty::Int => self.con("Int"),
+            Ty::Rat => self.con("Rat"),
+            Ty::Bool => self.con("Bool"),
+            Ty::Unit => self.con("Unit"),
+            Ty::Char => self.con("Char"),
+            Ty::String => self.con("String"),
+            Ty::Symbol => self.con("Symbol"),
+            Ty::Con(name) => self.con(name),
+            Ty::List(a) => self.apply("List", &[a]),
+            Ty::Maybe(a) => self.apply("Maybe", &[a]),
+            Ty::Tuple(xs) => match xs.as_slice() {
+                [a, b] => self.apply(PAIR, &[a, b]),
+                _ => {
+                    let parts = xs.iter().map(|x| self.intern(x)).collect();
+                    self.add(TypeNode::Node(format!("__Tuple{}", xs.len()), parts))
+                }
+            },
+            Ty::Fun {
+                multiplicity,
+                param,
+                effect,
+                ret,
+                ..
+            } => {
+                if effect.is_pure() && *multiplicity == Multiplicity::Many {
+                    return self.apply("__Fun", &[param, ret]);
+                }
+                let arrow = match multiplicity {
+                    Multiplicity::Zero => "%0 ->",
+                    Multiplicity::One => "%1 ->",
+                    Multiplicity::Many => "->",
+                };
+                let parts = vec![self.intern(param), self.intern(ret)];
+                self.add(TypeNode::Node(format!("{arrow} {effect}"), parts))
+            }
+            Ty::App(f, a) => {
+                let f = self.intern(f);
+                let a = self.intern(a);
+                self.add(TypeNode::App(f, a))
+            }
+            Ty::Var(name) | Ty::Skolem { name, .. } => self.add(TypeNode::Var(name.clone())),
+            Ty::Meta { .. } => self.add(TypeNode::Hole),
+            other => {
+                let id = self.add(TypeNode::Opaque(other.to_string()));
+                self.facts[id.0 as usize].unknown = matches!(
+                    other,
+                    Ty::Forall { .. } | Ty::SynApp { .. } | Ty::Lam { .. }
+                );
+                id
+            }
+        }
+    }
+
+    /// Rebuilds `id` with `leaf` for its variables. Only the parts with a
+    /// variable are visited: those come from the source, so their depth is small
+    /// even when the evidence is deep.
+    fn rebuild(&mut self, id: TypeId, leaf: &mut dyn FnMut(&mut Self, &str) -> TypeId) -> TypeId {
+        if !self.fact(id).has_var {
+            return id;
+        }
+        match self.node(id).clone() {
+            TypeNode::Var(name) => leaf(self, &name),
+            TypeNode::App(f, a) => {
+                let f = self.rebuild(f, leaf);
+                let a = self.rebuild(a, leaf);
+                self.add(TypeNode::App(f, a))
+            }
+            TypeNode::Node(label, parts) => {
+                let parts = parts.into_iter().map(|p| self.rebuild(p, leaf)).collect();
+                self.add(TypeNode::Node(label, parts))
+            }
+            TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => id,
+        }
+    }
+
+    /// Replaces the variables that `evidence` names.
+    pub(crate) fn substitute(&mut self, id: TypeId, evidence: &Evidence) -> TypeId {
+        self.rebuild(id, &mut |table, name| match evidence.get(name) {
+            Some(&ty) => ty,
+            None => table.add(TypeNode::Var(name.to_owned())),
+        })
+    }
+
+    /// Replaces the variables by holes, for use in the body of another function.
+    pub(crate) fn detach(&mut self, id: TypeId) -> TypeId {
+        self.rebuild(id, &mut |table, _| table.add(TypeNode::Hole))
+    }
+
+    /// Matches the instance head `pattern` with `ty` and binds its variables.
+    pub(crate) fn match_head(
+        &self,
+        pattern: TypeId,
+        ty: TypeId,
+        bound: &mut Evidence,
+    ) -> HeadMatch {
+        let depends = |open: bool| if open { HeadMatch::Open } else { HeadMatch::No };
+        if let TypeNode::Var(name) = self.node(pattern) {
+            let Some(&previous) = bound.get(name) else {
+                bound.insert(name.clone(), ty);
+                return HeadMatch::Yes;
+            };
+            return if previous == ty && !self.fact(ty).has_hole {
+                HeadMatch::Yes
+            } else {
+                depends(self.is_open(previous) || self.is_open(ty))
+            };
+        }
+        if matches!(self.node(ty), TypeNode::Var(_) | TypeNode::Hole) {
+            return HeadMatch::Open;
+        }
+        match (self.node(pattern), self.node(ty)) {
+            (&TypeNode::App(f, a), &TypeNode::App(g, b)) => {
+                let head = self.match_head(f, g, bound);
+                head.and(self.match_head(a, b, bound))
+            }
+            (TypeNode::Node(p, xs), TypeNode::Node(q, ys)) if p == q && xs.len() == ys.len() => {
+                xs.iter().zip(ys).fold(HeadMatch::Yes, |acc, (x, y)| {
+                    acc.and(self.match_head(*x, *y, bound))
+                })
+            }
+            _ if pattern == ty => HeadMatch::Yes,
+            _ => depends(self.fact(pattern).unknown || self.fact(ty).unknown),
+        }
+    }
+
+    /// The name of the outermost constructor of `id`, as in the source.
+    pub(crate) fn head_name(&self, id: TypeId) -> Option<&str> {
+        let mut id = id;
+        loop {
+            match self.node(id) {
+                TypeNode::Con(name) => return Some(bare_name(name)),
+                TypeNode::App(f, _) => id = *f,
+                TypeNode::Node(label, _) if label.starts_with("__Tuple") => return Some(label),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The last argument of the application `id`.
+    pub(crate) fn last_arg(&self, id: TypeId) -> Option<TypeId> {
+        match self.node(id) {
+            TypeNode::App(_, a) => Some(*a),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` has the type variable `var`.
+    pub(crate) fn mentions(&self, id: TypeId, var: &str) -> bool {
+        self.fact(id).has_var
+            && match self.node(id) {
+                TypeNode::Var(name) => name == var,
+                TypeNode::App(f, a) => self.mentions(*f, var) || self.mentions(*a, var),
+                TypeNode::Node(_, parts) => parts.iter().any(|p| self.mentions(*p, var)),
+                TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => false,
+            }
+    }
+
+    /// The first type variable of `id` that has a name.
+    pub(crate) fn variable(&self, id: TypeId) -> Option<&str> {
+        if !self.fact(id).has_var {
+            return None;
+        }
+        match self.node(id) {
+            TypeNode::Var(name) => Some(name),
+            TypeNode::App(f, a) => self.variable(*f).or_else(|| self.variable(*a)),
+            TypeNode::Node(_, parts) => parts.iter().find_map(|p| self.variable(*p)),
+            _ => None,
+        }
+    }
+
+    /// The text of `id` in a diagnostic, cut to [`MAX_SHOWN`] characters.
+    pub(crate) fn show(&self, id: TypeId) -> String {
+        let mut out = String::new();
+        self.show_into(id, &mut out);
+        if out.chars().count() > MAX_SHOWN {
+            out = out.chars().take(MAX_SHOWN).collect();
+            out.push('…');
+        }
+        out
+    }
+
+    /// Each level of a type writes at least one character before its parts, so
+    /// the visit stops within [`MAX_SHOWN`] levels.
+    fn show_into(&self, id: TypeId, out: &mut String) {
+        if out.len() > 4 * MAX_SHOWN {
+            return;
+        }
+        match self.node(id) {
+            TypeNode::Var(name) | TypeNode::Opaque(name) => out.push_str(name),
+            TypeNode::Hole => out.push('_'),
+            TypeNode::Con(name) => out.push_str(match bare_name(name) {
+                "Unit" => "()",
+                bare => bare,
+            }),
+            TypeNode::App(f, a) => {
+                if let &TypeNode::App(g, b) = self.node(*f)
+                    && let TypeNode::Con(name) = self.node(g)
+                    && let Some(between) = match name.as_str() {
+                        "__Fun" => Some(" -> "),
+                        PAIR => Some(", "),
+                        _ => None,
+                    }
+                {
+                    self.show_group(&[b, *a], between, out);
+                } else {
+                    self.show_group(&[*f, *a], " ", out);
+                }
+            }
+            TypeNode::Node(label, parts) if label.starts_with("__Tuple") => {
+                self.show_group(parts, ", ", out);
+            }
+            TypeNode::Node(label, parts) => self.show_group(parts, &format!(" {label} "), out),
+        }
+    }
+
+    fn show_group(&self, parts: &[TypeId], between: &str, out: &mut String) {
+        out.push('(');
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push_str(between);
+            }
+            self.show_into(*part, out);
+        }
+        out.push(')');
+    }
+}

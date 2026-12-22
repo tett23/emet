@@ -92,6 +92,7 @@ impl BaseTypeEnv {
                         self.classes.insert(
                             name.clone(),
                             ClassInfo {
+                                declared: None,
                                 supers,
                                 params: params
                                     .iter()

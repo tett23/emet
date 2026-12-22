@@ -21,13 +21,15 @@ pub(crate) struct EvalUnit {
 }
 
 impl EvalUnit {
-    /// A module that can only import the standard library.
-    pub(crate) fn standalone(entry: Arc<Module>) -> Self {
+    /// A module that can only import the standard library. `class_sites` are empty when its
+    /// types were not checked.
+    pub(crate) fn standalone(entry: Arc<Module>, class_sites: ResolvedClassSites) -> Self {
+        let entry_key = "package".to_owned();
         Self {
             entry,
-            entry_key: "package".to_owned(),
+            class_sites: Arc::new(BTreeMap::from([(entry_key.clone(), class_sites)])),
+            entry_key,
             imported: Arc::from([]),
-            class_sites: Arc::default(),
             haskell_names: Arc::default(),
         }
     }
@@ -73,7 +75,6 @@ pub(super) struct ModuleScope {
     class_method_indices: BTreeMap<String, usize>,
     /// The keys in [`Program::class_methods`] of the methods of user classes.
     pub(super) class_method_keys: BTreeMap<String, Rc<str>>,
-    class_method_classes: BTreeMap<String, String>,
     std_unqualified: BTreeMap<String, (&'static str, usize)>,
     /// The Haskell functions usable without an alias. They hide the names of the standard
     /// library, as in the type checker, so that a test does not run the wrong function.
@@ -127,8 +128,8 @@ impl ModuleScope {
 struct ModuleExports {
     functions: BTreeMap<String, usize>,
     ctors: BTreeMap<String, CtorDef>,
-    /// From the name of a method to its class.
-    methods: BTreeMap<String, String>,
+    /// The methods of its classes.
+    methods: BTreeSet<String>,
 }
 
 /// The key of a constructor in [`Program::ctor_order`] when modules disagree on its position.
@@ -154,11 +155,18 @@ fn top_level_equations(module: &Module) -> BTreeMap<String, Vec<FunEq>> {
 impl Program {
     pub(super) fn from_unit(unit: &EvalUnit) -> Self {
         if unit.imported.is_empty() {
-            return Self::from_module(&unit.entry);
+            return Self::from_modules_with_entry_and_host(
+                &unit.entry,
+                &[],
+                &[],
+                &unit.entry_key,
+                Some(&unit.class_sites),
+            );
         }
         let modules = unit.reachable_modules();
         let mut program = Self::from_module(&Module::default());
         program.class_sites = Arc::clone(&unit.class_sites);
+        program.classes = classes::ClassRuntime::new(Some(&unit.class_sites));
         program.haskell_names = Arc::clone(&unit.haskell_names);
         program.declare_modules(&modules);
         program.define_modules(&modules);
@@ -195,12 +203,12 @@ impl Program {
             let mut own = ModuleExports {
                 functions: own_functions,
                 ctors: BTreeMap::new(),
-                methods: BTreeMap::new(),
+                methods: BTreeSet::new(),
             };
             let mut exported = ModuleExports {
                 functions: BTreeMap::new(),
                 ctors: BTreeMap::new(),
-                methods: BTreeMap::new(),
+                methods: BTreeSet::new(),
             };
             let mut std_unqualified = self.std_unqualified.clone();
             for decl in &unit_module.module.decls {
@@ -228,7 +236,6 @@ impl Program {
                     .collect(),
                 class_method_indices: BTreeMap::new(),
                 class_method_keys: BTreeMap::new(),
-                class_method_classes: BTreeMap::new(),
                 std_unqualified,
                 haskell_functions: self
                     .haskell_names
@@ -349,7 +356,6 @@ impl Program {
             }
             Decl::Class {
                 vis,
-                name,
                 params,
                 methods,
                 ..
@@ -368,11 +374,9 @@ impl Program {
                         },
                     );
                     if is_public(vis) {
-                        exported
-                            .methods
-                            .insert(method.node.name.clone(), name.clone());
+                        exported.methods.insert(method.node.name.clone());
                     }
-                    own.methods.insert(method.node.name.clone(), name.clone());
+                    own.methods.insert(method.node.name.clone());
                 }
             }
             Decl::Effect { name, ops, .. } => {
@@ -442,6 +446,7 @@ impl Program {
                     _ => {}
                 }
             }
+            self.classes.define(key, decls, &ctx, env.as_ref());
             self.fn_table.extend(functions);
             for (method, default) in defaults {
                 if let Some(dispatch) = self.class_methods.get_mut(&method) {
@@ -450,7 +455,7 @@ impl Program {
             }
             for (method, head, function) in instances {
                 if let Some(dispatch) = self.class_methods.get_mut(method.as_ref()) {
-                    dispatch.instances.insert(head, function);
+                    dispatch.add_instance(&head, function);
                 }
             }
         }
@@ -519,9 +524,7 @@ impl ModuleScope {
     /// Adds the names of the module `key`.
     fn add(&mut self, key: &str, names: &ModuleExports) {
         self.functions.extend(names.functions.clone());
-        for (method, class) in &names.methods {
-            self.class_method_classes
-                .insert(method.clone(), class.clone());
+        for method in &names.methods {
             let method_key = Rc::from(module_method_key(key, method));
             self.class_method_keys.insert(method.clone(), method_key);
         }
@@ -540,7 +543,6 @@ impl<'a> LowerCtx<'a> {
             class_sites: program.class_sites.get(key),
             fn_indices: &scope.functions,
             class_method_indices: &scope.class_method_indices,
-            class_method_classes: &scope.class_method_classes,
             std_unqualified: &scope.std_unqualified,
             ..base
         }

@@ -1,0 +1,43 @@
+# constrained
+"__inst_Size_Bool_size" ["_arg_0"] = Lit(Nat(BigNat { limbs: [100] }))
+"__inst_Size_Int_size" ["_arg_0"] = Let { name: "n", value: Var("_arg_0"), body: Var("n"), purity: TotalPure }
+"main" [] = Prim { op: Add, args: [Prim { op: Add, args: [App { func: "twice__ev_", args: [App { func: "one", args: [], is_tail: false }], is_tail: false }, App { func: "total__ev_", args: [Lit(Bool(true))], is_tail: false }] }, App { func: "__inst_Size_Int_size", args: [App { func: "two", args: [], is_tail: false }], is_tail: false }] }
+"one" [] = Lit(Nat(BigNat { limbs: [1] }))
+"total" ["__dict_Size_", "_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [Case { scrutinee: Var("__dict_Size_"), alts: [CoreAlt { pat: Ctor { ctor_name: "__Dict_Size", tag: 0 }, bindings: ["_dm_size"], body: CallClosure { callee: Var("_dm_size"), args: [Var("x")], is_tail: false } }], default: Some(MatchFail) }, Lit(Nat(BigNat { limbs: [1000] }))] }, purity: TotalPure }
+"total__ev_" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "__inst_Size_Bool_size", args: [Var("x")], is_tail: false }, Lit(Nat(BigNat { limbs: [1000] }))] }, purity: TotalPure }
+"total__ev_" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "__inst_Size_Int_size", args: [Var("x")], is_tail: false }, Lit(Nat(BigNat { limbs: [1000] }))] }, purity: TotalPure }
+"twice" ["__dict_Size_", "_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "total", args: [Var("x")], is_tail: false }, Case { scrutinee: Var("__dict_Size_"), alts: [CoreAlt { pat: Ctor { ctor_name: "__Dict_Size", tag: 0 }, bindings: ["_dm_size"], body: CallClosure { callee: Var("_dm_size"), args: [Var("x")], is_tail: false } }], default: Some(MatchFail) }] }, purity: TotalPure }
+"twice__ev_" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "total__ev_", args: [Var("x")], is_tail: false }, App { func: "__inst_Size_Int_size", args: [Var("x")], is_tail: false }] }, purity: TotalPure }
+"two" [] = Lit(Nat(BigNat { limbs: [2] }))
+# context_free
+"__inst_Size_Bool_size" ["_arg_0"] = Lit(Nat(BigNat { limbs: [100] }))
+"__inst_Size_Box_size" ["_arg_0"] = Lit(Nat(BigNat { limbs: [7] }))
+"__inst_Size_Int_size" ["_arg_0"] = Let { name: "n", value: Var("_arg_0"), body: Var("n"), purity: TotalPure }
+"f" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: App { func: "__inst_Size_Box_size", args: [MakeCon { type_name: "Box", type_module: Some("package"), tag: 0, ctor_name: "Box", field_names: None, fields: [Var("x")] }], is_tail: true }, purity: TotalPure }
+"main" [] = Prim { op: Add, args: [App { func: "f", args: [App { func: "two", args: [], is_tail: false }], is_tail: false }, App { func: "__inst_Size_Box_size", args: [MakeCon { type_name: "Box", type_module: Some("package"), tag: 0, ctor_name: "Box", field_names: None, fields: [App { func: "one", args: [], is_tail: false }] }], is_tail: false }] }
+"one" [] = Lit(Nat(BigNat { limbs: [1] }))
+"two" [] = Lit(Nat(BigNat { limbs: [2] }))
+# superclass
+"__inst_Big_Int_big" ["_arg_0"] = Let { name: "n", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "__inst_Size_Int_size", args: [Var("n")], is_tail: false }, Lit(Nat(BigNat { limbs: [10] }))] }, purity: TotalPure }
+"__inst_Size_Bool_size" ["_arg_0"] = Lit(Nat(BigNat { limbs: [100] }))
+"__inst_Size_Int_size" ["_arg_0"] = Let { name: "n", value: Var("_arg_0"), body: Var("n"), purity: TotalPure }
+"both" ["__dict_Big_", "_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [Case { scrutinee: Var("__dict_Big_"), alts: [CoreAlt { pat: Ctor { ctor_name: "__Dict_Big", tag: 0 }, bindings: ["_dm_big"], body: CallClosure { callee: Var("_dm_big"), args: [Var("x")], is_tail: false } }], default: Some(MatchFail) }, CallClosure { callee: Var("size"), args: [Var("x")], is_tail: false }] }, purity: TotalPure }
+"both__ev_" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Add, args: [App { func: "__inst_Big_Int_big", args: [Var("x")], is_tail: false }, App { func: "__inst_Size_Int_size", args: [Var("x")], is_tail: false }] }, purity: TotalPure }
+"main" [] = App { func: "both__ev_", args: [App { func: "two", args: [], is_tail: false }], is_tail: true }
+"one" [] = Lit(Nat(BigNat { limbs: [1] }))
+"two" [] = Lit(Nat(BigNat { limbs: [2] }))
+# values
+"__inst_Size_Bool_size" ["_arg_0"] = Lit(Nat(BigNat { limbs: [100] }))
+"__inst_Size_Int_size" ["_arg_0"] = Let { name: "n", value: Var("_arg_0"), body: Var("n"), purity: TotalPure }
+"__lambda_lift_" ["__dict_Size_", "n", "_larg_0_"] = Let { name: "y", value: Var("_larg_0_"), body: Prim { op: Add, args: [Case { scrutinee: Var("__dict_Size_"), alts: [CoreAlt { pat: Ctor { ctor_name: "__Dict_Size", tag: 0 }, bindings: ["_dm_size"], body: CallClosure { callee: Var("_dm_size"), args: [Var("y")], is_tail: false } }], default: Some(MatchFail) }, Var("n")] }, purity: TotalPure }
+"__lambda_lift__ev_1_" ["n", "_larg_2_"] = Let { name: "y", value: Var("_larg_2_"), body: Prim { op: Add, args: [App { func: "__inst_Size_Bool_size", args: [Var("y")], is_tail: false }, Var("n")] }, purity: TotalPure }
+"app" ["_arg_0", "_arg_1"] = Let { name: "h", value: Var("_arg_0"), body: Let { name: "y", value: Var("_arg_1"), body: CallClosure { callee: Var("h"), args: [Var("y")], is_tail: true }, purity: TotalPure }, purity: TotalPure }
+"lift" ["__dict_Size_", "_arg_0"] = LetThunk { name: "n", cycle_mode: StrictCycleError, value: App { func: "one", args: [], is_tail: true }, body: Let { name: "x", value: Var("_arg_0"), body: App { func: "app", args: [Closure { func: "__lambda_lift_", captures: [Var("__dict_Size_"), Var("n")] }, Var("x")], is_tail: true }, purity: TotalPure } }
+"lift__ev_" ["_arg_0"] = LetThunk { name: "n", cycle_mode: StrictCycleError, value: App { func: "one", args: [], is_tail: true }, body: Let { name: "x", value: Var("_arg_0"), body: App { func: "app", args: [Closure { func: "__lambda_lift__ev_1_", captures: [Var("n")] }, Var("x")], is_tail: true }, purity: TotalPure } }
+"main" [] = Prim { op: Add, args: [App { func: "app", args: [Closure { func: "__inst_Size_Int_size", captures: [] }, App { func: "one", args: [], is_tail: false }], is_tail: false }, App { func: "lift__ev_", args: [Lit(Bool(true))], is_tail: false }] }
+"one" [] = Lit(Nat(BigNat { limbs: [1] }))
+"two" [] = Lit(Nat(BigNat { limbs: [2] }))
+# standard
+"main" [] = Prim { op: Concat, args: [App { func: "twice__ev_", args: [Lit(Nat(BigNat { limbs: [1] }))], is_tail: false }, App { func: "twice__ev_", args: [Lit(Nat(BigNat { limbs: [2] }))], is_tail: false }] }
+"twice" ["__dict_Show_", "_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Concat, args: [App { func: "show", args: [Var("x")], is_tail: false }, App { func: "show", args: [Var("x")], is_tail: false }] }, purity: TotalPure }
+"twice__ev_" ["_arg_0"] = Let { name: "x", value: Var("_arg_0"), body: Prim { op: Concat, args: [App { func: "__typeclass_show_value", args: [Var("x")], is_tail: false }, App { func: "__typeclass_show_value", args: [Var("x")], is_tail: false }] }, purity: TotalPure }
