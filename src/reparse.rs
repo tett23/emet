@@ -353,6 +353,19 @@ fn fits(prev: &ElementTable, piece: &ElementTable, anchor: Option<usize>, delta:
         })
 }
 
+/// Whether an element of `prev` before element `first` has a syntax error at the start of
+/// `first`. [`assign_errors`] gives an error between two items to the item before it, and a
+/// parse from `first` would report the error of `first` again.
+fn has_error_at_start(prev: &ElementTable, first: Option<usize>) -> bool {
+    first.is_some_and(|f| {
+        let start = prev.elements[f].range.start;
+        prev.elements[..f]
+            .iter()
+            .flat_map(|e| &e.errors)
+            .any(|e| e.range.start.offset >= start)
+    })
+}
+
 /// Builds the table of `text` from the elements of `prev` before element `first`, the
 /// elements of the accepted range parse, and the elements of `prev` after the anchor,
 /// whose offsets are moved by `delta`.
@@ -490,8 +503,8 @@ pub fn reparse(
             });
         }
         let piece = range_table(out, range_start);
-        if fits(&prev, &piece, anchor_element, delta) {
-            let first_element = first.map(|f| items[f]);
+        let first_element = first.map(|f| items[f]);
+        if !has_error_at_start(&prev, first_element) && fits(&prev, &piece, anchor_element, delta) {
             return Ok(Reparsed {
                 table: splice(prev, piece, first_element, anchor_element, delta, text),
                 range_parses: attempt,
