@@ -1,6 +1,6 @@
 # ADR 0148: `True` と `False` のパターンを、条件分岐に変換する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
