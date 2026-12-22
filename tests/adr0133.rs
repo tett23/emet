@@ -206,7 +206,7 @@ report =
   T.intercalate ","
     [T.pack (show (strictLen 0 (map (+ 1) (replicate n 1)))) | n <- [0, 1, 20000]]
 "#;
-    let main_src = "import std::Data::Text\nimport deep\npub main :: String\nmain = Text.unpack deep::report\n";
+    let main_src = "import std::Haskell\nimport std::Data::Text\nimport deep\npub main :: String\nmain = Text.unpack (Haskell.toText deep::report)\n";
     write_files(
         &dir,
         &[

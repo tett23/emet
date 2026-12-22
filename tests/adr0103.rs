@@ -125,15 +125,16 @@ hs_utils = { path = "hs", lang = "haskell" }
     );
 
     let main_emet = r#"
+import std::Haskell
 import hs_utils::{len, idPoly, Box, unbox}
 
 pub main :: Int
 main = n1 + n2 + x + y
   where {
-    n1 = len [1, 2, 3]
-    n2 = len [True, False]
-    x = idPoly 40
-    y = unbox (Box 2)
+    n1 = Haskell.toInt (len (Haskell.fromList [Haskell.fromInt 1, Haskell.fromInt 2, Haskell.fromInt 3]))
+    n2 = Haskell.toInt (len (Haskell.fromList [Haskell.fromBool True, Haskell.fromBool False]))
+    x = Haskell.toInt (idPoly (Haskell.fromInt 40))
+    y = Haskell.toInt (unbox (Box (Haskell.fromInt 2)))
   }
 "#;
     let hs_src = r#"module Utils (len, idPoly, Box(..), unbox) where
@@ -269,7 +270,12 @@ version = "0.1.0"
 hs_lazy = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
+import std::Haskell
+import std::List
 import hs_lazy::{takeRepeatOne, hsRepeat, hsTake}
+
+toInts :: hs::Prelude::List hs::Prelude::Int -> List Int
+toInts xs = List.map Haskell.toInt (Haskell.toList xs)
 
 sumList :: List Int -> Int
 sumList xs = case xs of {
@@ -292,8 +298,8 @@ eqList xs ys = case xs of {
 pub main :: Int
 main = ok ? (sumList a + sumList b) : 99
   where {
-    a = takeRepeatOne 5
-    b = hsTake 5 (hsRepeat 1)
+    a = toInts (takeRepeatOne (Haskell.fromInt 5))
+    b = toInts (hsTake (Haskell.fromInt 5) (hsRepeat (Haskell.fromInt 1)))
     ok = eqList a [1, 1, 1, 1, 1] && eqList b [1, 1, 1, 1, 1]
   }
 "#;
@@ -344,13 +350,22 @@ version = "0.1.0"
 hs_parity = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
+import std::Haskell
 import hs_parity::{oddHs}
 
-pub evenEm :: Int -> Bool
-evenEm n = n == 0 ? True : oddHs (n - 1)
+pub evenEm :: hs::Prelude::Int -> hs::Prelude::Bool
+evenEm n = Haskell.toInt n == 0
+  ? Haskell.fromBool True
+  : oddHs (Haskell.fromInt (Haskell.toInt n - 1))
+
+even :: Int -> Bool
+even n = Haskell.toBool (evenEm (Haskell.fromInt n))
+
+odd :: Int -> Bool
+odd n = Haskell.toBool (oddHs (Haskell.fromInt n))
 
 pub main :: Int
-main = (evenEm 6 && not (evenEm 5) && oddHs 5 && not (oddHs 4)) ? 1 : 0
+main = (even 6 && not (even 5) && odd 5 && not (odd 4)) ? 1 : 0
 "#;
     let hs_src = r#"module Parity (oddHs) where
 import Prelude hiding (even, odd)
@@ -390,10 +405,11 @@ version = "0.1.0"
 hs_utils = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
+import std::Haskell
 import hs_utils::{incHs}
 
 pub main :: Int
-main = incHs 41
+main = Haskell.toInt (incHs (Haskell.fromInt 41))
 "#;
     let hs_src = r#"module Utils (incHs) where
 

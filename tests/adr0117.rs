@@ -121,10 +121,14 @@ version = "0.1.0"
 hs_dir = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_dir::{checkPermissionErr, checkTryIoError, checkFileExist, checkSymlink}
 
 pub main :: Int
-main = checkPermissionErr 0 + checkTryIoError 0 * 100 + checkFileExist 0 + checkSymlink 0
+main = run checkPermissionErr + run checkTryIoError * 100 + run checkFileExist + run checkSymlink
+
+run :: (hs::Prelude::Int -> hs::Prelude::Int) -> Int
+run check = Haskell.toInt (check (Haskell.fromInt 0))
 "#;
     write_project(&dir, manifest, main_src, &[("hs/DirMod.hs", hs_src)]);
     let bag = check_project_dir(&dir);
@@ -186,10 +190,14 @@ main = checkPermissionErr 0 + checkTryIoError 0 * 100 + checkFileExist 0 + check
     // Pure System.IO.Error + Control.Exception (try/ioError) without System.Directory runs on native.
     let io_dir = unique_temp_dir("i1_io_error_runtime");
     let io_main = r#"
+import std::Haskell
 import hs_dir::{checkPermissionErr, checkTryIoError}
 
 pub main :: Int
-main = checkPermissionErr 0 + checkTryIoError 0 * 10
+main = run checkPermissionErr + run checkTryIoError * 10
+
+run :: (hs::Prelude::Int -> hs::Prelude::Int) -> Int
+run check = Haskell.toInt (check (Haskell.fromInt 0))
 "#;
     write_project(&io_dir, manifest, io_main, &[("hs/DirMod.hs", hs_src)]);
     let io_bag = check_project_dir(&io_dir);

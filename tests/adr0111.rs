@@ -74,10 +74,11 @@ version = "0.1.0"
 sugar = { path = "hs", lang = "haskell" }
 "#,
         r#"
+import std::Haskell
 import sugar::{classify}
 
 pub main :: Int
-main = classify 42
+main = Haskell.toInt (classify (Haskell.fromInt 42))
 "#,
         &[("hs/SugarMod.hs", hs_src)],
     );
@@ -187,10 +188,11 @@ version = "0.1.0"
 pkg = { path = "pkg/src", lang = "haskell" }
 "#,
         r#"
+import std::Haskell
 import pkg::{incIfPos}
 
 pub main :: Int
-main = incIfPos 10
+main = Haskell.toInt (incIfPos (Haskell.fromInt 10))
 "#,
         &[
             ("pkg/my-hs-pkg.cabal", cabal),
@@ -303,10 +305,11 @@ version = "0.1.0"
 plain = { path = "hs", lang = "haskell" }
 "#,
         r#"
+import std::Haskell
 import plain::{addOne}
 
 pub main :: Int
-main = addOne 1
+main = Haskell.toInt (addOne (Haskell.fromInt 1))
 "#,
         &[("hs/NoCabal.hs", hs_src)],
     );
@@ -349,10 +352,11 @@ version = "0.1.0"
 ext = { path = "../ext_hs/src", lang = "haskell" }
 "#,
         r#"
+import std::Haskell
 import ext::{dbl}
 
 pub main :: Int
-main = dbl 21
+main = Haskell.toInt (dbl (Haskell.fromInt 21))
 "#,
         &[],
     );

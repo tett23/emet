@@ -136,10 +136,11 @@ version = "0.1.0"
 hs_guards = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_guards::{runGuardChecks}
 
 pub main :: Int
-main = runGuardChecks 2
+main = Haskell.toInt (runGuardChecks (Haskell.fromInt 2))
 "#;
 
     assert!(
@@ -230,10 +231,11 @@ version = "0.1.0"
 hs_syn = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_syn::{runSynViewChecks}
 
 pub main :: Int
-main = runSynViewChecks 3
+main = Haskell.toInt (runSynViewChecks (Haskell.fromInt 3))
 "#;
 
     assert!(

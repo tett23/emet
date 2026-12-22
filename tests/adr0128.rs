@@ -291,7 +291,7 @@ caseLine n =
 report :: T.Text
 report = T.intercalate "\n" [caseLine 0, caseLine 1, caseLine 20000]
 "#;
-    let main_src = "import std::Data::Text\nimport deep\npub main :: String\nmain = Text.unpack deep::report\n";
+    let main_src = "import std::Haskell\nimport std::Data::Text\nimport deep\npub main :: String\nmain = Text.unpack (Haskell.toText deep::report)\n";
     write_files(
         &dir,
         &[
@@ -390,7 +390,7 @@ emitRust =
         copy_dir_recursive(&dir.join("peg-codegen"), &case_dir.join("peg-codegen"));
         copy_dir_recursive(&dir.join("peg-lsp-pure"), &case_dir.join("peg-lsp-pure"));
         let main_src = format!(
-            "import std::Data::Text\nimport harness\npub main :: String\nmain = Text.unpack harness::{entry_fn}\n"
+            "import std::Haskell\nimport std::Data::Text\nimport harness\npub main :: String\nmain = Text.unpack (Haskell.toText harness::{entry_fn})\n"
         );
         write_files(
             &case_dir,

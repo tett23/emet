@@ -253,7 +253,7 @@ test-suite peg-grammar-test
             ),
             (
                 "src/main.emet",
-                "import pkg::{val}\n\npub main :: Int\nmain = val\n",
+                "import std::Haskell\nimport pkg::{val}\n\npub main :: Int\nmain = Haskell.toInt val\n",
             ),
             ("pkg/pkg.cabal", cabal),
             (
@@ -515,10 +515,11 @@ checkAll =
   in sz * 1000 + delCode
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pkg::{checkAll}
 
 pub main :: Int
-main = checkAll
+main = Haskell.toInt checkAll
 "#;
     write_files(
         &dir,

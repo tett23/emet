@@ -174,10 +174,11 @@ version = "0.1.0"
 mixed = { path = "hs", lang = "haskell" }
 "#;
     let main_all = r#"
+import std::Haskell
 import mixed::*
 
 pub main :: Int
-main = pureAdd 19 23
+main = Haskell.toInt (pureAdd (Haskell.fromInt 19) (Haskell.fromInt 23))
 "#;
 
     write_project(&dir, manifest, main_all, &[("hs/MixedMod.hs", hs_src)]);
@@ -336,10 +337,11 @@ version = "0.1.0"
 hs_calc = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_calc::{computePure}
 
 pub main :: Int
-main = computePure 25 4
+main = Haskell.toInt (computePure (Haskell.fromInt 25) (Haskell.fromInt 4))
 "#;
 
     write_project(
@@ -400,26 +402,35 @@ peg_rt = { path = "peg-runtime/src", lang = "haskell" }
         // Exercises both Peg.Runtime.Entry.parseCborCst and
         // Peg.Runtime.Cbor.Direct.renderParseResultCbor against unmodified peg-runtime.
         let main_src = r#"
+import std::Haskell
 import std::Data::ByteString
 import std::Data::Text
 import peg_rt
 import peg_rt::Syntax::{SyntaxKind, SyntaxNode, syntaxRoot}
 import peg_rt::Internal::{SyntaxError}
 
-kindName :: SyntaxKind -> Text
-kindName _ = Text.pack "root"
+type HsText = hs::Data::Text::Text
 
-miniParser :: Text -> (SyntaxNode, List SyntaxError)
-miniParser txt = (syntaxRoot txt (SyntaxKind 0) [], [])
+noErrors :: hs::Prelude::List SyntaxError
+noErrors = Haskell.fromList []
+
+kindName :: SyntaxKind -> HsText
+kindName _ = Haskell.fromText (Text.pack "root")
+
+miniRoot :: HsText -> SyntaxNode
+miniRoot txt = syntaxRoot txt (SyntaxKind (Haskell.fromInt 0)) (Haskell.fromList [])
+
+miniParser :: HsText -> hs::Prelude::Tuple2 SyntaxNode (hs::Prelude::List SyntaxError)
+miniParser txt = Haskell.fromPair (miniRoot txt, noErrors)
 
 pub main :: Int
 main = ok ? ByteString.length directBytes : 0
   where {
-    root = syntaxRoot (Text.pack "hello") (SyntaxKind 0) []
-    directBytes = Peg.Runtime.Cbor.Direct.renderParseResultCbor kindName root [] Nothing
-    entryRes = Peg.Runtime.Entry.parseCborCst miniParser kindName (ByteString.pack [104, 101, 108, 108, 111])
-    ok = case entryRes of {
-      (code, entryBytes) -> code == 0 && entryBytes == directBytes
+    root = miniRoot (Haskell.fromText (Text.pack "hello"))
+    directBytes = Haskell.toByteString (Peg.Runtime.Cbor.Direct.renderParseResultCbor (Haskell.fromFun kindName) root noErrors (Haskell.fromMaybe Nothing))
+    entryRes = Peg.Runtime.Entry.parseCborCst (Haskell.fromFun miniParser) (Haskell.fromFun kindName) (Haskell.fromByteString (ByteString.pack [104, 101, 108, 108, 111]))
+    ok = case Haskell.toPair entryRes of {
+      (code, entryBytes) -> Haskell.toInt code == 0 && Haskell.toByteString entryBytes == directBytes
     }
   }
 "#;
@@ -515,23 +526,31 @@ version = "0.1.0"
 peg_rt = { path = "pkg/src", lang = "haskell" }
 "#;
         let main_src = r#"
+import std::Haskell
 import std::Data::ByteString
 import peg_rt
 import peg_rt::Internal::{Pos, SyntaxError}
 
-kindFn :: Int -> Int
-kindFn x = x + 1
+noErrors :: hs::Prelude::List SyntaxError
+noErrors = Haskell.fromList []
 
-miniParser :: Int -> (Pos, List SyntaxError)
-miniParser n = (Pos n 2 3, [])
+kindFn :: hs::Prelude::Int -> hs::Prelude::Int
+kindFn x = Haskell.fromInt (Haskell.toInt x + 1)
+
+posAt :: hs::Prelude::Int -> Pos
+posAt n = Pos n (Haskell.fromInt 2) (Haskell.fromInt 3)
+
+miniParser :: hs::Prelude::Int -> hs::Prelude::Tuple2 Pos (hs::Prelude::List SyntaxError)
+miniParser n = Haskell.fromPair (posAt n, noErrors)
 
 pub main :: Int
 main = ok ? ByteString.length bs1 : 0
   where {
-    bs1 = Peg.Runtime.Cbor.Direct.renderParseResultCbor kindFn (Pos 1 2 3) []
-    res = Peg.Runtime.Entry.parseCborCst miniParser kindFn bs1
-    ok = case res of {
-      (code, bs2) -> code == 0 && bs2 == bs1
+    hs1 = Peg.Runtime.Cbor.Direct.renderParseResultCbor (Haskell.fromFun kindFn) (posAt (Haskell.fromInt 1)) noErrors
+    bs1 = Haskell.toByteString hs1
+    res = Peg.Runtime.Entry.parseCborCst (Haskell.fromFun miniParser) (Haskell.fromFun kindFn) hs1
+    ok = case Haskell.toPair res of {
+      (code, bs2) -> Haskell.toInt code == 0 && Haskell.toByteString bs2 == bs1
     }
   }
 "#;

@@ -211,10 +211,11 @@ checkAll =
   in listSum + pFst + pSnd + travMapSum + functorFoldSum + keptSum + atTwo + textScore
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pkg::{checkAll}
 
 pub main :: Int
-main = checkAll
+main = Haskell.toInt checkAll
 "#;
     write_files(
         &dir,

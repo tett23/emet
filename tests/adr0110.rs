@@ -88,22 +88,29 @@ hs_bs = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
 import std::Data::ByteString
+import std::Haskell
 import hs_bs::{idBs, prependZero, lenBs, dropFirstByte}
+
+viaHs :: (hs::Data::ByteString::ByteString -> hs::Data::ByteString::ByteString) -> ByteString -> ByteString
+viaHs f b = Haskell.toByteString (f (Haskell.fromByteString b))
+
+hsLength :: ByteString -> Int
+hsLength b = Haskell.toInt (lenBs (Haskell.fromByteString b))
 
 pub main :: Int
 main = ok ? 1 : 0
   where {
     emptyBs = ByteString.empty
-    emptyRt = idBs emptyBs
+    emptyRt = viaHs idBs emptyBs
     sample = ByteString.pack [0, 255, 65, 66]
-    sampleRt = idBs sample
-    prefixed = prependZero sample
-    dropped = dropFirstByte sample
+    sampleRt = viaHs idBs sample
+    prefixed = viaHs prependZero sample
+    dropped = viaHs dropFirstByte sample
     ok = ByteString.length emptyRt == 0
-      && lenBs emptyBs == 0
+      && hsLength emptyBs == 0
       && sampleRt == sample
       && ByteString.length sampleRt == 4
-      && lenBs sample == 4
+      && hsLength sample == 4
       && prefixed == ByteString.pack [0, 0, 255, 65, 66]
       && dropped == ByteString.pack [255, 65, 66]
   }
@@ -153,21 +160,28 @@ hs_text = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
 import std::Data::Text
+import std::Haskell
 import hs_text::{idText, sliceNonZero, textLen}
+
+viaHs :: (hs::Data::Text::Text -> hs::Data::Text::Text) -> Text -> Text
+viaHs f t = Haskell.toText (f (Haskell.fromText t))
+
+hsLength :: Text -> Int
+hsLength t = Haskell.toInt (textLen (Haskell.fromText t))
 
 pub main :: Int
 main = ok ? 1 : 0
   where {
     emptyTxt = Text.empty
-    emptyRt = idText emptyTxt
+    emptyRt = viaHs idText emptyTxt
     sample = Text.pack "aé界"
-    sampleRt = idText sample
-    sliced = sliceNonZero (Text.pack "aé界!")
+    sampleRt = viaHs idText sample
+    sliced = viaHs sliceNonZero (Text.pack "aé界!")
     ok = Text.length emptyRt == 0
-      && textLen emptyTxt == 0
+      && hsLength emptyTxt == 0
       && sampleRt == sample
       && Text.length sampleRt == 3
-      && textLen sample == 3
+      && hsLength sample == 3
       && sliced == Text.pack "é界"
   }
 "#;
@@ -213,6 +227,8 @@ hs_nest = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
 import std::Data::ByteString
+import std::Haskell
+import std::List
 import hs_nest::{BoxBs, idListBs, idMaybeBs, idEitherBs, idTupleBs, unboxBs, makeBoxBs}
 
 eqListBs :: List ByteString -> List ByteString -> Bool
@@ -232,20 +248,19 @@ main = ok ? 1 : 0
   where {
     b1 = ByteString.pack [0, 1, 255]
     b2 = ByteString.pack [10, 20]
-    okList = eqListBs (idListBs [b1, ByteString.empty, b2]) [b1, ByteString.empty, b2]
-    okMaybe = case (idMaybeBs Nothing, idMaybeBs (Just b1)) of {
-      (Nothing, Just x) -> x == b1;
+    okList = eqListBs (List.map Haskell.toByteString (Haskell.toList (idListBs (Haskell.fromList (List.map Haskell.fromByteString [b1, ByteString.empty, b2]))))) [b1, ByteString.empty, b2]
+    okMaybe = case (Haskell.toMaybe (idMaybeBs (Haskell.fromMaybe Nothing)), Haskell.toMaybe (idMaybeBs (Haskell.fromMaybe (Just (Haskell.fromByteString b1))))) of {
+      (Nothing, Just x) -> Haskell.toByteString x == b1;
       _ -> False
     }
-    okEither = case (idEitherBs (Left b1), idEitherBs (Right 7)) of {
-      (Left x, Right 7) -> x == b1;
+    okEither = case (Haskell.toEither (idEitherBs (Haskell.fromEither (Left (Haskell.fromByteString b1)))), Haskell.toEither (idEitherBs (Haskell.fromEither (Right (Haskell.fromInt 7))))) of {
+      (Left x, Right n) -> Haskell.toByteString x == b1 && Haskell.toInt n == 7;
       _ -> False
     }
-    okTuple = case idTupleBs (b1, 42) of {
-      (x, 42) -> x == b1;
-      _ -> False
+    okTuple = case Haskell.toPair (idTupleBs (Haskell.fromPair (Haskell.fromByteString b1, Haskell.fromInt 42))) of {
+      (x, n) -> Haskell.toByteString x == b1 && Haskell.toInt n == 42
     }
-    okAdt = unboxBs (makeBoxBs b2) == b2
+    okAdt = Haskell.toByteString (unboxBs (makeBoxBs (Haskell.fromByteString b2))) == b2
     ok = okList && okMaybe && okEither && okTuple && okAdt
   }
 "#;
@@ -315,6 +330,8 @@ hs_nest = { path = "hs", lang = "haskell" }
     let main_emet = r#"
 import std::Data::ByteString
 import std::Data::Text
+import std::Haskell
+import std::List
 import hs_nest::{PairBox, idListText, idMaybeBs, idEitherText, idPairTuple, makePairBox, unboxPair}
 
 eqListText :: List Text -> List Text -> Bool
@@ -334,20 +351,20 @@ main = ok ? 1 : 0
   where {
     b = ByteString.pack [0, 255]
     t = Text.pack "aé界"
-    okList = eqListText (idListText [Text.empty, t]) [Text.empty, t]
-    okMaybe = case (idMaybeBs Nothing, idMaybeBs (Just b)) of {
-      (Nothing, Just x) -> x == b;
+    okList = eqListText (List.map Haskell.toText (Haskell.toList (idListText (Haskell.fromList (List.map Haskell.fromText [Text.empty, t]))))) [Text.empty, t]
+    okMaybe = case (Haskell.toMaybe (idMaybeBs (Haskell.fromMaybe Nothing)), Haskell.toMaybe (idMaybeBs (Haskell.fromMaybe (Just (Haskell.fromByteString b))))) of {
+      (Nothing, Just x) -> Haskell.toByteString x == b;
       _ -> False
     }
-    okEither = case idEitherText (Left t) of {
-      Left x -> x == t;
+    okEither = case Haskell.toEither (idEitherText (Haskell.fromEither (Left (Haskell.fromText t)))) of {
+      Left x -> Haskell.toText x == t;
       Right _ -> False
     }
-    okTuple = case idPairTuple (b, t) of {
-      (bx, tx) -> bx == b && tx == t
+    okTuple = case Haskell.toPair (idPairTuple (Haskell.fromPair (Haskell.fromByteString b, Haskell.fromText t))) of {
+      (bx, tx) -> Haskell.toByteString bx == b && Haskell.toText tx == t
     }
-    okAdt = case unboxPair (makePairBox b t) of {
-      (bx, tx) -> bx == b && tx == t
+    okAdt = case Haskell.toPair (unboxPair (makePairBox (Haskell.fromByteString b) (Haskell.fromText t))) of {
+      (bx, tx) -> Haskell.toByteString bx == b && Haskell.toText tx == t
     }
     ok = okList && okMaybe && okEither && okTuple && okAdt
   }
@@ -419,10 +436,12 @@ hs_a2 = { path = "hs", lang = "haskell" }
     let main_emet = r#"
 import std::Data::ByteString
 import std::Data::Text
+import std::Haskell
 import hs_a2::{bsLen, textLen}
 
 pub main :: Int
-main = bsLen (ByteString.pack [0, 127, 255]) + textLen (Text.pack "aé界")
+main = Haskell.toInt (bsLen (Haskell.fromByteString (ByteString.pack [0, 127, 255])))
+  + Haskell.toInt (textLen (Haskell.fromText (Text.pack "aé界")))
 "#;
     let hs_src = r#"module NativeBoundary (bsLen, textLen) where
 

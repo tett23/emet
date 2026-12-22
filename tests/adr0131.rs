@@ -213,7 +213,7 @@ report =
       late = T.concat ["late", "-", "arena"]
    in T.intercalate "|" [early, T.pack (show totalBytes), late]
 "#;
-    let main_src = "import std::Data::Text\nimport arena_str\npub main :: String\nmain = Text.unpack arena_str::report\n";
+    let main_src = "import std::Haskell\nimport std::Data::Text\nimport arena_str\npub main :: String\nmain = Text.unpack (Haskell.toText arena_str::report)\n";
     write_files(
         &dir,
         &[

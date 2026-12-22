@@ -223,15 +223,16 @@ parse :: Int -> Int -> Int
 parse a b = a * 1000 + b * 7
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pkg::Alpha
 import hs_pkg::Beta
 
 pub main :: Int
 main =
-  Alpha::renderJson 3
-    + Alpha::parse ['h', 'e', 'l', 'l', 'o']
-    + Beta::renderJson True
-    + Beta::parse 2 4
+  Haskell.toInt (Alpha::renderJson (Haskell.fromInt 3))
+    + Haskell.toInt (Alpha::parse (Haskell.fromString "hello"))
+    + Haskell.toInt (Beta::renderJson (Haskell.fromBool True))
+    + Haskell.toInt (Beta::parse (Haskell.fromInt 2) (Haskell.fromInt 4))
 "#;
     write_files(
         &dir,
@@ -328,15 +329,16 @@ parse :: Int -> Int -> Int
 parse a b = a * 100 + b * 3
 "#;
     let main_src = r#"
+import std::Haskell
 import dep_a
 import dep_b
 
 pub main :: Int
 main =
-  dep_a::renderJson 4
-    + dep_a::parse ['a', 'b']
-    + dep_b::renderJson False
-    + dep_b::parse 7 5
+  Haskell.toInt (dep_a::renderJson (Haskell.fromInt 4))
+    + Haskell.toInt (dep_a::parse (Haskell.fromString "ab"))
+    + Haskell.toInt (dep_b::renderJson (Haskell.fromBool False))
+    + Haskell.toInt (dep_b::parse (Haskell.fromInt 7) (Haskell.fromInt 5))
 "#;
     write_files(
         &dir,

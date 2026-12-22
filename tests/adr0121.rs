@@ -213,10 +213,11 @@ version = "0.1.0"
 hs_scanl = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_scanl::{checkScanlAll}
 
 pub main :: Int
-main = checkScanlAll 0
+main = Haskell.toInt (checkScanlAll (Haskell.fromInt 0))
 "#;
     write_project(&dir, manifest, main_src, &[("hs/ScanlCheck.hs", hs_src)]);
     let bag = check_project_dir(&dir);
@@ -312,10 +313,11 @@ version = "0.1.0"
 hs_pats = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pats::{checkOverloadedPats}
 
 pub main :: Int
-main = checkOverloadedPats 0
+main = Haskell.toInt (checkOverloadedPats (Haskell.fromInt 0))
 "#;
     write_project(
         &dir,
