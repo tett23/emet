@@ -13040,6 +13040,9 @@ pub fn check_repl_decls(
     imported: &[ReplImportedModule<'_>],
     bag: &mut DiagnosticBag,
 ) {
+    if !standard_library_is_parsed(bag) {
+        return;
+    }
     let mut env = build_repl_type_env(imported, bag);
     let artifacts = check_module_with_env_repl(file, source, module, &mut env, bag, None);
     let ctx = PatternCheckContext {
@@ -13061,6 +13064,9 @@ pub fn check_repl_expr(
     allowed_effects: &[String],
     bag: &mut DiagnosticBag,
 ) -> Option<String> {
+    if !standard_library_is_parsed(bag) {
+        return None;
+    }
     let mut env = build_repl_type_env(imported, bag);
     let artifacts = check_module_with_env_repl(
         file,
@@ -13257,6 +13263,18 @@ pub(crate) fn check_module_with_artifacts_profiled(
     check_module_artifacts_internal(file, source, module, bag, profile, false).0
 }
 
+/// Whether the standard library is parsed, which the base environment needs. Reports why the
+/// parser could not run otherwise.
+fn standard_library_is_parsed(bag: &mut DiagnosticBag) -> bool {
+    match crate::stdlib::parsed_stdlib_modules() {
+        Ok(_) => true,
+        Err(errors) => {
+            bag.extend_bag(errors);
+            false
+        }
+    }
+}
+
 /// Runs static checking on a single module with registered host modules and
 /// optional load-time `allowed_effects` enforcement (ADR 0122).
 #[allow(clippy::too_many_arguments)]
@@ -13273,6 +13291,9 @@ pub(crate) fn check_module_with_host_and_allowed_profiled(
     let total_timer = profile
         .as_ref()
         .map(|_| crate::profiler::ProfileTimer::start());
+    if !standard_library_is_parsed(bag) {
+        return TypeCheckArtifacts::default();
+    }
     let mut env = TypeEnv::new(mod_id.cloned());
     if !host_modules.is_empty() {
         let host_by_name: BTreeMap<&str, &HostModuleSpec> = host_modules
@@ -13384,6 +13405,9 @@ fn check_module_artifacts_internal_with_boundary(
     let total_timer = profile
         .as_ref()
         .map(|_| crate::profiler::ProfileTimer::start());
+    if !standard_library_is_parsed(bag) {
+        return Default::default();
+    }
     let mut env = TypeEnv::new(None);
     env.boundary = boundary.clone();
     env.resolved_class_sites = for_lowering.then(ResolvedClassSites::default);
@@ -13636,6 +13660,16 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         }
     };
 
+    if !standard_library_is_parsed(&mut bag) {
+        return ProjectCheckOutput {
+            resolution: res,
+            parsed,
+            artifacts: artifacts_map,
+            resolved_class_sites,
+            compiled_haskell,
+            bag,
+        };
+    }
     let haskell_types = Arc::new(HaskellTypes::new(&compiled_haskell));
     for mod_id in &order {
         let Some((file_label, src, module)) = parsed.get(mod_id) else {
