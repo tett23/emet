@@ -640,6 +640,19 @@ pub struct ProjectResolution {
     pub module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
     pub haskell_deps: BTreeMap<String, HaskellDepSources>,
     pub hs_std_modules: BTreeSet<String>,
+    pub(crate) roots: RootLoad,
+}
+
+/// What loading a project from a list of root files leaves behind (Emet ADR 0145).
+/// Empty when the project was loaded from its entry.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct RootLoad {
+    /// The module of each root file, by its normalized path.
+    pub(crate) ids: BTreeMap<PathBuf, ModuleId>,
+    /// The modules that parsed without errors.
+    pub(crate) asts: BTreeMap<ModuleId, Module>,
+    pub(crate) parsed_modules: usize,
+    pub(crate) parse_us: u64,
 }
 
 impl ProjectResolution {
@@ -688,6 +701,7 @@ impl Default for ProjectResolution {
             module_imports: BTreeMap::new(),
             haskell_deps: BTreeMap::new(),
             hs_std_modules: BTreeSet::new(),
+            roots: RootLoad::default(),
         }
     }
 }
@@ -746,11 +760,15 @@ pub fn resolve_project_with_provider_overlay_and_host(
         &[],
         false,
         true,
+        &[],
     )
 }
 
 /// Resolves an Emet package with full [`HostModuleSpec`] metadata, `closure_only`,
 /// and explicit control over parallel module parsing (ADR 0035, ADR 0098).
+///
+/// When `roots` is not empty, only the modules reachable from those files through
+/// `import` are loaded, and the entry is loaded only as one of them (Emet ADR 0145).
 #[must_use]
 pub(crate) fn resolve_project_with_options_and_parallel(
     start_dir: &Path,
@@ -759,6 +777,7 @@ pub(crate) fn resolve_project_with_options_and_parallel(
     host_specs: &[HostModuleSpec],
     closure_only: bool,
     parallel_parse: bool,
+    roots: &[PathBuf],
 ) -> ProjectResolution {
     let host_names: BTreeSet<String> = host_specs.iter().map(|h| h.module_name.clone()).collect();
     resolve_project_with_provider_overlay_host_and_opts(
@@ -769,9 +788,11 @@ pub(crate) fn resolve_project_with_options_and_parallel(
         host_specs,
         closure_only,
         parallel_parse,
+        roots,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_project_with_provider_overlay_host_and_opts(
     start_dir: &Path,
     overlay: &BTreeMap<PathBuf, String>,
@@ -780,6 +801,7 @@ fn resolve_project_with_provider_overlay_host_and_opts(
     host_specs: &[HostModuleSpec],
     closure_only: bool,
     parallel_parse: bool,
+    roots: &[PathBuf],
 ) -> ProjectResolution {
     let mut res = ProjectResolution::default();
 
@@ -810,6 +832,7 @@ fn resolve_project_with_provider_overlay_host_and_opts(
         host_specs,
         closure_only,
         parallel_parse,
+        roots,
     );
     loader.resolve(&mut res);
     res
@@ -858,6 +881,12 @@ struct ProjectLoader<'a> {
     module_imports: BTreeMap<ModuleId, Vec<ImportDecl>>,
     haskell_deps: BTreeMap<String, HaskellDepSources>,
     hs_std_modules: BTreeSet<String>,
+    roots: &'a [PathBuf],
+    root_load: RootLoad,
+    /// The modules whose imports are resolved.
+    resolved_modules: BTreeSet<ModuleId>,
+    /// Errors of path dependencies, reported only when a root reaches the dependency.
+    dependency_errors: BTreeMap<String, DiagnosticBag>,
 }
 
 impl<'a> ProjectLoader<'a> {
@@ -871,21 +900,28 @@ impl<'a> ProjectLoader<'a> {
         host_specs_slice: &'a [HostModuleSpec],
         closure_only: bool,
         parallel_parse: bool,
+        roots: &'a [PathBuf],
     ) -> Self {
         let mut packages = BTreeMap::new();
         let mut bag = DiagnosticBag::new();
-        let entry_file = match root_manifest.resolve_entry_file_with_provider(&root_dir, provider) {
-            Ok(p) => Some(p),
-            Err(err_bag) => {
-                bag.extend_bag(err_bag);
-                None
-            }
-        };
-        let src_dir = entry_file
+        let mut entry_file =
+            match root_manifest.resolve_entry_file_with_provider(&root_dir, provider) {
+                Ok(p) => Some(p),
+                Err(err_bag) => {
+                    bag.extend_bag(err_bag);
+                    None
+                }
+            };
+        let mut src_dir = entry_file
             .as_deref()
             .and_then(Path::parent)
             .unwrap_or(&root_dir)
             .to_path_buf();
+        // A package without an entry file can still run its tests (Emet ADR 0145).
+        if !roots.is_empty() && entry_file.as_deref().is_some_and(|p| !provider.is_file(p)) {
+            entry_file = None;
+            src_dir = provider.join(&root_dir, Path::new("src"));
+        }
 
         packages.insert(
             PackageOrigin::Current,
@@ -931,13 +967,26 @@ impl<'a> ProjectLoader<'a> {
             module_imports: BTreeMap::new(),
             haskell_deps: BTreeMap::new(),
             hs_std_modules: BTreeSet::new(),
+            roots,
+            root_load: RootLoad::default(),
+            resolved_modules: BTreeSet::new(),
+            dependency_errors: BTreeMap::new(),
         }
     }
 
     fn resolve(&mut self, out: &mut ProjectResolution) {
         self.load_path_dependencies();
-        self.discover_and_parse_packages();
-        self.resolve_all_imports();
+        if self.roots.is_empty() {
+            self.discover_and_parse_packages();
+            self.resolve_all_imports();
+        } else {
+            self.load_roots();
+            self.resolve_all_imports();
+            while self.load_haskell_callbacks() {
+                self.resolve_all_imports();
+            }
+            self.keep_reachable_dependencies();
+        }
         self.graph.check_cycles(&mut self.bag);
         out.topological_order = if self.bag.has_errors(false) {
             None
@@ -958,6 +1007,171 @@ impl<'a> ProjectLoader<'a> {
         out.module_imports = std::mem::take(&mut self.module_imports);
         out.haskell_deps = std::mem::take(&mut self.haskell_deps);
         out.hs_std_modules = std::mem::take(&mut self.hs_std_modules);
+        out.roots = std::mem::take(&mut self.root_load);
+    }
+
+    /// Loads the root files as the modules that the rest of the project knows them by.
+    fn load_roots(&mut self) {
+        let origin = PackageOrigin::Current;
+        let Some(pkg) = self.packages.get(&origin) else {
+            return;
+        };
+        let canon_root = normalize_overlay_path_with_provider(&pkg.root_dir, self.provider);
+        for root in self.roots {
+            let path = normalize_overlay_path_with_provider(root, self.provider);
+            let rel = path
+                .strip_prefix(&canon_root)
+                .unwrap_or(&path)
+                .to_path_buf();
+            let Some(id) = self.module_id_of_path(&origin, &path, &path, &rel) else {
+                continue;
+            };
+            if self
+                .root_load
+                .ids
+                .insert(path.clone(), id.clone())
+                .is_some()
+            {
+                continue;
+            }
+            let label = display_relative_path(&canon_root, &path, "");
+            let span = Span::new(label, 1, 1, ByteRange::new(0, 0));
+            let is_path_module = id.segments.first().is_some_and(|s| s == "__rel");
+            if !is_path_module
+                && let Err(ambiguous) = self.find_module_file_on_disk(&origin, &id, &span)
+            {
+                self.bag.push(*ambiguous);
+            }
+            let already_loaded = self
+                .packages
+                .get(&origin)
+                .is_some_and(|p| p.modules.contains_key(&id));
+            if !already_loaded {
+                self.load_module_file(&origin, id, &path);
+            }
+        }
+    }
+
+    /// Loads the modules that the Haskell sources of a reached dependency import from
+    /// this package. Returns whether a module was added.
+    fn load_haskell_callbacks(&mut self) -> bool {
+        let origin = PackageOrigin::Current;
+        let Some(pkg) = self.packages.get(&origin) else {
+            return false;
+        };
+        let wanted: BTreeSet<String> = self
+            .haskell_deps
+            .iter()
+            .filter(|(name, _)| self.is_dependency_reached(name))
+            .flat_map(|(_, dep)| crate::haskell_import::external_imports_of(dep))
+            .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        let src_dir = normalize_overlay_path_with_provider(&pkg.src_dir, self.provider);
+        let package_name = pkg.manifest.package.name.clone();
+        let mut candidates: Vec<(ModuleId, PathBuf)> = Vec::new();
+        let mut files = Vec::new();
+        if let Some(entry) = &pkg.entry_file {
+            candidates.push((ModuleId::root(origin.clone()), entry.clone()));
+            if src_dir != normalize_overlay_path_with_provider(&pkg.root_dir, self.provider) {
+                collect_emet_files_with_provider(&src_dir, self.provider, &mut files);
+            }
+        }
+        for file in files {
+            let path = normalize_overlay_path_with_provider(&file, self.provider);
+            if let Some(id) = self.module_id_of_path(&origin, &path, &path, &path)
+                && !candidates.iter().any(|(known, _)| *known == id)
+            {
+                candidates.push((id, path));
+            }
+        }
+        let mut added = false;
+        for (id, path) in candidates {
+            let loaded = self
+                .packages
+                .get(&origin)
+                .is_some_and(|p| p.modules.contains_key(&id));
+            let is_entry = id.segments.is_empty();
+            if !loaded
+                && crate::haskell_import::haskell_module_names(&id, is_entry, &package_name)
+                    .iter()
+                    .any(|name| wanted.contains(name))
+            {
+                self.load_module_file(&origin, id, &path);
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn is_dependency_reached(&self, name: &str) -> bool {
+        self.graph
+            .nodes
+            .iter()
+            .any(|id| matches!(&id.package, PackageOrigin::Dependency(dep) if dep == name))
+    }
+
+    /// Drops the dependencies that no root reaches, together with their errors.
+    fn keep_reachable_dependencies(&mut self) {
+        for (name, errors) in std::mem::take(&mut self.dependency_errors) {
+            if self.is_dependency_reached(&name) {
+                self.bag.extend_bag(errors);
+            }
+        }
+        let unreached: Vec<String> = self
+            .haskell_deps
+            .keys()
+            .filter(|name| !self.is_dependency_reached(name))
+            .cloned()
+            .collect();
+        for name in unreached {
+            self.haskell_deps.remove(&name);
+        }
+    }
+
+    /// The module that the file at `resolved` is in `package`: the entry, a module under
+    /// the source directory, or a module named by its path from the package root.
+    fn module_id_of_path(
+        &self,
+        package: &PackageOrigin,
+        resolved: &Path,
+        norm_resolved: &Path,
+        rel_from_root: &Path,
+    ) -> Option<ModuleId> {
+        let pkg = self.packages.get(package)?;
+        let canon_entry = pkg
+            .entry_file
+            .as_ref()
+            .map(|p| normalize_overlay_path_with_provider(p, self.provider));
+        if canon_entry.as_deref() == Some(norm_resolved) {
+            return Some(ModuleId::root(package.clone()));
+        }
+        let canon_src = normalize_overlay_path_with_provider(&pkg.src_dir, self.provider);
+        module_id_from_file(package, &canon_src, norm_resolved)
+            .or_else(|| module_id_from_file(package, &pkg.src_dir, resolved))
+            .or_else(|| {
+                let rel_display = rel_from_root
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                Some(ModuleId::new(
+                    package.clone(),
+                    vec!["__rel".to_owned(), rel_display],
+                ))
+            })
+    }
+
+    fn report_dependency_errors(&mut self, name: &str, errors: DiagnosticBag) {
+        if self.roots.is_empty() {
+            self.bag.extend_bag(errors);
+        } else {
+            self.dependency_errors
+                .entry(name.to_owned())
+                .or_default()
+                .extend_bag(errors);
+        }
     }
 
     fn load_path_dependencies(&mut self) {
@@ -988,7 +1202,7 @@ impl<'a> ProjectLoader<'a> {
                         self.haskell_deps.insert(dep_name, hs_sources);
                     }
                     Err(err_bag) => {
-                        self.bag.extend_bag(err_bag);
+                        self.report_dependency_errors(&dep_name, err_bag);
                     }
                 }
                 continue;
@@ -1001,7 +1215,7 @@ impl<'a> ProjectLoader<'a> {
             let dep_manifest = match EmetManifest::load_with_provider(&dep_dir, self.provider) {
                 Ok(m) => m,
                 Err(err_bag) => {
-                    self.bag.extend_bag(err_bag);
+                    self.report_dependency_errors(&dep_name, err_bag);
                     continue;
                 }
             };
@@ -1009,7 +1223,7 @@ impl<'a> ProjectLoader<'a> {
                 match dep_manifest.resolve_entry_file_with_provider(&dep_dir, self.provider) {
                     Ok(p) => p,
                     Err(err_bag) => {
-                        self.bag.extend_bag(err_bag);
+                        self.report_dependency_errors(&dep_name, err_bag);
                         continue;
                     }
                 };
@@ -1183,7 +1397,7 @@ impl<'a> ProjectLoader<'a> {
                 self.parallel_parse,
                 |item| {
                     let mut parse_bag = DiagnosticBag::new();
-                    let unit = parse_module_unit(
+                    let (unit, _) = parse_module_unit(
                         item.mod_id.clone(),
                         &item.rel_path,
                         &item.source,
@@ -1271,7 +1485,15 @@ impl<'a> ProjectLoader<'a> {
         };
 
         self.sources.insert(rel_path.clone(), source.clone());
-        let unit = parse_module_unit(id.clone(), &rel_path, &source, &mut self.bag);
+        let timer = (!self.roots.is_empty()).then(crate::profiler::ProfileTimer::start);
+        let (unit, clean) = parse_module_unit(id.clone(), &rel_path, &source, &mut self.bag);
+        if let Some(timer) = timer {
+            self.root_load.parsed_modules += 1;
+            self.root_load.parse_us = self.root_load.parse_us.saturating_add(timer.elapsed_us());
+            if clean && let Some(ast) = &unit.ast {
+                self.root_load.asts.insert(id.clone(), ast.clone());
+            }
+        }
         self.module_files.insert(id.clone(), rel_path);
         self.module_paths.insert(id.clone(), norm_path);
         self.module_imports.insert(id.clone(), unit.imports.clone());
@@ -1283,7 +1505,6 @@ impl<'a> ProjectLoader<'a> {
 
     fn resolve_all_imports(&mut self) {
         let mut queue: VecDeque<(PackageOrigin, ModuleId)> = VecDeque::new();
-        let mut processed: BTreeSet<ModuleId> = BTreeSet::new();
 
         for (origin, pkg) in &self.packages {
             for mod_id in pkg.modules.keys() {
@@ -1292,7 +1513,7 @@ impl<'a> ProjectLoader<'a> {
         }
 
         while let Some((origin, mod_id)) = queue.pop_front() {
-            if !processed.insert(mod_id.clone()) {
+            if !self.resolved_modules.insert(mod_id.clone()) {
                 continue;
             }
             let (imports, accesses, decl_type_refs) = self
@@ -1366,7 +1587,7 @@ impl<'a> ProjectLoader<'a> {
                         if matches!(
                             target_id.package,
                             PackageOrigin::Current | PackageOrigin::Dependency(_)
-                        ) && !processed.contains(&target_id)
+                        ) && !self.resolved_modules.contains(&target_id)
                         {
                             queue.push_back((target_id.package.clone(), target_id));
                         }
@@ -1402,7 +1623,7 @@ impl<'a> ProjectLoader<'a> {
                     if matches!(
                         target_id.package,
                         PackageOrigin::Current | PackageOrigin::Dependency(_)
-                    ) && !processed.contains(&target_id)
+                    ) && !self.resolved_modules.contains(&target_id)
                     {
                         queue.push_back((target_id.package.clone(), target_id));
                     }
@@ -1455,8 +1676,6 @@ impl<'a> ProjectLoader<'a> {
             )));
         };
         let pkg_root = pkg.root_dir.clone();
-        let pkg_src_dir = pkg.src_dir.clone();
-        let pkg_entry = pkg.entry_file.clone();
         let canon_root = normalize_overlay_path_with_provider(&pkg_root, self.provider);
 
         let caller_rel_dir = self
@@ -1506,24 +1725,14 @@ impl<'a> ProjectLoader<'a> {
         }
 
         let norm_resolved = normalize_overlay_path_with_provider(&resolved_path, self.provider);
-        let canon_entry = pkg_entry
-            .as_ref()
-            .map(|p| normalize_overlay_path_with_provider(p, self.provider));
-        let canon_src = normalize_overlay_path_with_provider(&pkg_src_dir, self.provider);
-
-        let target_id = if canon_entry.as_ref() == Some(&norm_resolved) {
-            ModuleId::root(current_pkg.clone())
-        } else if let Some(mid) = module_id_from_file(current_pkg, &canon_src, &norm_resolved) {
-            mid
-        } else if let Some(mid) = module_id_from_file(current_pkg, &pkg_src_dir, &resolved_path) {
-            mid
-        } else {
-            let rel_display = rel_from_root
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            ModuleId::new(current_pkg.clone(), vec!["__rel".to_owned(), rel_display])
+        let Some(target_id) =
+            self.module_id_of_path(current_pkg, &resolved_path, &norm_resolved, &rel_from_root)
+        else {
+            return Err(Box::new(Diagnostic::error(
+                CODE_UNRESOLVED_MODULE,
+                span.clone(),
+                format!("unknown package for relative import `{rel_str}`"),
+            )));
         };
 
         let already_loaded = self
@@ -2585,10 +2794,11 @@ fn parse_module_unit(
     file_path: &str,
     source: &str,
     bag: &mut DiagnosticBag,
-) -> ModuleUnit {
+) -> (ModuleUnit, bool) {
     let mut imports = Vec::new();
     let mut syn_bag = DiagnosticBag::new();
     let ast = parse_module_recover(file_path, source, &mut syn_bag);
+    let clean = !syn_bag.has_errors(false);
     if let Some(ref parsed_mod) = ast {
         for diag in syn_bag.resolve() {
             if diag.code().as_str() == "E01009" && diag.message().contains("import") {
@@ -2641,14 +2851,15 @@ fn parse_module_unit(
         extract_accesses_from_line(file_path, source, trimmed_start, trimmed, &mut accesses);
     }
 
-    ModuleUnit {
+    let unit = ModuleUnit {
         id,
         file_path: file_path.to_owned(),
         imports,
         decls,
         accesses,
         ast,
-    }
+    };
+    (unit, clean)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

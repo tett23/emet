@@ -344,6 +344,48 @@ pub struct FunEq {
     pub where_clauses: Vec<Spanned<Vec<Spanned<WhereItem>>>>,
 }
 
+/// The parameters a function declares `lazy` (Emet ADR 0137): parameter `i`
+/// is `lazy` when the `i`-th pattern of any equation is `lazy p`, or when
+/// `sig`, the signature of a top-level function, gives the `i`-th parameter
+/// the type `lazy T`. The result has one entry per parameter of the
+/// equations. A `where` function passes `None` for `sig`, because a `lazy T`
+/// in its signature does not defer the argument. The static cycle check and
+/// the lowering to `mCore` both use this one definition.
+#[must_use]
+pub fn declared_lazy_params<'a>(
+    eqs: impl IntoIterator<Item = &'a FunEq>,
+    sig: Option<&TypeExpr>,
+) -> Vec<bool> {
+    let from_sig = sig.map(signature_laziness).unwrap_or_default();
+    eqs.into_iter().fold(Vec::new(), |acc, eq| {
+        (0..acc.len().max(eq.params.len()))
+            .map(|i| {
+                acc.get(i).copied().unwrap_or(false)
+                    || from_sig.get(i).copied().unwrap_or(false)
+                    || eq
+                        .params
+                        .get(i)
+                        .is_some_and(|p| matches!(p.node, Pattern::Lazy(_)))
+            })
+            .collect()
+    })
+}
+
+/// Per parameter of a signature, whether its type is `lazy T`.
+fn signature_laziness(ty: &TypeExpr) -> Vec<bool> {
+    match ty {
+        TypeExpr::Constrained { ty, .. }
+        | TypeExpr::EffectAnnotated { ty, .. }
+        | TypeExpr::Forall { ty, .. } => signature_laziness(&ty.node),
+        TypeExpr::Fun { param, ret, .. } | TypeExpr::DepFun { param, ret, .. } => {
+            std::iter::once(matches!(param.node, TypeExpr::Lazy(_)))
+                .chain(signature_laziness(&ret.node))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Right-hand side of a function equation or `case` branch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EqBody {

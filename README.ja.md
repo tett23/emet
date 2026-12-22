@@ -83,7 +83,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
   Wasm のサンク強制ループ反復化、`Force(LetThunk)` 簡約、飽和 `Prelude.seq` 直接降下、ならびに `Data.Text` と `Prelude.lengthFrom` の正格反復化により、`Peg.Codegen.generateFromSource` と `Peg.Codegen.Rust.generateRustFromSource` の双方ともスタック上限を引き上げずネイティブ既定 `8 MiB` スタックおよび `wasmtime` 既定スタックで動作する（[ADR 0128](docs/adr/0128-mimoid-deep-thunk-force-stack-sync.md)）。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。
-  `lazy` のサンクは `xs = 1 : lazy xs` の尾のように置いた場所でサンクのまま保つため、生産的なストリームを書ける。正格評価は最も外側の値で止まり、`lazy xs = 1 : xs` のように束縛に付けた `lazy` は束縛だけを遅らせて値を作れないままとし、値の型を持つトップレベルの 0 引数束縛は一つの実行で一度だけ評価する CAF とする（[ADR 0134](docs/adr/0134-keep-explicit-lazy-thunks.md)）。
+  `lazy` のサンクは `xs = 1 : lazy xs` の尾のように置いた場所でサンクのまま保つため、生産的なストリームを書ける。正格評価は最も外側の値で止まり、`lazy xs = 1 : xs` のように束縛に付けた `lazy` は束縛だけを遅らせて値を作れないままとし、値の型を持つトップレベルの 0 引数束縛は一つの実行で一度だけ評価する CAF とする（[ADR 0134](docs/adr/0134-keep-explicit-lazy-thunks.md)）。`k a (lazy b)` のパターンかトップレベルの型注釈の `lazy T` で `lazy` と宣言した引数は、関数を名前で呼ぶ呼び出しでは、どのバックエンドでも呼び出しの時点で評価しない（[ADR 0137](docs/adr/0137-defer-lazy-parameters-in-mcore.md)）。
   型検査（`emet check`、`build`、`test`、LSP）は、`x = x + 1`、`xs = 1 : xs`、`a = b; b = a` のように値を作る前に必ず自分を要求する 0 引数束縛を、循環の経路と、経路が構築子のフィールドを通るときは `lazy` のヒントを添えた `E02126` として拒む。条件、関数の本体、または `lazy` を通るために検査が証明できない循環は実行時の `E04102` とし、木構造評価器ではその文面に束縛の名前を含める。ネイティブの実行ファイルと wasm32-wasip1 のコマンドは、同じ診断を束縛のファイルと位置とともに標準エラー出力に書き、終了コード `70` で終わる（[ADR 0135](docs/adr/0135-diagnose-non-productive-cycles.md)）。
   直接評価器では、未使用の局所 `where` 定義だけで定義環境が残ることを防ぐ。
   戻り値として渡した局所関数は、後の呼び出しに必要な束縛を保持する。
@@ -102,7 +102,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 - `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成、`--concurrency single-thread|multi-thread` に対応）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
 - `emet check`：`.emet` ソースまたは `emet.toml` プロジェクトが `mCore` および `mcore-ir` 降下までコンパイルできるかを、`mimoid` によるコード生成と成果物ファイルの書き出しなしで検査する（[ADR 0101](docs/adr/0101-add-check-subcommand.md)）。
-- `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する（[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
+- `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する。プロジェクトの `import` は `emet check` と同じ規則で解決する（[ADR 0145](docs/adr/0145-resolve-project-modules-in-emet-test.md)、[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
 - `emet fmt`：ソースコードを損失なく整形する（`--check` に対応）。

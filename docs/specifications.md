@@ -426,9 +426,10 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   トップレベルの 0 引数束縛のうち、型注釈があり、その型が効果行、制約、型変数、関数型を含まない値の型であるものは CAF とし、木構造評価器と組み込み mSSA VM は一つの実行で一度だけ評価してメモ化し、評価中の再要求を `E04102` とする。それ以外の 0 引数束縛は参照ごとに評価する。
   木構造評価器は、`lazy` の尾をリストのセル（`ListCellInner::Lazy`）として持ち、パターン照合で尾を要求したときに評価する。評価していない `lazy` の尾に届いた組み込み関数と演算子は、その尾を評価してからもう一度実行する。
   `mCore` への変換は、`lazy e` を値として残す `Blackhole` の `LetThunk` にし、`lazy e` を書いた関数と、参照でそれにつながる関数では、`case` の対象、`If` と `Assume` の条件、`:` 以外の基本演算の被演算子、クロージャ呼び出しの呼び出し先、およびフィールド取得の対象を `Force` で囲む。自分自身を要求する（構築子で守られた場合を含み、ラムダの本体を通る参照を除く）`where` の 0 引数束縛は、`Blackhole` の束縛を持つ `LetRec` にし、その束縛への参照をすべて `Force` で囲む。このため、`a = SCons 10 b` と `b = SCons 20 a` のような構築子の循環や `a = b + 1` と `b = a + 2` のような計算の循環は、mimoid のコンパイル時の `E09008` や循環した値ではなく、型検査の段の `E02126` になり、静的な検査が見つけない循環は実行時の `E04102` になる。組み込み mSSA VM は、`Blackhole` のサンクを引数、フィールド、要素に置いたまま保ち、尾がサンクのリストを `LazyCons` のセルで表し、そのリストを組み込み関数と基本演算に渡す前に尾を評価し、`LetRec` を実行する。
+  呼び出し先が `lazy` と宣言した引数は、`mCore` への変換で、呼び出し側が `lazy e` と書いた場合と同じ `LetThunk` にする（[ADR 0137](adr/0137-defer-lazy-parameters-in-mcore.md)）。`lazy` と宣言した引数とは、いずれかの等式でその位置のパターンが `lazy p` である引数と、トップレベルの関数の型注釈でその位置の引数型が `lazy T` である引数である。`where` の関数の型注釈の `lazy T` は引数を遅延させない。対象は、トップレベルの関数（import したモジュールの関数を含む）と `where` の関数を名前で呼び、全ての引数か一部の引数を渡す呼び出しである。部分適用を束縛した名前、値として受け取った関数、およびラムダの呼び出しでは、`mCore` を通るバックエンドは引数を呼び出しの時点で評価する。このため、`k a (lazy b) = a` に対する `y = k 5 y` は、四つのバックエンドで 5 になる。
   ネイティブと wasm（mimoid）は、`lazy` の値と `where` の循環を同じ意味で実行し、生産的でない循環を実行時に検出して止まる。`mCore` から mcore-ir への変換は、`lazy e` のサンクと循環する `where` の束縛のサンクを `CycleMode::BlackholeAt` にし、CAF にするトップレベルの 0 引数束縛を `cafs` に挙げ、それぞれの出自に木構造評価器と同じ `E04102` の診断の文面（束縛の名前、ファイル、束縛の右辺の位置、およびソースの抜粋）を入れる。出自の表と CAF の表は mcore-ir の版 2 のフラグ `0x0100`（`MCORE_BIN_FLAG_ORIGINS_V2`）と `0x0200`（`MCORE_BIN_FLAG_CAFS_V2`）で書く。0 引数束縛の外にある `lazy e` のサンクは、位置の無い文面 `error[E04102]: cyclic evaluation detected in `where` or `lazy` thunk` を出自とする。循環を検出した実行ファイルと wasm32-wasip1 のコマンドは、出自の文面を標準エラー出力に書き、終了コード `70` で終わる（mimoid root ADR 0161、0162、0168）。CAF は一つの実行で一度だけ評価するため、静的な検査が見つけないトップレベルの循環（`xs = lazy xs`、条件つきの `x = c ? 1 : x`、関数の本体を通る `x = f 1` と `f n = x + n`）も、ネイティブと wasm で `E04102` になる（[ADR 0134](adr/0134-keep-explicit-lazy-thunks.md)、[ADR 0135](adr/0135-diagnose-non-productive-cycles.md)）。emet は実行ファイルの標準エラー出力を読み直さず、実行ファイル自身が書く文面がそのまま `E04102` の診断になる。
 - **生産的でない循環の静的な検査**：型検査を行う全ての経路（`emet check`、`build`、`test`、LSP）は、モジュールごとに、トップレベルと各 `where` の 0 引数束縛（`lazy` を付けた束縛を含む）の間の循環を検査する（[ADR 0135](adr/0135-diagnose-non-productive-cycles.md)）。
-  束縛 `a` の右辺を WHNF まで評価すると必ず `b` を要求するとき、辺 `a → b` を引く。必ず要求する位置は、右辺の全体、正格な演算子（算術、比較、`++`）の被演算子、`&&` と `||` の左辺、三項演算子の条件、関数適用の関数と引数、構築子のフィールド（`:`、リストリテラル、タプル、データ構築子、レコード）、`case` と `with` の対象、ガードつきの右辺の最初のガードの条件、およびこれらの中の同じ位置である。`lazy e` の `e`、ラムダの本体、`case` の枝、二番目以降のガード、ガードの右辺、三項演算子の枝、`&&` と `||` の右辺、および呼び出した関数の本体は辺を作らない。同じモジュールの関数の `lazy` を付けた引数（パターンの `lazy` か、型注釈の `lazy` の引数型）に渡す式も辺を作らない。束縛に付けた `lazy` は辺を切らない。
+  束縛 `a` の右辺を WHNF まで評価すると必ず `b` を要求するとき、辺 `a → b` を引く。必ず要求する位置は、右辺の全体、正格な演算子（算術、比較、`++`）の被演算子、`&&` と `||` の左辺、三項演算子の条件、関数適用の関数と引数、構築子のフィールド（`:`、リストリテラル、タプル、データ構築子、レコード）、`case` と `with` の対象、ガードつきの右辺の最初のガードの条件、およびこれらの中の同じ位置である。`lazy e` の `e`、ラムダの本体、`case` の枝、二番目以降のガード、ガードの右辺、三項演算子の枝、`&&` と `||` の右辺、および呼び出した関数の本体は辺を作らない。同じモジュールの関数が `lazy` と宣言した引数に渡す式も辺を作らない。この引数は、前の項の `mCore` への変換が呼び出し側でサンクにする引数と同じ一つの関数で判定する（[ADR 0137](adr/0137-defer-lazy-parameters-in-mcore.md)）。`where` の関数の型注釈に書いた `lazy T` は実行時に引数を遅延させないため、その引数に渡す式は辺を作る。束縛に付けた `lazy` は辺を切らない。
   辺だけでできた循環は、参照されない束縛のものも含めて、強連結成分ごとに一つのエラー `E02126` とする。主な位置は成分の中でソースの最も前にある束縛の名前であり、そこから戻る最短の経路を「non-productive cycle: `a -> b -> a`」の形で示し、経路の各束縛の定義と各参照の位置を補助の位置として添える。経路が構築子のフィールドを通るときは、そのフィールドを `lazy` で包む修正の候補（`1 : lazy xs`）を help として示す。
   静的な検査が見つけない循環（条件つきの経路、関数の本体を通る経路、`lazy` を通る経路）は実行時の `E04102` とする。木構造評価器は、`where` の束縛とトップレベルの CAF の循環では、`E04102` の文面に束縛の名前を含め、単一ファイルの評価（`compile_and_eval`）では主な位置を束縛の右辺のソースの位置とする。`lazy e` のサンクの循環では今の文面を保つ。ネイティブと wasm の実行ファイルは、上に述べたとおり同じ文面を標準エラー出力に書き、終了コード `70` で終わる。
 - **直接評価器の局所 `where` フレーム**：局所関数のテンプレートと未評価のサンクのセルは、所属するフレームを参照しない。
@@ -506,7 +507,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
 | `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
-| `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08006` |
+| `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08007` |
 | `09` | 割当済み | `mcore-ir`、ターゲットと `--emit` 整合、リンカ、将来 FFI | `E09001` から `E09014` |
 | `10` から `99` | 予約（将来拡張） | 将来独立カテゴリ追加用の予約帯域 | なし |
 
@@ -516,7 +517,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | --- | --- | --- |
 | `emet build` | WebAssembly、ネイティブ実行形式、ライブラリ、または `.mcore` へビルドする | `emet.toml` 起点解決、`-o`（`-` で標準出力）、`--emit <auto\|wasm\|mcore-ir\|exe\|obj\|staticlib\|sharedlib>`、`--target`、`--concurrency <single-thread\|multi-thread>`（既定 `single-thread`）、内蔵 `mimoid` クレート、任意オーバーライド `--mimoid`（`MIMOID` 環境変数）および `--emetc` / `--emetc-mcore-ir`、`--link-mcor <PATH>`、`--no-opt`、`--dump-mcore`、`--dump-mssa`、`--stats`、`--profile`、`--profile-json`、`--format`、`OnceLock` 固定マップ共有と単一走査インプレース最適化（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0016](adr/0016-emit-binary-mcore-ir.md), [ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md), [ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md), [ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md), [ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md), [ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)） |
 | `emet check` | 成果物を出力せずにコンパイル可否を検査する | 単一 `.emet` または `emet.toml` プロジェクト（省略時 `.`）に対して型、効果、およびパターンの検査、`mCore` 降下（`--no-opt` 時は最適化省略）、および `mcore-ir` 降下までを実行し、`mimoid` コード生成とファイル出力は行わない。`--target`（既定 `wasm32-unknown-unknown`）、`--emit`（既定 `auto`）、`--stdlib`、`--no-opt`、および `--format human\|json`（既定 `human`）を受け付け、成功 `0`、コンパイルまたはターゲット不整合の診断 `1`、引数誤りまたは入力不在 `2` で終了する（[ADR 0101](adr/0101-add-check-subcommand.md)） |
-| `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | バイナリ履歴最適化、`--profile`、`--profile-json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
+| `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | `emet check` と同じ規則の `import` 解決、バイナリ履歴最適化、`--profile`、`--profile-json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0145](adr/0145-resolve-project-modules-in-emet-test.md)） |
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、`--profile`、`--profile-json`、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
 | `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--profile`、`--profile-json`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
@@ -674,6 +675,32 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - **`tasty` および `falsify` 準拠の統合型 PBT とテストツリー基盤**（[ADR 0084](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）：`SampleTree` 上の `Gen`, `Selective`, `perturb` / `bindIntegral` による内部統合縮小、任意型 `Range a`（`uniform`, `inclusive`, `withOrigin`, `skewedBy`, `towards`）、GADT 表現 `Fun a b`（`:->`）による高階関数生成、`Property` エフェクト行（`discard`, `maxRatio`, `label`, `collect`, `runDeterministic`, `ShrinkExplanation`, `--falsify-replay`）を備える。
   さらに、LIA 精製型からの静的境界抽出と非線形述語への `Discard` フィルタ合成、GADT 到達可能コンストラクタ単一化による生成器および `Exhaustive` の `Tiers` 導出を行う。
   テストツリー層には `IsTest`, `Ingredient`（`TestReporter` / `TestManager`）, `OptionSet`（`localOption`, `adjustOption`, `askOption`, `EMET_TEST_*`, `--timeout`）, フィルタ後遅延確保 `WithResource`（`NotCreated -> BeingCreated -> Created` と全 `Finalizer` 待機）, `Row` 多相テスト, AWK/ERE `After` と複数 `-p` の `And` 結合, `Golden --accept` / `--no-create`, および `.emet` ブリッジからの `StateMachine` 並列線形化検査統合を備える。
+
+### テストのファイルの `import`
+
+`emet test` は、親のディレクトリに `emet.toml` があるファイルを、最も近い `emet.toml` のプロジェクトのモジュールとして読み、`import` を `emet check` と同じ規則で解決する（[ADR 0145](adr/0145-resolve-project-modules-in-emet-test.md)）。
+ソースのディレクトリの外のファイル（`tests/Foo.emet` など）も、`import package::util::{inc}` と相対パスの `import` を使える。
+`emet.toml` が見つからないファイルと、`doctestFile` が読む仮想のファイルは、標準ライブラリだけを `import` できる。
+
+プロジェクトごとに一度だけ、テストのファイルから `import` でたどれるモジュールを読み、検査する。
+たどれないモジュールの誤りは報告しない。
+たどれるモジュールか `emet.toml` に誤りがあれば、`emet check` と同じコードの診断を全てのプロジェクトについて報告し、テストを一つも動かさずに終了コード `1` で終わる。
+入口のファイルが無いプロジェクトでは、`src/` をソースのディレクトリとする。
+
+テストとして動かすのは、指定したファイルの `TestTree` とドキュメントテストだけである。
+同じファイルを二度指定しても、一度だけ動かす。
+ドキュメントテストの式では、そのファイルのトップレベルの式と同じ名前を使える。
+取り込んだモジュールの非公開の名前を使うテストは、`E02102` で失敗する。
+
+診断のパスは、指定したファイルでは指定したとおりに、取り込んだモジュールでは `emet check` と同じ形で示す。
+一度の実行が二つ以上のプロジェクトを含むときは、取り込んだモジュールのパスの前に、作業ディレクトリから見たプロジェクトのルートを付ける。
+
+`emet test` の評価器は、Haskell のコードを動かせない。
+Haskell から取り込んだ関数か構築子を評価したテストは `E08007` で失敗し、同じファイルのほかのテストは動く。
+標準ライブラリと同じ名前の関数を Haskell から取り込んだときも、標準ライブラリの関数を代わりに動かさず、`E08007` で失敗する。
+`TestTree` を作るために Haskell の名前を評価すると、`TestTree` の束縛の位置に `E08007` を報告し、テストを動かさずに終了コード `1` で終わる。
+
+`--profile-json` の `parsed_modules` は、構文解析したモジュールの数である。
 
 ## 組み込みライブラリ API と C ABI
 

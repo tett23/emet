@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::compiler::mcore_ir::FrontendCoreModule;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::module::ModuleId;
+use crate::eval::HaskellName;
+use crate::module::{ImportItems, ModuleId};
 #[cfg(feature = "haskell-import")]
 use crate::syntax::Multiplicity;
 use crate::syntax::{Decl, Module, TypeExpr, VisibilitySpec};
@@ -150,6 +151,20 @@ fn extract_hs_module_name(source: &str, fallback_path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("Main")
         .to_owned()
+}
+
+/// The modules that the sources of `dep` import and do not define themselves.
+pub(crate) fn external_imports_of(dep: &HaskellDepSources) -> BTreeSet<String> {
+    let own: BTreeSet<String> = dep
+        .files
+        .iter()
+        .map(|file| extract_hs_module_name(&file.source, &file.path))
+        .collect();
+    dep.files
+        .iter()
+        .flat_map(|file| extract_hs_imports(&file.source))
+        .filter(|name| !own.contains(name))
+        .collect()
 }
 
 fn extract_hs_imports(source: &str) -> Vec<String> {
@@ -778,6 +793,49 @@ impl CompiledHaskellDep {
             aliases.push(format!("{}{}", first.to_ascii_uppercase(), rest.as_str()));
         }
         (aliases, opt_last)
+    }
+
+    /// The names that an import with `items` brings into scope, qualified ones included when
+    /// `is_qualified`, as the type checker selects them.
+    pub(crate) fn imported_names(
+        &self,
+        items: &ImportItems,
+        is_qualified: bool,
+    ) -> BTreeMap<String, HaskellName> {
+        let mut names = BTreeMap::new();
+        if matches!(items, ImportItems::Empty) {
+            return names;
+        }
+        let is_selected = |name: &str| match items {
+            ImportItems::All => true,
+            ImportItems::Named(list) => list.iter().any(|(item, _)| item == name),
+            ImportItems::Module | ImportItems::Empty => false,
+        };
+        let haskell_name = |name: &str, is_constructor| HaskellName {
+            qualified: format!("{}::{name}", self.dep_name),
+            is_constructor,
+        };
+        for data in &self.data_types {
+            for ctor in &data.constructors {
+                if is_selected(&data.name) || is_selected(&ctor.name) {
+                    names.insert(ctor.name.clone(), haskell_name(&ctor.name, true));
+                }
+            }
+        }
+        let (mut aliases, last_segment) = self.qualified_aliases_for();
+        aliases.extend(last_segment);
+        for export in &self.exports {
+            if is_selected(&export.name) {
+                names.insert(export.name.clone(), haskell_name(&export.name, false));
+            }
+            if is_qualified {
+                for alias in &aliases {
+                    let name = format!("{alias}::{}", export.name);
+                    names.insert(name, haskell_name(&export.name, false));
+                }
+            }
+        }
+        names
     }
 }
 
@@ -1437,6 +1495,31 @@ fn collect_hs_files_recursive(dir: &Path, provider: &dyn SourceProvider, out: &m
     }
 }
 
+/// The names under which Haskell sources can import the Emet module `mod_id`.
+pub(crate) fn haskell_module_names(
+    mod_id: &ModuleId,
+    is_entry: bool,
+    package_name: &str,
+) -> Vec<String> {
+    let mut names = vec!["EmetHost".to_owned()];
+    if is_entry {
+        names.push("Main".to_owned());
+    }
+    if !package_name.is_empty() {
+        names.push(to_pascal_case(package_name));
+    }
+    if !mod_id.segments.is_empty() {
+        let seg_pascal: Vec<String> = mod_id.segments.iter().map(|s| to_pascal_case(s)).collect();
+        names.push(seg_pascal.join("."));
+        if let Some(last) = seg_pascal.last() {
+            names.push(last.clone());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Extracts exportable Emet function signatures for pass-1 Haskell external symbol injection.
 #[must_use]
 pub fn extract_emet_external_symbols(
@@ -1448,23 +1531,7 @@ pub fn extract_emet_external_symbols(
     for (mod_id, (_, _, module)) in parsed_modules {
         let is_entry = mod_id == entry_id;
         let mod_id_str = mod_id.to_string();
-        let mut hs_module_names = vec!["EmetHost".to_owned()];
-        if is_entry {
-            hs_module_names.push("Main".to_owned());
-        }
-        if !package_name.is_empty() {
-            hs_module_names.push(to_pascal_case(package_name));
-        }
-        if !mod_id.segments.is_empty() {
-            let seg_pascal: Vec<String> =
-                mod_id.segments.iter().map(|s| to_pascal_case(s)).collect();
-            hs_module_names.push(seg_pascal.join("."));
-            if let Some(last) = seg_pascal.last() {
-                hs_module_names.push(last.clone());
-            }
-        }
-        hs_module_names.sort();
-        hs_module_names.dedup();
+        let hs_module_names = haskell_module_names(mod_id, is_entry, package_name);
 
         let mut fun_names = BTreeSet::new();
         for decl in &module.decls {
