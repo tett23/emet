@@ -1,6 +1,6 @@
 # ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する
 
-Status: superseded-pending {"changes":[{"part":"比較の意味、演算子とメソッド、型ごとの比較関数、実装しないこと、不変条件の表","by":["docs/adr/0152-use-instances-in-comparison-operators.md"],"kind":"replace","note":"演算子と要素の比較に Eq と Ord のインスタンスを使い、関数の比較を検査で拒む"},{"part":"比べられない型","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"一つの比較から 256 種類を超える型の関数が要る型も、E09008 にせずに動かす"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"]}
+Status: superseded-pending {"changes":[{"part":"比較の意味、演算子とメソッド、型ごとの比較関数、実装しないこと、不変条件の表","by":["docs/adr/0152-use-instances-in-comparison-operators.md"],"kind":"replace","note":"演算子と要素の比較に Eq と Ord のインスタンスを使い、関数の比較を検査で拒む"},{"part":"比べられない型","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"一つの比較から 256 種類を超える型の関数が要る型も、E09008 にせずに動かす"},{"part":"比べられない型、実装しないこと","by":["docs/adr/0157-run-standard-functions-on-every-backend.md"],"kind":"replace","note":"`Map`、`Set`、`IntMap`、`IntSet`、`Seq` を比べられる型にする。`Array` は変えない"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"]}
 
 ## 文脈
 

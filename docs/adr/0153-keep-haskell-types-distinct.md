@@ -10,7 +10,7 @@ Haskell の `[Int] -> Int` は、Emet では `List Int -> Int` に見える。
 
 しかし、暗黙の変換は、値の形が違う組み合わせのそれぞれに規則を必要とする。
 `tett23/emet` の PR 203 が実装した [ADR 0141](0141-convert-or-reject-haskell-boundary-types.md) は、型引数を入れた変換、再帰する型の変換、型変数に入る型の検査を定める。
-[ADR 0142](0142-follow-haskell-evaluation-at-the-boundary.md) は変換を遅らせる規則を足し、提案中の [ADR 0144](0144-lower-int-and-nat-to-exact-integers.md) と ADR 0151（提案中）は、整数と一部公開の型の規則を足す。
+[ADR 0142](0142-follow-haskell-evaluation-at-the-boundary.md) は変換を遅らせる規則を足し、提案中の [ADR 0144](0144-lower-int-and-nat-to-exact-integers.md) と [ADR 0151](0151-check-unexported-haskell-constructors.md)（提案中）は、整数と一部公開の型の規則を足す。
 
 そこで、指示者は 2026-12-22 に、次の方針を決めた。
 
@@ -558,7 +558,7 @@ ADR 0143 は、指示者が取り下げたので、コミットしない。
 | [ADR 0144](0144-lower-int-and-nat-to-exact-integers.md) | 「Haskell との境界」。変換の表は `fromInt` と `toInt` の中身になる。型変数に入る `Int` の変換と、固定幅の型だけを拒む規則は要らない。I4 から I6 は変換の関数の性質として書き直し、I15 は消す |
 | [ADR 0147](0147-compare-structured-values-natively.md) | 「遅延した値と Haskell の値」の、変換の後の形で比べる点。Haskell の型の値は `==` で比べられない |
 | [ADR 0148](0148-lower-bool-patterns-to-conditions.md) | Haskell の `Bool` を受け渡す例。`toBool` と `fromBool` を使う形にする |
-| ADR 0151（提案中） | 値を包む残りのコンストラクタと、型変数の検査は要らない。公開していないコンストラクタを網羅性の検査で知らせる部分だけが残る |
+| [ADR 0151](0151-check-unexported-haskell-constructors.md)（提案中） | 値を包む残りのコンストラクタと、型変数の検査は要らない。公開していないコンストラクタを網羅性の検査で知らせる部分だけが残る |
 
 ほかの Haskell の import の ADR（[ADR 0108](0108-sync-mimoid-and-peg-hs-head.md)、[ADR 0109](0109-mcore-ir-mimoid-v2-primops-and-flags.md)、[ADR 0111](0111-haskell-import-safe-sugar-and-cabal-config.md)、[ADR 0113](0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)、[ADR 0114](0114-native-lowering-for-bytestring-and-text.md)、[ADR 0116](0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)、[ADR 0117](0117-mimoid-system-directory-io-error-for-peg-grammar.md)、[ADR 0119](0119-mimoid-peg-hs-stdlib-symbols-sync.md)、[ADR 0121](0121-mimoid-scanl-overloaded-strings-patterns-and-hs-diag.md) から [ADR 0133](0133-mimoid-thunk-yield-strictlen-sync.md)）は変えない。
 構文の許可、標準ライブラリの追加、mimoid の更新を決めるもので、型の対応を決めていない。

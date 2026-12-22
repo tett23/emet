@@ -1,6 +1,6 @@
 # ADR 0156: 標準のクラスのインスタンスを、全ての経路で型から選ぶ
 
-Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0155-select-class-instances-by-type.md"]}
+Status: superseded-pending {"changes":[{"part":"組み込みのインスタンスの本体、不変条件の表","by":["docs/adr/0157-run-standard-functions-on-every-backend.md"],"kind":"replace","note":"`Map`、`Set`、`Seq` のインスタンスの本体を、E09008 にせずに四つの経路で動かす"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0155-select-class-instances-by-type.md"]}
 
 ## 文脈
 
