@@ -1,6 +1,6 @@
 # ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する
 
-Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"]}
+Status: superseded-pending {"changes":[{"part":"比較の意味、演算子とメソッド、型ごとの比較関数、実装しないこと、不変条件の表","by":["docs/adr/0152-use-instances-in-comparison-operators.md"],"kind":"replace","note":"演算子と要素の比較に Eq と Ord のインスタンスを使い、関数の比較を検査で拒む"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"]}
 
 ## 文脈
 

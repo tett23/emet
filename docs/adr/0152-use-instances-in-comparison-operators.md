@@ -1,6 +1,6 @@
 # ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md"]}
 
 ## 文脈
 
