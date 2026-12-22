@@ -41,14 +41,139 @@
 - **安全な構文糖衣付き Haskell モジュールの直接 `import`（`lang = "haskell"`）**：`emet.toml` の `[dependencies]` で `lang = "haskell"` を指定したパス依存は、`default-features = false` の `mimoid-hs`（既定有効 feature `haskell-import`）と Emet 自身の CBOR CST パーサー（`peg_json::parse_grammar_cbor_bytes`）によって `StrictHaskell2010SafeSugar` 検証付きでコンパイルし、許可リスト外の GHC 言語拡張と外部 C FFI（`foreign import` および `foreign export`）および `hs_init`（GHC RTS）の混入を診断コード `E03006` で拒否しつつ取り込む（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0111](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)、[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)、[ADR 0116](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)）。
   許可リストに含める構文糖衣は `OverloadedStrings`、`LambdaCase`、`BangPatterns`、`ScopedTypeVariables`、`MultiWayIf`、`TupleSections`、`PatternSynonyms`、`ViewPatterns`、`MagicHash`、`UnboxedTuples`、`UnboxedSums`、`RankNTypes`、ならびに `NoImplicitPrelude` 等の無害な否定プラグマおよび `Haskell2010` とする。
   依存パスは空文字列、バックスラッシュ、`NUL` 文字、および絶対パスを拒否したうえで `..` を含む `/` 区切りの相対パスをプロジェクトルート基準で解決し（不正な `path` 値に対して `must specify path` の重複エラーを出さない）、依存パスがディレクトリならその直下と 1 階層上、単一の `.hs` ファイルならその親ディレクトリとさらに 1 階層上にある単一の `.cabal` ファイルから `default-extensions` と `default-language: GHC2021`（許可リストに含まれる `BangPatterns` と `TupleSections` のみ有効化）を読み取って検証と伝播を行う。
-  1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を Emet の型環境へ自動変換登録する。
-  コード降下では Haskell 側コンストラクタ（`__HsNil` と `__HsCons` 等）と Emet 側表現のあいだに透過的 thunk 境界ラッパーを生成し、Emet 側での消費地点のみで force しつつ Haskell 呼び出し連鎖ではサンクのまま受け渡し、Emet と Haskell の相互再帰を含めて単一の `CoreProgram` へ統合する。
-  正格 `ByteString`（`ByteString`、`Data.ByteString.ByteString`、および `Data.ByteString.Internal.ByteString`）と正格 `Text`（`Text`、`Data.Text.Text`、および `Data.Text.Internal.Text`）は `HsBoundaryTy::ByteString` および `HsBoundaryTy::Text` へ写し、`ByteString` は `ByteString.toBytes` と `ByteString.fromBytes` による `Bytes` 相互変換を、`Text` は `Text.Encoding.encodeUtf8` と `ByteString.toBytes` による `Data.Text.Internal.Text` 構築およびサンク強制後の `ByteString.fromBytes` と `ByteString.slice`（開始オフセットと終端オフセット）と `Text.Encoding.decodeUtf8Lenient` による復号を境界ラッパーに生成し、`List`、`Maybe`、`Either`、タプル、および代数的データ型フィールドにも再帰適用する（[ADR 0110](adr/0110-haskell-import-bytestring-text-boundary.md)）。
-  なお、`Data.ByteString.Lazy.ByteString` と `Data.Text.Lazy.Text` は対象外とする。
-  非ボックス化型およびアンリフテッド型（`Int#`、`State#`、`_UTuple*`、`_USum*` 等）、ランク 2 多相消去型 `GHC.Exts.Any`、エフェクトモナドおよび低レベル I/O 抽象型（`IO`、`ST`、`Handle`、`IORef`、`STRef`、`MutableArray`、`SmallMutableArray`、`Ptr`、`ForeignPtr`）、ならびに低レベル不透明型（`Data.Array.Byte.ByteArray` 等）を含む関数とデータ型は Emet 境界のラッパー生成と公開対象から除外し、同一バンドル内の Haskell モジュール間での参照を許容しつつ、Emet 側からの名前指定 `import` または修飾参照時のみ診断コード `E03006` で拒否する（[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)）。
+  1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を、Haskell の型のまま Emet の型環境へ登録する。型の扱いと評価は「Haskell の型と値」の節で定める。
+  非ボックス化型およびアンリフテッド型（`Int#`、`State#`、`_UTuple*`、`_USum*` 等）、ランク 2 多相消去型 `GHC.Exts.Any`、エフェクトモナドおよび低レベル I/O 抽象型（`IO`、`ST`、`Handle`、`IORef`、`STRef`、`MutableArray`、`SmallMutableArray`、`Ptr`、`ForeignPtr`）、ならびに低レベル不透明型（`Data.Array.Byte.ByteArray` 等）を含む関数とデータ型と、型クラスの制約を持つ関数は、Emet 境界のラッパー生成と公開対象から除外し、同一バンドル内の Haskell モジュール間での参照を許容しつつ、Emet 側からの名前指定 `import` または修飾参照時のみ診断コード `E03006` で拒否する（[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)）。
 - **Haskell 標準ライブラリ名前空間 `hs::`**：`PackageOrigin::HsStd` により先頭セグメント `hs` を `mimoid_hs::program::BASE_LIBRARY` に対する最長一致で解決し、`emet.toml` への依存宣言なしに `hs::Data::List` や `hs::Data::Map::Strict` 等を取り込める（[ADR 0112](adr/0112-haskell-stdlib-namespace.md)）。
   `RESERVED_PACKAGE_NAMES` に `"hs"` を追加して `[package].name` および `[dependencies]` での `"hs"` 指定を拒否し、`BASE_LIBRARY` 由来モジュールには `__hs_std__<sanitized_module>__` プレフィックスを付与して `std::...` および外部依存と分離する。
-  Haskell 側の型は正規 `qualified_name` へ写像し、`std::...` 等の Emet 型と型注釈上で区別しつつ `lang = "haskell"` 依存との間で同じ境界型として相互に受け渡す。
+  Haskell 側の型は正規 `qualified_name` へ写像し、`lang = "haskell"` 依存と同じ型として扱う。`std::...` 等の Emet の型とは別の型である。
+
+### Haskell の型と値
+
+この節は [ADR 0142](adr/0142-follow-haskell-evaluation-at-the-boundary.md) と [ADR 0153](adr/0153-keep-haskell-types-distinct.md) による。
+Haskell のモジュールか Haskell の標準ライブラリが定義する型と、それを Haskell の型に適用した型を、Haskell の型と呼ぶ。
+Haskell の型は Emet の型と別の型であり、値は暗黙に変換されない。
+
+**型の名前**：Haskell の型は、その型を公開するモジュールの名前で修飾して書く。
+
+| Haskell の型 | Emet での名前 |
+| --- | --- |
+| `Int`、`Integer`、`Double`、`Float`、`Char`、`Bool`、`Ordering` | `hs::Prelude::Int` など |
+| `String`、`Maybe a`、`Either a b` | `hs::Prelude::String`、`hs::Prelude::Maybe a`、`hs::Prelude::Either a b` |
+| `[a]` | `hs::Prelude::List a` |
+| `()` | `hs::Prelude::Unit` |
+| `(a, b)`、`(a, b, c)`、… | `hs::Prelude::Tuple2 a b`、`hs::Prelude::Tuple3 a b c`、… |
+| `a -> b` | `hs::Prelude::Fn a b` |
+| `Text`、`ByteString`、`Map k v` | `hs::Data::Text::Text`、`hs::Data::ByteString::ByteString`、`hs::Data::Map::Map k v` |
+| 依存 `h` のモジュール `M` の型 `T` | `h::M::T` |
+
+`hs::` の型の名前は、モジュールを import しなくても書ける。
+無い名前は `E02102` で拒む。
+Haskell の標準ライブラリの型の別名は展開し、再公開された型はどのモジュールの名前で書いても同じ型である。
+依存 `h` のモジュールが宣言した型の別名は、mimoid が公開しないので `E02102` になる。元の型の名前を書く。
+import した関数の一番外側の `->` だけは Emet の関数の矢印になり、引数やフィールドの中の関数の型は `Fn` になる。
+診断と、言語サーバーが示す型も、この名前で書く。
+
+**変換の関数**：標準ライブラリの `std::Haskell` が、Emet の型と Haskell の型を変換する。
+
+| 関数 | 変換する型 |
+| --- | --- |
+| `fromInt`、`toInt` | `Int` と `hs::Prelude::Int` |
+| `fromChar`、`toChar` | `Char` と `hs::Prelude::Char` |
+| `fromBool`、`toBool` | `Bool` と `hs::Prelude::Bool` |
+| `fromOrdering`、`toOrdering` | `Int` と `hs::Prelude::Ordering`。`LT`、`EQ`、`GT` が `-1`、`0`、`1` になり、負の数、`0`、正の数が `LT`、`EQ`、`GT` になる |
+| `fromUnit`、`toUnit` | `()` と `hs::Prelude::Unit` |
+| `fromString`、`toString` | `String` と `hs::Prelude::String` |
+| `fromText`、`toText` | `Text` と `hs::Data::Text::Text` |
+| `fromByteString`、`toByteString` | `ByteString` と `hs::Data::ByteString::ByteString` |
+| `fromList`、`toList` | `List a` と `hs::Prelude::List a` |
+| `uncons` | `hs::Prelude::List a` から `Maybe (a, hs::Prelude::List a)` |
+| `fromMaybe`、`toMaybe` | `Maybe a` と `hs::Prelude::Maybe a` |
+| `fromEither`、`toEither` | `Either a b` と `hs::Prelude::Either a b` |
+| `fromPair`、`toPair` | `(a, b)` と `hs::Prelude::Tuple2 a b` |
+| `fromTriple`、`toTriple` | `(a, b, c)` と `hs::Prelude::Tuple3 a b c` |
+| `fromFun`、`toFun` | `a -> b` と `hs::Prelude::Fn a b` |
+| `fromFun2`、`toFun2` | `a -> b -> c` と `hs::Prelude::Fn a (hs::Prelude::Fn b c)` |
+
+型変数を持つ関数は外側の形だけを変え、要素の型は変えない。
+`to…` は引数を最も外側まで評価し、`toMaybe`、`toEither`、`toPair`、`toTriple`、`uncons` は中の値を評価しない。
+`toList` はリストの終わりまでたどり、要素は評価しない。`toString`、`toText`、`toByteString` は全体を評価する。
+`toChar` と `toString` は、Unicode のスカラー値でない数（負の数、`0x10FFFF` より大きい数、サロゲート）を評価すると、`mimoid: runtime error 13: character is not a Unicode scalar value` を標準エラー出力に書き、終了コード `70` で止まる。
+`Double` と `Float` の変換は [ADR 0146](adr/0146-add-float-and-double-types.md) の実装で足す。
+
+次は、Emet の型だけの関数にするラッパーの例である。
+
+```haskell
+module Area (area) where
+area :: Int -> Int -> Int
+area w h = w * h
+```
+
+```emet
+import std::Haskell
+import h::{area}
+
+pub rectArea :: Int -> Int -> Int
+rectArea w h = Haskell.toInt (area (Haskell.fromInt w) (Haskell.fromInt h))
+```
+
+リストでは、要素と外側を別に変換する。
+
+```haskell
+module SortInts (sortInts) where
+import Data.List (sort)
+sortInts :: [Int] -> [Int]
+sortInts = sort
+```
+
+```emet
+import std::Haskell
+import std::List
+import h::{sortInts}
+
+pub sorted :: List Int -> List Int
+sorted xs =
+  List.map Haskell.toInt (Haskell.toList (sortInts (Haskell.fromList (List.map Haskell.fromInt xs))))
+```
+
+文字列は `fromString` と `toString` で変換する。
+
+```haskell
+module Shout (shout) where
+import Data.Char (toUpper)
+shout :: String -> String
+shout s = map toUpper s ++ "!"
+```
+
+```emet
+import std::Haskell
+import h::{shout}
+
+pub shoutText :: String -> String
+shoutText s = Haskell.toString (shout (Haskell.fromString s))
+```
+
+**データ型**：コンストラクタを公開した Haskell のデータ型は、Emet がそのまま作り、照合できる。
+両側で変換せずに使う型は、Haskell のモジュールにこの形で書く。
+コンストラクタを公開しない型は、受け取り、保存し、Haskell の関数に渡すことだけができる。
+`Bool` のコンストラクタは見せない。
+リテラルとパターンのリテラルは Emet の型の値であり、Haskell の型は Emet の型クラスのインスタンスを持たない。
+
+**型変数**：Haskell の関数とコンストラクタの型変数には、Haskell の型だけが入る。
+Emet の関数の型変数のうち Haskell の型構築子の引数に現れるものと、Emet のデータ型の引数のうちフィールドの型でその位置に現れるものも、Haskell の型を表す。
+型クラスのメソッドの型変数は、クラスの宣言の型で判定する。
+この位置に Emet の型か、Emet の型でありうる型変数が入ると `E03006` で拒む。
+
+**Haskell から使う Emet の関数**：Haskell のモジュールが import する Emet の関数の型には、Haskell の型か型変数だけを書ける。ほかの型があれば、import の位置で `E03006` を出す。
+
+**評価**：
+
+- Haskell の関数の呼び出しを評価すると、結果を最も外側のコンストラクタまで評価し、フィールドは評価しない。
+- 名前で呼び出す Haskell の関数の引数は、Haskell が使うときに評価する。エフェクトを起こしうる式は、呼び出しの前に評価する。
+- Emet が Haskell のコンストラクタで作る値のフィールドも同じに扱い、正格と宣言されたフィールドだけを、値を作るときに評価する。
+- Haskell から来た値を Emet の関数の引数か Emet のコンストラクタのフィールドに置くと、最も外側まで評価する。`lazy e` と直接書いた式は評価しない。
+- Haskell が Emet の関数を呼ぶと、`lazy` と宣言していない引数を、本体の前に最も外側まで評価する。
+
+**診断**：型を取り違えた `E02101` と、被演算子に Haskell の型がある算術の `E02101` と `E02114` は、使う変換の関数を help に示す。表に無い組では、Haskell の側にラッパーを書くことを示す。
 
 ## 字句、レイアウト、および構文規則
 
@@ -418,6 +543,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   ガードが全て外れた等式は次の等式を、ガードが全て外れた `case` の枝は次の枝を試し、最後の等式か枝なら照合の失敗になる。`otherwise` のガードは外れない。
   リストに対する `Foldable` のメソッドは、mCore への変換で `List` の定義を呼ぶ。`foldr` は `List.foldr` を、`foldl'` は `List.foldl'` を、`foldMap` は `List.foldMap` を呼び、モノイドもリストのときの `foldMap` は `List.concatMap` を呼ぶ。
   ネイティブと wasm のビルドは、コード生成が実装しない組み込みの呼び出しを、組み込みの名前を含む `E09008` で拒む。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
+  計算の結果の絶対値が `2^4096` 以上になったときは、`mimoid: runtime error 6: numeric overflow` を標準エラー出力に書き、同じ終了コードで終わる（[`tett23/mimoid` ADR 0170](https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md)）。
 - **明示した `lazy` のサンクとトップレベルの CAF**：`lazy e` の値は call-by-need のサンクであり、置いた場所でサンクのまま保つ（[ADR 0134](adr/0134-keep-explicit-lazy-thunks.md)）。
   置く場所は、構築子のフィールド（`1 : lazy xs` の頭と尾、データ構築子、タプル、レコード、リストリテラルの要素）、関数引数、および名前への束縛である。
   サンクは値が要求されたとき、すなわちパターン照合、演算子の被演算子、`case` の対象、出力、ホストへの返却、および等値の比較で一度だけ評価してメモ化し、評価中の再要求は `E04102` とする。
