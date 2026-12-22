@@ -572,7 +572,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   mCore への変換も、入口のモジュール、入口でないモジュール、および到達する関数を集めるときに変換する標準ライブラリのモジュールの全てで、この規則に従う。修飾した参照（`List.foldr`、`Foldable.foldr` など）の解決は、この規則の影響を受けない。
   ガードが全て外れた等式は次の等式を、ガードが全て外れた `case` の枝は次の枝を試し、最後の等式か枝なら照合の失敗になる。`otherwise` のガードは外れない。
   リストに対する `Foldable` のメソッドは、mCore への変換で `List` の定義を呼ぶ。`foldr` は `List.foldr` を、`foldl'` は `List.foldl'` を、`foldMap` は `List.foldMap` を呼び、モノイドもリストのときの `foldMap` は `List.concatMap` を呼ぶ。
-  ネイティブと wasm のビルドは、コード生成が実装しない組み込みの呼び出しを、組み込みの名前を含む `E09008` で拒む。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
+  ネイティブと wasm のビルドは、コード生成が実装しない組み込みを、入口から届く参照の位置で拒む（「標準ライブラリと独立ランタイム基盤」の「経路ごとに使えない関数」）。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
   計算の結果の絶対値が `2^4096` 以上になったときは、`mimoid: runtime error 6: numeric overflow` を標準エラー出力に書き、同じ終了コードで終わる（[`tett23/mimoid` ADR 0170](https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md)）。
 - **`Bool` のパターン**：実行のときの `Bool` は、構築子の値ではなく、生の `0`（`False`）か `1`（`True`）である。
   `True` と `False` のパターンは、照合する値を条件とする条件分岐に変換する。
@@ -781,6 +781,27 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   公開 Rust API では `Value::ByteString` と `Value::Text` を使い、C ABI では `$bytestring` と `$text` を使う。
   `$bytestring` は小文字16進数で符号化する。
   `Bytes` は従来どおり公開 Rust API の `Value::Data` と C ABI の `$data` に範囲内のバイトを `List Nat` フィールドとして渡す。
+- **経路ごとに使えない関数**（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）：評価器は、`std::Haskell` のほかの、標準ライブラリの全ての関数を動かす。ネイティブと wasm のビルドは、次の関数を拒む。
+
+  | モジュール | 関数 |
+  | --- | --- |
+  | `List` | `elem` `notElem` `lookup` `minimum` `maximum` `sort` `sortOn` `nub` `group` `isPrefixOf` `isSuffixOf` `isInfixOf` `stripPrefix` `delete` `union` `intersect` `insert` `elemIndex` `elemIndices` |
+  | `NonEmpty` | `minimum` `maximum` `sort1` `group1` |
+  | `String` | `toUpper` `toLower` `fromInt` `fromNat` `fromRat` `toNat` |
+  | `Char` | `isAlpha` `isAlphaNum` `isSpace` `isUpper` `isLower` `isControl` `isPrint` `toUpper` `toLower` |
+  | `Text`、`Bytes` | `toUpper` `toLower` `toCaseFold`、`sha256` |
+  | `Map`、`Set`、`IntMap`、`IntSet`、`Graph`、`Array`、`Bits`、`ByteString.Char8` | 全て |
+  | `Int`、`Word` | 固定幅の定数、変換、計算と `Int.toRat` |
+  | `Integral` | `even` `odd` |
+  | `Ratio` | `add` `sub` `mul` `div` のほかの全て |
+  | `Function` | `bracket` `bracketEither` `bracketExcept` |
+
+  クラスのメソッドと、入出力や効果の関数は、この表に含めない。
+  mSSA VM は、`String.fromInt` などの同じ関数の多くと `List.range` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8` の関数は、mSSA VM では全て動く。
+  拒む診断は ``error[E09008]: `Ratio.floor` is not supported on this target`` の形で、利用者のソースコードの中の参照を指す。標準ライブラリの本体を通して届くときは、利用者が書いた最初の関数の参照を指す。
+  一度のビルドは、入口から届く参照のうち拒むものを、位置の順に全て報告する。入口から届かない関数の中の参照は拒まない。`emet check` と `--emit mcore-ir` は、対象を決めないので拒まない。
+- **文字列の長さと連結**（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）：`String.length`、`String.take`、`String.drop` は、どの経路でも Unicode のスカラー値を数える。
+  ネイティブと wasm の `++` は、型検査器が決めた型で連結を選ぶ。リストは `List.append` を呼び、文字列は文字列の連結になる。署名の無い `where` の関数で型変数のまま残る `++` は、呼び出しの型ごとに関数を複製して選ぶ。
 - **平衡木コンテナ、配列、エフェクトベース可変配列、および依存型コレクション**（[ADR 0085](adr/0085-containers-arrays-and-effectful-mutable-collections.md)）：`Map` と `Set` の内部表現を永続平衡木（AVL 木）へ置換して `unionWith`, `intersection`, `difference`, `filter`, `adjust`, `alter`, `findWithDefault`, `lookupMin`, `lookupMax`, `mapMaybe`, `disjoint`, `isProperSubsetOf`, `unions` 等を備え、さらに `IntMap`, `IntSet`, `Sequence`, `Tree`, および `Graph` を提供する。
   添字付き不変配列 `Array i e`（`Ix` 型クラスおよび 0 始まり `DenseArray a` を含む）は範囲外アクセスで例外を起こさず `Maybe` を返す全域操作を提供する。
   `IO` モナドを持たない Emet の可変配列として、ランク N 型と `Row` 多相による局所状態エフェクト `ST s`（`STRef s a`, `STArray s i e`, およびスコーレム `s` 脱出を静的に拒否する `runST`）と開いた可変領域エフェクト `Mut`（`MutRef a`, `MutArray i e`, `runMut`）を備え、`mcore-ir` の可変プリミティブへ降下接続する。
@@ -919,7 +940,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   第 2 引数に `syntax-error` を渡すと、102 行目に構文エラーを一つ入れた `tests/fixtures/lsp_bench_202_syntax_error.txt` を計測する（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md) A2）。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
-- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、`rust-lsp-budget`、`rust-musl`、`rust-windows` を `classify` の後で並列実行する。
+- [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、二つの `rust-stdlib`、`rust-lsp-budget`、`rust-musl`、`rust-windows` を `classify` の後で並列実行する。
   `rust-windows` は `windows-latest` 上で `peg-hs` CLI を準備したうえで、`x86_64-pc-windows-msvc` と `x86_64-pc-windows-gnu` の `clippy`、`staticlib`（`emet.lib` と `libemet.a`）生成、`cargo test --locked --lib` 全件、および `adr0097` と `adr0105` の結合テストを実行する（[ADR 0097](adr/0097-support-windows-native-staticlib-and-ci.md)、[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)）。
   結合テストのターゲットは Cargo メタデータから取得する。
   `adr0030` の LSP 回帰テストと `adr0037_native` のホスト OS 回帰テストは通常の結合テストに含める。
@@ -929,6 +950,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   プルリクエストでは、`rust-wasi-regressions` が `EMET_TEST_PROFILE=dev` を設定し、四つのターゲットを `--profile dev` で実行する。
   `main` への push では、`test` プロファイルで実行する。
   `EMET_TEST_PROFILE` は未設定か空なら `test` プロファイルを、`dev` なら `--profile dev` を選び、それ以外の値ではスクリプトが失敗する（[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md)）。
+- 二つの `rust-stdlib` は、標準ライブラリの関数の表（`tests/adr0157/cases.tsv`）を、評価器、mSSA VM、ネイティブで動かす `adr0157` と、wasm32-wasip1 で動かす `adr0157_wasm` を受け持つ。後者は、`scripts/ci/install-wasmtime.sh` が SHA-256 を確かめて入れる wasmtime 50.0.1 を使い、`wasmtime` が無ければ失敗する（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）。
 - 残りの通常のターゲットは、テストの実行時間を重みとして二つの `rust-integration` に配分する。
   重みは [重みの表](../scripts/ci/integration-test-weights.tsv) にあり、ターゲットの名前とミリ秒の整数を並べる。
   値は `test` プロファイルの CI のログに出る `finished in` の秒数の中央値で、表は計測したコミットと Actions の実行 ID を記録する。
@@ -1072,3 +1094,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)（`accepted`）
 - [ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)（`accepted`）
 - [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`accepted`）
+- [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
