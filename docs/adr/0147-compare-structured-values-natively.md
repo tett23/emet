@@ -1,6 +1,6 @@
 # ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"]}
 
 ## 文脈
 
