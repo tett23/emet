@@ -2439,7 +2439,7 @@ fn eval_vm_prim(
     };
 
     match op {
-        PrimOp::Concat => match (lhs, rhs) {
+        PrimOp::Concat | PrimOp::ListAppend | PrimOp::UndecidedAppend => match (lhs, rhs) {
             (VmVal::String(a), VmVal::String(b)) => Ok(VmVal::String(format!("{a}{b}"))),
             (VmVal::List(a), VmVal::List(b)) => {
                 let mut combined = a.clone();

@@ -240,7 +240,7 @@ impl LowerCtx {
                     tagged_pattern("Just", 1, &["value"], var("left")),
                 ],
                 default: Some(Box::new(CoreExpr::Prim {
-                    op: PrimOp::Concat,
+                    op: PrimOp::ListAppend,
                     args: vec![var("left"), var("right")],
                 })),
             },

@@ -1037,11 +1037,15 @@ impl LoadedProgram {
         let mcore_lower_and_opt_us = lower_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
         let encode_timer = opts.enable_profiling.then(ProfileTimer::start);
-        let frontend = lower_core_to_mcore_ir_with_haskell(
+        let mut frontend = lower_core_to_mcore_ir_with_haskell(
             &lowered.program,
             &lowered.func_constraints,
             &self.host_modules,
             Some(&lowered.compiled_haskell),
+        )?;
+        crate::compiler::backend_support::check_backend_support(
+            &mut frontend,
+            &lowered.references,
         )?;
         let mcor_bytes = frontend.to_binary_bytes()?;
         let mcore_ir_encode_us = encode_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);

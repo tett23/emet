@@ -1497,7 +1497,17 @@ pub(crate) struct ResolvedClassSites {
     /// evaluated before the call (Emet ADR 0142).
     pub(crate) eager_args: BTreeSet<ByteRange>,
     pub(crate) declared: DeclaredClasses,
+    /// The operand type of each `++`, which selects its lowering (Emet ADR 0157).
+    /// A type variable of a `where` function is named as in [`LocalInstance`].
+    pub(crate) appends: BTreeMap<ByteRange, Ty>,
+    /// References to generalized `where` functions (Emet ADR 0157).
+    pub(crate) local_instances: BTreeMap<ByteRange, LocalInstance>,
 }
+
+/// The instantiation of a generalized `where` function at one reference
+/// (Emet ADR 0157): the type of each of its type variables, which are named
+/// `<function id>/<variable>`, unique in a module.
+pub(crate) type LocalInstance = BTreeMap<String, Ty>;
 
 impl ResolvedClassSites {
     pub(crate) fn is_empty(&self) -> bool {
@@ -1506,6 +1516,7 @@ impl ResolvedClassSites {
             && self.calls.is_empty()
             && self.eager_args.is_empty()
             && self.declared.is_empty()
+            && self.appends.is_empty()
     }
 
     /// Adds the references that `other` has.
@@ -1514,6 +1525,8 @@ impl ResolvedClassSites {
         self.methods.extend(other.methods);
         self.calls.extend(other.calls);
         self.eager_args.extend(other.eager_args);
+        self.appends.extend(other.appends);
+        self.local_instances.extend(other.local_instances);
     }
 
     /// The argument of the standard class `class_name` at `span`.
@@ -7053,6 +7066,17 @@ struct TypeEngine<'a> {
     pending_classes: Vec<PendingClassObligation>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
     pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
+    /// The operand types of `++`, resolved when the function group is checked
+    /// (Emet ADR 0157).
+    pending_appends: Vec<(ByteRange, Ty)>,
+    /// The instantiations of generalized `where` functions (Emet ADR 0157).
+    pending_locals: Vec<(ByteRange, LocalInstance)>,
+    /// The type variables of each generalized `where` function, by its name, with the
+    /// names they have in a [`LocalInstance`] (Emet ADR 0157).
+    generalized_locals: BTreeMap<String, BTreeMap<String, String>>,
+    /// The names of the inference variables that a `where` function generalized
+    /// (Emet ADR 0157).
+    named_metas: BTreeMap<usize, String>,
     resolved_class_sites: ResolvedClassSites,
     /// The types that have to be types of Haskell, from the references to names whose type
     /// variables stand for them (Emet ADR 0153).
@@ -7130,6 +7154,10 @@ impl<'a> TypeEngine<'a> {
             next_skolem: 1,
             pending_classes: Vec::new(),
             pending_calls: Vec::new(),
+            pending_appends: Vec::new(),
+            pending_locals: Vec::new(),
+            generalized_locals: BTreeMap::new(),
+            named_metas: BTreeMap::new(),
             resolved_class_sites: ResolvedClassSites::default(),
             pending_haskell_args: Vec::new(),
             haskell_skolems: BTreeSet::new(),
@@ -7960,24 +7988,25 @@ impl<'a> TypeEngine<'a> {
     }
 
     fn instantiate_scheme(&mut self, scheme: &Scheme, span: ByteRange) -> Ty {
-        self.instantiate_imported(scheme, span, None)
+        self.instantiate_imported(scheme, span, None).0
     }
 
     /// Instantiates the scheme of a name. `target` is the path of a Haskell function, all of
-    /// whose type variables stand for types of Haskell (Emet ADR 0153).
+    /// whose type variables stand for types of Haskell (Emet ADR 0153). Returns the inference
+    /// variable of each type variable too.
     fn instantiate_imported(
         &mut self,
         scheme: &Scheme,
         span: ByteRange,
         target: Option<Arc<str>>,
-    ) -> Ty {
+    ) -> (Ty, BTreeMap<String, Ty>) {
         let (ty, type_args) = self.instantiate_scheme_with_args(scheme, span);
         let vars = match target {
             Some(_) => type_args.keys().cloned().collect(),
             None => self.env.haskell_vars(&scheme.ty),
         };
         self.require_haskell_types(span, target, &vars, &type_args);
-        ty
+        (ty, type_args)
     }
 
     /// Records that the types of `vars` in `type_args` have to be types of Haskell.
@@ -8044,6 +8073,69 @@ impl<'a> TypeEngine<'a> {
         // where it is used (Emet ADR 0076).
         let inst = self.instantiate_forall(&inst);
         (self.freshen_dep_effect_labels(&inst), map)
+    }
+
+    /// Records the instantiation of the generalized `where` function `name` at `span`
+    /// (Emet ADR 0157).
+    fn record_local_instance(&mut self, name: &str, span: ByteRange, vars: BTreeMap<String, Ty>) {
+        if self.env.resolved_class_sites.is_some()
+            && !vars.is_empty()
+            && let Some(names) = self.generalized_locals.get(name)
+        {
+            let vars = vars
+                .into_iter()
+                .filter_map(|(var, ty)| Some((names.get(&var)?.clone(), ty)))
+                .collect();
+            self.pending_locals.push((span, vars));
+        }
+    }
+
+    /// Records the names that `scheme` gave to the inference variables of the `where`
+    /// function `name`, whose inferred type is `ty` (Emet ADR 0157).
+    fn record_generalized_local(
+        &mut self,
+        id: &str,
+        name: &str,
+        ty: &Ty,
+        env_metas: &BTreeSet<usize>,
+    ) {
+        let mut metas = BTreeSet::new();
+        self.collect_metas(ty, &mut metas);
+        let mut names = BTreeMap::new();
+        for (idx, meta) in metas.difference(env_metas).enumerate() {
+            // A function that an earlier one refers to shares its variables.
+            let var = generalized_var_name(idx);
+            let shared = self
+                .named_metas
+                .entry(*meta)
+                .or_insert_with(|| format!("{id}/{var}"));
+            names.insert(var, shared.clone());
+        }
+        self.generalized_locals.insert(name.to_owned(), names);
+    }
+
+    /// Resolves the recorded `++` operands and `where` instantiations (Emet ADR 0157).
+    fn resolve_append_sites(&mut self) {
+        let names: BTreeMap<usize, Ty> = self
+            .named_metas
+            .iter()
+            .map(|(id, name)| (*id, Ty::Var(name.clone())))
+            .collect();
+        for (span, ty) in std::mem::take(&mut self.pending_appends) {
+            let ty = replace_metas_with_vars_and_rows(&self.resolve(&ty), &names, &BTreeMap::new());
+            self.resolved_class_sites.appends.insert(span, ty);
+        }
+        for (span, vars) in std::mem::take(&mut self.pending_locals) {
+            let vars = vars
+                .iter()
+                .map(|(var, ty)| {
+                    let ty = self.resolve(ty);
+                    let ty = replace_metas_with_vars_and_rows(&ty, &names, &BTreeMap::new());
+                    (var.clone(), ty)
+                })
+                .collect();
+            self.resolved_class_sites.local_instances.insert(span, vars);
+        }
     }
 
     /// Renames dependent parameters that label effects to fresh names, so that a reference
@@ -8321,7 +8413,7 @@ impl<'a> TypeEngine<'a> {
         self.collect_metas(ty, &mut ty_metas);
         let mut map = BTreeMap::new();
         for (idx, m) in ty_metas.difference(env_metas).enumerate() {
-            map.insert(*m, Ty::Var(format!("__g{idx}")));
+            map.insert(*m, Ty::Var(generalized_var_name(idx)));
         }
         self.note_generalized(ty, &map.keys().copied().collect());
         let mut row_ids = BTreeSet::new();
@@ -9685,7 +9777,8 @@ impl<'a> TypeEngine<'a> {
                     let target = is_top
                         .then(|| self.env.haskell_refs.get(name).cloned())
                         .flatten();
-                    let inst = self.instantiate_imported(scheme, span, target);
+                    let (inst, vars) = self.instantiate_imported(scheme, span, target);
+                    self.record_local_instance(name, span, vars);
                     if let Ty::Eff(eff, inner) = inst {
                         self.record_effect_site(span, &eff);
                         if let Err(err) =
@@ -9741,7 +9834,7 @@ impl<'a> TypeEngine<'a> {
                     {
                         if let Some(scheme) = mod_map.get(sym) {
                             let target = self.env.qualified_haskell_ref(&mod_key, &segs[0], sym);
-                            let inst = self.instantiate_imported(scheme, span, target);
+                            let inst = self.instantiate_imported(scheme, span, target).0;
                             if let Ty::Eff(eff, inner) = inst {
                                 self.record_effect_site(span, &eff);
                                 if let Err(err) = self.unify_effect_site(
@@ -10065,7 +10158,7 @@ impl<'a> TypeEngine<'a> {
                             let target =
                                 self.env
                                     .qualified_haskell_ref(&mod_key, fallback_alias, field);
-                            let inst = self.instantiate_imported(scheme, span, target);
+                            let inst = self.instantiate_imported(scheme, span, target).0;
                             if let Ty::Eff(eff, inner) = inst {
                                 self.record_effect_site(span, &eff);
                                 if let Err(err) = self.unify_effect_site(
@@ -11392,6 +11485,12 @@ impl<'a> TypeEngine<'a> {
         let r = subst_skolem(&self.resolve(rhs), local_eqs)
             .strip_refined()
             .clone();
+
+        if op == BinOp::Concat && self.env.resolved_class_sites.is_some() {
+            // The two operands have one type once the match below has unified them.
+            let operand = if matches!(l, Ty::Meta { .. }) { &r } else { &l };
+            self.pending_appends.push((span, operand.clone()));
+        }
 
         match op {
             BinOp::And | BinOp::Or => {
@@ -15699,6 +15798,11 @@ struct FunGroupCheckOutput {
     inferred_ret: Option<String>,
 }
 
+/// The name of the generalized type variable with the index `idx`.
+fn generalized_var_name(idx: usize) -> String {
+    format!("__g{idx}")
+}
+
 fn normalize_display_ty(engine: &TypeEngine<'_>, ty: &Ty) -> Ty {
     let resolved = engine.resolve(ty);
     let mut metas = BTreeSet::new();
@@ -15945,6 +16049,8 @@ fn check_fun_group_with_ambient_and_allowed(
                     ty: engine.resolve(&inf_ty),
                 }
             } else {
+                let id = format!("{}:{wname}", weq_list[0].1.start);
+                engine.record_generalized_local(&id, wname, &inf_ty, &env_metas);
                 engine.generalize(&inf_ty, &env_metas, &env_row_metas)
             };
             base_scope.insert(wname.clone(), gen_scheme);
@@ -16103,6 +16209,7 @@ fn check_fun_group_with_ambient_and_allowed(
     }
     engine.resolve_haskell_args();
     engine.resolved_class_sites.eager_args = engine.eager_haskell_args();
+    engine.resolve_append_sites();
 
     // 3b. Higher-order QTT multiplicity & closure capture checks (ADR 0092)
     {
