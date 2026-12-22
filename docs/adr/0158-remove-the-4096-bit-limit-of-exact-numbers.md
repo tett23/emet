@@ -348,7 +348,7 @@ LSP が 1 回の編集で行う計算も、小さいまま保てる。
 符号と書式は、呼ぶ前に emet の側で調べ、誤りなら `Nothing` を返す。
 
 ネイティブと wasm の `readInt` と、`Int` と `Nat` の `read` は、この ADR で実装する。
-`String.toNat` と `ByteString.Char8.readInt` は、ADR 0157（提案中） の段 2 が実装する。
+`String.toNat` と `ByteString.Char8.readInt` は、[ADR 0157](0157-run-standard-functions-on-every-backend.md)（提案中） の段 2 が実装する。
 段 2 がこの ADR より後なら、段 2 は初めから `__exact_from_decimal` を使う。
 先なら、この ADR が、段 2 の変換を `__exact_from_decimal` に置き換える。
 
@@ -636,7 +636,7 @@ A3 と A4 で、同じ値になることを確かめる。
 - [ADR 0136](0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md)
 - [ADR 0144](0144-lower-int-and-nat-to-exact-integers.md)
 - [ADR 0153](0153-keep-haskell-types-distinct.md)
-- ADR 0157（提案中）
+- [ADR 0157](0157-run-standard-functions-on-every-backend.md)（提案中）
 - [`num-bigint`](https://github.com/rust-num/num-bigint) 0.4.8
 - [`dashu`](https://github.com/cmpute/dashu) `5e6b11c`
 - `tett23/mimoid ADR 0170`: Report numeric failures
