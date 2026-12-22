@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::check::check_module_profiled;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, SourceMap, Span};
 use crate::embed::imported_eval_module;
 use crate::eval::{EvalUnit, HaskellName, ImportedEvalModule};
@@ -14,7 +13,10 @@ use crate::manifest::find_manifest_root;
 use crate::module::{ModuleId, PackageOrigin, ProjectResolution};
 use crate::profiler::{TestRunProfile, measure_opt_us};
 use crate::syntax::parse_module;
-use crate::typesys::check_project_modules_with_provider_overlay_host_options_profile_and_parallel;
+use crate::typesys::{
+    check_module_for_lowering,
+    check_project_modules_with_provider_overlay_host_options_profile_and_parallel,
+};
 use crate::vfs::{
     OsSourceProvider, canonicalize_normalized, display_path_slashes, normalize_fs_path,
 };
@@ -94,21 +96,24 @@ fn load_standalone_file(
     let module = measure_opt_us(profile.as_deref_mut().map(|p| &mut p.parse_us), || {
         parse_module(&label, &source, &mut file_bag)
     });
-    if let Some(module) = &module {
-        check_module_profiled(
+    let class_sites = module.as_ref().map(|module| {
+        check_module_for_lowering(
             &label,
             &source,
             module,
             &mut file_bag,
             profile.map(|p| &mut p.typecheck),
-        );
-    }
+        )
+    });
     let has_errors = file_bag.has_errors(false);
     bag.extend_bag(file_bag);
     module.filter(|_| !has_errors).map(|module| TestFile {
         path: file.to_path_buf(),
         source,
-        unit: Arc::new(EvalUnit::standalone(Arc::new(module))),
+        unit: Arc::new(EvalUnit::standalone(
+            Arc::new(module),
+            class_sites.unwrap_or_default(),
+        )),
     })
 }
 

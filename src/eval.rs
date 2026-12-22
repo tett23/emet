@@ -7,6 +7,7 @@
 //! - Mutual tail-call optimization (constant non-tail frame depth, `I3`)
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
+mod classes;
 mod typeclassopedia;
 mod unit;
 
@@ -23,6 +24,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
+use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::packed::builtins::{
     append_bytes, append_text, dispatch_packed_builtin, read_bytes, read_text, show_bytes,
@@ -37,9 +39,8 @@ use crate::syntax::{
     Spanned, TypeExpr, TypeParam, VisibilitySpec, WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
-use crate::typesys::{
-    ResolvedClassSites, Ty, check_module_for_lowering, concretize, head_con_name, subst_evidence,
-};
+use crate::type_table::{TypeId, TypeTable};
+use crate::typesys::{ResolvedClassSites, check_module_for_lowering, concretize_type};
 use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
@@ -309,29 +310,15 @@ enum EvalExpr {
     /// enclosing constrained function (Emet ADR 0054).
     EvidenceMethod {
         canonical: Rc<str>,
-        params: Rc<BTreeMap<String, Ty>>,
+        params: Rc<[(String, TypeId)]>,
         fallback: EvalExprRef,
     },
     /// A reference to a constrained function together with the types its
     /// type variables were instantiated with (Emet ADR 0054).
-    EvidenceFn {
-        fn_idx: usize,
-        evidence: Rc<BTreeMap<String, Ty>>,
-    },
-    /// A class method whose instance head constructor was resolved by the type checker
-    /// (Emet ADR 0078).
-    ClassMethodInstance {
-        name: Rc<str>,
-        head: Rc<str>,
-        fallback: EvalExprRef,
-    },
-    /// A class method whose instance head constructor comes from the enclosing constrained
-    /// function's evidence (Emet ADR 0078).
-    ClassMethodEvidence {
-        name: Rc<str>,
-        ty: Ty,
-        fallback: EvalExprRef,
-    },
+    EvidenceFn(Rc<classes::FunctionRef>),
+    /// A method of a class that a program declares, with the types that the type checker
+    /// resolved for the class (Emet ADR 0155).
+    DeclaredMethod(Rc<classes::MethodRef>),
     Con(Rc<str>),
     Tuple(Rc<[EvalExprRef]>),
     List(Rc<[EvalExprRef]>),
@@ -1032,10 +1019,7 @@ enum EnvNode {
         parent: Env,
     },
     /// Class evidence of the constrained function whose body runs below.
-    Evidence {
-        evidence: Rc<BTreeMap<String, Ty>>,
-        parent: Env,
-    },
+    Evidence { evidence: Rc<Evidence>, parent: Env },
 }
 
 #[derive(Debug, Clone)]
@@ -1079,13 +1063,13 @@ impl Env {
         Self(Rc::new(EnvNode::LocalFrame { bindings, parent }))
     }
 
-    fn with_evidence(evidence: Rc<BTreeMap<String, Ty>>, parent: Env) -> Self {
+    fn with_evidence(evidence: Rc<Evidence>, parent: Env) -> Self {
         Self(Rc::new(EnvNode::Evidence { evidence, parent }))
     }
 
     /// The evidence of the innermost constrained function this environment
     /// belongs to.
-    fn evidence(&self) -> Option<&Rc<BTreeMap<String, Ty>>> {
+    fn evidence(&self) -> Option<&Rc<Evidence>> {
         let mut cur = Some(self);
         while let Some(node) = cur {
             cur = match &*node.0 {
@@ -1235,9 +1219,20 @@ struct CtorDef {
 struct ClassMethodDispatch {
     arity: usize,
     dispatch_arg_pos: Option<usize>,
-    instances: BTreeMap<String, Rc<FnDef>>,
+    /// The methods by the type constructor of the first argument of their instance.
+    instances: BTreeMap<String, Vec<Rc<FnDef>>>,
     default_fn: Option<Rc<FnDef>>,
     builtin_canonical: Option<&'static str>,
+}
+
+impl ClassMethodDispatch {
+    /// Adds the method `function` of an instance for the type constructor `head`. A module
+    /// that is loaded twice has the same instances.
+    fn add_instance(&mut self, head: &str, function: Rc<FnDef>) {
+        let functions = self.instances.entry(head.to_owned()).or_default();
+        functions.retain(|other| other.raw_equations != function.raw_equations);
+        functions.push(function);
+    }
 }
 
 #[derive(Clone)]
@@ -1280,7 +1275,6 @@ struct Program {
     class_methods: BTreeMap<String, ClassMethodDispatch>,
     class_method_table: Vec<(Rc<str>, ClassMethodDispatch)>,
     class_method_indices: BTreeMap<String, usize>,
-    class_method_classes: BTreeMap<String, String>,
     op_to_effect: BTreeMap<String, Vec<String>>,
     std_unqualified: BTreeMap<String, (&'static str, usize)>,
     host_functions: BTreeMap<String, HostFnBinding>,
@@ -1295,6 +1289,7 @@ struct Program {
     scopes: BTreeMap<String, unit::ModuleScope>,
     class_sites: Arc<BTreeMap<String, ResolvedClassSites>>,
     haskell_names: Arc<BTreeMap<String, BTreeMap<String, HaskellName>>>,
+    classes: classes::ClassRuntime,
 }
 
 impl Program {
@@ -1330,7 +1325,7 @@ impl Program {
         let mut module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>> = BTreeMap::new();
         let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
-        let mut class_method_classes: BTreeMap<String, String> = BTreeMap::new();
+        let classes = classes::ClassRuntime::new(class_sites);
         for &(mname, arity, dispatch_arg_pos, canonical) in [
             ("eq", 2usize, Some(0usize), "eq"),
             ("neq", 2, Some(0), "Eq.neq"),
@@ -1878,7 +1873,6 @@ impl Program {
                     }
                     Decl::Class {
                         vis,
-                        name: class_name,
                         params,
                         methods,
                         defaults,
@@ -1897,7 +1891,6 @@ impl Program {
                             let arity = count_type_arrows(&m.node.ty.node);
                             let dispatch_arg_pos =
                                 find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
-                            class_method_classes.insert(m.node.name.clone(), class_name.clone());
                             dep_pending_classes.push(PendingClassDecl {
                                 name: m.node.name.clone(),
                                 arity,
@@ -1961,7 +1954,7 @@ impl Program {
                 fn_indices: &dep_fn_indices,
                 dep_builtins: &dep_builtins,
                 class_method_indices: &empty_indices,
-                class_method_classes: &class_method_classes,
+                classes: &classes,
                 std_unqualified: &std_unqualified,
                 host_fn_indices: &empty_indices,
                 op_to_effect: &op_to_effect,
@@ -1996,10 +1989,17 @@ impl Program {
                     let name = format!("{mname}@{head_name}");
                     let fn_def = method_fn_def(name, arity, eqs, &dep_ctx, Some(dep_env.clone()));
                     if let Some(disp) = class_methods.get_mut(&mname) {
-                        disp.instances.insert(head_name.clone(), fn_def);
+                        disp.add_instance(&head_name, fn_def);
                     }
                 }
             }
+
+            classes.define(
+                &imp_mod.module_key,
+                &imp_mod.module.decls,
+                &dep_ctx,
+                Some(&dep_env),
+            );
 
             let mut dep_fns: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
             for (name, eqs) in dep_eq_groups {
@@ -2109,7 +2109,6 @@ impl Program {
                     }
                 }
                 Decl::Class {
-                    name: class_name,
                     params,
                     methods,
                     defaults,
@@ -2128,7 +2127,6 @@ impl Program {
                         let arity = count_type_arrows(&m.node.ty.node);
                         let dispatch_arg_pos =
                             find_class_param_arg_pos(&m.node.ty.node, &class_param_names);
-                        class_method_classes.insert(m.node.name.clone(), class_name.clone());
                         main_pending_classes.push((
                             m.node.name.clone(),
                             arity,
@@ -2212,7 +2210,7 @@ impl Program {
             fn_indices: &fn_indices,
             dep_builtins: &empty_dep_builtins,
             class_method_indices: &class_method_indices,
-            class_method_classes: &class_method_classes,
+            classes: &classes,
             std_unqualified: &std_unqualified,
             host_fn_indices: &host_fn_indices,
             op_to_effect: &op_to_effect,
@@ -2233,10 +2231,12 @@ impl Program {
                 let name = format!("{mname}@{head_name}");
                 let fn_def = method_fn_def(name, arity, eqs, &main_ctx, None);
                 if let Some(disp) = class_methods.get_mut(&mname) {
-                    disp.instances.insert(head_name.clone(), fn_def);
+                    disp.add_instance(&head_name, fn_def);
                 }
             }
         }
+
+        classes.define(entry_module_key, &main_module.decls, &main_ctx, None);
 
         for (name, eqs) in eq_groups {
             let fn_def = top_fn_def(&name, eqs, sig_ret.get(&name), &main_ctx, None);
@@ -2266,7 +2266,6 @@ impl Program {
             class_methods,
             class_method_table,
             class_method_indices,
-            class_method_classes,
             op_to_effect,
             std_unqualified,
             host_functions,
@@ -2279,6 +2278,7 @@ impl Program {
             scopes: BTreeMap::new(),
             class_sites: Arc::default(),
             haskell_names: Arc::default(),
+            classes,
         }
     }
 
@@ -2401,7 +2401,7 @@ struct LowerCtx<'a> {
     fn_indices: &'a BTreeMap<String, usize>,
     dep_builtins: &'a BTreeMap<String, (String, usize)>,
     class_method_indices: &'a BTreeMap<String, usize>,
-    class_method_classes: &'a BTreeMap<String, String>,
+    classes: &'a classes::ClassRuntime,
     std_unqualified: &'a BTreeMap<String, (&'static str, usize)>,
     host_fn_indices: &'a BTreeMap<String, usize>,
     op_to_effect: &'a BTreeMap<String, Vec<String>>,
@@ -2419,7 +2419,7 @@ impl<'a> LowerCtx<'a> {
             fn_indices: &program.fn_indices,
             dep_builtins: EMPTY_DEP_BUILTINS.get_or_init(BTreeMap::new),
             class_method_indices: &program.class_method_indices,
-            class_method_classes: &program.class_method_classes,
+            classes: &program.classes,
             std_unqualified: &program.std_unqualified,
             host_fn_indices: &program.host_fn_indices,
             op_to_effect: &program.op_to_effect,
@@ -2890,14 +2890,22 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
                 arity,
             }));
         }
+        if let Expr::Var(name) = &expr.node
+            && !locals.contains(name)
+            && let Some(method) = ctx.classes.method_ref(sites, name, expr.span)
+        {
+            let fallback = lower_expr_node(expr, locals, ctx);
+            return EvalExprRef::new(EvalExpr::DeclaredMethod(Rc::new(method.or_else(fallback))));
+        }
         // A standard method whose instance depends on the enclosing
         // function's evidence (Emet ADR 0054).
-        if let Some(params) = sites.params.get(&expr.span)
+        let params = ctx.classes.standard_params(sites, expr.span);
+        if !params.is_empty()
             && let Some(canonical) = standard_canonical(&expr.node, locals, ctx)
         {
             return EvalExprRef::new(EvalExpr::EvidenceMethod {
                 canonical,
-                params: Rc::new(params.clone()),
+                params: Rc::from(params),
                 fallback: lower_expr_node(expr, locals, ctx),
             });
         }
@@ -2908,10 +2916,9 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
             && let Some(evidence) = sites.calls.get(&expr.span)
             && let EvalGlobalTarget::FnIdx(fn_idx) = ctx.resolve_global_target(name)
         {
-            return EvalExprRef::new(EvalExpr::EvidenceFn {
-                fn_idx,
-                evidence: Rc::new(evidence.clone()),
-            });
+            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(
+                ctx.classes.function_ref(fn_idx, evidence),
+            )));
         }
         if ctx.scope.is_some()
             && matches!(expr.node, Expr::Qualified(_) | Expr::FieldAccess { .. })
@@ -2921,34 +2928,9 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
                 ..
             } = &*lower_expr_node(expr, locals, ctx)
         {
-            return EvalExprRef::new(EvalExpr::EvidenceFn {
-                fn_idx: *fn_idx,
-                evidence: Rc::new(evidence.clone()),
-            });
-        }
-        // A class method whose instance was resolved by the type checker (Emet ADR 0078).
-        if let Expr::Var(name) = &expr.node
-            && !locals.contains(name)
-            && let Some(class_name) = ctx.class_method_classes.get(name)
-        {
-            if let Some(head) = sites
-                .instances
-                .get(&expr.span)
-                .and_then(|m| m.get(class_name))
-            {
-                return EvalExprRef::new(EvalExpr::ClassMethodInstance {
-                    name: ctx.class_method_key(name),
-                    head: Rc::from(head.as_str()),
-                    fallback: lower_expr_node(expr, locals, ctx),
-                });
-            }
-            if let Some(ty) = sites.params.get(&expr.span).and_then(|m| m.get(class_name)) {
-                return EvalExprRef::new(EvalExpr::ClassMethodEvidence {
-                    name: ctx.class_method_key(name),
-                    ty: ty.clone(),
-                    fallback: lower_expr_node(expr, locals, ctx),
-                });
-            }
+            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(
+                ctx.classes.function_ref(*fn_idx, evidence),
+            )));
         }
     }
     lower_expr_node(expr, locals, ctx)
@@ -6137,10 +6119,7 @@ impl<'a> Machine<'a> {
                 fallback,
             } => {
                 let target = env.evidence().and_then(|evidence| {
-                    let classes: BTreeMap<String, &'static str> = params
-                        .iter()
-                        .flat_map(|(class, ty)| concretize(class, &subst_evidence(ty, evidence)))
-                        .collect();
+                    let classes = self.program.classes.standard_instances(params, evidence);
                     specialize_standard(canonical, &classes)
                 });
                 match target {
@@ -6162,72 +6141,23 @@ impl<'a> Machine<'a> {
                     }),
                 }
             }
-            EvalExpr::ClassMethodInstance {
-                name,
-                head,
-                fallback,
-            } => {
-                if let Some(disp) = self.program.class_methods.get(name.as_ref())
-                    && let Some(fn_def) = disp
-                        .instances
-                        .get(head.as_ref())
-                        .or(disp.default_fn.as_ref())
-                {
-                    self.invoke_or_partial_fn(Rc::clone(fn_def), tail)
-                } else {
-                    Ok(Control::Eval {
-                        expr: fallback.clone(),
-                        env,
-                        tail,
-                    })
-                }
-            }
-            EvalExpr::ClassMethodEvidence { name, ty, fallback } => {
-                let fn_def = env.evidence().and_then(|evidence| {
-                    let head = head_con_name(&subst_evidence(ty, evidence))?;
-                    let disp = self.program.class_methods.get(name.as_ref())?;
-                    disp.instances
-                        .get(&head)
-                        .or(disp.default_fn.as_ref())
-                        .cloned()
-                });
-                match fn_def {
-                    Some(fn_def) => self.invoke_or_partial_fn(fn_def, tail),
+            EvalExpr::DeclaredMethod(method) => {
+                match self.program.classes.select(method, env.evidence()) {
+                    Some((fn_def, Some(evidence))) => {
+                        self.invoke_with_evidence(fn_def, evidence, tail)
+                    }
+                    Some((fn_def, None)) => self.invoke_or_partial_fn(fn_def, tail),
                     None => Ok(Control::Eval {
-                        expr: fallback.clone(),
+                        expr: method.fallback(),
                         env,
                         tail,
                     }),
                 }
             }
-            EvalExpr::EvidenceFn { fn_idx, evidence } => {
-                let fn_def = Rc::clone(&self.program.fn_table[*fn_idx]);
-                let evidence = match env.evidence() {
-                    Some(outer) => Rc::new(
-                        evidence
-                            .iter()
-                            .map(|(var, ty)| (var.clone(), subst_evidence(ty, outer)))
-                            .collect(),
-                    ),
-                    None => Rc::clone(evidence),
-                };
-                let base = fn_def
-                    .captured_env
-                    .clone()
-                    .unwrap_or_else(|| self.program.top_env());
-                let defining = Some(Env::with_evidence(evidence, base));
-                if fn_def.arity == 0 {
-                    self.invoke_fn_control(fn_def, defining, Vec::new(), tail)
-                } else {
-                    Ok(Control::ApplyVal {
-                        val: RuntimeVal::PartialFn {
-                            fn_def,
-                            defining,
-                            args: Vec::new(),
-                        },
-                        tail,
-                    })
-                }
+            EvalExpr::EvidenceFn(function) => {
+                let evidence = self.program.classes.evidence(function, env.evidence());
+                let fn_def = Rc::clone(&self.program.fn_table[function.fn_idx]);
+                self.invoke_with_evidence(fn_def, evidence, tail)
             }
             EvalExpr::Qualified(qtarget) => match qtarget {
                 EvalQualifiedTarget::Builtin { canonical, arity } => {
@@ -6322,6 +6252,32 @@ impl<'a> Machine<'a> {
             })
             .clone();
         self.force_or_continue(RuntimeVal::Thunk(thunk), tail)
+    }
+
+    /// Calls or returns `fn_def` with `evidence` for the type variables of its body.
+    fn invoke_with_evidence(
+        &mut self,
+        fn_def: Rc<FnDef>,
+        evidence: Rc<Evidence>,
+        tail: bool,
+    ) -> EvalRes<Control> {
+        let base = fn_def
+            .captured_env
+            .clone()
+            .unwrap_or_else(|| self.program.top_env());
+        let defining = Some(Env::with_evidence(evidence, base));
+        if fn_def.arity == 0 {
+            self.invoke_fn_control(fn_def, defining, Vec::new(), tail)
+        } else {
+            Ok(Control::ApplyVal {
+                val: RuntimeVal::PartialFn {
+                    fn_def,
+                    defining,
+                    args: Vec::new(),
+                },
+                tail,
+            })
+        }
     }
 
     fn invoke_or_partial_fn(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
@@ -8238,7 +8194,7 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
-        if let Some(fn_def) = self.try_resolve_class_method_fn(disp, &args) {
+        if let Some(fn_def) = self.try_resolve_class_method_fn(name, disp, &args)? {
             return self.invoke_fn_control(fn_def, None, args, tail);
         }
         if let Some(canonical) = disp.builtin_canonical {
@@ -8253,33 +8209,49 @@ impl<'a> Machine<'a> {
         ))
     }
 
+    /// The method of the instance for the type constructor of an argument, for a reference
+    /// whose types are not known. Two instances for the constructor are an error, since the
+    /// constructor alone does not select one (Emet ADR 0155).
     fn try_resolve_class_method_fn(
         &self,
+        name: &str,
         disp: &ClassMethodDispatch,
         args: &[RuntimeVal],
-    ) -> Option<Rc<FnDef>> {
-        if let Some(pos) = disp.dispatch_arg_pos
-            && let Some(arg) = args.get(pos)
-            && let Some(tname) = runtime_val_type_name(arg)
-            && let Some(fn_def) = disp.instances.get(tname)
-        {
-            return Some(Rc::clone(fn_def));
-        }
-        if let Some(hint) = self.target_type_hints.last()
-            && let Some(fn_def) = disp.instances.get(&hint.head)
-        {
-            return Some(Rc::clone(fn_def));
+    ) -> EvalRes<Option<Rc<FnDef>>> {
+        let heads = [
+            disp.dispatch_arg_pos
+                .and_then(|pos| runtime_val_type_name(args.get(pos)?)),
+            self.target_type_hints.last().map(|hint| hint.head.as_str()),
+        ];
+        for head in heads.into_iter().flatten() {
+            match disp.instances.get(head).map(Vec::as_slice) {
+                Some([fn_def]) => return Ok(Some(Rc::clone(fn_def))),
+                // The instances of the standard classes are not selected by type yet.
+                Some([.., fn_def]) if disp.builtin_canonical.is_some() => {
+                    return Ok(Some(Rc::clone(fn_def)));
+                }
+                Some([_, _, ..]) => {
+                    return Err(Self::err(
+                        "E02114",
+                        format!(
+                            "more than one instance for `{head}` has the class method `{}`, and the type of this reference is not known",
+                            name.rsplit("::").next().unwrap_or(name)
+                        ),
+                    ));
+                }
+                _ => {}
+            }
         }
         if let Some(default_fn) = &disp.default_fn {
-            return Some(Rc::clone(default_fn));
+            return Ok(Some(Rc::clone(default_fn)));
         }
         if disp.builtin_canonical.is_none()
-            && disp.instances.len() == 1
-            && let Some(fn_def) = disp.instances.values().next()
+            && let [fn_defs] = disp.instances.values().collect::<Vec<_>>().as_slice()
+            && let [fn_def] = fn_defs.as_slice()
         {
-            return Some(Rc::clone(fn_def));
+            return Ok(Some(Rc::clone(fn_def)));
         }
-        None
+        Ok(None)
     }
 
     fn apply_saturated_ctrl(

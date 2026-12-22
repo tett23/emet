@@ -63,6 +63,12 @@ impl Project {
         Self(dir)
     }
 
+    /// Adds the Emet module `name` to the project.
+    pub fn with_module(self, name: &str, source: &str) -> Self {
+        fs::write(self.0.join("src").join(format!("{name}.emet")), source).expect("write module");
+        self
+    }
+
     pub fn diagnostics(&self) -> Vec<emet::diagnostic::Diagnostic> {
         check_project_dir(&self.0).resolve()
     }
@@ -154,6 +160,22 @@ impl Project {
         }
         out
     }
+
+    /// Checks, builds, and runs the program on both targets, and compares its output.
+    pub fn assert_runs(&self, label: &str, expected: &str) {
+        self.assert_checks(label);
+        for (target, out) in self.run_within(TIME_LIMIT) {
+            let out = out.unwrap_or_else(|| panic!("{label} ({target}): did not end"));
+            assert!(
+                out.status.success(),
+                "{label} ({target}): exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(text.trim(), expected, "{label} ({target})");
+        }
+    }
 }
 
 impl Drop for Project {
@@ -162,13 +184,28 @@ impl Drop for Project {
     }
 }
 
+/// Starts `cmd`. On Linux a program that this process has just written is busy while a
+/// child that another test forked still has the file open, until that child calls `exec`.
+fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let start = Instant::now();
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+}
+
 fn output_within(mut cmd: Command, limit: Duration) -> Option<Output> {
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run artifact");
+        .stderr(Stdio::piped());
+    let mut child = spawn(&mut cmd).expect("run artifact");
     let start = Instant::now();
     loop {
         if child.try_wait().expect("wait for artifact").is_some() {
@@ -185,19 +222,7 @@ fn output_within(mut cmd: Command, limit: Duration) -> Option<Output> {
 
 /// Checks, builds, and runs the program on both targets, and compares its output.
 pub fn assert_runs(label: &str, hs_files: &[(&str, &str)], main_emet: &str, expected: &str) {
-    let p = Project::new(hs_files, main_emet);
-    p.assert_checks(label);
-    for (target, out) in p.run_within(TIME_LIMIT) {
-        let out = out.unwrap_or_else(|| panic!("{label} ({target}): did not end"));
-        assert!(
-            out.status.success(),
-            "{label} ({target}): exit {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(text.trim(), expected, "{label} ({target})");
-    }
+    Project::new(hs_files, main_emet).assert_runs(label, expected);
 }
 
 /// Checks that the program compiles and fails on both targets. `message` is a part of what it

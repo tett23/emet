@@ -769,3 +769,39 @@ fn adr0018_a3_formal_models_doc_updated_and_peg_hs_rc8_interop_hook() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// `peg-hs` can fail after it parsed the source of the user, for example when the machine
+/// has no free process. The first parse here is that source, and the second one is a
+/// module of the standard library.
+#[cfg(unix)]
+#[test]
+fn adr0018_parser_failure_in_standard_library_is_reported() {
+    let peg_hs = resolve_peg_hs_bin(None).expect("peg-hs");
+    let dir = unique_temp_dir("stdlib_failure");
+    let input = dir.join("main.emet");
+    fs::write(&input, "pub main :: Int\nmain = 1\n").expect("write source");
+    let script = dir.join("peg-hs-fails-once.sh");
+    write_executable_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nif mkdir \"{0}/first\" 2>/dev/null; then exec \"{1}\" \"$@\"; fi\n\
+             if mkdir \"{0}/second\" 2>/dev/null; then echo \"no free process\" >&2; exit 2; fi\n\
+             exec \"{1}\" \"$@\"\n",
+            dir.display(),
+            peg_hs.display()
+        ),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_emet"))
+        .arg("check")
+        .arg(&input)
+        .env("PEG_HS", &script)
+        .env_remove("LIBPEGHS")
+        .env_remove("PEGHS_LIB_DIR")
+        .output()
+        .expect("run emet check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("E01014"), "{stderr}");
+    assert!(stderr.contains("no free process"), "{stderr}");
+}

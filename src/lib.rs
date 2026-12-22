@@ -17,6 +17,7 @@ pub mod help;
 #[cfg(test)]
 mod inductive;
 mod inlay;
+mod instances;
 pub mod json;
 pub mod lint;
 pub mod lsp;
@@ -36,6 +37,7 @@ pub mod stdlib;
 pub mod syntax;
 pub mod testing;
 pub mod timings;
+mod type_table;
 pub mod typesys;
 pub mod vfs;
 

@@ -5,6 +5,7 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+mod copies;
 mod evidence;
 mod lazy;
 mod typeclassopedia;
@@ -12,16 +13,18 @@ mod typeclassopedia;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
+use self::copies::{BodyOrigin, Copies};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::haskell_import::CompiledHaskellBundle;
+use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
     Pattern, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
-use crate::typesys::{ResolvedClassSites, Ty, subst_evidence, ty_is_open};
+use crate::typesys::ResolvedClassSites;
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -609,7 +612,9 @@ struct FnLowerScope {
     dict_params: BTreeMap<String, String>,
     /// Types instantiated for the constrained function's type variables in
     /// this specialisation (Emet ADR 0054).
-    evidence: BTreeMap<String, Ty>,
+    evidence: Evidence,
+    /// The function has constraints but no evidence for them.
+    without_evidence: bool,
 }
 
 struct LowerCtx {
@@ -629,8 +634,7 @@ struct LowerCtx {
     method_to_class: BTreeMap<String, ClassMethodMeta>,
     instance_methods: BTreeMap<(String, String, String), String>,
     constrained_fns: BTreeMap<String, PendingTopFn>,
-    mono_generated: BTreeSet<String>,
-    evidence_specs: BTreeMap<(String, String), String>,
+    copies: Copies,
     func_constraints: BTreeMap<String, Vec<String>>,
     next_id: usize,
     extra_funcs: Vec<CoreFunc>,
@@ -766,153 +770,6 @@ impl LowerCtx {
         self.next_id += 1;
         format!("_{prefix}_{id}")
     }
-
-    /// The evidence recorded for the reference to the constrained function
-    /// `fn_name` at `span`, resolved through the enclosing specialisation.
-    /// `None` unless every type is closed (Emet ADR 0054, ADR 0078).
-    fn call_evidence(
-        &self,
-        fn_name: &str,
-        span: Option<ByteRange>,
-        scope: &FnLowerScope,
-    ) -> Option<BTreeMap<String, Ty>> {
-        let pending = self.constrained_fns.get(fn_name)?;
-        let vars = self.class_sites.get(&scope.module_id)?.calls.get(&span?)?;
-        let constrained = constraint_vars(&pending.constraints);
-        let evidence: BTreeMap<String, Ty> = vars
-            .iter()
-            .filter(|(var, _)| constrained.contains(var.as_str()))
-            .map(|(var, ty)| (var.clone(), subst_evidence(ty, &scope.evidence)))
-            .collect();
-        (!evidence.is_empty() && !evidence.values().any(ty_is_open)).then_some(evidence)
-    }
-
-    /// Lowers (once per evidence) a copy of the constrained function `fn_name`
-    /// whose standard method references use `evidence`.
-    fn ensure_evidence_spec(
-        &mut self,
-        fn_name: &str,
-        evidence: BTreeMap<String, Ty>,
-        bag: &mut DiagnosticBag,
-    ) -> Option<String> {
-        let key = (
-            fn_name.to_owned(),
-            evidence
-                .iter()
-                .map(|(var, ty)| format!("{var}={ty}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        if let Some(spec_name) = self.evidence_specs.get(&key) {
-            return Some(spec_name.clone());
-        }
-        let pending = self.constrained_fns.get(fn_name)?.clone();
-        let spec_name = format!("{fn_name}__ev_{}", self.next_id);
-        self.next_id += 1;
-        self.evidence_specs.insert(key, spec_name.clone());
-        let arity = pending.eqs.first().map_or(0, |e| e.params.len());
-        self.fn_arities.insert(spec_name.clone(), arity);
-        let return_type = pending
-            .full_sig
-            .as_ref()
-            .map(|t| return_type_after_arity(t, arity));
-        let mut var_types = BTreeMap::new();
-        if let Some(sig) = &pending.full_sig {
-            let empty_map = BTreeMap::new();
-            for (idx, ty_opt) in collect_param_type_heads(sig, arity, &empty_map)
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(t) = ty_opt {
-                    var_types.insert(format!("_arg_{idx}"), t);
-                }
-            }
-        }
-        let scope = FnLowerScope {
-            module_id: pending.module_id,
-            module_renames: pending.module_renames,
-            qualified_aliases: pending.qualified_aliases,
-            where_fns: BTreeMap::new(),
-            var_types,
-            var_type_exprs: BTreeMap::new(),
-            spec_type_map: BTreeMap::new(),
-            dict_params: BTreeMap::new(),
-            evidence,
-        };
-        if let Ok(func) = lower_function(
-            self,
-            &spec_name,
-            false,
-            return_type,
-            &pending.eqs,
-            &scope,
-            bag,
-        ) {
-            self.extra_funcs.push(func);
-        }
-        Some(spec_name)
-    }
-
-    fn ensure_monomorphic_spec(
-        &mut self,
-        fn_name: &str,
-        ty_key: &str,
-        bag: &mut DiagnosticBag,
-    ) -> Option<String> {
-        let pending = self.constrained_fns.get(fn_name)?.clone();
-        let spec_name = format!("{fn_name}__mono_{ty_key}");
-        if self.mono_generated.contains(&spec_name) {
-            return Some(spec_name);
-        }
-        self.mono_generated.insert(spec_name.clone());
-        let arity = pending.eqs.first().map_or(0, |e| e.params.len());
-        self.fn_arities.insert(spec_name.clone(), arity);
-
-        let mut spec_type_map = BTreeMap::new();
-        for c in &pending.constraints {
-            for a in &c.args {
-                if let TypeExpr::Var(v) = &a.node {
-                    spec_type_map.insert(v.clone(), ty_key.to_owned());
-                }
-            }
-        }
-        let return_type = pending
-            .full_sig
-            .as_ref()
-            .map(|t| return_type_after_arity(t, arity));
-        let mut var_types = BTreeMap::new();
-        if let Some(sig) = &pending.full_sig {
-            let param_tys = collect_param_type_heads(sig, arity, &spec_type_map);
-            for (idx, ty_opt) in param_tys.into_iter().enumerate() {
-                if let Some(t) = ty_opt {
-                    var_types.insert(format!("_arg_{idx}"), t);
-                }
-            }
-        }
-        let scope = FnLowerScope {
-            module_id: pending.module_id,
-            module_renames: pending.module_renames,
-            qualified_aliases: pending.qualified_aliases,
-            where_fns: BTreeMap::new(),
-            var_types,
-            var_type_exprs: BTreeMap::new(),
-            spec_type_map,
-            dict_params: BTreeMap::new(),
-            evidence: BTreeMap::new(),
-        };
-        if let Ok(func) = lower_function(
-            self,
-            &spec_name,
-            false,
-            return_type,
-            &pending.eqs,
-            &scope,
-            bag,
-        ) {
-            self.extra_funcs.push(func);
-        }
-        Some(spec_name)
-    }
 }
 
 /// Type variables that the class constraints of a signature mention.
@@ -997,8 +854,10 @@ fn lower_modules_to_mcore_internal(
     resolve_stdlib_refs: bool,
     haskell_bundle: Option<&CompiledHaskellBundle>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
+    let class_sites = class_sites.unwrap_or_default();
+    let copies = Copies::new(&class_sites);
     let mut ctx = LowerCtx {
-        class_sites: class_sites.unwrap_or_default(),
+        class_sites,
         base_ctors: default_ctors(),
         ctors: BTreeMap::new(),
         module_ctors: BTreeMap::new(),
@@ -1012,8 +871,7 @@ fn lower_modules_to_mcore_internal(
         method_to_class: BTreeMap::new(),
         instance_methods: BTreeMap::new(),
         constrained_fns: BTreeMap::new(),
-        mono_generated: BTreeSet::new(),
-        evidence_specs: BTreeMap::new(),
+        copies,
         func_constraints: BTreeMap::new(),
         next_id: 0,
         extra_funcs: Vec::new(),
@@ -1287,7 +1145,23 @@ fn lower_modules_to_mcore_internal(
 
         // Collect instances using this module's renames.
         for decl in &m_in.module.decls {
+            if let Decl::Class {
+                params,
+                methods,
+                defaults,
+                ..
+            } = &decl.node
+            {
+                ctx.add_default_bodies(
+                    decl.span,
+                    params,
+                    methods,
+                    defaults,
+                    &BodyOrigin::new(m_in, &mod_renames),
+                );
+            }
             if let Decl::Instance {
+                constraints,
                 class_name,
                 args,
                 methods,
@@ -1305,8 +1179,33 @@ fn lower_modules_to_mcore_internal(
                         .or_default()
                         .push(m.node.clone());
                 }
+                let declared = ctx.declared_instance(&m_in.module_id, decl.span);
+                // The methods of an instance with a context are copied where they are used
+                // (Emet ADR 0155). No reference selects a standard instance of the program.
+                let copied = declared
+                    .as_ref()
+                    .is_some_and(|instance| instance.has_context)
+                    || (declared.is_none()
+                        && !ctx.class_sites.is_empty()
+                        && !constraints.is_empty()
+                        && !ctx.classes.contains_key(class_name));
                 for (mname, meqs) in inst_groups {
-                    let inst_fn_name = format!("__inst_{class_name}_{type_key}_{mname}");
+                    let mut inst_fn_name = format!("__inst_{class_name}_{type_key}_{mname}");
+                    if ctx.fn_arities.contains_key(&inst_fn_name) {
+                        inst_fn_name = ctx.fresh(&inst_fn_name);
+                    }
+                    if let Some(instance) = &declared {
+                        ctx.copies.add_method(
+                            instance.id.clone(),
+                            &inst_fn_name,
+                            &mname,
+                            &meqs,
+                            &BodyOrigin::new(m_in, &mod_renames),
+                        );
+                    }
+                    if copied {
+                        continue;
+                    }
                     let arity = meqs.first().map_or(0, |e| e.params.len());
                     ctx.fn_arities.insert(inst_fn_name.clone(), arity);
                     ctx.instance_methods.insert(
@@ -1323,7 +1222,9 @@ fn lower_modules_to_mcore_internal(
                     });
                 }
                 // Fill defaults for unimplemented methods in this instance.
-                if let Some(cmeta) = ctx.classes.get(class_name).cloned() {
+                if declared.is_none()
+                    && let Some(cmeta) = ctx.classes.get(class_name).cloned()
+                {
                     for mname in &cmeta.method_order {
                         if !ctx.instance_methods.contains_key(&(
                             class_name.clone(),
@@ -1399,7 +1300,8 @@ fn lower_modules_to_mcore_internal(
             var_type_exprs: BTreeMap::new(),
             spec_type_map,
             dict_params: BTreeMap::new(),
-            evidence: BTreeMap::new(),
+            evidence: Evidence::new(),
+            without_evidence: false,
         };
         let func = lower_function(
             &mut ctx,
@@ -1462,7 +1364,8 @@ fn lower_modules_to_mcore_internal(
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params: BTreeMap::new(),
-                evidence: BTreeMap::new(),
+                evidence: Evidence::new(),
+                without_evidence: false,
             };
             let func = lower_function(
                 &mut ctx,
@@ -1493,7 +1396,8 @@ fn lower_modules_to_mcore_internal(
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params,
-                evidence: BTreeMap::new(),
+                evidence: Evidence::new(),
+                without_evidence: true,
             };
             let mut func = lower_function(
                 &mut ctx,
@@ -1511,6 +1415,8 @@ fn lower_modules_to_mcore_internal(
             funcs.push(func);
         }
     }
+    ctx.current_origin = None;
+    ctx.lower_copies(&mut bag);
     funcs.extend(ctx.extra_funcs);
 
     if bag.has_errors(false) {
@@ -3322,24 +3228,11 @@ fn lower_expr(
                 .get(v)
                 .cloned()
                 .unwrap_or_else(|| v.clone());
-            if let Some(evidence) = ctx.call_evidence(&resolved, span, scope)
-                && let Some(spec_fn) = ctx.ensure_evidence_spec(&resolved, evidence, bag)
+            if let Some(copy) = ctx
+                .declared_method(v, span, scope, bag)
+                .or_else(|| ctx.constrained_call(&resolved, span, scope, bag))
             {
-                resolved = spec_fn;
-            } else if let Some(cm) = ctx.method_to_class.get(&resolved).cloned()
-                && let Some(ty_key) = span.and_then(|sp| {
-                    ctx.class_sites.get(&scope.module_id)?.instance_head(
-                        sp,
-                        &cm.class_name,
-                        &scope.evidence,
-                    )
-                })
-                && let Some(inst_fn) = ctx
-                    .instance_methods
-                    .get(&(cm.class_name, ty_key, resolved.clone()))
-                    .cloned()
-            {
-                resolved = inst_fn;
+                resolved = copy;
             }
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
                 ctx.ensure_typeclass_builtin(&resolved);
@@ -3980,15 +3873,16 @@ fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut B
 }
 
 fn class_method_target(
-    ctx: &LowerCtx,
+    ctx: &mut LowerCtx,
     expr: &Expr,
     span: Option<ByteRange>,
     scope: &FnLowerScope,
 ) -> Option<(String, usize)> {
-    let sites = ctx
-        .class_sites
-        .get(&scope.module_id)?
-        .site(span?, &scope.evidence)?;
+    let sites = ctx.class_sites.get(&scope.module_id)?.site(
+        span?,
+        ctx.copies.types_mut(),
+        &scope.evidence,
+    )?;
     let sites = &sites;
     let name = match expr {
         Expr::Var(v) if !scope.var_types.contains_key(v) && !scope.where_fns.contains_key(v) => {
@@ -4070,14 +3964,17 @@ fn class_method_target(
 /// monoid is itself a list, `foldMap f` is `List.concatMap f`, which needs no
 /// `Monoid` methods; otherwise it is `List.foldMap`.
 fn list_fold_map_target(
-    ctx: &LowerCtx,
+    ctx: &mut LowerCtx,
     span: Option<ByteRange>,
     scope: &FnLowerScope,
 ) -> &'static str {
     let monoid = span.and_then(|sp| {
-        ctx.class_sites
-            .get(&scope.module_id)?
-            .instance_head(sp, "Monoid", &scope.evidence)
+        ctx.class_sites.get(&scope.module_id)?.instance_head(
+            sp,
+            "Monoid",
+            ctx.copies.types_mut(),
+            &scope.evidence,
+        )
     });
     if monoid.as_deref() == Some("List") {
         "List.concatMap"
@@ -4268,23 +4165,20 @@ fn lower_app_chain(
                 .cloned()
                 .unwrap_or_else(|| name.clone());
 
-            // 1. Class method call resolution (type-checker site, monomorphic spec, concrete argument inference, or dictionary).
+            // 1. Class method call resolution: the instance that the type checker's types
+            //    select (Emet ADR 0155), or without them a guess from the enclosing
+            //    specialization and the argument, or the dictionary.
+            if let Some(method) = ctx.declared_method(name, head_span, scope, bag) {
+                let arity = ctx.fn_arities.get(&method).copied().unwrap_or(args.len());
+                return Ok(build_saturated_call(method, args, arity, tail_pos));
+            }
             if let Some(cm) = ctx.method_to_class.get(&resolved).cloned() {
-                let site_ty = head_span.and_then(|sp| {
-                    ctx.class_sites.get(&scope.module_id)?.instance_head(
-                        sp,
-                        &cm.class_name,
-                        &scope.evidence,
-                    )
+                let inferred_ty = scope.spec_type_map.values().next().cloned().or_else(|| {
+                    let pos = cm.dispatch_arg_pos.unwrap_or(0);
+                    rev_args
+                        .get(pos)
+                        .and_then(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
                 });
-                let inferred_ty = site_ty
-                    .or_else(|| scope.spec_type_map.values().next().cloned())
-                    .or_else(|| {
-                        let pos = cm.dispatch_arg_pos.unwrap_or(0);
-                        rev_args
-                            .get(pos)
-                            .and_then(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
-                    });
                 if let Some(ty_key) = inferred_ty
                     && let Some(inst_fn) = ctx
                         .instance_methods
@@ -4326,9 +4220,7 @@ fn lower_app_chain(
 
             // 2. Constrained polymorphic function call specialization, first
             //    with the evidence the type checker resolved (Emet ADR 0054).
-            if let Some(evidence) = ctx.call_evidence(&resolved, head_span, scope)
-                && let Some(spec_fn) = ctx.ensure_evidence_spec(&resolved, evidence, bag)
-            {
+            if let Some(spec_fn) = ctx.constrained_call(&resolved, head_span, scope, bag) {
                 let arity = ctx.fn_arities.get(&spec_fn).copied().unwrap_or(args.len());
                 return Ok(build_saturated_call(spec_fn, args, arity, tail_pos));
             }
@@ -4339,7 +4231,7 @@ fn lower_app_chain(
                         .find_map(|arg_e| infer_expr_type_head(ctx, &arg_e.node, scope))
                 });
                 if let Some(ty_key) = inferred_ty
-                    && let Some(spec_fn) = ctx.ensure_monomorphic_spec(&resolved, &ty_key, bag)
+                    && let Some(spec_fn) = ctx.head_specialization(&resolved, &ty_key)
                 {
                     let arity = ctx.fn_arities.get(&spec_fn).copied().unwrap_or(args.len());
                     return Ok(build_saturated_call(spec_fn, args, arity, tail_pos));
