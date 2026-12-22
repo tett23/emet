@@ -1,6 +1,7 @@
 #!/bin/sh
-# Measure release LSP budgets, warn on overruns (Emet ADR 0073), and check the
-# measurement plumbing with simulated CI data.
+# Measure release LSP budgets, warn on overruns (Emet ADR 0073), check the
+# parse count of `emet check` (Emet ADR 0138), and check the measurement
+# plumbing with simulated CI data.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -30,6 +31,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
         lsp["sh scripts/bench/lsp-budget.sh completion"]
         mock_ci = "sh scripts/ci/ci-latency.sh p95"
         skip_budget = "sh scripts/ci/test-skip-count.sh"
+        parse_count = "sh scripts/bench/check-parse-count.sh"
     }
     function fail(message) {
         print "validate-budgets: " message > "/dev/stderr"
@@ -58,6 +60,11 @@ LC_ALL=C awk -F "$(printf '\037')" '
                 if ($5 != "0" || $8 + 0 != 0) {
                     fail("skipped test count must be 0, got: " $8)
                 }
+            } else if (command == parse_count) {
+                # The parses besides the stdlib modules of `emet check` (Emet ADR 0138).
+                if ($5 != "2" || $8 + 0 > 2) {
+                    fail("emet check parse count must be at most 2, got: " $8)
+                }
             } else {
                 fail("unexpected measurement: " command)
             }
@@ -70,6 +77,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
         }
         if (seen[mock_ci] != 1) fail("expected one simulated CI measurement")
         if (seen[skip_budget] != 1) fail("expected one skipped test count measurement")
+        if (seen[parse_count] != 1) fail("expected one emet check parse count measurement")
         exit failed
     }
 ' "$tmp/result"
