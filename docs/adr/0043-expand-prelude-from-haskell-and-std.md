@@ -1,6 +1,6 @@
 # ADR 0043: Haskell Prelude 準拠関数の追加および `std` からの無修飾再公開拡充
 
-Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"}]
+Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"},{"part":"実装しないこと","by":["docs/adr/0146-add-float-and-double-types.md"],"kind":"replace","note":"exp などの数学関数を導入しない部分を置き換える。関数は Prelude には加えない"}]
 
 ## 文脈
 

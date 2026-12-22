@@ -1,6 +1,6 @@
 # ADR 0103: mimoid 経由での無拡張 Haskell モジュール直接 import と相互再帰
 
-Status: accepted
+Status: superseded [{"part":"実装すること / 原則型注釈不要の型環境取り込み","by":["docs/adr/0141-convert-or-reject-haskell-boundary-types.md"],"kind":"replace","note":"型クラス制約を持つ関数を Emet から呼べるとする部分を、E03006 での拒否に置き換える"},{"part":"実装すること 4","by":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"],"kind":"supplement","note":"Haskell の値を遅延のまま受け取り、Haskell の関数の引数の評価を遅らせる規則を具体的に定める"},{"part":"実装すること 3、4","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"Haskell の型を Emet の型に自動で変換せず、別の型として見せる"}]
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0025: `mimoid` クレートのライブラリ統合、`MCOR` v2 対応、および埋め込み AOT コンパイル API
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md"],"kind":"supplement","note":"mimoid 最新 PoC への rev 更新、MCOR v2 拡張フラグ 0x001F とタグ 25..=29、LetRec 降下、およびマルチ .mcor 静的リンクを追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md"],"kind":"supplement","note":"mimoid 最新 PoC への rev 更新、MCOR v2 拡張フラグ 0x001F とタグ 25..=29、LetRec 降下、およびマルチ .mcor 静的リンクを追加"},{"part":"実装すること、I3、不変条件の表、テスト設計","by":["docs/adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md"],"kind":"replace","note":"整数のリテラルを E09001 で拒む境を、65 語以上から 65537 語以上に変える"}]
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0136: mCore への変換で、局所の定義の優先、ガードの外れ、Foldable のメソッドを直し、未解決の組み込みを 0 にしない
 
-Status: accepted-pending {"depends":["https://github.com/tett23/mimoid/blob/main/docs/adr/0163-reject-unknown-builtins-and-abort-on-match-failure.md"]}
+Status: superseded-pending {"changes":[{"part":"未解決の組み込みをビルド時に拒む","by":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"],"kind":"replace","note":"「演算」の表にある整数の組み込みは、拒まずに計算する"},{"part":"未解決の組み込みをビルド時に拒む","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"supplement","note":"選んだ組み込みのメソッドに実装も Emet の本体も無ければ、emet が位置を示す E09008 で拒む"}],"depends":["https://github.com/tett23/mimoid/blob/main/docs/adr/0163-reject-unknown-builtins-and-abort-on-match-failure.md"]}
 
 ## 文脈
 

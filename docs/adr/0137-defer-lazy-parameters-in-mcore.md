@@ -1,6 +1,6 @@
 # ADR 0137: `lazy` を付けた引数を、mCore を通るバックエンドでも呼び出しの時点で評価しない
 
-Status: accepted {"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
+Status: superseded {"changes":[{"part":"対象の呼び出し、I4、I5","by":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"],"kind":"replace","note":"Haskell の関数の引数を、lazy と宣言した引数とみなす例外を足す"}],"depends":["docs/adr/0134-keep-explicit-lazy-thunks.md"]}
 
 ## 文脈
 

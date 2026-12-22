@@ -1,6 +1,6 @@
 # ADR 0112: Haskell 標準ライブラリ専用名前空間 hs:: の導入
 
-Status: accepted
+Status: superseded [{"part":"実装すること 4","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"境界の型への対応を根拠に型を共有する点をやめ、同じ Haskell の型を全て同じ型とする"}]
 
 ## 文脈
 
