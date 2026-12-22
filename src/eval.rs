@@ -8,6 +8,7 @@
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
 mod typeclassopedia;
+mod unit;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -32,12 +33,16 @@ use crate::packed::{ByteSlice, TextSlice};
 mod packed_values;
 use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
-    BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern, Spanned,
-    TypeExpr, WhereItem, parse_module,
+    BinOp, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
+    Spanned, TypeExpr, TypeParam, VisibilitySpec, WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::typesys::{
     ResolvedClassSites, Ty, check_module_for_lowering, concretize, head_con_name, subst_evidence,
+};
+pub(crate) use unit::{
+    EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
+    invoke_unit_callable, invoke_unit_test_tree, take_haskell_failure,
 };
 
 /// Default deterministic evaluation step budget.
@@ -152,6 +157,8 @@ pub struct ReplEvalResult {
 pub struct ResolvedEvalImport {
     pub target_key: String,
     pub items: crate::syntax::ImportItems,
+    /// Whether `alias::name` can name the module. A relative import gives it no alias.
+    pub qualified: bool,
 }
 
 /// Prepared imported module unit for multi-module evaluation (ADR 0022).
@@ -253,9 +260,17 @@ impl EvalExprRef {
 enum EvalGlobalTarget {
     Unresolved,
     FnIdx(usize),
-    ClassMethod { name: Rc<str>, idx: usize },
-    Builtin { canonical: Rc<str>, arity: usize },
+    ClassMethod {
+        name: Rc<str>,
+        idx: usize,
+    },
+    Builtin {
+        canonical: Rc<str>,
+        arity: usize,
+    },
     HostFnIdx(usize),
+    /// A name that the module of an [`EvalUnit`] cannot use (Emet ADR 0145).
+    Missing,
 }
 
 #[derive(Debug, Clone)]
@@ -1274,6 +1289,11 @@ struct Program {
     qualified_host_functions: BTreeMap<String, BTreeMap<String, HostFnBinding>>,
     custom_host_effects: BTreeSet<String>,
     cached_top_env: Env,
+    /// The scope of each module of an [`EvalUnit`] (Emet ADR 0145). Empty for a program of
+    /// one standalone module and for the programs of the REPL and the embedding API.
+    scopes: BTreeMap<String, unit::ModuleScope>,
+    class_sites: Arc<BTreeMap<String, ResolvedClassSites>>,
+    haskell_names: Arc<BTreeMap<String, BTreeMap<String, HaskellName>>>,
 }
 
 impl Program {
@@ -1300,7 +1320,6 @@ impl Program {
         entry_module_key: &str,
         class_sites: Option<&BTreeMap<String, ResolvedClassSites>>,
     ) -> Self {
-        let mut sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
         let mut derived_functors = BTreeSet::from(["Down".to_owned()]);
@@ -1700,7 +1719,6 @@ impl Program {
             if is_empty_only {
                 continue;
             }
-            let mut dep_sig_lazy: BTreeMap<String, Vec<bool>> = BTreeMap::new();
             let mut dep_sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
             let mut dep_pub_names = BTreeSet::new();
             let mut dep_eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
@@ -1836,7 +1854,6 @@ impl Program {
                         if *vis != crate::syntax::VisibilitySpec::Private {
                             dep_pub_names.insert(name.clone());
                         }
-                        dep_sig_lazy.insert(name.clone(), extract_sig_laziness(&ty.node));
                         dep_sig_ret.insert(name.clone(), ty.node.clone());
                     }
                     Decl::Data {
@@ -1846,39 +1863,16 @@ impl Program {
                         ctors: cs,
                         ..
                     } if *vis != crate::syntax::VisibilitySpec::Private => {
-                        let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                        for (ord_idx, c) in cs.iter().enumerate() {
-                            ctor_order.insert(c.node.name.clone(), ord_idx);
-                            let (arity, field_names, field_types) = match &c.node.kind {
-                                CtorKind::Positional(args) => (
-                                    args.len(),
-                                    None,
-                                    args.iter().map(|a| a.node.clone()).collect(),
-                                ),
-                                CtorKind::Record(fields) => (
-                                    fields.len(),
-                                    Some(fields.iter().map(|f| f.node.name.clone()).collect()),
-                                    fields.iter().map(|f| f.node.ty.node.clone()).collect(),
-                                ),
-                                CtorKind::Gadt(ty) => {
-                                    let ftys = extract_gadt_field_types(&ty.node);
-                                    (ftys.len(), None, ftys)
-                                }
-                            };
-                            let cdef = CtorDef {
-                                type_name: name.clone(),
-                                ctor_name: c.node.name.clone(),
-                                type_module: Some(imp_mod.module_key.clone()),
-                                arity,
-                                field_names,
-                                type_params: pnames.clone(),
-                                field_types,
-                            };
+                        for (ord_idx, cdef) in data_ctor_defs(name, params, cs, &imp_mod.module_key)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            ctor_order.insert(cdef.ctor_name.clone(), ord_idx);
                             module_ctors
                                 .entry(imp_mod.module_key.clone())
                                 .or_default()
-                                .insert(c.node.name.clone(), cdef.clone());
-                            ctors.insert(c.node.name.clone(), cdef);
+                                .insert(cdef.ctor_name.clone(), cdef.clone());
+                            ctors.insert(cdef.ctor_name.clone(), cdef);
                         }
                     }
                     Decl::Class {
@@ -1960,6 +1954,7 @@ impl Program {
             }
 
             let dep_ctx = LowerCtx {
+                scope: None,
                 class_sites: class_sites.and_then(|sites| sites.get(&imp_mod.module_key)),
                 in_captured_module: true,
                 fn_indices: &dep_fn_indices,
@@ -1971,7 +1966,6 @@ impl Program {
                 op_to_effect: &op_to_effect,
                 custom_host_effects: &custom_host_effects,
             };
-            let empty_locals = BTreeSet::new();
 
             for pcls in dep_pending_classes {
                 let PendingClassDecl {
@@ -1981,18 +1975,7 @@ impl Program {
                     default_eqs: opt_eqs,
                 } = pcls;
                 let default_fn = opt_eqs.map(|eqs| {
-                    let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
-                    let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
-                    Rc::new(FnDef {
-                        name: mname.clone(),
-                        arity,
-                        lazy_params,
-                        return_type: None,
-                        return_type_hint: None,
-                        equations: lowered_eqs,
-                        raw_equations: Rc::from(eqs),
-                        captured_env: Some(dep_env.clone()),
-                    })
+                    method_fn_def(mname.clone(), arity, eqs, &dep_ctx, Some(dep_env.clone()))
                 });
                 class_methods.insert(
                     mname,
@@ -2009,18 +1992,8 @@ impl Program {
             for (head_name, inst_groups) in dep_pending_instances {
                 for (mname, eqs) in inst_groups {
                     let arity = eqs.first().map_or(0, |e| e.params.len());
-                    let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
-                    let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
-                    let fn_def = Rc::new(FnDef {
-                        name: format!("{mname}@{head_name}"),
-                        arity,
-                        lazy_params,
-                        return_type: None,
-                        return_type_hint: None,
-                        equations: lowered_eqs,
-                        raw_equations: Rc::from(eqs),
-                        captured_env: Some(dep_env.clone()),
-                    });
+                    let name = format!("{mname}@{head_name}");
+                    let fn_def = method_fn_def(name, arity, eqs, &dep_ctx, Some(dep_env.clone()));
                     if let Some(disp) = class_methods.get_mut(&mname) {
                         disp.instances.insert(head_name.clone(), fn_def);
                     }
@@ -2029,29 +2002,8 @@ impl Program {
 
             let mut dep_fns: BTreeMap<String, Rc<FnDef>> = BTreeMap::new();
             for (name, eqs) in dep_eq_groups {
-                let arity = eqs.first().map_or(0, |e| e.params.len());
-                let mut lazy_params = dep_sig_lazy.get(&name).cloned().unwrap_or_default();
-                lazy_params.resize(arity, false);
-                for eq in &eqs {
-                    for (i, p) in eq.params.iter().enumerate() {
-                        if matches!(p.node, Pattern::Lazy(_)) {
-                            lazy_params[i] = true;
-                        }
-                    }
-                }
-                let return_type = dep_sig_ret.get(&name).map(|t| extract_ret_type(t, arity));
-                let return_type_hint = return_type.as_ref().and_then(type_expr_hint_from);
-                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &dep_ctx);
-                let fn_def = Rc::new(FnDef {
-                    name: name.clone(),
-                    arity,
-                    lazy_params: Rc::from(lazy_params),
-                    return_type,
-                    return_type_hint,
-                    equations: lowered_eqs,
-                    raw_equations: Rc::from(eqs),
-                    captured_env: Some(dep_env.clone()),
-                });
+                let sig = dep_sig_ret.get(&name);
+                let fn_def = top_fn_def(&name, eqs, sig, &dep_ctx, Some(dep_env.clone()));
                 let idx = dep_fn_table.len();
                 fn_ptr_to_idx.insert(Rc::as_ptr(&fn_def) as usize, idx);
                 dep_fn_table.push(Rc::clone(&fn_def));
@@ -2112,7 +2064,6 @@ impl Program {
                     }
                 }
                 Decl::TypeSig { name, ty, .. } => {
-                    sig_lazy.insert(name.clone(), extract_sig_laziness(&ty.node));
                     sig_ret.insert(name.clone(), ty.node.clone());
                 }
                 Decl::Data {
@@ -2144,39 +2095,16 @@ impl Program {
                             }
                         }
                     }
-                    let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                    for (ord_idx, c) in cs.iter().enumerate() {
-                        ctor_order.insert(c.node.name.clone(), ord_idx);
-                        let (arity, field_names, field_types) = match &c.node.kind {
-                            CtorKind::Positional(args) => (
-                                args.len(),
-                                None,
-                                args.iter().map(|a| a.node.clone()).collect(),
-                            ),
-                            CtorKind::Record(fields) => (
-                                fields.len(),
-                                Some(fields.iter().map(|f| f.node.name.clone()).collect()),
-                                fields.iter().map(|f| f.node.ty.node.clone()).collect(),
-                            ),
-                            CtorKind::Gadt(ty) => {
-                                let ftys = extract_gadt_field_types(&ty.node);
-                                (ftys.len(), None, ftys)
-                            }
-                        };
-                        let cdef = CtorDef {
-                            type_name: name.clone(),
-                            ctor_name: c.node.name.clone(),
-                            type_module: Some(entry_module_key.to_owned()),
-                            arity,
-                            field_names,
-                            type_params: pnames.clone(),
-                            field_types,
-                        };
+                    for (ord_idx, cdef) in data_ctor_defs(name, params, cs, entry_module_key)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctor_order.insert(cdef.ctor_name.clone(), ord_idx);
                         module_ctors
                             .entry(entry_module_key.to_owned())
                             .or_default()
-                            .insert(c.node.name.clone(), cdef.clone());
-                        ctors.insert(c.node.name.clone(), cdef);
+                            .insert(cdef.ctor_name.clone(), cdef.clone());
+                        ctors.insert(cdef.ctor_name.clone(), cdef);
                     }
                 }
                 Decl::Class {
@@ -2277,6 +2205,7 @@ impl Program {
         }
 
         let main_ctx = LowerCtx {
+            scope: None,
             class_sites: class_sites.and_then(|sites| sites.get(entry_module_key)),
             in_captured_module: false,
             fn_indices: &fn_indices,
@@ -2288,42 +2217,20 @@ impl Program {
             op_to_effect: &op_to_effect,
             custom_host_effects: &custom_host_effects,
         };
-        let empty_locals = BTreeSet::new();
 
         for (mname, arity, opt_eqs) in main_pending_classes {
             if let Some(eqs) = opt_eqs
                 && let Some(disp) = class_methods.get_mut(&mname)
             {
-                let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
-                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
-                disp.default_fn = Some(Rc::new(FnDef {
-                    name: mname,
-                    arity,
-                    lazy_params,
-                    return_type: None,
-                    return_type_hint: None,
-                    equations: lowered_eqs,
-                    raw_equations: Rc::from(eqs),
-                    captured_env: None,
-                }));
+                disp.default_fn = Some(method_fn_def(mname, arity, eqs, &main_ctx, None));
             }
         }
 
         for (head_name, inst_groups) in main_pending_instances {
             for (mname, eqs) in inst_groups {
                 let arity = eqs.first().map_or(0, |e| e.params.len());
-                let lazy_params: Rc<[bool]> = Rc::from(vec![false; arity]);
-                let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
-                let fn_def = Rc::new(FnDef {
-                    name: format!("{mname}@{head_name}"),
-                    arity,
-                    lazy_params,
-                    return_type: None,
-                    return_type_hint: None,
-                    equations: lowered_eqs,
-                    raw_equations: Rc::from(eqs),
-                    captured_env: None,
-                });
+                let name = format!("{mname}@{head_name}");
+                let fn_def = method_fn_def(name, arity, eqs, &main_ctx, None);
                 if let Some(disp) = class_methods.get_mut(&mname) {
                     disp.instances.insert(head_name.clone(), fn_def);
                 }
@@ -2331,32 +2238,8 @@ impl Program {
         }
 
         for (name, eqs) in eq_groups {
-            let arity = eqs.first().map_or(0, |e| e.params.len());
-            let mut lazy_params = sig_lazy.get(&name).cloned().unwrap_or_default();
-            lazy_params.resize(arity, false);
-            for eq in &eqs {
-                for (i, p) in eq.params.iter().enumerate() {
-                    if matches!(p.node, Pattern::Lazy(_)) {
-                        lazy_params[i] = true;
-                    }
-                }
-            }
-            let return_type = sig_ret.get(&name).map(|t| extract_ret_type(t, arity));
-            let return_type_hint = return_type.as_ref().and_then(type_expr_hint_from);
-            let lowered_eqs = lower_fun_eqs(&eqs, &empty_locals, &main_ctx);
-            functions.insert(
-                name.clone(),
-                Rc::new(FnDef {
-                    name,
-                    arity,
-                    lazy_params: Rc::from(lazy_params),
-                    return_type,
-                    return_type_hint,
-                    equations: lowered_eqs,
-                    raw_equations: Rc::from(eqs),
-                    captured_env: None,
-                }),
-            );
+            let fn_def = top_fn_def(&name, eqs, sig_ret.get(&name), &main_ctx, None);
+            functions.insert(name, fn_def);
         }
 
         let mut fn_table = dep_fn_table;
@@ -2392,6 +2275,9 @@ impl Program {
             qualified_host_functions,
             custom_host_effects,
             cached_top_env,
+            scopes: BTreeMap::new(),
+            class_sites: Arc::default(),
+            haskell_names: Arc::default(),
         }
     }
 
@@ -2423,7 +2309,92 @@ fn build_top_env(functions: &BTreeMap<String, Rc<FnDef>>, entry_module_key: &str
     Env::module_scope(bindings, entry_module_key.to_owned())
 }
 
+/// The constructors that a `data` declaration of the module `module_key` defines.
+fn data_ctor_defs(
+    type_name: &str,
+    params: &[TypeParam],
+    ctors: &[Spanned<DataCtor>],
+    module_key: &str,
+) -> Vec<CtorDef> {
+    let type_params: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+    ctors
+        .iter()
+        .map(|c| {
+            let (field_names, field_types): (_, Vec<TypeExpr>) = match &c.node.kind {
+                CtorKind::Positional(args) => (None, args.iter().map(|a| a.node.clone()).collect()),
+                CtorKind::Record(fields) => (
+                    Some(fields.iter().map(|f| f.node.name.clone()).collect()),
+                    fields.iter().map(|f| f.node.ty.node.clone()).collect(),
+                ),
+                CtorKind::Gadt(ty) => (None, extract_gadt_field_types(&ty.node)),
+            };
+            CtorDef {
+                type_name: type_name.to_owned(),
+                ctor_name: c.node.name.clone(),
+                type_module: Some(module_key.to_owned()),
+                arity: field_types.len(),
+                field_names,
+                type_params: type_params.clone(),
+                field_types,
+            }
+        })
+        .collect()
+}
+
+/// The top-level function `name` with the equations `eqs` and the signature `sig`.
+fn top_fn_def(
+    name: &str,
+    eqs: Vec<FunEq>,
+    sig: Option<&TypeExpr>,
+    ctx: &LowerCtx<'_>,
+    captured_env: Option<Env>,
+) -> Rc<FnDef> {
+    let arity = eqs.first().map_or(0, |e| e.params.len());
+    let mut lazy_params = sig.map(extract_sig_laziness).unwrap_or_default();
+    lazy_params.resize(arity, false);
+    for eq in &eqs {
+        for (i, p) in eq.params.iter().enumerate() {
+            if matches!(p.node, Pattern::Lazy(_)) {
+                lazy_params[i] = true;
+            }
+        }
+    }
+    let return_type = sig.map(|t| extract_ret_type(t, arity));
+    Rc::new(FnDef {
+        name: name.to_owned(),
+        arity,
+        lazy_params: Rc::from(lazy_params),
+        return_type_hint: return_type.as_ref().and_then(type_expr_hint_from),
+        return_type,
+        equations: lower_fun_eqs(&eqs, &BTreeSet::new(), ctx),
+        raw_equations: Rc::from(eqs),
+        captured_env,
+    })
+}
+
+/// The function of a class method: a default, or the definition of an instance.
+fn method_fn_def(
+    name: String,
+    arity: usize,
+    eqs: Vec<FunEq>,
+    ctx: &LowerCtx<'_>,
+    captured_env: Option<Env>,
+) -> Rc<FnDef> {
+    Rc::new(FnDef {
+        name,
+        arity,
+        lazy_params: Rc::from(vec![false; arity]),
+        return_type: None,
+        return_type_hint: None,
+        equations: lower_fun_eqs(&eqs, &BTreeSet::new(), ctx),
+        raw_equations: Rc::from(eqs),
+        captured_env,
+    })
+}
+
 struct LowerCtx<'a> {
+    /// The scope of the module of an [`EvalUnit`] that wrote the expression.
+    scope: Option<&'a unit::ModuleScope>,
     class_sites: Option<&'a ResolvedClassSites>,
     in_captured_module: bool,
     fn_indices: &'a BTreeMap<String, usize>,
@@ -2441,6 +2412,7 @@ impl<'a> LowerCtx<'a> {
         static EMPTY_DEP_BUILTINS: std::sync::OnceLock<BTreeMap<String, (String, usize)>> =
             std::sync::OnceLock::new();
         Self {
+            scope: None,
             class_sites: None,
             in_captured_module: false,
             fn_indices: &program.fn_indices,
@@ -2470,9 +2442,15 @@ impl<'a> LowerCtx<'a> {
         if let Some(&idx) = self.fn_indices.get(name) {
             return EvalGlobalTarget::FnIdx(idx);
         }
+        if self
+            .scope
+            .is_some_and(|scope| scope.is_haskell_function(name))
+        {
+            return EvalGlobalTarget::Missing;
+        }
         if let Some(&idx) = self.class_method_indices.get(name) {
             return EvalGlobalTarget::ClassMethod {
-                name: Rc::from(name),
+                name: self.class_method_key(name),
                 idx,
             };
         }
@@ -2496,7 +2474,17 @@ impl<'a> LowerCtx<'a> {
         if let Some(&idx) = self.host_fn_indices.get(name) {
             return EvalGlobalTarget::HostFnIdx(idx);
         }
-        EvalGlobalTarget::Unresolved
+        match self.scope {
+            Some(_) => EvalGlobalTarget::Missing,
+            None => EvalGlobalTarget::Unresolved,
+        }
+    }
+
+    /// The name under which the program holds the class method that `name` refers to.
+    fn class_method_key(&self, name: &str) -> Rc<str> {
+        self.scope
+            .and_then(|scope| scope.class_method_keys.get(name).cloned())
+            .unwrap_or_else(|| Rc::from(name))
     }
 
     fn resolve_effect_name(&self, explicit: Option<&str>, op: &str) -> Option<Rc<str>> {
@@ -2924,6 +2912,19 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
                 evidence: Rc::new(evidence.clone()),
             });
         }
+        if ctx.scope.is_some()
+            && matches!(expr.node, Expr::Qualified(_) | Expr::FieldAccess { .. })
+            && let Some(evidence) = sites.calls.get(&expr.span)
+            && let EvalExpr::Var {
+                global_target: EvalGlobalTarget::FnIdx(fn_idx),
+                ..
+            } = &*lower_expr_node(expr, locals, ctx)
+        {
+            return EvalExprRef::new(EvalExpr::EvidenceFn {
+                fn_idx: *fn_idx,
+                evidence: Rc::new(evidence.clone()),
+            });
+        }
         // A class method whose instance was resolved by the type checker (Emet ADR 0078).
         if let Expr::Var(name) = &expr.node
             && !locals.contains(name)
@@ -2935,14 +2936,14 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
                 .and_then(|m| m.get(class_name))
             {
                 return EvalExprRef::new(EvalExpr::ClassMethodInstance {
-                    name: Rc::from(name.as_str()),
+                    name: ctx.class_method_key(name),
                     head: Rc::from(head.as_str()),
                     fallback: lower_expr_node(expr, locals, ctx),
                 });
             }
             if let Some(ty) = sites.params.get(&expr.span).and_then(|m| m.get(class_name)) {
                 return EvalExprRef::new(EvalExpr::ClassMethodEvidence {
-                    name: Rc::from(name.as_str()),
+                    name: ctx.class_method_key(name),
                     ty: ty.clone(),
                     fallback: lower_expr_node(expr, locals, ctx),
                 });
@@ -3044,6 +3045,10 @@ fn lower_expr_node(
                 && sym.chars().next().is_some_and(char::is_uppercase)
             {
                 EvalExpr::Con(Rc::from(sym.as_str()))
+            } else if let Some(scope) = ctx.scope
+                && let Some((sym, qualifier)) = segs.split_last()
+            {
+                scope.lower_qualified(&qualifier.join("::"), &segs[0], sym)
             } else {
                 let len = segs.len();
                 let mod_full: Rc<str> = if len >= 2 {
@@ -3123,6 +3128,14 @@ fn lower_expr_node(
             }
         }
         Expr::FieldAccess { target, field } => {
+            if let Some(scope) = ctx.scope
+                && let Some((root, rest)) = extract_field_chain(&target.node, field)
+                && !locals.contains(root)
+                && !scope.functions.contains_key(root)
+                && let Some(qualified) = scope.lower_field_chain(root, &rest)
+            {
+                return EvalExprRef::new(qualified);
+            }
             let lowered_target = lower_expr(target, locals, ctx);
             if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, field) {
                 let root_is_local = locals.contains(root_var);
@@ -5642,6 +5655,9 @@ impl<'a> Machine<'a> {
                 }
             }
             EvalGlobalTarget::Unresolved => self.resolve_global_by_name(name, tail),
+            EvalGlobalTarget::Missing => {
+                Err(Self::err("E02102", format!("unbound identifier `{name}`")))
+            }
         }
     }
 
@@ -5701,10 +5717,18 @@ impl<'a> Machine<'a> {
                 {
                     return self.resolve_var_from_env_val(val, tail);
                 }
+                if matches!(global_target, EvalGlobalTarget::Missing)
+                    && let Some(diagnostic) = self.program.haskell_failure(&env, name)
+                {
+                    return Err(diagnostic);
+                }
                 self.resolve_global_target(name, global_target, tail)
             }
             EvalExpr::Con(name) => {
                 let Some(cdef) = self.program.lookup_ctor(&env, name) else {
+                    if let Some(diagnostic) = self.program.haskell_failure(&env, name) {
+                        return Err(diagnostic);
+                    }
                     return Err(Self::err("E02102", format!("unbound constructor `{name}`")));
                 };
                 let val = if cdef.arity == 0 {
@@ -7444,6 +7468,9 @@ impl<'a> Machine<'a> {
                     }))
                 } else {
                     let Some(cdef) = self.program.lookup_ctor(&env, ctor_name.as_ref()) else {
+                        if let Some(diagnostic) = self.program.haskell_failure(&env, &ctor_name) {
+                            return Err(diagnostic);
+                        }
                         return Err(Self::err(
                             "E02102",
                             format!("unbound record constructor `{ctor_name}`"),
@@ -8218,7 +8245,10 @@ impl<'a> Machine<'a> {
         }
         Err(Self::err(
             "E02114",
-            format!("could not resolve instance for class method `{name}`"),
+            format!(
+                "could not resolve instance for class method `{}`",
+                name.rsplit("::").next().unwrap_or(name)
+            ),
         ))
     }
 
@@ -18646,6 +18676,16 @@ fn eval_binop(
     }
 }
 
+/// The position of the constructor `ctor` in its type. A name that two modules give
+/// different positions is only listed with the module (see [`unit`]).
+fn ctor_rank(order: &BTreeMap<String, usize>, module: Option<&str>, ctor: &str) -> usize {
+    order
+        .get(ctor)
+        .or_else(|| order.get(&unit::module_ctor_key(module, ctor)))
+        .copied()
+        .unwrap_or(0)
+}
+
 fn compare_vals(
     a: &RuntimeVal,
     b: &RuntimeVal,
@@ -18795,12 +18835,14 @@ fn compare_vals(
             RuntimeVal::Data {
                 type_name: t1,
                 ctor_name: c1,
+                type_module: m1,
                 fields: f1,
                 ..
             },
             RuntimeVal::Data {
                 type_name: t2,
                 ctor_name: c2,
+                type_module: m2,
                 fields: f2,
                 ..
             },
@@ -18808,8 +18850,8 @@ fn compare_vals(
             if t1 == "Down" && f1.len() == 1 && f2.len() == 1 {
                 return compare_vals(&f2[0], &f1[0], ctor_order);
             }
-            let o1 = ctor_order.get(c1).copied().unwrap_or(0);
-            let o2 = ctor_order.get(c2).copied().unwrap_or(0);
+            let o1 = ctor_rank(ctor_order, m1.as_deref(), c1);
+            let o2 = ctor_rank(ctor_order, m2.as_deref(), c2);
             if o1 != o2 {
                 return Ok(o1.cmp(&o2));
             }
@@ -19878,6 +19920,8 @@ pub enum FrozenVal {
         arity: usize,
         lazy_params: Vec<bool>,
         equations: Vec<FunEq>,
+        /// The module whose names the equations use.
+        module: Option<String>,
         captured_layers: Vec<FrozenLayer>,
         args: Vec<FrozenVal>,
     },
@@ -20007,22 +20051,22 @@ pub fn eval_module_binding_frozen(
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn eval_module_test_tree(
-    module: &Module,
-    fn_name: &str,
-    config: &EvalConfig,
-) -> Result<((FrozenVal, TestTreeSites), EvalStats), Diagnostic> {
-    eval_module_binding(module, fn_name, config, freeze_test_tree)
-}
-
-#[allow(clippy::result_large_err)]
 fn eval_module_binding<R>(
     module: &Module,
     fn_name: &str,
     config: &EvalConfig,
     freeze: impl FnOnce(&RuntimeVal) -> R,
 ) -> Result<(R, EvalStats), Diagnostic> {
-    let program = Program::from_module(module);
+    eval_program_binding(&Program::from_module(module), fn_name, config, freeze)
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_program_binding<R>(
+    program: &Program,
+    fn_name: &str,
+    config: &EvalConfig,
+    freeze: impl FnOnce(&RuntimeVal) -> R,
+) -> Result<(R, EvalStats), Diagnostic> {
     let Some(fn_def) = program.functions.get(fn_name).cloned() else {
         return Err(Diagnostic::error(
             DiagnosticCode::from_static("E02102"),
@@ -20030,7 +20074,7 @@ fn eval_module_binding<R>(
             format!("undefined binding `{fn_name}`"),
         ));
     };
-    let mut machine = Machine::new(&program, config, None);
+    let mut machine = Machine::new(program, config, None);
     let res = machine
         .run_function_raw(fn_def, Vec::new())
         .map_err(|b| *b)?;
@@ -20047,34 +20091,28 @@ pub fn invoke_frozen_callable(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<(FrozenVal, EvalStats), Diagnostic> {
-    invoke_frozen_callable_with(module, callee, args, config, host, |value| {
-        freeze_runtime_val(value, &mut BTreeSet::new())
-    })
-}
-
-#[allow(clippy::result_large_err)]
-pub(crate) fn invoke_frozen_test_tree(
-    module: &Module,
-    callee: &FrozenVal,
-    args: Vec<FrozenVal>,
-    config: &EvalConfig,
-) -> Result<((FrozenVal, TestTreeSites), EvalStats), Diagnostic> {
-    invoke_frozen_callable_with(module, callee, args, config, None, freeze_test_tree)
+    invoke_frozen_callable_with(
+        &Program::from_module(module),
+        callee,
+        args,
+        config,
+        host,
+        |value| freeze_runtime_val(value, &mut BTreeSet::new()),
+    )
 }
 
 #[allow(clippy::result_large_err)]
 fn invoke_frozen_callable_with<R>(
-    module: &Module,
+    program: &Program,
     callee: &FrozenVal,
     args: Vec<FrozenVal>,
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
     freeze: impl FnOnce(&RuntimeVal) -> R,
 ) -> Result<(R, EvalStats), Diagnostic> {
-    let program = Program::from_module(module);
-    let mut machine = Machine::new(&program, config, host);
-    let rt_callee = thaw_frozen_val(callee, &program);
-    let rt_args: Vec<RuntimeVal> = args.iter().map(|a| thaw_frozen_val(a, &program)).collect();
+    let mut machine = Machine::new(program, config, host);
+    let rt_callee = thaw_frozen_val(callee, program);
+    let rt_args: Vec<RuntimeVal> = args.iter().map(|a| thaw_frozen_val(a, program)).collect();
     let out = machine
         .eval_pure_subcall(rt_callee, rt_args)
         .map_err(|b| *b)?;
@@ -20093,12 +20131,19 @@ pub fn eval_doctest_expr(
     eval_repl_expr_with_imports(module, &[], expr_src, config, None).map(|r| r.rendered)
 }
 
-pub(crate) fn eval_doctest_expr_with_stats(
-    module: &Module,
-    expr_src: &str,
-    config: &EvalConfig,
-) -> Result<(String, EvalStats), DiagnosticBag> {
-    eval_repl_expr_with_imports(module, &[], expr_src, config, None).map(|r| (r.rendered, r.stats))
+/// The name of the function that a REPL expression or a doctest expression becomes.
+const REPL_EXPR_NAME: &str = "__emet_doctest_expr__";
+
+/// Parses an expression as the module that defines it as [`REPL_EXPR_NAME`].
+fn parse_repl_expr(expr_src: &str) -> Result<Module, DiagnosticBag> {
+    let trimmed = expr_src.trim();
+    let paren_snippet = format!("{REPL_EXPR_NAME} = (\n{trimmed}\n)\n");
+    if let Some(module) = parse_module("<doctest>", &paren_snippet, &mut DiagnosticBag::new()) {
+        return Ok(module);
+    }
+    let snippet = format!("{REPL_EXPR_NAME} = {}\n", trimmed.replace('\n', "\n  "));
+    let mut bag = DiagnosticBag::new();
+    parse_module("<doctest>", &snippet, &mut bag).ok_or(bag)
 }
 
 /// Parses and evaluates a REPL expression against `module` and `imported` modules,
@@ -20111,39 +20156,24 @@ pub fn eval_repl_expr_with_imports(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<ReplEvalResult, DiagnosticBag> {
-    let wrapper_name = "__emet_doctest_expr__";
-    let trimmed = expr_src.trim();
-    let paren_snippet = format!("{wrapper_name} = (\n{trimmed}\n)\n");
-    let mut bag = DiagnosticBag::new();
-    let parsed_tmp =
-        if let Some(m) = parse_module("<doctest>", &paren_snippet, &mut DiagnosticBag::new()) {
-            Some(m)
-        } else {
-            let indented = trimmed
-                .lines()
-                .enumerate()
-                .map(|(i, l)| {
-                    if i == 0 {
-                        l.to_owned()
-                    } else {
-                        format!("  {l}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let snippet = format!("{wrapper_name} = {indented}\n");
-            parse_module("<doctest>", &snippet, &mut bag)
-        };
-    let Some(mut tmp_mod) = parsed_tmp else {
-        return Err(bag);
-    };
+    let mut tmp_mod = parse_repl_expr(expr_src)?;
     let mut combined = module.clone();
     combined.decls.append(&mut tmp_mod.decls);
     let program = Program::from_modules_with_imports(&combined, imported);
-    let Some(fn_def) = program.functions.get(wrapper_name).cloned() else {
-        return Err(bag);
+    let Some(fn_def) = program.functions.get(REPL_EXPR_NAME).cloned() else {
+        return Err(DiagnosticBag::new());
     };
-    let mut machine = Machine::new(&program, config, host);
+    eval_repl_fn(&program, fn_def, config, host)
+}
+
+/// Evaluates the function of a REPL expression and renders its value.
+fn eval_repl_fn(
+    program: &Program,
+    fn_def: Rc<FnDef>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<ReplEvalResult, DiagnosticBag> {
+    let mut machine = Machine::new(program, config, host);
     let res = machine
         .run_function_raw(fn_def, Vec::new())
         .map_err(|d| DiagnosticBag::new().with(*d))?;
@@ -20374,15 +20404,15 @@ fn freeze_runtime_val(val: &RuntimeVal, seen_envs: &mut BTreeSet<usize>) -> Froz
             defining,
             args,
         } => {
-            let captured_layers = match defining.as_ref().or(fn_def.captured_env.as_ref()) {
-                Some(env) => freeze_env(env, seen_envs),
-                None => Vec::new(),
-            };
+            let env = defining.as_ref().or(fn_def.captured_env.as_ref());
+            let module = env.and_then(Env::defining_module).map(str::to_owned);
+            let captured_layers = env.map_or_else(Vec::new, |env| freeze_env(env, seen_envs));
             FrozenVal::PartialFn {
                 name: fn_def.name.clone(),
                 arity: fn_def.arity,
                 lazy_params: fn_def.lazy_params.to_vec(),
                 equations: fn_def.raw_equations.to_vec(),
+                module,
                 captured_layers,
                 args: args
                     .iter()
@@ -20686,12 +20716,14 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
             arity,
             lazy_params,
             equations,
+            module,
             captured_layers,
             args,
         } => {
+            let module = module.as_deref();
             let fn_def = if captured_layers.is_empty() {
-                program.functions.get(name).cloned().unwrap_or_else(|| {
-                    let ctx = LowerCtx::from_program(program);
+                program.module_function(module, name).unwrap_or_else(|| {
+                    let ctx = LowerCtx::for_module(program, module);
                     let empty_locals = BTreeSet::new();
                     let lowered_eqs = lower_fun_eqs(equations, &empty_locals, &ctx);
                     Rc::new(FnDef {
@@ -20702,12 +20734,14 @@ fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
                         return_type_hint: None,
                         equations: lowered_eqs,
                         raw_equations: Rc::from(equations.as_slice()),
-                        captured_env: None,
+                        captured_env: program.scope_env(module),
                     })
                 })
             } else {
-                let ctx = LowerCtx::from_program(program);
-                let mut env = program.top_env();
+                let ctx = LowerCtx::for_module(program, module);
+                let mut env = program
+                    .scope_env(module)
+                    .unwrap_or_else(|| program.top_env());
                 let mut captured_locals = BTreeSet::new();
                 for layer in captured_layers.iter().rev() {
                     env = match layer {

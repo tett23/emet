@@ -793,6 +793,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "emet test -p math -j 4 --seed 42",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E08007"),
+        title: "Haskell name evaluated by `emet test`",
+        cause: "A test evaluates a function or constructor imported from Haskell, which the Emet evaluator cannot run",
+        explanation: "Test the function through a program built with `emet build`, or move the code that does not need Haskell into a function of its own and test that. Tests of the same file that do not evaluate a Haskell name still run.",
+        example: "import h::{inc}\n-- >>> inc 1\n-- 2",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E09001"),
         title: "Integer literal exceeds mcore-ir 4096-bit bound",
         cause: "Int or Nat literal in mCore exceeds signed 64-bit range for mcore-ir v1 or MAX_EXACT_INT_WORDS (64 words / < 2^4096) for mcore-ir v2",

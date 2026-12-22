@@ -355,6 +355,19 @@ impl Diagnostic {
         self
     }
 
+    /// Renames the files this diagnostic points to, and frees it from the causes of its
+    /// bag. Use it to merge the resolved diagnostics of several projects.
+    #[must_use]
+    pub(crate) fn settled(mut self, rename_file: impl Fn(&str) -> String) -> Self {
+        self.span.file = rename_file(&self.span.file);
+        for related in &mut self.related {
+            related.span.file = rename_file(&related.span.file);
+        }
+        self.root_cause = None;
+        self.derived_from = None;
+        self
+    }
+
     /// Marks this diagnostic as establishing a primary root-cause key.
     #[must_use]
     pub fn with_root_cause(mut self, cause_key: impl Into<String>) -> Self {
@@ -567,6 +580,13 @@ impl SourceMap {
     #[must_use]
     pub fn get(&self, file: &str) -> Option<&str> {
         self.files.get(file).map(String::as_str)
+    }
+
+    /// Iterates over the files and their source text.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.files
+            .iter()
+            .map(|(file, source)| (file.as_str(), source.as_str()))
     }
 }
 
