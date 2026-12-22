@@ -1,6 +1,6 @@
 # ADR 0031: 標準ライブラリの拡充および Golem 固有型の非予約化
 
-Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"}]
+Status: superseded [{"part":"結合テストの hover の応答時間の上限の確かめ","by":["docs/adr/0073-report-lsp-budget-overruns-without-failing-ci.md"],"kind":"replace"},{"part":"固定幅の関数","by":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"],"kind":"supplement","note":"固定幅の関数があふれたときに止まることと、折り返す関数を決める"}]
 
 ## 文脈
 

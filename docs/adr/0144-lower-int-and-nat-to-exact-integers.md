@@ -1,6 +1,6 @@
 # ADR 0144: `Int` と `Nat` を正確な整数で計算し、固定幅の整数のあふれを止める
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md"]}
 
 ## 文脈
 
