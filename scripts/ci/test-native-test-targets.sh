@@ -24,7 +24,7 @@ test_artifacts() {
 if [ "$#" -eq 2 ]; then
   test_artifacts "$1" > "$work/all"
   test_artifacts "$2" > "$work/unit"
-  for shard in 0 1 wasi; do
+  for shard in 0 1 wasi stdlib-native stdlib-wasm; do
     targets=$(sh "$script" list "$shard")
     if [ -n "$targets" ]; then
       printf '%s\n' "$targets" | awk '{printf "test\t%s\n", $0}'
@@ -207,6 +207,22 @@ adr0065_i6_test_profile_by_event() {
   test ! -s "$TEST_ARGS"
 }
 
+adr0157_stdlib_shards() {
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 adr0157 adr0157_wasm alpha > "$TEST_TARGETS"
+  test "$(list 0)" = alpha
+  test -z "$(list 1)"
+  test "$(list wasi)" = "$(printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041)"
+  test "$(list stdlib-native)" = adr0157
+  test "$(list stdlib-wasm)" = adr0157_wasm
+  : > "$TEST_ARGS"
+  EMET_TEST_PROFILE=dev sh "$script" run stdlib-wasm
+  test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --profile dev --test adr0157_wasm)"
+
+  printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041 adr0157 > "$TEST_TARGETS"
+  run_fails stdlib-wasm
+  grep -F 'no target for the shard: stdlib-wasm' "$work/errors" > /dev/null
+}
+
 run_check() {
   case "$1" in
     adr0065_i1_i2_i3_run_time_partition | adr0065_i4_dedicated_targets | \
@@ -280,5 +296,6 @@ adr0065_i1_i2_i3_run_time_partition
 adr0065_i4_dedicated_targets
 adr0065_i5_invalid_weight_table
 adr0065_i6_test_profile_by_event
+adr0157_stdlib_shards
 
 printf 'native test partition checks passed\n'

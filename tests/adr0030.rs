@@ -332,7 +332,14 @@ fn adr0053_i1_test_target_partition() {
     expected.sort_unstable();
 
     let mut actual = Vec::new();
-    for shard in ["0", "1", "wasi-core", "wasi-regressions"] {
+    for shard in [
+        "0",
+        "1",
+        "wasi-core",
+        "wasi-regressions",
+        "stdlib-native",
+        "stdlib-wasm",
+    ] {
         let output = Command::new("sh")
             .args(["scripts/ci/native-test-targets.sh", "list", shard])
             .current_dir(&root)

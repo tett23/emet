@@ -1,0 +1,251 @@
+# Function, why no row checks it, and the ADR whose tests check it (Emet ADR 0157).
+Alternative.empty	class method, its alias, or a function of a class type	ADR 0156
+Alternative.alt	class method, its alias, or a function of a class type	ADR 0156
+Alternative.guard	class method, its alias, or a function of a class type	ADR 0156
+Alternative.optional	class method, its alias, or a function of a class type	ADR 0156
+Alternative.asum	class method, its alias, or a function of a class type	ADR 0156
+MonadPlus.mzero	class method, its alias, or a function of a class type	ADR 0156
+MonadPlus.mplus	class method, its alias, or a function of a class type	ADR 0156
+MonadPlus.msum	class method, its alias, or a function of a class type	ADR 0156
+MonadFix.mfix	class method, its alias, or a function of a class type	ADR 0156
+Contravariant.contramap	class method, its alias, or a function of a class type	ADR 0156
+Contravariant.phantom	class method, its alias, or a function of a class type	ADR 0156
+Bifunctor.bimap	class method, its alias, or a function of a class type	ADR 0156
+Bifunctor.first	class method, its alias, or a function of a class type	ADR 0156
+Bifunctor.second	class method, its alias, or a function of a class type	ADR 0156
+Profunctor.dimap	class method, its alias, or a function of a class type	ADR 0156
+Profunctor.lmap	class method, its alias, or a function of a class type	ADR 0156
+Profunctor.rmap	class method, its alias, or a function of a class type	ADR 0156
+Comonad.extract	class method, its alias, or a function of a class type	ADR 0156
+Comonad.duplicate	class method, its alias, or a function of a class type	ADR 0156
+Comonad.extend	class method, its alias, or a function of a class type	ADR 0156
+Semigroupoid.comp	class method, its alias, or a function of a class type	ADR 0156
+Category.cid	class method, its alias, or a function of a class type	ADR 0156
+Arrow.arr	class method, its alias, or a function of a class type	ADR 0156
+Arrow.firstA	class method, its alias, or a function of a class type	ADR 0156
+Arrow.secondA	class method, its alias, or a function of a class type	ADR 0156
+Arrow.splitA	class method, its alias, or a function of a class type	ADR 0156
+Arrow.fanout	class method, its alias, or a function of a class type	ADR 0156
+ArrowZero.zeroArrow	class method, its alias, or a function of a class type	ADR 0156
+ArrowPlus.plusArrow	class method, its alias, or a function of a class type	ADR 0156
+ArrowChoice.leftA	class method, its alias, or a function of a class type	ADR 0156
+ArrowChoice.rightA	class method, its alias, or a function of a class type	ADR 0156
+ArrowChoice.splitChoice	class method, its alias, or a function of a class type	ADR 0156
+ArrowChoice.fanin	class method, its alias, or a function of a class type	ADR 0156
+ArrowApply.appA	class method, its alias, or a function of a class type	ADR 0156
+ArrowLoop.loopA	class method, its alias, or a function of a class type	ADR 0156
+Arrow.runKleisli	class method, its alias, or a function of a class type	ADR 0156
+Foldable.foldl'	class method, its alias, or a function of a class type	ADR 0156
+Foldable.foldr	class method, its alias, or a function of a class type	ADR 0156
+Ord.min	class method, its alias, or a function of a class type	ADR 0156
+Ord.max	class method, its alias, or a function of a class type	ADR 0156
+Num.abs	class method, its alias, or a function of a class type	ADR 0156
+Num.negate	class method, its alias, or a function of a class type	ADR 0156
+Num.signum	class method, its alias, or a function of a class type	ADR 0156
+Real.toRational	class method, its alias, or a function of a class type	ADR 0156
+Integral.gcd	class method, its alias, or a function of a class type	ADR 0156
+Integral.lcm	class method, its alias, or a function of a class type	ADR 0156
+Integral.quot	class method, its alias, or a function of a class type	ADR 0156
+Integral.rem	class method, its alias, or a function of a class type	ADR 0156
+Integral.div	class method, its alias, or a function of a class type	ADR 0156
+Integral.mod	class method, its alias, or a function of a class type	ADR 0156
+Integral.toInteger	class method, its alias, or a function of a class type	ADR 0156
+Fractional.recip	class method, its alias, or a function of a class type	ADR 0156
+Fractional.fromRational	class method, its alias, or a function of a class type	ADR 0156
+RealFrac.properFraction	class method, its alias, or a function of a class type	ADR 0156
+RealFrac.truncate	class method, its alias, or a function of a class type	ADR 0156
+RealFrac.round	class method, its alias, or a function of a class type	ADR 0156
+RealFrac.ceiling	class method, its alias, or a function of a class type	ADR 0156
+RealFrac.floor	class method, its alias, or a function of a class type	ADR 0156
+eq	class method, its alias, or a function of a class type	ADR 0156
+Eq.neq	class method, its alias, or a function of a class type	ADR 0156
+compare	class method, its alias, or a function of a class type	ADR 0156
+Ord.ordering	class method, its alias, or a function of a class type	ADR 0156
+show	class method, its alias, or a function of a class type	ADR 0156
+Read.read	class method, its alias, or a function of a class type	ADR 0156
+Enum.succ	class method, its alias, or a function of a class type	ADR 0156
+Enum.pred	class method, its alias, or a function of a class type	ADR 0156
+Enum.toEnum	class method, its alias, or a function of a class type	ADR 0156
+Enum.fromEnum	class method, its alias, or a function of a class type	ADR 0156
+Bounded.minBound	class method, its alias, or a function of a class type	ADR 0156
+Bounded.maxBound	class method, its alias, or a function of a class type	ADR 0156
+Semigroup.append	class method, its alias, or a function of a class type	ADR 0156
+Monoid.mempty	class method, its alias, or a function of a class type	ADR 0156
+Monoid.mconcat	class method, its alias, or a function of a class type	ADR 0156
+Functor.fmap	class method, its alias, or a function of a class type	ADR 0156
+Functor.mapConst	class method, its alias, or a function of a class type	ADR 0156
+Applicative.pure	class method, its alias, or a function of a class type	ADR 0156
+Applicative.ap	class method, its alias, or a function of a class type	ADR 0156
+Applicative.liftA2	class method, its alias, or a function of a class type	ADR 0156
+Monad.bind	class method, its alias, or a function of a class type	ADR 0156
+Monad.seq	class method, its alias, or a function of a class type	ADR 0156
+MonadFail.fail	class method, its alias, or a function of a class type	ADR 0156
+Foldable.foldMap	class method, its alias, or a function of a class type	ADR 0156
+Traversable.traverse	class method, its alias, or a function of a class type	ADR 0156
+Traversable.sequenceA	class method, its alias, or a function of a class type	ADR 0156
+Num.subtract	class method, its alias, or a function of a class type	ADR 0156
+Integral.quotRem	class method, its alias, or a function of a class type	ADR 0156
+Integral.divMod	class method, its alias, or a function of a class type	ADR 0156
+Fractional.realToFrac	class method, its alias, or a function of a class type	ADR 0156
+Enum.enumFromTo	class method, its alias, or a function of a class type	ADR 0156
+Enum.enumFromThenTo	class method, its alias, or a function of a class type	ADR 0156
+Traversable.mapM	class method, its alias, or a function of a class type	ADR 0156
+Traversable.sequence	class method, its alias, or a function of a class type	ADR 0156
+Foldable.mapM_	class method, its alias, or a function of a class type	ADR 0156
+Foldable.sequence_	class method, its alias, or a function of a class type	ADR 0156
+Ord.comparing	class method, its alias, or a function of a class type	ADR 0156
+Read.readInt	class method, its alias, or a function of a class type	ADR 0156
+Functor.void	class method, its alias, or a function of a class type	ADR 0156
+Functor.replace	class method, its alias, or a function of a class type	ADR 0156
+Maybe.pure	class method, its alias, or a function of a class type	ADR 0156
+Applicative.when	class method, its alias, or a function of a class type	ADR 0156
+Applicative.unless	class method, its alias, or a function of a class type	ADR 0156
+Maybe.bind	class method, its alias, or a function of a class type	ADR 0156
+Monad.join	class method, its alias, or a function of a class type	ADR 0156
+Monad.bindFlip	class method, its alias, or a function of a class type	ADR 0156
+Monad.kleisli	class method, its alias, or a function of a class type	ADR 0156
+Monad.filterM	class method, its alias, or a function of a class type	ADR 0156
+Monad.foldM	class method, its alias, or a function of a class type	ADR 0156
+Monad.replicateM	class method, its alias, or a function of a class type	ADR 0156
+Monad.forM	class method, its alias, or a function of a class type	ADR 0156
+Maybe.fail	class method, its alias, or a function of a class type	ADR 0156
+Foldable.traverse_	class method, its alias, or a function of a class type	ADR 0156
+Foldable.for_	class method, its alias, or a function of a class type	ADR 0156
+Foldable.sequenceA_	class method, its alias, or a function of a class type	ADR 0156
+Traversable.for	class method, its alias, or a function of a class type	ADR 0156
+Void.vacuous	class method, its alias, or a function of a class type	ADR 0156
+Effect.runReader	performs effects	ADR 0157
+Effect.asks	performs effects	ADR 0157
+Effect.local	performs effects	ADR 0157
+Effect.runState	performs effects	ADR 0157
+Effect.evalState	performs effects	ADR 0157
+Effect.execState	performs effects	ADR 0157
+Effect.gets	performs effects	ADR 0157
+Effect.modify	performs effects	ADR 0157
+Effect.runWriter	performs effects	ADR 0157
+Effect.execWriter	performs effects	ADR 0157
+Effect.listen	performs effects	ADR 0157
+Effect.runExcept	performs effects	ADR 0157
+Effect.catchError	performs effects	ADR 0157
+Effect.rethrowEither	performs effects	ADR 0157
+Function.withLinear	performs effects	ADR 0157
+Function.withLinearEither	performs effects	ADR 0157
+Ix.range	class method, its alias, or a function of a class type	ADR 0156
+Ix.index	class method, its alias, or a function of a class type	ADR 0156
+Ix.inRange	class method, its alias, or a function of a class type	ADR 0156
+Ix.rangeSize	class method, its alias, or a function of a class type	ADR 0156
+ST.runST	performs effects	ADR 0157
+Mut.runMut	performs effects	ADR 0157
+Ratio.add	compiled programs cannot build a `Rat`	ADR 0144
+Ratio.sub	compiled programs cannot build a `Rat`	ADR 0144
+Ratio.mul	compiled programs cannot build a `Rat`	ADR 0144
+Ratio.div	compiled programs cannot build a `Rat`	ADR 0144
+Test.testGroup	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.withResource	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.after	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.withSandbox	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.sandbox	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.withHostEffects	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Spec.describe	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Spec.it	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Spec.itHost	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Spec.before	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Spec.around	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.assertBool	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.assertEqual	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.assertNotEqual	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.assertFailure	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.shouldBe	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Assert.shouldNotBe	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.prop	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.exhaustive	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Golden.goldenVsFile	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Golden.goldenVsString	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Doc.doctestFile	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.propN	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.forAll	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.constant	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.constantFrom	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.linear	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.linearFrom	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.bounds	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.origin	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.int	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.nat	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.bool	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.char	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.string	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.list	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.maybe	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.either	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.tuple	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.constantGen	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.element	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.choose	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.mapGen	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.bindGen	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.filterGen	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.exhaustiveDepth	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.holds	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.fails	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.counterExample	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.tiersBool	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.tiersInt	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.tiersNat	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.tiersList	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.tiersPair	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.cons0	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.cons1	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.cons2	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.delay	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.Exhaustive.concatTiers	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.StateMachine.sequential	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.StateMachine.parallel	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.StateMachine.command	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.dependentTestGroup	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.inOrderTestGroup	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.afterAwk	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.localOption	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.withPolyProp	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.uniform	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.inclusive	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.withOrigin	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.skewedBy	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.towards	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.branch	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.perturb	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.bindIntegral	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.funGen	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Prop.applyFun	runs only in the evaluator, inside `emet test`	ADR 0157
+Test.Golden.goldenVsStringDiff	runs only in the evaluator, inside `emet test`	ADR 0157
+Haskell.fromInt	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toInt	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromChar	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toChar	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromBool	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toBool	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromOrdering	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toOrdering	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromUnit	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toUnit	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromString	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toString	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromText	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toText	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromByteString	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toByteString	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromList	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toList	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.uncons	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromMaybe	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toMaybe	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromEither	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toEither	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromPair	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toPair	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromTriple	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toTriple	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromFun	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toFun	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromFun2	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toFun2	the evaluator does not run Haskell (`E08007`)	ADR 0153
