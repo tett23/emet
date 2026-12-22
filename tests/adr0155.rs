@@ -511,6 +511,31 @@ fn adr0155_i2_same_head_instances_are_distinct() {
     assert!(err.contains("E02114"), "{err}");
 }
 
+/// The types of Haskell are distinct from those of Emet (Emet ADR 0153).
+/// The evaluator and the mSSA VM do not run the functions of `std::Haskell`.
+#[test]
+fn adr0155_i2_haskell_types_are_distinct() {
+    let src = "import std::Haskell\n\n\
+         class Size a where {\n  size :: a -> Int\n}\n\n\
+         instance Size Int where {\n  size n = n\n}\n\n\
+         instance Size hs::Prelude::Int where {\n  size _ = 100\n}\n\n\
+         instance Size a => Size (Maybe a) where {\n  size Nothing = 0\n  \
+         size (Just x) = size x + 1\n}\n\n\
+         instance Size a => Size (hs::Prelude::Maybe a) where {\n  \
+         size m = 10 + size (Haskell.toMaybe m)\n}\n\n\
+         one :: Int\none = 1\n\n\
+         pub main :: Int\nmain = size (Just one) + size (Haskell.fromMaybe (Just (Haskell.fromInt one)))\n";
+    let name = "haskell_types";
+    let ws = Workspace::new(name);
+    let input = ws.write("main.emet", src);
+    let got = [("native", native(&ws, &input)), ("wasm", wasm(&ws, &input))]
+        .into_iter()
+        .filter_map(|(backend, res)| Some((backend, res?)))
+        .collect();
+    let failed = failures(name, 113, got);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn adr0155_i2_modules_keep_their_classes_and_types() {
     let with_type = |n: i64| {
