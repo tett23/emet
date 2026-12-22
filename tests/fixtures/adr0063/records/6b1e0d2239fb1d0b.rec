@@ -2,6 +2,6 @@ module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Pri
 format: ok
 import golem::types::*
 import golem::inline
-import m::{ a, b }
+import m::{a, b}
 import golem::prelude ()
 pub import "./sub.emet"

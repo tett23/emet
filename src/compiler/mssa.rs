@@ -2055,7 +2055,9 @@ impl<'a> Vm<'a> {
                             // A `Blackhole` thunk is an explicit `lazy` thunk
                             // or a cyclic `where` binding (Emet ADR 0134).
                             regs[*dst] = match cycle_mode {
-                                CycleMode::Blackhole => VmVal::Lazy(cell),
+                                CycleMode::Blackhole | CycleMode::BlackholeAt(_) => {
+                                    VmVal::Lazy(cell)
+                                }
                                 CycleMode::StrictCycleError => VmVal::Thunk(cell),
                             };
                         }

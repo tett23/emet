@@ -68,13 +68,17 @@ fn reaches(edges: &BTreeMap<&str, Vec<&str>>, from: &str, target: &str) -> bool 
 pub(super) fn cyclic_where_letrec(
     thunks: Vec<(String, CoreExpr)>,
     cyclic: &BTreeSet<String>,
+    origins: &BTreeMap<String, u32>,
     body: CoreExpr,
 ) -> CoreExpr {
     let bindings = thunks
         .into_iter()
         .map(|(name, value)| CoreRecBinding {
             cycle_mode: if cyclic.contains(&name) {
-                super::CycleMode::Blackhole
+                // The cycle names the binding (Emet ADR 0135).
+                origins.get(&name).map_or(super::CycleMode::Blackhole, |o| {
+                    super::CycleMode::BlackholeAt(*o)
+                })
             } else {
                 super::CycleMode::StrictCycleError
             },

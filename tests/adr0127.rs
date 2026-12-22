@@ -9,7 +9,7 @@ use emet::haskell_import::{HaskellDepSources, collect_haskell_dep_sources, compi
 use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
 
-const EXPECTED_MIMOID_REV: &str = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+const EXPECTED_MIMOID_REV: &str = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 

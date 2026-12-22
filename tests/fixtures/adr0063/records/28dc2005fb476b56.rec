@@ -1,6 +1,6 @@
 module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "helper"]), items: Named(["addOne"]), empty: false }, span: ByteRange { start: 0, end: 32 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 46, end: 49 } } }, span: ByteRange { start: 34, end: 49 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: App(Spanned { node: Var("addOne"), span: ByteRange { start: 57, end: 63 } }, Spanned { node: Nat(BigNat { limbs: [41] }), span: ByteRange { start: 64, end: 66 } }), span: ByteRange { start: 57, end: 66 } }), where_clauses: [] }), span: ByteRange { start: 50, end: 66 } }] })
 format: ok
-import package::helper::{ addOne }
+import package::helper::{addOne}
 
 pub main :: Int
 main = addOne 41

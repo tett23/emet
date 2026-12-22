@@ -11,7 +11,7 @@ import "rel.emet" ()
 import package::c
 import "c.emet" ()
 import package::d ()
-import package::d::{ fd }
+import package::d::{fd}
 import package::e::*
 import package::e ()
 

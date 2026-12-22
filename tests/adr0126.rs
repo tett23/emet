@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 
-const EXPECTED_MIMOID_REV: &str = "24c4433b0929e6e5a19493b4dae9b2e96886861d";
+const EXPECTED_MIMOID_REV: &str = "993e4b24fec6b6c88ce09738c2897557c7ab820c";
 const DEFAULT_HOST_STACK_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MACHO_PAGE_SIZE: u64 = 0x4000;
@@ -360,6 +360,8 @@ version = "0.1.0"
                 inline_hint: InlineHint::default(),
                 body,
             }],
+            origins: Vec::new(),
+            cafs: Vec::new(),
         };
         module.to_binary_bytes()
     };

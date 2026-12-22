@@ -1,6 +1,6 @@
 # ADR 0139: ドキュメントテストの入力での参照を、未使用の `import` と非公開の宣言の判定に数える
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 

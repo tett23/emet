@@ -26,10 +26,11 @@ use crate::profiler::{
     write_profile_stderr,
 };
 use crate::scope::{
-    ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, host_module_exports,
+    ExportedModuleSymbols, Namespace, ScopeIndex, ScopeTarget, TopLevelKey, host_module_exports,
     resolve_module_scope, resolve_module_scope_with_deps_rel_and_host,
 };
-use crate::syntax::{Module, parse_module};
+use crate::syntax::{Decl, Module, Spanned, parse_module};
+use crate::testing::doc::extract_doctests_from_source;
 use crate::typesys::{
     TypeCheckArtifacts, check_module_with_host_and_allowed_profiled,
     check_project_modules_with_provider_overlay_host_options_and_profile, test_tree_binding_names,
@@ -89,7 +90,10 @@ pub fn lint_source(file: &str, source: &str) -> DiagnosticBag {
     check_module(file, source, &module, &mut bag);
     let mod_id = ModuleId::root(PackageOrigin::Current);
     let scope = resolve_module_scope(&mod_id, Some(source), &module, &BTreeMap::new());
-    emit_scope_lints(file, source, &module, &scope, None, &mut bag);
+    let doctest = collect_doctest_uses(file, source, &module, |m| {
+        resolve_module_scope(&mod_id, Some(source), m, &BTreeMap::new())
+    });
+    emit_scope_lints(file, source, &module, &scope, None, &doctest, &mut bag);
     bag
 }
 
@@ -243,7 +247,8 @@ pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
         }
     }
 
-    let mut resolved_scopes: Vec<(ModuleId, String, String, Module, ScopeIndex)> = Vec::new();
+    let mut resolved_scopes: Vec<(ModuleId, String, String, Module, ScopeIndex, DoctestUses)> =
+        Vec::new();
     let mut scopes_map = BTreeMap::new();
     let mut exports_map = BTreeMap::new();
     for (host_id, exp) in &host_exports {
@@ -286,15 +291,19 @@ pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
                     }
                 }
             }
-            let scope = resolve_module_scope_with_deps_rel_and_host(
-                mod_id,
-                Some(src.as_str()),
-                module,
-                &external_exports,
-                &declared_deps,
-                &relative_targets,
-                &host_names,
-            );
+            let resolve = |m: &Module| {
+                resolve_module_scope_with_deps_rel_and_host(
+                    mod_id,
+                    Some(src.as_str()),
+                    m,
+                    &external_exports,
+                    &declared_deps,
+                    &relative_targets,
+                    &host_names,
+                )
+            };
+            let scope = resolve(module);
+            let doctest = collect_doctest_uses(file_label, src, module, resolve);
             scopes_map.insert(mod_id.clone(), scope.clone());
             resolved_scopes.push((
                 mod_id.clone(),
@@ -302,13 +311,14 @@ pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
                 src.clone(),
                 module.clone(),
                 scope,
+                doctest,
             ));
         }
     });
 
     // Aggregate cross-module references to private declarations visible to descendants.
     let mut cross_refs: BTreeMap<ModuleId, BTreeSet<(Namespace, String)>> = BTreeMap::new();
-    for (caller_id, _, _, _, scope) in &resolved_scopes {
+    for (caller_id, _, _, _, scope, _) in &resolved_scopes {
         for r in &scope.refs {
             if let ScopeTarget::TopLevel(target_mod, ns, name) = &r.target
                 && target_mod != caller_id
@@ -322,13 +332,14 @@ pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
     }
 
     measure_opt_us(scope_lint_us, || {
-        for (mod_id, file_label, src, module, scope) in &resolved_scopes {
+        for (mod_id, file_label, src, module, scope, doctest) in &resolved_scopes {
             emit_scope_lints(
                 file_label,
                 src,
                 module,
                 scope,
                 cross_refs.get(mod_id),
+                doctest,
                 &mut bag,
             );
         }
@@ -344,16 +355,146 @@ pub(crate) fn lint_project_with_provider_overlay_host_options_profiled(
     }
 }
 
+/// Names that the doctest inputs of one file use (Emet ADR 0139).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DoctestUses {
+    /// `import_index` of every `import` used by the file or its doctest inputs.
+    imports: BTreeSet<usize>,
+    /// Top-level declarations of the file that the doctest inputs reference.
+    top_levels: BTreeSet<(Namespace, String)>,
+}
+
+const DOCTEST_DECL_PREFIX: &str = "__emet_doctest_expr_";
+
+fn doctest_decl_name(i: usize) -> String {
+    format!("{DOCTEST_DECL_PREFIX}{i}__")
+}
+
+/// Returns the trimmed doctest inputs of `source` (`-- >>>` and `:{` / `:}`).
+pub(crate) fn doctest_inputs(file: &str, source: &str) -> Vec<String> {
+    extract_doctests_from_source(file, source)
+        .into_iter()
+        .map(|case| case.input_expr.trim().to_owned())
+        .collect()
+}
+
+/// Parses doctest inputs into `__emet_doctest_expr_<i>__` declarations (Emet ADR 0139).
+///
+/// All inputs are joined and parsed once. When that parse fails or reports a
+/// diagnostic, each input is parsed alone in the two shapes that `emet test`
+/// tries, and inputs that do not parse add no declaration.
+pub(crate) fn parse_doctest_decls(inputs: &[String]) -> Vec<Spanned<Decl>> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let joined: String = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| format!("{} = (\n{input}\n)\n", doctest_decl_name(i)))
+        .collect();
+    let mut bag = DiagnosticBag::new();
+    if let Some(m) = parse_module("<doctest>", &joined, &mut bag)
+        && bag.resolve().is_empty()
+    {
+        return m.decls;
+    }
+    inputs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, input)| parse_doctest_decl_alone(&doctest_decl_name(i), input))
+        .collect()
+}
+
+fn parse_doctest_decl_alone(name: &str, input: &str) -> Vec<Spanned<Decl>> {
+    let paren = format!("{name} = (\n{input}\n)\n");
+    if let Some(m) = parse_module("<doctest>", &paren, &mut DiagnosticBag::new()) {
+        return m.decls;
+    }
+    let indented = input
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                l.to_owned()
+            } else {
+                format!("  {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let snippet = format!("{name} = {indented}\n");
+    parse_module("<doctest>", &snippet, &mut DiagnosticBag::new())
+        .map(|m| m.decls)
+        .unwrap_or_default()
+}
+
+/// Resolves `module` with the doctest declarations added, via `resolve`, and
+/// returns what the file and its doctest inputs use.
+pub(crate) fn doctest_uses<R>(module: &Module, decls: &[Spanned<Decl>], resolve: R) -> DoctestUses
+where
+    R: FnOnce(&Module) -> ScopeIndex,
+{
+    if decls.is_empty() {
+        return DoctestUses::default();
+    }
+    let mut combined = module.clone();
+    combined.decls.extend(decls.iter().cloned());
+    let scope = resolve(&combined);
+    let imports = scope
+        .imports
+        .iter()
+        .filter(|imp| imp.is_used())
+        .map(|imp| imp.import_index)
+        .collect();
+    let top_levels = scope
+        .refs
+        .iter()
+        .filter(|r| {
+            matches!(&r.owner_decl, Some(TopLevelKey::Function(name))
+                if name.starts_with(DOCTEST_DECL_PREFIX))
+        })
+        .filter_map(|r| match &r.target {
+            ScopeTarget::TopLevel(target, ns, name) if *target == scope.module_id => {
+                Some((*ns, name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    DoctestUses {
+        imports,
+        top_levels,
+    }
+}
+
+/// Parses the doctest inputs of `source` and returns what they use.
+pub(crate) fn collect_doctest_uses<R>(
+    file: &str,
+    source: &str,
+    module: &Module,
+    resolve: R,
+) -> DoctestUses
+where
+    R: FnOnce(&Module) -> ScopeIndex,
+{
+    let decls = parse_doctest_decls(&doctest_inputs(file, source));
+    doctest_uses(module, &decls, resolve)
+}
+
 pub(crate) fn emit_scope_lints(
     file: &str,
     source: &str,
     module: &Module,
     scope: &ScopeIndex,
     extra_used: Option<&BTreeSet<(Namespace, String)>>,
+    doctest: &DoctestUses,
     bag: &mut DiagnosticBag,
 ) {
     let line_index = SourceLineIndex::new(source);
-    for imp in scope.unused_imports() {
+    for imp in scope
+        .unused_imports()
+        .into_iter()
+        .filter(|imp| !doctest.imports.contains(&imp.import_index))
+    {
         let key = imp.display_name();
         if !key.is_empty() {
             bag.push(
@@ -383,15 +524,15 @@ pub(crate) fn emit_scope_lints(
 
     let test_bindings: BTreeSet<String> = test_tree_binding_names(module).into_iter().collect();
     for decl in scope.unused_private_top_levels(&test_bindings) {
-        if let Some(used_set) = extra_used {
-            let directly_used = used_set.contains(&(decl.namespace, decl.name.clone()));
-            let member_used = scope.top_levels.iter().any(|child| {
-                child.parent == Some(decl.index)
-                    && used_set.contains(&(child.namespace, child.name.clone()))
-            });
-            if directly_used || member_used {
-                continue;
-            }
+        let used_in = |used_set: &BTreeSet<(Namespace, String)>| {
+            used_set.contains(&(decl.namespace, decl.name.clone()))
+                || scope.top_levels.iter().any(|child| {
+                    child.parent == Some(decl.index)
+                        && used_set.contains(&(child.namespace, child.name.clone()))
+                })
+        };
+        if extra_used.is_some_and(used_in) || used_in(&doctest.top_levels) {
+            continue;
         }
         bag.push(
             Diagnostic::warning(
@@ -618,11 +759,14 @@ fn lint_source_profiled(file: &str, source: &str, prof: &mut LintProfile) -> Dia
     let mod_id = ModuleId::root(PackageOrigin::Current);
     let scope_timer = ProfileTimer::start();
     let scope = resolve_module_scope(&mod_id, Some(source), &module, &BTreeMap::new());
+    let doctest = collect_doctest_uses(file, source, &module, |m| {
+        resolve_module_scope(&mod_id, Some(source), m, &BTreeMap::new())
+    });
     prof.scope_resolve_us = prof
         .scope_resolve_us
         .saturating_add(scope_timer.elapsed_us());
     let lint_timer = ProfileTimer::start();
-    emit_scope_lints(file, source, &module, &scope, None, &mut bag);
+    emit_scope_lints(file, source, &module, &scope, None, &doctest, &mut bag);
     prof.scope_lint_us = prof.scope_lint_us.saturating_add(lint_timer.elapsed_us());
     bag
 }

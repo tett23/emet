@@ -583,10 +583,6 @@ xs = 1 : xs
 enum Outcome {
     Int(i64),
     Code(&'static str),
-    /// A native `brk` (SIGTRAP) or a wasm `unreachable` trap. mimoid detects
-    /// the cycle at run time but prints no diagnostic (see `tests/adr0134.rs`),
-    /// so `E04102` cannot be read from a compiled run.
-    Trap,
     Other(String),
 }
 
@@ -622,9 +618,8 @@ fn runtime_rows() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Builds and runs `src` on native and wasm, and returns the failures of
-/// ADR 0135 A2. A trap is accepted in place of `E04102`: mimoid stops the
-/// run with a trap and prints no diagnostic, which `tests/adr0134.rs`
-/// records as well. A hang, a build-time `E09008`, and any other result fail.
+/// ADR 0135 A2: each run must end in `E04102` within the limit. A hang, a
+/// trap, a build-time `E09008`, and any other result fail.
 fn compiled_failures(name: &str, src: &str) -> Vec<String> {
     let dir = unique_dir(name);
     let native = host_target().map(|target| {
@@ -647,7 +642,7 @@ fn compiled_failures(name: &str, src: &str) -> Vec<String> {
         .into_iter()
         .filter_map(|(backend, run)| {
             let (got, elapsed) = run?;
-            (!matches!(got, Outcome::Trap | Outcome::Code("E04102")) || elapsed > LIMIT)
+            (got != Outcome::Code("E04102") || elapsed > LIMIT)
                 .then(|| format!("{name} on {backend}: {got:?} after {elapsed:?}"))
         })
         .collect()
@@ -711,17 +706,6 @@ fn run_limited(cmd: &mut Command) -> (Option<std::process::Output>, Duration) {
     }
 }
 
-#[cfg(unix)]
-fn killed_by_sigtrap(status: &std::process::ExitStatus) -> bool {
-    use std::os::unix::process::ExitStatusExt;
-    status.signal() == Some(5)
-}
-
-#[cfg(not(unix))]
-fn killed_by_sigtrap(_status: &std::process::ExitStatus) -> bool {
-    false
-}
-
 fn compiled_outcome(
     build_res: Result<PathBuf, String>,
     runner: impl FnOnce(&Path) -> Command,
@@ -750,11 +734,10 @@ fn compiled_outcome(
             elapsed,
         );
     }
-    if stderr.contains("E04102") || stdout.contains("E04102") {
+    // A cycle ends the run with the `E04102` diagnostic on standard error and
+    // exit code 70 (mimoid root ADR 0161, Emet ADR 0135).
+    if out.status.code() == Some(70) && stderr.starts_with("error[E04102]: ") {
         return (Outcome::Code("E04102"), elapsed);
-    }
-    if stderr.contains("wasm trap: wasm `unreachable`") || killed_by_sigtrap(&out.status) {
-        return (Outcome::Trap, elapsed);
     }
     (
         Outcome::Other(format!(
@@ -796,13 +779,75 @@ fn adr0135_i5_a2_backend_runtime_e04102() {
                 failures.push(format!("{name} on {backend}: {got:?}"));
             }
         }
-        // The top-level rows are not built: mimoid evaluates a top-level
-        // 0-arity binding at each reference instead of as a CAF with a
-        // blackhole, so the native run does not stop and the wasm run ends
-        // in a memory fault. ADR 0135 leaves that to a mimoid ADR.
-        if name.starts_with("where_") {
-            failures.extend(compiled_failures(name, &src));
+        failures.extend(compiled_failures(name, &src));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A compiled run writes the tree evaluator's `E04102`, with the binding's
+/// name and position, to standard error and exits with 70 (Emet ADR 0135,
+/// mimoid root ADR 0161 and 0162).
+#[test]
+fn adr0135_i5_compiled_e04102_names_binding() {
+    let rows = [
+        (
+            "compiled_top_level_caf",
+            source(
+                "f :: Int -> Int\nf n = x + n\n\nx :: Int\nx = f 1\n\npub main :: Int\nmain = x\n",
+            ),
+            "x",
+            "x = f 1",
+        ),
+        (
+            "compiled_where_thunk",
+            source("pub main :: Int\nmain = y\n  where {\n    y = g 1\n    g n = y + n\n  }\n"),
+            "y",
+            "y = g 1",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, src, binding, line_text) in rows {
+        let line = line_of_in(&src, line_text);
+        let dir = unique_dir(name);
+        let native = host_target()
+            .map(|target| build(&dir, &src, "exe", target, "main.bin").map(Command::new));
+        let wasm = wasmtime().map(|bin| {
+            build(&dir, &src, "wasm", "wasm32-wasip1", "main.wasm").map(|wasm| {
+                let mut cmd = Command::new(&bin);
+                cmd.arg("run").arg(wasm);
+                cmd
+            })
+        });
+        for (backend, cmd) in [("native", native), ("wasm", wasm)] {
+            let Some(cmd) = cmd else { continue };
+            let mut cmd = match cmd {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    failures.push(format!("{name} on {backend}: build failed: {err}"));
+                    continue;
+                }
+            };
+            let (out, elapsed) = run_limited(&mut cmd);
+            let Some(out) = out else {
+                failures.push(format!("{name} on {backend}: timed out after {elapsed:?}"));
+                continue;
+            };
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let want_head = format!(
+                "error[E04102]: cyclic evaluation detected: `{binding}` is demanded while it is being evaluated\n"
+            );
+            let want_pos = format!("main.emet:{line}:");
+            if out.status.code() != Some(70)
+                || !stderr.starts_with(&want_head)
+                || !stderr.contains(&want_pos)
+            {
+                failures.push(format!(
+                    "{name} on {backend}: status {:?}, stderr: {stderr}",
+                    out.status.code()
+                ));
+            }
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

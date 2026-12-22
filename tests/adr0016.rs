@@ -94,6 +94,8 @@ fn adr0016_i1_generated_mcor_binary_roundtrip_and_string_dedup() {
         builtins: Vec::new(),
         host_effects: Vec::new(),
         funcs: Vec::new(),
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let empty_bytes = empty_mod.to_binary_bytes().expect("encode empty module");
     assert_eq!(&empty_bytes[0..8], b"MCOR\x01\x00\x00\x00");
@@ -196,6 +198,8 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
                 words: vec![1; MAX_EXACT_INT_WORDS + 1],
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let err_pos = overflow_mod
         .validate()
@@ -238,6 +242,8 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
             inline_hint: Default::default(),
             body: make_chain_expr(MCORE_MAX_EXPR_DEPTH),
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     mod_4096.validate().expect("depth 4096 must validate");
     let bytes_4096 = mod_4096.to_binary_bytes().expect("depth 4096 must encode");
@@ -264,6 +270,8 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
             inline_hint: Default::default(),
             body: make_chain_expr(MCORE_MAX_EXPR_DEPTH + 1),
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let err_depth_val = mod_4097
         .validate_expr_depth(MCORE_MAX_EXPR_DEPTH)
@@ -314,6 +322,8 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
         builtins: Vec::new(),
         host_effects: Vec::new(),
         funcs: Vec::new(),
+        origins: Vec::new(),
+        cafs: Default::default(),
     }
     .to_binary_bytes()
     .expect("encode empty module for oob test");
@@ -618,6 +628,8 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             inline_hint: Default::default(),
             body: all_23_variants,
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     full_mod.validate().expect("full_mod validates");
     let encoded = full_mod.to_binary_bytes().expect("full_mod encodes");
@@ -704,6 +716,8 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                 }),
             },
         }],
+        origins: Vec::new(),
+        cafs: Default::default(),
     };
     let lowered = lower_core_to_mcore_ir(&core_prog).expect("lower core_prog");
     assert!(lowered.ctors.iter().any(|c| c.name == "__Tuple2"));

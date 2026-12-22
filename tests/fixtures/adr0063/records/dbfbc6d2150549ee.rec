@@ -4,7 +4,7 @@ format: ok
 -- Run: emet test examples/tests/Reverse.emet --seed 7 --no-history --format json
 -- To see a failure, copy this file and change the final items in checkReverse to [].
 
-import std::List::{ reverse }
+import std::List::{reverse}
 import std::Test::Assert
 import std::Test::Prop
 

@@ -1,5 +1,5 @@
 module: Some(Module { decls: [Spanned { node: Import { annotations: [], vis: Private, target: ModulePath(["package", "secret"]), items: Named(["hidden"]), empty: false }, span: ByteRange { start: 0, end: 32 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "main", is_lazy: false, ty: Spanned { node: Con("Int"), span: ByteRange { start: 45, end: 48 } } }, span: ByteRange { start: 33, end: 48 } }, Spanned { node: FunEq(FunEq { annotations: [], name: "main", is_lazy: false, params: [], body: Simple(Spanned { node: Var("hidden"), span: ByteRange { start: 56, end: 62 } }), where_clauses: [] }), span: ByteRange { start: 49, end: 62 } }] })
 format: ok
-import package::secret::{ hidden }
+import package::secret::{hidden}
 pub main :: Int
 main = hidden

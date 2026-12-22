@@ -733,7 +733,7 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E07101"),
         title: "Unused import declaration",
         cause: "An imported module or symbol is never referenced in the module",
-        explanation: "Remove the unused `import` declaration or reference one of its exported symbols.",
+        explanation: "Remove the unused `import` declaration or reference one of its exported symbols. References in doctest inputs (`-- >>>`) count as uses.",
         example: "import std::List\nxs :: List Int\nxs = [1, 2, 3]",
     },
     DiagnosticEntry {
@@ -747,7 +747,7 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E07103"),
         title: "Unused private top-level declaration",
         cause: "A private top-level function, data type, type alias, class, or effect is never referenced by any other declaration",
-        explanation: "Remove the unused private declaration or expose it as part of the module API with `pub` or `pub(...)`.",
+        explanation: "Remove the unused private declaration or expose it as part of the module API with `pub` or `pub(...)`. References in doctest inputs (`-- >>>`) count as uses.",
         example: "pub helper :: Int -> Int\nhelper x = x + 1",
     },
     DiagnosticEntry {
