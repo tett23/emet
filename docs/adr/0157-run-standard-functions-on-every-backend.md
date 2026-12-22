@@ -1,6 +1,6 @@
 # ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md","docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0146-add-float-and-double-types.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0152-use-instances-in-comparison-operators.md","docs/adr/0156-use-standard-class-instances-everywhere.md"]}
 
 ## 文脈
 

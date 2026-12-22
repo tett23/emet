@@ -1,6 +1,6 @@
 # ADR 0151: 公開していない Haskell のコンストラクタを、網羅性の検査で知らせる
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0153-keep-haskell-types-distinct.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0179-report-unexported-constructors-in-haskell-interface.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0183-support-the-ghc-extensions-of-golem-and-peg-hs.md"]}
 
 ## 文脈
 
