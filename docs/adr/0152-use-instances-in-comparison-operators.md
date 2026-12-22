@@ -1,6 +1,6 @@
 # ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う
 
-Status: superseded-pending {"changes":[{"part":"実行、不変条件の表","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"256 種類を超える型と、複製が終わらない比較を、E09008 にせずに動かす"},{"part":"実装しないこと","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"replace","note":"`show` など、ほかのクラスのメソッドも、中の要素のインスタンスを使う"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md"]}
+Status: superseded-pending {"changes":[{"part":"実行、不変条件の表","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"256 種類を超える型と、複製が終わらない比較を、E09008 にせずに動かす"},{"part":"実装しないこと","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"replace","note":"`show` など、ほかのクラスのメソッドも、中の要素のインスタンスを使う"},{"part":"実装しないこと、不変条件の表","by":["docs/adr/0157-run-standard-functions-on-every-backend.md"],"kind":"replace","note":"`List.sort`、`Map`、`Set` を、mSSA VM、ネイティブ、wasm でも拒まず、評価器と同じ結果にする"}],"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md"]}
 
 ## 文脈
 
