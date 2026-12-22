@@ -19,7 +19,7 @@ use crate::haskell_import::{CompiledHaskellBundle, HsBoundaryTy};
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
-    Pattern, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem,
+    Pattern, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
 use crate::typesys::{ResolvedClassSites, Ty, subst_evidence, ty_is_open};
 
@@ -488,6 +488,8 @@ struct WhereFnInfo {
     lifted_name: String,
     own_arity: usize,
     captures: Vec<String>,
+    /// The parameters declared `lazy` by a pattern (Emet ADR 0137).
+    lazy_params: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -535,6 +537,9 @@ struct LowerCtx {
     module_ctors: BTreeMap<(String, String), CtorMeta>,
     fn_arities: BTreeMap<String, usize>,
     fn_erased_params: BTreeMap<String, Vec<bool>>,
+    /// The parameters of each top-level function declared `lazy`, by source
+    /// position; only functions with at least one are listed (Emet ADR 0137).
+    fn_lazy_params: BTreeMap<String, Vec<bool>>,
     fn_ret_types: BTreeMap<String, String>,
     base_op_to_effects: &'static BTreeMap<String, Vec<String>>,
     op_to_effects: BTreeMap<String, Vec<String>>,
@@ -874,6 +879,7 @@ fn lower_modules_to_mcore_internal(
         module_ctors: BTreeMap::new(),
         fn_arities: BTreeMap::new(),
         fn_erased_params: BTreeMap::new(),
+        fn_lazy_params: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
         base_op_to_effects: default_op_to_effects(),
         op_to_effects: BTreeMap::new(),
@@ -1138,6 +1144,10 @@ fn lower_modules_to_mcore_internal(
                 && let Some(first) = eqs.first()
             {
                 ctx.fn_arities.insert(core_name.clone(), first.params.len());
+                let lazy = declared_lazy_params(eqs, local_sigs.get(name).map(|(_, ty)| ty));
+                if lazy.contains(&true) {
+                    ctx.fn_lazy_params.insert(core_name.clone(), lazy);
+                }
             }
             if let Some((_, sig)) = local_sigs.get(name) {
                 let arity = local_eqs
@@ -2128,6 +2138,7 @@ fn lower_function_body(
                         lifted_name: lifted_name.clone(),
                         own_arity: warity,
                         captures: captures.clone(),
+                        lazy_params: declared_lazy_params(weqs, None),
                     },
                 );
                 pending_local_fns.push((lifted_name, weqs.clone(), captures));
@@ -3312,18 +3323,7 @@ fn lower_expr(
                 }),
             }
         }
-        Expr::Lazy(inner) => {
-            // `lazy e` is a thunk kept where it is put (Emet ADR 0134).
-            let val = lower_spanned_expr(ctx, inner, scope, false, bag)?;
-            let tname = ctx.fresh(lazy::LAZY_THUNK_PREFIX);
-            ctx.keeps_lazy_thunks = true;
-            Ok(CoreExpr::LetThunk {
-                name: tname.clone(),
-                cycle_mode: CycleMode::Blackhole,
-                value: Box::new(val),
-                body: Box::new(CoreExpr::Var(tname)),
-            })
-        }
+        Expr::Lazy(inner) => lower_lazy_thunk(ctx, inner, scope, bag),
         Expr::App(_, _) => lower_app_chain(ctx, expr, scope, tail_pos, bag),
         Expr::BinOp { op, lhs, rhs } => match op {
             BinOp::And => {
@@ -3940,6 +3940,51 @@ fn lower_haskell_thunk_arg(
     })
 }
 
+/// `lazy e`: a thunk kept where it is put (Emet ADR 0134).
+fn lower_lazy_thunk(
+    ctx: &mut LowerCtx,
+    inner: &crate::syntax::Spanned<Expr>,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    let val = lower_spanned_expr(ctx, inner, scope, false, bag)?;
+    let tname = ctx.fresh(lazy::LAZY_THUNK_PREFIX);
+    ctx.keeps_lazy_thunks = true;
+    Ok(CoreExpr::LetThunk {
+        name: tname.clone(),
+        cycle_mode: CycleMode::Blackhole,
+        value: Box::new(val),
+        body: Box::new(CoreExpr::Var(tname)),
+    })
+}
+
+/// The parameters that the callee `head` declares `lazy`, by source
+/// position, when the callee is a top-level or `where` function named at
+/// the call (Emet ADR 0137). An argument at such a position is lowered as if
+/// the caller had written `lazy e`. Any other callee gives no entries.
+fn callee_lazy_params(ctx: &LowerCtx, head: &Expr, scope: &FnLowerScope) -> Vec<bool> {
+    let resolved = match head {
+        Expr::Var(name) => {
+            if let Some(wf) = scope.where_fns.get(name) {
+                return wf.lazy_params.clone();
+            }
+            scope
+                .module_renames
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.clone())
+        }
+        Expr::Qualified(segs) if segs.len() >= 2 => {
+            resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
+        }
+        _ => return Vec::new(),
+    };
+    ctx.fn_lazy_params
+        .get(&resolved)
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn lower_app_chain(
     ctx: &mut LowerCtx,
     expr: &Expr,
@@ -3979,9 +4024,16 @@ fn lower_app_chain(
         });
     }
 
+    let lazy_params = callee_lazy_params(ctx, head, scope);
     let mut args = Vec::with_capacity(rev_args.len());
-    for arg in &rev_args {
-        args.push(lower_spanned_expr(ctx, arg, scope, false, bag)?);
+    for (i, arg) in rev_args.iter().enumerate() {
+        let deferred =
+            lazy_params.get(i).copied().unwrap_or(false) && !matches!(arg.node, Expr::Lazy(_));
+        args.push(if deferred {
+            lower_lazy_thunk(ctx, arg, scope, bag)?
+        } else {
+            lower_spanned_expr(ctx, arg, scope, false, bag)?
+        });
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
         ctx.ensure_typeclass_builtin(&func);
