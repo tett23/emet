@@ -1,6 +1,6 @@
 # ADR 0144: `Int` と `Nat` を正確な整数で計算し、固定幅の整数のあふれを止める
 
-Status: superseded-pending {"changes":[{"part":"数の演算に型を付ける、不変条件の表","by":["docs/adr/0152-use-instances-in-comparison-operators.md"],"kind":"replace","note":"制約の無い多相の比較と、forall の型の引数の中の比較を、E02114 で拒む"}],"depends":["docs/adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md"]}
+Status: superseded-pending {"changes":[{"part":"数の演算に型を付ける、不変条件の表","by":["docs/adr/0152-use-instances-in-comparison-operators.md"],"kind":"replace","note":"制約の無い多相の比較と、forall の型の引数の中の比較を、E02114 で拒む"},{"part":"数の演算に型を付ける、I8","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"型引数を大きくしながら自分を呼ぶ関数の比較は、E09008 にせずに動かす。算術は E09008 のままとする"}],"depends":["docs/adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md"]}
 
 ## 文脈
 

@@ -1,6 +1,6 @@
 # ADR 0154: 型引数が際限なく大きくなる関数に、複製の代わりにインスタンスの辞書を渡す
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0152-use-instances-in-comparison-operators.md","docs/adr/0155-select-class-instances-by-type.md"]}
 
 ## 文脈
 

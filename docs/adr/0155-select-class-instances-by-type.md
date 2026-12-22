@@ -1,6 +1,6 @@
 # ADR 0155: 利用者のクラスのインスタンスを型で選び、文脈をメソッドの本体に渡す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

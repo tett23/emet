@@ -1,6 +1,6 @@
 # ADR 0156: 標準のクラスのインスタンスを、全ての経路で型から選ぶ
 
-Status: proposed
+Status: accepted-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0155-select-class-instances-by-type.md"]}
 
 ## 文脈
 

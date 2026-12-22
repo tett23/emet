@@ -1,6 +1,6 @@
 # ADR 0054: 多相関数へ標準型クラスのインスタンスを渡す
 
-Status: accepted
+Status: superseded [{"part":"直接評価器のメソッドの選択","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"replace","note":"一部のクラスのメソッドを実行時の値から選ぶことをやめ、全ての標準のクラスを型から選ぶ"}]
 
 ## 文脈
 
