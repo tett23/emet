@@ -281,6 +281,7 @@ fn adr0136_i1_i4_i5_a1_list_functions_agree() {
             -7,
         ),
         ("unqualified_sum", prelude_only("sum [1, 2, 4]"), 7),
+        ("unqualified_foldmap", fold_map_src(), enc(&[1, 2, 4])),
         (
             "user_foldr",
             "foldr :: (Int -> Int -> Int) -> Int -> List Int -> Int\n\
@@ -295,25 +296,6 @@ fn adr0136_i1_i4_i5_a1_list_functions_agree() {
         ),
     ];
     assert_rows(rows);
-    // The wasm row of `foldMap` is left out: the mCore calls
-    // `List.concatMap`, but the mimoid wasm code generator traps on a
-    // recursive list append (`f x ++ go r`) over `[1, 2, 4]`, also before
-    // ADR 0136, and the repository allows no ignored tests (Emet ADR 0102).
-    // The native row runs only on aarch64: on x86_64 Linux (CI) the same
-    // program is killed by a signal, which points at the same mimoid bug.
-    // ADR 0136 stays accepted-pending until mimoid fixes it.
-    let backends: &[Backend] = if cfg!(target_arch = "aarch64") {
-        &[Backend::Tree, Backend::Vm, Backend::Native]
-    } else {
-        &[Backend::Tree, Backend::Vm]
-    };
-    let failures = backend_failures(
-        "unqualified_foldmap",
-        &fold_map_src(),
-        enc(&[1, 2, 4]),
-        backends,
-    );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
