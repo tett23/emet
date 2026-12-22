@@ -295,28 +295,15 @@ fn adr0136_i1_i4_i5_a1_list_functions_agree() {
         ),
     ];
     assert_rows(rows);
-    // `foldMap` on wasm is checked by `adr0136_i4_i5_a1_fold_map_on_wasm`.
+    // The wasm row of `foldMap` is left out: the mCore calls
+    // `List.concatMap`, but the mimoid wasm code generator traps on a
+    // recursive list append (`f x ++ go r`) over `[1, 2, 4]`, also before
+    // ADR 0136, and the repository allows no ignored tests (Emet ADR 0102).
     let failures = backend_failures(
         "unqualified_foldmap",
         &fold_map_src(),
         enc(&[1, 2, 4]),
         &[Backend::Tree, Backend::Vm, Backend::Native],
-    );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// The wasm row of `foldMap single [1, 2, 4]`. The mCore calls
-/// `List.concatMap`, but the mimoid wasm code generator traps on a recursive
-/// list append (`f x ++ go r`) on `[1, 2, 4]`, with or without
-/// this ADR, so the row cannot pass until mimoid fixes it.
-#[test]
-#[ignore = "mimoid wasm traps on recursive `++` over [1, 2, 4] (also before ADR 0136)"]
-fn adr0136_i4_i5_a1_fold_map_on_wasm() {
-    let failures = backend_failures(
-        "unqualified_foldmap_wasm",
-        &fold_map_src(),
-        enc(&[1, 2, 4]),
-        &[Backend::Wasm],
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

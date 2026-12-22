@@ -1834,6 +1834,7 @@ stdlib/List.emet	elemIndices	Eq a => a -> List a -> List Int
 stdlib/List.emet	find	(a -> <|e> Bool) -> List a -> <|e> Maybe a
 stdlib/List.emet	findIndex	(a -> <|e> Bool) -> List a -> <|e> Maybe Int
 stdlib/List.emet	findIndices	(a -> <|e> Bool) -> List a -> <|e> List Int
+stdlib/List.emet	foldMap	Monoid m => (a -> <|e> m) -> List a -> <|e> m
 stdlib/List.emet	foldl	(b -> (a -> <|e> b)) -> b -> List a -> <|e> b
 stdlib/List.emet	foldl'	(b -> (a -> <|e> b)) -> b -> List a -> <|e> b
 stdlib/List.emet	foldr	(a -> (b -> <|e> b)) -> b -> List a -> <|e> b
