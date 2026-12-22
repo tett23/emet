@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -198,10 +198,11 @@ version = "0.1.0"
 hs_text = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_text::{checkTextAll}
 
 pub main :: Int
-main = checkTextAll 0
+main = Haskell.toInt (checkTextAll (Haskell.fromInt 0))
 "#;
     write_project(&dir, manifest, main_src, &[("hs/TextCheck.hs", hs_src)]);
     let bag = check_project_dir(&dir);
@@ -327,11 +328,12 @@ version = "0.1.0"
 hs_other = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_other::{checkOtherAll}
 import hs::Data::Char::{isAsciiUpper}
 
 pub main :: Int
-main = isAsciiUpper 'A' ? checkOtherAll 0 : 0
+main = Haskell.toBool (isAsciiUpper (Haskell.fromChar 'A')) ? Haskell.toInt (checkOtherAll (Haskell.fromInt 0)) : 0
 "#;
     write_project(&dir, manifest, main_src, &[("hs/OtherStdCheck.hs", hs_src)]);
     let bag = check_project_dir(&dir);

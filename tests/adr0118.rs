@@ -293,10 +293,11 @@ runChecks =
       + (if rpcMax == 67108864 then 1 else 0)
 "#;
         let main_src = r#"
+import std::Haskell
 import harness
 
 pub main :: Int
-main = harness::runChecks
+main = Haskell.toInt harness::runChecks
 "#;
         write_files(
             &dir,
@@ -406,7 +407,7 @@ peg_lsp = { path = "peg-lsp/src", lang = "haskell" }
         let gr_hs = "module Peg.Grammar.Core (checkLen) where\nimport qualified Peg.Runtime.Json as RJ\ncheckLen :: Int -> Int\ncheckLen x = RJ.renderJson x + 20\n";
         let cg_hs = "module Peg.Codegen (genScore) where\nimport Peg.Grammar.Core (checkLen)\ngenScore :: Int -> Int\ngenScore x = checkLen x + 30\n";
         let lsp_hs = "module Peg.Lsp.Json (renderJson) where\nimport Peg.Codegen (genScore)\nrenderJson :: Int -> Int\nrenderJson x = genScore x + 40\n";
-        let main_src = "import peg_runtime\nimport peg_lsp\npub main :: Int\nmain = peg_runtime::renderJson 1 + peg_lsp::renderJson 2\n";
+        let main_src = "import std::Haskell\nimport peg_runtime\nimport peg_lsp\npub main :: Int\nmain = Haskell.toInt (peg_runtime::renderJson (Haskell.fromInt 1)) + Haskell.toInt (peg_lsp::renderJson (Haskell.fromInt 2))\n";
         write_files(
             &dir,
             &[
@@ -502,7 +503,7 @@ emitRustLen =
     Right code -> T.length code
     Left _ -> -1
 "#;
-    let main_hs_gen = "import std::Data::Text\nimport harness\npub main :: String\nmain = Text.unpack harness::emitReport\n";
+    let main_hs_gen = "import std::Haskell\nimport std::Data::Text\nimport harness\npub main :: String\nmain = Text.unpack (Haskell.toText harness::emitReport)\n";
     write_files(
         &dir,
         &[
@@ -622,7 +623,7 @@ runCalc =
       empty = case parse "" of { Left _ -> 1; Right () -> 0 }
    in ok * 100 + bad * 10 + empty
 "#;
-    let run_main = "import calc_parser\npub main :: Int\nmain = calc_parser::runCalc\n";
+    let run_main = "import std::Haskell\nimport calc_parser\npub main :: Int\nmain = Haskell.toInt calc_parser::runCalc\n";
     write_files(
         &run_dir,
         &[
@@ -685,7 +686,7 @@ dep_b = { path = "dep_b", lang = "haskell" }
             ),
             (
                 "src/main.emet",
-                "import dep_b\npub main :: Int\nmain = dep_b::useBase 0\n",
+                "import std::Haskell\nimport dep_b\npub main :: Int\nmain = Haskell.toInt (dep_b::useBase (Haskell.fromInt 0))\n",
             ),
         ],
     );

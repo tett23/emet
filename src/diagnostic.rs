@@ -484,6 +484,20 @@ impl DiagnosticBag {
         self
     }
 
+    pub(crate) const fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Rewrites the messages and helps of the diagnostics from the index `start` on.
+    pub(crate) fn rewrite_text_from(&mut self, start: usize, rewrite: impl Fn(&str) -> String) {
+        for diagnostic in self.items.iter_mut().skip(start) {
+            diagnostic.message = rewrite(&diagnostic.message);
+            if let Some(help) = &mut diagnostic.help {
+                *help = rewrite(help);
+            }
+        }
+    }
+
     /// Appends all diagnostics from `other` into `self`.
     pub fn extend_bag(&mut self, other: Self) {
         self.items.extend(other.items);

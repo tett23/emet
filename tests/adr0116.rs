@@ -7,7 +7,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::validate_haskell_safe_sugar_source;
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -136,10 +136,11 @@ version = "0.1.0"
 hs_guards = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_guards::{runGuardChecks}
 
 pub main :: Int
-main = runGuardChecks 2
+main = Haskell.toInt (runGuardChecks (Haskell.fromInt 2))
 "#;
 
     assert!(
@@ -230,10 +231,11 @@ version = "0.1.0"
 hs_syn = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_syn::{runSynViewChecks}
 
 pub main :: Int
-main = runSynViewChecks 3
+main = Haskell.toInt (runSynViewChecks (Haskell.fromInt 3))
 "#;
 
     assert!(

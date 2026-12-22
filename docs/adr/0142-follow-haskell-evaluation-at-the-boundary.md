@@ -1,6 +1,6 @@
 # ADR 0142: Haskell の値と引数を、Haskell の評価戦略のまま境界で受け渡す
 
-Status: superseded-pending [{"part":"境界の値の変換を遅らせる規則","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"暗黙の変換が無くなるので要らない。評価の時点の規則は残し、全ての Haskell の型に当てはめる"}]
+Status: superseded [{"part":"境界の値の変換を遅らせる規則","by":["docs/adr/0153-keep-haskell-types-distinct.md"],"kind":"replace","note":"暗黙の変換が無くなるので要らない。評価の時点の規則は残し、全ての Haskell の型に当てはめる"}]
 
 ## 文脈
 

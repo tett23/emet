@@ -15,7 +15,7 @@ use std::fmt::{self, Write as _};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
-use crate::haskell_import::{CompiledHaskellBundle, HsBoundaryTy};
+use crate::haskell_import::CompiledHaskellBundle;
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
@@ -636,8 +636,14 @@ struct LowerCtx {
     extra_funcs: Vec<CoreFunc>,
     generated_typeclass_funcs: BTreeSet<String>,
     constructor_funcs: BTreeMap<(Option<String>, String), String>,
-    haskell_wrapper_to_raw: BTreeMap<String, (String, String)>,
-    haskell_export_params: BTreeMap<String, Vec<HsBoundaryTy>>,
+    /// The symbols of the Haskell functions, whose arguments are deferred (Emet ADR 0142).
+    haskell_functions: BTreeSet<String>,
+    /// The constructors of Haskell that each module imports, by module and name.
+    haskell_ctors: BTreeMap<(String, String), CtorMeta>,
+    /// Whether each field is strict, by `CtorMeta::ctor_name`.
+    haskell_strict_fields: BTreeMap<String, Vec<bool>>,
+    /// The module of the function being lowered.
+    current_module: String,
     haskell_qualified_symbols: BTreeMap<(String, String), String>,
     haskell_ineligible_symbols: BTreeMap<(String, String), String>,
     /// The function being lowered, which names the lambdas it lifts (Emet ADR 0079).
@@ -734,9 +740,18 @@ impl LowerCtx {
             .or_else(|| self.base_ctors.get(ctor_name))
     }
 
+    /// The constructor that a pattern of the function being lowered names.
+    fn pattern_ctor(&self, ctor_name: &str) -> Option<&CtorMeta> {
+        self.haskell_ctors
+            .get(&(self.current_module.clone(), ctor_name.to_owned()))
+            .or_else(|| self.get_ctor(ctor_name))
+    }
+
     fn lookup_ctor(&self, module_id: &str, ctor_name: &str) -> Option<&CtorMeta> {
-        self.module_ctors
-            .get(&(module_id.to_owned(), ctor_name.to_owned()))
+        let key = (module_id.to_owned(), ctor_name.to_owned());
+        self.haskell_ctors
+            .get(&key)
+            .or_else(|| self.module_ctors.get(&key))
             .or_else(|| self.get_ctor(ctor_name))
     }
 
@@ -1004,8 +1019,10 @@ fn lower_modules_to_mcore_internal(
         extra_funcs: Vec::new(),
         generated_typeclass_funcs: BTreeSet::new(),
         constructor_funcs: BTreeMap::new(),
-        haskell_wrapper_to_raw: BTreeMap::new(),
-        haskell_export_params: BTreeMap::new(),
+        haskell_functions: BTreeSet::new(),
+        haskell_ctors: BTreeMap::new(),
+        haskell_strict_fields: BTreeMap::new(),
+        current_module: String::new(),
         haskell_qualified_symbols: BTreeMap::new(),
         haskell_ineligible_symbols: BTreeMap::new(),
         current_fn: String::new(),
@@ -1021,14 +1038,18 @@ fn lower_modules_to_mcore_internal(
             let dep_name = &dep.dep_name;
             for data in &dep.data_types {
                 for ctor in &data.constructors {
+                    ctx.haskell_strict_fields
+                        .insert(ctor.hs_ctor_name.clone(), ctor.strict_fields.clone());
+                    // The names of Haskell are qualified, so they do not collide with the
+                    // constructors of Emet.
                     ctx.ctors
-                        .entry(ctor.name.clone())
+                        .entry(ctor.hs_ctor_name.clone())
                         .or_insert_with(|| CtorMeta {
-                            type_name: data.name.clone(),
+                            type_name: data.qualified_name.clone(),
                             type_module: Some(dep_name.clone()),
-                            ctor_name: ctor.name.clone(),
-                            tag: ctor.emet_tag,
-                            order: ctor.emet_tag as usize,
+                            ctor_name: ctor.hs_ctor_name.clone(),
+                            tag: ctor.tag,
+                            order: ctor.tag as usize,
                             arity: ctor.arity,
                             field_names: (!ctor.fields.is_empty()).then(|| ctor.fields.clone()),
                         });
@@ -1038,43 +1059,15 @@ fn lower_modules_to_mcore_internal(
                 ctx.fn_arities
                     .entry(exp.wrapper_symbol.clone())
                     .or_insert(exp.arity);
-                ctx.fn_arities
-                    .entry(exp.ret_wrapper_symbol.clone())
-                    .or_insert(exp.arity);
-                ctx.haskell_wrapper_to_raw.insert(
-                    exp.wrapper_symbol.clone(),
-                    (
-                        exp.prefixed_core_symbol.clone(),
-                        exp.ret_wrapper_symbol.clone(),
-                    ),
-                );
-                ctx.haskell_export_params
-                    .insert(exp.wrapper_symbol.clone(), exp.param_tys.clone());
+                ctx.haskell_functions.insert(exp.wrapper_symbol.clone());
                 ctx.haskell_qualified_symbols.insert(
                     (dep_name.clone(), exp.name.clone()),
                     exp.wrapper_symbol.clone(),
                 );
-                let ret_head = match &exp.ret_ty {
-                    crate::haskell_import::HsBoundaryTy::ByteString => Some("ByteString"),
-                    crate::haskell_import::HsBoundaryTy::Text => Some("Text"),
-                    crate::haskell_import::HsBoundaryTy::Int => Some("Int"),
-                    crate::haskell_import::HsBoundaryTy::Bool => Some("Bool"),
-                    crate::haskell_import::HsBoundaryTy::Char => Some("Char"),
-                    crate::haskell_import::HsBoundaryTy::Float => Some("Float"),
-                    crate::haskell_import::HsBoundaryTy::Unit => Some("Unit"),
-                    crate::haskell_import::HsBoundaryTy::List(_) => Some("List"),
-                    crate::haskell_import::HsBoundaryTy::Maybe(_) => Some("Maybe"),
-                    crate::haskell_import::HsBoundaryTy::Either(_, _) => Some("Either"),
-                    _ => None,
-                };
-                if let Some(rh) = ret_head {
-                    ctx.fn_ret_types
-                        .insert(exp.wrapper_symbol.clone(), rh.to_owned());
-                }
             }
             for (sym, reason) in &dep.ineligible_exports {
                 ctx.haskell_ineligible_symbols
-                    .insert((dep_name.clone(), sym.clone()), reason.clone());
+                    .insert((dep_name.clone(), sym.clone()), reason.to_string());
             }
         }
     }
@@ -1088,6 +1081,14 @@ fn lower_modules_to_mcore_internal(
         let mut local_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
         let mut local_order: Vec<String> = Vec::new();
         let mut mod_renames = m_in.imported_symbols.clone();
+        for (name, symbol) in &m_in.imported_symbols {
+            if ctx.haskell_strict_fields.contains_key(symbol)
+                && let Some(meta) = ctx.ctors.get(symbol)
+            {
+                ctx.haskell_ctors
+                    .insert((m_in.module_id.clone(), name.clone()), meta.clone());
+            }
+        }
         for exp in crate::stdlib::prelude_exports() {
             mod_renames
                 .entry(exp.name.to_owned())
@@ -1526,7 +1527,10 @@ fn lower_modules_to_mcore_internal(
         if resolve_stdlib_refs {
             resolve_reachable_stdlib_funcs(&mut funcs, &mut ctors, &mut func_constraints);
         }
-        if ctx.keeps_lazy_thunks {
+        if haskell_bundle.is_some_and(|b| b.all_deps().next().is_some()) {
+            // A value of Haskell can be a thunk in every function (Emet ADR 0142).
+            lazy::force_haskell_values_in(&mut funcs, &ctx.haskell_functions);
+        } else if ctx.keeps_lazy_thunks {
             lazy::force_demanded_values_in(&mut funcs);
         }
         Ok(LoweredPackage {
@@ -2200,6 +2204,7 @@ fn lower_function(
         .map(|i| format!("_arg_{i}"))
         .collect();
     let outer_fn = std::mem::replace(&mut ctx.current_fn, name.to_owned());
+    let outer_module = std::mem::replace(&mut ctx.current_module, parent_scope.module_id.clone());
     // A `lazy` thunk in a function with parameters belongs to no 0-arity
     // binding (Emet ADR 0135).
     let outer_origin = ctx.current_origin;
@@ -2217,6 +2222,7 @@ fn lower_function(
         bag,
     );
     ctx.current_fn = outer_fn;
+    ctx.current_module = outer_module;
     ctx.current_origin = outer_origin;
     lowered
 }
@@ -2375,7 +2381,10 @@ fn lower_function_body(
         body = join_next(fail_join, body, matched);
     }
 
-    let cyclic_where = lazy::cyclic_where_names(&where_thunks);
+    let mut cyclic_where = lazy::cyclic_where_names(&where_thunks);
+    if !ctx.haskell_functions.is_empty() {
+        cyclic_where.extend(lazy::deferred_where_names(&where_thunks, &body));
+    }
     let has_forward_or_mutual_where = where_thunks.len() >= 2
         && where_thunks.iter().enumerate().any(|(i, (_, val))| {
             where_thunks[i + 1..]
@@ -2384,7 +2393,8 @@ fn lower_function_body(
         });
     if !cyclic_where.is_empty() {
         // A binding that requests itself is a thunk whose references are
-        // forced, so that a cycle is `E04102` (Emet ADR 0134).
+        // forced, so that a cycle is `E04102` (Emet ADR 0134). So is one that
+        // an argument of Haskell mentions (Emet ADR 0142).
         body = lazy::cyclic_where_letrec(where_thunks, &cyclic_where, &where_origins, body);
     } else if has_forward_or_mutual_where {
         let bindings = where_thunks
@@ -2771,7 +2781,7 @@ fn compile_single_pattern(
             })
         }
         Pattern::Con { name, args } => {
-            let tag = ctx.get_ctor(name).map_or(0, |m| m.tag);
+            let (tag, ctor_name) = pattern_tag(ctx.pattern_ctor(name), name);
             let vars: Vec<String> = (0..args.len()).map(|_| ctx.fresh("fld")).collect();
             let sub_pairs: Vec<(CoreExpr, &Pattern)> = vars
                 .iter()
@@ -2783,10 +2793,7 @@ fn compile_single_pattern(
             Ok(CoreExpr::Case {
                 scrutinee: Box::new(scrut),
                 alts: vec![CoreAlt {
-                    pat: CoreAltTag::Ctor {
-                        ctor_name: name.clone(),
-                        tag,
-                    },
+                    pat: CoreAltTag::Ctor { ctor_name, tag },
                     bindings: vars,
                     body: sub_body,
                 }],
@@ -2798,8 +2805,8 @@ fn compile_single_pattern(
             Ok(on_match)
         }
         Pattern::Record { name, fields } => {
-            let meta = ctx.get_ctor(name).cloned();
-            let tag = meta.as_ref().map_or(0, |m| m.tag);
+            let meta = ctx.pattern_ctor(name).cloned();
+            let (tag, ctor_name) = pattern_tag(meta.as_ref(), name);
             let field_order: Vec<String> = meta
                 .and_then(|m| m.field_names)
                 .unwrap_or_else(|| fields.iter().map(|(f, _)| f.clone()).collect());
@@ -2815,10 +2822,7 @@ fn compile_single_pattern(
             Ok(CoreExpr::Case {
                 scrutinee: Box::new(scrut),
                 alts: vec![CoreAlt {
-                    pat: CoreAltTag::Ctor {
-                        ctor_name: name.clone(),
-                        tag,
-                    },
+                    pat: CoreAltTag::Ctor { ctor_name, tag },
                     bindings: vars,
                     body: sub_body,
                 }],
@@ -2826,6 +2830,11 @@ fn compile_single_pattern(
             })
         }
     }
+}
+
+/// The tag and the name that a pattern of the constructor `name` matches.
+fn pattern_tag(meta: Option<&CtorMeta>, name: &str) -> (u32, String) {
+    meta.map_or_else(|| (0, name.to_owned()), |m| (m.tag, m.ctor_name.clone()))
 }
 
 fn lit_match(scrut: CoreExpr, lit: CoreLit, on_match: CoreExpr, on_fail: CoreExpr) -> CoreExpr {
@@ -2853,10 +2862,13 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
             if name == "True" || name == "False" {
                 Some("Bool".to_owned())
             } else {
-                ctx.get_ctor(name).map(|m| m.type_name.clone())
+                ctx.lookup_ctor(&scope.module_id, name)
+                    .map(|m| m.type_name.clone())
             }
         }
-        Expr::Record { name, .. } => ctx.get_ctor(name).map(|m| m.type_name.clone()),
+        Expr::Record { name, .. } => ctx
+            .lookup_ctor(&scope.module_id, name)
+            .map(|m| m.type_name.clone()),
         Expr::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
         Expr::List(_) => Some("List".to_owned()),
         Expr::Var(v) => {
@@ -2919,7 +2931,9 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
                 head = &f.node;
             }
             match head {
-                Expr::Con(c) => ctx.get_ctor(c).map(|m| m.type_name.clone()),
+                Expr::Con(c) => ctx
+                    .lookup_ctor(&scope.module_id, c)
+                    .map(|m| m.type_name.clone()),
                 Expr::Var(v) => {
                     let resolved = scope
                         .module_renames
@@ -3021,6 +3035,15 @@ fn std_qualified_ret_head(alias: &str, sym: &str) -> Option<&'static str> {
             "decodeUtf8Lenient" => Some("Text"),
             _ => None,
         },
+        "Haskell" => match sym {
+            "toInt" | "toOrdering" => Some("Int"),
+            "toChar" => Some("Char"),
+            "toBool" => Some("Bool"),
+            "toString" => Some("String"),
+            "toText" => Some("Text"),
+            "toByteString" => Some("ByteString"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -3047,6 +3070,24 @@ fn extract_field_chain<'a>(
     }
 }
 
+/// The function of the standard library that the qualified name `segs` means although its
+/// qualifier is also the name of the imported Haskell module `mod_id`, which does not have the
+/// function. `List.map` is one after `import hs::Data::List::{intersperse}`.
+fn std_export_behind_haskell(
+    segs: &[String],
+    mod_id: &str,
+    haskell_qualified: &BTreeMap<(String, String), String>,
+) -> Option<crate::stdlib::StdExportSig> {
+    let start = (mod_id.to_owned(), String::new());
+    let is_haskell = haskell_qualified
+        .range(start..)
+        .next()
+        .is_some_and(|((module, _), _)| module == mod_id);
+    is_haskell
+        .then(|| crate::stdlib::lookup_qualified_segs(segs))
+        .flatten()
+}
+
 fn resolve_qualified_symbol(
     segs: &[String],
     scope: &FnLowerScope,
@@ -3062,6 +3103,9 @@ fn resolve_qualified_symbol(
         {
             if let Some(hs_sym) = haskell_qualified.get(&(mod_id.clone(), sym.clone())) {
                 return hs_sym.clone();
+            }
+            if let Some(spec) = std_export_behind_haskell(segs, mod_id, haskell_qualified) {
+                return spec.canonical.to_owned();
             }
             return mangle_module_symbol(mod_id, false, sym);
         }
@@ -3431,9 +3475,18 @@ fn lower_expr(
                 .and_then(|m| m.field_names.clone())
                 .unwrap_or_else(|| fields.iter().map(|(k, _)| k.clone()).collect());
             let mut lowered_fields = Vec::with_capacity(ordered_names.len());
-            for fname in &ordered_names {
+            let strict = meta
+                .as_ref()
+                .and_then(|m| ctx.haskell_strict_fields.get(&m.ctor_name).cloned());
+            for (i, fname) in ordered_names.iter().enumerate() {
                 if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == fname) {
-                    lowered_fields.push(lower_spanned_expr(ctx, fexpr, scope, false, bag)?);
+                    lowered_fields.push(match &strict {
+                        Some(strict) => {
+                            let is_strict = strict.get(i).copied().unwrap_or(false);
+                            lower_haskell_arg(ctx, fexpr, is_strict, scope, bag)?
+                        }
+                        None => lower_spanned_expr(ctx, fexpr, scope, false, bag)?,
+                    });
                 }
             }
             Ok(CoreExpr::MakeCon {
@@ -3442,7 +3495,9 @@ fn lower_expr(
                     .map_or_else(|| name.clone(), |m| m.type_name.clone()),
                 type_module: meta.as_ref().and_then(|m| m.type_module.clone()),
                 tag: meta.as_ref().map_or(0, |m| m.tag),
-                ctor_name: name.clone(),
+                ctor_name: meta
+                    .as_ref()
+                    .map_or_else(|| name.clone(), |m| m.ctor_name.clone()),
                 field_names: Some(ordered_names),
                 fields: lowered_fields,
             })
@@ -3487,6 +3542,16 @@ fn lower_expr(
                             ),
                         ));
                         return Err(bag.clone());
+                    }
+                    let segs: Vec<String> = mod_key
+                        .split("::")
+                        .chain([sym.as_str()])
+                        .map(str::to_owned)
+                        .collect();
+                    if std_export_behind_haskell(&segs, mod_id, &ctx.haskell_qualified_symbols)
+                        .is_some()
+                    {
+                        return lower_expr(ctx, &Expr::Qualified(segs), span, scope, tail_pos, bag);
                     }
                     return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
                 }
@@ -4024,115 +4089,66 @@ fn list_fold_map_target(
     }
 }
 
-fn is_scalar_hs_boundary_ty(ty: &HsBoundaryTy) -> bool {
-    matches!(
-        ty,
-        HsBoundaryTy::Int
-            | HsBoundaryTy::Bool
-            | HsBoundaryTy::Char
-            | HsBoundaryTy::Unit
-            | HsBoundaryTy::Float
-            | HsBoundaryTy::Poly
-    )
-}
-
-fn resolve_haskell_call_sym<'a>(
-    ctx: &'a LowerCtx,
-    expr: &Expr,
+/// Which arguments of an application of `head`, a function or a constructor of Haskell, are
+/// evaluated before the call: the strict fields, and the arguments after the parameters of
+/// the function. The others wait until Haskell uses them (Emet ADR 0142).
+fn haskell_strict_args(
+    ctx: &LowerCtx,
+    head: &Expr,
+    count: usize,
     scope: &FnLowerScope,
-) -> Option<&'a str> {
-    let resolved = match expr {
-        Expr::Var(name) => scope
-            .module_renames
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| name.clone()),
+) -> Option<Vec<bool>> {
+    let resolved = match head {
+        Expr::Con(name) => {
+            let meta = ctx
+                .haskell_ctors
+                .get(&(scope.module_id.clone(), name.clone()))?;
+            return ctx.haskell_strict_fields.get(&meta.ctor_name).cloned();
+        }
+        Expr::Var(name) if scope.where_fns.contains_key(name) => return None,
+        Expr::Var(name) => scope.module_renames.get(name)?.clone(),
         Expr::Qualified(segs) => {
             resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
         }
         _ => return None,
     };
-    ctx.haskell_wrapper_to_raw
-        .contains_key(&resolved)
-        .then(|| {
-            ctx.haskell_wrapper_to_raw
-                .get_key_value(&resolved)
-                .map(|(k, _)| k.as_str())
-        })
-        .flatten()
-}
-
-fn is_direct_haskell_app(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> bool {
-    let mut rev_args = Vec::new();
-    let mut head = expr;
-    while let Expr::App(f, a) = head {
-        rev_args.push(a.as_ref());
-        head = &f.node;
+    if !ctx.haskell_functions.contains(&resolved) {
+        return None;
     }
-    rev_args.reverse();
-    let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope) else {
-        return false;
-    };
-    let Some(param_tys) = ctx.haskell_export_params.get(wrapper_sym) else {
-        return false;
-    };
-    rev_args.len() == param_tys.len()
-        && rev_args.iter().zip(param_tys).all(|(a, pty)| {
-            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
-        })
+    let arity = ctx.fn_arities.get(&resolved).copied().unwrap_or(0);
+    Some((0..count).map(|i| i >= arity).collect())
 }
 
-fn lower_haskell_arg_thunked(
+/// Lowers an argument of a function or a constructor of Haskell. An argument that may have an
+/// effect is evaluated before the call, because the time when Haskell uses it is unknown.
+fn lower_haskell_arg(
     ctx: &mut LowerCtx,
-    expr: &crate::syntax::Spanned<Expr>,
+    arg: &crate::syntax::Spanned<Expr>,
+    is_strict: bool,
     scope: &FnLowerScope,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
-    if is_direct_haskell_app(ctx, &expr.node, scope) {
-        lower_haskell_thunk_arg(ctx, &expr.node, scope, bag)
-    } else {
-        let lowered = lower_spanned_expr(ctx, expr, scope, false, bag)?;
-        let tname = ctx.fresh("hs_arg_thunk");
-        Ok(CoreExpr::LetThunk {
-            name: tname.clone(),
-            cycle_mode: CycleMode::Blackhole,
-            value: Box::new(lowered),
-            body: Box::new(CoreExpr::Var(tname)),
-        })
+    if matches!(arg.node, Expr::Lazy(_)) && !is_strict {
+        return lower_spanned_expr(ctx, arg, scope, false, bag);
     }
-}
-
-fn lower_haskell_thunk_arg(
-    ctx: &mut LowerCtx,
-    expr: &Expr,
-    scope: &FnLowerScope,
-    bag: &mut DiagnosticBag,
-) -> Result<CoreExpr, DiagnosticBag> {
-    let mut rev_args = Vec::new();
-    let mut head = expr;
-    while let Expr::App(f, a) = head {
-        rev_args.push(a.as_ref());
-        head = &f.node;
+    let is_eager = is_strict
+        || ctx
+            .class_sites
+            .get(&scope.module_id)
+            .is_some_and(|sites| sites.eager_args.contains(&arg.span));
+    let value = lower_spanned_expr(ctx, arg, scope, false, bag)?;
+    if is_eager {
+        return Ok(CoreExpr::Force(Box::new(value)));
     }
-    rev_args.reverse();
-    let wrapper_sym = resolve_haskell_call_sym(ctx, head, scope)
-        .expect("verified Haskell call")
-        .to_owned();
-    let (raw_sym, _) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
-    let mut call_args = Vec::with_capacity(rev_args.len());
-    for a in rev_args {
-        call_args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
+    if matches!(value, CoreExpr::Lit(_) | CoreExpr::Closure { .. }) {
+        return Ok(value);
     }
-    let tname = ctx.fresh("hs_thunk");
+    let name = ctx.fresh(lazy::LAZY_THUNK_PREFIX);
     Ok(CoreExpr::LetThunk {
-        name: tname.clone(),
+        name: name.clone(),
         cycle_mode: CycleMode::Blackhole,
-        value: Box::new(CoreExpr::App {
-            func: raw_sym,
-            args: call_args,
-            is_tail: false,
-        }),
-        body: Box::new(CoreExpr::Var(tname)),
+        value: Box::new(CoreExpr::Force(Box::new(value))),
+        body: Box::new(CoreExpr::Var(name)),
     })
 }
 
@@ -4198,31 +4214,15 @@ fn lower_app_chain(
     }
     rev_args.reverse();
 
-    if let Some(wrapper_sym) = resolve_haskell_call_sym(ctx, head, scope).map(str::to_owned)
-        && let Some(param_tys) = ctx.haskell_export_params.get(&wrapper_sym).cloned()
-        && rev_args.len() == param_tys.len()
-        && rev_args
-            .iter()
-            .any(|a| is_direct_haskell_app(ctx, &a.node, scope))
-        && rev_args.iter().zip(&param_tys).all(|(a, pty)| {
-            is_scalar_hs_boundary_ty(pty) || is_direct_haskell_app(ctx, &a.node, scope)
-        })
-    {
-        let (_, ret_wrapper) = ctx.haskell_wrapper_to_raw[&wrapper_sym].clone();
-        let mut args = Vec::with_capacity(rev_args.len());
-        for a in &rev_args {
-            args.push(lower_haskell_arg_thunked(ctx, a, scope, bag)?);
-        }
-        return Ok(CoreExpr::App {
-            func: ret_wrapper,
-            args,
-            is_tail: tail_pos,
-        });
-    }
-
+    let haskell_strict = haskell_strict_args(ctx, head, rev_args.len(), scope);
     let lazy_params = callee_lazy_params(ctx, head, scope);
     let mut args = Vec::with_capacity(rev_args.len());
     for (i, arg) in rev_args.iter().enumerate() {
+        if let Some(strict) = &haskell_strict {
+            let is_strict = strict.get(i).copied().unwrap_or(false);
+            args.push(lower_haskell_arg(ctx, arg, is_strict, scope, bag)?);
+            continue;
+        }
         let deferred =
             lazy_params.get(i).copied().unwrap_or(false) && !matches!(arg.node, Expr::Lazy(_));
         args.push(if deferred {

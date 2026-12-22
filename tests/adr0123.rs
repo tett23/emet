@@ -17,7 +17,7 @@ use emet::haskell_import::{
 use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -253,7 +253,7 @@ test-suite peg-grammar-test
             ),
             (
                 "src/main.emet",
-                "import pkg::{val}\n\npub main :: Int\nmain = val\n",
+                "import std::Haskell\nimport pkg::{val}\n\npub main :: Int\nmain = Haskell.toInt val\n",
             ),
             ("pkg/pkg.cabal", cabal),
             (
@@ -515,10 +515,11 @@ checkAll =
   in sz * 1000 + delCode
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pkg::{checkAll}
 
 pub main :: Int
-main = checkAll
+main = Haskell.toInt checkAll
 "#;
     write_files(
         &dir,

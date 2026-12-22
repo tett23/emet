@@ -6395,7 +6395,7 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn render_type_expr(ty: &TypeExpr) -> String {
+pub(crate) fn render_type_expr(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Unit => "Unit".to_owned(),
         TypeExpr::Con(c) => c.clone(),

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -171,10 +171,11 @@ version = "0.1.0"
 hs_io = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_io::{runChecks}
 
 pub main :: Int
-main = runChecks 0
+main = Haskell.toInt (runChecks (Haskell.fromInt 0))
 "#;
     write_project(&dir, manifest, main_src, &[("hs/IoCheck.hs", &hs_src)]);
     let bag = check_project_dir(&dir);
@@ -500,10 +501,11 @@ ioFn n = unsafePerformIO $ do
 
     let pure_dir = unique_temp_dir("i4_wasi_pure");
     let pure_main = r#"
+import std::Haskell
 import hs_io::{pureFn}
 
 pub main :: Int
-main = pureFn 41
+main = Haskell.toInt (pureFn (Haskell.fromInt 41))
 "#;
     write_project(
         &pure_dir,
@@ -532,10 +534,11 @@ main = pureFn 41
 
     let io_dir = unique_temp_dir("i4_wasi_io");
     let io_main = r#"
+import std::Haskell
 import hs_io::{ioFn}
 
 pub main :: Int
-main = ioFn 0
+main = Haskell.toInt (ioFn (Haskell.fromInt 0))
 "#;
     write_project(
         &io_dir,

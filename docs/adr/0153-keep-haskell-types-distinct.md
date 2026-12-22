@@ -1,6 +1,6 @@
 # ADR 0153: Haskell の型を Emet の型と別の型として扱い、境界での暗黙の変換をやめる
 
-Status: accepted-pending {"depends":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"]}
+Status: accepted {"depends":["docs/adr/0142-follow-haskell-evaluation-at-the-boundary.md"]}
 
 ## 文脈
 

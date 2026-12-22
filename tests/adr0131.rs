@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -213,7 +213,7 @@ report =
       late = T.concat ["late", "-", "arena"]
    in T.intercalate "|" [early, T.pack (show totalBytes), late]
 "#;
-    let main_src = "import std::Data::Text\nimport arena_str\npub main :: String\nmain = Text.unpack arena_str::report\n";
+    let main_src = "import std::Haskell\nimport std::Data::Text\nimport arena_str\npub main :: String\nmain = Text.unpack (Haskell.toText arena_str::report)\n";
     write_files(
         &dir,
         &[

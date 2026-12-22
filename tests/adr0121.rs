@@ -7,7 +7,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::{HsModuleInput, attribute_hs_compile_error, module_import_closure};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "0cbe0ece30d1e983960c2cae764e9e2f3a58bfed";
+const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -213,10 +213,11 @@ version = "0.1.0"
 hs_scanl = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_scanl::{checkScanlAll}
 
 pub main :: Int
-main = checkScanlAll 0
+main = Haskell.toInt (checkScanlAll (Haskell.fromInt 0))
 "#;
     write_project(&dir, manifest, main_src, &[("hs/ScanlCheck.hs", hs_src)]);
     let bag = check_project_dir(&dir);
@@ -312,10 +313,11 @@ version = "0.1.0"
 hs_pats = { path = "hs", lang = "haskell" }
 "#;
     let main_src = r#"
+import std::Haskell
 import hs_pats::{checkOverloadedPats}
 
 pub main :: Int
-main = checkOverloadedPats 0
+main = Haskell.toInt (checkOverloadedPats (Haskell.fromInt 0))
 "#;
     write_project(
         &dir,

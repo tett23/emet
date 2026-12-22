@@ -308,6 +308,25 @@ fn adr0072_i1_i2_i3_i3a_reuse_equals_a_whole_parse_for_random_edits() {
     }
 }
 
+/// ADR 0072 I1, I2, I3: every insertion of a snippet and every deletion of one
+/// character in a document with errors where one declaration ends and the next begins. An
+/// error there belongs to either of them, and the reuse must not report it twice.
+#[test]
+fn adr0072_i1_i2_i3_errors_between_two_declarations() {
+    for text in ["default (String)\nx }:", "x }}\n}\ny :: Int\n"] {
+        for at in 0..=text.len() {
+            let insertions = SNIPPETS.iter().map(|s| edit(text, at, at, s));
+            let deletions = (at < text.len()).then(|| edit(text, at, at + 1, ""));
+            for next in insertions.chain(deletions) {
+                for (before, after) in [(text, next.as_str()), (next.as_str(), text)] {
+                    let (reparsed, _) = reuse(before, after);
+                    assert_same_as_full(&reparsed.table, after, &format!("{before:?}"));
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The rows of the boundary table
 // ---------------------------------------------------------------------------

@@ -196,11 +196,11 @@ fn adr0145_i1_project_imports_resolve_as_in_check() {
         .write("emet.toml", HASKELL_MANIFEST)
         .write(
             "src/main.emet",
-            "import package::util\n\npub evenEm :: Int -> Bool\nevenEm n = n == 0 ? True : util::odd2 (n - 1)\n\npub main :: Int\nmain = 0\n",
+            "import std::Haskell\nimport package::util\n\npub evenEm :: hs::Prelude::Int -> hs::Prelude::Bool\nevenEm n = Haskell.fromBool (Haskell.toInt n == 0 ? True : util::odd2 (Haskell.toInt n - 1))\n\npub main :: Int\nmain = 0\n",
         )
         .write(
             "src/util.emet",
-            "import h::{oddHs}\n\npub odd2 :: Int -> Bool\nodd2 n = oddHs n\n\n-- >>> plain 1\n-- 2\nplain :: Int -> Int\nplain n = n + 1\n",
+            "import std::Haskell\nimport h::{oddHs}\n\npub odd2 :: Int -> Bool\nodd2 n = Haskell.toBool (oddHs (Haskell.fromInt n))\n\n-- >>> plain 1\n-- 2\nplain :: Int -> Int\nplain n = n + 1\n",
         )
         .write(
             "hs/Parity.hs",
@@ -508,22 +508,23 @@ fn adr0145_i5_only_tests_that_evaluate_haskell_fail() {
         .write(
             "src/main.emet",
             r#"import h::{inc, Wrap}
+import std::Haskell
 import std::Test::Spec
 import std::Test::Assert
 import std::Test::Prop
 
 -- >>> plain 1
 -- 2
--- >>> inc 1
+-- >>> Haskell.toInt (inc (Haskell.fromInt 1))
 -- 2
--- >>> h::inc 1
+-- >>> Haskell.toInt (h::inc (Haskell.fromInt 1))
 -- 2
 -- >>> shadow 5
 -- 6
 -- >>> viaHaskell 1
 -- 2
--- >>> Wrap 1
--- Wrap 1
+-- >>> isWrap (Wrap one)
+-- True
 plain :: Int -> Int
 plain n = n + 1
 
@@ -531,13 +532,19 @@ shadow :: Int -> Int
 shadow inc = inc + 1
 
 viaHaskell :: Int -> Int
-viaHaskell n = inc n
+viaHaskell n = Haskell.toInt (inc (Haskell.fromInt n))
+
+isWrap :: h::Inc::Wrap -> Bool
+isWrap _ = True
+
+one :: hs::Prelude::Int
+one = Haskell.fromInt 1
 
 tests :: TestTree
 tests = describe "t" [
   it "plain" (\u -> assertEqual "plain" (plain 1) 2),
-  it "haskell" (\u -> assertEqual "haskell" (inc 1) 2),
-  prop "generator" (mapGen (\n -> inc n) (int (linear 0 3))) (\n -> assertEqual "any" True True)
+  it "haskell" (\u -> assertEqual "haskell" (viaHaskell 1) 2),
+  prop "generator" (mapGen (\n -> viaHaskell n) (int (linear 0 3))) (\n -> assertEqual "any" True True)
 ]
 "#,
         );
@@ -582,7 +589,7 @@ tests = describe "t" [
         )
         .write(
             "src/util.emet",
-            "import h::{inc}\n\npub twice :: Int -> Int\ntwice n = inc (inc n)\n",
+            "import std::Haskell\nimport h::{inc}\n\npub twice :: Int -> Int\ntwice n = Haskell.toInt (inc (inc (Haskell.fromInt n)))\n",
         );
     let results = other.run(&["src/main.emet"]).results();
     assert!(results[0].2.contains("E02102"), "{results:?}");
@@ -599,7 +606,7 @@ tests = describe "t" [
         )
         .write(
             "src/main.emet",
-            "import h::{id}\n\n-- >>> use 1\n-- 1\nuse :: Int -> Int\nuse n = id n\n",
+            "import std::Haskell\nimport h::{id}\n\n-- >>> use 1\n-- 1\nuse :: Int -> Int\nuse n = Haskell.toInt (id (Haskell.fromInt n))\n",
         );
     let results = hiding.run(&["src/main.emet"]).results();
     assert!(results[0].2.contains("E08007"), "{results:?}");
@@ -610,7 +617,7 @@ tests = describe "t" [
         .write("hs/Inc.hs", HASKELL_INC)
         .write(
             "src/main.emet",
-            "import h::{inc}\nimport std::Test::Spec\nimport std::Test::Assert\n\nname :: Int -> String\nname n = show (inc n)\n\ntests :: TestTree\ntests = it (name 1) (\\u -> assertEqual \"x\" 1 1)\n",
+            "import std::Haskell\nimport h::{inc}\nimport std::Test::Spec\nimport std::Test::Assert\n\nname :: Int -> String\nname n = show (Haskell.toInt (inc (Haskell.fromInt n)))\n\ntests :: TestTree\ntests = it (name 1) (\\u -> assertEqual \"x\" 1 1)\n",
         );
     let run = tree.run_with(
         &["src/main.emet"],
@@ -619,7 +626,7 @@ tests = describe "t" [
             ..json_config()
         },
     );
-    run.stops_with(&["E08007", "src/main.emet:9:1"]);
+    run.stops_with(&["E08007", "src/main.emet:10:1"]);
 }
 
 #[test]

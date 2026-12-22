@@ -85,6 +85,8 @@ name = "hs_std_basic"
 version = "0.1.0"
 "#;
     let main_emet = r#"
+import std::Haskell
+import std::List
 import hs::Data::List::{intersperse}
 import hs::Data::Set::{singleton, size}
 
@@ -95,7 +97,10 @@ sumList xs = case xs of {
 }
 
 pub main :: Int
-main = sumList (intersperse 1 [10, 20]) + size (singleton 99)
+main = sumList (List.map Haskell.toInt (Haskell.toList spread)) + Haskell.toInt (size (singleton (Haskell.fromInt 99)))
+  where {
+    spread = intersperse (Haskell.fromInt 1) (Haskell.fromList (List.map Haskell.fromInt [10, 20]))
+  }
 "#;
     write_project(&dir, manifest_toml, main_emet, &[]);
 
@@ -161,6 +166,7 @@ name = "hs_std_bs_distinct"
 version = "0.1.0"
 "#;
     let main_emet = r#"
+import std::Haskell
 import hs::Data::ByteString::{ByteString, pack, length}
 
 data ByteString = LocalBS Int
@@ -174,10 +180,10 @@ localVal b = case b of {
 }
 
 mkHs :: hs::Data::ByteString::ByteString
-mkHs = pack [65, 66, 67]
+mkHs = pack (Haskell.fromList [Haskell.fromInt 65, Haskell.fromInt 66, Haskell.fromInt 67])
 
 pub main :: Int
-main = localVal mkLocal + length mkHs
+main = localVal mkLocal + Haskell.toInt (length mkHs)
 "#;
     write_project(&dir, manifest_toml, main_emet, &[]);
 
@@ -223,6 +229,7 @@ name = "hs_std_text"
 version = "0.1.0"
 "#;
     let main_emet = r#"
+import std::Haskell
 import std::Text
 import hs::Data::Text::{Text, pack, length}
 
@@ -230,10 +237,10 @@ mkStdText :: Text
 mkStdText = Text.empty
 
 mkHsText :: hs::Data::Text::Text
-mkHsText = pack ['h', 'e', 'l', 'l', 'o']
+mkHsText = pack (Haskell.fromString "hello")
 
 pub main :: Int
-main = Text.length mkStdText + length mkHsText
+main = Text.length mkStdText + Haskell.toInt (length mkHsText)
 "#;
     write_project(&dir, manifest_toml, main_emet, &[]);
 
@@ -261,6 +268,7 @@ version = "0.1.0"
 hs_bridge = { path = "hs", lang = "haskell" }
 "#;
     let main_emet = r#"
+import std::Haskell
 import hs::Data::Map::Strict::{Map, singleton}
 import std::Data::ByteString
 import hs_bridge::{lookupMapOrZero, bsLen}
@@ -271,14 +279,15 @@ k7 = 7
 v39 :: Int
 v39 = 39
 
-mkMap :: hs::Data::Map::Strict::Map Int Int
-mkMap = singleton k7 v39
+mkMap :: hs::Data::Map::Strict::Map hs::Prelude::Int hs::Prelude::Int
+mkMap = singleton (Haskell.fromInt k7) (Haskell.fromInt v39)
 
 mkBs :: ByteString
 mkBs = ByteString.pack [65, 66, 67]
 
 pub main :: Int
-main = lookupMapOrZero 7 mkMap + bsLen mkBs
+main = Haskell.toInt (lookupMapOrZero (Haskell.fromInt 7) mkMap)
+  + Haskell.toInt (bsLen (Haskell.fromByteString mkBs))
 "#;
     let hs_src = r#"module Bridge (lookupMapOrZero, bsLen) where
 
@@ -316,10 +325,11 @@ name = "hs_std_mcor"
 version = "0.1.0"
 "#;
     let main_emet = r#"
+import std::Haskell
 import hs::Data::ByteString::{pack, length}
 
 pub main :: Int
-main = length (pack [65, 66, 67])
+main = Haskell.toInt (length (pack (Haskell.fromList [Haskell.fromInt 65, Haskell.fromInt 66, Haskell.fromInt 67])))
 "#;
     write_project(&dir, manifest_toml, main_emet, &[]);
 

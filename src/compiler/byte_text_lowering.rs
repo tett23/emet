@@ -1,16 +1,19 @@
 //! Lowering pass for `Bytes.*`, `ByteString.*`, `Text.*`, and `Text.Encoding.*` builtins
-//! into `FrontendPrimOp` primitives and on-demand synthetic helper functions (ADR 0114).
+//! into `FrontendPrimOp` primitives and on-demand synthetic helper functions (ADR 0114),
+//! and for the conversions of `std::Haskell` (ADR 0153).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::compiler::mcore::Purity;
 use crate::compiler::mcore_ir::{
-    FrontendAlt, FrontendCoreModule, FrontendCtor, FrontendExpr, FrontendFunc, FrontendInlineHint,
-    FrontendPrimOp, FrontendValType,
+    BuiltinKind, FrontendAlt, FrontendBuiltin, FrontendCoreModule, FrontendCtor, FrontendExpr,
+    FrontendFunc, FrontendInlineHint, FrontendPrimOp, FrontendValType,
 };
 
-/// Lowers `Bytes.*`, `ByteString.*`, `Text.*`, and `Text.Encoding.*` `BuiltinCall` and `Closure`
-/// references into `FrontendPrimOp` expressions and synthetic helper functions.
+mod haskell_conversions;
+
+/// Lowers `Bytes.*`, `ByteString.*`, `Text.*`, `Text.Encoding.*`, and `Haskell.*` `BuiltinCall` and
+/// `Closure` references into `FrontendPrimOp` expressions and synthetic helper functions.
 pub(crate) fn lower_byte_text_builtins(module: &mut FrontendCoreModule) {
     let mut ctx = LowerCtx::default();
 
@@ -46,6 +49,16 @@ pub(crate) fn lower_byte_text_builtins(module: &mut FrontendCoreModule) {
         generated.push(func);
     }
 
+    let stops_on_invalid_chars = generated
+        .iter()
+        .any(|func| func.name == haskell_conversions::TO_CHAR);
+    if stops_on_invalid_chars {
+        module.builtins.push(FrontendBuiltin {
+            name: haskell_conversions::INVALID_CHAR.to_owned(),
+            arity: 0,
+            kind: BuiltinKind::Stub,
+        });
+    }
     module.funcs.extend(generated);
 
     let mut used_ctors = BTreeSet::new();
@@ -362,7 +375,7 @@ impl LowerCtx {
             "Text.__max" => "__emet_text_max",
             "Text.__show" => "__emet_text_show",
 
-            _ => return None,
+            _ => return haskell_conversions::helper(name).map(|(helper, _)| helper),
         })
     }
 }
@@ -512,7 +525,7 @@ fn expected_arity(name: &str) -> Option<usize> {
         "Bytes.slice" | "ByteString.slice" | "ByteString.foldl'" | "ByteString.foldr"
         | "Text.foldl'" | "Text.foldr" | "Text.replace" | "Text.justifyLeft"
         | "Text.justifyRight" | "Text.center" => Some(3),
-        _ => None,
+        _ => haskell_conversions::helper(name).map(|(_, arity)| arity),
     }
 }
 
@@ -3707,7 +3720,7 @@ fn build_helper(name: &str) -> Option<FrontendFunc> {
             ),
         ),
         "__emet_text_show" => build_text_show(),
-        _ => return None,
+        _ => return haskell_conversions::build(name),
     })
 }
 
@@ -4696,6 +4709,17 @@ fn ensure_standard_ctors(module: &mut FrontendCoreModule, used_ctors: &BTreeSet<
             field_names: vec!["f0".to_owned(), "f1".to_owned()],
             field_types: vec![FrontendValType::Unknown, FrontendValType::Unknown],
         });
+    }
+    for (tag, name, arity) in haskell_conversions::constructors() {
+        if used_ctors.contains(name) {
+            ensure(FrontendCtor {
+                name: name.to_owned(),
+                tag,
+                arity,
+                field_names: (0..arity).map(|i| format!("f{i}")).collect(),
+                field_types: vec![FrontendValType::Unknown; arity],
+            });
+        }
     }
     if used_ctors.contains("LT") || used_ctors.contains("EQ") || used_ctors.contains("GT") {
         ensure(FrontendCtor {

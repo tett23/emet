@@ -40,6 +40,7 @@ use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::typesys::{
     ResolvedClassSites, Ty, check_module_for_lowering, concretize, head_con_name, subst_evidence,
 };
+use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
     invoke_unit_callable, invoke_unit_test_tree, take_haskell_failure,
@@ -3605,7 +3606,7 @@ fn collect_type_expr_args(ty: &TypeExpr) -> Vec<TypeExpr> {
     }
 }
 
-fn subst_type_expr(ty: &TypeExpr, map: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+pub(crate) fn subst_type_expr(ty: &TypeExpr, map: &BTreeMap<String, TypeExpr>) -> TypeExpr {
     match ty {
         TypeExpr::Var(v) => map.get(v).cloned().unwrap_or_else(|| ty.clone()),
         TypeExpr::App(f, a) => TypeExpr::App(
@@ -8851,6 +8852,9 @@ impl<'a> Machine<'a> {
         tail: bool,
         range: Option<ByteRange>,
     ) -> EvalRes<Control> {
+        if let Some(diagnostic) = std_haskell_failure(name) {
+            return Err(diagnostic);
+        }
         if let Some(thunk_idx) = args.iter().position(|a| matches!(a, RuntimeVal::Thunk(_))) {
             let thunk = args[thunk_idx].clone();
             self.kont.push(Frame::ForceBuiltinArgs {

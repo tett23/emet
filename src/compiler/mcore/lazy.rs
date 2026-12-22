@@ -63,6 +63,35 @@ fn reaches(edges: &BTreeMap<&str, Vec<&str>>, from: &str, target: &str) -> bool 
     false
 }
 
+/// Names of the `where` bindings that an unevaluated argument of Haskell mentions, directly or
+/// through other bindings that are such. They must stay thunks: Haskell may never use the
+/// argument (Emet ADR 0142).
+pub(super) fn deferred_where_names(
+    thunks: &[(String, CoreExpr)],
+    body: &CoreExpr,
+) -> BTreeSet<String> {
+    let mut in_arguments = Vec::new();
+    for expr in thunks.iter().map(|(_, value)| value).chain([body]) {
+        visit(expr, &mut |e| {
+            if let CoreExpr::LetThunk { name, value, .. } = e
+                && is_explicit_lazy_thunk(name)
+            {
+                in_arguments.push(value.as_ref().clone());
+            }
+        });
+    }
+    let mut out = BTreeSet::new();
+    while let Some(expr) = in_arguments.pop() {
+        for (name, value) in thunks {
+            if !out.contains(name) && expr_mentions_var(&expr, name) {
+                out.insert(name.clone());
+                in_arguments.push(value.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Builds the `LetRec` of `where` bindings with cyclic ones: those become
 /// `Blackhole` thunks, and every reference to them is forced.
 pub(super) fn cyclic_where_letrec(
@@ -268,6 +297,131 @@ fn push_children<'e>(expr: &'e CoreExpr, out: &mut Vec<&'e CoreExpr>) {
             out.push(cond);
             out.push(body);
         }
+    }
+}
+
+/// Applies [`force_demanded_values`] to every function, and forces the values that a strict
+/// position of Emet takes: the arguments of the calls and the fields of the constructors. The
+/// arguments of the Haskell functions `haskell_functions` and the fields of the constructors
+/// of Haskell stay as they are, and so does `lazy e` written there (Emet ADR 0142).
+pub(super) fn force_haskell_values_in(
+    funcs: &mut [CoreFunc],
+    haskell_functions: &BTreeSet<String>,
+) {
+    for func in funcs {
+        let body = std::mem::replace(&mut func.body, CoreExpr::Erased);
+        let mut next_name = 0;
+        func.body = force_strict_positions(
+            force_demanded_values(body),
+            haskell_functions,
+            &mut next_name,
+        );
+    }
+}
+
+fn force_strict_positions(
+    expr: CoreExpr,
+    haskell_functions: &BTreeSet<String>,
+    next_name: &mut usize,
+) -> CoreExpr {
+    let expr = map_children(expr, &mut |e| {
+        force_strict_positions(e, haskell_functions, next_name)
+    });
+    match expr {
+        CoreExpr::App {
+            func,
+            args,
+            is_tail,
+        } if !haskell_functions.contains(&func) => {
+            with_forced(args, next_name, |args| CoreExpr::App {
+                func,
+                args,
+                is_tail,
+            })
+        }
+        CoreExpr::CallClosure {
+            callee,
+            args,
+            is_tail,
+        } => with_forced(args, next_name, |args| CoreExpr::CallClosure {
+            callee,
+            args,
+            is_tail,
+        }),
+        CoreExpr::Prim {
+            op: PrimOp::Cons,
+            args,
+        } => with_forced(args, next_name, |args| CoreExpr::Prim {
+            op: PrimOp::Cons,
+            args,
+        }),
+        // The names of the constructors of Haskell are qualified.
+        CoreExpr::MakeCon {
+            type_name,
+            type_module,
+            tag,
+            ctor_name,
+            field_names,
+            fields,
+        } if !ctor_name.contains('.') => {
+            with_forced(fields, next_name, |fields| CoreExpr::MakeCon {
+                type_name,
+                type_module,
+                tag,
+                ctor_name,
+                field_names,
+                fields,
+            })
+        }
+        CoreExpr::MakeTuple(items) => with_forced(items, next_name, CoreExpr::MakeTuple),
+        CoreExpr::MakeList(items) => with_forced(items, next_name, CoreExpr::MakeList),
+        other => other,
+    }
+}
+
+/// Builds an expression from the forced `args`. A forced variable gets a name: mimoid takes a
+/// forced variable for a value without a failure, and drops it with the parameter that does
+/// not use it, unless a binding declares that it may fail.
+fn with_forced(
+    args: Vec<CoreExpr>,
+    next_name: &mut usize,
+    build: impl FnOnce(Vec<CoreExpr>) -> CoreExpr,
+) -> CoreExpr {
+    let is_forced_var = |e: &CoreExpr| matches!(e, CoreExpr::Force(inner) if matches!(inner.as_ref(), CoreExpr::Var(_)));
+    let mut args: Vec<CoreExpr> = args.into_iter().map(force_argument).collect();
+    // The arguments before the last forced variable are named too, to keep their order.
+    let named = args.iter().rposition(is_forced_var).map_or(0, |i| i + 1);
+    let mut bindings = Vec::new();
+    for arg in &mut args[..named] {
+        if matches!(
+            arg,
+            CoreExpr::Var(_)
+                | CoreExpr::Lit(_)
+                | CoreExpr::Closure { .. }
+                | CoreExpr::LetThunk { .. }
+        ) {
+            continue;
+        }
+        let name = format!("_forced_{next_name}");
+        *next_name += 1;
+        bindings.push((name.clone(), std::mem::replace(arg, CoreExpr::Var(name))));
+    }
+    bindings
+        .into_iter()
+        .rev()
+        .fold(build(args), |body, (name, value)| CoreExpr::Let {
+            name,
+            purity: value.purity(),
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+}
+
+/// Forces an argument unless it is `lazy e`.
+fn force_argument(expr: CoreExpr) -> CoreExpr {
+    match expr {
+        CoreExpr::LetThunk { ref name, .. } if is_explicit_lazy_thunk(name) => expr,
+        other => force_value(other),
     }
 }
 
