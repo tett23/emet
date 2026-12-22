@@ -488,7 +488,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
 | `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
-| `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08006` |
+| `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08007` |
 | `09` | 割当済み | `mcore-ir`、ターゲットと `--emit` 整合、リンカ、将来 FFI | `E09001` から `E09014` |
 | `10` から `99` | 予約（将来拡張） | 将来独立カテゴリ追加用の予約帯域 | なし |
 
@@ -498,7 +498,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | --- | --- | --- |
 | `emet build` | WebAssembly、ネイティブ実行形式、ライブラリ、または `.mcore` へビルドする | `emet.toml` 起点解決、`-o`（`-` で標準出力）、`--emit <auto\|wasm\|mcore-ir\|exe\|obj\|staticlib\|sharedlib>`、`--target`、`--concurrency <single-thread\|multi-thread>`（既定 `single-thread`）、内蔵 `mimoid` クレート、任意オーバーライド `--mimoid`（`MIMOID` 環境変数）および `--emetc` / `--emetc-mcore-ir`、`--link-mcor <PATH>`、`--no-opt`、`--dump-mcore`、`--dump-mssa`、`--stats`、`--profile`、`--profile-json`、`--format`、`OnceLock` 固定マップ共有と単一走査インプレース最適化（[ADR 0002](adr/0002-project-manifest-and-module-resolution.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0016](adr/0016-emit-binary-mcore-ir.md), [ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md), [ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md), [ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md), [ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md), [ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)） |
 | `emet check` | 成果物を出力せずにコンパイル可否を検査する | 単一 `.emet` または `emet.toml` プロジェクト（省略時 `.`）に対して型、効果、およびパターンの検査、`mCore` 降下（`--no-opt` 時は最適化省略）、および `mcore-ir` 降下までを実行し、`mimoid` コード生成とファイル出力は行わない。`--target`（既定 `wasm32-unknown-unknown`）、`--emit`（既定 `auto`）、`--stdlib`、`--no-opt`、および `--format human\|json`（既定 `human`）を受け付け、成功 `0`、コンパイルまたはターゲット不整合の診断 `1`、引数誤りまたは入力不在 `2` で終了する（[ADR 0101](adr/0101-add-check-subcommand.md)） |
-| `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | バイナリ履歴最適化、`--profile`、`--profile-json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
+| `emet test` | 統合テストスイートと `-- >>>` ドキュメントテストを並列実行する | `emet check` と同じ規則の `import` 解決、バイナリ履歴最適化、`--profile`、`--profile-json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md), [ADR 0145](adr/0145-resolve-project-modules-in-emet-test.md)） |
 | `emet test timings` | `target/emet/test-timings.bin` を人間可読または JSON で出力する | `--timings-file`, `--format human\|json`（[ADR 0008](adr/0008-integrated-testing-library-and-parallel-runner.md)） |
 | `emet repl` | 対話的評価環境を起動する | 端末プロンプト、`--import-root`（未指定時は `emet.toml` ルートまたは作業ディレクトリ）解決、`--allow-effect <EFFECT>`（既定純粋で未許可時 `E04001`）、`--profile`、`--profile-json`、シグネチャ付き複数行宣言の空行および EOF 確定、Tab 補完（`complete_repl_input`）、`:type`/`:help`/`:reset`/`:quit`、パイプ単一行出力、および計量制限（[ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0022](adr/0022-repl-completion-imports-and-missing-host-effects.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
 | `emet lint` | 静的解析を行い診断を報告する | `emet.toml` 自動検出によるパッケージ横断検査、レキシカルスコープ解決（`E07101`, `E07102`）、未使用プライベート宣言（`E07103`）、`--deny warnings`、`--no-notices`、`--profile`、`--profile-json`、`--format human\|json`（[ADR 0005](adr/0005-diagnostic-principles-and-explain.md), [ADR 0006](adr/0006-evaluator-to-compiler-transition-cli-and-verification.md), [ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md), [ADR 0039](adr/0039-builtin-pipeline-lsp-and-eval-profiler.md)） |
@@ -656,6 +656,32 @@ CI は各ファイルを `emet test` の `--seed 7 --no-history --format json` �
 - **`tasty` および `falsify` 準拠の統合型 PBT とテストツリー基盤**（[ADR 0084](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）：`SampleTree` 上の `Gen`, `Selective`, `perturb` / `bindIntegral` による内部統合縮小、任意型 `Range a`（`uniform`, `inclusive`, `withOrigin`, `skewedBy`, `towards`）、GADT 表現 `Fun a b`（`:->`）による高階関数生成、`Property` エフェクト行（`discard`, `maxRatio`, `label`, `collect`, `runDeterministic`, `ShrinkExplanation`, `--falsify-replay`）を備える。
   さらに、LIA 精製型からの静的境界抽出と非線形述語への `Discard` フィルタ合成、GADT 到達可能コンストラクタ単一化による生成器および `Exhaustive` の `Tiers` 導出を行う。
   テストツリー層には `IsTest`, `Ingredient`（`TestReporter` / `TestManager`）, `OptionSet`（`localOption`, `adjustOption`, `askOption`, `EMET_TEST_*`, `--timeout`）, フィルタ後遅延確保 `WithResource`（`NotCreated -> BeingCreated -> Created` と全 `Finalizer` 待機）, `Row` 多相テスト, AWK/ERE `After` と複数 `-p` の `And` 結合, `Golden --accept` / `--no-create`, および `.emet` ブリッジからの `StateMachine` 並列線形化検査統合を備える。
+
+### テストのファイルの `import`
+
+`emet test` は、親のディレクトリに `emet.toml` があるファイルを、最も近い `emet.toml` のプロジェクトのモジュールとして読み、`import` を `emet check` と同じ規則で解決する（[ADR 0145](adr/0145-resolve-project-modules-in-emet-test.md)）。
+ソースのディレクトリの外のファイル（`tests/Foo.emet` など）も、`import package::util::{inc}` と相対パスの `import` を使える。
+`emet.toml` が見つからないファイルと、`doctestFile` が読む仮想のファイルは、標準ライブラリだけを `import` できる。
+
+プロジェクトごとに一度だけ、テストのファイルから `import` でたどれるモジュールを読み、検査する。
+たどれないモジュールの誤りは報告しない。
+たどれるモジュールか `emet.toml` に誤りがあれば、`emet check` と同じコードの診断を全てのプロジェクトについて報告し、テストを一つも動かさずに終了コード `1` で終わる。
+入口のファイルが無いプロジェクトでは、`src/` をソースのディレクトリとする。
+
+テストとして動かすのは、指定したファイルの `TestTree` とドキュメントテストだけである。
+同じファイルを二度指定しても、一度だけ動かす。
+ドキュメントテストの式では、そのファイルのトップレベルの式と同じ名前を使える。
+取り込んだモジュールの非公開の名前を使うテストは、`E02102` で失敗する。
+
+診断のパスは、指定したファイルでは指定したとおりに、取り込んだモジュールでは `emet check` と同じ形で示す。
+一度の実行が二つ以上のプロジェクトを含むときは、取り込んだモジュールのパスの前に、作業ディレクトリから見たプロジェクトのルートを付ける。
+
+`emet test` の評価器は、Haskell のコードを動かせない。
+Haskell から取り込んだ関数か構築子を評価したテストは `E08007` で失敗し、同じファイルのほかのテストは動く。
+標準ライブラリと同じ名前の関数を Haskell から取り込んだときも、標準ライブラリの関数を代わりに動かさず、`E08007` で失敗する。
+`TestTree` を作るために Haskell の名前を評価すると、`TestTree` の束縛の位置に `E08007` を報告し、テストを動かさずに終了コード `1` で終わる。
+
+`--profile-json` の `parsed_modules` は、構文解析したモジュールの数である。
 
 ## 組み込みライブラリ API と C ABI
 
