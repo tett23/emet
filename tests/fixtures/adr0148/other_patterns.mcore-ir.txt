@@ -1,0 +1,673 @@
+FrontendCoreModule {
+    schema_version: 1,
+    source_lang: Some(
+        "emet",
+    ),
+    ctors: [
+        FrontendCtor {
+            name: "Comparison",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Cons",
+            tag: 1,
+            arity: 2,
+            field_names: [
+                "f0",
+                "f1",
+            ],
+            field_types: [
+                Unknown,
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Down",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "EQ",
+            tag: 1,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "Equivalence",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "FS",
+            tag: 1,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "FZ",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "False",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "GT",
+            tag: 2,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "Identity",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Just",
+            tag: 1,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Kleisli",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "LT",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "Left",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Nil",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "NonEmpty",
+            tag: 0,
+            arity: 2,
+            field_names: [
+                "f0",
+                "f1",
+            ],
+            field_types: [
+                Unknown,
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Nothing",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "Op",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Predicate",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "Right",
+            tag: 1,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "SS",
+            tag: 1,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
+            name: "SZ",
+            tag: 0,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "True",
+            tag: 1,
+            arity: 0,
+            field_names: [],
+            field_types: [],
+        },
+        FrontendCtor {
+            name: "__Tuple2",
+            tag: 0,
+            arity: 2,
+            field_names: [
+                "f0",
+                "f1",
+            ],
+            field_types: [
+                Unknown,
+                Unknown,
+            ],
+        },
+    ],
+    builtins: [
+        FrontendBuiltin {
+            name: "__match_fail",
+            arity: 0,
+            kind: Stub,
+        },
+    ],
+    host_effects: [],
+    funcs: [
+        FrontendFunc {
+            name: "o",
+            is_pub: false,
+            params: [
+                "_arg_0",
+            ],
+            param_types: [
+                Unknown,
+            ],
+            ret_type: Scalar,
+            constraints: [],
+            erased_params: {},
+            unique_params: {},
+            assumes: [],
+            inline_hint: None,
+            body: Join {
+                name: "_eq_next_1",
+                params: [],
+                body: Join {
+                    name: "_eq_next_0",
+                    params: [],
+                    body: Case {
+                        scrutinee: Var(
+                            "_arg_0",
+                        ),
+                        alts: [
+                            FrontendAlt {
+                                tag: 2,
+                                ctor_name: "GT",
+                                bindings: [],
+                                body: IntLit(
+                                    3,
+                                ),
+                            },
+                        ],
+                        default: Some(
+                            BuiltinCall {
+                                name: "__match_fail",
+                                args: [],
+                            },
+                        ),
+                    },
+                    cont: Case {
+                        scrutinee: Var(
+                            "_arg_0",
+                        ),
+                        alts: [
+                            FrontendAlt {
+                                tag: 1,
+                                ctor_name: "EQ",
+                                bindings: [],
+                                body: IntLit(
+                                    2,
+                                ),
+                            },
+                        ],
+                        default: Some(
+                            Jump {
+                                name: "_eq_next_0",
+                                args: [],
+                            },
+                        ),
+                    },
+                },
+                cont: Case {
+                    scrutinee: Var(
+                        "_arg_0",
+                    ),
+                    alts: [
+                        FrontendAlt {
+                            tag: 0,
+                            ctor_name: "LT",
+                            bindings: [],
+                            body: IntLit(
+                                1,
+                            ),
+                        },
+                    ],
+                    default: Some(
+                        Jump {
+                            name: "_eq_next_1",
+                            args: [],
+                        },
+                    ),
+                },
+            },
+        },
+        FrontendFunc {
+            name: "m",
+            is_pub: false,
+            params: [
+                "_arg_0",
+            ],
+            param_types: [
+                Unknown,
+            ],
+            ret_type: Scalar,
+            constraints: [],
+            erased_params: {},
+            unique_params: {},
+            assumes: [],
+            inline_hint: None,
+            body: Join {
+                name: "_eq_next_3",
+                params: [],
+                body: Case {
+                    scrutinee: Var(
+                        "_arg_0",
+                    ),
+                    alts: [
+                        FrontendAlt {
+                            tag: 1,
+                            ctor_name: "Just",
+                            bindings: [
+                                "_fld_2",
+                            ],
+                            body: Let {
+                                name: "n",
+                                value: Var(
+                                    "_fld_2",
+                                ),
+                                body: Var(
+                                    "n",
+                                ),
+                                purity: Some(
+                                    TotalPure,
+                                ),
+                            },
+                        },
+                    ],
+                    default: Some(
+                        BuiltinCall {
+                            name: "__match_fail",
+                            args: [],
+                        },
+                    ),
+                },
+                cont: Case {
+                    scrutinee: Var(
+                        "_arg_0",
+                    ),
+                    alts: [
+                        FrontendAlt {
+                            tag: 0,
+                            ctor_name: "Nothing",
+                            bindings: [],
+                            body: IntLit(
+                                0,
+                            ),
+                        },
+                    ],
+                    default: Some(
+                        Jump {
+                            name: "_eq_next_3",
+                            args: [],
+                        },
+                    ),
+                },
+            },
+        },
+        FrontendFunc {
+            name: "i",
+            is_pub: false,
+            params: [
+                "_arg_0",
+            ],
+            param_types: [
+                Unknown,
+            ],
+            ret_type: Scalar,
+            constraints: [],
+            erased_params: {},
+            unique_params: {},
+            assumes: [],
+            inline_hint: None,
+            body: Join {
+                name: "_eq_next_5",
+                params: [],
+                body: Join {
+                    name: "_eq_next_4",
+                    params: [],
+                    body: Let {
+                        name: "n",
+                        value: Var(
+                            "_arg_0",
+                        ),
+                        body: Var(
+                            "n",
+                        ),
+                        purity: Some(
+                            TotalPure,
+                        ),
+                    },
+                    cont: If {
+                        cond: Prim {
+                            op: Eq,
+                            args: [
+                                Var(
+                                    "_arg_0",
+                                ),
+                                IntLit(
+                                    -1,
+                                ),
+                            ],
+                        },
+                        then_br: IntLit(
+                            6,
+                        ),
+                        else_br: Jump {
+                            name: "_eq_next_4",
+                            args: [],
+                        },
+                    },
+                },
+                cont: If {
+                    cond: Prim {
+                        op: Eq,
+                        args: [
+                            Var(
+                                "_arg_0",
+                            ),
+                            IntLit(
+                                0,
+                            ),
+                        ],
+                    },
+                    then_br: IntLit(
+                        5,
+                    ),
+                    else_br: Jump {
+                        name: "_eq_next_5",
+                        args: [],
+                    },
+                },
+            },
+        },
+        FrontendFunc {
+            name: "p",
+            is_pub: false,
+            params: [
+                "_arg_0",
+            ],
+            param_types: [
+                Unknown,
+            ],
+            ret_type: Scalar,
+            constraints: [],
+            erased_params: {},
+            unique_params: {},
+            assumes: [],
+            inline_hint: None,
+            body: Join {
+                name: "_eq_next_8",
+                params: [],
+                body: Case {
+                    scrutinee: Var(
+                        "_arg_0",
+                    ),
+                    alts: [
+                        FrontendAlt {
+                            tag: 0,
+                            ctor_name: "__Tuple2",
+                            bindings: [
+                                "_tup_6",
+                                "_tup_7",
+                            ],
+                            body: Let {
+                                name: "k",
+                                value: Var(
+                                    "_tup_6",
+                                ),
+                                body: Var(
+                                    "k",
+                                ),
+                                purity: Some(
+                                    TotalPure,
+                                ),
+                            },
+                        },
+                    ],
+                    default: Some(
+                        BuiltinCall {
+                            name: "__match_fail",
+                            args: [],
+                        },
+                    ),
+                },
+                cont: Case {
+                    scrutinee: Var(
+                        "_arg_0",
+                    ),
+                    alts: [
+                        FrontendAlt {
+                            tag: 0,
+                            ctor_name: "__Tuple2",
+                            bindings: [
+                                "_tup_9",
+                                "_tup_10",
+                            ],
+                            body: If {
+                                cond: Prim {
+                                    op: Eq,
+                                    args: [
+                                        Var(
+                                            "_tup_9",
+                                        ),
+                                        IntLit(
+                                            0,
+                                        ),
+                                    ],
+                                },
+                                then_br: Let {
+                                    name: "n",
+                                    value: Var(
+                                        "_tup_10",
+                                    ),
+                                    body: Var(
+                                        "n",
+                                    ),
+                                    purity: Some(
+                                        TotalPure,
+                                    ),
+                                },
+                                else_br: Jump {
+                                    name: "_eq_next_8",
+                                    args: [],
+                                },
+                            },
+                        },
+                    ],
+                    default: Some(
+                        Jump {
+                            name: "_eq_next_8",
+                            args: [],
+                        },
+                    ),
+                },
+            },
+        },
+        FrontendFunc {
+            name: "main",
+            is_pub: true,
+            params: [],
+            param_types: [],
+            ret_type: Scalar,
+            constraints: [],
+            erased_params: {},
+            unique_params: {},
+            assumes: [],
+            inline_hint: None,
+            body: Prim {
+                op: Add,
+                args: [
+                    Prim {
+                        op: Add,
+                        args: [
+                            Prim {
+                                op: Add,
+                                args: [
+                                    App {
+                                        func: "o",
+                                        args: [
+                                            MakeCon {
+                                                tag: 0,
+                                                ctor_name: "LT",
+                                                fields: [],
+                                            },
+                                        ],
+                                        is_tail: false,
+                                    },
+                                    App {
+                                        func: "m",
+                                        args: [
+                                            MakeCon {
+                                                tag: 1,
+                                                ctor_name: "Just",
+                                                fields: [
+                                                    IntLit(
+                                                        3,
+                                                    ),
+                                                ],
+                                            },
+                                        ],
+                                        is_tail: false,
+                                    },
+                                ],
+                            },
+                            App {
+                                func: "i",
+                                args: [
+                                    IntLit(
+                                        0,
+                                    ),
+                                ],
+                                is_tail: false,
+                            },
+                        ],
+                    },
+                    App {
+                        func: "p",
+                        args: [
+                            MakeCon {
+                                tag: 0,
+                                ctor_name: "__Tuple2",
+                                fields: [
+                                    IntLit(
+                                        0,
+                                    ),
+                                    IntLit(
+                                        4,
+                                    ),
+                                ],
+                            },
+                        ],
+                        is_tail: false,
+                    },
+                ],
+            },
+        },
+    ],
+    origins: [],
+    cafs: [],
+}

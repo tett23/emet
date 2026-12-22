@@ -544,6 +544,9 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   リストに対する `Foldable` のメソッドは、mCore への変換で `List` の定義を呼ぶ。`foldr` は `List.foldr` を、`foldl'` は `List.foldl'` を、`foldMap` は `List.foldMap` を呼び、モノイドもリストのときの `foldMap` は `List.concatMap` を呼ぶ。
   ネイティブと wasm のビルドは、コード生成が実装しない組み込みの呼び出しを、組み込みの名前を含む `E09008` で拒む。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
   計算の結果の絶対値が `2^4096` 以上になったときは、`mimoid: runtime error 6: numeric overflow` を標準エラー出力に書き、同じ終了コードで終わる（[`tett23/mimoid` ADR 0170](https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md)）。
+- **`Bool` のパターン**：実行のときの `Bool` は、構築子の値ではなく、生の `0`（`False`）か `1`（`True`）である。
+  `True` と `False` のパターンは、照合する値を条件とする条件分岐に変換する。
+  `mcore-ir` の `Case` に、フィールドの無い `True` か `False` の枝があれば、変換の誤りとして `E09008` でビルドを止める（[ADR 0148](adr/0148-lower-bool-patterns-to-conditions.md)）。
 - **明示した `lazy` のサンクとトップレベルの CAF**：`lazy e` の値は call-by-need のサンクであり、置いた場所でサンクのまま保つ（[ADR 0134](adr/0134-keep-explicit-lazy-thunks.md)）。
   置く場所は、構築子のフィールド（`1 : lazy xs` の頭と尾、データ構築子、タプル、レコード、リストリテラルの要素）、関数引数、および名前への束縛である。
   サンクは値が要求されたとき、すなわちパターン照合、演算子の被演算子、`case` の対象、出力、ホストへの返却、および等値の比較で一度だけ評価してメモ化し、評価中の再要求は `E04102` とする。
