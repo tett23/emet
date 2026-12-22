@@ -299,12 +299,15 @@ pub fn parse_source(source: &str) -> Result<PegParseOutput, DiagnosticBag> {
 /// Writes the embedded grammar under the temporary directory, named by its hash.
 /// The file is written under another name and renamed, so concurrent processes share it.
 pub fn grammar_file() -> Result<PathBuf, DiagnosticBag> {
-    let dir = std::env::temp_dir().join("emet-grammar");
+    grammar_file_in(&std::env::temp_dir().join("emet-grammar"))
+}
+
+fn grammar_file_in(dir: &Path) -> Result<PathBuf, DiagnosticBag> {
     let path = dir.join(format!("Emet-{:016x}.hpeg", source_hash(GRAMMAR_SOURCE)));
     if std::fs::read_to_string(&path).is_ok_and(|text| text == GRAMMAR_SOURCE) {
         return Ok(path);
     }
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(dir)
         .map_err(|e| backend_error(format!("cannot create `{}`: {e}", dir.display())))?;
     let tmp = dir.join(format!(".Emet-{}-{}.tmp", std::process::id(), unique()));
     std::fs::write(&tmp, GRAMMAR_SOURCE)
@@ -342,6 +345,62 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// Counts the errors of the first parses of a process that finds no grammar file. It
+    /// always fails, to show the counts.
+    #[test]
+    fn measure_first_parses_without_a_grammar_file() {
+        use std::collections::BTreeMap;
+        let Some(bin) = std::env::var_os("PEG_HS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let config = crate::peg_json::PegHsConfig {
+            peg_hs_path: Some(bin),
+            interpret: true,
+            ..crate::peg_json::PegHsConfig::default()
+        };
+        let root = std::env::temp_dir().join(format!("emet-measure-{}", std::process::id()));
+        let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+        let (rounds, threads) = (60, 4);
+        for round in 0..rounds {
+            let dir = root.join(round.to_string());
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let input = dir.join("in.emet");
+            std::fs::write(&input, "x :: Int\nx = 1\n").expect("write input");
+            let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|i| {
+                        let (dir, input, config) = (&dir, &input, &config);
+                        scope.spawn(move || {
+                            std::thread::sleep(Duration::from_millis(i * (round % 12)));
+                            let show = |step: &str, bag: DiagnosticBag| {
+                                let messages: Vec<String> = bag
+                                    .resolve()
+                                    .iter()
+                                    .map(|d| d.message().replace(&*dir.to_string_lossy(), "DIR"))
+                                    .collect();
+                                format!("{step}: {}", messages.join("; "))
+                            };
+                            let grammar = super::grammar_file_in(dir)
+                                .map_err(|bag| show("grammar file", bag))?;
+                            crate::peg_json::run_peg_hs_cli_on_file(&grammar, input, config)
+                                .map(drop)
+                                .map_err(|bag| show("peg-hs", bag))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("measuring thread"))
+                    .collect()
+            });
+            for error in results.into_iter().filter_map(Result::err) {
+                *errors.entry(error).or_default() += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        panic!("{} parses, errors: {errors:#?}", rounds * threads);
+    }
 
     unsafe extern "C" fn noop_parse(
         _user: *mut c_void,
