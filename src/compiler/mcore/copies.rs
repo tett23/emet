@@ -616,7 +616,7 @@ impl LowerCtx {
 mod tests {
     use super::*;
     use crate::compiler::mcore::lower_module_to_mcore_for_lowering;
-    use crate::syntax::parse_module;
+    use crate::syntax::{Module, parse_module};
     use crate::typesys::check_module_for_lowering;
 
     const SIZE: &str = "\
@@ -644,11 +644,15 @@ one = 1
 pub main :: Int
 ";
 
+    fn parse(source: &str, bag: &mut DiagnosticBag) -> Module {
+        parse_module("t.emet", source, bag).unwrap_or_else(|| panic!("parse: {:?}", bag.resolve()))
+    }
+
     /// The names of the functions that instances give for the program with `main`.
     fn instance_functions(main: &str) -> Vec<String> {
         let source = format!("{SIZE}main = {main}\n");
         let mut bag = DiagnosticBag::new();
-        let module = parse_module("t.emet", &source, &mut bag).expect("parse");
+        let module = parse(&source, &mut bag);
         let sites = check_module_for_lowering("t.emet", &source, &module, &mut bag, None);
         assert!(!bag.has_errors(false), "{bag:?}");
         let lowered = lower_module_to_mcore_for_lowering(&module, Some(sites)).expect("lower");
@@ -677,7 +681,7 @@ pub main :: Int
     fn adr0155_i4_open_type_is_reported_at_the_reference() {
         let source = format!("{SIZE}main = size (Box one)\n");
         let mut bag = DiagnosticBag::new();
-        let module = parse_module("t.emet", &source, &mut bag).expect("parse");
+        let module = parse(&source, &mut bag);
         let mut sites = check_module_for_lowering("t.emet", &source, &module, &mut bag, None);
         // The type checker rejects each program that leaves a context open, so the test
         // opens the type of the recorded reference in `main`.

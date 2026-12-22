@@ -145,14 +145,28 @@ fn wasmtime() -> Option<PathBuf> {
     probe.status.success().then_some(bin)
 }
 
+/// Starts `cmd`. On Linux a program that this process has just written is busy while a
+/// child that another test forked still has the file open, until that child calls `exec`.
+fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let start = Instant::now();
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+}
+
 /// Runs `cmd` for at most [`LIMIT`].
 fn run_limited(mut cmd: Command) -> Result<std::process::Output, String> {
     let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = spawn(&mut cmd).map_err(|e| e.to_string())?;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if start.elapsed() > LIMIT {
             let _ = child.kill();

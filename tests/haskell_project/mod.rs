@@ -184,13 +184,28 @@ impl Drop for Project {
     }
 }
 
+/// Starts `cmd`. On Linux a program that this process has just written is busy while a
+/// child that another test forked still has the file open, until that child calls `exec`.
+fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let start = Instant::now();
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+}
+
 fn output_within(mut cmd: Command, limit: Duration) -> Option<Output> {
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run artifact");
+        .stderr(Stdio::piped());
+    let mut child = spawn(&mut cmd).expect("run artifact");
     let start = Instant::now();
     loop {
         if child.try_wait().expect("wait for artifact").is_some() {
