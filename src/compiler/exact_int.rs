@@ -699,13 +699,13 @@ pub(super) fn host_call(
 }
 
 /// The function with the public name `name` that calls the function `inner` of Emet. Its
-/// integers have 64 bits. The integer that an executable prints becomes text, since an exact
-/// integer can be larger.
+/// integers have 64 bits. The integer that an executable prints becomes text with the end
+/// `printed_end`, since an exact integer can be larger.
 pub(super) fn exported_function(
     name: &str,
     inner: &str,
     signature: &Signature,
-    prints_result: bool,
+    printed_end: Option<&str>,
 ) -> FrontendFunc {
     let mut b = Builder::default();
     let params: Vec<String> = (0..signature.params.len())
@@ -730,13 +730,20 @@ pub(super) fn exported_function(
         .collect();
     let value = app(inner, args);
     let result = &signature.result;
-    let (body, ret_type) = match fixed_ty(result) {
-        Some(ty) if prints_result => {
-            let value = b.exact_of_fixed(ty, value);
-            (b.show(value), FrontendValType::HeapPtr)
+    let number = fixed_ty(result);
+    let (body, ret_type) = match printed_end {
+        Some(end) if number.is_some() || is_number(result) => {
+            let value = match number {
+                Some(ty) => b.exact_of_fixed(ty, value),
+                None => value,
+            };
+            let mut text = b.show(value);
+            if !end.is_empty() {
+                text = p2(P::Append, text, E::StrLit(end.to_owned()));
+            }
+            (text, FrontendValType::HeapPtr)
         }
-        None if is_number(result) && prints_result => (b.show(value), FrontendValType::HeapPtr),
-        None if is_number(result) => (b.machine_int(value), FrontendValType::Scalar),
+        _ if is_number(result) => (b.machine_int(value), FrontendValType::Scalar),
         _ => (value, raw_type(result)),
     };
     let mut func = function(name, params, types, ret_type, body);

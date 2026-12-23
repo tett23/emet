@@ -1274,6 +1274,20 @@ code Nothing = 0 - 1
 
 #[test]
 fn adr0144_i7_small_programs_are_unchanged() {
+    // The output of a number ends with a newline.
+    for (ty, expr) in [("Int", "42"), ("Int8", "Int.toInt8 42")] {
+        let src = program("", ty, expr);
+        in_directory(|dir| {
+            let wasm = build(dir, &src, "wasm", "wasm32-wasip1").expect("wasm");
+            let out = output(Command::new(wasmtime()).arg("run").arg(wasm));
+            assert_eq!(out.stdout, b"42\n", "wasm, {ty}");
+            if let Some(target) = host_target() {
+                let program = build(dir, &src, "exe", target).expect("a program");
+                let out = output(&mut Command::new(program));
+                assert_eq!(out.stdout, b"42\n", "native, {ty}");
+            }
+        });
+    }
     let inc = function("Int -> Int", "n = n + 1");
     let go = "go :: Int -> Int -> Int\ngo n acc = n == 0 ? acc : go (n - 1) (acc + n)\n";
     let same = "same :: a -> a -> Bool\nsame x y = x == y\n";

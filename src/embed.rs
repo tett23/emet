@@ -1048,7 +1048,7 @@ impl LoadedProgram {
             &lowered.program,
             &lowered.func_constraints,
             &self.host_modules,
-            lowered.exports(crate::compiler::is_executable(opts.target, emit)),
+            lowered.exports(crate::compiler::printed_end(opts.target, emit)),
             Some(&lowered.compiled_haskell),
         )?;
         crate::compiler::backend_support::check_backend_support(

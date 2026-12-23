@@ -363,21 +363,28 @@ pub struct BuildConfig {
     pub boundary: CompileBoundary,
 }
 
-/// Whether the output `emit` for `target` is a program that prints the value of `main`.
-pub(crate) fn is_executable(target: TargetTriple, emit: EmitKind) -> bool {
-    match emit {
-        EmitKind::Exe => true,
-        EmitKind::Obj | EmitKind::StaticLib | EmitKind::SharedLib => false,
-        EmitKind::Auto | EmitKind::Wasm | EmitKind::McoreIr => !matches!(
+/// The end that a program adds to the text of an integer that `main` returns. `None` when
+/// the output `emit` for `target` is not a program that prints the value of `main`.
+pub(crate) fn printed_end(target: TargetTriple, emit: EmitKind) -> Option<&'static str> {
+    let is_library = match emit {
+        EmitKind::Exe => false,
+        EmitKind::Obj | EmitKind::StaticLib | EmitKind::SharedLib => true,
+        EmitKind::Auto | EmitKind::Wasm | EmitKind::McoreIr => matches!(
             target,
             TargetTriple::Wasm32UnknownUnknown | TargetTriple::Wasm32WasiP2
         ),
+    };
+    // On wasm32-wasip1, mimoid ends a number with a newline, but not a text.
+    match target {
+        _ if is_library => None,
+        TargetTriple::Wasm32WasiP1 => Some("\n"),
+        _ => Some(""),
     }
 }
 
 impl BuildConfig {
-    fn is_executable(&self) -> bool {
-        is_executable(self.target, self.emit)
+    fn printed_end(&self) -> Option<&'static str> {
+        printed_end(self.target, self.emit)
     }
 }
 
@@ -464,7 +471,7 @@ fn compile_lowered_to_artifacts(
         &lowered.program,
         &lowered.func_constraints,
         &[],
-        lowered.exports(config.is_executable()),
+        lowered.exports(config.printed_end()),
         Some(&lowered.compiled_haskell),
     )?;
     backend_support::check_backend_support(&mut frontend, &lowered.references)?;
@@ -1373,7 +1380,7 @@ fn build_single_file_mcore_ir_profiled(
         &lowered.program,
         &lowered.func_constraints,
         &[],
-        lowered.exports(cfg.is_executable()),
+        lowered.exports(cfg.printed_end()),
         None,
     )
     .map_err(|err_bag| {
@@ -1643,7 +1650,7 @@ fn build_package_mcore_ir_profiled(
         &lowered.program,
         &lowered.func_constraints,
         &[],
-        lowered.exports(cfg.is_executable()),
+        lowered.exports(cfg.printed_end()),
         Some(&lowered.compiled_haskell),
     )
     .map_err(|err_bag| {

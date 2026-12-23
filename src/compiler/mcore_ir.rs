@@ -1704,19 +1704,19 @@ pub fn lower_core_to_mcore_ir_with_options(
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
     let exports = Exports {
         signatures: &BTreeMap::new(),
-        is_executable: false,
+        printed_end: None,
     };
     lower_core_to_mcore_ir_with_haskell(program, func_constraints, host_modules, exports, None)
 }
 
 /// Lowers an Emet [`CoreProgram`] and merges compiled Haskell dependencies before validation.
 impl LoweredPackage {
-    /// The public functions of the package. `is_executable` is whether the output is a
-    /// program.
-    pub(crate) fn exports(&self, is_executable: bool) -> Exports<'_> {
+    /// The public functions of the package. `printed_end` is the end of the
+    /// integer that a program prints.
+    pub(crate) fn exports(&self, printed_end: Option<&'static str>) -> Exports<'_> {
         Exports {
             signatures: &self.exports,
-            is_executable,
+            printed_end,
         }
     }
 }
@@ -1732,8 +1732,8 @@ pub(crate) fn exact_function_name(name: &str) -> String {
 pub(crate) struct Exports<'a> {
     /// The types of the public functions with an integer in their type.
     pub(crate) signatures: &'a BTreeMap<String, Signature>,
-    /// Whether the program prints the value of `main`.
-    pub(crate) is_executable: bool,
+    /// The end of the integer that `main` prints, when the output is a program.
+    pub(crate) printed_end: Option<&'static str>,
 }
 
 pub(crate) fn lower_core_to_mcore_ir_with_haskell(
@@ -1813,12 +1813,12 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         let signature = ctx.exported.get(cf.name.as_str()).copied();
         let name = ctx.function_name(&cf.name);
         if let Some(signature) = signature {
-            let prints_result = exports.is_executable && cf.name == "main";
+            let printed_end = exports.printed_end.filter(|_| cf.name == "main");
             funcs.push(exact_int::exported_function(
                 &cf.name,
                 &name,
                 signature,
-                prints_result,
+                printed_end,
             ));
         }
         funcs.push(FrontendFunc {
@@ -1986,7 +1986,7 @@ pub fn emit_mcore_ir_from_lowered_with_host(
         &lowered.program,
         &lowered.func_constraints,
         host_modules,
-        lowered.exports(config.is_executable()),
+        lowered.exports(config.printed_end()),
         Some(&lowered.compiled_haskell),
     )?;
     let binary = frontend.to_binary_bytes()?;
