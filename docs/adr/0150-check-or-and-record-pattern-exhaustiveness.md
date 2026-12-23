@@ -1,6 +1,6 @@
 # ADR 0150: or パターンと、名前の無いレコードのパターンの網羅性を正しく調べる
 
-Status: accepted-pending {"depends":["docs/adr/0148-lower-bool-patterns-to-conditions.md"]}
+Status: accepted
 
 ## 文脈
 

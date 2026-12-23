@@ -242,8 +242,13 @@ pub enum PatHead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormPat {
     Wildcard,
-    Ctor { head: PatHead, args: Vec<NormPat> },
+    Ctor {
+        head: PatHead,
+        args: Vec<NormPat>,
+    },
     Or(Vec<NormPat>),
+    /// Structural record; a label that is not listed matches anything (ADR 0150).
+    Record(BTreeMap<String, NormPat>),
 }
 
 impl NormPat {
@@ -317,7 +322,12 @@ impl NormPat {
                 head: PatHead::Ctor(name.clone()),
                 args: args.iter().map(|a| Self::from_ast(&a.node, env)).collect(),
             },
-            Pattern::AnonRecord { .. } => Self::Wildcard,
+            Pattern::AnonRecord { fields, .. } => Self::Record(
+                fields
+                    .iter()
+                    .map(|(label, p)| (label.clone(), Self::from_ast(&p.node, env)))
+                    .collect(),
+            ),
             Pattern::Record { name, fields } => {
                 let declared = env.ctor_fields.get(name);
                 let args = if let Some(order) = declared {
@@ -351,9 +361,38 @@ impl NormPat {
         }
     }
 
+    /// A variable, `_`, or a structural record of only these.
+    fn matches_anything(&self) -> bool {
+        match self {
+            Self::Wildcard => true,
+            Self::Record(fields) => fields.values().all(Self::matches_anything),
+            Self::Ctor { .. } | Self::Or(_) => false,
+        }
+    }
+
+    /// Formats a witness that is an argument of a constructor.
+    fn format_witness_arg(&self) -> String {
+        let text = self.format_witness();
+        match self {
+            Self::Record(_) => format!("({text})"),
+            Self::Ctor {
+                head: PatHead::Ctor(name),
+                args,
+            } if name != ":" && !args.is_empty() => format!("({text})"),
+            _ => text,
+        }
+    }
+
     fn format_witness(&self) -> String {
         match self {
             Self::Wildcard => "_".to_owned(),
+            Self::Record(fields) => {
+                let inner: Vec<String> = fields
+                    .iter()
+                    .map(|(label, p)| format!("{label} = {}", p.format_witness()))
+                    .collect();
+                format!("{{ {} }}", inner.join(", "))
+            }
             Self::Or(alts) => alts
                 .first()
                 .map_or_else(|| "_".to_owned(), Self::format_witness),
@@ -373,7 +412,8 @@ impl NormPat {
                     if args.is_empty() {
                         name.clone()
                     } else {
-                        let inner: Vec<String> = args.iter().map(Self::format_witness).collect();
+                        let inner: Vec<String> =
+                            args.iter().map(Self::format_witness_arg).collect();
                         format!("{name} {}", inner.join(" "))
                     }
                 }
@@ -435,7 +475,7 @@ fn default_row(first: &NormPat, rest: &[NormPat], out: &mut Vec<Vec<NormPat>>) {
                 default_row(alt, rest, out);
             }
         }
-        NormPat::Ctor { .. } => {}
+        NormPat::Ctor { .. } | NormPat::Record(_) => {}
     }
 }
 
@@ -459,7 +499,7 @@ fn collect_heads_from_pat(pat: &NormPat, out: &mut BTreeSet<PatHead>) {
                 collect_heads_from_pat(alt, out);
             }
         }
-        NormPat::Wildcard => {}
+        NormPat::Wildcard | NormPat::Record(_) => {}
     }
 }
 
@@ -468,6 +508,69 @@ fn collect_present_heads(matrix: &[Vec<NormPat>]) -> BTreeSet<PatHead> {
     for row in matrix {
         if let Some(first) = row.first() {
             collect_heads_from_pat(first, &mut out);
+        }
+    }
+    out
+}
+
+/// The first constructor of a pattern, looking inside or-patterns.
+fn first_head(pat: &NormPat) -> Option<&PatHead> {
+    match pat {
+        NormPat::Ctor { head, .. } => Some(head),
+        NormPat::Or(alts) => alts.iter().find_map(first_head),
+        NormPat::Wildcard | NormPat::Record(_) => None,
+    }
+}
+
+fn collect_labels(pat: &NormPat, out: &mut Option<BTreeSet<String>>) {
+    match pat {
+        NormPat::Record(fields) => out.get_or_insert_default().extend(fields.keys().cloned()),
+        NormPat::Or(alts) => alts.iter().for_each(|alt| collect_labels(alt, out)),
+        NormPat::Wildcard | NormPat::Ctor { .. } => {}
+    }
+}
+
+/// The labels of the structural records in the first column of `matrix` and in
+/// `probe`, or `None` when neither has a record (ADR 0150).
+fn record_labels(matrix: &[Vec<NormPat>], probe: Option<&NormPat>) -> Option<BTreeSet<String>> {
+    let mut out = None;
+    for pat in matrix.iter().filter_map(|row| row.first()).chain(probe) {
+        collect_labels(pat, &mut out);
+    }
+    out
+}
+
+/// Replaces the first column of a row by one column per label. A constructor
+/// is ill-typed next to a record, so its row is dropped.
+fn open_record_row(
+    first: &NormPat,
+    rest: &[NormPat],
+    labels: &BTreeSet<String>,
+    out: &mut Vec<Vec<NormPat>>,
+) {
+    let mut row: Vec<NormPat> = match first {
+        NormPat::Wildcard => vec![NormPat::Wildcard; labels.len()],
+        NormPat::Record(fields) => labels
+            .iter()
+            .map(|label| fields.get(label).cloned().unwrap_or(NormPat::Wildcard))
+            .collect(),
+        NormPat::Or(alts) => {
+            for alt in alts {
+                open_record_row(alt, rest, labels, out);
+            }
+            return;
+        }
+        NormPat::Ctor { .. } => return,
+    };
+    row.extend_from_slice(rest);
+    out.push(row);
+}
+
+fn open_record_matrix(matrix: &[Vec<NormPat>], labels: &BTreeSet<String>) -> Vec<Vec<NormPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        if let Some((first, rest)) = row.split_first() {
+            open_record_row(first, rest, labels, &mut out);
         }
     }
     out
@@ -485,12 +588,11 @@ fn infer_column_domain(
             return dom;
         }
     }
-    for row in matrix {
-        if let Some(NormPat::Ctor { head, .. }) = row.first() {
-            return env.domain_for_ctor(head);
-        }
-    }
-    TypeDomain::Infinite
+    matrix
+        .iter()
+        .filter_map(|row| row.first())
+        .find_map(first_head)
+        .map_or(TypeDomain::Infinite, |head| env.domain_for_ctor(head))
 }
 
 fn head_from_ctor_name(cname: &str) -> PatHead {
@@ -534,7 +636,24 @@ fn is_useful_with_gadt(
         &[]
     };
 
+    // An or-pattern is split first, so that each alternative meets the column alone.
+    if !matches!(q0, NormPat::Or(_))
+        && let Some(labels) = record_labels(matrix, Some(q0))
+    {
+        let mut opened = Vec::new();
+        open_record_row(q0, rest_q, &labels, &mut opened);
+        // Only a constructor opens to nothing. The type checker reports it.
+        let Some(vector) = opened.first() else {
+            return true;
+        };
+        let mut open_tys = vec![None; labels.len()];
+        open_tys.extend_from_slice(rest_tys);
+        let open_m = open_record_matrix(matrix, &labels);
+        return is_useful_with_gadt(&open_m, vector, &open_tys, assumptions, env);
+    }
+
     match q0 {
+        NormPat::Record(_) => unreachable!("a record column is opened above"),
         NormPat::Ctor { head, args } => {
             if let Some(known_ty) = col_types.first().and_then(Option::as_ref)
                 && let TypeDomain::Finite(allowed) =
@@ -618,13 +737,37 @@ fn find_missing_witness_with_gadt(
             None
         };
     }
-    let known_ty = col_types.first().and_then(Option::as_ref);
-    let domain = infer_column_domain(matrix, known_ty, assumptions, env);
     let rest_tys = if col_types.len() > 1 {
         &col_types[1..]
     } else {
         &[]
     };
+    if let Some(labels) = record_labels(matrix, None) {
+        let mut open_tys = vec![None; labels.len()];
+        open_tys.extend_from_slice(rest_tys);
+        let mut fields = find_missing_witness_with_gadt(
+            &open_record_matrix(matrix, &labels),
+            labels.len() + arity - 1,
+            &open_tys,
+            assumptions,
+            env,
+        )?;
+        let tail = fields.split_off(labels.len());
+        let named: BTreeMap<String, NormPat> = labels
+            .into_iter()
+            .zip(fields)
+            .filter(|(_, p)| !matches!(p, NormPat::Wildcard))
+            .collect();
+        let mut out = vec![if named.is_empty() {
+            NormPat::Wildcard
+        } else {
+            NormPat::Record(named)
+        }];
+        out.extend(tail);
+        return Some(out);
+    }
+    let known_ty = col_types.first().and_then(Option::as_ref);
+    let domain = infer_column_domain(matrix, known_ty, assumptions, env);
 
     let present_heads = collect_present_heads(matrix);
 
@@ -856,7 +999,7 @@ fn check_fun_equations_with_context(
         }
         if is_unconditional[i] && !is_valid_absurd {
             covered.push(row);
-        } else if row.iter().all(|p| matches!(p, NormPat::Wildcard)) {
+        } else if row.iter().all(NormPat::matches_anything) {
             skipped_all_wildcard_guard = true;
         }
     }
