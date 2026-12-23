@@ -643,7 +643,7 @@ pub(crate) fn invoke_unit_callable(
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<(FrozenVal, EvalStats), Diagnostic> {
     invoke_frozen_callable_with(&unit_program(unit), callee, args, config, host, |value| {
-        freeze_runtime_val(value, &mut BTreeSet::new())
+        freeze_runtime_val(value, &mut Freezer::default())
     })
 }
 

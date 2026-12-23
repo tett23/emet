@@ -152,7 +152,7 @@ fn adr0049_i2_memo_cells() {
     assert!(!Arc::ptr_eq(a_cell, c_cell));
     for cell in [a, b, c] {
         let result = machine.force_single_thunk(RuntimeVal::Thunk(cell)).unwrap();
-        assert_eq!(runtime_to_value(&result), Value::Nat(BigNat::from_u64(8)));
+        assert_eq!(public_value(&result), Value::Nat(BigNat::from_u64(8)));
     }
     machine.finalize_profiler();
     let thunks = machine.stats.profile.unwrap().thunks;
@@ -208,7 +208,7 @@ fn adr0049_i3_a2_escaping_closure() {
     let value = machine
         .eval_pure_subcall(closure.clone(), vec![value_to_runtime(int(1))])
         .unwrap();
-    assert_eq!(runtime_to_value(&value), int(11));
+    assert_eq!(public_value(&value), int(11));
     assert!(frames[0].upgrade().is_some());
     drop(closure);
     drop(machine);
@@ -374,7 +374,7 @@ chooseWithLocal n = addChoice n (perform Choice.choose ())
     assert_eq!(result.value, Value::List(vec![int(11), int(3)]));
     assert_stats(
         &result.stats,
-        61,
+        65,
         3,
         2,
         &[
@@ -518,7 +518,7 @@ fn run_frozen_tests(src: &str) -> (Vec<String>, Vec<FrozenRun>) {
     let module = test_module(src);
     let config = EvalConfig::default();
     let (tree, freeze_stats) = eval_module_binding(&module, "tests", &config, |value| {
-        freeze_runtime_val(value, &mut BTreeSet::new())
+        freeze_runtime_val(value, &mut Freezer::default())
     })
     .unwrap();
     let mut bodies = Vec::new();
@@ -657,4 +657,82 @@ tests = describe \"frozen\" [it \"first\" first, it \"second\" second]
             ("second".to_owned(), Ok(Vec::new()))
         ]
     );
+}
+
+const SHARED_TUPLE: &str = "
+import std::Test
+
+callFirst :: ((Unit -> Nat), Nat) -> Unit -> <Fail> Unit
+callFirst p () = assertEqual \"outer\" 4 (first p ())
+
+first :: ((Unit -> Nat), Nat) -> Unit -> Nat
+first (g, _) () = g ()
+
+size :: ((Unit -> Nat), Nat) -> Nat
+size (_, n) = n
+
+pick :: Nat -> TestTree -> TestTree
+pick 1 t = t
+
+tests :: TestTree
+tests = pick (size pair) (describe \"shared\" [it \"inner\" check, it \"outer\" (callFirst pair)])
+  where {
+    k :: Nat
+    k = 4
+    f :: Unit -> Nat
+    f () = k
+    pair :: ((Unit -> Nat), Nat)
+    pair = (f, 1)
+    check :: Unit -> <Fail> Unit
+    check () = assertEqual \"inner\" 4 (first pair ())
+  }
+";
+
+#[test]
+fn adr0165_i2_tuple_shared_inside_and_outside_its_scope() {
+    let src = SHARED_TUPLE.replace("\"inner\" 4 (first pair ())", "\"inner\" 1 (size pair)");
+    let (_, runs) = run_frozen_tests(&src);
+    assert_eq!(
+        runs,
+        [
+            ("inner".to_owned(), Ok(Vec::new())),
+            ("outer".to_owned(), Ok(Vec::new()))
+        ]
+    );
+}
+
+#[test]
+fn adr0165_i1_deep_shared_tuple_in_a_test_body() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+data T = L | N T T
+
+grow :: Nat -> T -> T
+grow 0 x = x
+grow n x = grow (n - 1) (N x x)
+
+leaf :: T -> Nat
+leaf L = 1
+leaf (N a _) = leaf a
+
+use :: T -> Unit -> <Fail> Unit
+use t () = assertEqual \"leaf\" 1 (leaf t)
+
+pick :: Nat -> TestTree -> TestTree
+pick 1 t = t
+
+tests :: TestTree
+tests = pick (leaf t) (describe \"deep\" [it \"a\" (use t), it \"b\" check])
+  where {
+    t :: T
+    t = grow 60 L
+    check :: Unit -> <Fail> Unit
+    check () = use t ()
+  }
+",
+    );
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|(_, r)| r.is_ok()), "{runs:?}");
 }

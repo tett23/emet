@@ -1,7 +1,7 @@
 use super::{
-    Control, EvalRes, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk, RuntimeVal,
-    StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing, pack_non_empty,
-    runtime_val_type_name, vec_to_list_val,
+    Control, EvalRes, Fields, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk,
+    RuntimeVal, StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing,
+    pack_non_empty, runtime_val_type_name, vec_to_list_val,
 };
 use super::{applicative_pure_for_head, extract_foldable_elems, list_uncons, type_expr_head_name};
 use std::rc::Rc;
@@ -11,7 +11,7 @@ fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
     RuntimeVal::BuiltinFn {
         name: name.to_owned(),
         arity: args.len() + remaining,
-        args,
+        args: args.into(),
     }
 }
 
@@ -20,7 +20,7 @@ pub(super) fn wrapper(type_name: &str, constructor: &str, value: RuntimeVal) -> 
         type_name: type_name.to_owned(),
         ctor_name: constructor.to_owned(),
         type_module: None,
-        fields: vec![value],
+        fields: crate::eval::fields![value],
         field_names: None,
         test_registration: None,
     }
@@ -246,7 +246,10 @@ impl Machine<'_> {
     fn comonad_duplicate(&self, value: &RuntimeVal) -> EvalRes<RuntimeVal> {
         match value {
             RuntimeVal::Tuple(items) if items.len() == 2 => {
-                Ok(RuntimeVal::Tuple(vec![items[0].clone(), value.clone()]))
+                Ok(RuntimeVal::Tuple(crate::eval::fields![
+                    items[0].clone(),
+                    value.clone()
+                ]))
             }
             RuntimeVal::Data { type_name, .. } if type_name == "Identity" => {
                 Ok(wrapper("Identity", "Identity", value.clone()))
@@ -264,7 +267,7 @@ impl Machine<'_> {
                         type_name: "NonEmpty".to_owned(),
                         ctor_name: "NonEmpty".to_owned(),
                         type_module: None,
-                        fields: vec![head, RuntimeVal::List(Rc::clone(&tail))],
+                        fields: crate::eval::fields![head, RuntimeVal::List(Rc::clone(&tail))],
                         field_names: None,
                         test_registration: None,
                     });
@@ -467,7 +470,7 @@ impl Machine<'_> {
                 self.apply_saturated_ctrl(
                     fun.clone(),
                     vec![
-                        RuntimeVal::Tuple(vec![input.clone(), feedback]),
+                        RuntimeVal::Tuple(crate::eval::fields![input.clone(), feedback]),
                         environment.clone(),
                     ],
                     false,
@@ -498,7 +501,7 @@ impl Machine<'_> {
                 } else {
                     vec![other.clone(), val.clone()]
                 };
-                return_value(RuntimeVal::Tuple(args), tail)
+                return_value(RuntimeVal::Tuple(args.into()), tail)
             }
             ("__typeclass.leftTag" | "__typeclass.rightTag", [val]) => return_value(
                 wrapper(
@@ -568,7 +571,7 @@ impl Machine<'_> {
         let method = |name: &str| RuntimeVal::PartialClassMethod {
             name: name.to_owned(),
             arity: 2,
-            args: Vec::new(),
+            args: Fields::default(),
         };
         let discard = closure("Function.const", vec![RuntimeVal::Unit], 1);
         self.push_typeclass(
@@ -673,7 +676,7 @@ impl Machine<'_> {
                         },
                         tail,
                     );
-                    self.apply_saturated_ctrl(mapper.clone(), fields.clone(), false)
+                    self.apply_saturated_ctrl(mapper.clone(), fields.clone().into_vec(), false)
                 } else {
                     return_value(value.clone(), tail)
                 }
@@ -945,7 +948,7 @@ impl Machine<'_> {
             );
         };
         if name == "__typeclass.fanin" {
-            return self.apply_saturated_ctrl(fun.clone(), fields.clone(), tail);
+            return self.apply_saturated_ctrl(fun.clone(), fields.clone().into_vec(), tail);
         }
         let next = if matches!(mode, RuntimeVal::String(_)) {
             let tag = if is_left {
@@ -963,7 +966,7 @@ impl Machine<'_> {
             }
         };
         self.push_typeclass(next, tail);
-        self.apply_saturated_ctrl(fun.clone(), fields.clone(), false)
+        self.apply_saturated_ctrl(fun.clone(), fields.clone().into_vec(), false)
     }
 
     fn pure_monad(&self, value: RuntimeVal, monad: &str) -> RuntimeVal {
@@ -988,7 +991,10 @@ impl Machine<'_> {
         self.push_typeclass(Continuation::LoopPair { cell }, tail);
         self.apply_saturated_ctrl(
             function.clone(),
-            vec![RuntimeVal::Tuple(vec![input.clone(), feedback])],
+            vec![RuntimeVal::Tuple(crate::eval::fields![
+                input.clone(),
+                feedback
+            ])],
             false,
         )
     }
@@ -1012,7 +1018,7 @@ impl Machine<'_> {
         );
         self.apply_saturated_ctrl(
             function,
-            vec![RuntimeVal::Tuple(vec![input, feedback])],
+            vec![RuntimeVal::Tuple(crate::eval::fields![input, feedback])],
             false,
         )
     }
@@ -1067,9 +1073,9 @@ impl Machine<'_> {
         let ctrl = match next {
             Continuation::Pair { other, second } => return_value(
                 RuntimeVal::Tuple(if second {
-                    vec![other, val]
+                    crate::eval::fields![other, val]
                 } else {
-                    vec![val, other]
+                    crate::eval::fields![val, other]
                 }),
                 tail,
             ),

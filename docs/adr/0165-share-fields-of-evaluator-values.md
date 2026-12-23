@@ -1,6 +1,6 @@
 # ADR 0165: 評価器の値の要素を共有する
 
-Status: superseded-pending [{"part":"「要素を共有する」の 5 のうち、層を省いた並びを覚えない決まり","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"},{"part":"「実装しないこと」のうち、`unbound identifier` の誤りを直さない項目と、層を省いた並びの共有を保たない項目","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"}]
+Status: superseded [{"part":"「要素を共有する」の 5 のうち、層を省いた並びを覚えない決まり","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"},{"part":"「実装しないこと」のうち、`unbound identifier` の誤りを直さない項目と、層を省いた並びの共有を保たない項目","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"}]
 
 ## 文脈
 
