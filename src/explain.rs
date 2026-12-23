@@ -506,6 +506,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "xs = 1 : xs",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02128"),
+        title: "Constant outside the range of a fixed-width integer",
+        cause: "An expression whose value is known at compile time does not fit in its fixed-width integer type",
+        explanation: "The expression would stop with `E04109` whenever it is evaluated, and a pattern would never match. Use a number in the range, a wider type, or a function that wraps, such as `Int.wrapToInt8` (Emet ADR 0144).",
+        example: "small :: Int8\nsmall = 127",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E03001"),
         title: "Cyclic module dependency",
         cause: "Module import graph contains a self-import or multi-module cycle",
@@ -721,6 +728,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         cause: "String.fromRat fractional output exceeded 1000 decimal places",
         explanation: "Evaluation halted because `String.fromRat` requires more than 1000 decimal places after the decimal point.",
         example: "Scale or round the rational value before formatting with `String.fromRat`.",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E04109"),
+        title: "Fixed-width integer overflow",
+        cause: "The result of an operation on fixed-width integers, or an argument of a `Bits` function, does not fit in its type",
+        explanation: "Emet stops instead of wrapping around. Calculate with `Int`, whose numbers have no fixed width, or name the wrapping with a function such as `Int.wrappingAdd8` or `Word.wrapToWord8` (Emet ADR 0144).",
+        example: "import std::Int\n\ninc :: Int8 -> Int8\ninc x = Int.wrappingAdd8 x 1",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E07100"),

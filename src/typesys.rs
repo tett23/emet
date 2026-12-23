@@ -3,6 +3,7 @@
 //! solver for refinements, dependent types, and `assume` (ADR 0003).
 
 mod cycles;
+pub(crate) mod numbers;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::embed::HostModuleSpec;
+use crate::fixed_int::FixedTy;
 use crate::haskell_import::names::{self, HaskellTypes};
 use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep, HaskellIneligible};
 use crate::instances::{CheckedInstance, DeclaredClasses, Evidence};
@@ -32,6 +34,7 @@ use crate::syntax::{
 };
 use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
+use numbers::{NumberSites, PendingNumbers};
 
 // ============================================================================
 // Decidable Linear Integer Arithmetic (LIA) Solver
@@ -1502,6 +1505,8 @@ pub(crate) struct ResolvedClassSites {
     pub(crate) appends: BTreeMap<ByteRange, Ty>,
     /// References to generalized `where` functions (Emet ADR 0157).
     pub(crate) local_instances: BTreeMap<ByteRange, LocalInstance>,
+    /// The types of the numbers (Emet ADR 0144).
+    pub(crate) numbers: NumberSites,
     /// Projections, updates, extensions and record patterns, and the type each one works on
     /// (Emet ADR 0149).
     pub(crate) records: BTreeMap<ByteRange, RecordSite>,
@@ -1536,6 +1541,7 @@ impl ResolvedClassSites {
             && self.eager_args.is_empty()
             && self.declared.is_empty()
             && self.appends.is_empty()
+            && self.numbers.is_empty()
             && self.records.is_empty()
     }
 
@@ -1547,6 +1553,7 @@ impl ResolvedClassSites {
         self.eager_args.extend(other.eager_args);
         self.appends.extend(other.appends);
         self.local_instances.extend(other.local_instances);
+        self.numbers.extend(other.numbers);
         self.records.extend(other.records);
     }
 
@@ -1886,6 +1893,8 @@ fn is_stdlib_builtin_ctor_owner(self_module: &str, type_name: &str) -> bool {
 #[derive(Debug, Clone)]
 struct TypeEnv {
     resolved_class_sites: Option<ResolvedClassSites>,
+    /// The functions of the imported standard modules by their unqualified names.
+    standard_names: BTreeMap<String, &'static str>,
     boundary: CompileBoundary,
     base: &'static BaseTypeEnv,
     current_module: Option<String>,
@@ -1944,6 +1953,7 @@ impl TypeEnv {
         let base = BASE_ENV.get_or_init(BaseTypeEnv::build);
         Self {
             resolved_class_sites: None,
+            standard_names: BTreeMap::new(),
             boundary: CompileBoundary::Standard,
             base,
             current_module: current_module.map(|m| m.to_string()),
@@ -3145,6 +3155,8 @@ impl TypeEnv {
             if !self.contains_builtin_sig(sig.name) {
                 let scheme = stdlib_scheme_aliases(sig.signature, &self.type_synonyms);
                 self.builtin_sigs.insert(sig.name.to_owned(), scheme);
+                self.standard_names
+                    .insert(sig.name.to_owned(), sig.canonical);
             }
         }
     }
@@ -7106,6 +7118,8 @@ struct TypeEngine<'a> {
     /// (Emet ADR 0157).
     named_metas: BTreeMap<usize, String>,
     resolved_class_sites: ResolvedClassSites,
+    /// The types of the numbers (Emet ADR 0144).
+    numbers: PendingNumbers,
     /// The types that have to be types of Haskell, from the references to names whose type
     /// variables stand for them (Emet ADR 0153).
     pending_haskell_args: Vec<PendingHaskellArg>,
@@ -7269,6 +7283,7 @@ impl<'a> TypeEngine<'a> {
             pending_locals: Vec::new(),
             generalized_locals: BTreeMap::new(),
             named_metas: BTreeMap::new(),
+            numbers: PendingNumbers::default(),
             resolved_class_sites: ResolvedClassSites::default(),
             pending_haskell_args: Vec::new(),
             haskell_skolems: BTreeSet::new(),
@@ -8252,6 +8267,7 @@ impl<'a> TypeEngine<'a> {
                 span,
             });
         }
+        self.numbers.reference(span, &map);
         if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() {
             self.pending_calls.push((span, map.clone()));
         }
@@ -8628,6 +8644,7 @@ impl<'a> TypeEngine<'a> {
             map.insert(*m, Ty::Var(generalized_var_name(idx)));
         }
         self.note_generalized(ty, &map.keys().copied().collect());
+        self.numbers.generalized(&map);
         let mut row_ids = BTreeSet::new();
         self.collect_all_row_meta_ids(ty, &mut row_ids);
         self.retain_expressible_rows(ty, &mut row_ids);
@@ -8737,24 +8754,10 @@ impl<'a> TypeEngine<'a> {
                     self.bind_meta(*id, *level, other)
                 }
             }
-            // Numeric widening Nat <: Int <: Rat, plus Nat literal compatibility with fixed-width integers
+            // Numeric widening Nat <: Int <: Rat. A `Nat` is a fixed-width integer where its
+            // conversion is recorded (Emet ADR 0144).
             (Ty::Nat, Ty::Int | Ty::Rat) | (Ty::Int, Ty::Rat) => Ok(()),
-            (Ty::Nat, Ty::Con(w))
-                if matches!(
-                    w.as_str(),
-                    "Int8"
-                        | "Int16"
-                        | "Int32"
-                        | "Int64"
-                        | "Word"
-                        | "Word8"
-                        | "Word16"
-                        | "Word32"
-                        | "Word64"
-                ) =>
-            {
-                Ok(())
-            }
+            (Ty::Nat, Ty::Con(w)) if self.numbers.accepts_nat_as(w) => Ok(()),
             (Ty::List(x), Ty::List(y)) => self.unify_sub(x, y, assumptions, local_eqs),
             (Ty::Maybe(x), Ty::Maybe(y)) => self.unify_sub(x, y, assumptions, local_eqs),
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
@@ -9298,11 +9301,13 @@ impl<'a> TypeEngine<'a> {
         let b = subst_skolem(&self.resolve(t2), local_eqs)
             .strip_refined()
             .clone();
-        if self.unify_sub(&a, &b, assumptions, local_eqs).is_ok() {
-            return Some(self.resolve(&b));
-        }
-        if self.unify_sub(&b, &a, assumptions, local_eqs).is_ok() {
-            return Some(self.resolve(&a));
+        // The caller converts a `Nat` in the values (Emet ADR 0144).
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let (result, _) =
+                self.with_nat(|engine| engine.unify_sub(from, to, assumptions, local_eqs));
+            if result.is_ok() {
+                return Some(self.resolve(to));
+            }
         }
         if let (Some(ta), Some(tb)) = (a.numeric_tier(), b.numeric_tier()) {
             return Some(match join_numeric_tier(ta, tb) {
@@ -9954,12 +9959,10 @@ impl<'a> TypeEngine<'a> {
             ),
             Expr::Neg(inner)
                 if matches!(inner.node, Expr::Nat(_))
-                    && matches!(
-                        &exp,
-                        Ty::Con(w)
-                            if matches!(w.as_str(), "Int8" | "Int16" | "Int32" | "Int64")
-                    ) =>
+                    && let Some(ty) = numbers::fixed_ty(&exp)
+                    && ty.signed =>
             {
+                self.convert(expr, span, &Ty::Nat, &exp);
                 exp
             }
             _ => {
@@ -9968,7 +9971,9 @@ impl<'a> TypeEngine<'a> {
                 // A `forall` type in an inferred position is instantiated (Emet ADR 0076).
                 let inferred = self.instantiate_forall(&self.resolve(&inferred));
                 self.current_span = span;
-                if let Err(err) = self.unify_sub(&inferred, &exp, assumptions, local_eqs) {
+                if let Err(err) =
+                    self.unify_value(expr, span, &inferred, &exp, assumptions, local_eqs)
+                {
                     self.emit_type_err(span, err);
                 } else {
                     self.check_refinement_obligation(expr, span, &exp, assumptions, scope);
@@ -9999,6 +10004,7 @@ impl<'a> TypeEngine<'a> {
             Expr::Var(name) => {
                 refs.insert(name.clone());
                 if let Some(scheme) = scope.get(name) {
+                    self.note_standard_name(span, name, scheme);
                     // A local binding hides the imported name, so compare the scheme itself.
                     let is_top = self
                         .env
@@ -10032,6 +10038,7 @@ impl<'a> TypeEngine<'a> {
             }
             Expr::Qualified(segs) => {
                 if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
+                    self.numbers.standard(span, spec.canonical);
                     let scheme = stdlib_scheme(spec.signature, self.env);
                     let inst = self.instantiate_scheme(&scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
@@ -10140,6 +10147,7 @@ impl<'a> TypeEngine<'a> {
             }
             Expr::List(elems) => {
                 let mut elem_ty: Option<Ty> = None;
+                let mut elem_tys = Vec::with_capacity(elems.len());
                 for e in elems {
                     let et = self.infer_expr(
                         &e.node,
@@ -10150,6 +10158,7 @@ impl<'a> TypeEngine<'a> {
                         refs,
                         ambient,
                     );
+                    elem_tys.push(et.clone());
                     elem_ty = Some(match elem_ty {
                         None => et,
                         Some(prev) => match self.join_tys(&prev, &et, assumptions, local_eqs) {
@@ -10165,7 +10174,11 @@ impl<'a> TypeEngine<'a> {
                         },
                     });
                 }
-                Ty::List(Box::new(elem_ty.unwrap_or_else(|| self.fresh_meta())))
+                let elem_ty = elem_ty.unwrap_or_else(|| self.fresh_meta());
+                for (elem, ty) in elems.iter().zip(&elem_tys) {
+                    self.convert(&elem.node, elem.span, ty, &elem_ty);
+                }
+                Ty::List(Box::new(elem_ty))
             }
             Expr::AnonRecord { fields } => {
                 let mut seen = BTreeSet::new();
@@ -10381,6 +10394,7 @@ impl<'a> TypeEngine<'a> {
                         .or_else(|| self.env.qualified_sigs.get(fallback_alias))
                     {
                         if let Some(scheme) = mod_map.get(field) {
+                            self.note_standard_path(span, root_var, &rest_segs);
                             let target =
                                 self.env
                                     .qualified_haskell_ref(&mod_key, fallback_alias, field);
@@ -10477,6 +10491,7 @@ impl<'a> TypeEngine<'a> {
                     ambient,
                 );
                 let resolved = subst_skolem(&self.resolve(&inner_ty), local_eqs);
+                self.note_operands(span, &resolved, None);
                 match resolved.numeric_tier() {
                     Some(NumericTier::Nat | NumericTier::Int) => Ty::Int,
                     Some(NumericTier::Rat) => Ty::Rat,
@@ -10632,7 +10647,13 @@ impl<'a> TypeEngine<'a> {
                     refs,
                     ambient,
                 );
-                self.check_binop(*op, &lt, &rt, span, assumptions, local_eqs)
+                let ty = self.check_binop(*op, &lt, &rt, span, assumptions, local_eqs);
+                if let (BinOp::Cons | BinOp::Concat, Ty::List(elem)) = (op, &ty) {
+                    let left = if *op == BinOp::Cons { elem } else { &ty };
+                    self.convert(&lhs.node, lhs.span, &lt, left);
+                    self.convert(&rhs.node, rhs.span, &rt, &ty);
+                }
+                ty
             }
             Expr::Ternary {
                 cond,
@@ -10675,7 +10696,11 @@ impl<'a> TypeEngine<'a> {
                     ambient,
                 );
                 match self.join_tys(&tt, &et, assumptions, local_eqs) {
-                    Some(j) => j,
+                    Some(j) => {
+                        self.convert(&then_br.node, then_br.span, &tt, &j);
+                        self.convert(&else_br.node, else_br.span, &et, &j);
+                        j
+                    }
                     None => {
                         self.bag.push(Diagnostic::error(
                             DiagnosticCode::from_static("E02101"),
@@ -10704,6 +10729,7 @@ impl<'a> TypeEngine<'a> {
                     self.case_scrutinees.insert(span, te);
                 }
                 let mut acc: Option<Ty> = None;
+                let mut branch_tys = Vec::with_capacity(branches.len());
                 for b in branches {
                     let mut branch_scope = scope.clone();
                     let mut branch_assumptions = assumptions.to_vec();
@@ -10729,12 +10755,18 @@ impl<'a> TypeEngine<'a> {
                         refs,
                         ambient,
                     ) {
+                        branch_tys.push((&b.node.body, bt.clone()));
                         acc = Some(match acc {
                             None => bt,
                             Some(prev) => self
                                 .join_tys(&prev, &bt, assumptions, local_eqs)
                                 .unwrap_or(prev),
                         });
+                    }
+                }
+                if let Some(ty) = &acc {
+                    for (body, branch_ty) in &branch_tys {
+                        self.convert_body(body, branch_ty, ty);
                     }
                 }
                 acc.unwrap_or_else(|| self.fresh_meta())
@@ -11397,7 +11429,14 @@ impl<'a> TypeEngine<'a> {
                 refs,
                 ambient,
             );
-        } else if let Err(err) = self.unify_sub(&body_ty, &result_ty, assumptions, local_eqs) {
+        } else if let Err(err) = self.unify_value(
+            &body.node,
+            body.span,
+            &body_ty,
+            &result_ty,
+            assumptions,
+            local_eqs,
+        ) {
             self.emit_type_err(body.span, err);
         }
 
@@ -11534,6 +11573,7 @@ impl<'a> TypeEngine<'a> {
                     self.case_scrutinees.insert(scrutinee.span, te);
                 }
                 let mut joined: Option<Ty> = None;
+                let mut branch_tys = Vec::with_capacity(branches.len());
                 for b in branches {
                     let mut branch_scope = scope.clone();
                     let mut branch_assumptions = assumptions.to_vec();
@@ -11562,6 +11602,7 @@ impl<'a> TypeEngine<'a> {
                             refs,
                             ambient,
                         ) {
+                            branch_tys.push((&b.node.body, bt.clone()));
                             joined = Some(match joined {
                                 None => bt,
                                 Some(prev) => self
@@ -11571,11 +11612,17 @@ impl<'a> TypeEngine<'a> {
                         }
                     }
                 }
+                if let (Some(ty), None) = (&joined, expected) {
+                    for (body, branch_ty) in &branch_tys {
+                        self.convert_body(body, branch_ty, ty);
+                    }
+                }
                 joined.or_else(|| expected.cloned())
             }
             EqBody::Guarded(branches) => {
                 let mut running_assumptions = assumptions.to_vec();
                 let mut joined: Option<Ty> = None;
+                let mut branch_tys = Vec::with_capacity(branches.len());
                 for b in branches {
                     let branch_assumptions = match &b.node.cond.node {
                         GuardCond::Otherwise => running_assumptions.clone(),
@@ -11622,12 +11669,18 @@ impl<'a> TypeEngine<'a> {
                             ambient,
                         ),
                     };
+                    branch_tys.push((&b.node.body, bt.clone()));
                     joined = Some(match joined {
                         None => bt,
                         Some(prev) => self
                             .join_tys(&prev, &bt, assumptions, local_eqs)
                             .unwrap_or(prev),
                     });
+                }
+                if let (Some(ty), None) = (&joined, expected) {
+                    for (body, branch_ty) in &branch_tys {
+                        self.convert(&body.node, body.span, branch_ty, ty);
+                    }
                 }
                 joined
             }
@@ -11649,6 +11702,12 @@ impl<'a> TypeEngine<'a> {
         let r = subst_skolem(&self.resolve(rhs), local_eqs)
             .strip_refined()
             .clone();
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Concat | BinOp::Cons) {
+            self.note_operands(span, &l, Some(&r));
+        }
+        if op == BinOp::Div && self.reject_fixed_division(span, &l, &r) {
+            return self.fresh_meta();
+        }
 
         if op == BinOp::Concat && self.env.resolved_class_sites.is_some() {
             // The two operands have one type once the match below has unified them.
@@ -11774,35 +11833,11 @@ impl<'a> TypeEngine<'a> {
                         } else if let (Ty::Con(wl), Ty::Con(wr)) =
                             (l.strip_refined(), r.strip_refined())
                             && wl == wr
-                            && matches!(
-                                wl.as_str(),
-                                "Int8"
-                                    | "Int16"
-                                    | "Int32"
-                                    | "Int64"
-                                    | "Word"
-                                    | "Word8"
-                                    | "Word16"
-                                    | "Word32"
-                                    | "Word64"
-                                    | "Ratio"
-                            )
+                            && (wl == "Ratio" || FixedTy::from_name(wl).is_some())
                         {
                             Ty::Con(wl.clone())
-                        } else if let (Ty::Con(w), Ty::Nat) | (Ty::Nat, Ty::Con(w)) =
-                            (l.strip_refined(), r.strip_refined())
-                            && matches!(
-                                w.as_str(),
-                                "Int8"
-                                    | "Int16"
-                                    | "Int32"
-                                    | "Int64"
-                                    | "Word"
-                                    | "Word8"
-                                    | "Word16"
-                                    | "Word32"
-                                    | "Word64"
-                            )
+                        } else if let (Ty::Con(w), Ty::Nat) | (Ty::Nat, Ty::Con(w)) = (&l, &r)
+                            && FixedTy::from_name(w).is_some()
                         {
                             Ty::Con(w.clone())
                         } else {
@@ -11987,6 +12022,10 @@ impl<'a> TypeEngine<'a> {
                 } else {
                     Ty::Int
                 };
+                self.note_operands(span, &exp, None);
+                if numbers::fixed_ty(&exp).is_some_and(|ty| ty.signed || pty == Ty::Nat) {
+                    return true;
+                }
                 if let Err(err) = self.unify_sub(&pty, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
                     return false;
@@ -13828,7 +13867,9 @@ fn check_module_artifacts_internal_with_boundary(
     if let (Some(t), Some(p)) = (total_timer, profile) {
         p.total_us = p.total_us.saturating_add(t.elapsed_us());
     }
-    (artifacts, env.resolved_class_sites.unwrap_or_default())
+    let mut sites = env.resolved_class_sites.unwrap_or_default();
+    numbers::settle(std::iter::once(&mut sites));
+    (artifacts, sites)
 }
 
 /// Output of resolving and checking all modules in an `emet.toml` project.
@@ -14201,6 +14242,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         p.total_us = p.total_us.saturating_add(t.elapsed_us());
     }
 
+    numbers::settle(resolved_class_sites.values_mut());
     ProjectCheckOutput {
         resolution: res,
         parsed,
@@ -16132,6 +16174,7 @@ fn check_fun_group_with_ambient_and_allowed(
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
+    let function_name = group.first().map_or("", |(eq, _)| eq.name.as_str());
     let mut base_scope = ScopeEnv::new(&env.base.builtin_sigs, &env.builtin_sigs, &env.top_sigs);
 
     let (assumed_classes, rigid_sig_ty, _sk_map) = match sig {
@@ -16234,9 +16277,11 @@ fn check_fun_group_with_ambient_and_allowed(
     for (wname, weq_list) in &where_grouped {
         let mut inferred_fn_ty: Option<Ty> = None;
         let expected_scheme = where_sigs.get(wname).cloned();
-        let expected_rigid = expected_scheme
-            .as_ref()
-            .map(|s| engine.rigidify_scheme(s).1);
+        let expected_rigid = expected_scheme.as_ref().map(|s| {
+            let (_, ty, vars) = engine.rigidify_scheme(s);
+            engine.note_local_function(function_name, wname, Some(&vars));
+            ty
+        });
         if let (Some(w_sig_expr), Some((first_weq, _))) =
             (where_sig_exprs.get(wname), weq_list.first())
         {
@@ -16324,7 +16369,7 @@ fn check_fun_group_with_ambient_and_allowed(
                     acc
                 };
                 if let Some(prev) = inferred_fn_ty {
-                    let _ = engine.unify_sub(&fn_ty, &prev, &local_assumptions, &local_eqs);
+                    engine.unify_equation(weq, &fn_ty, &prev, &local_assumptions, &local_eqs);
                     fn_ty = engine.resolve(&prev);
                 }
                 inferred_fn_ty = Some(fn_ty);
@@ -16333,7 +16378,9 @@ fn check_fun_group_with_ambient_and_allowed(
 
         if let Some(inf_ty) = inferred_fn_ty {
             if let Some(placeholder) = base_scope.get(wname).map(|s| s.ty.clone()) {
-                let _ = engine.unify_sub(&inf_ty, &placeholder, &[], &BTreeMap::new());
+                for (weq, _) in weq_list {
+                    engine.unify_equation(weq, &inf_ty, &placeholder, &[], &BTreeMap::new());
+                }
             }
             let gen_scheme = if weq_list.first().is_some_and(|(e, _)| e.params.is_empty()) {
                 Scheme {
@@ -16348,6 +16395,7 @@ fn check_fun_group_with_ambient_and_allowed(
                 engine.record_generalized_local(&id, wname, &inf_ty, &env_metas);
                 engine.generalize(&inf_ty, &env_metas, &env_row_metas)
             };
+            engine.note_local_function(function_name, wname, None);
             base_scope.insert(wname.clone(), gen_scheme);
         }
     }
@@ -16482,7 +16530,7 @@ fn check_fun_group_with_ambient_and_allowed(
                 acc
             };
             if let Some(prev) = inferred_top_fn_ty {
-                let _ = engine.unify_sub(&fn_ty, &prev, &eq_assumptions, &eq_eqs);
+                engine.unify_equation(eq, &fn_ty, &prev, &eq_assumptions, &eq_eqs);
                 fn_ty = engine.resolve(&prev);
             }
             inferred_top_fn_ty = Some(fn_ty);
@@ -16493,6 +16541,7 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_projections(false);
     engine.resolve_pending_applications();
     engine.resolve_pending_indices();
+    engine.note_number_classes();
     engine.resolve_projections(true);
     engine.resolve_class_constraints(&assumed_classes);
     if let Some(fn_ty) = &inferred_top_fn_ty {
@@ -16507,6 +16556,8 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_haskell_args();
     engine.resolved_class_sites.eager_args = engine.eager_haskell_args();
     engine.resolve_append_sites();
+    engine.resolved_class_sites.numbers =
+        engine.finish_numbers(function_name, &rigid_sig_ty, group);
 
     // 3b. Higher-order QTT multiplicity & closure capture checks (ADR 0092)
     {
