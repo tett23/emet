@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, ThreadId};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -19784,68 +19784,450 @@ fn pack_tiers(tiers: Vec<Vec<RuntimeVal>>) -> RuntimeVal {
     vec_to_list_val(tiers.into_iter().map(vec_to_list_val).collect())
 }
 
+/// The frames and cells of one freeze (Emet ADR 0166). Values inside the table
+/// refer to it by index only, so that it never owns itself.
+struct FrozenArena(OnceLock<FrozenSlots>);
+
+struct FrozenSlots {
+    frames: Vec<FrozenFrame>,
+    cells: Vec<FrozenCell>,
+}
+
+struct FrozenFrame {
+    /// The module whose names the frame sees outside its layers.
+    module: Option<String>,
+    layer: FrozenLayer,
+    parent: Option<usize>,
+}
+
+/// A value that can lead back to itself.
+enum FrozenCell {
+    /// An evaluated `lazy` value.
+    Lazy(FrozenVal),
+    Ref(FrozenVal),
+    Array {
+        lo: FrozenVal,
+        hi: FrozenVal,
+        elems: Vec<FrozenVal>,
+    },
+}
+
+/// A frame or a cell that a freeze shares (Emet ADR 0166).
+#[derive(Clone)]
+pub struct FrozenRef {
+    /// `None` inside the table itself.
+    arena: Option<Arc<FrozenArena>>,
+    index: usize,
+}
+
+/// Shows the index only, because the contents can lead back here.
+impl std::fmt::Debug for FrozenRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FrozenRef({})", self.index)
+    }
+}
+
+#[cfg(test)]
+impl FrozenRef {
+    /// The layers of the frame, from the inside.
+    fn layers(&self) -> Vec<&FrozenLayer> {
+        let slots = self.arena.as_ref().unwrap().0.get().unwrap();
+        std::iter::successors(Some(self.index), |i| slots.frames[*i].parent)
+            .map(|i| &slots.frames[i].layer)
+            .collect()
+    }
+}
+
+/// A part of a [`FrozenVal::LazyList`].
+#[derive(Debug, Clone)]
+pub enum FrozenPiece {
+    Item(FrozenVal),
+    /// The rest of the list, an evaluated `lazy` value.
+    Tail(FrozenRef),
+}
+
+/// Elements and their frozen form.
+type FrozenFields = (Fields, Arc<Vec<FrozenVal>>);
+
 /// The state of one [`freeze_runtime_val`] conversion.
 #[derive(Default)]
 struct Freezer {
-    /// The environment frames that are being frozen.
-    seen_envs: BTreeSet<usize>,
-    /// How often [`freeze_env`] left out the rest of an environment because
-    /// its frame is being frozen.
-    cuts: usize,
-    /// The frozen elements by the address of the originals. The originals are
-    /// kept, so that no other elements get their address.
-    shared: HashMap<usize, (Fields, Arc<Vec<FrozenVal>>)>,
+    /// The table for values outside it, or `None` while it is filled.
+    arena: Option<Arc<FrozenArena>>,
+    /// Whether only the evaluator reads the value, because it is reached
+    /// through a function, a mutable cell or a container. Evaluated `lazy`
+    /// values become cells there.
+    hidden: bool,
+    /// The indexes by the address of the originals, which `frames` and `cells`
+    /// keep.
+    frame_index: HashMap<usize, usize>,
+    cell_index: HashMap<usize, usize>,
+    /// Each frame with its module and the index of its parent.
+    frames: Vec<(Env, Option<String>, Option<usize>)>,
+    cells: Vec<RuntimeVal>,
+    /// The frozen elements by the address of the originals and `hidden`. The
+    /// originals are kept, so that no other elements get their address.
+    shared: HashMap<(usize, bool), FrozenFields>,
 }
 
 impl Freezer {
-    /// Freezes shared elements once (Emet ADR 0165). Elements that lost a frame
-    /// are only right inside that frame, so they are not reused.
+    fn slot(&self, index: usize) -> FrozenRef {
+        FrozenRef {
+            arena: self.arena.clone(),
+            index,
+        }
+    }
+
+    /// The cell of `val`. Its contents are frozen later.
+    fn cell(&mut self, key: usize, val: RuntimeVal) -> FrozenRef {
+        let next = self.cells.len();
+        let index = *self.cell_index.entry(key).or_insert(next);
+        if index == next {
+            self.cells.push(val);
+        }
+        self.slot(index)
+    }
+
+    /// Freezes shared elements once (Emet ADR 0165).
     fn fields(&mut self, xs: &Fields) -> Arc<Vec<FrozenVal>> {
         let Some(rc) = &xs.0 else {
             return Arc::default();
         };
-        let key = Rc::as_ptr(rc) as usize;
+        let key = (Rc::as_ptr(rc) as usize, self.hidden);
         if let Some((_, frozen)) = self.shared.get(&key) {
             return Arc::clone(frozen);
         }
-        let cuts = self.cuts;
-        let frozen: Vec<_> = xs.iter().map(|x| freeze_runtime_val(x, self)).collect();
+        let frozen: Vec<_> = xs.iter().map(|x| freeze_val(x, self)).collect();
         let frozen = Arc::new(frozen);
-        if self.cuts == cuts {
-            self.shared.insert(key, (xs.clone(), Arc::clone(&frozen)));
-        }
+        self.shared.insert(key, (xs.clone(), Arc::clone(&frozen)));
         frozen
+    }
+
+    /// Runs `freeze` for values that only the evaluator reads.
+    fn hidden<T>(&mut self, freeze: impl FnOnce(&mut Self) -> T) -> T {
+        let hidden = std::mem::replace(&mut self.hidden, true);
+        let res = freeze(self);
+        self.hidden = hidden;
+        res
+    }
+
+    fn hidden_vals<'v>(
+        &mut self,
+        vals: impl IntoIterator<Item = &'v RuntimeVal>,
+    ) -> Vec<FrozenVal> {
+        self.hidden(|f| vals.into_iter().map(|x| freeze_val(x, f)).collect())
+    }
+
+    /// Freezes the contents of the frames and cells found so far, and of those
+    /// that they lead to.
+    fn fill(mut self) -> FrozenSlots {
+        // The values outside the table own it, so the table must not share them.
+        self.shared.clear();
+        self.arena = None;
+        self.hidden = true;
+        let mut slots = FrozenSlots {
+            frames: Vec::new(),
+            cells: Vec::new(),
+        };
+        loop {
+            if let Some((env, module, parent)) = self.frames.get(slots.frames.len()).cloned() {
+                let layer = freeze_layer(&env, &mut self);
+                slots.frames.push(FrozenFrame {
+                    module,
+                    layer,
+                    parent,
+                });
+            } else if let Some(cell) = self.cells.get(slots.cells.len()).cloned() {
+                slots.cells.push(freeze_cell(&cell, &mut self));
+            } else {
+                return slots;
+            }
+        }
     }
 }
 
-/// The state of one [`thaw_frozen_val`] conversion.
-struct Thawer<'a> {
-    program: &'a Program,
-    /// The thawed elements by the address of the frozen ones.
-    shared: RefCell<HashMap<usize, Fields>>,
+fn thunk_key(thunk: &ResolvedThunk) -> usize {
+    match thunk {
+        ResolvedThunk::Lazy(cell) => Arc::as_ptr(cell) as usize,
+        ResolvedThunk::Local { cell, .. } => Arc::as_ptr(cell) as usize,
+    }
 }
 
-impl Thawer<'_> {
+fn freeze_runtime_val(val: &RuntimeVal) -> FrozenVal {
+    let arena = Arc::new(FrozenArena(OnceLock::new()));
+    let mut freezer = Freezer {
+        arena: Some(Arc::clone(&arena)),
+        ..Freezer::default()
+    };
+    let frozen = freeze_val(val, &mut freezer);
+    let filled = arena.0.set(freezer.fill());
+    debug_assert!(filled.is_ok());
+    frozen
+}
+
+/// A value to put into a restored cell once every frame exists.
+enum Fill<'a> {
+    Local(MemoCell<EvalWhereThunkSpec>, &'a FrozenVal),
+    Lazy(MemoCell<LazySpec>, &'a FrozenVal),
+    Module(
+        Rc<RefCell<BTreeMap<String, RuntimeVal>>>,
+        &'a str,
+        &'a FrozenVal,
+    ),
+    Ref(Rc<RefCell<RuntimeVal>>, &'a FrozenVal),
+    Array {
+        cell: Rc<RefCell<MutArrayData>>,
+        lo: &'a FrozenVal,
+        hi: &'a FrozenVal,
+        elems: &'a [FrozenVal],
+    },
+}
+
+/// A restored environment, and the names that its layers bind.
+type ThawedEnv = (Env, Rc<BTreeSet<String>>);
+
+/// The state of one [`thaw_frozen_val`] conversion.
+struct Thawer<'a, 'r> {
+    program: &'a Program,
+    /// The table that holds the value being restored.
+    arena: Option<&'a FrozenArena>,
+    /// The thawed elements by the address of the frozen ones.
+    shared: HashMap<usize, Fields>,
+    /// The restored frames and cells by the address of the table and the index.
+    envs: HashMap<(usize, usize), ThawedEnv>,
+    cells: HashMap<(usize, usize), RuntimeVal>,
+    fills: Vec<(&'a FrozenArena, Fill<'a>)>,
+    restored: &'r mut Restored,
+}
+
+impl<'a> Thawer<'a, '_> {
     /// Thaws shared elements once (Emet ADR 0165).
-    fn fields(&self, xs: &Arc<Vec<FrozenVal>>) -> Fields {
+    fn fields(&mut self, xs: &'a Arc<Vec<FrozenVal>>) -> Fields {
         let key = Arc::as_ptr(xs) as usize;
-        if let Some(thawed) = self.shared.borrow().get(&key) {
+        if let Some(thawed) = self.shared.get(&key) {
             return thawed.clone();
         }
         let thawed: Fields = xs.iter().map(|x| thaw_val(x, self)).collect();
-        self.shared.borrow_mut().insert(key, thawed.clone());
+        self.shared.insert(key, thawed.clone());
         thawed
+    }
+
+    fn table(&self, at: &'a FrozenRef) -> (&'a FrozenArena, &'a FrozenSlots) {
+        let arena = at.arena.as_deref().or(self.arena).expect("a table");
+        (arena, arena.0.get().expect("a filled table"))
+    }
+
+    fn cell(&mut self, at: &'a FrozenRef) -> RuntimeVal {
+        let (arena, slots) = self.table(at);
+        let key = (std::ptr::from_ref(arena) as usize, at.index);
+        if let Some(thawed) = self.cells.get(&key) {
+            return thawed.clone();
+        }
+        let (thawed, fill) = match &slots.cells[at.index] {
+            FrozenCell::Lazy(val) => {
+                let cell = MemoCellInner::new_cell(ThunkState::Done(RuntimeVal::Unit));
+                self.restored.lazy.push(Arc::clone(&cell));
+                (
+                    RuntimeVal::Thunk(ResolvedThunk::Lazy(Arc::clone(&cell))),
+                    Fill::Lazy(cell, val),
+                )
+            }
+            FrozenCell::Ref(val) => {
+                let cell = Rc::new(RefCell::new(RuntimeVal::Unit));
+                self.restored.refs.push(Rc::clone(&cell));
+                (
+                    RuntimeVal::MutRefVal(Rc::clone(&cell)),
+                    Fill::Ref(cell, val),
+                )
+            }
+            FrozenCell::Array { lo, hi, elems } => {
+                let cell = Rc::new(RefCell::new(empty_mut_array()));
+                self.restored.arrays.push(Rc::clone(&cell));
+                (
+                    RuntimeVal::MutArrayVal(Rc::clone(&cell)),
+                    Fill::Array {
+                        cell,
+                        lo,
+                        hi,
+                        elems,
+                    },
+                )
+            }
+        };
+        self.fills.push((arena, fill));
+        self.cells.insert(key, thawed.clone());
+        thawed
+    }
+
+    /// Restores a frame and its parents once.
+    fn env(&mut self, at: &'a FrozenRef) -> ThawedEnv {
+        let (arena, slots) = self.table(at);
+        let id = std::ptr::from_ref(arena) as usize;
+        let mut missing = Vec::new();
+        let mut next = Some(at.index);
+        let mut found = None;
+        while let Some(index) = next {
+            if let Some(env) = self.envs.get(&(id, index)) {
+                found = Some(env.clone());
+                break;
+            }
+            missing.push(index);
+            next = slots.frames[index].parent;
+        }
+        let program = self.program;
+        let module = slots.frames[at.index].module.as_deref();
+        let (mut env, mut names) = found.unwrap_or_else(|| {
+            let env = program.scope_env(module);
+            (env.unwrap_or_else(|| program.top_env()), Rc::default())
+        });
+        let outer = self.arena.replace(arena);
+        for index in missing.into_iter().rev() {
+            let layer = &slots.frames[index].layer;
+            env = self.frame(arena, layer, module, env, Rc::make_mut(&mut names));
+            self.envs
+                .insert((id, index), (env.clone(), Rc::clone(&names)));
+        }
+        self.arena = outer;
+        (env, names)
+    }
+
+    /// Restores one frame inside `parent`, and adds its names to `names`.
+    fn frame(
+        &mut self,
+        arena: &'a FrozenArena,
+        layer: &'a FrozenLayer,
+        module: Option<&str>,
+        parent: Env,
+        names: &mut BTreeSet<String>,
+    ) -> Env {
+        match layer {
+            FrozenLayer::Module(layer) => {
+                let map = Rc::new(RefCell::new(BTreeMap::new()));
+                self.restored.modules.push(Rc::clone(&map));
+                for (name, val) in layer {
+                    names.insert(name.clone());
+                    self.fills
+                        .push((arena, Fill::Module(Rc::clone(&map), name, val)));
+                }
+                Env::module_where_frame(map, Some(parent))
+            }
+            // A way from an argument back to its frame leads through a cell or
+            // a frame that is filled later, so this ends.
+            FrozenLayer::Bindings(layer) => {
+                names.extend(layer.keys().cloned());
+                let bindings = layer
+                    .iter()
+                    .map(|(name, val)| (name.clone(), thaw_val(val, self)))
+                    .collect();
+                Env::scope(bindings, Some(parent))
+            }
+            FrozenLayer::Local(layer) => {
+                names.extend(layer.iter().map(|(name, _)| name.clone()));
+                let ctx = LowerCtx::for_module(self.program, module);
+                let mut bindings = BTreeMap::new();
+                for (name, local) in layer {
+                    let binding = thaw_local_binding(name, local, names, &ctx);
+                    if let LocalBinding::Delayed(cell) = &binding {
+                        self.restored.locals.push(Arc::clone(cell));
+                        if let FrozenLocal::Value(val) = local {
+                            self.fills.push((arena, Fill::Local(Arc::clone(cell), val)));
+                        }
+                    }
+                    bindings.insert(name.clone(), binding);
+                }
+                let env = Env::local_frame(bindings, parent);
+                #[cfg(test)]
+                where_lifetime_tests::record_local_frame(&env);
+                env
+            }
+        }
+    }
+
+    fn fill(&mut self) {
+        while let Some((arena, fill)) = self.fills.pop() {
+            self.arena = Some(arena);
+            match fill {
+                Fill::Local(cell, val) => cell.complete(thaw_val(val, self)),
+                Fill::Lazy(cell, val) => cell.complete(thaw_val(val, self)),
+                Fill::Module(map, name, val) => {
+                    let val = thaw_val(val, self);
+                    map.borrow_mut().insert(name.to_owned(), val);
+                }
+                Fill::Ref(cell, val) => {
+                    let val = thaw_val(val, self);
+                    cell.replace(val);
+                }
+                Fill::Array {
+                    cell,
+                    lo,
+                    hi,
+                    elems,
+                } => {
+                    let data = MutArrayData {
+                        lo: thaw_val(lo, self),
+                        hi: thaw_val(hi, self),
+                        elems: elems.iter().map(|x| thaw_val(x, self)).collect(),
+                    };
+                    cell.replace(data);
+                }
+            }
+        }
     }
 }
 
-fn thaw_frozen_val(val: &FrozenVal, program: &Program) -> RuntimeVal {
-    thaw_val(
-        val,
-        &Thawer {
-            program,
-            shared: RefCell::default(),
-        },
-    )
+const fn empty_mut_array() -> MutArrayData {
+    MutArrayData {
+        lo: RuntimeVal::Unit,
+        hi: RuntimeVal::Unit,
+        elems: Vec::new(),
+    }
+}
+
+/// The cells and frames that a thaw made. Dropping it empties them, because a
+/// frame with a function of its own would never be freed (Emet ADR 0166).
+#[derive(Default)]
+struct Restored {
+    locals: Vec<MemoCell<EvalWhereThunkSpec>>,
+    lazy: Vec<MemoCell<LazySpec>>,
+    modules: Vec<Rc<RefCell<BTreeMap<String, RuntimeVal>>>>,
+    refs: Vec<Rc<RefCell<RuntimeVal>>>,
+    arrays: Vec<Rc<RefCell<MutArrayData>>>,
+}
+
+impl Drop for Restored {
+    fn drop(&mut self) {
+        for cell in &self.locals {
+            cell.complete(RuntimeVal::Unit);
+        }
+        for cell in &self.lazy {
+            cell.complete(RuntimeVal::Unit);
+        }
+        for map in &self.modules {
+            drop(map.take());
+        }
+        for cell in &self.refs {
+            drop(cell.replace(RuntimeVal::Unit));
+        }
+        for cell in &self.arrays {
+            drop(cell.replace(empty_mut_array()));
+        }
+    }
+}
+
+/// Restores a value. Its cells and frames are empty after `restored` is dropped.
+fn thaw_frozen_val(val: &FrozenVal, program: &Program, restored: &mut Restored) -> RuntimeVal {
+    let mut thawer = Thawer {
+        program,
+        arena: None,
+        shared: HashMap::new(),
+        envs: HashMap::new(),
+        cells: HashMap::new(),
+        fills: Vec::new(),
+        restored,
+    };
+    let thawed = thaw_val(val, &mut thawer);
+    thawer.fill();
+    thawed
 }
 
 /// Thread-safe frozen runtime value preserving closures, partial applications,
@@ -19881,12 +20263,11 @@ pub enum FrozenVal {
         elems: Vec<FrozenVal>,
     },
     DenseArrayVal(Vec<FrozenVal>),
-    MutRefVal(Box<FrozenVal>),
-    MutArrayVal {
-        lo: Box<FrozenVal>,
-        hi: Box<FrozenVal>,
-        elems: Vec<FrozenVal>,
-    },
+    /// A list with evaluated `lazy` tails, where only the evaluator reads it.
+    LazyList(Vec<FrozenPiece>),
+    /// A mutable reference or array, or an evaluated `lazy` value where only the
+    /// evaluator reads it.
+    Cell(FrozenRef),
     Data {
         type_name: String,
         ctor_name: String,
@@ -19901,12 +20282,11 @@ pub enum FrozenVal {
         equations: Vec<FunEq>,
         /// The module whose names the equations use.
         module: Option<String>,
-        captured_layers: Vec<FrozenLayer>,
+        /// The captured environment. Functions frozen together share its frames
+        /// (Emet ADR 0166).
+        env: Option<FrozenRef>,
         args: Arc<Vec<FrozenVal>>,
     },
-    /// A function of a module `where` layer that refers back to the layer
-    /// (Emet ADR 0049). Local `where` layers use [`FrozenLocal`] instead.
-    SelfWhereRef(String),
     PartialCtor {
         type_name: String,
         ctor_name: String,
@@ -19930,9 +20310,11 @@ pub enum FrozenVal {
 /// One layer of the environment a frozen function captured.
 #[derive(Debug, Clone)]
 pub enum FrozenLayer {
-    /// A layer of values: a scope of arguments or pattern bindings, or a
-    /// module `where` layer.
+    /// A scope of arguments or pattern bindings.
     Bindings(BTreeMap<String, FrozenVal>),
+    /// A module `where` layer without its functions, which the scope of the
+    /// module has.
+    Module(BTreeMap<String, FrozenVal>),
     /// A local `where` layer. Restoring it builds one local frame again
     /// (Emet ADR 0082).
     Local(Vec<(String, FrozenLocal)>),
@@ -19962,7 +20344,9 @@ pub enum FrozenLocal {
 /// Renders a [`FrozenVal`] using Emet's canonical `show` representation.
 #[must_use]
 pub fn show_frozen_val(val: &FrozenVal) -> String {
-    let rt = thaw_frozen_val(val, &Program::from_module(&Module::default()));
+    let mut restored = Restored::default();
+    let program = Program::from_module(&Module::default());
+    let rt = thaw_frozen_val(val, &program, &mut restored);
     show_runtime_val(&rt)
 }
 
@@ -20009,10 +20393,7 @@ impl TestTreeSites {
 }
 
 fn freeze_test_tree(value: &RuntimeVal) -> (FrozenVal, TestTreeSites) {
-    (
-        freeze_runtime_val(value, &mut Freezer::default()),
-        TestTreeSites::from_value(value),
-    )
+    (freeze_runtime_val(value), TestTreeSites::from_value(value))
 }
 
 /// Evaluates top-level binding `fn_name` in `module` to a [`FrozenVal`]
@@ -20023,10 +20404,7 @@ pub fn eval_module_binding_frozen(
     fn_name: &str,
     config: &EvalConfig,
 ) -> Result<FrozenVal, Diagnostic> {
-    eval_module_binding(module, fn_name, config, |value| {
-        freeze_runtime_val(value, &mut Freezer::default())
-    })
-    .map(|(v, _)| v)
+    eval_module_binding(module, fn_name, config, freeze_runtime_val).map(|(v, _)| v)
 }
 
 #[allow(clippy::result_large_err)]
@@ -20076,7 +20454,7 @@ pub fn invoke_frozen_callable(
         args,
         config,
         host,
-        |value| freeze_runtime_val(value, &mut Freezer::default()),
+        freeze_runtime_val,
     )
 }
 
@@ -20090,8 +20468,12 @@ fn invoke_frozen_callable_with<R>(
     freeze: impl FnOnce(&RuntimeVal) -> R,
 ) -> Result<(R, EvalStats), Diagnostic> {
     let mut machine = Machine::new(program, config, host);
-    let rt_callee = thaw_frozen_val(callee, program);
-    let rt_args: Vec<RuntimeVal> = args.iter().map(|a| thaw_frozen_val(a, program)).collect();
+    let mut restored = Restored::default();
+    let rt_callee = thaw_frozen_val(callee, program, &mut restored);
+    let rt_args = args
+        .iter()
+        .map(|arg| thaw_frozen_val(arg, program, &mut restored))
+        .collect();
     let out = machine
         .eval_pure_subcall(rt_callee, rt_args)
         .map_err(|b| *b)?;
@@ -20272,7 +20654,7 @@ impl<'a> Machine<'a> {
     }
 }
 
-fn freeze_runtime_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
+fn freeze_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
     match val {
         RuntimeVal::Unit => FrozenVal::Unit,
         RuntimeVal::Bool(b) => FrozenVal::Bool(*b),
@@ -20284,66 +20666,37 @@ fn freeze_runtime_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
         RuntimeVal::Bytes(bytes) => FrozenVal::Bytes(bytes.clone()),
         RuntimeVal::ByteString(bytes) => FrozenVal::ByteString(bytes.clone()),
         RuntimeVal::Text(text) => FrozenVal::Text(text.clone()),
-        RuntimeVal::MapTree(tree) => FrozenVal::MapEntries(
-            tree.to_vec()
+        RuntimeVal::MapTree(tree) => FrozenVal::MapEntries(freezer.hidden(|f| {
+            let entries = tree.to_vec();
+            let entries = entries.iter();
+            entries
+                .map(|(k, v)| (freeze_val(k, f), freeze_val(v, f)))
+                .collect()
+        })),
+        RuntimeVal::SetTree(tree) => FrozenVal::SetItems(freezer.hidden_vals(&tree.to_vec())),
+        RuntimeVal::IntMapTree(tree) => FrozenVal::IntMapEntries(freezer.hidden(|f| {
+            let entries = tree.to_vec();
+            entries
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        freeze_runtime_val(k, freezer),
-                        freeze_runtime_val(v, freezer),
-                    )
-                })
-                .collect(),
-        ),
-        RuntimeVal::SetTree(tree) => FrozenVal::SetItems(
-            tree.to_vec()
-                .iter()
-                .map(|x| freeze_runtime_val(x, freezer))
-                .collect(),
-        ),
-        RuntimeVal::IntMapTree(tree) => FrozenVal::IntMapEntries(
-            tree.to_vec()
-                .iter()
-                .map(|(k, v)| (*k, freeze_runtime_val(v, freezer)))
-                .collect(),
-        ),
+                .map(|(k, v)| (*k, freeze_val(v, f)))
+                .collect()
+        })),
         RuntimeVal::IntSetTree(tree) => FrozenVal::IntSetItems(tree.to_vec()),
-        RuntimeVal::SeqTree(tree) => FrozenVal::SeqItems(
-            tree.to_vec()
-                .iter()
-                .map(|x| freeze_runtime_val(x, freezer))
-                .collect(),
-        ),
+        RuntimeVal::SeqTree(tree) => FrozenVal::SeqItems(freezer.hidden_vals(&tree.to_vec())),
         RuntimeVal::GraphVal(g) => FrozenVal::GraphVal((**g).clone()),
-        RuntimeVal::ArrayVal(arr) => FrozenVal::ArrayVal {
-            lo: Box::new(freeze_runtime_val(&arr.lo, freezer)),
-            hi: Box::new(freeze_runtime_val(&arr.hi, freezer)),
-            elems: arr
-                .elems
-                .iter()
-                .map(|x| freeze_runtime_val(x, freezer))
-                .collect(),
-        },
-        RuntimeVal::DenseArrayVal(elems) => FrozenVal::DenseArrayVal(
-            elems
-                .iter()
-                .map(|x| freeze_runtime_val(x, freezer))
-                .collect(),
-        ),
-        RuntimeVal::MutRefVal(cell) => {
-            FrozenVal::MutRefVal(Box::new(freeze_runtime_val(&cell.borrow(), freezer)))
+        RuntimeVal::ArrayVal(arr) => freezer.hidden(|f| FrozenVal::ArrayVal {
+            lo: Box::new(freeze_val(&arr.lo, f)),
+            hi: Box::new(freeze_val(&arr.hi, f)),
+            elems: f.hidden_vals(arr.elems.iter()),
+        }),
+        RuntimeVal::DenseArrayVal(elems) => {
+            FrozenVal::DenseArrayVal(freezer.hidden_vals(elems.iter()))
         }
-        RuntimeVal::MutArrayVal(arr) => {
-            let arr = arr.borrow();
-            FrozenVal::MutArrayVal {
-                lo: Box::new(freeze_runtime_val(&arr.lo, freezer)),
-                hi: Box::new(freeze_runtime_val(&arr.hi, freezer)),
-                elems: arr
-                    .elems
-                    .iter()
-                    .map(|x| freeze_runtime_val(x, freezer))
-                    .collect(),
-            }
+        RuntimeVal::MutRefVal(cell) => {
+            FrozenVal::Cell(freezer.cell(Rc::as_ptr(cell) as usize, val.clone()))
+        }
+        RuntimeVal::MutArrayVal(cell) => {
+            FrozenVal::Cell(freezer.cell(Rc::as_ptr(cell) as usize, val.clone()))
         }
         RuntimeVal::Symbol(s) => FrozenVal::Symbol(s.clone()),
         RuntimeVal::HostOpaque { type_tag, handle } => FrozenVal::HostOpaque {
@@ -20351,10 +20704,11 @@ fn freeze_runtime_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
             handle: *handle,
         },
         RuntimeVal::Tuple(xs) => FrozenVal::Tuple(freezer.fields(xs)),
+        RuntimeVal::List(cell) if freezer.hidden => freeze_hidden_list(cell, freezer),
         RuntimeVal::List(cell) => FrozenVal::List(
             list_cell_to_vec(cell)
                 .iter()
-                .map(|x| freeze_runtime_val(x, freezer))
+                .map(|x| freeze_val(x, freezer))
                 .collect(),
         ),
         RuntimeVal::Data {
@@ -20378,15 +20732,15 @@ fn freeze_runtime_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
         } => {
             let env = defining.as_ref().or(fn_def.captured_env.as_ref());
             let module = env.and_then(Env::defining_module).map(str::to_owned);
-            let captured_layers = env.map_or_else(Vec::new, |env| freeze_env(env, freezer));
+            let env = env.and_then(|env| freeze_env(env, freezer));
             FrozenVal::PartialFn {
                 name: fn_def.name.clone(),
                 arity: fn_def.arity,
                 lazy_params: fn_def.lazy_params.to_vec(),
                 equations: fn_def.raw_equations.to_vec(),
                 module,
-                captured_layers,
-                args: freezer.fields(args),
+                env,
+                args: freezer.hidden(|f| f.fields(args)),
             }
         }
         RuntimeVal::PartialCtor {
@@ -20402,22 +20756,80 @@ fn freeze_runtime_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
             type_module: type_module.clone(),
             arity: *arity,
             field_names: field_names.clone(),
-            args: freezer.fields(args),
+            args: freezer.hidden(|f| f.fields(args)),
         },
         RuntimeVal::PartialClassMethod { name, arity, args } => FrozenVal::PartialClassMethod {
             name: name.clone(),
             arity: *arity,
-            args: freezer.fields(args),
+            args: freezer.hidden(|f| f.fields(args)),
         },
         RuntimeVal::BuiltinFn { name, arity, args } => FrozenVal::BuiltinFn {
             name: name.clone(),
             arity: *arity,
-            args: freezer.fields(args),
+            args: freezer.hidden(|f| f.fields(args)),
         },
-        RuntimeVal::Thunk(thunk) => thunk
-            .map_done(|value| freeze_runtime_val(value, freezer))
-            .unwrap_or(FrozenVal::Unit),
+        RuntimeVal::Thunk(thunk) => match thunk.map_done(Clone::clone) {
+            None => FrozenVal::Unit,
+            Some(_) if freezer.hidden => {
+                FrozenVal::Cell(freezer.cell(thunk_key(thunk), val.clone()))
+            }
+            Some(done) => freeze_val(&done, freezer),
+        },
         RuntimeVal::Continuation(_) => FrozenVal::Unit,
+    }
+}
+
+/// Freezes a list whose evaluated `lazy` tails can lead back to it.
+fn freeze_hidden_list(cell: &Rc<ListCell>, freezer: &mut Freezer) -> FrozenVal {
+    let mut pieces = Vec::new();
+    let mut stack = vec![Rc::clone(cell)];
+    while let Some(cur) = stack.pop() {
+        match &cur.0 {
+            ListCellInner::Nil => {}
+            ListCellInner::Lazy(thunk) => {
+                if resolve_lazy_list(thunk).is_err() {
+                    break;
+                }
+                let val = RuntimeVal::Thunk(thunk.clone());
+                pieces.push(FrozenPiece::Tail(freezer.cell(thunk_key(thunk), val)));
+            }
+            ListCellInner::Cons(head, tail) => {
+                pieces.push(FrozenPiece::Item(freeze_val(head, freezer)));
+                stack.push(Rc::clone(tail));
+            }
+            ListCellInner::Append(left, right) => {
+                stack.push(Rc::clone(right));
+                stack.push(Rc::clone(left));
+            }
+        }
+    }
+    let items = pieces.iter().map(|piece| match piece {
+        FrozenPiece::Item(val) => Some(val.clone()),
+        FrozenPiece::Tail(_) => None,
+    });
+    match items.collect() {
+        Some(items) => FrozenVal::List(items),
+        None => FrozenVal::LazyList(pieces),
+    }
+}
+
+/// Freezes the contents of a cell that [`Freezer::cell`] listed.
+fn freeze_cell(cell: &RuntimeVal, freezer: &mut Freezer) -> FrozenCell {
+    match cell {
+        RuntimeVal::Thunk(thunk) => {
+            let val = thunk.map_done(Clone::clone).expect("an evaluated value");
+            FrozenCell::Lazy(freeze_val(&val, freezer))
+        }
+        RuntimeVal::MutRefVal(cell) => FrozenCell::Ref(freeze_val(&cell.borrow(), freezer)),
+        RuntimeVal::MutArrayVal(cell) => {
+            let arr = cell.borrow();
+            FrozenCell::Array {
+                lo: freeze_val(&arr.lo, freezer),
+                hi: freeze_val(&arr.hi, freezer),
+                elems: freezer.hidden_vals(&arr.elems),
+            }
+        }
+        _ => unreachable!("not a cell"),
     }
 }
 
@@ -20447,7 +20859,7 @@ fn freeze_local_binding(binding: &LocalBinding, freezer: &mut Freezer) -> Frozen
                 }
             };
             match view {
-                CellView::Done(val) => FrozenLocal::Value(freeze_runtime_val(&val, freezer)),
+                CellView::Done(val) => FrozenLocal::Value(freeze_val(&val, freezer)),
                 CellView::Running => FrozenLocal::Value(FrozenVal::Unit),
                 CellView::Deferred(expr, type_hint) => FrozenLocal::Deferred {
                     expr: (*expr).clone(),
@@ -20465,12 +20877,12 @@ fn thaw_local_binding(
     local: &FrozenLocal,
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
-    thawer: &Thawer<'_>,
 ) -> LocalBinding {
     match local {
-        FrozenLocal::Value(val) => LocalBinding::Delayed(MemoCellInner::new_cell(
-            ThunkState::Done(thaw_val(val, thawer)),
-        )),
+        // The value can lead back to this frame, so it is put in later.
+        FrozenLocal::Value(_) => {
+            LocalBinding::Delayed(MemoCellInner::new_cell(ThunkState::Done(RuntimeVal::Unit)))
+        }
         FrozenLocal::Function {
             arity,
             lazy_params,
@@ -20499,81 +20911,104 @@ fn thaw_local_binding(
     }
 }
 
-/// Freezes the layers of `env`. `freezer` holds the frames being frozen
-/// further out, so that a value referring back to one of them stops there.
-/// The frames entered here leave `seen_envs` again on return, so that two
-/// functions of one `TestTree` that capture the same frame both keep it
-/// (Emet ADR 0082 I1).
-fn freeze_env(env: &Env, freezer: &mut Freezer) -> Vec<FrozenLayer> {
-    let mut layers = Vec::new();
-    let mut entered = Vec::new();
-    let mut cur = Some(env);
-    while let Some(node) = cur {
-        let ptr = Rc::as_ptr(&node.0) as usize;
-        if !freezer.seen_envs.insert(ptr) {
-            freezer.cuts += 1;
+/// Freezes `env` and its parents. Each frame gets one index, so that all the
+/// functions that captured it share it, also those inside it. The layers are
+/// frozen later (Emet ADR 0166).
+fn freeze_env(env: &Env, freezer: &mut Freezer) -> Option<FrozenRef> {
+    let mut missing = Vec::new();
+    let mut next = Some(env);
+    let mut index = None;
+    while let Some(node) = next {
+        index = freezer
+            .frame_index
+            .get(&(Rc::as_ptr(&node.0) as usize))
+            .copied();
+        if index.is_some() {
             break;
         }
-        entered.push(ptr);
-        match &*node.0 {
-            EnvNode::Scope {
-                bindings, parent, ..
-            } => {
-                // Skip top-level global scope when parent is None to avoid duplicating whole program
-                if parent.is_none() {
-                    break;
-                }
-                let frozen_map = bindings
-                    .iter()
-                    .map(|(k, v)| (k.clone(), freeze_runtime_val(v, freezer)))
-                    .collect();
-                layers.push(FrozenLayer::Bindings(frozen_map));
-                cur = parent.as_ref();
+        next = match &*node.0 {
+            // The top-level scope is the whole program, which is not copied.
+            EnvNode::Scope { parent: None, .. } | EnvNode::SmallScope { parent: None, .. } => break,
+            EnvNode::Evidence { parent, .. } => {
+                next = Some(parent);
+                continue;
             }
-            EnvNode::SmallScope { bindings, parent } => {
-                if parent.is_none() {
-                    break;
-                }
-                let frozen_map = bindings
-                    .iter()
-                    .map(|(k, v)| (k.as_ref().to_owned(), freeze_runtime_val(v, freezer)))
-                    .collect();
-                layers.push(FrozenLayer::Bindings(frozen_map));
-                cur = parent.as_ref();
-            }
-            EnvNode::ModuleWhereFrame { bindings, parent } => {
-                let mut frozen_map = BTreeMap::new();
-                for (k, v) in bindings.borrow().iter() {
-                    if let RuntimeVal::PartialFn { fn_def, args, .. } = v
-                        && fn_def.captured_env.is_some()
-                        && args.is_empty()
-                    {
-                        frozen_map.insert(k.clone(), FrozenVal::SelfWhereRef(k.clone()));
-                    } else {
-                        frozen_map.insert(k.clone(), freeze_runtime_val(v, freezer));
-                    }
-                }
-                layers.push(FrozenLayer::Bindings(frozen_map));
-                cur = parent.as_ref();
-            }
-            EnvNode::LocalFrame { bindings, parent } => {
-                let layer = bindings
-                    .iter()
-                    .map(|(name, binding)| (name.clone(), freeze_local_binding(binding, freezer)))
-                    .collect();
-                layers.push(FrozenLayer::Local(layer));
-                cur = Some(parent);
-            }
-            EnvNode::Evidence { parent, .. } => cur = Some(parent),
-        }
+            EnvNode::Scope { parent, .. }
+            | EnvNode::SmallScope { parent, .. }
+            | EnvNode::ModuleWhereFrame { parent, .. } => parent.as_ref(),
+            EnvNode::LocalFrame { parent, .. } => Some(parent),
+        };
+        missing.push(node);
     }
-    for ptr in entered {
-        freezer.seen_envs.remove(&ptr);
+    let module = env.defining_module().map(str::to_owned);
+    for node in missing.into_iter().rev() {
+        let new = freezer.frames.len();
+        freezer
+            .frame_index
+            .insert(Rc::as_ptr(&node.0) as usize, new);
+        freezer.frames.push((node.clone(), module.clone(), index));
+        index = Some(new);
     }
-    layers
+    index.map(|index| freezer.slot(index))
 }
 
-fn thaw_val(val: &FrozenVal, thawer: &Thawer<'_>) -> RuntimeVal {
+fn freeze_layer(env: &Env, freezer: &mut Freezer) -> FrozenLayer {
+    match &*env.0 {
+        EnvNode::Scope { bindings, .. } => FrozenLayer::Bindings(
+            bindings
+                .iter()
+                .map(|(name, val)| (name.clone(), freeze_val(val, freezer)))
+                .collect(),
+        ),
+        EnvNode::SmallScope { bindings, .. } => FrozenLayer::Bindings(
+            bindings
+                .iter()
+                .map(|(name, val)| (name.as_ref().to_owned(), freeze_val(val, freezer)))
+                .collect(),
+        ),
+        EnvNode::ModuleWhereFrame { bindings, .. } => FrozenLayer::Module(
+            bindings
+                .borrow()
+                .iter()
+                .filter(|(_, val)| {
+                    !matches!(val, RuntimeVal::PartialFn { fn_def, args, .. }
+                        if fn_def.captured_env.is_some() && args.is_empty())
+                })
+                .map(|(name, val)| (name.clone(), freeze_val(val, freezer)))
+                .collect(),
+        ),
+        EnvNode::LocalFrame { bindings, .. } => FrozenLayer::Local(
+            bindings
+                .iter()
+                .map(|(name, binding)| (name.clone(), freeze_local_binding(binding, freezer)))
+                .collect(),
+        ),
+        EnvNode::Evidence { .. } => unreachable!("evidence has no frozen frame"),
+    }
+}
+
+fn thaw_lazy_list<'a>(pieces: &'a [FrozenPiece], thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
+    let mut list = Rc::new(ListCell::nil());
+    for piece in pieces.iter().rev() {
+        list = Rc::new(match piece {
+            FrozenPiece::Item(val) => ListCell::cons(thaw_val(val, thawer), list),
+            FrozenPiece::Tail(at) => {
+                let RuntimeVal::Thunk(thunk) = thawer.cell(at) else {
+                    unreachable!("the rest of a list is a `lazy` value")
+                };
+                let tail = ListCell::lazy(thunk);
+                if matches!(list.0, ListCellInner::Nil) {
+                    tail
+                } else {
+                    ListCell::append(Rc::new(tail), list)
+                }
+            }
+        });
+    }
+    RuntimeVal::List(list)
+}
+
+fn thaw_val<'a>(val: &'a FrozenVal, thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
     let program = thawer.program;
     match val {
         FrozenVal::Unit => RuntimeVal::Unit,
@@ -20638,16 +21073,8 @@ fn thaw_val(val: &FrozenVal, thawer: &Thawer<'_>) -> RuntimeVal {
                 .map(|x| thaw_val(x, thawer))
                 .collect::<Vec<_>>(),
         )),
-        FrozenVal::MutRefVal(inner) => {
-            RuntimeVal::MutRefVal(Rc::new(std::cell::RefCell::new(thaw_val(inner, thawer))))
-        }
-        FrozenVal::MutArrayVal { lo, hi, elems } => {
-            RuntimeVal::MutArrayVal(Rc::new(std::cell::RefCell::new(MutArrayData {
-                lo: thaw_val(lo, thawer),
-                hi: thaw_val(hi, thawer),
-                elems: elems.iter().map(|x| thaw_val(x, thawer)).collect(),
-            })))
-        }
+        FrozenVal::Cell(at) => thawer.cell(at),
+        FrozenVal::LazyList(pieces) => thaw_lazy_list(pieces, thawer),
         FrozenVal::Symbol(s) => RuntimeVal::Symbol(s.clone()),
         FrozenVal::HostOpaque { type_tag, handle } => RuntimeVal::HostOpaque {
             type_tag: type_tag.clone(),
@@ -20675,74 +21102,31 @@ fn thaw_val(val: &FrozenVal, thawer: &Thawer<'_>) -> RuntimeVal {
             lazy_params,
             equations,
             module,
-            captured_layers,
+            env,
             args,
         } => {
             let module = module.as_deref();
-            let fn_def = if captured_layers.is_empty() {
-                program.module_function(module, name).unwrap_or_else(|| {
-                    let ctx = LowerCtx::for_module(program, module);
-                    let empty_locals = BTreeSet::new();
-                    let lowered_eqs = lower_fun_eqs(equations, &empty_locals, &ctx);
-                    Rc::new(FnDef {
-                        name: name.clone(),
-                        arity: *arity,
-                        lazy_params: Rc::from(lazy_params.as_slice()),
-                        return_type: None,
-                        return_type_hint: None,
-                        equations: lowered_eqs,
-                        raw_equations: Rc::from(equations.as_slice()),
-                        captured_env: program.scope_env(module),
-                    })
-                })
-            } else {
-                let ctx = LowerCtx::for_module(program, module);
-                let mut env = program
-                    .scope_env(module)
-                    .unwrap_or_else(|| program.top_env());
-                let mut captured_locals = BTreeSet::new();
-                for layer in captured_layers.iter().rev() {
-                    env = match layer {
-                        FrozenLayer::Bindings(layer) => {
-                            let mut map = BTreeMap::new();
-                            for (k, v) in layer {
-                                if !matches!(v, FrozenVal::SelfWhereRef(_)) {
-                                    captured_locals.insert(k.clone());
-                                    map.insert(k.clone(), thaw_val(v, thawer));
-                                }
-                            }
-                            Env::scope(map, Some(env))
-                        }
-                        FrozenLayer::Local(layer) => {
-                            captured_locals.extend(layer.iter().map(|(name, _)| name.clone()));
-                            let bindings = layer
-                                .iter()
-                                .map(|(name, local)| {
-                                    let binding = thaw_local_binding(
-                                        name,
-                                        local,
-                                        &captured_locals,
-                                        &ctx,
-                                        thawer,
-                                    );
-                                    (name.clone(), binding)
-                                })
-                                .collect();
-                            Env::local_frame(bindings, env)
-                        }
-                    };
-                }
-                let lowered_eqs = lower_fun_eqs(equations, &captured_locals, &ctx);
+            let ctx = LowerCtx::for_module(program, module);
+            let new_fn = |env, locals: &BTreeSet<String>| {
                 Rc::new(FnDef {
                     name: name.clone(),
                     arity: *arity,
                     lazy_params: Rc::from(lazy_params.as_slice()),
                     return_type: None,
                     return_type_hint: None,
-                    equations: lowered_eqs,
+                    equations: lower_fun_eqs(equations, locals, &ctx),
                     raw_equations: Rc::from(equations.as_slice()),
-                    captured_env: Some(env),
+                    captured_env: env,
                 })
+            };
+            let fn_def = match env {
+                Some(env) => {
+                    let (env, locals) = thawer.env(env);
+                    new_fn(Some(env), &locals)
+                }
+                None => program
+                    .module_function(module, name)
+                    .unwrap_or_else(|| new_fn(program.scope_env(module), &BTreeSet::new())),
             };
             RuntimeVal::PartialFn {
                 fn_def,
@@ -20750,7 +21134,6 @@ fn thaw_val(val: &FrozenVal, thawer: &Thawer<'_>) -> RuntimeVal {
                 args: thawer.fields(args),
             }
         }
-        FrozenVal::SelfWhereRef(_) => RuntimeVal::Unit,
         FrozenVal::PartialCtor {
             type_name,
             ctor_name,

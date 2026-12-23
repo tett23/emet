@@ -642,9 +642,14 @@ pub(crate) fn invoke_unit_callable(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
 ) -> Result<(FrozenVal, EvalStats), Diagnostic> {
-    invoke_frozen_callable_with(&unit_program(unit), callee, args, config, host, |value| {
-        freeze_runtime_val(value, &mut Freezer::default())
-    })
+    invoke_frozen_callable_with(
+        &unit_program(unit),
+        callee,
+        args,
+        config,
+        host,
+        freeze_runtime_val,
+    )
 }
 
 /// Invokes a [`FrozenVal`] callable of `unit` that returns a `TestTree`.

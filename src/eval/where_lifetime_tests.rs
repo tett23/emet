@@ -439,14 +439,12 @@ make = force ? add 2 : add 2
 ",
     );
     let frozen = eval_module_binding_frozen(&frozen_src, "make", &config).unwrap();
-    let FrozenVal::PartialFn {
-        captured_layers, ..
-    } = &frozen
-    else {
+    let FrozenVal::PartialFn { env: Some(env), .. } = &frozen else {
         panic!("expected frozen function");
     };
-    let [FrozenLayer::Local(layer)] = captured_layers.as_slice() else {
-        panic!("expected one local layer, got {captured_layers:?}");
+    let layers = env.layers();
+    let [FrozenLayer::Local(layer)] = layers.as_slice() else {
+        panic!("expected one local layer, got {layers:?}");
     };
     let layer: BTreeMap<&str, &FrozenLocal> = layer
         .iter()
@@ -517,10 +515,8 @@ type FrozenRun = (String, Result<Vec<String>, String>);
 fn run_frozen_tests(src: &str) -> (Vec<String>, Vec<FrozenRun>) {
     let module = test_module(src);
     let config = EvalConfig::default();
-    let (tree, freeze_stats) = eval_module_binding(&module, "tests", &config, |value| {
-        freeze_runtime_val(value, &mut Freezer::default())
-    })
-    .unwrap();
+    let (tree, freeze_stats) =
+        eval_module_binding(&module, "tests", &config, freeze_runtime_val).unwrap();
     let mut bodies = Vec::new();
     frozen_single_tests(&tree, &mut bodies);
     let (module, config) = (&module, &config);
@@ -735,4 +731,298 @@ tests = pick (leaf t) (describe \"deep\" [it \"a\" (use t), it \"b\" check])
     );
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().all(|(_, r)| r.is_ok()), "{runs:?}");
+}
+
+/// The function of the tuple is called inside its own scope.
+#[test]
+fn adr0166_i1_function_called_inside_its_scope() {
+    let (_, runs) = run_frozen_tests(SHARED_TUPLE);
+    assert_eq!(
+        runs,
+        [
+            ("inner".to_owned(), Ok(Vec::new())),
+            ("outer".to_owned(), Ok(Vec::new()))
+        ]
+    );
+}
+
+/// A top-level function with the name of the local one must not be called instead.
+#[test]
+fn adr0166_i1_top_level_function_of_the_same_name() {
+    let src = SHARED_TUPLE.replace(
+        "tests :: TestTree",
+        "f :: Unit -> Nat\nf () = 9\n\ntests :: TestTree",
+    );
+    let (_, runs) = run_frozen_tests(&src);
+    assert_eq!(
+        runs,
+        [
+            ("inner".to_owned(), Ok(Vec::new())),
+            ("outer".to_owned(), Ok(Vec::new()))
+        ]
+    );
+}
+
+#[test]
+fn adr0166_i2_two_functions_share_a_restored_frame() {
+    let (freeze, runs) = run_frozen_tests(
+        "
+import std::Test
+
+both :: (Unit -> <Trace> Nat) -> (Unit -> <Trace> Nat) -> Unit -> <Fail, Trace> Unit
+both a b () = assertEqual \"sum\" 8 (a () + b ())
+
+tests :: TestTree
+tests = describe \"g\" [it \"both\" (both a b), it \"again\" (both b a)]
+  where {
+    k :: Nat
+    k = case perform Trace.trace \"k\" of { () -> 4 }
+    a :: Unit -> <Trace> Nat
+    a () = k
+    b :: Unit -> <Trace> Nat
+    b () = k
+  }
+",
+    );
+    assert_eq!(freeze, Vec::<String>::new());
+    assert_eq!(
+        runs,
+        [
+            ("both".to_owned(), Ok(vec!["k".to_owned()])),
+            ("again".to_owned(), Ok(vec!["k".to_owned()]))
+        ]
+    );
+}
+
+#[test]
+fn adr0166_i1_i3_evaluated_lazy_values() {
+    let (_, runs) = run_frozen_tests(
+        "
+import std::Test
+
+data S = S Nat S
+
+hd :: S -> Nat
+hd (S n _) = n
+
+nx :: S -> S
+nx (S _ s) = s
+
+call :: ((Unit -> Nat), Nat) -> Nat
+call (g, _) = g ()
+
+snd2 :: ((Unit -> Nat), Nat) -> Nat
+snd2 (_, n) = n
+
+mk :: ((Unit -> Nat), Nat) -> ((Unit -> Nat), Nat)
+mk p = (\\() -> snd2 p, 4)
+
+tk :: Nat -> List Nat -> Nat
+tk 0 _ = 0
+tk n (x : xs) = x + tk (n - 1) xs
+
+pick :: Nat -> TestTree -> TestTree
+pick 10 t = t
+
+tests :: TestTree
+tests = pick (call pair + hd (nx ones) + tk 3 xs) (describe \"g\" [it \"argument\" a, it \"data\" b, it \"list\" c])
+  where {
+    pair :: ((Unit -> Nat), Nat)
+    pair = mk (lazy pair)
+    ones :: S
+    ones = S 1 (lazy ones)
+    xs :: List Nat
+    xs = 1 : lazy (3 : lazy xs)
+    a :: Unit -> <Fail> Unit
+    a () = assertEqual \"a\" 4 (call pair)
+    b :: Unit -> <Fail> Unit
+    b () = assertEqual \"b\" 1 (hd (nx (nx ones)))
+    c :: Unit -> <Fail> Unit
+    c () = assertEqual \"c\" 9 (tk 5 xs)
+  }
+",
+    );
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|(_, r)| r.is_ok()), "{runs:?}");
+}
+
+/// The local frames that are alive after 4 runs of the frozen function `make`.
+/// Checks also that the frozen frames are freed.
+fn alive(src: &str, ok: bool) -> usize {
+    let module = test_module(src);
+    let config = EvalConfig::default();
+    let frozen = eval_module_binding_frozen(&module, "make", &config).unwrap();
+    start_recording_frames();
+    for _ in 0..4 {
+        let out = invoke_frozen_callable(
+            &module,
+            &frozen,
+            vec![FrozenVal::Nat(BigNat::from_u64(1))],
+            &config,
+            None,
+        );
+        assert_eq!(out.is_ok(), ok, "{out:?}");
+    }
+    if let FrozenVal::PartialFn { env: Some(env), .. } = &frozen {
+        let weak = Arc::downgrade(env.arena.as_ref().unwrap());
+        drop(frozen);
+        assert!(weak.upgrade().is_none(), "the table is freed");
+    }
+    let frames = recorded_frames();
+    assert!(!frames.is_empty());
+    frames.iter().filter(|w| w.upgrade().is_some()).count()
+}
+
+const CYCLE: &str = "
+fst2 :: ((Nat -> Nat), Nat) -> Nat -> Nat
+fst2 (g, _) n = g n
+snd2 :: ((Nat -> Nat), Nat) -> Nat
+snd2 (_, n) = n
+pub make :: Nat -> Nat
+make = COND ? call : call
+  where {
+    k :: Nat
+    k = 4
+    add :: Nat -> Nat
+    add n = n + k
+    pair :: ((Nat -> Nat), Nat)
+    pair = (add, 1)
+    call :: Nat -> Nat
+    call n = BODY
+  }
+";
+
+#[test]
+fn adr0166_i4_cycles_are_released() {
+    for (what, cond, body, ok) in [
+        ("evaluated before", "snd2 pair > 0", "fst2 pair n", true),
+        ("evaluated after", "k > 0", "fst2 pair n", true),
+        ("error", "snd2 pair > 0", "fst2 pair n + div 1 0", false),
+        ("error after", "k > 0", "fst2 pair n + div 1 0", false),
+    ] {
+        let src = CYCLE.replace("COND", cond).replace("BODY", body);
+        assert_eq!(alive(&src, ok), 0, "{what}");
+    }
+    assert_eq!(alive(LAZY_CYCLE, true), 0, "through a `lazy` value");
+}
+
+const LAZY_CYCLE: &str = "
+snd2 :: ((Unit -> Nat), Nat) -> Nat
+snd2 (_, n) = n
+fst2 :: ((Unit -> Nat), Nat) -> Nat
+fst2 (g, _) = g ()
+mk :: ((Unit -> Nat), Nat) -> ((Unit -> Nat), Nat)
+mk p = (\\() -> snd2 p, 4)
+pub make :: Nat -> Nat
+make = fst2 pair > 0 ? call : call
+  where {
+    pair :: ((Unit -> Nat), Nat)
+    pair = mk (lazy pair)
+    call :: Nat -> Nat
+    call n = n + fst2 pair
+  }
+";
+
+/// A value behind a container is not evaluated before the freeze, so a `lazy`
+/// value there can lead back to itself.
+#[test]
+fn adr0166_i3_evaluated_lazy_value_in_a_map() {
+    let module = test_module(
+        "
+import std::Map
+
+data S = S Nat S
+
+hd :: S -> Nat
+hd (S n _) = n
+
+nx :: S -> S
+nx (S _ s) = s
+
+pub make :: Nat -> Map Nat S
+make = hd (nx ones) == 1 ? single : single
+  where {
+    ones :: S
+    ones = S 1 (lazy ones)
+    single :: Nat -> Map Nat S
+    single k = Map.singleton k ones
+  }
+
+pub use :: Map Nat S -> Nat
+use = thirdOfOne
+
+thirdOfOne :: Map Nat S -> Nat
+thirdOfOne m = case Map.lookup 1 m of {
+  Just s -> hd (nx (nx s));
+  Nothing -> 0
+}
+",
+    );
+    let config = EvalConfig::default();
+    let call = |name: &str, arg| {
+        let f = eval_module_binding_frozen(&module, name, &config).unwrap();
+        let out = invoke_frozen_callable(&module, &f, vec![arg], &config, None);
+        out.unwrap().0
+    };
+    let map = call("make", FrozenVal::Nat(BigNat::from_u64(1)));
+    assert_eq!(show_frozen_val(&call("use", map)), "1");
+}
+
+/// A mutable cell that holds a function of the scope that holds the cell.
+#[test]
+fn adr0166_i3_i4_mutable_cells_to_their_own_scope() {
+    let program = Program::from_module(&Module::default());
+    let reference = Rc::new(RefCell::new(RuntimeVal::Unit));
+    let array = Rc::new(RefCell::new(empty_mut_array()));
+    let set_reference = |val| drop(reference.replace(val));
+    let set_array = |val| {
+        let elems = vec![val];
+        array.replace(MutArrayData {
+            elems,
+            ..empty_mut_array()
+        });
+    };
+    let cells: [(RuntimeVal, &dyn Fn(RuntimeVal)); 2] = [
+        (RuntimeVal::MutRefVal(Rc::clone(&reference)), &set_reference),
+        (RuntimeVal::MutArrayVal(Rc::clone(&array)), &set_array),
+    ];
+    let function = |val: &RuntimeVal| match val {
+        RuntimeVal::PartialFn { fn_def, .. } => fn_def.captured_env.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    for (cell, set) in cells {
+        let env = Env::scope(
+            BTreeMap::from([("r".to_owned(), cell)]),
+            Some(Env::scope(BTreeMap::new(), None)),
+        );
+        let f = RuntimeVal::PartialFn {
+            fn_def: Rc::new(FnDef {
+                name: "f".to_owned(),
+                arity: 1,
+                lazy_params: Rc::from([false]),
+                return_type: None,
+                return_type_hint: None,
+                equations: Rc::from([]),
+                raw_equations: Rc::from([]),
+                captured_env: Some(env),
+            }),
+            defining: None,
+            args: Fields::default(),
+        };
+        set(f.clone());
+        let frozen = freeze_runtime_val(&f);
+        set(RuntimeVal::Unit);
+
+        let mut restored = Restored::default();
+        let env = function(&thaw_frozen_val(&frozen, &program, &mut restored));
+        let inner = match env.lookup("r") {
+            Some(RuntimeVal::MutRefVal(cell)) => function(&cell.borrow()),
+            Some(RuntimeVal::MutArrayVal(cell)) => function(&cell.borrow().elems[0]),
+            _ => panic!("a mutable cell"),
+        };
+        assert!(Rc::ptr_eq(&inner.0, &env.0));
+        let weak = Rc::downgrade(&env.0);
+        drop((inner, env, restored));
+        assert!(weak.upgrade().is_none());
+    }
 }

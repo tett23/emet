@@ -28,8 +28,10 @@ fn adr0051_i1_a1_shared_buffer() {
             vec![RuntimeVal::Bytes(selected.clone())],
         );
         let result = packed_builtin(&mut machine, "ByteString.toBytes", vec![converted.clone()]);
-        let frozen = freeze_runtime_val(&converted, &mut Freezer::default());
-        let RuntimeVal::ByteString(thawed) = thaw_frozen_val(&frozen, &program) else {
+        let frozen = freeze_runtime_val(&converted);
+        let RuntimeVal::ByteString(thawed) =
+            thaw_frozen_val(&frozen, &program, &mut Restored::default())
+        else {
             panic!("ByteString must preserve its tag")
         };
         let RuntimeVal::Bytes(round_trip) = result else {
@@ -71,10 +73,11 @@ fn adr0051_i2_freeze_and_slice_text_at_utf8_boundaries() {
         panic!("expected pair")
     };
     stripped = tuple.remove(0);
-    let frozen = freeze_runtime_val(&stripped, &mut Freezer::default());
+    let frozen = freeze_runtime_val(&stripped);
     std::thread::spawn(move || {
         let program = Program::from_module(&Module::default());
-        let RuntimeVal::Text(thawed) = thaw_frozen_val(&frozen, &program) else {
+        let RuntimeVal::Text(thawed) = thaw_frozen_val(&frozen, &program, &mut Restored::default())
+        else {
             panic!("expected a packed Text")
         };
         assert!(base.shares_buffer(&thawed));
