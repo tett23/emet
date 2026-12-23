@@ -10934,7 +10934,7 @@ impl<'a> Machine<'a> {
                 }
             }
             ("Monad.replicateM", [n, ma]) => {
-                let count = runtime_int_to_usize(n);
+                let count = runtime_int_to_length(n)?;
                 if count == 0 {
                     let head = runtime_val_type_name(ma)
                         .or_else(|| self.target_type_hints.last().map(|h| h.head.as_str()));
@@ -14138,7 +14138,7 @@ impl<'a> Machine<'a> {
                 Ok(vec_to_list_val(out))
             }
             ("List.replicate", [n, elem]) => {
-                let count = runtime_int_to_usize(n);
+                let count = runtime_int_to_length(n)?;
                 Ok(vec_to_list_val(vec![elem.clone(); count]))
             }
             ("List.group", [RuntimeVal::List(c)]) => {
@@ -15537,9 +15537,9 @@ impl<'a> Machine<'a> {
                 }
             }
             ("Array.denseSlice", [start, end, RuntimeVal::DenseArrayVal(elems)]) => {
-                let len = elems.len() as i64;
-                let s = runtime_int_to_i64(start).unwrap_or(0).clamp(0, len) as usize;
-                let e = runtime_int_to_i64(end).unwrap_or(0).clamp(s as i64, len) as usize;
+                let len = elems.len();
+                let s = runtime_int_to_usize(start).min(len);
+                let e = runtime_int_to_usize(end).clamp(s, len);
                 Ok(RuntimeVal::DenseArrayVal(Rc::from(elems[s..e].to_vec())))
             }
             // ---- ST / Mut ----
@@ -17609,10 +17609,20 @@ fn runtime_int_to_i64(val: &RuntimeVal) -> Option<i64> {
     crate::fixed_int::to_i64(&to_numeric(val)?.widen_to_int()?)
 }
 
+/// A count or an offset. A number outside of 64 bits becomes the nearest end of the range.
 fn runtime_int_to_usize(val: &RuntimeVal) -> usize {
-    runtime_int_to_i64(val)
-        .filter(|&v| v > 0)
-        .map_or(0, |v| v as usize)
+    match to_numeric(val).and_then(|n| n.widen_to_int()) {
+        Some(n) if !n.is_neg() => crate::fixed_int::to_i64(&n).map_or(usize::MAX, |v| v as usize),
+        _ => 0,
+    }
+}
+
+/// The length of a list to make. A number that does not fit in 64 bits stops.
+fn runtime_int_to_length(val: &RuntimeVal) -> EvalRes<usize> {
+    if runtime_int_to_i64(val).is_none() {
+        return Err(Machine::err("E04104", "int overflow"));
+    }
+    Ok(runtime_int_to_usize(val))
 }
 
 fn runtime_int_to_u8(val: &RuntimeVal) -> EvalRes<u8> {

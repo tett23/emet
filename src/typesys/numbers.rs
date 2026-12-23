@@ -78,6 +78,7 @@ impl NumberSites {
             && self.nat_to_fixed.is_empty()
             && self.references.is_empty()
             && self.fixed_params.is_empty()
+            && self.signatures.is_empty()
     }
 
     /// Whether the numbers of the function `name` depend on its type variables. Known after
