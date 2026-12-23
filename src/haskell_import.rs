@@ -1727,10 +1727,11 @@ mod imp {
         let opts = HaskellCompileOptions {
             policy: HaskellSubsetPolicy::Standard,
             external_symbols: hs_externals,
+            ..Default::default()
         };
         let std_opts = HaskellCompileOptions {
             policy: HaskellSubsetPolicy::StrictHaskell2010,
-            external_symbols: Vec::new(),
+            ..Default::default()
         };
         type ParseCache = RefCell<BTreeMap<(String, String), Vec<u8>>>;
         let parse_cache: Rc<ParseCache> = Rc::default();
@@ -2629,7 +2630,7 @@ mod imp {
             module_name,
             exports: hs_exports,
             data_types: hs_data,
-            instances: _,
+            ..
         } = interface;
         let prefix = prefix.to_owned();
 
