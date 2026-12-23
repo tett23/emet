@@ -570,6 +570,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
 内部表現では、`Program` 構築時と `thaw_frozen_val` 時に公開 AST を共有不変 IR（`EvalExprRef`、`EvalExpr`、`EvalPattern`、事前グループ化 `EvalWhereTemplate`、および末尾再開分類済み `EvalHandlerOp`）へ変換して継続フレームをスライス添字カーソル化し、空束縛時の親環境再利用、`Rc<str>` キーの上限 `8` 変数 `SmallScope`（`9` 変数以上は `BTreeMap` へフォールバック）、`Program::cached_top_env`、ならびに `is_local` 静的スコープ判定で複製と割り当てを省く。
 - **局所の定義の優先とガードの外れ**：一つのモジュールのトップレベルで定義した関数と値は、同じモジュールの中の無修飾の参照で、Prelude と `import` で入る同じ名前より優先する（[ADR 0136](adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md)）。
   mCore への変換も、入口のモジュール、入口でないモジュール、および到達する関数を集めるときに変換する標準ライブラリのモジュールの全てで、この規則に従う。修飾した参照（`List.foldr`、`Foldable.foldr` など）の解決は、この規則の影響を受けない。
+  引数、パターン、ラムダ式、ハンドラの節、`where` で束縛した名前は、その範囲の中で、同じ名前のトップレベルの関数と値、標準ライブラリの名前、クラスのメソッドより優先する。`where` の定義からは、囲む関数の引数が見えないので、同じ名前はトップレベルの定義を指す。
   ガードが全て外れた等式は次の等式を、ガードが全て外れた `case` の枝は次の枝を試し、最後の等式か枝なら照合の失敗になる。`otherwise` のガードは外れない。
   リストに対する `Foldable` のメソッドは、mCore への変換で `List` の定義を呼ぶ。`foldr` は `List.foldr` を、`foldl'` は `List.foldl'` を、`foldMap` は `List.foldMap` を呼び、モノイドもリストのときの `foldMap` は `List.concatMap` を呼ぶ。
   ネイティブと wasm のビルドは、コード生成が実装しない組み込みを、入口から届く参照の位置で拒む（「標準ライブラリと独立ランタイム基盤」の「経路ごとに使えない関数」）。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
