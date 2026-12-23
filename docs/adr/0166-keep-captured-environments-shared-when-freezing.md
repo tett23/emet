@@ -1,6 +1,6 @@
 # ADR 0166: 試験の値をスレッドへ渡すとき、関数が捕まえた環境を共有したまま写す
 
-Status: accepted-pending {"depends":["docs/adr/0165-share-fields-of-evaluator-values.md"]}
+Status: accepted {"depends":["docs/adr/0165-share-fields-of-evaluator-values.md"]}
 
 ## 文脈
 
