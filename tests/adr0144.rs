@@ -1,16 +1,25 @@
 //! Emet ADR 0144: `Int` and `Nat` are exact integers, and the arithmetic of a fixed-width
 //! integer stops when the result leaves the range of its type.
 
+#[cfg(feature = "haskell-import")]
+mod haskell_project;
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use emet::check::check_module;
-use emet::compiler::{BuildConfig, compile_and_run_compiled};
+use emet::compiler::{BuildConfig, TargetTriple, compile_and_run_compiled, run_build_cli};
 use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
+use emet::embed::{
+    EmbedCompileOptions, EmbedEmitKind, EmbedEngine, HostDispatchMode, HostEffectOpSpec,
+    HostEffectSpec, HostModuleSpec, LoadedProgram, MeteringMode, ResourceLimits, TrapMode,
+};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
@@ -106,9 +115,13 @@ fn tree(src: &str) -> Outcome {
 
 /// The mSSA VM.
 fn vm(src: &str) -> Outcome {
+    vm_call(src, "main", vec![])
+}
+
+fn vm_call(src: &str, function: &str, args: Vec<Value>) -> Outcome {
     let config = EvalConfig::default();
     let build = BuildConfig::default();
-    match compile_and_run_compiled(FILE, src, "main", vec![], &config, &build) {
+    match compile_and_run_compiled(FILE, src, function, args, &config, &build) {
         Ok(run) => Outcome::Value(show(&run.value)),
         Err(bag) => Outcome::Stops(error_codes(&bag).join(" ")),
     }
@@ -126,22 +139,28 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-/// Builds `src` in `dir` for `target`. The codes of the errors when the build fails.
+/// Builds `src` in `dir` for `target`, as `emet build` does. The codes of the errors when the
+/// build fails. It runs in this process, because each new process takes seconds to check the
+/// standard library.
 fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, String> {
     let input = dir.join("main.emet");
     std::fs::write(&input, src).expect("write source");
     let artifact = dir.join("main.out");
-    let output = Command::new(env!("CARGO_BIN_EXE_emet"))
-        .arg("build")
-        .arg(&input)
-        .args(["--emit", emit, "--target", target, "-o"])
-        .arg(&artifact)
-        .output()
-        .expect("run emet build");
-    if output.status.success() {
+    let path = |path: &Path| path.to_str().expect("a UTF-8 path").to_owned();
+    let args = [
+        path(&input),
+        "--emit".to_owned(),
+        emit.to_owned(),
+        "--target".to_owned(),
+        target.to_owned(),
+        "-o".to_owned(),
+        path(&artifact),
+    ];
+    let mut stderr = Vec::new();
+    if run_build_cli(&args, &mut Vec::new(), &mut stderr) == 0 {
         return Ok(artifact);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&stderr);
     let codes: Vec<&str> = stderr
         .split("error[")
         .skip(1)
@@ -154,9 +173,33 @@ fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, Str
     })
 }
 
-/// What an executable does. The runtime errors have the codes of the evaluator.
-fn run(mut command: Command) -> Outcome {
-    let output = command.output().expect("run the program");
+/// Runs `command`. On Linux a program that this process has just written is busy while a child
+/// that another test forked still has the file open.
+fn output(command: &mut Command) -> Output {
+    for _ in 0..500 {
+        match command.output() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            output => return output.expect("run the program"),
+        }
+    }
+    panic!("the program stays busy: {command:?}");
+}
+
+/// The runtime error `code` of a compiled program, as the code of the evaluator.
+fn runtime_error(code: &str) -> Outcome {
+    stops(match code {
+        "6" => "E04104",
+        "10" => "E04103",
+        "12" => "E04109",
+        other => return Outcome::Stops(format!("runtime error {other}")),
+    })
+}
+
+/// What an executable does.
+fn run(command: &mut Command) -> Outcome {
+    let output = output(command);
     let stdout = String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .to_owned();
@@ -169,41 +212,34 @@ fn run(mut command: Command) -> Outcome {
         .nth(1)
         .and_then(|rest| rest.split(':').next());
     match (error, output.status.code()) {
-        (Some(error), Some(70)) if stdout.is_empty() => stops(match error {
-            "6" => "E04104",
-            "10" => "E04103",
-            "12" => "E04109",
-            other => return Outcome::Stops(format!("runtime error {other}")),
-        }),
+        (Some(error), Some(70)) if stdout.is_empty() => runtime_error(error),
         (_, code) => Outcome::Stops(format!("exit {code:?}, stdout {stdout:?}, stderr {stderr}")),
     }
 }
 
+/// Calls `action` with a new directory, and removes the directory.
+fn in_directory<T>(action: impl FnOnce(&Path) -> T) -> T {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("emet_adr0144_{}_{next}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create a directory");
+    let result = action(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// The native program, or the wasm program. `None` when the host has no native target.
 fn compiled(src: &str, is_wasm: bool) -> Option<Outcome> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let wasmtime = if is_wasm { Some(wasmtime()) } else { None };
     let (emit, target) = if is_wasm {
         ("wasm", "wasm32-wasip1")
     } else {
         ("exe", host_target()?)
     };
-    let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("emet_adr0144_{}_{next}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create a directory");
-    let outcome = match build(&dir, src, emit, target) {
-        Ok(artifact) => run(match wasmtime {
-            Some(wasmtime) => {
-                let mut command = Command::new(wasmtime);
-                command.arg("run").arg(artifact);
-                command
-            }
-            None => Command::new(artifact),
-        }),
+    Some(in_directory(|dir| match build(dir, src, emit, target) {
+        Ok(artifact) if is_wasm => run(Command::new(wasmtime()).arg("run").arg(artifact)),
+        Ok(artifact) => run(&mut Command::new(artifact)),
         Err(codes) => Outcome::Stops(codes),
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    Some(outcome)
+    }))
 }
 
 /// The functions that only the evaluator calculates.
@@ -1152,4 +1188,823 @@ fn adr0144_a2_generated_expressions_agree() {
             assert_eq!(actual, value(&expected), "wasm: {is_wasm}\n{src}");
         }
     }
+}
+
+#[test]
+fn adr0144_i3_counts_and_indices_saturate() {
+    // 2 ** 100, and a number whose low 64 bits are 1.
+    let big = "\
+big :: Int
+big = 1267650600228229401496703205376
+
+near :: Int
+near = 18446744073709551617
+
+xs :: List Int
+xs = [1, 2]
+
+bytes :: ByteString
+bytes = ByteString.pack [7, 8, 9]
+
+byte :: Maybe Nat -> Int
+byte (Just n) = n
+byte Nothing = 0 - 1
+
+code :: Maybe Char -> Int
+code (Just c) = Char.ord c
+code Nothing = 0 - 1
+";
+    let decls = format!("import std::ByteString\nimport std::Char\nimport std::Text\n\n{big}");
+    let row = |expr: &'static str, expected: Outcome| (decls.as_str(), "Int", expr, expected);
+    assert_rows(&[
+        row("List.length (List.take big xs)", value("2")),
+        row("List.length (List.take near xs)", value("2")),
+        row("List.length (List.take (0 - near) xs)", value("0")),
+        row("List.length (List.drop big xs)", value("0")),
+        row("List.length (List.drop (0 - big) xs)", value("2")),
+        row("ByteString.length (ByteString.take near bytes)", value("3")),
+        row("ByteString.length (ByteString.drop near bytes)", value("0")),
+        row("byte (ByteString.index bytes 1)", value("8")),
+        row("byte (ByteString.index bytes 3)", value("-1")),
+        row("byte (ByteString.index bytes big)", value("-1")),
+        row("byte (ByteString.index bytes near)", value("-1")),
+        row("byte (ByteString.index bytes (0 - big))", value("-1")),
+        row("code (Char.chr 97)", value("97")),
+        row("code (Char.chr big)", value("-1")),
+        row("code (Char.chr (near + 96))", value("-1")),
+        row("code (Char.chr (0 - near))", value("-1")),
+    ]);
+    // The evaluator has no own code for a width that is too large.
+    let width = "Text.length (Text.justifyLeft big 'x' (Text.pack \"ab\"))";
+    let src = program(&decls, "Int", width);
+    for actual in [tree(&src), vm(&src)] {
+        assert_eq!(actual, stops("E02101"));
+    }
+    for is_wasm in [false, true] {
+        if let Some(actual) = compiled(&src, is_wasm) {
+            assert_eq!(actual, stops("runtime error 11"), "wasm: {is_wasm}");
+        }
+    }
+    // Lists that would have too many elements.
+    for expr in [
+        "List.length (List.replicate big 1)",
+        "List.length (List.replicate near 1)",
+    ] {
+        assert_eq!(
+            tree(&program(&decls, "Int", expr)),
+            stops("E04104"),
+            "{expr}"
+        );
+    }
+    let min = "0 - 9223372036854775808";
+    for (expr, expected) in [
+        ("List.length (List.take near (List.replicate 3 1))", "3"),
+        ("String.length (String.take near \"abc\")", "3"),
+        ("String.length (String.drop near \"abc\")", "0"),
+        (&format!("String.length (String.drop ({min}) \"abc\")"), "3"),
+    ] {
+        let decls = format!("import std::String\n{decls}");
+        assert_eq!(
+            tree(&program(&decls, "Int", expr)),
+            value(expected),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn adr0144_i7_small_programs_are_unchanged() {
+    let inc = function("Int -> Int", "n = n + 1");
+    let go = "go :: Int -> Int -> Int\ngo n acc = n == 0 ? acc : go (n - 1) (acc + n)\n";
+    let same = "same :: a -> a -> Bool\nsame x y = x == y\n";
+    let fib = "fib :: Int -> Int\nfib 0 = 0\nfib 1 = 1\nfib n = fib (n - 1) + fib (n - 2)\n";
+    let folded = "\
+step :: Int -> Int -> Int
+step x acc = x * 2 - acc
+
+f :: List Int -> Int
+f xs = List.foldr step 0 xs
+";
+    let list = "sum :: List Int -> Int\nsum [] = 0\nsum (x : xs) = x + sum xs\n";
+    let data = "\
+data Shape = Rect Int Int | Square Int
+
+area :: Shape -> Int
+area (Rect w h) = w * h
+area (Square n) = n * n
+";
+    let closure = "add :: Int -> Int -> Int\nadd k = \\x -> x + k\n";
+    assert_rows(&[
+        (
+            &inc,
+            "Int",
+            "f 4611686018427387903",
+            value("4611686018427387904"),
+        ),
+        (&inc, "Int", "f (-1)", value("0")),
+        (go, "Int", "go 10 0", value("55")),
+        (same, "Bool", "same 3 3", value("True")),
+        (same, "Bool", "same 'a' 'b'", value("False")),
+        (fib, "Int", "fib 15", value("610")),
+        (folded, "Int", "f [5, 7, 9]", value("14")),
+        (list, "Int", "sum [1, 2, 3, 4]", value("10")),
+        (
+            data,
+            "Int",
+            "area (Rect 6 7) - area (Square 3)",
+            value("33"),
+        ),
+        (closure, "Int", "add 40 2", value("42")),
+        ("", "Int", "List.length [1, 2, 3]", value("3")),
+        ("", "Int", "quot (-17) 5 * 10 + rem (-17) 5", value("-32")),
+    ]);
+}
+
+#[cfg(feature = "haskell-import")]
+mod haskell {
+    use super::haskell_project::{Project, assert_runs};
+    use std::process::Output;
+    use std::time::Duration;
+
+    const HS: &str = "\
+module M (minInt, maxInt, inc, konst, single, total, fnv) where
+
+import Data.Bits (xor)
+import qualified Data.Map as Map
+import Data.Word (Word64)
+
+minInt :: Int
+minInt = minBound
+
+maxInt :: Int
+maxInt = maxBound
+
+inc :: Int -> Int
+inc n = n + 1
+
+konst :: Int -> Int -> Int
+konst a _ = a
+
+single :: Int -> Int -> Map.Map Int Int
+single k v = Map.singleton k v
+
+total :: Map.Map Int Int -> Int
+total m = sum (Map.elems m)
+
+fnv :: Int -> Int
+fnv n = fromIntegral (step (fromIntegral offset) (fromIntegral n))
+
+-- The bits of 14695981039346656037, which does not fit in an `Int`.
+offset :: Int
+offset = -3750763034362895579
+
+step :: Word64 -> Word64 -> Word64
+step h b = xor h b * 1099511628211
+";
+
+    /// A program that uses the functions of `M`.
+    fn program(ty: &str, expr: &str) -> String {
+        format!(
+            "import std::Haskell\nimport std::Int\nimport h::{{minInt, maxInt, inc, konst, single, total, fnv}}\n
+incs :: Int -> Int\nincs n = Haskell.toInt (inc (Haskell.fromInt n))\n
+text :: Int -> String\ntext n = show n\n
+pub main :: {ty}\nmain = {expr}\n"
+        )
+    }
+
+    /// Prints the integers `exprs`, and compares them with `expected`.
+    fn assert_ints(label: &str, rows: &[(&str, &str)]) {
+        let exprs: Vec<_> = rows.iter().map(|(e, _)| format!("text ({e})")).collect();
+        let expected: Vec<_> = rows.iter().map(|(_, expected)| *expected).collect();
+        assert_runs(
+            label,
+            &[("M.hs", HS)],
+            &program("String", &exprs.join(" ++ \" \" ++ ")),
+            &expected.join(" "),
+        );
+    }
+
+    #[test]
+    fn adr0144_i4_haskell_int_results_are_exact() {
+        // The package has no number in its Emet code.
+        let main = "import std::Haskell\nimport h::{maxInt}\n\npub main :: Int\nmain = Haskell.toInt maxInt\n";
+        assert_runs("main", &[("M.hs", HS)], main, "9223372036854775807");
+        assert_ints(
+            "results",
+            &[
+                ("Haskell.toInt minInt", "-9223372036854775808"),
+                ("Haskell.toInt maxInt", "9223372036854775807"),
+                ("Haskell.toInt maxInt + 1", "9223372036854775808"),
+                ("incs 9223372036854775807", "-9223372036854775808"),
+                ("incs (-9223372036854775808)", "-9223372036854775807"),
+                ("incs 4611686018427387903", "4611686018427387904"),
+                ("incs (-4611686018427387906)", "-4611686018427387905"),
+            ],
+        );
+    }
+
+    #[test]
+    fn adr0144_i5_out_of_range_values_do_not_reach_haskell() {
+        assert_ints(
+            "an argument that Haskell does not use",
+            &[(
+                "Haskell.toInt (konst (Haskell.fromInt 7) (Haskell.fromInt (2 ** 100)))",
+                "7",
+            )],
+        );
+        for n in [
+            "9223372036854775808",
+            "(-9223372036854775809)",
+            "18446744073709551616",
+            "18446744073709551617",
+        ] {
+            let project = Project::new(&[("M.hs", HS)], &program("Int", &format!("incs {n}")));
+            for (target, output) in project.run_within(Duration::from_secs(120)) {
+                let Output {
+                    status,
+                    stdout,
+                    stderr,
+                } = output.expect("the program ends");
+                let stderr = String::from_utf8_lossy(&stderr);
+                assert_eq!(status.code(), Some(70), "{n} ({target}): {stderr}");
+                assert!(stdout.is_empty(), "{n} ({target}): {stdout:?}");
+                assert!(
+                    stderr.contains("mimoid: runtime error 11:"),
+                    "{n} ({target}): {stderr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adr0144_i6_integers_inside_haskell_data_keep_their_value() {
+        let single = |n: &str| {
+            format!("Haskell.toInt (total (single (Haskell.fromInt 1) (Haskell.fromInt ({n}))))")
+        };
+        let [max, min] = ["9223372036854775807", "-9223372036854775808"];
+        assert_ints(
+            "a map",
+            &[
+                (&single(max), max),
+                (&single(min), min),
+                (&single("3"), "3"),
+            ],
+        );
+    }
+
+    #[test]
+    fn adr0144_i14_haskell_arithmetic_is_unchanged() {
+        assert_ints(
+            "arithmetic",
+            &[
+                (
+                    "Int.fromInt64 (Int.toInt64 (incs 9223372036854775807))",
+                    "-9223372036854775808",
+                ),
+                // The FNV-1a hash of the byte `a`, 12638187200555641996, as an `Int`.
+                (
+                    "Haskell.toInt (fnv (Haskell.fromInt 97))",
+                    "-5808556873153909620",
+                ),
+            ],
+        );
+    }
+}
+
+/// A native library made from `src`, whose host effect `Echo` is in the program.
+fn library(src: &str, target: TargetTriple) -> Vec<u8> {
+    embed(
+        src,
+        EmbedCompileOptions {
+            target,
+            emit: EmbedEmitKind::StaticLib,
+            limits: ResourceLimits {
+                metering: MeteringMode::Aggregated,
+                default_step_limit: 1_000_000,
+                default_depth_limit: 1_000,
+                heap_limit_bytes: None,
+                trap_mode: TrapMode::StructuredError,
+            },
+            host_dispatch: HostDispatchMode::DirectExtern,
+            ..EmbedCompileOptions::default()
+        },
+    )
+}
+
+/// The artifact of a project whose main module is `src`.
+fn embed(src: &str, options: EmbedCompileOptions) -> Vec<u8> {
+    embed_engine()
+        .compile_memory_project(&project(src), &options)
+        .unwrap_or_else(|bag| panic!("{}\n{src}", render(&bag, src)))
+        .artifact
+}
+
+/// The files of a project whose main module is `src`.
+fn project(src: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "emet.toml".to_owned(),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n".to_owned(),
+        ),
+        ("src/main.emet".to_owned(), src.to_owned()),
+    ])
+}
+
+/// The engine with the host effect `Echo`, which returns its argument.
+fn embed_engine() -> EmbedEngine {
+    let echo = HostModuleSpec {
+        module_name: "Echo".to_owned(),
+        opaque_types: Vec::new(),
+        functions: Vec::new(),
+        effects: vec![HostEffectSpec {
+            name: "Echo".to_owned(),
+            ops: ["int", "nat"]
+                .into_iter()
+                .zip(["Int", "Nat"])
+                .map(|(op, ty)| HostEffectOpSpec {
+                    op: op.to_owned(),
+                    args: vec![ty.to_owned()],
+                    ret: ty.to_owned(),
+                })
+                .collect(),
+        }],
+    };
+    EmbedEngine::new().with_host_module(echo)
+}
+
+/// Links `library` with the C program `main`, and returns what it writes.
+#[cfg(all(unix, not(target_env = "musl")))]
+fn run_library(library: &[u8], main: &str) -> String {
+    in_directory(|dir| {
+        let [archive, source, program] = ["lib.a", "main.c", "main"].map(|name| dir.join(name));
+        std::fs::write(&archive, library).expect("write the library");
+        std::fs::write(&source, main).expect("write the C program");
+        let status = Command::new("cc")
+            .args([&source, &archive])
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .expect("run cc");
+        assert!(status.success(), "cc fails");
+        let output = output(&mut Command::new(program));
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    })
+}
+
+/// Integers that do not fit in 64 bits, and the smallest and the largest that do.
+const OUTSIDE: [&str; 4] = [
+    "9223372036854775808",
+    "0 - 9223372036854775809",
+    "18446744073709551616",
+    "18446744073709551617",
+];
+const ENDS: [&str; 2] = ["-9223372036854775808", "9223372036854775807"];
+
+#[cfg(all(unix, not(target_env = "musl")))]
+#[test]
+fn adr0144_i5_out_of_range_values_do_not_reach_native_host() {
+    let Some(target) = host_target().and_then(|target| TargetTriple::parse(target).ok()) else {
+        return;
+    };
+    let mut src = "import Echo\n\n".to_owned();
+    let mut calls = String::new();
+    let mut externs = String::new();
+    for (i, n) in OUTSIDE.iter().chain(&ENDS).enumerate() {
+        src.push_str(&format!(
+            "pub int{i} :: Unit -> <Echo> Int\nint{i} () = perform Echo.int ({n})\n\n"
+        ));
+        externs.push_str(&format!("extern int64_t int{i}(int64_t);\n"));
+        calls.push_str(&format!("  show(int{i});\n"));
+    }
+    let main = format!(
+        r#"#include <stdint.h>
+#include <stdio.h>
+{externs}extern void __mimoid_set_limits(int64_t, int64_t, int64_t);
+extern int64_t __mimoid_last_error(void);
+static int calls;
+int64_t __mimoid_host_int(int64_t n) {{ calls++; return n; }}
+int64_t __mimoid_host_nat(int64_t n) {{ calls++; return n; }}
+static void show(int64_t (*f)(int64_t)) {{
+  __mimoid_set_limits(1000000, 1000, 0);
+  calls = 0;
+  int64_t n = f(0);
+  long long error = __mimoid_last_error();
+  if (error) printf("error %lld, %d calls\n", error, calls);
+  else printf("%lld, %d calls\n", (long long)n, calls);
+}}
+int main(void) {{
+{calls}  return 0;
+}}
+"#
+    );
+    let out = run_library(&library(&src, target), &main);
+    let expected: Vec<String> = OUTSIDE
+        .iter()
+        .map(|_| "error 11, 0 calls".to_owned())
+        .chain(ENDS.iter().map(|n| format!("{n}, 1 calls")))
+        .collect();
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn adr0144_i5_out_of_range_values_do_not_reach_wasm_host() {
+    let mut src = "import Echo\n\n".to_owned();
+    for (i, n) in OUTSIDE.iter().chain(&ENDS).enumerate() {
+        src.push_str(&format!(
+            "pub int{i} :: Unit -> <Echo> Int\nint{i} () = perform Echo.int ({n})\n\n"
+        ));
+    }
+    let wasm = embed(
+        &src,
+        EmbedCompileOptions {
+            target: TargetTriple::Wasm32WasiP1,
+            ..EmbedCompileOptions::default()
+        },
+    );
+    in_directory(|dir| {
+        let [module, quiet, echo] = ["main.wasm", "quiet.wat", "echo.wat"].map(|n| dir.join(n));
+        std::fs::write(&module, &wasm).expect("write wasm");
+        // The first host stops with a trap when the program calls it.
+        for (path, body) in [(&quiet, "unreachable"), (&echo, "local.get 0")] {
+            let host = ["int", "nat"].map(|op| {
+                format!("(func (export \"Echo_Echo_{op}\") (param i64) (result i64) {body})")
+            });
+            std::fs::write(path, format!("(module {})", host.join(" "))).expect("write host");
+        }
+        for (i, n) in OUTSIDE.iter().chain(&ENDS).enumerate() {
+            let is_end = i >= OUTSIDE.len();
+            let host = if is_end { &echo } else { &quiet };
+            let output = output(
+                Command::new(wasmtime())
+                    .arg("run")
+                    .arg(format!("--preload=golem_host={}", host.display()))
+                    .args(["--invoke", &format!("int{i}")])
+                    .arg(&module)
+                    .arg("0"),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_end {
+                assert_eq!(stdout.trim(), *n, "{stderr}");
+            } else {
+                assert_eq!(output.status.code(), Some(70), "{n}: {stdout} {stderr}");
+                assert!(stderr.contains("runtime error 11:"), "{n}: {stderr}");
+            }
+        }
+    });
+}
+
+/// A fixed-width type, with its smallest and its largest value.
+#[derive(Clone, Copy)]
+struct Fixed {
+    name: &'static str,
+    min: i128,
+    max: i128,
+}
+
+const fn fixed(name: &'static str, min: i128, max: i128) -> Fixed {
+    Fixed { name, min, max }
+}
+
+const FIXED: [Fixed; 9] = [
+    fixed("Int8", i8::MIN as i128, i8::MAX as i128),
+    fixed("Int16", i16::MIN as i128, i16::MAX as i128),
+    fixed("Int32", i32::MIN as i128, i32::MAX as i128),
+    fixed("Int64", i64::MIN as i128, i64::MAX as i128),
+    fixed("Word", 0, u64::MAX as i128),
+    fixed("Word8", 0, u8::MAX as i128),
+    fixed("Word16", 0, u16::MAX as i128),
+    fixed("Word32", 0, u32::MAX as i128),
+    fixed("Word64", 0, u64::MAX as i128),
+];
+
+const OPERATORS: [&str; 6] = ["+", "-", "*", "%", "div", "quot"];
+
+impl Fixed {
+    /// The mathematical result of `x op y`, when it is a value of the type.
+    fn result(self, op: &str, x: i128, y: i128) -> Outcome {
+        if y == 0 && matches!(op, "%" | "div" | "quot") {
+            return stops("E04103");
+        }
+        self.outcome(match op {
+            "+" => x + y,
+            "-" => x - y,
+            "*" => match x.checked_mul(y) {
+                Some(n) => n,
+                None => return overflow(),
+            },
+            "%" => x % y,
+            "div" => x.div_euclid(y),
+            "quot" => x / y,
+            _ => unreachable!("{op}"),
+        })
+    }
+
+    fn outcome(self, n: i128) -> Outcome {
+        if (self.min..=self.max).contains(&n) {
+            value(&n.to_string())
+        } else {
+            overflow()
+        }
+    }
+
+    /// The functions that the cases call. `convert` takes any integer.
+    fn declarations(self) -> String {
+        let ty = self.name;
+        let mut decls = String::new();
+        for (i, op) in OPERATORS.iter().enumerate() {
+            let expr = if op.len() == 1 {
+                format!("x {op} y")
+            } else {
+                format!("{op} x y")
+            };
+            decls.push_str(&format!(
+                "pub op{i} :: {ty} -> {ty} -> {ty}\nop{i} x y = {expr}\n\n"
+            ));
+        }
+        // `Word.toWord8` has the type `Int -> Nat`, and `Word` has no such function.
+        // A type without a sign has no unary `-`.
+        let neg = if self.min == 0 { "0 - x" } else { "-x" };
+        let convert = match ty {
+            "Word" => "Word.toWord64 n".to_owned(),
+            _ if self.min == 0 => format!("Word.to{ty} n"),
+            _ => format!("Int.to{ty} n"),
+        };
+        decls
+            + &format!(
+                "pub neg :: {ty} -> {ty}\nneg x = {neg}\n\npub convert :: Int -> {ty}\nconvert n = {convert}\n\n"
+            )
+    }
+
+    /// The calls with the ends of the range, the numbers next to them, and -1 to 1.
+    fn cases(self) -> Vec<Case> {
+        let Self { min, max, .. } = self;
+        let numbers = BTreeSet::from([min - 1, min, min + 1, -1, 0, 1, max - 1, max, max + 1]);
+        let case = |function: &str, args: &[i128], expected| Case {
+            function: function.to_owned(),
+            args: args.to_vec(),
+            expected,
+        };
+        let mut cases: Vec<_> = numbers
+            .iter()
+            .map(|n| case("convert", &[*n], self.outcome(*n)))
+            .collect();
+        let inside = || numbers.iter().filter(|n| (min..=max).contains(n));
+        for x in inside() {
+            cases.push(case("neg", &[*x], self.outcome(-x)));
+            for y in inside() {
+                for (i, op) in OPERATORS.iter().enumerate() {
+                    cases.push(case(&format!("op{i}"), &[*x, *y], self.result(op, *x, *y)));
+                }
+            }
+        }
+        cases
+    }
+}
+
+/// A call of a function of `Fixed::declarations`.
+struct Case {
+    function: String,
+    args: Vec<i128>,
+    expected: Outcome,
+}
+
+impl std::fmt::Display for Case {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.function)?;
+        self.args.iter().try_for_each(|n| write!(f, " ({n})"))
+    }
+}
+
+/// `n` as a value that the host passes.
+fn host_integer(n: i128) -> Value {
+    Value::Int(BigInt::from_decimal(&n.to_string()).expect("an integer"))
+}
+
+/// `actual` for each case that differs from what is expected.
+fn assert_cases(label: &str, cases: &[Case], mut run: impl FnMut(usize, &Case) -> Outcome) {
+    let wrong: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, case)| (case, run(i, case)))
+        .filter(|(case, actual)| case.expected != *actual)
+        .map(|(case, actual)| format!("{case}: expected {:?}, got {actual:?}", case.expected))
+        .collect();
+    assert!(wrong.is_empty(), "{label}:\n{}", wrong.join("\n"));
+}
+
+/// A module that the evaluator runs again and again.
+fn load(src: &str) -> LoadedProgram {
+    embed_engine()
+        .load_memory_project(&project(src))
+        .unwrap_or_else(|bag| panic!("{}\n{src}", render(&bag, src)))
+}
+
+fn call(program: &LoadedProgram, function: &str, args: Vec<Value>) -> Outcome {
+    match program.call_function(function, args) {
+        Ok(outcome) => Outcome::Value(show(&outcome.result.value)),
+        Err(bag) => Outcome::Stops(error_codes(&bag).join(" ")),
+    }
+}
+
+#[test]
+fn adr0144_a6_fixed_width_boundaries_agree_in_evaluator_and_vm() {
+    for ty in FIXED {
+        let src = format!("{IMPORTS}{}", ty.declarations());
+        let mut cases = ty.cases();
+        let args = |case: &Case| {
+            case.args
+                .iter()
+                .map(|n| host_integer(*n))
+                .collect::<Vec<_>>()
+        };
+        let program = load(&src);
+        assert_cases(&format!("evaluator, {}", ty.name), &cases, |_, case| {
+            call(&program, &case.function, args(case))
+        });
+        // The mSSA VM does not calculate `div` and `quot`.
+        cases.retain(|case| !matches!(case.function.as_str(), "op4" | "op5"));
+        assert_cases(&format!("mSSA VM, {}", ty.name), &cases, |_, case| {
+            vm_call(&src, &case.function, args(case))
+        });
+    }
+}
+
+/// A library with the function `row<i>` for each case.
+fn case_functions(ty: Fixed, cases: &[Case]) -> String {
+    let mut src = format!("{IMPORTS}{}", ty.declarations());
+    for (i, call) in cases.iter().enumerate() {
+        src.push_str(&format!(
+            "pub row{i} :: Unit -> {}\nrow{i} () = {call}\n\n",
+            ty.name
+        ));
+    }
+    src
+}
+
+#[cfg(all(unix, not(target_env = "musl")))]
+#[test]
+fn adr0144_a6_fixed_width_boundaries_agree_in_native_code() {
+    let Some(target) = host_target().and_then(|target| TargetTriple::parse(target).ok()) else {
+        return;
+    };
+    for ty in FIXED {
+        let cases = ty.cases();
+        let rows = |row: fn(usize) -> String| (0..cases.len()).map(row).collect::<String>();
+        let main = format!(
+            r#"#include <stdint.h>
+#include <stdio.h>
+{}extern void __mimoid_set_limits(int64_t, int64_t, int64_t);
+extern int64_t __mimoid_last_error(void);
+static int64_t (*rows[])(int64_t) = {{ {} }};
+int main(void) {{
+  for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {{
+    __mimoid_set_limits(1000000, 1000, 0);
+    int64_t n = rows[i](0);
+    long long error = __mimoid_last_error();
+    if (error) printf("error %lld\n", error);
+    else printf("{}\n", ({})n);
+  }}
+  return 0;
+}}
+"#,
+            rows(|i| format!("extern int64_t row{i}(int64_t);\n")),
+            rows(|i| format!("row{i}, ")),
+            if ty.min == 0 { "%llu" } else { "%lld" },
+            if ty.min == 0 {
+                "unsigned long long"
+            } else {
+                "long long"
+            },
+        );
+        let out = run_library(&library(&case_functions(ty, &cases), target), &main);
+        let actual: Vec<_> = out
+            .lines()
+            .map(|line| match line.strip_prefix("error ") {
+                Some(error) => runtime_error(error),
+                None => value(line),
+            })
+            .collect();
+        assert_eq!(actual.len(), cases.len(), "{}", ty.name);
+        assert_cases(&format!("native code, {}", ty.name), &cases, |i, _| {
+            actual[i].clone()
+        });
+    }
+}
+
+#[test]
+fn adr0144_a6_fixed_width_boundaries_agree_in_wasm() {
+    for ty in FIXED {
+        // No function makes a `Nat` from a `Word`, so `wasmtime` shows its values.
+        let is_word = ty.name == "Word";
+        let (values, stopped): (Vec<_>, Vec<_>) = ty
+            .cases()
+            .into_iter()
+            .partition(|case| !is_word && matches!(case.expected, Outcome::Value(_)));
+        let from = match ty.name {
+            "Word" => "0",
+            _ if ty.min == 0 => &format!("Word.from{} x", ty.name),
+            _ => &format!("Int.from{} x", ty.name),
+        };
+        let number = if ty.min == 0 { "Nat" } else { "Int" };
+        // The parser limits the depth of an expression.
+        let mut texts = String::new();
+        let parts: Vec<_> = values
+            .chunks(20)
+            .enumerate()
+            .map(|(i, part)| {
+                let calls: Vec<_> = part.iter().map(|call| format!("text ({call})")).collect();
+                texts.push_str(&format!(
+                    "part{i} :: String\npart{i} = {}\n\n",
+                    calls.join(" ++ \" \" ++ ")
+                ));
+                format!("part{i}")
+            })
+            .collect();
+        let src = format!(
+            "{}text :: {} -> String\ntext x = shown ({from})\n\nshown :: {number} -> String\nshown n = show n\n\n{texts}pub main :: String\nmain = {}\n",
+            case_functions(ty, &stopped),
+            ty.name,
+            if is_word {
+                "\"\"".to_owned()
+            } else {
+                parts.join(" ++ \" \" ++ ")
+            }
+        );
+        in_directory(|dir| {
+            let wasm = build(dir, &src, "wasm", "wasm32-wasip1")
+                .unwrap_or_else(|codes| panic!("{}: {codes}", ty.name));
+            let label = format!("wasm, {}", ty.name);
+            let Outcome::Value(text) = run(Command::new(wasmtime()).arg("run").arg(&wasm)) else {
+                panic!("{label}: the values stop");
+            };
+            let actual: Vec<_> = text.split_terminator(' ').map(value).collect();
+            assert_eq!(actual.len(), values.len(), "{label}");
+            assert_cases(&label, &values, |i, _| actual[i].clone());
+            assert_cases(&label, &stopped, |i, _| {
+                let row = format!("row{i}");
+                let mut command = Command::new(wasmtime());
+                command.args(["run", "--invoke", &row]).arg(&wasm).arg("0");
+                match run(&mut command) {
+                    Outcome::Value(bits) => {
+                        let bits: i64 = bits.parse().expect("64 bits");
+                        value(&bits.cast_unsigned().to_string())
+                    }
+                    stopped => stopped,
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn adr0144_a6_evaluator_checks_all_pairs_of_8_bits() {
+    // Without an import, a call needs little work before the evaluator starts.
+    fn check(ty: Fixed, op: &str) {
+        let expr = if op.len() == 1 {
+            format!("x {op} y")
+        } else {
+            format!("{op} x y")
+        };
+        let ty_name = ty.name;
+        let program = load(&format!(
+            "\
+pub one :: {ty_name} -> {ty_name} -> {ty_name}
+one x y = {expr}
+
+pub row :: {ty_name} -> List {ty_name} -> List {ty_name}
+row _ [] = []
+row x (y : ys) = one x y : row x ys
+"
+        ));
+        for x in ty.min..=ty.max {
+            let mut values = Vec::new();
+            let mut results = Vec::new();
+            for y in ty.min..=ty.max {
+                match ty.result(op, x, y) {
+                    Outcome::Value(n) => {
+                        values.push(host_integer(y));
+                        results.push(n);
+                    }
+                    expected => {
+                        let actual = call(&program, "one", vec![host_integer(x), host_integer(y)]);
+                        assert_eq!(actual, expected, "{ty_name}: {x} {op} {y}");
+                    }
+                }
+            }
+            let expected = value(&format!("[{}]", results.join(", ")));
+            let actual = call(&program, "row", vec![host_integer(x), Value::List(values)]);
+            assert_eq!(actual, expected, "{ty_name}: {x} {op}");
+        }
+    }
+    std::thread::scope(|scope| {
+        for ty in FIXED.into_iter().filter(|ty| ty.name.ends_with('8')) {
+            scope.spawn(move || {
+                for op in OPERATORS {
+                    check(ty, op);
+                }
+            });
+        }
+    });
 }
