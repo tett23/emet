@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -5,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
+use wasmtime::wasmtime;
 
 const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
@@ -69,14 +73,6 @@ fn find_peg_hs_bin() -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn wasmtime_bin() -> Option<PathBuf> {
-    let bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -162,7 +158,7 @@ fn compile_and_run_native(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<String> {
+fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> String {
     let cfg = BuildConfig {
         target: TargetTriple::Wasm32WasiP1,
         emit: EmitKind::Auto,
@@ -176,8 +172,7 @@ fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<Str
     let wasm_path = dir.join(wasm_name);
     fs::write(&wasm_path, &art.wasm).expect("write wasm");
 
-    let bin = wasmtime_bin()?;
-    let out = Command::new(&bin)
+    let out = Command::new(wasmtime())
         .arg("run")
         .arg(&wasm_path)
         .output()
@@ -189,7 +184,7 @@ fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<Str
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout),
     );
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn normalize_generated_hs(src: &str, source_name: &str) -> String {
@@ -313,18 +308,17 @@ report = T.intercalate "\n" [caseLine 0, caseLine 1, caseLine 20000]
     );
 
     let t_wasm = Instant::now();
-    if let Some(wasi_out) = compile_and_run_wasi_default_stack(&dir, "deep.wasm") {
-        let wasm_ms = t_wasm.elapsed().as_millis();
-        assert_eq!(
-            wasi_out.trim(),
-            native_out.trim(),
-            "native vs wasmtime (default stack) mismatch for deep list/text cases"
-        );
-        eprintln!(
-            "adr0128 deep list/text: native={nat_ms}ms wasm={wasm_ms}ms out={}",
-            native_out.trim().replace('\n', " | ")
-        );
-    }
+    let wasi_out = compile_and_run_wasi_default_stack(&dir, "deep.wasm");
+    let wasm_ms = t_wasm.elapsed().as_millis();
+    assert_eq!(
+        wasi_out.trim(),
+        native_out.trim(),
+        "native vs wasmtime (default stack) mismatch for deep list/text cases"
+    );
+    eprintln!(
+        "adr0128 deep list/text: native={nat_ms}ms wasm={wasm_ms}ms out={}",
+        native_out.trim().replace('\n', " | ")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -383,7 +377,7 @@ emitRust =
     Left ds -> T.pack ("RUST_ERROR:" ++ show (length ds))
 "#;
 
-    let run_case = |sub: &str, entry_fn: &str, wasm_name: &str| -> (String, Option<String>) {
+    let run_case = |sub: &str, entry_fn: &str, wasm_name: &str| -> (String, String) {
         let case_dir = dir.join(sub);
         copy_dir_recursive(&dir.join("peg-runtime"), &case_dir.join("peg-runtime"));
         copy_dir_recursive(&dir.join("peg-grammar"), &case_dir.join("peg-grammar"));
@@ -407,10 +401,9 @@ emitRust =
         let wasi = compile_and_run_wasi_default_stack(&case_dir, wasm_name);
         let wasm_ms = t_wasm.elapsed().as_millis();
         eprintln!(
-            "adr0128 {entry_fn}: native={}B ({nat_ms}ms) wasm={} ({wasm_ms}ms)",
+            "adr0128 {entry_fn}: native={}B ({nat_ms}ms) wasm={}B ({wasm_ms}ms)",
             nat.len(),
-            wasi.as_ref()
-                .map_or_else(|| "skipped".to_owned(), |s| format!("{}B", s.len()))
+            wasi.len()
         );
         (nat, wasi)
     };
@@ -422,13 +415,11 @@ emitRust =
         nat_hs.len(),
         &nat_hs[..nat_hs.len().min(200)]
     );
-    if let Some(w_hs) = wasi_hs {
-        assert_eq!(
-            w_hs.trim_end_matches('\n'),
-            nat_hs.trim_end_matches('\n'),
-            "generateFromSource native vs wasmtime (default stack) mismatch"
-        );
-    }
+    assert_eq!(
+        wasi_hs.trim_end_matches('\n'),
+        nat_hs.trim_end_matches('\n'),
+        "generateFromSource native vs wasmtime (default stack) mismatch"
+    );
     if let Some(peg_hs_bin) = find_peg_hs_bin() {
         let gen_out_path = dir.join("peg_hs_gen_CalcSample.hs");
         let status = Command::new(&peg_hs_bin)
@@ -456,13 +447,11 @@ emitRust =
         "expected generated Rust parser code, got len={}",
         nat_rust.len()
     );
-    if let Some(w_rust) = wasi_rust {
-        assert_eq!(
-            w_rust.trim_end_matches('\n'),
-            nat_rust.trim_end_matches('\n'),
-            "generateRustFromSource native vs wasmtime (default stack) mismatch"
-        );
-    }
+    assert_eq!(
+        wasi_rust.trim_end_matches('\n'),
+        nat_rust.trim_end_matches('\n'),
+        "generateRustFromSource native vs wasmtime (default stack) mismatch"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

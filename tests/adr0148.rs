@@ -2,6 +2,9 @@
 //! `Bool` value, so the tree evaluator, the built-in mSSA VM, the native
 //! backend, and wasm32-wasip1 select the same branch.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -14,6 +17,7 @@ use emet::compiler::mcore_ir::{
 use emet::compiler::{BuildConfig, compile_and_run_compiled};
 use emet::diagnostic::DiagnosticBag;
 use emet::eval::{EvalConfig, Value, compile_and_eval};
+use wasmtime::wasmtime;
 
 const FILE: &str = "adr0148.emet";
 
@@ -234,13 +238,6 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 fn interpreted(res: Result<Value, DiagnosticBag>) -> Result<String, String> {
     match res {
         Ok(Value::Int(n)) => Ok(n.to_string()),
@@ -277,8 +274,7 @@ fn stdout_of(out: Output) -> Result<String, String> {
     }
 }
 
-/// The output of `input` on native and wasm, each only where the host can run
-/// it.
+/// The output of `input` on native, where the host has a target, and on wasm.
 fn compiled(input: &Path, dir: &Path) -> Vec<(&'static str, Result<String, String>)> {
     let native = host_target().map(|target| {
         let exe = dir.join("main.bin");
@@ -286,20 +282,17 @@ fn compiled(input: &Path, dir: &Path) -> Vec<(&'static str, Result<String, Strin
             .and_then(|()| stdout_of(Command::new(&exe).output().expect("run executable")));
         ("native", run)
     });
-    let wasm = wasmtime().map(|bin| {
-        let file = dir.join("main.wasm");
-        let run = build(input, "wasm", "wasm32-wasip1", &file).and_then(|()| {
-            stdout_of(
-                Command::new(bin)
-                    .arg("run")
-                    .arg(&file)
-                    .output()
-                    .expect("run wasmtime"),
-            )
-        });
-        ("wasm", run)
+    let file = dir.join("main.wasm");
+    let wasm = build(input, "wasm", "wasm32-wasip1", &file).and_then(|()| {
+        stdout_of(
+            Command::new(wasmtime())
+                .arg("run")
+                .arg(&file)
+                .output()
+                .expect("run wasmtime"),
+        )
     });
-    native.into_iter().chain(wasm).collect()
+    native.into_iter().chain([("wasm", wasm)]).collect()
 }
 
 /// The backends whose result for `src` is not `expected`.

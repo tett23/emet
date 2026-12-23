@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use emet::ffi::{
 use emet::json::JsonValue;
 use emet::run_cli;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -78,14 +82,11 @@ fn wasm_memory_is_shared(wasm: &[u8]) -> Option<bool> {
     None
 }
 
-fn run_wasm_main(wasm: &[u8], shared: bool) -> Option<String> {
-    let wasmtime_bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
+fn run_wasm_main(wasm: &[u8], shared: bool) -> String {
     let dir = unique_temp_dir("wasm_run");
     let wasm_path = dir.join("prog.wasm");
     fs::write(&wasm_path, wasm).expect("write wasm");
-    let mut cmd = Command::new(&wasmtime_bin);
+    let mut cmd = Command::new(wasmtime());
     cmd.arg("run");
     if shared {
         cmd.arg("-W")
@@ -94,17 +95,14 @@ fn run_wasm_main(wasm: &[u8], shared: bool) -> Option<String> {
             .arg("shared-memory=y");
     }
     cmd.arg("--invoke").arg("main").arg(&wasm_path);
-    let out = cmd.output();
+    let output = cmd.output().expect("run wasmtime");
     let _ = fs::remove_dir_all(&dir);
-    let Ok(output) = out else {
-        return None;
-    };
     assert!(
         output.status.success(),
         "wasmtime failed (shared={shared}): {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 fn run_cli_captured(args: &[&str]) -> (i32, String, String) {
@@ -194,13 +192,8 @@ main = sumPair (Pair (fib 10) 7)
     .expect("MultiThread mSSA VM run");
     assert_eq!(vm_st.value, vm_mt.value);
 
-    if let (Some(out_st), Some(out_mt)) = (
-        run_wasm_main(&st_art.wasm, false),
-        run_wasm_main(&mt_art.wasm, true),
-    ) {
-        assert_eq!(out_st, "62");
-        assert_eq!(out_mt, out_st);
-    }
+    assert_eq!(run_wasm_main(&st_art.wasm, false), "62");
+    assert_eq!(run_wasm_main(&mt_art.wasm, true), "62");
 
     // CLI `--concurrency multi-thread` and `--concurrency single-thread`
     let dir = unique_temp_dir("cli_concurrency");

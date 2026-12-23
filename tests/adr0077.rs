@@ -4,6 +4,9 @@
 //! unification. A4 (the specification and the READMEs) is checked by hand, and A5 (the LSP
 //! budget) by `bin/budget-check`.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ use emet::explain::{DiagnosticRegistry, run_explain};
 use emet::numeric::BigInt;
 use emet::syntax::{Decl, TypeExpr, parse_module};
 use emet::typesys::{Kind, check_module_with_artifacts, format_scheme_for_hover};
+use wasmtime::wasmtime;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -361,12 +365,9 @@ main = handle (run mk) with {
 } + 2
 ";
 
-/// Runs `wasm` via `EMET_WASMTIME` or `wasmtime` on `PATH` when available, returning
-/// the stdout of `wasmtime run --invoke main`.
-fn run_wasm_main(wasm: &[u8]) -> Option<String> {
-    let bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
+/// The stdout of `wasmtime run --invoke main` on `wasm`.
+fn run_wasm_main(wasm: &[u8]) -> String {
+    let bin = wasmtime();
     let dir = std::env::temp_dir().join(format!("emet-adr0077-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("mkdir");
     let path = dir.join("a2.wasm");
@@ -374,13 +375,9 @@ fn run_wasm_main(wasm: &[u8]) -> Option<String> {
     let out = std::process::Command::new(&bin)
         .args(["run", "--invoke", "main"])
         .arg(&path)
-        .output();
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", bin.display()));
     let _ = fs::remove_dir_all(&dir);
-    let out = match out {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => panic!("run {}: {e}", bin.display()),
-    };
     assert!(
         out.status.success(),
         "{} failed ({:?}): {}",
@@ -388,7 +385,7 @@ fn run_wasm_main(wasm: &[u8]) -> Option<String> {
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 #[test]
@@ -427,9 +424,7 @@ fn adr0077_a2_row_parameterized_values_agree_across_backends() {
             compile_module_to_artifacts("adr0077.emet", src, &module, &BuildConfig::default())
                 .unwrap_or_else(|bag| panic!("{:?}", codes(&bag)));
         assert!(!artifacts.wasm.is_empty(), "a Wasm module");
-        if let Some(stdout) = run_wasm_main(&artifacts.wasm) {
-            assert_eq!(stdout, "42");
-        }
+        assert_eq!(run_wasm_main(&artifacts.wasm), "42");
     }
 }
 

@@ -5,6 +5,9 @@
 //! evaluator, the built-in mSSA VM, the native backend, and wasm32-wasip1
 //! agree on the boundary table.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +19,7 @@ use emet::diagnostic::{Diagnostic, DiagnosticBag};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 const FILE: &str = "adr0137.emet";
 
@@ -208,13 +212,6 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 /// Builds `src` with the `emet` CLI; returns the artifact or the build
 /// diagnostics.
 fn build(dir: &Path, src: &str, emit: &str, target: &str, out: &str) -> Result<PathBuf, String> {
@@ -300,7 +297,7 @@ fn compiled_outcome(
 }
 
 /// Builds and runs `src` on native and wasm; `None` when the host has no
-/// native target or no `wasmtime`.
+/// native target.
 fn compiled_runs(name: &str, src: &str) -> [(&'static str, Option<(Outcome, Duration)>); 2] {
     let dir = unique_dir(name);
     let native = host_target().map(|target| {
@@ -308,18 +305,16 @@ fn compiled_runs(name: &str, src: &str) -> [(&'static str, Option<(Outcome, Dura
             Command::new(exe)
         })
     });
-    let wasm = wasmtime().map(|bin| {
-        compiled_outcome(
-            build(&dir, src, "wasm", "wasm32-wasip1", "main.wasm"),
-            |wasm| {
-                let mut cmd = Command::new(&bin);
-                cmd.arg("run").arg(wasm);
-                cmd
-            },
-        )
-    });
+    let wasm = compiled_outcome(
+        build(&dir, src, "wasm", "wasm32-wasip1", "main.wasm"),
+        |wasm| {
+            let mut cmd = Command::new(wasmtime());
+            cmd.arg("run").arg(wasm);
+            cmd
+        },
+    );
     let _ = std::fs::remove_dir_all(&dir);
-    [("native", native), ("wasm", wasm)]
+    [("native", native), ("wasm", Some(wasm))]
 }
 
 /// The tree evaluator and the mSSA VM give `expected` for every row in

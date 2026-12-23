@@ -3,6 +3,9 @@
 //! `emet check`, `emet build`, `emet test`, and the LSP. A cycle the static
 //! check cannot prove stays the run-time error `E04102`.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +20,7 @@ use emet::lsp::LspServer;
 use emet::numeric::BigInt;
 use emet::run_cli;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 /// Self-written list helpers, so that the native and wasm runs do not depend
 /// on the standard library.
@@ -627,18 +631,16 @@ fn compiled_failures(name: &str, src: &str) -> Vec<String> {
             Command::new(exe)
         })
     });
-    let wasm = wasmtime().map(|bin| {
-        compiled_outcome(
-            build(&dir, src, "wasm", "wasm32-wasip1", "main.wasm"),
-            |wasm| {
-                let mut cmd = Command::new(&bin);
-                cmd.arg("run").arg(wasm);
-                cmd
-            },
-        )
-    });
+    let wasm = compiled_outcome(
+        build(&dir, src, "wasm", "wasm32-wasip1", "main.wasm"),
+        |wasm| {
+            let mut cmd = Command::new(wasmtime());
+            cmd.arg("run").arg(wasm);
+            cmd
+        },
+    );
     let _ = std::fs::remove_dir_all(&dir);
-    [("native", native), ("wasm", wasm)]
+    [("native", native), ("wasm", Some(wasm))]
         .into_iter()
         .filter_map(|(backend, run)| {
             let (got, elapsed) = run?;
@@ -658,13 +660,6 @@ fn host_target() -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
 }
 
 fn build(dir: &Path, src: &str, emit: &str, target: &str, out: &str) -> Result<PathBuf, String> {
@@ -811,14 +806,12 @@ fn adr0135_i5_compiled_e04102_names_binding() {
         let dir = unique_dir(name);
         let native = host_target()
             .map(|target| build(&dir, &src, "exe", target, "main.bin").map(Command::new));
-        let wasm = wasmtime().map(|bin| {
-            build(&dir, &src, "wasm", "wasm32-wasip1", "main.wasm").map(|wasm| {
-                let mut cmd = Command::new(&bin);
-                cmd.arg("run").arg(wasm);
-                cmd
-            })
+        let wasm = build(&dir, &src, "wasm", "wasm32-wasip1", "main.wasm").map(|wasm| {
+            let mut cmd = Command::new(wasmtime());
+            cmd.arg("run").arg(wasm);
+            cmd
         });
-        for (backend, cmd) in [("native", native), ("wasm", wasm)] {
+        for (backend, cmd) in [("native", native), ("wasm", Some(wasm))] {
             let Some(cmd) = cmd else { continue };
             let mut cmd = match cmd {
                 Ok(cmd) => cmd,

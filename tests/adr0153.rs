@@ -3,6 +3,8 @@
 //! (Emet ADR 0153).
 
 mod haskell_project;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
 
 use haskell_project::{Project, assert_fails, assert_rejected, assert_runs};
 

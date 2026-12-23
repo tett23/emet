@@ -97,6 +97,10 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
       - name: Set up the pinned peg-hs (Emet ADR 0063)
         run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Install the pinned wasmtime (Emet ADR 0162)
+        run: |
+          wasmtime=$(sh scripts/ci/install-wasmtime.sh "$RUNNER_TEMP/wasmtime")
+          printf 'EMET_WASMTIME=%s\n' "$wasmtime" >> "$GITHUB_ENV"
       - run: sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}
 
   rust-wasi-core:

@@ -5,6 +5,9 @@
 //! does not implement, and a match failure stops the compiled program with a
 //! non-zero exit code (mimoid root ADR 0163).
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +20,7 @@ use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 const FILE: &str = "adr0136.emet";
 
@@ -110,13 +114,6 @@ fn host_mimoid_target() -> Option<mimoid::TargetTriple> {
     }
 }
 
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 fn build(dir: &Path, src: &str, emit: &str, target: &str, out: &str) -> Result<PathBuf, String> {
     let input = dir.join("main.emet");
     std::fs::write(&input, src).expect("write source");
@@ -191,7 +188,7 @@ enum Backend {
 const ALL_BACKENDS: [Backend; 4] = [Backend::Tree, Backend::Vm, Backend::Native, Backend::Wasm];
 
 /// Runs `src` on one backend and returns its integer value. `None` when the
-/// host has no native target or no `wasmtime`.
+/// host has no native target.
 fn run_on(backend: Backend, name: &str, src: &str) -> Option<Result<i64, String>> {
     let interp = |res: Result<Value, String>| {
         res.and_then(|v| match v {
@@ -209,13 +206,13 @@ fn run_on(backend: Backend, name: &str, src: &str) -> Option<Result<i64, String>
             let _ = std::fs::remove_dir_all(&dir);
             res
         }),
-        Backend::Wasm => wasmtime().map(|bin| {
+        Backend::Wasm => {
             let dir = unique_dir(name);
             let res = build(&dir, src, "wasm", "wasm32-wasip1", "main.wasm")
-                .and_then(|wasm| run_artifact(wasm_cmd(&bin, &wasm)));
+                .and_then(|wasm| run_artifact(wasm_cmd(&wasmtime(), &wasm)));
             let _ = std::fs::remove_dir_all(&dir);
-            res
-        }),
+            Some(res)
+        }
     }
 }
 
@@ -401,7 +398,6 @@ fn compile_targets() -> Vec<(&'static str, mimoid::CompileOptions)> {
 #[test]
 fn adr0136_i7_match_failure_exits_nonzero() {
     let mcor = mcor_with_main_body(CoreExpr::MatchFail);
-    let wasmtime = wasmtime();
     let mut failures = Vec::new();
     for (backend, opts) in compile_targets() {
         let out = match link_mcore_binaries_with_mimoid(&[&mcor], &opts) {
@@ -413,12 +409,9 @@ fn adr0136_i7_match_failure_exits_nonzero() {
         };
         let dir = unique_dir(&format!("match_fail_{backend}"));
         let cmd = if backend == "wasm" {
-            let Some(bin) = wasmtime.as_ref() else {
-                continue;
-            };
             let path = dir.join("main.wasm");
             std::fs::write(&path, &out.artifact).expect("write wasm");
-            wasm_cmd(bin, &path)
+            wasm_cmd(&wasmtime(), &path)
         } else {
             let path = dir.join("main.bin");
             std::fs::write(&path, &out.artifact).expect("write exe");

@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +12,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::{HaskellDepSources, collect_haskell_dep_sources, compile_haskell_deps};
 use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
+use wasmtime::wasmtime;
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -71,14 +75,6 @@ fn find_peg_hs_bin() -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn wasmtime_bin() -> Option<PathBuf> {
-    let bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -190,9 +186,8 @@ fn assert_no_ghc_rts(wasm_bytes: &[u8]) {
     }
 }
 
-fn run_wasmtime(wasm_path: &Path, extra_args: &[&str]) -> Option<String> {
-    let bin = wasmtime_bin()?;
-    let out = Command::new(&bin)
+fn run_wasmtime(wasm_path: &Path, extra_args: &[&str]) -> String {
+    let out = Command::new(wasmtime())
         .arg("run")
         .args(extra_args)
         .arg(wasm_path)
@@ -206,7 +201,7 @@ fn run_wasmtime(wasm_path: &Path, extra_args: &[&str]) -> Option<String> {
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout),
     );
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn normalize_generated_hs(src: &str, source_name: &str) -> String {
@@ -379,13 +374,12 @@ main = Haskell.toInt harness::runChecks
         assert_no_ghc_rts(&wasm_bytes);
         let wasm_path = dir.join("out.wasm");
         fs::write(&wasm_path, &wasm_bytes).expect("write wasm");
-        if let Some(wasi_out) = run_wasmtime(&wasm_path, &[]) {
-            assert_eq!(
-                wasi_out.trim(),
-                native_out.trim(),
-                "native vs wasm parity mismatch"
-            );
-        }
+        let wasi_out = run_wasmtime(&wasm_path, &[]);
+        assert_eq!(
+            wasi_out.trim(),
+            native_out.trim(),
+            "native vs wasm parity mismatch"
+        );
         eprintln!(
             "adr0118 core: hs_compile={hs_compile_ms}ms native_build_run={native_ms}ms ({native_size}B) wasm_build={wasm_ms}ms ({}B) renderJson_syms={render_json_syms:?}",
             wasm_bytes.len()
@@ -431,9 +425,8 @@ peg_lsp = { path = "peg-lsp/src", lang = "haskell" }
         assert_no_ghc_rts(&wasm_bytes);
         let wasm_path = dir.join("out.wasm");
         fs::write(&wasm_path, &wasm_bytes).expect("write wasm");
-        if let Some(wasi_out) = run_wasmtime(&wasm_path, &[]) {
-            assert_eq!(wasi_out.trim(), native_out.trim());
-        }
+        let wasi_out = run_wasmtime(&wasm_path, &[]);
+        assert_eq!(wasi_out.trim(), native_out.trim());
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -554,26 +547,25 @@ emitRustLen =
     let has_raw_libc = wasm_bytes.windows(4).any(|w| w == b"libc");
     let wasm_path = dir.join("codegen_report.wasm");
     fs::write(&wasm_path, &wasm_bytes).expect("write codegen_report.wasm");
-    if let Some(wasi_raw) = run_wasmtime(&wasm_path, &[]) {
-        let (wasi_lsp, wasi_rt, wasi_hs_code) = parse_report(&wasi_raw);
-        assert_eq!(
-            wasi_lsp, nat_lsp,
-            "Peg.Lsp.Json.renderJson native vs wasm mismatch"
-        );
-        assert_eq!(
-            wasi_rt, nat_rt,
-            "Peg.Runtime.Json.renderJson native vs wasm mismatch"
-        );
-        assert_eq!(
-            wasi_hs_code, native_hs_code,
-            "generateFromSource native vs wasm mismatch"
-        );
-        eprintln!(
-            "adr0118 report raw_len: native={}B wasm={}B",
-            native_raw.len(),
-            wasi_raw.len()
-        );
-    }
+    let wasi_raw = run_wasmtime(&wasm_path, &[]);
+    let (wasi_lsp, wasi_rt, wasi_hs_code) = parse_report(&wasi_raw);
+    assert_eq!(
+        wasi_lsp, nat_lsp,
+        "Peg.Lsp.Json.renderJson native vs wasm mismatch"
+    );
+    assert_eq!(
+        wasi_rt, nat_rt,
+        "Peg.Runtime.Json.renderJson native vs wasm mismatch"
+    );
+    assert_eq!(
+        wasi_hs_code, native_hs_code,
+        "generateFromSource native vs wasm mismatch"
+    );
+    eprintln!(
+        "adr0118 report raw_len: native={}B wasm={}B",
+        native_raw.len(),
+        wasi_raw.len()
+    );
 
     if let Some(peg_hs_bin) = find_peg_hs_bin() {
         let gen_out_path = dir.join("peg_hs_gen_CalcSample.hs");
@@ -643,13 +635,12 @@ runCalc =
     assert_no_ghc_rts(&gen_wasm);
     let gen_wasm_path = run_dir.join("calc.wasm");
     fs::write(&gen_wasm_path, &gen_wasm).expect("write calc.wasm");
-    if let Some(gen_wasi_out) = run_wasmtime(&gen_wasm_path, &[]) {
-        assert_eq!(
-            gen_wasi_out.trim(),
-            gen_nat_out.trim(),
-            "generated parser native vs wasm mismatch"
-        );
-    }
+    let gen_wasi_out = run_wasmtime(&gen_wasm_path, &[]);
+    assert_eq!(
+        gen_wasi_out.trim(),
+        gen_nat_out.trim(),
+        "generated parser native vs wasm mismatch"
+    );
     eprintln!(
         "adr0118 generated CalcSample: native={gen_nat_size}B wasm={}B out={}",
         gen_wasm.len(),
@@ -694,9 +685,8 @@ dep_b = { path = "dep_b", lang = "haskell" }
     assert_no_ghc_rts(&wasm_bytes);
     let wasm_path = dir.join("out.wasm");
     fs::write(&wasm_path, &wasm_bytes).expect("write wasm");
-    if let Some(out) = run_wasmtime(&wasm_path, &[]) {
-        assert_eq!(out.trim(), "42");
-    }
+    let out = run_wasmtime(&wasm_path, &[]);
+    assert_eq!(out.trim(), "42");
     let _ = fs::remove_dir_all(&dir);
 }
 

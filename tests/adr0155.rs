@@ -6,6 +6,8 @@
 mod haskell_project;
 
 mod backends;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -92,7 +94,7 @@ fn package_results(
     [
         ("tree", Some(int(tree.map(|r| r.result.value), main))),
         ("native", native(&ws, &ws.0)),
-        ("wasm", wasm(&ws, &ws.0)),
+        ("wasm", Some(wasm(&ws, &ws.0))),
     ]
     .into_iter()
     .filter_map(|(backend, res)| Some((backend, res?)))
@@ -332,10 +334,13 @@ fn adr0155_i2_haskell_types_are_distinct() {
     let name = "haskell_types";
     let ws = Workspace::new(name);
     let input = ws.write("main.emet", src);
-    let got = [("native", native(&ws, &input)), ("wasm", wasm(&ws, &input))]
-        .into_iter()
-        .filter_map(|(backend, res)| Some((backend, res?)))
-        .collect();
+    let got = [
+        ("native", native(&ws, &input)),
+        ("wasm", Some(wasm(&ws, &input))),
+    ]
+    .into_iter()
+    .filter_map(|(backend, res)| Some((backend, res?)))
+    .collect();
     let failed = failures(name, 113, got);
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

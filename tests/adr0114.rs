@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +12,7 @@ use emet::compiler::{
 };
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
+use wasmtime::wasmtime;
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -76,14 +80,7 @@ fn run_native_exe_stdout(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
-    let wasmtime_bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&wasmtime_bin).arg("--version").output().ok()?;
-    if !probe.status.success() {
-        return None;
-    }
+fn run_wasm_main(dir: &Path) -> String {
     let cfg = BuildConfig {
         target: TargetTriple::Wasm32UnknownUnknown,
         emit: EmitKind::Wasm,
@@ -92,7 +89,7 @@ fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
     let art = compile_package_to_artifacts(dir, &cfg).expect("compile wasm");
     let wasm_path = dir.join("out.wasm");
     fs::write(&wasm_path, &art.wasm).expect("write wasm");
-    let out = Command::new(&wasmtime_bin)
+    let out = Command::new(wasmtime())
         .arg("run")
         .arg("--invoke")
         .arg("main")
@@ -104,7 +101,7 @@ fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
         "wasmtime failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn eval_interp_int(src: &str) -> BigInt {
@@ -444,9 +441,7 @@ main = (Text.unpack rep == "hello,emet"
     write_project(&dir, src);
     let native = run_native_exe_stdout(&dir);
     assert_eq!(native, "42");
-    if let Some(wasm) = run_wasm_main_if_available(&dir) {
-        assert_eq!(wasm, "42");
-    }
+    assert_eq!(run_wasm_main(&dir), "42");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -519,8 +514,6 @@ main = (okText ? 10000 : 0) + (okBs ? 1000 : 0) + (okOrd ? 100 : 0) + (okShow ? 
     write_project(&dir, src);
     let native = run_native_exe_stdout(&dir);
     assert_eq!(native, "11111");
-    if let Some(wasm) = run_wasm_main_if_available(&dir) {
-        assert_eq!(wasm, "11111");
-    }
+    assert_eq!(run_wasm_main(&dir), "11111");
     let _ = fs::remove_dir_all(&dir);
 }

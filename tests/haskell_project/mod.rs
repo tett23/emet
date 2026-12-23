@@ -12,6 +12,8 @@ use emet::json::JsonValue;
 use emet::lsp::{LspServer, path_to_file_uri_str};
 use emet::typesys::check_project_dir;
 
+use crate::wasmtime::wasmtime;
+
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 const MANIFEST: &str = r#"
@@ -141,7 +143,7 @@ impl Project {
         path
     }
 
-    /// Runs the program on the native target, and on wasm32-wasip1 where wasmtime exists.
+    /// Runs the program on the native target, and on wasm32-wasip1.
     /// `None` means that the program did not end in `limit`.
     pub fn run_within(&self, limit: Duration) -> Vec<(&'static str, Option<Output>)> {
         let exe = self.build(host_target(), EmitKind::Exe, "out_exe");
@@ -150,15 +152,11 @@ impl Project {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod +x");
         }
-        let mut out = vec![("native", output_within(Command::new(&exe), limit))];
-        let bin = std::env::var_os("EMET_WASMTIME").unwrap_or_else(|| "wasmtime".into());
+        let native = output_within(Command::new(&exe), limit);
         let wasm = self.build(TargetTriple::Wasm32WasiP1, EmitKind::Auto, "out.wasm");
-        if Command::new(&bin).arg("--version").output().is_ok() {
-            let mut cmd = Command::new(&bin);
-            cmd.arg("run").arg(&wasm);
-            out.push(("wasm", output_within(cmd, limit)));
-        }
-        out
+        let mut cmd = Command::new(wasmtime());
+        cmd.arg("run").arg(&wasm);
+        vec![("native", native), ("wasm", output_within(cmd, limit))]
     }
 
     /// Checks, builds, and runs the program on both targets, and compares its output.

@@ -2,6 +2,8 @@
 //! Haskell values and arguments are evaluated as Haskell evaluates them (Emet ADR 0142).
 
 mod haskell_project;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
 
 use std::time::Duration;
 

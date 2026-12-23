@@ -1,5 +1,5 @@
-//! Runs a program on the evaluator, the mSSA VM, and the native and wasm targets that the
-//! host has, for the tests that compare them.
+//! Runs a program on the evaluator, the mSSA VM, the native target of the host if it has
+//! one, and wasm, for the tests that compare them.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use emet::compiler::{BuildConfig, compile_and_run_compiled};
 use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
+
+use crate::wasmtime::wasmtime;
 
 pub const FILE: &str = "test.emet";
 
@@ -86,13 +88,6 @@ pub fn host_target() -> Option<&'static str> {
     }
 }
 
-pub fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 /// Starts `cmd`. On Linux a program that this process has just written is busy while a
 /// child that another test forked still has the file open, until that child calls `exec`.
 pub fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
@@ -165,14 +160,13 @@ pub fn native(ws: &Workspace, input: &Path) -> Option<Result<i64, String>> {
     Some(build(input, "exe", target, &exe).and_then(|()| output_int(Command::new(&exe))))
 }
 
-pub fn wasm(ws: &Workspace, input: &Path) -> Option<Result<i64, String>> {
-    let bin = wasmtime()?;
+pub fn wasm(ws: &Workspace, input: &Path) -> Result<i64, String> {
     let out = ws.0.join("main.wasm");
-    Some(build(input, "wasm", "wasm32-wasip1", &out).and_then(|()| {
-        let mut cmd = Command::new(&bin);
+    build(input, "wasm", "wasm32-wasip1", &out).and_then(|()| {
+        let mut cmd = Command::new(wasmtime());
         cmd.arg("run").arg(&out);
         output_int(cmd)
-    }))
+    })
 }
 
 /// The result of `src` on each backend that the host has.
@@ -183,7 +177,7 @@ pub fn results(name: &str, src: &str) -> Vec<(&'static str, Result<i64, String>)
         ("tree", Some(tree_eval(src))),
         ("vm", Some(vm_eval(src))),
         ("native", native(&ws, &input)),
-        ("wasm", wasm(&ws, &input)),
+        ("wasm", Some(wasm(&ws, &input))),
     ]
     .into_iter()
     .filter_map(|(backend, res)| Some((backend, res?)))
