@@ -1,0 +1,265 @@
+digits :: Int -> Int -> String
+digits tens n = n > 9 ? digits (tens + 1) (n - 10) : (tens == 0 ? digit n : digits 0 tens ++ digit n)
+
+digit :: Int -> String
+digit n = case n of {
+  0 -> "0"
+  1 -> "1"
+  2 -> "2"
+  3 -> "3"
+  4 -> "4"
+  5 -> "5"
+  6 -> "6"
+  7 -> "7"
+  8 -> "8"
+  _ -> "9"
+}
+
+int :: Int -> String
+int n = n < 0 ? "-" ++ digits 0 (0 - n) : digits 0 n
+
+bool :: Bool -> String
+bool value = value ? "yes" : "no"
+
+text :: String -> String
+text value = "'" ++ value ++ "'"
+
+char :: Char -> String
+char value = String.fromChar value
+
+commas :: (a -> String) -> List a -> String
+commas _ [] = ""
+commas f [x] = f x
+commas f (x : xs) = f x ++ "," ++ commas f xs
+
+list :: (a -> String) -> List a -> String
+list f xs = "[" ++ commas f xs ++ "]"
+
+ints :: List Int -> String
+ints xs = list int xs
+
+chars :: List Char -> String
+chars xs = list char xs
+
+maybeOf :: (a -> String) -> Maybe a -> String
+maybeOf _ Nothing = "none"
+maybeOf f (Just x) = "some " ++ f x
+
+eitherOf :: (a -> String) -> (b -> String) -> Either a b -> String
+eitherOf f _ (Left x) = "left " ++ f x
+eitherOf _ g (Right y) = "right " ++ g y
+
+pair :: (a -> String) -> (b -> String) -> (a, b) -> String
+pair f g (x, y) = "(" ++ f x ++ "," ++ g y ++ ")"
+
+triple :: (a -> String) -> (b -> String) -> (c -> String) -> (a, b, c) -> String
+triple f g h (x, y, z) = "(" ++ f x ++ "," ++ g y ++ "," ++ h z ++ ")"
+
+marks :: (Char -> Bool) -> String -> String
+marks f value = list (\c -> bool (f c)) (String.chars value)
+
+minus :: Int -> Int -> Int
+minus a b = a - b
+
+small :: Int -> Bool
+small n = n < 5
+
+same :: Int -> Int -> Bool
+same a b = a == b
+
+order :: Int -> Int -> Ordering
+order a b = a < b ? LT : (a == b ? EQ : GT)
+
+nonEmpty :: (a -> String) -> NonEmpty a -> String
+nonEmpty f xs = list f (NonEmpty.toList xs)
+
+treeOf :: (a -> String) -> Tree a -> String
+treeOf f (Node x children) = f x ++ list (treeOf f) children
+
+tree :: Tree Int
+tree = Tree.Node 1 [Tree.Node 2 [Tree.Node 4 []], Tree.Node 3 []]
+
+halves :: Int -> (Int, List Int)
+halves n = (n, n < 2 ? [] : [n - 2, n - 3])
+
+vec :: Vec 3 Int
+vec = Vec.Cons 1 (Vec.Cons 2 (Vec.Cons 4 Vec.Nil))
+
+finOfThree :: Int -> Maybe Int
+finOfThree n = finValue (Fin.fromInt 3 n)
+
+finBounded :: Int -> Maybe Int
+finBounded n = finValue (Fin.fromIntBounded (Fin.SS (Fin.SS Fin.SZ)) n)
+
+finValue :: Maybe (Fin n) -> Maybe Int
+finValue Nothing = Nothing
+finValue (Just i) = Just (Fin.toInt i)
+
+noFins :: List (Fin 0)
+noFins = []
+
+seq :: Seq Int
+seq = Sequence.fromList [1, 2, 3, 4, 5]
+
+seqOf :: (a -> String) -> Seq a -> String
+seqOf f xs = list f (Sequence.toList xs)
+
+viewLeft :: ViewL Int -> String
+viewLeft EmptyL = "empty"
+viewLeft (ConsL x xs) = int x ++ seqOf int xs
+
+viewRight :: ViewR Int -> String
+viewRight EmptyR = "empty"
+viewRight (SnocR xs x) = seqOf int xs ++ int x
+
+leftOne :: Either Int Char
+leftOne = Left (whole 1)
+
+rightA :: Either Int Char
+rightA = Right 'a'
+
+carriageReturn :: String
+carriageReturn = case Char.chr 13 of {
+  Just value -> String.fromChar value
+  Nothing -> ""
+}
+
+whole :: Int -> Int
+whole n = n
+
+noInts :: List Int
+noInts = []
+
+ordering :: Ordering -> String
+ordering LT = "lt"
+ordering EQ = "eq"
+ordering GT = "gt"
+
+noVoids :: List Void
+noVoids = []
+
+bytes :: Bytes
+bytes = Bytes.fromList [1, 2, 3, 4]
+
+octets :: Bytes -> String
+octets value = list int (Bytes.toList value)
+
+packed :: ByteString
+packed = ByteString.pack [1, 2, 3, 4]
+
+octetsOf :: ByteString -> String
+octetsOf value = list int (ByteString.unpack value)
+
+sample :: Text
+sample = Text.pack "aé日😀"
+
+textOf :: Text -> String
+textOf value = text (Text.unpack value)
+
+effect Log {
+  note :: Int -> Unit
+}
+
+notes :: (Unit -> <Log> a) -> Int
+notes action = handle action () with {
+  return _ -> 0
+  note n -> n + 500 * resume ()
+}
+
+second :: Int -> Int -> <Log> Int
+second a b = noted (a * 100 + b) b
+
+noted :: Int -> a -> <Log> a
+noted n value = const value (perform Log.note n)
+
+below :: Int -> <Log> Bool
+below n = noted n (n < 5)
+
+equal :: Int -> Int -> <Log> Bool
+equal a b = noted (a * 100 + b) (a == b)
+
+ordered :: Int -> Int -> <Log> Ordering
+ordered a b = noted (a * 100 + b) (order a b)
+
+firstWrong :: Int -> List Bool -> Int
+firstWrong _ [] = 0
+firstWrong n (ok : rest) = ok ? firstWrong (n + 1) rest : n
+
+add :: Int -> Int -> Int
+add a b = a + b
+
+big :: List Int
+big = List.iterateN 100000 (\x -> x + 1) (whole 1)
+
+wide :: Tree Int
+wide = Tree.Node (whole 0) (Tree.unfoldForest (\n -> (n, noInts)) big)
+
+longText :: String
+longText = String.fromChars (List.iterateN 100000 (\c -> c) 'あ')
+
+manyTexts :: List String
+manyTexts = List.iterateN 100000 (\s -> s) "ab"
+
+lastOf :: List Int -> Int
+lastOf xs = NonEmpty.last (NonEmpty.NonEmpty (whole 0) xs)
+
+firstOf :: List Int -> Int
+firstOf [] = 0
+firstOf (x : _) = x
+
+orZero :: Maybe Int -> Int
+orZero Nothing = 0
+orZero (Just n) = n
+
+fromBool :: Bool -> Int
+fromBool value = value ? 1 : 0
+
+lengths3 :: (List Int, List Int, List Int) -> Int
+lengths3 (xs, ys, zs) = count xs + count ys + count zs
+
+count :: List a -> Int
+count xs = Sequence.length (Sequence.fromList xs)
+
+eitherWay :: List Int -> List Int -> List Int
+eitherWay xs ys = String.length (joined "a" "b") == 2 ? joined (joined xs ys) (joined xs ys) : []
+  where {
+    joined a b = a ++ b
+  }
+
+nothing :: Maybe Int
+nothing = Maybe.Nothing
+
+leftThree :: Either Int Int
+leftThree = Either.Left (whole 3)
+
+rightFour :: Either Int Int
+rightFour = Either.Right (whole 4)
+
+justNext :: Int -> Maybe Int
+justNext n = Just (n + 1)
+
+proxied :: Proxy Int -> Int
+proxied Proxy = 6
+
+finZero :: Fin 3
+finZero = Fin.FZ
+
+finOne :: Fin 3
+finOne = Fin.FS Fin.FZ
+
+singleton :: SNat n -> Int
+singleton SZ = 0
+singleton (SS n) = singleton n + 1
+
+vectorSum :: Vec n Int -> Int
+vectorSum Nil = 0
+vectorSum (Cons x xs) = x + vectorSum xs
+
+emptyLeft :: ViewL Int
+emptyLeft = Sequence.EmptyL
+
+emptyRight :: ViewR Int
+emptyRight = Sequence.EmptyR
+
+bigNonEmpty :: NonEmpty Int
+bigNonEmpty = NonEmpty.NonEmpty (whole 0) big

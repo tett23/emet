@@ -20,13 +20,16 @@ pub apply :: (a -> <|e> b) -> a -> <|e> b
 apply f x = f x
 
 pub until :: (a -> <|e> Bool) -> (a -> <|e> a) -> a -> <|e> a
+until p f x = p x ? x : until p f (f x)
 
 pub asTypeOf :: a -> a -> a
+asTypeOf x _ = x
 
 pub pipe :: a -> (a -> <|e> b) -> <|e> b
 pipe x f = f x
 
 pub fix :: ((a -> b) -> a -> b) -> a -> b
+fix f x = f (fix f) x
 
 pub bracket :: (Unit -> <|e> r) -> (r -> <|e> Unit) -> (r -> <|e> a) -> <|e> a
 

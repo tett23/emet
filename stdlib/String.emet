@@ -1,3 +1,5 @@
+import std::List
+
 pub length :: String -> Int
 
 pub null :: String -> Bool
@@ -54,5 +56,6 @@ pub fromRat :: Rat -> String
 pub join :: String -> List String -> String
 
 pub map :: (Char -> <|e> Char) -> String -> <|e> String
+map f s = String.fromChars (List.map f (String.chars s))
 
 pub toNat :: String -> Maybe Nat

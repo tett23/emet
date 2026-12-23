@@ -1,6 +1,7 @@
 //! Compiler pipeline (`mCore` -> `mcore-ir` -> `mimoid`, plus `mSSA` VM)
 //! and `emet build` CLI driver (ADR 0006, ADR 0016, ADR 0017, ADR 0023, ADR 0025).
 
+pub(crate) mod backend_support;
 mod byte_text_lowering;
 pub mod mcore;
 pub mod mcore_ir;
@@ -416,7 +417,8 @@ pub fn compile_module_to_artifacts(
         return Err(bag);
     }
 
-    let lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
+    let mut lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
+    mcore_ir::render_single_file_origins(&mut lowered, file, source);
     compile_lowered_to_artifacts(lowered, config)
 }
 
@@ -440,12 +442,13 @@ fn compile_lowered_to_artifacts(
     } else {
         OptimizationStats::default()
     };
-    let frontend = lower_core_to_mcore_ir_with_haskell(
+    let mut frontend = lower_core_to_mcore_ir_with_haskell(
         &core,
         &lowered.func_constraints,
         &[],
         Some(&lowered.compiled_haskell),
     )?;
+    backend_support::check_backend_support(&mut frontend, &lowered.references)?;
     let mcor_bytes = frontend.to_binary_bytes()?;
     let mimoid_out =
         compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
@@ -683,9 +686,9 @@ pub(crate) fn run_check_cli(
     }
 
     let result = if let Some(root) = &project_root {
-        build_package_mcore_ir_profiled(root, &cfg, stderr, None)
+        build_package_mcore_ir_profiled(root, &cfg, false, stderr, None)
     } else {
-        build_single_file_mcore_ir_profiled(&resolved_input, &cfg, stderr, None)
+        build_single_file_mcore_ir_profiled(&resolved_input, &cfg, false, stderr, None)
     };
     let _ = stderr.flush();
     match result {
@@ -951,16 +954,22 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         .is_enabled()
         .then(CompilePipelineProfile::default);
 
+    let for_target = cfg.emit != EmitKind::McoreIr;
     let ir_art = if only_link_mcors {
         None
     } else if let Some(root) = &project_root {
-        match build_package_mcore_ir_profiled(root, &cfg, stderr, pipe_prof.as_mut()) {
+        match build_package_mcore_ir_profiled(root, &cfg, for_target, stderr, pipe_prof.as_mut()) {
             Ok(a) => Some(a),
             Err(code) => return code,
         }
     } else {
-        match build_single_file_mcore_ir_profiled(&resolved_input, &cfg, stderr, pipe_prof.as_mut())
-        {
+        match build_single_file_mcore_ir_profiled(
+            &resolved_input,
+            &cfg,
+            for_target,
+            stderr,
+            pipe_prof.as_mut(),
+        ) {
             Ok(a) => Some(a),
             Err(code) => return code,
         }
@@ -1278,16 +1287,28 @@ fn parse_single_build_file_profiled(
     Ok((file_label, source, sm, module))
 }
 
+/// Rejects the functions that a native or Wasm target cannot run. `emet check` and an
+/// `mcore-ir` output have no target (Emet ADR 0157).
+fn check_build_target(art: &mut McoreIrArtifacts, for_target: bool) -> Result<(), DiagnosticBag> {
+    if for_target && backend_support::check_backend_support(&mut art.frontend, &art.references)? {
+        art.binary = art.frontend.to_binary_bytes()?;
+    }
+    Ok(())
+}
+
 fn build_single_file_mcore_ir_profiled(
     resolved_input: &Path,
     cfg: &BuildConfig,
+    for_target: bool,
     stderr: &mut dyn Write,
     mut profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<McoreIrArtifacts, i32> {
     let (file_label, source, sm, module) =
         parse_single_build_file_profiled(resolved_input, cfg, stderr, profile.as_deref_mut())?;
     let Some(prof) = profile else {
-        return emit_mcore_ir_artifacts(&file_label, &source, &module, cfg).map_err(|err_bag| {
+        let built = emit_mcore_ir_artifacts(&file_label, &source, &module, cfg)
+            .and_then(|mut art| check_build_target(&mut art, for_target).map(|()| art));
+        return built.map_err(|err_bag| {
             let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
             let _ = stderr.write_all(rendered.as_bytes());
             1
@@ -1319,7 +1340,7 @@ fn build_single_file_mcore_ir_profiled(
             let _ = stderr.write_all(rendered.as_bytes());
             1
         })?;
-    mcore_ir::render_single_file_origins(&mut lowered.program, &file_label, &source);
+    mcore_ir::render_single_file_origins(&mut lowered, &file_label, &source);
     let stats = if cfg.optimize {
         optimize_mcore(&mut lowered.program)
     } else {
@@ -1352,12 +1373,19 @@ fn build_single_file_mcore_ir_profiled(
     prof.frontend_ir.mcor_bytes = binary.len();
     prof.frontend_ir.optimization_stats = stats;
 
-    Ok(McoreIrArtifacts {
+    let mut art = McoreIrArtifacts {
         core: lowered.program,
         stats,
         frontend,
         binary,
-    })
+        references: lowered.references,
+    };
+    check_build_target(&mut art, for_target).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    Ok(art)
 }
 
 fn lower_package_to_mcore_with_sources(
@@ -1456,14 +1484,16 @@ pub(crate) fn lower_parsed_modules_with_res_and_haskell(
         None => lower_modules_to_mcore_for_lowering(&inputs, Some(resolved_class_sites.clone())),
     }?;
     // Each cycle origin names its file and position (Emet ADR 0135).
-    crate::compiler::mcore::render_cyclic_origins(&mut lowered.program, &|module_id| {
+    let locate = |module_id: &str| {
         let (_, file) = res
             .module_files
             .iter()
             .find(|(id, _)| id.to_string() == module_id)?;
         let source = res.sources.get(file)?;
         Some((file.clone(), source.to_owned()))
-    });
+    };
+    crate::compiler::mcore::render_cyclic_origins(&mut lowered.program, &locate);
+    crate::compiler::mcore::locate_std_references(&mut lowered.references, &locate);
     Ok(lowered)
 }
 
@@ -1506,6 +1536,7 @@ pub(crate) fn emit_package_mcore_ir_with_provider(
 fn build_package_mcore_ir_profiled(
     project_root: &Path,
     cfg: &BuildConfig,
+    for_target: bool,
     stderr: &mut dyn Write,
     profile: Option<&mut CompilePipelineProfile>,
 ) -> Result<McoreIrArtifacts, i32> {
@@ -1516,7 +1547,9 @@ fn build_package_mcore_ir_profiled(
                 let _ = stderr.write_all(rendered.as_bytes());
                 1
             })?;
-        return emit_mcore_ir_from_lowered(lowered, cfg).map_err(|err_bag| {
+        let built = emit_mcore_ir_from_lowered(lowered, cfg)
+            .and_then(|mut art| check_build_target(&mut art, for_target).map(|()| art));
+        return built.map_err(|err_bag| {
             let rendered = format_diagnostics(&err_bag, &sources, cfg.format, false);
             let _ = stderr.write_all(rendered.as_bytes());
             1
@@ -1609,12 +1642,19 @@ fn build_package_mcore_ir_profiled(
     prof.frontend_ir.mcor_bytes = binary.len();
     prof.frontend_ir.optimization_stats = stats;
 
-    Ok(McoreIrArtifacts {
+    let mut art = McoreIrArtifacts {
         core: lowered.program,
         stats,
         frontend,
         binary,
-    })
+        references: lowered.references,
+    };
+    check_build_target(&mut art, for_target).map_err(|err_bag| {
+        let rendered = format_diagnostics(&err_bag, &checked.resolution.sources, cfg.format, false);
+        let _ = stderr.write_all(rendered.as_bytes());
+        1
+    })?;
+    Ok(art)
 }
 
 type ModuleImportBindings = (BTreeMap<String, String>, BTreeMap<String, String>);

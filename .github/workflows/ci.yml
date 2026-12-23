@@ -143,6 +143,39 @@ jobs:
           EMET_TEST_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || '' }}
         run: sh scripts/ci/native-test-targets.sh run wasi-regressions
 
+  rust-stdlib:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [native, wasm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-deps-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Install the pinned wasmtime (Emet ADR 0157)
+        if: matrix.target == 'wasm'
+        run: |
+          wasmtime=$(sh scripts/ci/install-wasmtime.sh "$RUNNER_TEMP/wasmtime")
+          printf 'EMET_WASMTIME=%s\n' "$wasmtime" >> "$GITHUB_ENV"
+      - env:
+          EMET_TEST_PROFILE: dev
+        run: sh scripts/ci/native-test-targets.sh run stdlib-${{ matrix.target }}
+
   rust-lsp-budget:
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'

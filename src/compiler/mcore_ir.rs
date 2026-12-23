@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::compiler::BuildConfig;
 use crate::compiler::mcore::{
-    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LoweredPackage, OptimizationStats,
-    PrimOp as CorePrimOp, lower_module_to_mcore_for_lowering, optimize_mcore,
+    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage,
+    OptimizationStats, PrimOp as CorePrimOp, StdReference, lower_module_to_mcore_for_lowering,
+    optimize_mcore,
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::HostModuleSpec;
@@ -1780,6 +1781,9 @@ pub struct McoreIrArtifacts {
     pub stats: OptimizationStats,
     pub frontend: FrontendCoreModule,
     pub binary: Vec<u8>,
+    /// The references to standard library functions in the user's modules
+    /// (Emet ADR 0157).
+    pub references: Vec<StdReference>,
 }
 
 /// Optimizes a lowered `mCore` package, converts it to `FrontendCoreModule`,
@@ -1815,6 +1819,7 @@ pub fn emit_mcore_ir_from_lowered_with_host(
         stats,
         frontend,
         binary,
+        references: lowered.references,
     })
 }
 
@@ -1840,18 +1845,20 @@ pub fn emit_mcore_ir_artifacts(
     }
 
     let mut lowered = lower_module_to_mcore_for_lowering(module, Some(sites))?;
-    render_single_file_origins(&mut lowered.program, file, source);
+    render_single_file_origins(&mut lowered, file, source);
     emit_mcore_ir_from_lowered(lowered, config)
 }
 
 /// Renders the cycle origins of a program lowered from the one file `file`
-/// (Emet ADR 0135).
-pub(crate) fn render_single_file_origins(program: &mut CoreProgram, file: &str, source: &str) {
-    crate::compiler::mcore::render_cyclic_origins(program, &|module_id| {
+/// (Emet ADR 0135), and locates its references (Emet ADR 0157).
+pub(crate) fn render_single_file_origins(lowered: &mut LoweredPackage, file: &str, source: &str) {
+    let locate = |module_id: &str| {
         module_id
             .is_empty()
             .then(|| (file.to_owned(), source.to_owned()))
-    });
+    };
+    crate::compiler::mcore::render_cyclic_origins(&mut lowered.program, &locate);
+    crate::compiler::mcore::locate_std_references(&mut lowered.references, &locate);
 }
 
 /// Emits `MCOR` v1 binary bytes from a parsed Emet [`Module`].
@@ -2279,6 +2286,25 @@ impl<'a> LowerIrCtx<'a> {
                 op: FrontendPrimOp::Append,
                 args: lowered_args,
             },
+            CorePrimOp::ListAppend if self.defined_funcs.contains(LIST_APPEND) => {
+                FrontendExpr::App {
+                    func: LIST_APPEND.to_owned(),
+                    args: lowered_args,
+                    is_tail: false,
+                }
+            }
+            CorePrimOp::ListAppend | CorePrimOp::UndecidedAppend => {
+                let name = if op == CorePrimOp::ListAppend {
+                    LIST_APPEND
+                } else {
+                    op.symbol()
+                };
+                self.ensure_builtin(name, 2, BuiltinKind::Stub);
+                FrontendExpr::BuiltinCall {
+                    name: name.to_owned(),
+                    args: lowered_args,
+                }
+            }
             CorePrimOp::Cons => {
                 self.ensure_list_ctors();
                 if lowered_args.len() == 2 {
@@ -2764,7 +2790,7 @@ fn collect_declared_host_effects(
     out
 }
 
-fn expr_any(root: &FrontendExpr, pred: &dyn Fn(&FrontendExpr) -> bool) -> bool {
+pub(crate) fn expr_any(root: &FrontendExpr, pred: &dyn Fn(&FrontendExpr) -> bool) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         if pred(expr) {

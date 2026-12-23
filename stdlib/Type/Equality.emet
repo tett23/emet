@@ -3,7 +3,10 @@ pub data EqType (a :: k) (b :: k) where {
 }
 
 pub sym :: EqType a b -> EqType b a
+sym Refl = Refl
 
 pub trans :: EqType a b -> EqType b c -> EqType a c
+trans Refl Refl = Refl
 
 pub castWith :: EqType a b -> a -> b
+castWith Refl x = x

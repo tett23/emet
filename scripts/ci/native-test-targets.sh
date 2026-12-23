@@ -3,12 +3,14 @@
 # The ordinary targets are split between jobs 0 and 1 by the run-time weights
 # in scripts/ci/integration-test-weights.tsv, or the table that
 # EMET_TEST_WEIGHTS names (Emet ADR 0065).
+# The shards stdlib-native and stdlib-wasm hold the tests of the standard library on
+# compiled programs (Emet ADR 0157).
 # EMET_TEST_PROFILE=dev runs the Cargo tests with `--profile dev`; unset or
 # empty keeps Cargo's test profile (Emet ADR 0065).
 set -eu
 
 usage() {
-    printf 'usage: %s {list|run} {0|1|wasi|wasi-core|wasi-regressions}\n' "$0" >&2
+    printf 'usage: %s {list|run} {0|1|wasi|wasi-core|wasi-regressions|stdlib-native|stdlib-wasm}\n' "$0" >&2
     exit 2
 }
 
@@ -16,7 +18,10 @@ usage() {
 mode=$1
 shard=$2
 case "$mode" in list | run) ;; *) usage ;; esac
-case "$shard" in 0 | 1 | wasi | wasi-core | wasi-regressions) ;; *) usage ;; esac
+case "$shard" in
+    0 | 1 | wasi | wasi-core | wasi-regressions | stdlib-native | stdlib-wasm) ;;
+    *) usage ;;
+esac
 
 case "${EMET_TEST_PROFILE:-}" in
     '' | dev) ;;
@@ -60,6 +65,8 @@ classified=$(printf '%s\n' "$sorted" | LC_ALL=C awk '
     BEGIN {
         required["adr0037"] = "wasi-core"
         for (i = 38; i <= 41; i++) required[sprintf("adr%04d", i)] = "wasi-regressions"
+        stdlib["adr0157"] = "stdlib-native"
+        stdlib["adr0157_wasm"] = "stdlib-wasm"
     }
     {
         if (seen[$0]++) {
@@ -68,6 +75,7 @@ classified=$(printf '%s\n' "$sorted" | LC_ALL=C awk '
             next
         }
         if ($0 in required) print required[$0] "\t" $0
+        else if ($0 in stdlib) print stdlib[$0] "\t" $0
         else print "normal\t" $0
     }
     END {
@@ -131,14 +139,22 @@ assigned=$(printf '%s\n' "$weighted" | LC_ALL=C sort -t "$tab" -k1,1nr -k2,2 | L
 ')
 selected=$({
     printf '%s\n' "$classified" | LC_ALL=C awk -F "$tab" -v shard="$shard" '
-        $1 != "normal" && (shard == $1 || shard == "wasi") { print $2 }
+        $1 != "normal" && (shard == $1 || (shard == "wasi" && $1 ~ /^wasi-/)) { print $2 }
     '
     printf '%s\n' "$assigned" | LC_ALL=C awk -F "$tab" -v shard="$shard" '
         $1 == shard { print $2 }
     '
 } | LC_ALL=C sort)
 
-[ -n "$selected" ] || exit 0
+if [ -z "$selected" ]; then
+    case "$shard" in
+        stdlib-*)
+            printf 'native-test-targets: no target for the shard: %s\n' "$shard" >&2
+            exit 1
+            ;;
+    esac
+    exit 0
+fi
 if [ "$mode" = list ]; then
     printf '%s\n' "$selected"
 elif [ "$shard" = wasi-core ]; then

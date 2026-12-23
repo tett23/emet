@@ -504,7 +504,14 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
                 (include_str!("../src/packed/builtins/bytes.rs"), sig.name)
             }
             "Text" | "Text.Encoding" => (include_str!("../src/packed/builtins/text.rs"), sig.name),
-            _ => (eval_src.as_str(), sig.canonical),
+            _ => match sig.canonical.split_once('.') {
+                Some(("Char" | "Sequence" | "String" | "Symbol", name))
+                    if !eval_src.contains(&format!("\"{}\"", sig.canonical)) =>
+                {
+                    (include_str!("../src/packed/builtins/standard.rs"), name)
+                }
+                _ => (eval_src.as_str(), sig.canonical),
+            },
         };
         let quoted = format!("\"{symbol}\"");
         assert!(

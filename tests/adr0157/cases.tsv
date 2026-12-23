@@ -1,0 +1,667 @@
+# Function, expression, and the value on every backend, or `E09008` and, when it is not the
+# function, the name that the diagnostic shows (Emet ADR 0157).
+Contravariant.getPredicate	bool (Contravariant.getPredicate (Contravariant.Predicate small) 3)	"yes"
+Contravariant.getComparison	ordering (Contravariant.getComparison (Contravariant.Comparison order) 3 4)	"lt"
+Contravariant.getEquivalence	bool (Contravariant.getEquivalence (Contravariant.Equivalence same) 3 3)	"yes"
+Contravariant.getOp	int (Contravariant.getOp (Contravariant.Op Char.ord) 'a')	"97"
+Identity.runIdentity	int (Identity.runIdentity (Identity.Identity 5))	"5"
+Function.id	int (Function.id 7)	"7"
+Function.const	int (Function.const 7 'x')	"7"
+Function.flip	int (Function.flip minus 1 10)	"9"
+Function.compose	int (Function.compose (\x -> x + 1) (\x -> x * 10) 3)	"31"
+Tuple.fst	int (Tuple.fst (1, 'a'))	"1"
+Tuple.snd	char (Tuple.snd (1, 'a'))	"a"
+Tuple.curry	int (Tuple.curry (\p -> fst p * 10 + snd p) 3 4)	"34"
+Tuple.uncurry	int (Tuple.uncurry minus (10, 4))	"6"
+Maybe.maybe	int (Maybe.maybe 9 (\x -> x * 10) (Just 3))	"30"
+Maybe.maybe	int (Maybe.maybe 9 (\x -> x * 10) Nothing)	"9"
+Maybe.fromMaybe	int (Maybe.fromMaybe 9 (Just 3))	"3"
+Maybe.fromMaybe	int (Maybe.fromMaybe 9 Nothing)	"9"
+Maybe.isJust	bool (Maybe.isJust (Just 3))	"yes"
+Maybe.isJust	bool (Maybe.isJust Nothing)	"no"
+Maybe.isNothing	bool (Maybe.isNothing Nothing)	"yes"
+Maybe.isNothing	bool (Maybe.isNothing (Just 3))	"no"
+Either.either	int (Either.either (\x -> x + 1) Char.ord leftOne)	"2"
+Either.either	int (Either.either (\x -> x + 1) Char.ord rightA)	"97"
+Either.isLeft	bool (Either.isLeft leftOne)	"yes"
+Either.isLeft	bool (Either.isLeft rightA)	"no"
+Either.isRight	bool (Either.isRight rightA)	"yes"
+Either.isRight	bool (Either.isRight leftOne)	"no"
+List.map	ints (List.map (\x -> x * 10) [1, 2, 3])	"[10,20,30]"
+List.foldl'	int (List.foldl' minus 10 [1, 2, 3])	"4"
+List.select	ints (List.select small [9, 1, 8, 2])	"[1,2]"
+List.length	int (List.length [7, 8, 9])	"3"
+List.null	bool (List.null noInts)	"yes"
+List.null	bool (List.null [1])	"no"
+List.head	maybeOf int (List.head [7, 8])	"some 7"
+List.head	maybeOf int (List.head [])	"none"
+List.tail	maybeOf ints (List.tail [7, 8])	"some [8]"
+List.tail	maybeOf ints (List.tail [])	"none"
+List.reverse	ints (List.reverse [1, 2, 3])	"[3,2,1]"
+List.concat	ints (List.concat [[1], [], [2, 3]])	"[1,2,3]"
+List.concat	ints (List.concat [])	"[]"
+List.concatMap	ints (List.concatMap (\x -> [x, x * 10]) [1, 2, 3])	"[1,10,2,20,3,30]"
+List.take	ints (List.take 2 [1, 2, 3])	"[1,2]"
+List.take	ints (List.take (0 - 1) [1, 2, 3])	"[]"
+List.drop	ints (List.drop 2 [1, 2, 3])	"[3]"
+List.drop	ints (List.drop (0 - 1) [1, 2, 3])	"[1,2,3]"
+List.elem	List.elem	E09008 eq
+List.zip	list (pair int char) (List.zip [1, 2, 3] ['a', 'b'])	"[(1,a),(2,b)]"
+List.zipWith	ints (List.zipWith minus [10, 20, 30] [1, 2])	"[9,18]"
+List.any	bool (List.any small [9, 1])	"yes"
+List.any	bool (List.any small [])	"no"
+List.all	bool (List.all small [1, 2])	"yes"
+List.all	bool (List.all small [1, 9])	"no"
+List.sum	int (List.sum [1, 2, 4])	"7"
+List.product	int (List.product [2, 3, 4])	"24"
+List.and	bool (List.and [True, True])	"yes"
+List.and	bool (List.and [True, False])	"no"
+List.or	bool (List.or [False, True])	"yes"
+List.or	bool (List.or [False, False])	"no"
+Integral.even	even	E09008
+Integral.odd	odd	E09008
+not	bool (not False)	"yes"
+not	bool (not True)	"no"
+List.last	maybeOf int (List.last [7, 8])	"some 8"
+List.last	maybeOf int (List.last [])	"none"
+List.init	maybeOf ints (List.init [7, 8, 9])	"some [7,8]"
+List.init	maybeOf ints (List.init [])	"none"
+List.takeWhile	ints (List.takeWhile small [1, 2, 9, 1])	"[1,2]"
+List.dropWhile	ints (List.dropWhile small [1, 2, 9, 1])	"[9,1]"
+List.unzip	pair ints chars (List.unzip [(1, 'a'), (2, 'b')])	"([1,2],[a,b])"
+List.replicate	ints (List.replicate 3 7)	"[7,7,7]"
+String.lines	list text (String.lines ("a" ++ carriageReturn ++ "\nb\n\nc\n"))	"['a','b','','c']"
+String.lines	list text (String.lines "")	"[]"
+String.unlines	text (String.unlines ["a", "", "b"])	"'a\n\nb\n'"
+String.words	list text (String.words "  あ b\t\nc\u{3000}d ")	"['あ','b','c','d']"
+String.unwords	text (String.unwords ["a", "b", "c"])	"'a b c'"
+Function.apply	int (Function.apply (\x -> x + 1) 3)	"4"
+Function.until	int (Function.until (\x -> x > 100) (\x -> x * 2) 3)	"192"
+Function.asTypeOf	int (Function.asTypeOf 3 4)	"3"
+List.scanl	ints (List.scanl minus 10 [1, 2, 3])	"[10,9,7,4]"
+List.scanl	ints (List.scanl minus 10 [])	"[10]"
+List.scanl1	ints (List.scanl1 minus [10, 2, 3])	"[10,8,5]"
+List.scanl1	ints (List.scanl1 minus [])	"[]"
+List.scanr	ints (List.scanr minus 10 [1, 2, 3])	"[-8,9,-7,10]"
+List.scanr	ints (List.scanr minus 10 [])	"[10]"
+List.scanr1	ints (List.scanr1 minus [10, 2, 3])	"[11,-1,3]"
+List.scanr1	ints (List.scanr1 minus [])	"[]"
+List.splitAt	pair ints ints (List.splitAt 2 [1, 2, 3])	"([1,2],[3])"
+List.splitAt	pair ints ints (List.splitAt 0 [1, 2])	"([],[1,2])"
+List.splitAt	pair ints ints (List.splitAt (0 - 1) [1, 2])	"([],[1,2])"
+List.splitAt	pair ints ints (List.splitAt 5 [1, 2])	"([1,2],[])"
+List.span	pair ints ints (List.span small [1, 2, 9, 1])	"([1,2],[9,1])"
+List.span	pair ints ints (List.span small [1, 2])	"([1,2],[])"
+List.break	pair ints ints (List.break small [9, 8, 1, 9])	"([9,8],[1,9])"
+List.break	pair ints ints (List.break small [])	"([],[])"
+List.notElem	List.notElem	E09008
+List.lookup	List.lookup	E09008
+List.zip3	list (triple int char text) (List.zip3 [1, 2, 3] ['a', 'b'] ["x", "y", "z"])	"[(1,a,'x'),(2,b,'y')]"
+List.zipWith3	ints (List.zipWith3 (\a b c -> a * 100 + b * 10 + c) [1, 2, 3] [4, 5, 6] [7, 8])	"[147,258]"
+List.unzip3	triple ints chars (list text) (List.unzip3 [(1, 'a', "x"), (2, 'b', "y")])	"([1,2],[a,b],['x','y'])"
+List.unzip3	triple ints ints ints (List.unzip3 [])	"([],[],[])"
+List.minimum	List.minimum	E09008
+List.maximum	List.maximum	E09008
+Ord.getDown	int (Ord.getDown (Ord.Down 5))	"5"
+Int.minBound64	Int.minBound64	E09008
+Int.maxBound64	Int.maxBound64	E09008
+Maybe.map	maybeOf int (Maybe.map (\x -> x * 10) (Just 3))	"some 30"
+Maybe.map	maybeOf int (Maybe.map (\x -> x * 10) Nothing)	"none"
+List.foldr	int (List.foldr minus 10 [1, 2, 3])	"-8"
+List.sort	List.sort	E09008
+List.sortBy	ints (List.sortBy minus [3, 1, 2, 5, 4])	"[1,2,3,4,5]"
+List.sortBy	list (pair int char) (List.sortBy (\a b -> fst a - fst b) [(2, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (2, 'e')])	"[(1,b),(1,d),(2,a),(2,c),(2,e)]"
+List.sortBy	ints (List.sortBy (\a b -> b - a) [3, 1, 2])	"[3,2,1]"
+List.sortBy	ints (List.sortBy minus [])	"[]"
+List.find	maybeOf int (List.find small [9, 3, 1])	"some 3"
+List.find	maybeOf int (List.find small [9])	"none"
+List.nub	List.nub	E09008 eq
+List.intersperse	ints (List.intersperse 0 [1, 2, 3])	"[1,0,2,0,3]"
+List.intercalate	ints (List.intercalate [0, 0] [[1], [2, 3]])	"[1,0,0,2,3]"
+List.append	ints (List.append [1, 2] [3])	"[1,2,3]"
+List.append	ints (List.append [] [3])	"[3]"
+List.at	maybeOf int (List.at 1 [7, 8, 9])	"some 8"
+List.at	maybeOf int (List.at 3 [7, 8, 9])	"none"
+List.isEmpty	bool (List.isEmpty noInts)	"yes"
+List.isEmpty	bool (List.isEmpty [1])	"no"
+List.range	ints (List.range 2 5)	"[2,3,4,5]"
+List.range	ints (List.range 5 2)	"[]"
+List.partition	pair ints ints (List.partition small [9, 1, 8, 2])	"([1,2],[9,8])"
+List.group	List.group	E09008
+List.groupBy	list ints (List.groupBy (\a b -> small a == small b) [1, 2, 9, 8, 3])	"[[1,2],[9,8],[3]]"
+List.groupBy	list ints (List.groupBy (\a b -> b == a + 1) [1, 2, 3, 2])	"[[1,2],[3],[2]]"
+List.inits	list ints (List.inits [1, 2, 3])	"[[],[1],[1,2],[1,2,3]]"
+List.inits	list ints (List.inits [])	"[[]]"
+List.tails	list ints (List.tails [1, 2, 3])	"[[1,2,3],[2,3],[3],[]]"
+List.tails	list ints (List.tails [])	"[[]]"
+List.isPrefixOf	List.isPrefixOf	E09008
+List.isSuffixOf	List.isSuffixOf	E09008
+List.isInfixOf	List.isInfixOf	E09008
+List.stripPrefix	List.stripPrefix	E09008
+List.nubBy	ints (List.nubBy (\a b -> small a == small b) [1, 9, 2, 8])	"[1,9]"
+List.delete	List.delete	E09008
+List.deleteBy	ints (List.deleteBy (\a b -> a < b) 2 [1, 2, 3, 4])	"[1,2,4]"
+List.union	List.union	E09008
+List.unionBy	ints (List.unionBy same [1, 1, 2] [2, 3, 3, 4])	"[1,1,2,3,4]"
+List.intersect	List.intersect	E09008
+List.intersectBy	ints (List.intersectBy same [1, 2, 2, 3] [2, 3])	"[2,2,3]"
+List.insert	List.insert	E09008
+List.insertBy	list (pair int char) (List.insertBy (\a b -> order (fst a) (fst b)) (2, 'n') [(1, 'a'), (2, 'b'), (3, 'c')])	"[(1,a),(2,n),(2,b),(3,c)]"
+List.insertBy	ints (List.insertBy order 9 [1, 2])	"[1,2,9]"
+List.sortOn	List.sortOn	E09008
+List.findIndex	maybeOf int (List.findIndex (\x -> x > 5) [1, 9, 8])	"some 1"
+List.findIndex	maybeOf int (List.findIndex small [9])	"none"
+List.findIndices	ints (List.findIndices small [9, 1, 8, 2])	"[1,3]"
+List.elemIndex	List.elemIndex	E09008
+List.elemIndices	List.elemIndices	E09008
+List.minimumBy	maybeOf (pair int char) (List.minimumBy (\a b -> order (fst a) (fst b)) [(2, 'a'), (1, 'b'), (1, 'c')])	"some (1,b)"
+List.minimumBy	maybeOf int (List.minimumBy order [])	"none"
+List.maximumBy	maybeOf (pair int char) (List.maximumBy (\a b -> order (fst a) (fst b)) [(2, 'a'), (1, 'b'), (2, 'c')])	"some (2,a)"
+List.maximumBy	maybeOf int (List.maximumBy order [])	"none"
+List.unfoldr	ints (List.unfoldr (\n -> n > 4 ? Nothing : Just (n * n, n + 1)) 1)	"[1,4,9,16]"
+List.iterateN	ints (List.iterateN 4 (\x -> x * 3) 1)	"[1,3,9,27]"
+List.iterateN	ints (List.iterateN 0 (\x -> x * 3) 1)	"[]"
+List.mapMaybe	ints (List.mapMaybe (\x -> small x ? Just (x * 10) : Nothing) [1, 9, 2])	"[10,20]"
+NonEmpty.fromList	maybeOf (nonEmpty int) (NonEmpty.fromList [1, 2])	"some [1,2]"
+NonEmpty.fromList	maybeOf (nonEmpty int) (NonEmpty.fromList [])	"none"
+NonEmpty.toList	ints (NonEmpty.toList (NonEmpty.NonEmpty 1 [2, 3]))	"[1,2,3]"
+NonEmpty.head	int (NonEmpty.head (NonEmpty.NonEmpty 1 [2, 3]))	"1"
+NonEmpty.tail	ints (NonEmpty.tail (NonEmpty.NonEmpty 1 [2, 3]))	"[2,3]"
+NonEmpty.last	int (NonEmpty.last (NonEmpty.NonEmpty 1 [2, 3]))	"3"
+NonEmpty.last	int (NonEmpty.last (NonEmpty.NonEmpty 1 []))	"1"
+NonEmpty.init	ints (NonEmpty.init (NonEmpty.NonEmpty 1 [2, 3]))	"[1,2]"
+NonEmpty.length	int (NonEmpty.length (NonEmpty.NonEmpty 1 [2, 3]))	"3"
+NonEmpty.reverse	nonEmpty int (NonEmpty.reverse (NonEmpty.NonEmpty 1 [2, 3]))	"[3,2,1]"
+NonEmpty.map	nonEmpty int (NonEmpty.map (\x -> x * 10) (NonEmpty.NonEmpty 1 [2, 3]))	"[10,20,30]"
+NonEmpty.foldl1	int (NonEmpty.foldl1 minus (NonEmpty.NonEmpty 10 [2, 3]))	"5"
+NonEmpty.foldr1	int (NonEmpty.foldr1 minus (NonEmpty.NonEmpty 10 [2, 3]))	"11"
+NonEmpty.minimum	NonEmpty.minimum	E09008
+NonEmpty.maximum	NonEmpty.maximum	E09008
+NonEmpty.cons	nonEmpty int (NonEmpty.cons 0 (NonEmpty.NonEmpty 1 [2]))	"[0,1,2]"
+NonEmpty.uncons	pair int (maybeOf (nonEmpty int)) (NonEmpty.uncons (NonEmpty.NonEmpty 1 [2, 3]))	"(1,some [2,3])"
+NonEmpty.uncons	pair int (maybeOf (nonEmpty int)) (NonEmpty.uncons (NonEmpty.NonEmpty 1 []))	"(1,none)"
+NonEmpty.append	nonEmpty int (NonEmpty.append (NonEmpty.NonEmpty 1 [2]) (NonEmpty.NonEmpty 3 [4]))	"[1,2,3,4]"
+NonEmpty.sort1	NonEmpty.sort1	E09008
+NonEmpty.group1	NonEmpty.group1	E09008
+Maybe.catMaybes	ints (Maybe.catMaybes [Just 1, Nothing, Just 3])	"[1,3]"
+Maybe.maybeToList	ints (Maybe.maybeToList (Just 3))	"[3]"
+Maybe.maybeToList	ints (Maybe.maybeToList Nothing)	"[]"
+Either.fromLeft	int (Either.fromLeft (whole 9) leftOne)	"1"
+Either.fromLeft	int (Either.fromLeft (whole 9) rightA)	"9"
+Either.fromRight	char (Either.fromRight 'z' rightA)	"a"
+Either.fromRight	char (Either.fromRight 'z' leftOne)	"z"
+Either.lefts	ints (Either.lefts [leftOne, rightA, Left (whole 3)])	"[1,3]"
+Either.rights	chars (Either.rights [leftOne, rightA, Right 'b'])	"[a,b]"
+Either.partitionEithers	pair ints chars (Either.partitionEithers [Left 1, Right 'a', Left 2, Right 'b'])	"([1,2],[a,b])"
+Either.mapLeft	eitherOf int char (Either.mapLeft (\x -> x * 10) leftOne)	"left 10"
+Either.mapLeft	eitherOf int char (Either.mapLeft (\x -> x * 10) rightA)	"right a"
+Either.fromLeftWith	int (Either.fromLeftWith Char.ord leftOne)	"1"
+Either.fromLeftWith	int (Either.fromLeftWith Char.ord rightA)	"97"
+Either.fromRightWith	char (Either.fromRightWith (\_ -> 'z') leftOne)	"z"
+Either.fromRightWith	char (Either.fromRightWith (\_ -> 'z') rightA)	"a"
+Void.absurd	int (List.length (7 : List.map Void.absurd noVoids))	"1"
+Function.on	int (Function.on minus (\x -> x * 10) 5 2)	"30"
+Function.pipe	int (Function.pipe 3 (\x -> x * 10))	"30"
+Function.fix	int (Function.fix (\self n -> n <= 0 ? whole 1 : n * self (n - 1)) (whole 5))	"120"
+Function.bracket	Function.bracket	E09008
+Function.bracketEither	Function.bracketEither	E09008
+Function.bracketExcept	Function.bracketExcept	E09008
+Tuple.swap	pair char int (Tuple.swap (1, 'a'))	"(a,1)"
+Char.ord	int (Char.ord '😀')	"128512"
+Char.chr	maybeOf char (Char.chr 26085)	"some 日"
+Char.chr	maybeOf char (Char.chr 55296)	"none"
+Char.chr	maybeOf char (Char.chr 1114112)	"none"
+Char.chr	maybeOf char (Char.chr (0 - 1))	"none"
+Char.isAlpha	Char.isAlpha	E09008
+Char.isDigit	marks Char.isDigit "/09:a٣"	"[no,yes,yes,no,no,no]"
+Char.isAlphaNum	Char.isAlphaNum	E09008
+Char.isSpace	Char.isSpace	E09008
+Char.isUpper	Char.isUpper	E09008
+Char.isLower	Char.isLower	E09008
+Char.toUpper	Char.toUpper	E09008
+Char.toLower	Char.toLower	E09008
+Char.isHexDigit	marks Char.isHexDigit "/09:@AFG`afgＡ"	"[no,yes,yes,no,no,yes,yes,no,no,yes,yes,no,no]"
+Char.isOctDigit	marks Char.isOctDigit "/0789"	"[no,yes,yes,no,no]"
+Char.isControl	Char.isControl	E09008
+Char.isPrint	Char.isPrint	E09008
+Char.digitToInt	list (maybeOf int) (List.map Char.digitToInt ['0', '9', 'a', 'F', 'g', '/'])	"[some 0,some 9,some 10,some 15,none,none]"
+Char.intToDigit	list (maybeOf char) (List.map Char.intToDigit [0, 9, 10, 15, 16, 0 - 1])	"[some 0,some 9,some a,some f,none,none]"
+String.length	int (String.length "aé日😀")	"4"
+String.null	bool (String.null "")	"yes"
+String.null	bool (String.null "a")	"no"
+String.concat	text (String.concat ["a", "", "日本"])	"'a日本'"
+String.intercalate	text (String.intercalate ", " ["a", "b", "c"])	"'a, b, c'"
+String.split	list text (String.split "," "a,,b,")	"['a','','b','']"
+String.split	list text (String.split "," "")	"['']"
+String.split	list text (String.split "" "a日b")	"['a','日','b']"
+String.split	list text (String.split "aa" "aaaXaa")	"['','aX','']"
+String.trim	text (String.trim " \t\u{3000}a b\n ")	"'a b'"
+String.toUpper	String.toUpper	E09008
+String.toLower	String.toLower	E09008
+String.startsWith	bool (String.startsWith "日" "日本")	"yes"
+String.startsWith	bool (String.startsWith "本" "日本")	"no"
+String.endsWith	bool (String.endsWith "本" "日本")	"yes"
+String.endsWith	bool (String.endsWith "日" "日本")	"no"
+String.contains	bool (String.contains "bc" "abcd")	"yes"
+String.contains	bool (String.contains "" "abcd")	"yes"
+String.contains	bool (String.contains "cb" "abcd")	"no"
+String.replace	text (String.replace "aa" "b" "aaaaa")	"'bba'"
+String.replace	text (String.replace "" "-" "ab")	"'-a-b-'"
+String.replace	text (String.replace "x" "-" "ab")	"'ab'"
+String.chars	list int (List.map Char.ord (String.chars "aé日😀"))	"[97,233,26085,128512]"
+String.fromChars	text (String.fromChars ['a', 'é', '日', '😀'])	"'aé日😀'"
+String.take	text (String.take 2 "日本語")	"'日本'"
+String.take	text (String.take (0 - 1) "日本語")	"''"
+String.take	text (String.take 9 "日本語")	"'日本語'"
+String.drop	text (String.drop 2 "日本語")	"'語'"
+String.drop	text (String.drop (0 - 1) "日本語")	"'日本語'"
+String.drop	text (String.drop 9 "日本語")	"''"
+String.reverse	text (String.reverse "aé日😀")	"'😀日éa'"
+String.append	text (String.append "日" "本")	"'日本'"
+String.fromChar	text (String.fromChar '😀')	"'😀'"
+String.fromInt	String.fromInt	E09008
+String.fromNat	String.fromNat	E09008
+String.fromRat	String.fromRat	E09008
+String.join	text (String.join "-" ["a", "b"])	"'a-b'"
+String.toNat	String.toNat	E09008
+Symbol.name	text (Symbol.name :north)	"'north'"
+Symbol.fromString	text (Symbol.name (Symbol.fromString "south"))	"'south'"
+Bytes.empty	int (Bytes.length Bytes.empty + 1)	"1"
+Bytes.singleton	octets (Bytes.singleton 200)	"[200]"
+Bytes.fromList	octets (Bytes.fromList [0, 128, 255])	"[0,128,255]"
+Bytes.toList	list int (Bytes.toList bytes)	"[1,2,3,4]"
+Bytes.fromString	octets (Bytes.fromString "aé")	"[97,195,169]"
+Bytes.toString	maybeOf text (Bytes.toString (Bytes.fromString "日"))	"some '日'"
+Bytes.toString	maybeOf text (Bytes.toString (Bytes.fromList [255]))	"none"
+Bytes.length	int (Bytes.length bytes)	"4"
+Bytes.null	bool (Bytes.null Bytes.empty)	"yes"
+Bytes.null	bool (Bytes.null bytes)	"no"
+Bytes.concat	octets (Bytes.concat bytes (Bytes.singleton 9))	"[1,2,3,4,9]"
+Bytes.concatList	octets (Bytes.concatList [bytes, Bytes.empty, bytes])	"[1,2,3,4,1,2,3,4]"
+Bytes.slice	octets (Bytes.slice 1 2 bytes)	"[2]"
+Bytes.index	maybeOf int (Bytes.index bytes 2)	"some 3"
+Bytes.index	maybeOf int (Bytes.index bytes 4)	"none"
+Bytes.sha256	Bytes.sha256	E09008
+ByteString.empty	octetsOf (ByteString.cons 1 ByteString.empty)	"[1]"
+ByteString.singleton	octetsOf (ByteString.singleton 200)	"[200]"
+ByteString.pack	octetsOf (ByteString.pack [0, 128, 255])	"[0,128,255]"
+ByteString.unpack	list int (ByteString.unpack packed)	"[1,2,3,4]"
+ByteString.fromBytes	octetsOf (ByteString.fromBytes bytes)	"[1,2,3,4]"
+ByteString.toBytes	octets (ByteString.toBytes packed)	"[1,2,3,4]"
+ByteString.null	bool (ByteString.null ByteString.empty)	"yes"
+ByteString.null	bool (ByteString.null packed)	"no"
+ByteString.length	int (ByteString.length packed)	"4"
+ByteString.head	maybeOf int (ByteString.head packed)	"some 1"
+ByteString.last	maybeOf int (ByteString.last packed)	"some 4"
+ByteString.tail	maybeOf octetsOf (ByteString.tail packed)	"some [2,3,4]"
+ByteString.init	maybeOf octetsOf (ByteString.init packed)	"some [1,2,3]"
+ByteString.uncons	maybeOf (pair int octetsOf) (ByteString.uncons packed)	"some (1,[2,3,4])"
+ByteString.unsnoc	maybeOf (pair octetsOf int) (ByteString.unsnoc packed)	"some ([1,2,3],4)"
+ByteString.index	maybeOf int (ByteString.index packed 1)	"some 2"
+ByteString.slice	octetsOf (ByteString.slice 1 2 packed)	"[2]"
+ByteString.cons	octetsOf (ByteString.cons 9 packed)	"[9,1,2,3,4]"
+ByteString.snoc	octetsOf (ByteString.snoc packed 9)	"[1,2,3,4,9]"
+ByteString.append	octetsOf (ByteString.append packed packed)	"[1,2,3,4,1,2,3,4]"
+ByteString.concat	octetsOf (ByteString.concat [packed, packed])	"[1,2,3,4,1,2,3,4]"
+ByteString.intercalate	octetsOf (ByteString.intercalate (ByteString.pack [0]) [packed, packed])	"[1,2,3,4,0,1,2,3,4]"
+ByteString.reverse	octetsOf (ByteString.reverse packed)	"[4,3,2,1]"
+ByteString.map	octetsOf (ByteString.map (\x -> x + 1) packed)	"[2,3,4,5]"
+ByteString.filter	octetsOf (ByteString.filter (\x -> x > 1) packed)	"[2,3,4]"
+ByteString.foldl'	int (ByteString.foldl' minus 100 packed)	"90"
+ByteString.foldr	int (ByteString.foldr minus 100 packed)	"98"
+ByteString.any	bool (ByteString.any (\x -> x > 3) packed)	"yes"
+ByteString.all	bool (ByteString.all (\x -> x > 1) packed)	"no"
+ByteString.all	bool (ByteString.all (\x -> x > 0) packed)	"yes"
+ByteString.elem	bool (ByteString.elem 3 packed)	"yes"
+ByteString.notElem	bool (ByteString.notElem 9 packed)	"yes"
+ByteString.find	maybeOf int (ByteString.find (\x -> x > 1) packed)	"some 2"
+ByteString.partition	pair octetsOf octetsOf (ByteString.partition (\x -> x > 2) packed)	"([3,4],[1,2])"
+ByteString.take	octetsOf (ByteString.take 2 packed)	"[1,2]"
+ByteString.drop	octetsOf (ByteString.drop 2 packed)	"[3,4]"
+ByteString.splitAt	pair octetsOf octetsOf (ByteString.splitAt 1 packed)	"([1],[2,3,4])"
+ByteString.takeWhile	octetsOf (ByteString.takeWhile (\x -> x < 3) packed)	"[1,2]"
+ByteString.dropWhile	octetsOf (ByteString.dropWhile (\x -> x < 3) packed)	"[3,4]"
+ByteString.span	pair octetsOf octetsOf (ByteString.span (\x -> x < 3) packed)	"([1,2],[3,4])"
+ByteString.break	pair octetsOf octetsOf (ByteString.break (\x -> x > 1) packed)	"([1],[2,3,4])"
+ByteString.split	list octetsOf (ByteString.split 2 packed)	"[[1],[3,4]]"
+ByteString.splitWith	list octetsOf (ByteString.splitWith (\x -> x == 3) packed)	"[[1,2],[4]]"
+ByteString.isPrefixOf	bool (ByteString.isPrefixOf (ByteString.pack [1, 2]) packed)	"yes"
+ByteString.isSuffixOf	bool (ByteString.isSuffixOf (ByteString.pack [3, 4]) packed)	"yes"
+ByteString.isInfixOf	bool (ByteString.isInfixOf (ByteString.pack [2, 3]) packed)	"yes"
+ByteString.stripPrefix	maybeOf octetsOf (ByteString.stripPrefix (ByteString.pack [1]) packed)	"some [2,3,4]"
+ByteString.stripSuffix	maybeOf octetsOf (ByteString.stripSuffix (ByteString.pack [4]) packed)	"some [1,2,3]"
+ByteString.Char8.empty	ByteString.Char8.empty	E09008
+ByteString.Char8.singleton	ByteString.Char8.singleton	E09008
+ByteString.Char8.pack	ByteString.Char8.pack	E09008
+ByteString.Char8.unpack	ByteString.Char8.unpack	E09008
+ByteString.Char8.cons	ByteString.Char8.cons	E09008
+ByteString.Char8.snoc	ByteString.Char8.snoc	E09008
+ByteString.Char8.head	ByteString.Char8.head	E09008
+ByteString.Char8.index	ByteString.Char8.index	E09008
+ByteString.Char8.lines	ByteString.Char8.lines	E09008
+ByteString.Char8.unlines	ByteString.Char8.unlines	E09008
+ByteString.Char8.words	ByteString.Char8.words	E09008
+ByteString.Char8.unwords	ByteString.Char8.unwords	E09008
+ByteString.Char8.readInt	ByteString.Char8.readInt	E09008
+Text.empty	int (Text.length (Text.snoc Text.empty 'a'))	"1"
+Text.singleton	textOf (Text.singleton '日')	"'日'"
+Text.pack	textOf (Text.pack "日本")	"'日本'"
+Text.unpack	text (Text.unpack sample)	"'aé日😀'"
+Text.null	bool (Text.null Text.empty)	"yes"
+Text.null	bool (Text.null sample)	"no"
+Text.length	int (Text.length sample)	"4"
+Text.compareLength	ordering (Text.compareLength sample 3)	"gt"
+Text.compareLength	ordering (Text.compareLength sample 9)	"lt"
+Text.head	maybeOf char (Text.head sample)	"some a"
+Text.last	maybeOf char (Text.last sample)	"some 😀"
+Text.tail	maybeOf textOf (Text.tail sample)	"some 'é日😀'"
+Text.init	maybeOf textOf (Text.init sample)	"some 'aé日'"
+Text.uncons	maybeOf (pair char textOf) (Text.uncons sample)	"some (a,'é日😀')"
+Text.unsnoc	maybeOf (pair textOf char) (Text.unsnoc sample)	"some ('aé日',😀)"
+Text.index	maybeOf char (Text.index sample 2)	"some 日"
+Text.index	maybeOf char (Text.index sample 9)	"none"
+Text.cons	textOf (Text.cons 'x' sample)	"'xaé日😀'"
+Text.snoc	textOf (Text.snoc sample 'x')	"'aé日😀x'"
+Text.append	textOf (Text.append sample sample)	"'aé日😀aé日😀'"
+Text.concat	textOf (Text.concat [sample, Text.empty, sample])	"'aé日😀aé日😀'"
+Text.intercalate	textOf (Text.intercalate (Text.pack ", ") [sample, sample])	"'aé日😀, aé日😀'"
+Text.reverse	textOf (Text.reverse sample)	"'😀日éa'"
+Text.map	textOf (Text.map (\c -> c == 'a' ? '日' : c) sample)	"'日é日😀'"
+Text.filter	textOf (Text.filter (\c -> c == 'a') sample)	"'a'"
+Text.foldl'	int (Text.foldl' (\n c -> n * 2 + Char.ord c) (whole 0) (Text.pack "abc"))	"683"
+Text.foldr	int (Text.foldr (\c n -> n * 2 + Char.ord c) (whole 0) (Text.pack "abc"))	"689"
+Text.any	bool (Text.any (\c -> c == '日') sample)	"yes"
+Text.all	bool (Text.all (\c -> c == 'a') sample)	"no"
+Text.all	bool (Text.all (\c -> c == 'a') (Text.pack "aa"))	"yes"
+Text.find	maybeOf char (Text.find (\c -> c == '日') sample)	"some 日"
+Text.take	textOf (Text.take 2 sample)	"'aé'"
+Text.drop	textOf (Text.drop 2 sample)	"'日😀'"
+Text.splitAt	pair textOf textOf (Text.splitAt 2 sample)	"('aé','日😀')"
+Text.takeEnd	textOf (Text.takeEnd 2 sample)	"'日😀'"
+Text.dropEnd	textOf (Text.dropEnd 2 sample)	"'aé'"
+Text.takeWhile	textOf (Text.takeWhile Char.isHexDigit (Text.pack "abxc"))	"'ab'"
+Text.dropWhile	textOf (Text.dropWhile Char.isHexDigit (Text.pack "abxc"))	"'xc'"
+Text.takeWhileEnd	textOf (Text.takeWhileEnd Char.isHexDigit (Text.pack "abxc"))	"'c'"
+Text.dropWhileEnd	textOf (Text.dropWhileEnd Char.isHexDigit (Text.pack "abxc"))	"'abx'"
+Text.span	pair textOf textOf (Text.span Char.isHexDigit (Text.pack "abxc"))	"('ab','xc')"
+Text.break	pair textOf textOf (Text.break Char.isDigit (Text.pack "ab1c"))	"('ab','1c')"
+Text.strip	textOf (Text.strip (Text.pack " \u{3000}a b\n"))	"'a b'"
+Text.stripStart	textOf (Text.stripStart (Text.pack " a "))	"'a '"
+Text.stripEnd	textOf (Text.stripEnd (Text.pack " a "))	"' a'"
+Text.toLower	Text.toLower	E09008
+Text.toUpper	Text.toUpper	E09008
+Text.toCaseFold	Text.toCaseFold	E09008
+Text.lines	ints (List.map Text.length (Text.lines (Text.pack ("a" ++ carriageReturn ++ "\nb\n"))))	"[2,1]"
+Text.unlines	textOf (Text.unlines [sample, sample])	"'aé日😀\naé日😀\n'"
+Text.words	list textOf (Text.words (Text.pack " a  日\tb "))	"['a','日','b']"
+Text.unwords	textOf (Text.unwords [sample, sample])	"'aé日😀 aé日😀'"
+Text.chunksOf	list textOf (Text.chunksOf 2 (Text.pack "abc日e"))	"['ab','c日','e']"
+Text.splitOn	list textOf (Text.splitOn (Text.pack ",") (Text.pack "a,,b"))	"['a','','b']"
+Text.breakOn	pair textOf textOf (Text.breakOn (Text.pack "=") (Text.pack "k=v=w"))	"('k','=v=w')"
+Text.breakOnEnd	pair textOf textOf (Text.breakOnEnd (Text.pack "=") (Text.pack "k=v=w"))	"('k=v=','w')"
+Text.replace	textOf (Text.replace (Text.pack "aa") (Text.pack "b") (Text.pack "aaaaa"))	"'bba'"
+Text.count	int (Text.count (Text.pack "aa") (Text.pack "aaaaa"))	"2"
+Text.isPrefixOf	bool (Text.isPrefixOf (Text.pack "a") sample)	"yes"
+Text.isSuffixOf	bool (Text.isSuffixOf (Text.pack "a") sample)	"no"
+Text.isSuffixOf	bool (Text.isSuffixOf (Text.pack "😀") sample)	"yes"
+Text.isInfixOf	bool (Text.isInfixOf (Text.pack "é日") sample)	"yes"
+Text.stripPrefix	maybeOf textOf (Text.stripPrefix (Text.pack "a") sample)	"some 'é日😀'"
+Text.stripSuffix	maybeOf textOf (Text.stripSuffix (Text.pack "😀") sample)	"some 'aé日'"
+Text.justifyLeft	textOf (Text.justifyLeft 6 '.' sample)	"'aé日😀..'"
+Text.justifyRight	textOf (Text.justifyRight 6 '.' sample)	"'..aé日😀'"
+Text.center	textOf (Text.center 7 '.' sample)	"'.aé日😀..'"
+Text.Encoding.encodeUtf8	octetsOf (Text.Encoding.encodeUtf8 (Text.pack "aé"))	"[97,195,169]"
+Text.Encoding.decodeUtf8	maybeOf textOf (Text.Encoding.decodeUtf8 (Text.Encoding.encodeUtf8 sample))	"some 'aé日😀'"
+Text.Encoding.decodeUtf8Lenient	textOf (Text.Encoding.decodeUtf8Lenient (ByteString.pack [97, 255, 98]))	"'a�b'"
+Map.empty	Map.empty	E09008
+Map.singleton	Map.singleton	E09008
+Map.insert	Map.insert	E09008
+Map.lookup	Map.lookup	E09008
+Map.delete	Map.delete	E09008
+Map.member	Map.member	E09008
+Map.size	Map.size	E09008
+Map.null	Map.null	E09008
+Map.fromList	Map.fromList	E09008
+Map.toList	Map.toList	E09008
+Map.keys	Map.keys	E09008
+Map.elems	Map.elems	E09008
+Map.map	Map.map	E09008
+Map.union	Map.union	E09008
+Map.unionWith	Map.unionWith	E09008
+Map.intersection	Map.intersection	E09008
+Map.intersectionWith	Map.intersectionWith	E09008
+Map.difference	Map.difference	E09008
+Map.filter	Map.filter	E09008
+Map.filterWithKey	Map.filterWithKey	E09008
+Map.mapWithKey	Map.mapWithKey	E09008
+Map.foldlWithKey	Map.foldlWithKey	E09008
+Map.foldrWithKey	Map.foldrWithKey	E09008
+Map.adjust	Map.adjust	E09008
+Map.update	Map.update	E09008
+Map.alter	Map.alter	E09008
+Map.findWithDefault	Map.findWithDefault	E09008
+Map.lookupMin	Map.lookupMin	E09008
+Map.lookupMax	Map.lookupMax	E09008
+Map.mapMaybe	Map.mapMaybe	E09008
+Set.empty	Set.empty	E09008
+Set.singleton	Set.singleton	E09008
+Set.insert	Set.insert	E09008
+Set.delete	Set.delete	E09008
+Set.member	Set.member	E09008
+Set.size	Set.size	E09008
+Set.null	Set.null	E09008
+Set.fromList	Set.fromList	E09008
+Set.toList	Set.toList	E09008
+Set.union	Set.union	E09008
+Set.intersection	Set.intersection	E09008
+Set.difference	Set.difference	E09008
+Set.isSubsetOf	Set.isSubsetOf	E09008
+Set.filter	Set.filter	E09008
+Set.map	Set.map	E09008
+Set.foldl'	Set.foldl'	E09008
+Set.foldr	Set.foldr	E09008
+Set.disjoint	Set.disjoint	E09008
+Set.isProperSubsetOf	Set.isProperSubsetOf	E09008
+Set.unions	Set.unions	E09008
+Set.lookupMin	Set.lookupMin	E09008
+Set.lookupMax	Set.lookupMax	E09008
+IntMap.empty	IntMap.empty	E09008
+IntMap.singleton	IntMap.singleton	E09008
+IntMap.insert	IntMap.insert	E09008
+IntMap.lookup	IntMap.lookup	E09008
+IntMap.delete	IntMap.delete	E09008
+IntMap.member	IntMap.member	E09008
+IntMap.size	IntMap.size	E09008
+IntMap.null	IntMap.null	E09008
+IntMap.union	IntMap.union	E09008
+IntMap.unionWith	IntMap.unionWith	E09008
+IntMap.intersection	IntMap.intersection	E09008
+IntMap.difference	IntMap.difference	E09008
+IntMap.foldlWithKey	IntMap.foldlWithKey	E09008
+IntMap.toList	IntMap.toList	E09008
+IntMap.fromList	IntMap.fromList	E09008
+IntSet.empty	IntSet.empty	E09008
+IntSet.singleton	IntSet.singleton	E09008
+IntSet.insert	IntSet.insert	E09008
+IntSet.delete	IntSet.delete	E09008
+IntSet.member	IntSet.member	E09008
+IntSet.size	IntSet.size	E09008
+IntSet.null	IntSet.null	E09008
+IntSet.union	IntSet.union	E09008
+IntSet.intersection	IntSet.intersection	E09008
+IntSet.difference	IntSet.difference	E09008
+IntSet.isSubsetOf	IntSet.isSubsetOf	E09008
+IntSet.toList	IntSet.toList	E09008
+IntSet.fromList	IntSet.fromList	E09008
+Sequence.empty	int (Sequence.length (Sequence.snoc Sequence.empty 5))	"1"
+Sequence.singleton	seqOf int (Sequence.singleton 5)	"[5]"
+Sequence.cons	seqOf int (Sequence.cons (whole 0) seq)	"[0,1,2,3,4,5]"
+Sequence.snoc	seqOf int (Sequence.snoc seq 9)	"[1,2,3,4,5,9]"
+Sequence.append	seqOf int (Sequence.append seq seq)	"[1,2,3,4,5,1,2,3,4,5]"
+Sequence.length	int (Sequence.length seq)	"5"
+Sequence.null	bool (Sequence.null seq)	"no"
+Sequence.null	bool (Sequence.null (Sequence.fromList []))	"yes"
+Sequence.viewl	viewLeft (Sequence.viewl seq)	"1[2,3,4,5]"
+Sequence.viewl	viewLeft (Sequence.viewl (Sequence.fromList []))	"empty"
+Sequence.viewr	viewRight (Sequence.viewr seq)	"[1,2,3,4]5"
+Sequence.viewr	viewRight (Sequence.viewr (Sequence.fromList []))	"empty"
+Sequence.index	maybeOf int (Sequence.index seq 2)	"some 3"
+Sequence.index	maybeOf int (Sequence.index seq 5)	"none"
+Sequence.index	maybeOf int (Sequence.index seq (0 - 1))	"none"
+Sequence.update	seqOf int (Sequence.update 1 (whole 99) seq)	"[1,99,3,4,5]"
+Sequence.update	seqOf int (Sequence.update 7 (whole 99) seq)	"[1,2,3,4,5]"
+Sequence.adjust	seqOf int (Sequence.adjust (\x -> x * 10) 3 seq)	"[1,2,3,40,5]"
+Sequence.adjust	seqOf int (Sequence.adjust (\x -> x * 10) (0 - 1) seq)	"[1,2,3,4,5]"
+Sequence.take	seqOf int (Sequence.take 2 seq)	"[1,2]"
+Sequence.take	seqOf int (Sequence.take 9 seq)	"[1,2,3,4,5]"
+Sequence.drop	seqOf int (Sequence.drop 2 seq)	"[3,4,5]"
+Sequence.drop	seqOf int (Sequence.drop (0 - 1) seq)	"[1,2,3,4,5]"
+Sequence.splitAt	pair (seqOf int) (seqOf int) (Sequence.splitAt 2 seq)	"([1,2],[3,4,5])"
+Sequence.reverse	seqOf int (Sequence.reverse seq)	"[5,4,3,2,1]"
+Sequence.fromList	seqOf int (Sequence.fromList [3, 1, 2])	"[3,1,2]"
+Sequence.toList	ints (Sequence.toList seq)	"[1,2,3,4,5]"
+Tree.rootLabel	int (Tree.rootLabel tree)	"1"
+Tree.subForest	list (treeOf int) (Tree.subForest tree)	"[2[4[]],3[]]"
+Tree.flatten	ints (Tree.flatten tree)	"[1,2,4,3]"
+Tree.levels	list ints (Tree.levels tree)	"[[1],[2,3],[4]]"
+Tree.unfoldTree	treeOf int (Tree.unfoldTree halves 5)	"5[3[1[],0[]],2[0[],-1[]]]"
+Tree.unfoldForest	list (treeOf int) (Tree.unfoldForest halves [2, 3])	"[2[0[],-1[]],3[1[],0[]]]"
+Graph.buildG	Graph.buildG	E09008
+Graph.vertices	Graph.vertices	E09008
+Graph.edges	Graph.edges	E09008
+Graph.topSort	Graph.topSort	E09008
+Graph.scc	Graph.scc	E09008
+Graph.reachable	Graph.reachable	E09008
+Graph.path	Graph.path	E09008
+Array.array	Array.array	E09008
+Array.listArray	Array.listArray	E09008
+Array.bounds	Array.bounds	E09008
+Array.at	Array.at	E09008
+Array.elems	Array.elems	E09008
+Array.indices	Array.indices	E09008
+Array.assocs	Array.assocs	E09008
+Array.accumArray	Array.accumArray	E09008
+Array.ixmap	Array.ixmap	E09008
+Array.denseFromList	Array.denseFromList	E09008
+Array.denseToList	Array.denseToList	E09008
+Array.denseLength	Array.denseLength	E09008
+Array.denseAt	Array.denseAt	E09008
+Array.denseSlice	Array.denseSlice	E09008
+Vec.head	int (Vec.head vec)	"1"
+Vec.tail	ints (Vec.toList (Vec.tail vec))	"[2,4]"
+Vec.append	ints (Vec.toList (Vec.append vec vec))	"[1,2,4,1,2,4]"
+Vec.zipWith	ints (Vec.toList (Vec.zipWith minus vec (Vec.reverse vec)))	"[-3,0,3]"
+Vec.index	int (Vec.index vec (Fin.FS Fin.FZ))	"2"
+Vec.toList	ints (Vec.toList vec)	"[1,2,4]"
+Vec.length	int (Vec.length vec)	"3"
+Vec.map	ints (Vec.toList (Vec.map (\x -> x * 10) vec))	"[10,20,40]"
+Vec.reverse	ints (Vec.toList (Vec.reverse vec))	"[4,2,1]"
+Vec.init	ints (Vec.toList (Vec.init vec))	"[1,2]"
+Vec.last	int (Vec.last vec)	"4"
+Vec.zip	list (pair int int) (Vec.toList (Vec.zip vec (Vec.reverse vec)))	"[(1,4),(2,2),(4,1)]"
+Vec.foldl	int (Vec.foldl minus 100 vec)	"93"
+Vec.foldr	int (Vec.foldr minus 100 vec)	"-97"
+Vec.snoc	ints (Vec.toList (Vec.snoc vec 9))	"[1,2,4,9]"
+Vec.replicate	ints (Vec.toList (Vec.replicate (Fin.SS (Fin.SS Fin.SZ)) 7))	"[7,7]"
+Vec.withReplicate	maybeOf int (Vec.withReplicate 3 7 (\v -> Vec.length v * 10))	"some 30"
+Vec.withReplicate	maybeOf int (Vec.withReplicate (0 - 1) 7 (\v -> Vec.length v * 10))	"none"
+Vec.safeIndex	maybeOf int (Vec.safeIndex vec 2)	"some 4"
+Vec.safeIndex	maybeOf int (Vec.safeIndex vec 3)	"none"
+Vec.safeIndex	maybeOf int (Vec.safeIndex vec (0 - 1))	"none"
+Fin.toInt	int (Fin.toInt (Fin.FS (Fin.FS Fin.FZ)))	"2"
+Fin.fromInt	maybeOf int (finOfThree 2)	"some 2"
+Fin.fromInt	maybeOf int (finOfThree 3)	"none"
+Fin.fromInt	maybeOf int (finOfThree (0 - 1))	"none"
+Fin.weaken	int (Fin.toInt (Fin.weaken (Fin.FS Fin.FZ)))	"1"
+Fin.absurd0	int (List.length (7 : List.map Fin.absurd0 noFins))	"1"
+Fin.fromIntBounded	maybeOf int (finBounded 1)	"some 1"
+Fin.fromIntBounded	maybeOf int (finBounded 2)	"none"
+Type.Equality.sym	int (Type.Equality.castWith (Type.Equality.sym Type.Equality.Refl) 3)	"3"
+Type.Equality.trans	int (Type.Equality.castWith (Type.Equality.trans Type.Equality.Refl Type.Equality.Refl) 4)	"4"
+Type.Equality.castWith	int (Type.Equality.castWith Type.Equality.Refl 5)	"5"
+Int.abs	int (Int.abs (0 - 5))	"5"
+Int.negate	int (Int.negate 5)	"-5"
+Int.signum	int (Int.signum (0 - 5))	"-1"
+Int.minBound8	Int.minBound8	E09008
+Int.maxBound8	Int.maxBound8	E09008
+Int.minBound16	Int.minBound16	E09008
+Int.maxBound16	Int.maxBound16	E09008
+Int.minBound32	Int.minBound32	E09008
+Int.maxBound32	Int.maxBound32	E09008
+Int.toInt8	Int.toInt8	E09008
+Int.toInt16	Int.toInt16	E09008
+Int.toInt32	Int.toInt32	E09008
+Int.toInt64	Int.toInt64	E09008
+Int.fromInt8	Int.fromInt8	E09008
+Int.fromInt16	Int.fromInt16	E09008
+Int.fromInt32	Int.fromInt32	E09008
+Int.fromInt64	Int.fromInt64	E09008
+Int.add8	Int.add8	E09008
+Int.sub8	Int.sub8	E09008
+Int.mul8	Int.mul8	E09008
+Int.add16	Int.add16	E09008
+Int.sub16	Int.sub16	E09008
+Int.mul16	Int.mul16	E09008
+Int.add32	Int.add32	E09008
+Int.sub32	Int.sub32	E09008
+Int.mul32	Int.mul32	E09008
+Int.add64	Int.add64	E09008
+Int.sub64	Int.sub64	E09008
+Int.mul64	Int.mul64	E09008
+Int.toRat	Int.toRat	E09008
+Word.fromNat	int (Word.fromNat 5)	"5"
+Word.toWord8	Word.toWord8	E09008
+Word.toWord16	Word.toWord16	E09008
+Word.toWord32	Word.toWord32	E09008
+Word.toWord64	Word.toWord64	E09008
+Word.minBound8	Word.minBound8	E09008
+Word.maxBound8	Word.maxBound8	E09008
+Word.minBound16	Word.minBound16	E09008
+Word.maxBound16	Word.maxBound16	E09008
+Word.minBound32	Word.minBound32	E09008
+Word.maxBound32	Word.maxBound32	E09008
+Word.minBound64	Word.minBound64	E09008
+Word.maxBound64	Word.maxBound64	E09008
+Word.fromWord8	Word.fromWord8	E09008
+Word.fromWord16	Word.fromWord16	E09008
+Word.fromWord32	Word.fromWord32	E09008
+Word.fromWord64	Word.fromWord64	E09008
+Word.add8	Word.add8	E09008
+Word.sub8	Word.sub8	E09008
+Word.mul8	Word.mul8	E09008
+Word.add16	Word.add16	E09008
+Word.sub16	Word.sub16	E09008
+Word.mul16	Word.mul16	E09008
+Word.add32	Word.add32	E09008
+Word.sub32	Word.sub32	E09008
+Word.mul32	Word.mul32	E09008
+Word.add64	Word.add64	E09008
+Word.sub64	Word.sub64	E09008
+Word.mul64	Word.mul64	E09008
+Bits.bitAnd	Bits.bitAnd	E09008
+Bits.bitOr	Bits.bitOr	E09008
+Bits.bitXor	Bits.bitXor	E09008
+Bits.bitNot	Bits.bitNot	E09008
+Bits.shiftL	Bits.shiftL	E09008
+Bits.shiftR	Bits.shiftR	E09008
+Bits.popCount	Bits.popCount	E09008
+Bits.testBit	Bits.testBit	E09008
+Bits.setBit	Bits.setBit	E09008
+Bits.clearBit	Bits.clearBit	E09008
+Bits.complementBit	Bits.complementBit	E09008
+Bits.bitSize	Bits.bitSize	E09008
+Bits.rotateL	Bits.rotateL	E09008
+Bits.rotateR	Bits.rotateR	E09008
+Ratio.make	Ratio.make	E09008
+Ratio.fromInt	Ratio.fromInt	E09008
+Ratio.numerator	Ratio.numerator	E09008
+Ratio.denominator	Ratio.denominator	E09008
+Ratio.recip	Ratio.recip	E09008
+Ratio.properFraction	Ratio.properFraction	E09008
+Ratio.floor	Ratio.floor	E09008
+Ratio.ceiling	Ratio.ceiling	E09008
+Ratio.truncate	Ratio.truncate	E09008
+Ratio.round	Ratio.round	E09008
+String.map	text (String.map (\c -> c == 'a' ? '日' : c) "aéa")	"'日é日'"
+Bool.bool	int (Bool.bool 1 2 True)	"2"
+Bool.bool	int (Bool.bool 1 2 False)	"1"

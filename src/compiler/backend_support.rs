@@ -1,0 +1,178 @@
+//! Rejects references to standard library functions that a native or Wasm target cannot run
+//! (Emet ADR 0157).
+//!
+//! A function is supported when no builtin that the code generator lacks remains after the
+//! lowering, so there is no list of functions to maintain.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::mcore::StdReference;
+use super::mcore_ir::{FrontendCoreModule, FrontendExpr, expr_any};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+
+const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
+
+/// The functions and the unsupported builtins that one function refers to.
+#[derive(Default)]
+struct Uses {
+    funcs: BTreeSet<String>,
+    unsupported: BTreeSet<String>,
+}
+
+struct CallGraph {
+    uses: BTreeMap<String, Uses>,
+}
+
+impl CallGraph {
+    fn new(module: &FrontendCoreModule) -> Self {
+        let defined: BTreeSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
+        let arities: BTreeMap<&str, usize> = module
+            .builtins
+            .iter()
+            .map(|b| (b.name.as_str(), b.arity))
+            .collect();
+        let uses = module
+            .funcs
+            .iter()
+            .map(|f| {
+                let uses = std::cell::RefCell::new(Uses::default());
+                expr_any(&f.body, &|e| {
+                    let mut uses = uses.borrow_mut();
+                    match e {
+                        FrontendExpr::BuiltinCall { name, args } => {
+                            if !mimoid::builtins::is_backend_builtin(name, args.len()) {
+                                uses.unsupported.insert(name.clone());
+                            }
+                        }
+                        FrontendExpr::App { func, .. }
+                        | FrontendExpr::Closure { func, .. }
+                        | FrontendExpr::Var(func) => {
+                            if defined.contains(func.as_str()) {
+                                uses.funcs.insert(func.clone());
+                            } else if let Some(arity) = arities.get(func.as_str())
+                                && !matches!(e, FrontendExpr::Var(_))
+                                && !mimoid::builtins::is_backend_builtin(func, *arity)
+                            {
+                                uses.unsupported.insert(func.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    false
+                });
+                (f.name.clone(), uses.into_inner())
+            })
+            .collect();
+        Self { uses }
+    }
+
+    /// `roots` and every function that they reach.
+    fn reachable<'a>(&'a self, roots: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<&str> = roots.collect();
+        while let Some(name) = pending.pop() {
+            if let Some(uses) = self.uses.get(name)
+                && seen.insert(name)
+            {
+                pending.extend(uses.funcs.iter().map(String::as_str));
+            }
+        }
+        seen
+    }
+
+    fn unsupported_from<'a>(&'a self, roots: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+        roots
+            .iter()
+            .flat_map(|name| &self.uses[*name].unsupported)
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// Reports every reference of the user, reachable from an entry of `module`, to a function
+/// that the code generator cannot run. Otherwise removes the unreachable functions that use
+/// such a function, which the code generator would reject, and returns whether it removed any.
+pub(crate) fn check_backend_support(
+    module: &mut FrontendCoreModule,
+    references: &[StdReference],
+) -> Result<bool, DiagnosticBag> {
+    let graph = CallGraph::new(module);
+    let reachable = graph.reachable(
+        module
+            .funcs
+            .iter()
+            .filter(|f| f.is_pub || f.name == "main")
+            .map(|f| f.name.as_str()),
+    );
+    let missing = graph.unsupported_from(&reachable);
+    if missing.is_empty() {
+        let removed: BTreeSet<String> = graph
+            .uses
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !reachable.contains(name))
+            .filter(|name| {
+                let from = graph.reachable(std::iter::once(*name));
+                !graph.unsupported_from(&from).is_empty()
+            })
+            .map(str::to_owned)
+            .collect();
+        module.funcs.retain(|f| !removed.contains(&f.name));
+        return Ok(!removed.is_empty());
+    }
+
+    let mut found: BTreeMap<(String, usize, usize, &str), &StdReference> = BTreeMap::new();
+    for reference in references {
+        let Some(uses) = graph.uses.get(&reference.caller) else {
+            continue;
+        };
+        if !reachable.contains(reference.caller.as_str()) {
+            continue;
+        }
+        let names: BTreeSet<&str> = if uses.unsupported.contains(&reference.callee) {
+            BTreeSet::from([reference.callee.as_str()])
+        } else if uses.funcs.contains(&reference.callee) {
+            graph.unsupported_from(&graph.reachable(std::iter::once(reference.callee.as_str())))
+        } else {
+            continue;
+        };
+        let file = reference
+            .span
+            .as_ref()
+            .map_or(reference.module_id.as_str(), |s| s.file.as_str());
+        for name in names {
+            found
+                .entry((
+                    file.to_owned(),
+                    reference.range.start,
+                    reference.range.end,
+                    name,
+                ))
+                .or_insert(reference);
+        }
+    }
+
+    let mut bag = DiagnosticBag::new();
+    let no_span = || Span::new("<mcore-ir>", 1, 1, ByteRange::new(0, 0));
+    for ((_, _, _, name), reference) in &found {
+        bag.push(unsupported(
+            name,
+            reference.span.clone().unwrap_or_else(no_span),
+        ));
+    }
+    if found.is_empty() {
+        // Code that the user did not write, such as an imported Haskell function.
+        for name in missing {
+            bag.push(unsupported(name, no_span()));
+        }
+    }
+    Err(bag)
+}
+
+fn unsupported(name: &str, span: Span) -> Diagnostic {
+    Diagnostic::error(
+        CODE_UNSUPPORTED_FUNCTION,
+        span,
+        format!("`{name}` is not supported on this target"),
+    )
+}

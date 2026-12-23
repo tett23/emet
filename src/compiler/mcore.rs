@@ -5,6 +5,7 @@
 //! `where` bindings with cycle detection, and the 4-tier purity lattice
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
+pub(crate) mod appends;
 mod copies;
 mod evidence;
 mod lazy;
@@ -159,7 +160,13 @@ pub enum PrimOp {
     Le,
     Gt,
     Ge,
+    /// `++` on strings, or on operands whose type lowering does not know.
     Concat,
+    /// `++` on lists (Emet ADR 0157).
+    ListAppend,
+    /// `++` on operands whose type is a type variable. A compiled program cannot run it
+    /// (Emet ADR 0157).
+    UndecidedAppend,
     Cons,
 }
 
@@ -180,6 +187,8 @@ impl PrimOp {
             | Self::Gt
             | Self::Ge
             | Self::Concat
+            | Self::ListAppend
+            | Self::UndecidedAppend
             | Self::Cons => Purity::TotalPure,
         }
     }
@@ -201,7 +210,7 @@ impl PrimOp {
             Self::Le => "<=",
             Self::Gt => ">",
             Self::Ge => ">=",
-            Self::Concat => "++",
+            Self::Concat | Self::ListAppend | Self::UndecidedAppend => "++",
             Self::Cons => ":",
         }
     }
@@ -544,6 +553,48 @@ pub struct LoweredPackage {
     pub program: CoreProgram,
     pub func_constraints: BTreeMap<String, Vec<String>>,
     pub compiled_haskell: CompiledHaskellBundle,
+    /// The references to standard library functions in the user's modules
+    /// (Emet ADR 0157).
+    pub references: Vec<StdReference>,
+}
+
+/// A reference to a standard library function that the user wrote. The diagnostic of a
+/// function that the target does not support points at it (Emet ADR 0157).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdReference {
+    /// The lowered function that holds the reference.
+    pub caller: String,
+    /// The lowered name of the referenced function.
+    pub callee: String,
+    pub module_id: String,
+    pub range: ByteRange,
+    /// The file and position, once [`locate_std_references`] has seen the source.
+    pub span: Option<Span>,
+}
+
+/// Gives each reference its file and position. `locate` returns the file label and the
+/// source text of a module.
+pub fn locate_std_references(
+    references: &mut [StdReference],
+    locate: &dyn Fn(&str) -> Option<(String, String)>,
+) {
+    let mut sources: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+    for reference in references {
+        let source = sources
+            .entry(reference.module_id.clone())
+            .or_insert_with(|| locate(&reference.module_id));
+        if let Some((file, text)) = source
+            && reference.range.start <= reference.range.end
+            && reference.range.end <= text.len()
+        {
+            reference.span = Some(Span::from_source(
+                file.as_str(),
+                text,
+                reference.range.start,
+                reference.range.end,
+            ));
+        }
+    }
 }
 
 /// One module input passed to [`lower_modules_to_mcore`] in topological order.
@@ -668,9 +719,104 @@ struct LowerCtx {
     current_origin: Option<u32>,
     /// The origin without a site, shared by the other `lazy` thunks.
     generic_origin: Option<u32>,
+    /// The constructors of the standard modules that the modules import, which a
+    /// constructor of the user hides (Emet ADR 0157).
+    std_ctors: BTreeMap<String, CtorMeta>,
+    append_sites: appends::AppendSites,
+    references: Vec<StdReference>,
+}
+
+/// The constructors that the standard module `module` declares (Emet ADR 0157).
+fn std_module_ctors(module: &str) -> Vec<CtorMeta> {
+    let module = crate::stdlib::normalize_module_name(module);
+    let mut out = Vec::new();
+    for decl in crate::stdlib::parsed_stdlib_module(module)
+        .into_iter()
+        .flat_map(|m| &m.decls)
+    {
+        if let Decl::Data { name, ctors, .. } = &decl.node {
+            for (order, ctor) in ctors.iter().enumerate() {
+                let (arity, field_names) = ctor_arity_and_fields(&ctor.node.kind);
+                out.push(CtorMeta {
+                    type_name: name.clone(),
+                    type_module: None,
+                    ctor_name: ctor.node.name.clone(),
+                    tag: u32::try_from(order).unwrap_or(u32::MAX),
+                    order,
+                    arity,
+                    field_names,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn ctor_arity_and_fields(kind: &CtorKind) -> (usize, Option<Vec<String>>) {
+    match kind {
+        CtorKind::Positional(tys) => (tys.len(), None),
+        CtorKind::Record(fields) => (
+            fields.len(),
+            Some(fields.iter().map(|f| f.node.name.clone()).collect()),
+        ),
+        CtorKind::Gadt(ty) => (count_gadt_arity(&ty.node), None),
+    }
 }
 
 impl LowerCtx {
+    /// Records that the user refers to the function `callee` at `range`
+    /// (Emet ADR 0157).
+    fn record_reference(&mut self, callee: &str, range: Option<ByteRange>, scope: &FnLowerScope) {
+        // The user's own functions hold their references themselves.
+        let is_std = callee == appends::UNDECIDED
+            || callee.starts_with("__typeclass")
+            || (callee.contains('.') && !callee.starts_with("__"));
+        if is_std && let Some(range) = range {
+            self.references.push(StdReference {
+                caller: self.current_fn.clone(),
+                callee: callee.to_owned(),
+                module_id: scope.module_id.clone(),
+                range,
+                span: None,
+            });
+        }
+    }
+
+    /// The constructor that `segs` names through its standard module, unless the name is
+    /// an alias of another module (Emet ADR 0157).
+    fn qualified_std_ctor(&self, segs: &[String], scope: &FnLowerScope) -> Option<CtorMeta> {
+        let (name, module) = segs.split_last()?;
+        if module.is_empty()
+            || !name.starts_with(char::is_uppercase)
+            || !crate::stdlib::is_std_module(module)
+            || scope.qualified_aliases.contains_key(&module.join("::"))
+        {
+            return None;
+        }
+        let module = match module {
+            [first, rest @ ..] if first == "std" && !rest.is_empty() => rest,
+            _ => module,
+        };
+        std_module_ctors(&module.join("."))
+            .into_iter()
+            .find(|meta| meta.ctor_name == *name)
+    }
+
+    fn where_fn_name(
+        &mut self,
+        lifted: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> String {
+        let instance = span.and_then(|sp| {
+            self.class_sites
+                .get(&scope.module_id)?
+                .local_instances
+                .get(&sp)
+        });
+        self.append_sites.instance_name(lifted, instance)
+    }
+
     fn push_origin(&mut self, module_id: &str, site: Option<(String, ByteRange)>) -> u32 {
         let id = u32::try_from(self.origins.len()).unwrap_or(u32::MAX);
         self.origins.push(CoreOrigin::new(module_id, site));
@@ -706,6 +852,10 @@ impl LowerCtx {
                 fields,
             };
         };
+        self.apply_ctor(&meta, fields)
+    }
+
+    fn apply_ctor(&mut self, meta: &CtorMeta, fields: Vec<CoreExpr>) -> CoreExpr {
         let make_con = |fields| CoreExpr::MakeCon {
             type_name: meta.type_name.clone(),
             type_module: meta.type_module.clone(),
@@ -746,6 +896,7 @@ impl LowerCtx {
         self.ctors
             .get(ctor_name)
             .or_else(|| self.base_ctors.get(ctor_name))
+            .or_else(|| self.std_ctors.get(ctor_name))
     }
 
     /// The constructor that a pattern of the function being lowered names.
@@ -893,6 +1044,9 @@ fn lower_modules_to_mcore_internal(
         cafs: BTreeMap::new(),
         current_origin: None,
         generic_origin: None,
+        std_ctors: BTreeMap::new(),
+        append_sites: appends::AppendSites::default(),
+        references: Vec::new(),
     };
 
     if let Some(bundle) = haskell_bundle {
@@ -984,6 +1138,9 @@ fn lower_modules_to_mcore_internal(
                                 }
                             }
                         }
+                        for meta in std_module_ctors(&mod_name) {
+                            ctx.std_ctors.entry(meta.ctor_name.clone()).or_insert(meta);
+                        }
                         for exp in crate::stdlib::module_exports(&mod_name) {
                             mod_renames
                                 .entry(exp.name.to_owned())
@@ -1001,14 +1158,7 @@ fn lower_modules_to_mcore_internal(
                         Some(m_in.module_id.clone())
                     };
                     for (tag_idx, ctor) in ctors.iter().enumerate() {
-                        let (arity, field_names) = match &ctor.node.kind {
-                            CtorKind::Positional(tys) => (tys.len(), None),
-                            CtorKind::Record(fields) => (
-                                fields.len(),
-                                Some(fields.iter().map(|f| f.node.name.clone()).collect()),
-                            ),
-                            CtorKind::Gadt(ty) => (count_gadt_arity(&ty.node), None),
-                        };
+                        let (arity, field_names) = ctor_arity_and_fields(&ctor.node.kind);
                         let meta = CtorMeta {
                             type_name: name.clone(),
                             type_module: type_module.clone(),
@@ -1426,6 +1576,8 @@ fn lower_modules_to_mcore_internal(
     ctx.current_origin = None;
     ctx.lower_copies(&mut bag);
     funcs.extend(ctx.extra_funcs);
+    let mut references = ctx.references;
+    appends::specialize(&mut funcs, &ctx.append_sites, &mut references);
 
     if bag.has_errors(false) {
         Err(bag)
@@ -1437,6 +1589,9 @@ fn lower_modules_to_mcore_internal(
             merged.extend(ctx.ctors);
             merged
         };
+        for (name, meta) in ctx.std_ctors {
+            ctors.entry(name).or_insert(meta);
+        }
         let mut func_constraints = ctx.func_constraints;
         if resolve_stdlib_refs {
             resolve_reachable_stdlib_funcs(&mut funcs, &mut ctors, &mut func_constraints);
@@ -1456,6 +1611,7 @@ fn lower_modules_to_mcore_internal(
             },
             func_constraints,
             compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
+            references,
         })
     }
 }
@@ -1555,13 +1711,22 @@ fn collect_unresolved_func_refs(
     worklist: &mut Vec<String>,
 ) {
     visit_core_expr_mut(expr, &mut |node| {
-        if let CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } = node
-            && !defined.contains(func)
-        {
-            worklist.push(func.clone());
+        let func = match node {
+            CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } => func.as_str(),
+            CoreExpr::Prim {
+                op: PrimOp::ListAppend,
+                ..
+            } => LIST_APPEND,
+            _ => return,
+        };
+        if !defined.contains(func) {
+            worklist.push(func.to_owned());
         }
     });
 }
+
+/// The function that compiled programs call for `++` on lists (Emet ADR 0157).
+pub(crate) const LIST_APPEND: &str = "List.append";
 
 fn resolve_reachable_stdlib_funcs(
     funcs: &mut Vec<CoreFunc>,
@@ -3213,6 +3378,7 @@ fn lower_expr(
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
+        ctx.record_reference(&func, span, scope);
         ctx.ensure_typeclass_builtin(&func);
         if arity == 0 {
             return Ok(build_saturated_call(func, Vec::new(), 0, tail_pos));
@@ -3226,8 +3392,9 @@ fn lower_expr(
         Expr::Var(v) => {
             if let Some(wf) = scope.where_fns.get(v) {
                 let captures = wf.captures.iter().cloned().map(CoreExpr::Var).collect();
+                let func = wf.lifted_name.clone();
                 return Ok(CoreExpr::Closure {
-                    func: wf.lifted_name.clone(),
+                    func: ctx.where_fn_name(&func, span, scope),
                     captures,
                 });
             }
@@ -3243,6 +3410,7 @@ fn lower_expr(
                 resolved = copy;
             }
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
+                ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
                 if arity == 0 {
                     Ok(CoreExpr::App {
@@ -3261,6 +3429,9 @@ fn lower_expr(
             }
         }
         Expr::Qualified(segs) => {
+            if let Some(meta) = ctx.qualified_std_ctor(segs, scope) {
+                return Ok(ctx.apply_ctor(&meta, Vec::new()));
+            }
             if segs.len() >= 2
                 && let Some(sym) = segs.last()
             {
@@ -3294,6 +3465,7 @@ fn lower_expr(
                 &ctx.haskell_qualified_symbols,
             );
             if let Some(arity) = arity_opt {
+                ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
                 if arity == 0 {
                     Ok(CoreExpr::App {
@@ -3528,6 +3700,13 @@ fn lower_expr(
                             args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0)))],
                         });
                     }
+                }
+                if *other == BinOp::Concat {
+                    let ty =
+                        span.and_then(|sp| ctx.class_sites.get(&scope.module_id)?.appends.get(&sp));
+                    let lowered = ctx.append_sites.lower(ty, vec![l, r]);
+                    ctx.record_reference(appends::UNDECIDED, span, scope);
+                    return Ok(lowered);
                 }
                 Ok(CoreExpr::Prim {
                     op: map_binop(*other),
@@ -4134,6 +4313,7 @@ fn lower_app_chain(
         });
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
+        ctx.record_reference(&func, head_span, scope);
         ctx.ensure_typeclass_builtin(&func);
         return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
@@ -4159,10 +4339,12 @@ fn lower_app_chain(
                 let mut full_args: Vec<CoreExpr> =
                     wf.captures.iter().cloned().map(CoreExpr::Var).collect();
                 full_args.extend(args);
+                let lifted_name = wf.lifted_name.clone();
+                let arity = wf.own_arity + wf.captures.len();
                 return Ok(build_saturated_call(
-                    wf.lifted_name.clone(),
+                    ctx.where_fn_name(&lifted_name, head_span, scope),
                     full_args,
-                    wf.own_arity + wf.captures.len(),
+                    arity,
                     tail_pos,
                 ));
             }
@@ -4247,6 +4429,7 @@ fn lower_app_chain(
             }
 
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
+                ctx.record_reference(&resolved, head_span, scope);
                 return Ok(lower_known_application(
                     ctx, resolved, args, arity, tail_pos,
                 ));
@@ -4259,6 +4442,9 @@ fn lower_app_chain(
             })
         }
         Expr::Qualified(segs) => {
+            if let Some(meta) = ctx.qualified_std_ctor(segs, scope) {
+                return Ok(ctx.apply_ctor(&meta, args));
+            }
             if segs.len() >= 2
                 && let Some(sym) = segs.last()
             {
@@ -4292,6 +4478,7 @@ fn lower_app_chain(
                 &ctx.haskell_qualified_symbols,
             );
             if let Some(arity) = arity_opt {
+                ctx.record_reference(&resolved, head_span, scope);
                 return Ok(lower_known_application(
                     ctx, resolved, args, arity, tail_pos,
                 ));

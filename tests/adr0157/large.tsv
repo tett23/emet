@@ -1,0 +1,74 @@
+# Function, expression of type `Int` over 100,000 elements, and its value (Emet ADR 0157 I9).
+# `count` and `lastOf` stand for `List.length` and `List.last`, whose compiled bodies copy
+# the rest of the list for each element on the VM.
+List.append	count (List.append big big)	200000
+List.scanl	lastOf (List.scanl add 0 big)	5000050000
+List.scanl1	lastOf (List.scanl1 add big)	5000050000
+List.scanr	firstOf (List.scanr add 0 big)	5000050000
+List.scanr1	firstOf (List.scanr1 add big)	5000050000
+List.splitAt	count (snd (List.splitAt 60000 big))	40000
+List.span	count (fst (List.span (\x -> x < 90000) big))	89999
+List.break	count (fst (List.break (\x -> x > 90000) big))	90000
+List.zip3	count (List.zip3 big big big)	100000
+List.zipWith3	lastOf (List.zipWith3 (\a b c -> a + b + c) big big big)	300000
+List.unzip3	lengths3 (List.unzip3 (List.zip3 big big big))	300000
+List.sortBy	firstOf (List.sortBy (\a b -> b - a) big)	100000
+List.at	orZero (List.at 99999 big)	100000
+List.partition	count (snd (List.partition small big))	99996
+List.groupBy	count (List.groupBy (\a b -> small a == small b) big)	2
+List.groupBy	count (List.groupBy (\_ _ -> False) big)	100000
+List.nubBy	count (List.nubBy (\a b -> small a == small b) big)	2
+List.deleteBy	count (List.deleteBy same 100000 big)	99999
+List.unionBy	count (List.unionBy same big [1, 2])	100000
+List.intersectBy	count (List.intersectBy same big [1, 2])	2
+List.insertBy	lastOf (List.insertBy order 100001 big)	100001
+List.findIndex	orZero (List.findIndex (\x -> x == 100000) big)	99999
+List.findIndices	count (List.findIndices (\x -> x > 0) big)	100000
+List.minimumBy	orZero (List.minimumBy (\a b -> order b a) big)	100000
+List.maximumBy	orZero (List.maximumBy order big)	100000
+List.unfoldr	count (List.unfoldr (\n -> n == 0 ? Nothing : Just (n, n - 1)) (whole 100000))	100000
+List.mapMaybe	count (List.mapMaybe (\x -> Just x) big)	100000
+NonEmpty.last	NonEmpty.last bigNonEmpty	100000
+NonEmpty.init	count (NonEmpty.init bigNonEmpty)	100000
+NonEmpty.length	NonEmpty.length bigNonEmpty	100001
+NonEmpty.reverse	NonEmpty.head (NonEmpty.reverse bigNonEmpty)	100000
+NonEmpty.map	NonEmpty.last (NonEmpty.map (\x -> x + 1) bigNonEmpty)	100001
+NonEmpty.foldl1	NonEmpty.foldl1 add bigNonEmpty	5000050000
+NonEmpty.foldr1	NonEmpty.foldr1 add bigNonEmpty	5000050000
+NonEmpty.append	NonEmpty.length (NonEmpty.append bigNonEmpty bigNonEmpty)	200002
+Tree.flatten	count (Tree.flatten wide)	100001
+Tree.levels	count (Tree.levels wide)	2
+Tree.unfoldTree	count (Tree.subForest (Tree.unfoldTree (\n -> (n, n == 0 ? big : [])) (whole 0)))	100000
+Tree.unfoldForest	count (Tree.unfoldForest (\n -> (n, noInts)) big)	100000
+Sequence.fromList	Sequence.length (Sequence.fromList big)	100000
+Sequence.toList	lastOf (Sequence.toList (Sequence.fromList big))	100000
+Sequence.append	Sequence.length (Sequence.append (Sequence.fromList big) (Sequence.fromList big))	200000
+Sequence.snoc	Sequence.length (Sequence.snoc (Sequence.fromList big) 1)	100001
+Sequence.cons	Sequence.length (Sequence.cons (whole 1) (Sequence.fromList big))	100001
+Sequence.reverse	firstOf (Sequence.toList (Sequence.reverse (Sequence.fromList big)))	100000
+Sequence.splitAt	Sequence.length (fst (Sequence.splitAt 60000 (Sequence.fromList big)))	60000
+Sequence.index	orZero (Sequence.index (Sequence.fromList big) 99999)	100000
+Either.partitionEithers	count (fst (Either.partitionEithers (List.mapMaybe (\x -> Just (small x ? Right x : Left x)) big)))	99996
+Function.until	Function.until (\x -> x == 100000) (\x -> x + 1) (whole 0)	100000
+String.length	String.length longText	100000
+String.chars	count (String.chars longText)	100000
+String.fromChars	String.length (String.fromChars (String.chars longText))	100000
+String.map	String.length (String.map (\_ -> '日') longText)	100000
+String.concat	String.length (String.concat manyTexts)	200000
+String.intercalate	String.length (String.intercalate ", " manyTexts)	399998
+String.join	String.length (String.join ", " manyTexts)	399998
+String.split	count (String.split "," (String.intercalate "," manyTexts))	100000
+String.split	count (String.split "" longText)	100000
+String.lines	count (String.lines (String.unlines manyTexts))	100000
+String.unlines	String.length (String.unlines manyTexts)	300000
+String.words	count (String.words (String.unwords manyTexts))	100000
+String.unwords	String.length (String.unwords manyTexts)	299999
+String.trim	String.length (String.trim longText)	100000
+String.startsWith	fromBool (String.startsWith longText longText)	1
+String.endsWith	fromBool (String.endsWith longText longText)	1
+String.contains	fromBool (String.contains "x" longText)	0
+String.replace	String.length (String.replace "あ" "--" longText)	200000
+String.take	String.length (String.take 60000 longText)	60000
+String.drop	String.length (String.drop 60000 longText)	40000
+String.reverse	String.length (String.reverse longText)	100000
+String.append	String.length (String.append longText longText)	200000

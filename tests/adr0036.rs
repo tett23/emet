@@ -514,7 +514,9 @@ fn adr0036_a1_eval_compiler_and_stdlib_catalog_parity() {
         "String.map must not be registered in Prelude"
     );
 
-    // 2. Every canonical name among the 11 functions lowers to MCOR BuiltinKind::Stub via mcore/mcore_ir.
+    // 2. Every function among the 11 lowers to an MCOR builtin or function via mcore/mcore_ir.
+    //    `String.fromChar` and `String.join` lower to the helpers that they share with
+    //    `Text` (Emet ADR 0157).
     let ir_src = "\
 import std::List
 import std::String
@@ -555,11 +557,11 @@ main = (
         "List.foldl'",
         "List.isEmpty",
         "List.range",
-        "String.fromChar",
+        "__emet_text_singleton",
         "String.fromInt",
         "String.fromNat",
         "String.fromRat",
-        "String.join",
+        "__emet_text_intercalate",
         "String.map",
         "String.toNat",
     ] {

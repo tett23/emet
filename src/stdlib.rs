@@ -4,7 +4,7 @@
 //! Excludes `IO`, `unsafePerformIO`, `Float`, `Double`, `Floating`, and `RealFloat`.
 //! All external side effects are expressed via Koka-style algebraic effect rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::diagnostic::DiagnosticBag;
@@ -7279,6 +7279,15 @@ const STD_EXPORTS: &[StdExportSig] = &[
 #[must_use]
 pub fn all_exported_signatures() -> Vec<StdExportSig> {
     STD_EXPORTS.to_vec()
+}
+
+/// Every pure standard-library export, one entry per canonical name.
+pub fn pure_exports() -> impl Iterator<Item = StdExportSig> {
+    let mut seen = BTreeSet::new();
+    STD_EXPORTS
+        .iter()
+        .copied()
+        .filter(move |e| !e.is_effectful && seen.insert(e.canonical))
 }
 
 fn export_belongs_to(export: &StdExportSig, module: &str) -> bool {
