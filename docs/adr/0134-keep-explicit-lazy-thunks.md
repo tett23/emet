@@ -121,7 +121,7 @@ mimoid `d05d60e` の `crates/mimoid-ir/src/mssa/lower.rs:2610-2674` と `2866-28
 `lazy e` のエフェクト行は既存の型付けに従い、この ADR では決めない。仕様の評価モデルの節には、`lazy` と効果の関係の記述が見当たらなかった。
 生産的なストリームを生産的でない形で使う場合（無限リストの `length` など）は検出しない。
 ネイティブと wasm の標準ライブラリの `take`、`drop`、`sum` の誤りは、別の ADR で扱う。
-深いサンクの連鎖の評価の仕組みは、別に起案中の emet [ADR 0133](0133-mimoid-thunk-yield-strictlen-sync.md) と mimoid ADR 0160 に任せる。
+深いサンクの連鎖の評価の仕組みは、別に起案中の emet [ADR 0133](0133-mimoid-thunk-yield-strictlen-sync.md) と mimoid [ADR 0160](https://github.com/tett23/mimoid/blob/main/docs/adr/0160-iterative-non-tail-force-continuation-stack.md) に任せる。
 
 ## 型とデータ構造
 
