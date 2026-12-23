@@ -5,8 +5,10 @@
 //! bodies are lowered from a queue, so a long chain of calls does not use the stack.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
-use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::compiler::spec_plan::{Flow, GrowingCall, GrowthGraph};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, Span};
 use crate::instances::{Constraint, Evidence, InstanceId, InstanceTable, Selection};
 use crate::syntax::{ClassMethodSig, FunEq, Spanned, TypeExpr, TypeParam};
 use crate::type_table::{TypeId, TypeTable};
@@ -23,11 +25,14 @@ const MAX_TYPE_DEPTH: u32 = 1024;
 /// The most copies in one program.
 const MAX_COPIES: usize = 65_536;
 
+/// The most growing calls that a diagnostic points to.
+const MAX_SHOWN_CALLS: usize = 4;
+
 const CODE: DiagnosticCode = DiagnosticCode::from_static("E09008");
 
 /// The function that a copy is made from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum CopySource {
+pub(super) enum CopySource {
     Function(String),
     Method {
         instance: InstanceId,
@@ -101,13 +106,34 @@ pub(super) struct Copies {
     types: TypeTable,
     instances: InstanceTable,
     methods: BTreeMap<(InstanceId, String), MethodBody>,
-    /// The default methods by class and name, with the type variables of their class and
-    /// constraints.
-    defaults: BTreeMap<(String, String), (MethodBody, BTreeSet<String>)>,
+    defaults: BTreeMap<(String, String), DefaultBody>,
     names: BTreeMap<(CopySource, Evidence), String>,
-    pending: VecDeque<(CopySource, Evidence, String)>,
+    pending: VecDeque<PendingCopy>,
     /// The references already reported, since every copy of a body has them.
     reported: BTreeSet<(String, Option<ByteRange>)>,
+    /// How the types grow from call to call (Emet ADR 0154).
+    growth: GrowthGraph<CopySource>,
+    /// The functions whose calls are in `growth`.
+    measured: BTreeSet<CopySource>,
+    /// The functions already reported because their types grow without end.
+    endless: BTreeSet<CopySource>,
+}
+
+/// A copy to lower.
+struct PendingCopy {
+    source: CopySource,
+    evidence: Evidence,
+    name: String,
+    /// The module and the position of the first reference that needs the copy.
+    reference: (String, Option<ByteRange>),
+}
+
+struct DefaultBody {
+    body: MethodBody,
+    /// The type variables of the class.
+    params: Vec<String>,
+    /// These and the type variables of the constraints of the method.
+    vars: BTreeSet<String>,
 }
 
 impl Copies {
@@ -125,11 +151,122 @@ impl Copies {
             names: BTreeMap::new(),
             pending: VecDeque::new(),
             reported: BTreeSet::new(),
+            growth: GrowthGraph::default(),
+            measured: BTreeSet::new(),
+            endless: BTreeSet::new(),
         }
     }
 
     pub(super) fn types_mut(&mut self) -> &mut TypeTable {
         &mut self.types
+    }
+
+    /// The constrained function `function`, unless a version of its body was lowered before.
+    pub(super) fn first_version(&mut self, function: &str) -> Option<Rc<CopySource>> {
+        self.measure(&CopySource::Function(function.to_owned()))
+    }
+
+    fn measure(&mut self, source: &CopySource) -> Option<Rc<CopySource>> {
+        self.measured
+            .insert(source.clone())
+            .then(|| Rc::new(source.clone()))
+    }
+
+    /// Adds that a reference at `call` in the body of `caller` gives the type variable `var`
+    /// of `callee` the type `ty`.
+    fn add_flow(
+        &mut self,
+        caller: &CopySource,
+        callee: (&CopySource, &str),
+        ty: TypeId,
+        by_instance: bool,
+        call: &GrowingCall,
+    ) {
+        for var in self.types.variables(ty) {
+            let grows = (!self.types.is_variable(ty)).then(|| GrowingCall {
+                message: format!("{} `{}`", call.message, self.types.show(ty)),
+                var: var.clone(),
+                ..call.clone()
+            });
+            let flow = Flow { grows, by_instance };
+            self.growth.add((caller, &var), callee, flow);
+        }
+    }
+
+    /// Adds the types that the reference at `call` in `caller` to the method `name` of
+    /// `class` gives to the methods of the instances that can apply to `args`.
+    fn add_method_flows(
+        &mut self,
+        caller: &CopySource,
+        (class, name): (&str, &str),
+        args: &[TypeId],
+        vars: &BTreeMap<String, TypeId>,
+        call: &GrowingCall,
+    ) {
+        let candidates: Vec<_> = self
+            .instances
+            .candidates(&self.types, class, args)
+            .into_iter()
+            .map(|(decl, bound)| (decl.id.clone(), decl.context_vars(&self.types), bound))
+            .collect();
+        let default = CopySource::Default {
+            class: class.to_owned(),
+            method: name.to_owned(),
+        };
+        let default_vars = self
+            .defaults
+            .get(&(class.to_owned(), name.to_owned()))
+            .map(|default| (default.params.clone(), default.vars.clone()));
+        for (instance, context_vars, bound) in candidates {
+            let written = self
+                .methods
+                .contains_key(&(instance.clone(), name.to_owned()));
+            let method = CopySource::Method {
+                instance,
+                method: name.to_owned(),
+            };
+            match (&bound, &default_vars) {
+                (Some(_), Some((_, needed))) if !written => {
+                    for (var, &ty) in vars.iter().filter(|(var, _)| needed.contains(*var)) {
+                        self.add_flow(caller, (&default, var), ty, false, call);
+                    }
+                    continue;
+                }
+                (Some(bound), _) => {
+                    for var in &context_vars {
+                        if let Some(&ty) = bound.get(var) {
+                            self.add_flow(caller, (&method, var), ty, false, call);
+                        }
+                    }
+                }
+                // The type that the caller gets decides which instance applies, and its
+                // parts go into the variables of the instance.
+                (None, _) => {
+                    let flow = Flow {
+                        grows: None,
+                        by_instance: true,
+                    };
+                    let from: BTreeSet<String> = args
+                        .iter()
+                        .flat_map(|&arg| self.types.variables(arg))
+                        .collect();
+                    for var in &from {
+                        for to in &context_vars {
+                            self.growth.add((caller, var), (&method, to), flow.clone());
+                        }
+                    }
+                }
+            }
+            // An instance without the method uses the default for the type of its head.
+            if !written
+                && let Some((params, _)) = &default_vars
+                && let CopySource::Method { instance, .. } = &method
+            {
+                for (param, &head) in params.iter().zip(&instance.head) {
+                    self.add_flow(&method, (&default, param), head, true, call);
+                }
+            }
+        }
     }
 
     pub(super) fn add_method(
@@ -159,6 +296,16 @@ fn constraint_heads(pending: &PendingTopFn) -> impl Iterator<Item = String> + '_
             TypeExpr::Var(var) => Some(var.clone()),
             _ => None,
         })
+}
+
+/// The reference to `name` at `span`. The type that it gives follows the message.
+fn growing_call(name: &str, span: ByteRange, scope: &FnLowerScope) -> GrowingCall {
+    GrowingCall {
+        module: scope.module_id.clone(),
+        span,
+        var: String::new(),
+        message: format!("this call uses `{name}` at"),
+    }
 }
 
 /// What a reference to a method of a declared class or to a constrained function needs.
@@ -229,14 +376,18 @@ impl LowerCtx {
                 .chain(params.iter().map(|p| p.name.as_str()))
                 .map(str::to_owned)
                 .collect();
-            let body = MethodBody {
-                core_name: format!("__default_{}_{name}", bare_name(class)),
-                eqs,
-                origin: origin.clone(),
+            let default = DefaultBody {
+                body: MethodBody {
+                    core_name: format!("__default_{}_{name}", bare_name(class)),
+                    eqs,
+                    origin: origin.clone(),
+                },
+                params: params.iter().map(|p| p.name.clone()).collect(),
+                vars,
             };
             self.copies
                 .defaults
-                .insert((class.clone(), name.clone()), (body, vars));
+                .insert((class.clone(), name.clone()), default);
         }
     }
 
@@ -263,6 +414,17 @@ impl LowerCtx {
         let sites = self.class_sites.get(&scope.module_id)?;
         let class = sites.declared.methods.get(name)?;
         let args = sites.methods.get(&span)?.get(class)?;
+        if let Some(caller) = &scope.growth_of {
+            let types = &mut self.copies.types;
+            let args: Vec<_> = args.iter().map(|ty| types.intern(ty)).collect();
+            let vars = sites.calls.get(&span).into_iter().flatten();
+            let vars = vars
+                .map(|(var, ty)| (var.clone(), types.intern(ty)))
+                .collect();
+            let call = growing_call(name, span, scope);
+            self.copies
+                .add_method_flows(caller, (class, name), &args, &vars, &call);
+        }
         let Copies {
             types,
             instances,
@@ -300,7 +462,7 @@ impl LowerCtx {
             };
             return Some(copy(source, evidence, body));
         }
-        let (body, vars) = defaults.get(&(class.clone(), name.to_owned()))?;
+        let DefaultBody { body, vars, .. } = defaults.get(&(class.clone(), name.to_owned()))?;
         let mut evidence = Evidence::new();
         for (var, ty) in sites.calls.get(&span)? {
             if !vars.contains(var) {
@@ -348,17 +510,24 @@ impl LowerCtx {
             .class_sites
             .get(&pending.module_id)
             .and_then(|sites| sites.declared.functions.get(&pending.source_name));
-        let Copies {
-            types, instances, ..
-        } = &mut self.copies;
         let constrained = constraint_vars(&pending.constraints);
+        let source = CopySource::Function(function.to_owned());
         let mut evidence = Evidence::new();
         for (var, ty) in vars {
             if constrained.contains(var.as_str()) && (declared.is_some() || !ty_has_meta(ty)) {
-                let ty = types.intern(ty);
-                evidence.insert(var.clone(), types.substitute(ty, &scope.evidence));
+                let ty = self.copies.types.intern(ty);
+                if let Some(caller) = &scope.growth_of {
+                    let call = growing_call(&pending.source_name, span, scope);
+                    self.copies
+                        .add_flow(caller, (&source, var), ty, false, &call);
+                }
+                let ty = self.copies.types.substitute(ty, &scope.evidence);
+                evidence.insert(var.clone(), ty);
             }
         }
+        let Copies {
+            types, instances, ..
+        } = &mut self.copies;
         if let Some(constraints) = declared {
             let constraints: Vec<Constraint<_>> = constraints
                 .iter()
@@ -377,7 +546,7 @@ impl LowerCtx {
             return None;
         }
         Some(Target::Copy {
-            source: CopySource::Function(function.to_owned()),
+            source,
             evidence,
             core_name: function.to_owned(),
             arity: pending.eqs.first().map_or(0, |eq| eq.params.len()),
@@ -418,7 +587,8 @@ impl LowerCtx {
                     bare_name(&class),
                     shown.join(" ")
                 );
-                self.report(message, Some(help), span, scope, bag);
+                let at = (scope.module_id.clone(), span);
+                self.report(message, Some(help), ("", Vec::new()), at, bag);
                 Some(reference.to_owned())
             }
             Target::Copy {
@@ -429,6 +599,7 @@ impl LowerCtx {
                 class,
                 name,
             } => {
+                let at = (scope.module_id.clone(), span);
                 let copies = &self.copies;
                 if let Some(&ty) = evidence
                     .values()
@@ -439,7 +610,8 @@ impl LowerCtx {
                         bare_name(&class),
                         copies.types.show(ty)
                     );
-                    self.report(message, None, span, scope, bag);
+                    let growing = self.copies.growth.growing_calls(&source);
+                    self.report(message, None, ("may grow without bound", growing), at, bag);
                     return Some(reference.to_owned());
                 }
                 if copies.names.len() >= MAX_COPIES
@@ -450,11 +622,12 @@ impl LowerCtx {
                     let message = format!(
                         "more than {MAX_COPIES} copies of constrained functions while compiling `{name}`"
                     );
-                    self.report(message, None, span, scope, bag);
+                    let growing = self.copies.growth.growing_calls(&source);
+                    self.report(message, None, ("may grow without bound", growing), at, bag);
                     self.copies.pending.clear();
                     return Some(reference.to_owned());
                 }
-                Some(self.copy(source, evidence, &format!("{core_name}__ev"), arity))
+                Some(self.copy(source, evidence, &format!("{core_name}__ev"), arity, at))
             }
         }
     }
@@ -463,26 +636,55 @@ impl LowerCtx {
         &mut self,
         message: String,
         help: Option<String>,
-        span: Option<ByteRange>,
-        scope: &FnLowerScope,
+        (growth, calls): (&str, Vec<GrowingCall>),
+        at: (String, Option<ByteRange>),
         bag: &mut DiagnosticBag,
     ) {
-        if !self.copies.reported.insert((scope.module_id.clone(), span)) {
+        if !self.copies.reported.insert(at.clone()) {
             return;
         }
-        let at = self
-            .class_sites
-            .get(&scope.module_id)
-            .zip(span)
-            .map_or_else(
-                || Span::new("", 1, 1, ByteRange::new(0, 0)),
-                |(sites, range)| sites.declared.span(range),
-            );
-        let diagnostic = Diagnostic::error(CODE, at, message);
+        let mut diagnostic = Diagnostic::error(CODE, self.span(&at.0, at.1), message);
+        for call in calls.into_iter().take(MAX_SHOWN_CALLS) {
+            let span = self.span(&call.module, Some(call.span));
+            diagnostic = diagnostic.with_related(RelatedSpan::new(
+                span,
+                format!("`{}` {growth}: {}", call.var, call.message),
+            ));
+        }
         bag.push(match help {
             Some(help) => diagnostic.with_help(help),
             None => diagnostic,
         });
+    }
+
+    fn span(&self, module: &str, range: Option<ByteRange>) -> Span {
+        self.class_sites.get(module).zip(range).map_or_else(
+            || Span::new("", 1, 1, ByteRange::new(0, 0)),
+            |(sites, range)| sites.declared.span(range),
+        )
+    }
+
+    /// Reports `copy` when the types of its function grow without end.
+    fn report_endless(&mut self, copy: &PendingCopy, bag: &mut DiagnosticBag) -> bool {
+        let Some((var, call)) = self.copies.growth.growing(&copy.source) else {
+            return false;
+        };
+        if self.copies.endless.insert(copy.source.clone()) {
+            let name = match &copy.source {
+                CopySource::Function(function) => self
+                    .constrained_fns
+                    .get(function)
+                    .map_or(function, |pending| &pending.source_name),
+                CopySource::Method { method, .. } | CopySource::Default { method, .. } => method,
+                CopySource::Head { function, .. } => function,
+            };
+            let message =
+                format!("cannot compile `{name}`: type variable `{var}` grows without bound");
+            let help = "pass the operation as a function argument".to_owned();
+            let calls = ("grows without bound", vec![call]);
+            self.report(message, Some(help), calls, copy.reference.clone(), bag);
+        }
+        true
     }
 
     /// The name of the copy of `source` for `evidence`, which the queue lowers.
@@ -492,6 +694,7 @@ impl LowerCtx {
         evidence: Evidence,
         prefix: &str,
         arity: usize,
+        reference: (String, Option<ByteRange>),
     ) -> String {
         let key = (source, evidence);
         if let Some(name) = self.copies.names.get(&key) {
@@ -507,9 +710,12 @@ impl LowerCtx {
         self.fn_arities.insert(name.clone(), arity);
         let (source, evidence) = key.clone();
         self.copies.names.insert(key, name.clone());
-        self.copies
-            .pending
-            .push_back((source, evidence, name.clone()));
+        self.copies.pending.push_back(PendingCopy {
+            source,
+            evidence,
+            name: name.clone(),
+            reference,
+        });
         name
     }
 
@@ -523,34 +729,48 @@ impl LowerCtx {
             head: head.to_owned(),
         };
         let name = format!("{function}__mono_{head}");
-        Some(self.copy(source, Evidence::new(), &name, arity))
+        let reference = (String::new(), None);
+        Some(self.copy(source, Evidence::new(), &name, arity, reference))
     }
 
     /// Lowers the copies that the functions lowered so far need, and those that these need.
     pub(super) fn lower_copies(&mut self, bag: &mut DiagnosticBag) {
-        while let Some((source, evidence, name)) = self.copies.pending.pop_front() {
-            let function = match &source {
+        while let Some(copy) = self.copies.pending.pop_front() {
+            if self.report_endless(&copy, bag) {
+                continue;
+            }
+            let PendingCopy {
+                source,
+                evidence,
+                name,
+                ..
+            } = &copy;
+            let growth_of = self.copies.measure(source);
+            let evidence = evidence.clone();
+            let function = match source {
                 CopySource::Function(function) | CopySource::Head { function, .. } => {
                     let Some(pending) = self.constrained_fns.get(function).cloned() else {
                         continue;
                     };
-                    let head = match &source {
+                    let head = match source {
                         CopySource::Head { head, .. } => Some(head.as_str()),
                         _ => None,
                     };
-                    self.lower_function_copy(&pending, &name, head, evidence, bag)
+                    self.lower_function_copy(&pending, name, head, evidence, bag)
                 }
                 CopySource::Method { instance, method } => {
                     let key = (instance.clone(), method.clone());
                     let body = self.copies.methods.get(&key).cloned();
-                    self.lower_method_copy(body, &name, evidence, bag)
+                    self.lower_method_copy(body, name, evidence, growth_of, bag)
                 }
                 CopySource::Default { class, method } => {
                     let key = (class.clone(), method.clone());
-                    let body = self.copies.defaults.get(&key).map(|(body, _)| body.clone());
-                    self.lower_method_copy(body, &name, evidence, bag)
+                    let body = self.copies.defaults.get(&key).map(|d| d.body.clone());
+                    self.lower_method_copy(body, name, evidence, growth_of, bag)
                 }
             };
+            // The first copy of a method shows how its types grow.
+            self.report_endless(&copy, bag);
             self.extra_funcs.extend(function);
         }
     }
@@ -560,10 +780,14 @@ impl LowerCtx {
         body: Option<MethodBody>,
         name: &str,
         evidence: Evidence,
+        growth_of: Option<Rc<CopySource>>,
         bag: &mut DiagnosticBag,
     ) -> Option<super::CoreFunc> {
         let MethodBody { eqs, origin, .. } = body?;
-        let scope = origin.scope(evidence);
+        let scope = FnLowerScope {
+            growth_of,
+            ..origin.scope(evidence)
+        };
         lower_function(self, name, false, None, &eqs, &scope, bag).ok()
     }
 

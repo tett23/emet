@@ -12,8 +12,9 @@ mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::rc::Rc;
 
-use self::copies::{BodyOrigin, Copies};
+use self::copies::{BodyOrigin, Copies, CopySource};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
@@ -615,6 +616,9 @@ struct FnLowerScope {
     evidence: Evidence,
     /// The function has constraints but no evidence for them.
     without_evidence: bool,
+    /// The function whose calls tell how its types grow, in the first version of its body
+    /// that is lowered (Emet ADR 0154).
+    growth_of: Option<Rc<CopySource>>,
 }
 
 struct LowerCtx {
@@ -1302,6 +1306,7 @@ fn lower_modules_to_mcore_internal(
             dict_params: BTreeMap::new(),
             evidence: Evidence::new(),
             without_evidence: false,
+            growth_of: None,
         };
         let func = lower_function(
             &mut ctx,
@@ -1366,6 +1371,7 @@ fn lower_modules_to_mcore_internal(
                 dict_params: BTreeMap::new(),
                 evidence: Evidence::new(),
                 without_evidence: false,
+                growth_of: None,
             };
             let func = lower_function(
                 &mut ctx,
@@ -1378,6 +1384,7 @@ fn lower_modules_to_mcore_internal(
             )?;
             funcs.push(func);
         } else {
+            let growth_of = ctx.copies.first_version(&pfn.core_name);
             let mut dict_param_names = Vec::new();
             let mut dict_params = BTreeMap::new();
             for (idx, c) in pfn.constraints.iter().enumerate() {
@@ -1398,6 +1405,7 @@ fn lower_modules_to_mcore_internal(
                 dict_params,
                 evidence: Evidence::new(),
                 without_evidence: true,
+                growth_of,
             };
             let mut func = lower_function(
                 &mut ctx,

@@ -850,10 +850,10 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09008"),
-        title: "Invalid mcore-ir module structure",
-        cause: "FrontendCoreModule fails structural validation (arity, field count, parameter count, or erased parameter index mismatch)",
-        explanation: "Every `FrontendCtor` must have matching `arity`, `field_names`, and `field_types` lengths, and every `FrontendFunc` must have matching `params`/`param_types` lengths and valid `erased_params` indices.",
-        example: "Ensure constructor and function metadata vectors have consistent lengths.",
+        title: "Program or mcore-ir module that cannot be compiled",
+        cause: "A constrained function calls itself at a larger type each time, a class instance cannot be chosen, or FrontendCoreModule fails structural validation (arity, field count, parameter count, or erased parameter index mismatch)",
+        explanation: "A function with a class constraint is compiled once for each type that it is used at. `f :: Eq a => Int -> a -> Bool` with `f n x = n <= 0 ? x == x : f (n - 1) [x]` needs `Int`, `List Int`, `List (List Int)`, and so on without end, so only the evaluator runs it. Every `FrontendCtor` must have matching `arity`, `field_names`, and `field_types` lengths, and every `FrontendFunc` must have matching `params`/`param_types` lengths and valid `erased_params` indices.",
+        example: "Pass the operation as a function argument, as in `f :: (a -> a -> Bool) -> Int -> a -> Bool`. Ensure constructor and function metadata vectors have consistent lengths.",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09009"),

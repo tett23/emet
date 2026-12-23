@@ -5,6 +5,7 @@ mod byte_text_lowering;
 pub mod mcore;
 pub mod mcore_ir;
 pub mod mssa;
+mod spec_plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
