@@ -1,6 +1,6 @@
 # ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化
 
-Status: accepted
+Status: superseded [{"part":"「実装すること」の 1（代数的エフェクトの Generalized Evidence Passing）と、受けいれ条件 A1 とテスト設計の `adr0088_i1`、`adr0088_i3` が `evidence_passed_funcs` と `tail_resumptive_direct_calls` を確かめる部分","by":["docs/adr/0161-leave-effect-handlers-to-mimoid.md"],"kind":"replace"}]
 
 ## 文脈
 

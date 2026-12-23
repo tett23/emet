@@ -1,6 +1,6 @@
 # ADR 0161: エフェクトハンドラの変換を mimoid に任せ、操作をエフェクトの名前で見分ける
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
