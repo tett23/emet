@@ -1,6 +1,6 @@
 # ADR 0167: Haskell の依存の名前と版を `.cabal` から読み、mimoid に渡す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

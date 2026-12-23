@@ -1,6 +1,6 @@
 # ADR 0165: 評価器の値の要素を共有する
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"「要素を共有する」の 5 のうち、層を省いた並びを覚えない決まり","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"},{"part":"「実装しないこと」のうち、`unbound identifier` の誤りを直さない項目と、層を省いた並びの共有を保たない項目","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"}]
 
 ## 文脈
 
@@ -145,7 +145,7 @@ Haskell の処理系は要素を指し示すだけなので、同じプログラ
 同じ `where` の関数を入れたタプルは、その `where` の環境の中から変換すると層を省いた形になり、外から変換すると全ての層を持つ形になる。
 省いた形を外で使い回すと、関数が捕まえた名前を失う。
 並びの変換の前と後で、層を省いた回数を比べ、増えていれば覚えない。
-ADR 0166（起案中） は、層を省かない形に変え、この決まりを外す。
+[ADR 0166](0166-keep-captured-environments-shared-when-freezing.md)（起案中） は、層を省かない形に変え、この決まりを外す。
 
 ### 繰り返しで破棄する
 
@@ -199,7 +199,7 @@ ADR 0166（起案中） は、層を省かない形に変え、この決まり�
 - `Data` の `type_name` などの文字列の共有はしない。要素の数によらない手間であり、この ADR の問題と別だからである。
 - スレッドを越える変換で、リスト、`Map`、`Set`、`Seq`、配列の共有は保たない。`FrozenVal` は、これらを要素を並べた `Vec` で持つ。共有を保つには、木とリストの節ごとの形を `FrozenVal` に足す必要がある。これらを重ねた値を試験の本体が捕まえると、今と同じく `2^n` 個に写る。
 - `Map`、`Set`、`Seq`、配列などの入れ物だけを重ねた値と、深い `FrozenVal` の破棄は変えない。深い値の破棄でスタックを使い切るかは、確かめていない。
-- 同じ `where` の関数が、値の中に入れた関数を呼ぶと、スレッドを越えた後に `unbound identifier` で落ちる、今ある誤りは直さない。ADR 0166（起案中） で直す。
+- 同じ `where` の関数が、値の中に入れた関数を呼ぶと、スレッドを越えた後に `unbound identifier` で落ちる、今ある誤りは直さない。[ADR 0166](0166-keep-captured-environments-shared-when-freezing.md)（起案中） で直す。
 - 層を省いた並びの共有は保たない。環境の中の関数を葉に持つ値を、同じ環境の中で重ねると、その値の変換は、今と同じく `2^n` 個を作る。
 - mSSA VM、ネイティブ、wasm は変えない。
 
