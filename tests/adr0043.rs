@@ -338,8 +338,16 @@ main = (
         .chain(decoded.funcs.iter().map(|f| f.name.as_str()))
         .collect();
     for (_, canonical) in promoted {
+        // The functions on lines and words lower to helpers (Emet ADR 0157).
+        let lowered = match canonical {
+            "String.lines" => "__emet_string_lines",
+            "String.unlines" => "__emet_text_unlines",
+            "String.words" => "__emet_text_words",
+            "String.unwords" => "__emet_text_unwords",
+            other => other,
+        };
         assert!(
-            lowered_names.contains(canonical),
+            lowered_names.contains(lowered),
             "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }
@@ -885,7 +893,13 @@ main = (
         .expect("compile 26 new Prelude functions to MCOR");
     assert!(bytes.starts_with(MCORE_BIN_MAGIC));
     let decoded = FrontendCoreModule::from_binary_bytes(&bytes).expect("decode MCOR");
-    let builtin_names: BTreeSet<&str> = decoded.builtins.iter().map(|b| b.name.as_str()).collect();
+    // A function with a body in the standard library is a lowered func (Emet ADR 0157).
+    let lowered_names: BTreeSet<&str> = decoded
+        .builtins
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(decoded.funcs.iter().map(|f| f.name.as_str()))
+        .collect();
     for canonical in [
         "Function.until",
         "Function.asTypeOf",
@@ -915,8 +929,8 @@ main = (
         "Foldable.sequence_",
     ] {
         assert!(
-            builtin_names.contains(canonical),
-            "MCOR builtins must declare `{canonical}`, got: {builtin_names:?}"
+            lowered_names.contains(canonical),
+            "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }
 }
