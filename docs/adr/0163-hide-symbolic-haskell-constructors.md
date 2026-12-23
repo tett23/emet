@@ -1,6 +1,6 @@
 # ADR 0163: 記号の名前の Haskell のコンストラクタを、Emet で使えないコンストラクタとして扱う
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
