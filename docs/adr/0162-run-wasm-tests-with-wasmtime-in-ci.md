@@ -1,6 +1,6 @@
 # ADR 0162: ほかの ADR の wasm の試験を CI で動かし、`wasmtime` が無ければ失敗させる
 
-Status: accepted-pending {"depends":["docs/adr/0157-run-standard-functions-on-every-backend.md"]}
+Status: accepted {"depends":["docs/adr/0157-run-standard-functions-on-every-backend.md"]}
 
 ## 文脈
 
