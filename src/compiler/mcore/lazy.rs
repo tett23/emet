@@ -229,6 +229,19 @@ pub(super) fn force_demanded_values_in(funcs: &mut [CoreFunc]) {
     }
 }
 
+/// Whether a value in `funcs` can be a thunk: one of an explicit `lazy`, or of an argument of
+/// Haskell.
+pub(crate) fn has_lazy_thunks(funcs: &[CoreFunc]) -> bool {
+    funcs.iter().any(|func| {
+        let mut found = false;
+        visit(&func.body, &mut |expr| {
+            found |=
+                matches!(expr, CoreExpr::LetThunk { name, .. } if is_explicit_lazy_thunk(name));
+        });
+        found
+    })
+}
+
 /// Calls `f` on `expr` and on every expression inside it.
 fn visit(expr: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
     let mut stack = vec![expr];
@@ -441,7 +454,7 @@ fn force_argument(expr: CoreExpr) -> CoreExpr {
 /// explicit `lazy` thunk anywhere: the scrutinee of `Case`, the condition of
 /// `If` and `Assume`, the operands of primitives other than `:`, the callee
 /// of a closure call, and the target of a field access or an operation on a record.
-pub(super) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
+pub(crate) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
     let expr = map_children(expr, &mut force_demanded_values);
     match expr {
         CoreExpr::Case {

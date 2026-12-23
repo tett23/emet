@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::compiler::compare_lowering::{self, CompareFns};
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
-    OptimizationStats, PrimOp as CorePrimOp, StdReference, lower_module_to_mcore_for_lowering,
-    optimize_mcore,
+    OptimizationStats, PrimOp as CorePrimOp, StdReference, has_lazy_thunks,
+    lower_module_to_mcore_for_lowering, optimize_mcore,
 };
 use crate::compiler::{BuildConfig, exact_int};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -1794,6 +1795,11 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         next_id: 0,
         bag: DiagnosticBag::new(),
         integers: exact_int::Builder::default(),
+        comparisons: CompareFns::new(
+            &program.comparisons,
+            haskell_bundle.is_some_and(|b| b.all_deps().next().is_some())
+                || has_lazy_thunks(&program.funcs),
+        ),
         builtin_functions: BTreeMap::new(),
         host_ops: unhandled_host_ops(program, host_modules),
         exported,
@@ -1836,6 +1842,7 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         });
     }
 
+    funcs.extend(ctx.comparison_functions());
     funcs.extend(std::mem::take(&mut ctx.builtin_functions).into_values());
     reject_unresolved(&mut funcs, &mut ctx.builtins, &mut ctx.bag);
     if ctx.bag.has_errors(false) {
@@ -2071,6 +2078,7 @@ struct LowerIrCtx<'a> {
     next_id: usize,
     bag: DiagnosticBag,
     integers: exact_int::Builder,
+    comparisons: CompareFns,
     /// The functions that call a builtin with conversions, by name.
     builtin_functions: BTreeMap<String, FrontendFunc>,
     /// The operations of the host that no handler of the program handles.
@@ -2080,6 +2088,72 @@ struct LowerIrCtx<'a> {
 }
 
 impl<'a> LowerIrCtx<'a> {
+    /// The functions for the types that the lowered functions compare (Emet ADR 0147).
+    fn comparison_functions(&mut self) -> Vec<FrontendFunc> {
+        let mut funcs = Vec::new();
+        loop {
+            let created = self.comparisons.take_functions();
+            if created.is_empty() {
+                return funcs;
+            }
+            for func in created {
+                funcs.push(FrontendFunc {
+                    is_pub: false,
+                    param_types: vec![FrontendValType::Unknown; func.params.len()],
+                    ret_type: FrontendValType::Unknown,
+                    constraints: Vec::new(),
+                    erased_params: BTreeSet::new(),
+                    unique_params: BTreeSet::new(),
+                    assumes: Vec::new(),
+                    inline_hint: FrontendInlineHint::None,
+                    body: self.lower_expr(&func.body),
+                    name: func.name,
+                    params: func.params,
+                });
+            }
+        }
+    }
+
+    fn unresolved(&mut self, args: Vec<FrontendExpr>) -> FrontendExpr {
+        self.ensure_builtin(UNRESOLVED, args.len(), BuiltinKind::Stub);
+        FrontendExpr::BuiltinCall {
+            name: UNRESOLVED.to_owned(),
+            args,
+        }
+    }
+
+    /// An operator that compares values of a type without an operator of the target, or
+    /// `compare` on numbers. `None` for the other operators.
+    fn lower_comparison(
+        &mut self,
+        op: CorePrimOp,
+        repr: OperandRepr,
+        args: &[CoreExpr],
+    ) -> Option<FrontendExpr> {
+        let [x, y] = args else {
+            return None;
+        };
+        let (x, y) = (x.clone(), y.clone());
+        let expr = match repr {
+            OperandRepr::Structural(ty) if op.compares() => {
+                match self.comparisons.operator(op, ty, x, y) {
+                    Ok(expr) => expr,
+                    Err(diagnostic) => {
+                        self.bag.push(*diagnostic);
+                        return Some(FrontendExpr::UnitLit);
+                    }
+                }
+            }
+            OperandRepr::Exact | OperandRepr::Fixed { .. } | OperandRepr::Other
+                if op == CorePrimOp::Compare =>
+            {
+                self.comparisons.scalar(repr, x, y)
+            }
+            _ => return None,
+        };
+        Some(self.lower_expr(&expr))
+    }
+
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id += 1;
@@ -2374,6 +2448,22 @@ impl<'a> LowerIrCtx<'a> {
             } => {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
+                match func.as_str() {
+                    compare_lowering::STRING_EQ => {
+                        return FrontendExpr::Prim {
+                            op: FrontendPrimOp::StrEq,
+                            args: lowered_args,
+                        };
+                    }
+                    compare_lowering::TEXT_ORDER => {
+                        return self.call_builtin("Text.__compare", lowered_args);
+                    }
+                    compare_lowering::BYTES_ORDER => {
+                        return self.call_builtin("ByteString.__compare", lowered_args);
+                    }
+                    UNRESOLVED => return self.unresolved(lowered_args),
+                    _ => {}
+                }
                 if self.defined_funcs.contains(func) {
                     return FrontendExpr::App {
                         func: self.function_name(func),
@@ -2474,6 +2564,9 @@ impl<'a> LowerIrCtx<'a> {
     }
 
     fn lower_prim(&mut self, op: CorePrimOp, repr: OperandRepr, args: &[CoreExpr]) -> FrontendExpr {
+        if let Some(comparison) = self.lower_comparison(op, repr, args) {
+            return comparison;
+        }
         let lowered_args: Vec<FrontendExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
         let has_str = args.iter().any(is_string_core_expr)
             || lowered_args.iter().any(is_string_frontend_expr);
@@ -2495,11 +2588,7 @@ impl<'a> LowerIrCtx<'a> {
                 return self.integers.fixed_op(op, ty, nat, lowered_args);
             }
             OperandRepr::Unresolved if is_number => {
-                self.ensure_builtin(UNRESOLVED, lowered_args.len(), BuiltinKind::Stub);
-                return FrontendExpr::BuiltinCall {
-                    name: UNRESOLVED.to_owned(),
-                    args: lowered_args,
-                };
+                return self.unresolved(lowered_args);
             }
             _ => {}
         }
@@ -2569,6 +2658,8 @@ impl<'a> LowerIrCtx<'a> {
                 op: FrontendPrimOp::Ge,
                 args: lowered_args,
             },
+            // `lower_comparison` lowers it when the type of the operands is known.
+            CorePrimOp::Compare => self.unresolved(lowered_args),
             CorePrimOp::Concat => FrontendExpr::Prim {
                 op: FrontendPrimOp::Append,
                 args: lowered_args,
@@ -2846,7 +2937,7 @@ fn is_raw_lit(expr: &CoreExpr) -> bool {
 }
 
 /// Calls of this builtin stand for the operators whose operands have an unknown type.
-const UNRESOLVED: &str = "__unresolved_number_type";
+const UNRESOLVED: &str = compare_lowering::UNKNOWN;
 
 /// Rejects the operators whose operands have an unknown type in the functions that the
 /// program uses, and removes the other functions with such operators (Emet ADR 0144).

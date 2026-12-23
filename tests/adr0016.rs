@@ -653,6 +653,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
         },
     );
     let core_prog = CoreProgram {
+        comparisons: Default::default(),
         ctors,
         funcs: vec![CoreFunc {
             name: "lowerTest".to_owned(),

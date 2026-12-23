@@ -1,0 +1,286 @@
+//! The methods of `Eq` and `Ord`, and the types that a program compares (Emet ADR 0147).
+
+use std::collections::BTreeMap;
+
+use crate::diagnostic::{ByteRange, DiagnosticBag, Span};
+use crate::numeric::{BigInt, BigNat};
+use crate::syntax::Expr;
+use crate::type_table::{TypeId, TypeTable};
+use crate::typesys::bare_name;
+
+use super::{
+    CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx, OperandRepr, PrimOp, Purity,
+    build_saturated_call, standard_name,
+};
+
+/// The types of the values that a program compares by their structure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Comparisons {
+    pub(crate) types: TypeTable,
+    /// The constructors of each `data` type in the order of the declaration, by the name in
+    /// `types`.
+    pub(crate) data: BTreeMap<String, Vec<ComparedCtor>>,
+    /// The first comparison of each type.
+    pub(crate) sites: BTreeMap<TypeId, Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComparedCtor {
+    pub(crate) meta: CtorMeta,
+    pub(crate) fields: Vec<TypeId>,
+    /// The type of the value, whose variables the types of the fields use.
+    pub(crate) result: TypeId,
+}
+
+/// A method of `Eq` or `Ord`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Method {
+    Eq,
+    Neq,
+    Compare,
+    Ordering,
+    Min,
+    Max,
+}
+
+impl Method {
+    fn from_canonical(name: &str) -> Option<Self> {
+        Some(match name {
+            "eq" => Self::Eq,
+            "Eq.neq" => Self::Neq,
+            "compare" => Self::Compare,
+            "Ord.ordering" => Self::Ordering,
+            "Ord.min" => Self::Min,
+            "Ord.max" => Self::Max,
+            _ => return None,
+        })
+    }
+
+    /// The class and the name in it.
+    const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Eq => ("Eq", "eq"),
+            Self::Neq => ("Eq", "neq"),
+            Self::Compare => ("Ord", "compare"),
+            Self::Ordering => ("Ord", "ordering"),
+            Self::Min => ("Ord", "min"),
+            Self::Max => ("Ord", "max"),
+        }
+    }
+}
+
+/// What a reference to a method of `Eq` or `Ord` calls.
+pub(super) enum Comparison {
+    /// The method that an instance of the program writes.
+    Written(String),
+    Structural(Method, OperandRepr),
+}
+
+fn var(name: &str) -> CoreExpr {
+    CoreExpr::Var(name.to_owned())
+}
+
+fn prim(op: PrimOp, repr: OperandRepr, x: CoreExpr, y: CoreExpr) -> CoreExpr {
+    CoreExpr::Prim {
+        op,
+        repr,
+        args: vec![x, y],
+    }
+}
+
+fn if_(cond: CoreExpr, then_br: CoreExpr, else_br: CoreExpr) -> CoreExpr {
+    CoreExpr::If {
+        cond: Box::new(cond),
+        then_br: Box::new(then_br),
+        else_br: Box::new(else_br),
+    }
+}
+
+fn let_(name: String, value: CoreExpr, body: CoreExpr) -> CoreExpr {
+    CoreExpr::Let {
+        name,
+        value: Box::new(value),
+        body: Box::new(body),
+        purity: Purity::TotalPure,
+    }
+}
+
+impl LowerCtx {
+    /// The comparison that the reference `expr` to a method of `Eq` or `Ord` means. `None`
+    /// for another name, and in the standard library, which has no types from the type
+    /// checker.
+    pub(super) fn comparison_method(
+        &mut self,
+        expr: &Expr,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+        bag: &mut DiagnosticBag,
+    ) -> Option<Comparison> {
+        if !self.class_sites.contains_key(&scope.module_id) {
+            return None;
+        }
+        let method = Method::from_canonical(&standard_name(self, expr, scope)?)?;
+        if let Some(written) = self.written_comparison(method.names(), span, scope, bag) {
+            return Some(Comparison::Written(written));
+        }
+        Some(Comparison::Structural(
+            method,
+            self.comparison_repr(span, scope),
+        ))
+    }
+
+    pub(super) fn apply_comparison(
+        &mut self,
+        comparison: Comparison,
+        mut args: Vec<CoreExpr>,
+        is_tail: bool,
+    ) -> CoreExpr {
+        let (function, arity) = match comparison {
+            Comparison::Written(function) => {
+                let arity = self.fn_arities.get(&function).copied().unwrap_or(2);
+                (function, arity)
+            }
+            Comparison::Structural(method, repr) if args.len() == 2 => {
+                let y = args.remove(1);
+                let x = args.remove(0);
+                return self.comparison(method, repr, x, y);
+            }
+            Comparison::Structural(method, repr) => (self.comparison_function(method, repr), 2),
+        };
+        build_saturated_call(function, args, arity, is_tail)
+    }
+
+    /// The function for `method` on values of one type, for the places that need a function.
+    fn comparison_function(&mut self, method: Method, repr: OperandRepr) -> String {
+        if let Some(name) = self.comparison_functions.get(&(method, repr)) {
+            return name.clone();
+        }
+        let name = self.fresh(&format!("compare_{}", method.names().1));
+        self.comparison_functions
+            .insert((method, repr), name.clone());
+        self.fn_arities.insert(name.clone(), 2);
+        let body = self.comparison(method, repr, var("x"), var("y"));
+        self.extra_funcs.push(CoreFunc {
+            name: name.clone(),
+            is_pub: false,
+            params: vec!["x".to_owned(), "y".to_owned()],
+            return_type: None,
+            purity: body.purity(),
+            body,
+        });
+        name
+    }
+
+    fn comparison(
+        &mut self,
+        method: Method,
+        repr: OperandRepr,
+        x: CoreExpr,
+        y: CoreExpr,
+    ) -> CoreExpr {
+        let zero = || CoreExpr::Lit(CoreLit::Nat(BigNat::zero()));
+        match method {
+            Method::Eq => prim(PrimOp::Eq, repr, x, y),
+            Method::Neq => prim(PrimOp::Ne, repr, x, y),
+            Method::Compare => prim(PrimOp::Compare, repr, x, y),
+            Method::Ordering => {
+                let order = self.fresh("order");
+                let is = |op| prim(op, OperandRepr::Exact, var(&order), zero());
+                let body = if_(
+                    is(PrimOp::Lt),
+                    self.ordering_ctor("LT"),
+                    if_(
+                        is(PrimOp::Eq),
+                        self.ordering_ctor("EQ"),
+                        self.ordering_ctor("GT"),
+                    ),
+                );
+                let_(order, prim(PrimOp::Compare, repr, x, y), body)
+            }
+            // The first argument when the two are equal.
+            Method::Min | Method::Max => {
+                let (a, b) = (self.fresh("a"), self.fresh("b"));
+                let order = prim(PrimOp::Compare, repr, var(&a), var(&b));
+                let op = if method == Method::Min {
+                    PrimOp::Le
+                } else {
+                    PrimOp::Ge
+                };
+                let body = if_(
+                    prim(op, OperandRepr::Exact, order, zero()),
+                    var(&a),
+                    var(&b),
+                );
+                let_(a, x, let_(b, y, body))
+            }
+        }
+    }
+
+    fn ordering_ctor(&self, name: &str) -> CoreExpr {
+        let meta = &self.base_ctors[name];
+        CoreExpr::MakeCon {
+            type_name: meta.type_name.clone(),
+            type_module: meta.type_module.clone(),
+            tag: meta.tag,
+            ctor_name: meta.ctor_name.clone(),
+            field_names: None,
+            fields: Vec::new(),
+        }
+    }
+
+    /// The types that the program compares, once every function is lowered.
+    pub(super) fn take_comparisons(&mut self) -> Comparisons {
+        if self.compared.is_empty() {
+            return Comparisons::default();
+        }
+        let mut data = BTreeMap::new();
+        for (module_id, sites) in &self.class_sites {
+            for (name, ty) in &sites.declared.data {
+                let is_elsewhere = ty.module.as_ref().is_some_and(|m| m != module_id);
+                if is_elsewhere || data.contains_key(name) {
+                    continue;
+                }
+                let types = self.copies.types_mut();
+                let ctors: Option<Vec<ComparedCtor>> = ty
+                    .ctors
+                    .iter()
+                    .map(|ctor| {
+                        let key = (module_id.clone(), ctor.name.clone());
+                        let meta = self
+                            .module_ctors
+                            .get(&key)
+                            .or_else(|| self.base_ctors.get(&ctor.name))
+                            .or_else(|| self.std_ctors.get(&ctor.name))
+                            .filter(|meta| {
+                                meta.type_name == bare_name(name) && meta.arity == ctor.fields.len()
+                            })?;
+                        Some(ComparedCtor {
+                            meta: meta.clone(),
+                            fields: ctor.fields.iter().map(|ty| types.intern(ty)).collect(),
+                            result: types.intern(&ctor.result),
+                        })
+                    })
+                    .collect();
+                if let Some(mut ctors) = ctors {
+                    ctors.sort_by_key(|ctor| ctor.meta.order);
+                    data.insert(name.clone(), ctors);
+                }
+            }
+        }
+        let sites = self
+            .compared
+            .iter()
+            .map(|(&ty, (module, range))| (ty, self.span(module, Some(*range))))
+            .collect();
+        Comparisons {
+            types: std::mem::take(self.copies.types_mut()),
+            data,
+            sites,
+        }
+    }
+}
+
+/// `-1`, `0`, or `1` as an `Int`.
+pub(crate) fn order_lit(n: i64) -> CoreExpr {
+    CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(n)))
+}

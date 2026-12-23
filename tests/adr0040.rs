@@ -534,6 +534,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
     // - folded_constants: constant arithmetic 2 + 3 * 4
     // - tail_calls_marked: tail-recursive call in Tail position
     let program = CoreProgram {
+        comparisons: Default::default(),
         ctors: BTreeMap::from([(
             "True".to_owned(),
             CtorMeta {

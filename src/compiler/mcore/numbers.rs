@@ -19,6 +19,10 @@ pub use crate::typesys::numbers::NatSide;
 use super::copies::CopySource;
 use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
 
+/// A type in [`super::Comparisons`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ComparedType(pub(crate) TypeId);
+
 /// The representation of the operands of a primitive operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperandRepr {
@@ -30,8 +34,10 @@ pub enum OperandRepr {
         nat: NatSide,
     },
     Rat,
-    /// `Char`, `Bool`, `()`, and the types that are not numbers.
+    /// `Char`, `Bool`, `()`, and the operands of the operators that do not depend on a type.
     Other,
+    /// Another type. A function for the type compares its values (Emet ADR 0147).
+    Structural(ComparedType),
     /// The type is not known. The conversion to `mcore-ir` rejects it.
     Unresolved,
 }
@@ -49,6 +55,8 @@ impl OperandRepr {
         let stops = match op {
             PrimOp::Add | PrimOp::Sub | PrimOp::Mul => !matches!(self, Self::Rat | Self::Other),
             PrimOp::Neg => matches!(self, Self::Fixed { .. } | Self::Unresolved),
+            // The comparison evaluates the values inside the operands.
+            _ if op.compares() => matches!(self, Self::Structural(_)),
             _ => return op.purity(),
         };
         if stops {
@@ -132,6 +140,32 @@ impl LowerCtx {
         }
     }
 
+    /// The representation of the values that are compared at `span`.
+    pub(super) fn comparison_repr(
+        &mut self,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> OperandRepr {
+        let repr = self.operand_repr(span, scope);
+        let ty = span.and_then(|span| {
+            let sites = self.class_sites.get(&scope.module_id)?;
+            Some((span, sites.numbers.operands.get(&span)?.ty.clone()))
+        });
+        let (OperandRepr::Other, Some((span, ty))) = (repr, ty) else {
+            return repr;
+        };
+        let types = self.copies.types_mut();
+        let ty = types.intern(&ty);
+        let ty = types.substitute(ty, &scope.evidence);
+        let ty = types.hide_variables(ty);
+        if !is_structural(types, ty) {
+            return repr;
+        }
+        let at = (scope.module_id.clone(), span);
+        self.compared.entry(ty).or_insert(at);
+        OperandRepr::Structural(ComparedType(ty))
+    }
+
     fn ty_repr(&self, ty: &Ty, scope: &FnLowerScope) -> OperandRepr {
         match ty.unlazy().strip_refined() {
             Ty::Nat | Ty::Int => OperandRepr::Exact,
@@ -152,17 +186,19 @@ impl LowerCtx {
     /// one representation share a copy.
     pub(super) fn number_evidence<'t>(
         &mut self,
+        (source, name): (&CopySource, &str),
+        span: Option<ByteRange>,
         types: impl IntoIterator<Item = (&'t String, &'t Ty)>,
         scope: &FnLowerScope,
     ) -> Evidence {
-        let table = self.copies.types_mut();
-        let evidence: Evidence = types
-            .into_iter()
-            .map(|(var, ty)| {
-                let ty = table.intern(ty);
-                (var.clone(), table.substitute(ty, &scope.evidence))
-            })
-            .collect();
+        let mut evidence = Evidence::new();
+        for (var, ty) in types {
+            let ty = self.copies.types_mut().intern(ty);
+            self.copies
+                .add_number_flow(scope, (source, var), (name, span), ty);
+            let ty = self.copies.types_mut().substitute(ty, &scope.evidence);
+            evidence.insert(var.clone(), ty);
+        }
         reduced(self.copies.types_mut(), &evidence)
     }
 
@@ -174,22 +210,22 @@ impl LowerCtx {
         span: Option<ByteRange>,
         scope: &FnLowerScope,
     ) -> Option<String> {
-        let arity = self
-            .open_fns
-            .get(function)?
-            .eqs
-            .first()
-            .map_or(0, |eq| eq.params.len());
+        let pending = self.open_fns.get(function)?;
+        let arity = pending.eqs.first().map_or(0, |eq| eq.params.len());
+        let name = pending.source_name.clone();
+        let numbers = &self.class_sites.get(&pending.module_id)?.numbers;
         let types = span.and_then(|span| {
             let sites = self.class_sites.get(&scope.module_id)?;
-            sites.calls.get(&span).cloned()
+            let mut types = sites.calls.get(&span)?.clone();
+            types.retain(|var, _| numbers.depends_on(&name, var));
+            Some(types)
         });
         let Some(types) = types else {
             // A function without a signature calls itself.
             return scope.current_copies.get(function).cloned();
         };
-        let evidence = self.number_evidence(&types, scope);
         let source = CopySource::Open(function.to_owned());
+        let evidence = self.number_evidence((&source, &name), span, &types, scope);
         let at = (scope.module_id.clone(), span);
         Some(self.copy(source, evidence, &format!("{function}__at"), arity, at))
     }
@@ -205,18 +241,20 @@ impl LowerCtx {
     ) {
         let types = self.constrained_fns.get(function).and_then(|pending| {
             let sites = self.class_sites.get(&pending.module_id)?;
-            sites.numbers.is_open(&pending.source_name).then_some(())?;
-            self.class_sites
-                .get(&scope.module_id)?
-                .calls
-                .get(&span)
-                .cloned()
+            let name = &pending.source_name;
+            sites.numbers.is_open(name).then_some(())?;
+            let calls = &self.class_sites.get(&scope.module_id)?.calls;
+            let mut types = calls.get(&span)?.clone();
+            types.retain(|var, _| {
+                !evidence.contains_key(var) && sites.numbers.depends_on(name, var)
+            });
+            Some((name.clone(), types))
         });
-        let Some(mut types) = types else {
+        let Some((name, types)) = types else {
             return;
         };
-        types.retain(|var, _| !evidence.contains_key(var));
-        evidence.extend(self.number_evidence(&types, scope));
+        let source = CopySource::Function(function.to_owned());
+        evidence.extend(self.number_evidence((&source, &name), Some(span), &types, scope));
     }
 
     /// The copy of the function `function` that the reference at `span` needs, with its
@@ -244,7 +282,9 @@ impl LowerCtx {
     ) -> String {
         let types = span.and_then(|span| {
             let sites = self.class_sites.get(&scope.module_id)?;
-            sites.numbers.local_calls.get(&span).cloned()
+            let mut types = sites.numbers.local_calls.get(&span)?.clone();
+            types.retain(|var, _| sites.numbers.local_depends_on(var));
+            Some(types)
         });
         let Some(types) = types else {
             return scope
@@ -253,9 +293,13 @@ impl LowerCtx {
                 .map_or(lifted, String::as_str)
                 .to_owned();
         };
-        let evidence = self.number_evidence(&types, scope);
-        let arity = self.fn_arities.get(lifted).copied().unwrap_or(0);
         let source = CopySource::Local(lifted.to_owned());
+        let name = types
+            .keys()
+            .find_map(|var| var.rsplit('.').nth(1))
+            .unwrap_or(lifted);
+        let evidence = self.number_evidence((&source, name), span, &types, scope);
+        let arity = self.fn_arities.get(lifted).copied().unwrap_or(0);
         let at = (scope.module_id.clone(), span);
         self.copy(source, evidence, &format!("{lifted}__at"), arity, at)
     }
@@ -369,6 +413,12 @@ fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
     }
 }
 
+/// Whether the values of the type `ty`, which are no numbers, are compared by a function for
+/// the type.
+fn is_structural(types: &TypeTable, ty: TypeId) -> bool {
+    !matches!(types.parts(ty), Some(("Char" | "Bool" | "Unit", _)))
+}
+
 /// The types `evidence`, each as one type of its representation.
 pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
     evidence
@@ -378,7 +428,10 @@ pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
                 OperandRepr::Exact => Ty::Int,
                 OperandRepr::Fixed { ty, .. } => Ty::Con(ty.to_string()),
                 OperandRepr::Rat => Ty::Rat,
-                OperandRepr::Other => Ty::Unit,
+                OperandRepr::Other if is_structural(types, ty) => {
+                    return Some((var.clone(), types.hide_variables(ty)));
+                }
+                OperandRepr::Other | OperandRepr::Structural(_) => Ty::Unit,
                 OperandRepr::Unresolved => return None,
             };
             Some((var.clone(), types.intern(&ty)))

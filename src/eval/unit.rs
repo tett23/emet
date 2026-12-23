@@ -570,18 +570,20 @@ fn module_aliases(key: &str) -> BTreeSet<String> {
 
 /// Merges the positions of constructors in their types. A name whose positions differ
 /// between modules gets one entry per module.
-fn ctor_positions(positions: Vec<(Option<String>, String, usize)>) -> BTreeMap<String, usize> {
-    let mut by_name: BTreeMap<String, Vec<(Option<String>, usize)>> = BTreeMap::new();
+pub(super) fn ctor_positions(
+    positions: Vec<(Option<String>, String, usize)>,
+) -> BTreeMap<String, usize> {
+    let mut by_name: BTreeMap<String, BTreeMap<Option<String>, usize>> = BTreeMap::new();
     for (module, ctor, position) in positions {
-        by_name.entry(ctor).or_default().push((module, position));
+        by_name.entry(ctor).or_default().insert(module, position);
     }
     let mut order = BTreeMap::new();
     for (ctor, entries) in by_name {
-        if entries
-            .iter()
-            .all(|(_, position)| *position == entries[0].1)
+        let mut found = entries.values();
+        if let Some(&position) = found.next()
+            && found.all(|other| *other == position)
         {
-            order.insert(ctor, entries[0].1);
+            order.insert(ctor, position);
         } else {
             for (module, position) in entries {
                 order.insert(module_ctor_key(module.as_deref(), &ctor), position);

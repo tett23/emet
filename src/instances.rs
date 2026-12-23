@@ -29,6 +29,22 @@ pub(crate) struct CheckedInstance {
     pub(crate) context: Vec<Constraint<Ty>>,
 }
 
+/// A `data` type, for the comparison of its values (Emet ADR 0147).
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedData {
+    /// The module that declares the type. `None` for the standard library.
+    pub(crate) module: Option<String>,
+    pub(crate) ctors: Vec<CheckedCtor>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedCtor {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<Ty>,
+    /// The type of the value, whose arguments the types of the fields use.
+    pub(crate) result: Ty,
+}
+
 /// What the lowerings need to know about the classes that a module declares or
 /// uses. `data` and `class` declarations of the standard library are not here.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +57,9 @@ pub(crate) struct DeclaredClasses {
     pub(crate) instances: BTreeMap<ByteRange, CheckedInstance>,
     /// The constraints of the functions of the module that name a declared class.
     pub(crate) functions: BTreeMap<String, Vec<Constraint<Ty>>>,
+    /// The `data` types that the module declares, and those of the standard library that it
+    /// can name, by name.
+    pub(crate) data: BTreeMap<String, CheckedData>,
     /// The file and the text of the module, for the diagnostics of the lowering.
     pub(crate) source: Option<(String, Arc<str>)>,
 }

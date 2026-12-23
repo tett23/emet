@@ -175,6 +175,21 @@ impl Copies {
         self.measure(&CopySource::Function(function.to_owned()))
     }
 
+    /// The function `function`, whose operators may depend on its type variables, unless a
+    /// version of its body was lowered before.
+    pub(super) fn first_open_version(
+        &mut self,
+        function: &str,
+        is_open: bool,
+    ) -> Option<Rc<CopySource>> {
+        let source = if is_open {
+            CopySource::Open
+        } else {
+            CopySource::Function
+        };
+        self.measure(&source(function.to_owned()))
+    }
+
     fn measure(&mut self, source: &CopySource) -> Option<Rc<CopySource>> {
         self.measured
             .insert(source.clone())
@@ -198,8 +213,28 @@ impl Copies {
                 ..call.clone()
             });
             let flow = Flow { grows, by_instance };
-            self.growth.add((caller, &var), callee, flow);
+            let local = local_node(&var);
+            self.growth
+                .add((local.as_ref().unwrap_or(caller), &var), callee, flow);
         }
+    }
+
+    /// Adds that the reference `name` at `span` gives the variable `var` of `callee`, on which
+    /// its operators depend, the type `ty`. The variables of a local function are unique, so
+    /// the graph has them under the name of the function in the type checker.
+    pub(super) fn add_number_flow(
+        &mut self,
+        scope: &FnLowerScope,
+        (callee, var): (&CopySource, &str),
+        (name, span): (&str, Option<ByteRange>),
+        ty: TypeId,
+    ) {
+        let (Some(caller), Some(span)) = (&scope.growth_of, span) else {
+            return;
+        };
+        let call = growing_call(name, span, scope);
+        let callee = local_node(var).unwrap_or_else(|| callee.clone());
+        self.add_flow(caller, (&callee, var), ty, false, &call);
     }
 
     /// Adds the types that the reference at `call` in `caller` to the method `name` of
@@ -293,6 +328,12 @@ impl Copies {
         };
         self.methods.insert((instance, method.to_owned()), body);
     }
+}
+
+/// The local function that has the type variable `var`, by its name in the type checker.
+fn local_node(var: &str) -> Option<CopySource> {
+    let (function, _) = var.rsplit_once('.')?;
+    Some(CopySource::Local(function.to_owned()))
 }
 
 /// The type variables that are the argument of a constraint of `pending`.
@@ -421,7 +462,44 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<Target> {
         let sites = self.class_sites.get(&scope.module_id)?;
-        let class = sites.declared.methods.get(name)?;
+        let class = sites.declared.methods.get(name)?.clone();
+        self.class_target(&class, name, span, scope)
+    }
+
+    /// The function of the program for the reference at `span` to the method `name` of the
+    /// class `class`, `Eq` or `Ord` of the standard library. `None` when no written method
+    /// applies (Emet ADR 0147).
+    pub(super) fn written_comparison(
+        &mut self,
+        (class, name): (&str, &str),
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+        bag: &mut DiagnosticBag,
+    ) -> Option<String> {
+        let target = self.class_target(class, name, span?, scope)?;
+        let has_method = match &target {
+            Target::Open((_, args)) => {
+                let instances = &self.copies.instances;
+                !instances
+                    .candidates(&self.copies.types, class, args)
+                    .is_empty()
+            }
+            _ => true,
+        };
+        if !has_method {
+            return None;
+        }
+        self.use_target(target, name, span, scope, bag)
+    }
+
+    fn class_target(
+        &mut self,
+        class: &str,
+        name: &str,
+        span: ByteRange,
+        scope: &FnLowerScope,
+    ) -> Option<Target> {
+        let sites = self.class_sites.get(&scope.module_id)?;
         let args = sites.methods.get(&span)?.get(class)?;
         if let Some(caller) = &scope.growth_of {
             let types = &mut self.copies.types;
@@ -451,14 +529,14 @@ impl LowerCtx {
         let (instance, evidence) = match instances.select(types, class, &args) {
             Selection::Found(instance, evidence) => (instance, evidence),
             Selection::Undetermined(goal) => return Some(Target::Open(goal)),
-            Selection::Missing => return Some(Target::Open((class.clone(), args))),
+            Selection::Missing => return Some(Target::Open((class.to_owned(), args))),
         };
         let copy = |source, evidence, body: &MethodBody| Target::Copy {
             source,
             evidence,
             core_name: body.core_name.clone(),
             arity: body.arity(),
-            class: class.clone(),
+            class: class.to_owned(),
             name: name.to_owned(),
         };
         if let Some(body) = methods.get(&(instance.id.clone(), name.to_owned())) {
@@ -471,6 +549,8 @@ impl LowerCtx {
                 .into_iter()
                 .partition(|(var, _)| vars.contains(var));
             if sites.numbers.is_open(name) {
+                let mut others = others;
+                others.retain(|var, _| sites.numbers.depends_on(name, var));
                 context.extend(reduced(types, &others));
             }
             if context.is_empty() {
@@ -478,7 +558,7 @@ impl LowerCtx {
             }
             return Some(copy(source, context, body));
         }
-        let DefaultBody { body, vars, .. } = defaults.get(&(class.clone(), name.to_owned()))?;
+        let DefaultBody { body, vars, .. } = defaults.get(&(class.to_owned(), name.to_owned()))?;
         let mut evidence = Evidence::new();
         for (var, ty) in sites.calls.get(&span)? {
             if !vars.contains(var) {
@@ -489,12 +569,12 @@ impl LowerCtx {
             // The selection has solved the class; nothing solves a constraint of the
             // method itself.
             if types.is_open(ty) && !args.contains(&ty) {
-                return Some(Target::Open((class.clone(), vec![ty])));
+                return Some(Target::Open((class.to_owned(), vec![ty])));
             }
             evidence.insert(var.clone(), types.detach(ty));
         }
         let source = CopySource::Default {
-            class: class.clone(),
+            class: class.to_owned(),
             method: name.to_owned(),
         };
         Some(copy(source, evidence, body))
@@ -676,16 +756,41 @@ impl LowerCtx {
         });
     }
 
-    fn span(&self, module: &str, range: Option<ByteRange>) -> Span {
+    pub(super) fn span(&self, module: &str, range: Option<ByteRange>) -> Span {
         self.class_sites.get(module).zip(range).map_or_else(
             || Span::new("", 1, 1, ByteRange::new(0, 0)),
             |(sites, range)| sites.declared.span(range),
         )
     }
 
+    /// Reports `copy` when its types are too large or the program has too many copies.
+    fn report_excess(&mut self, copy: &PendingCopy, bag: &mut DiagnosticBag) -> bool {
+        let types = &self.copies.types;
+        let deep = copy
+            .evidence
+            .values()
+            .find(|&&ty| types.depth(ty) > MAX_TYPE_DEPTH);
+        let message = match deep {
+            Some(&ty) => format!("type grows too deep while compiling: {}", types.show(ty)),
+            None if self.copies.names.len() > MAX_COPIES => {
+                format!("more than {MAX_COPIES} copies of functions")
+            }
+            None => return false,
+        };
+        let growing = self.copies.growth.growing_calls(&copy.source);
+        let growth = ("may grow without bound", growing);
+        self.report(message, None, growth, copy.reference.clone(), bag);
+        true
+    }
+
     /// Reports `copy` when the types of its function grow without end.
     fn report_endless(&mut self, copy: &PendingCopy, bag: &mut DiagnosticBag) -> bool {
-        let Some((var, call)) = self.copies.growth.growing(&copy.source) else {
+        let local = match &copy.source {
+            CopySource::Local(_) => copy.evidence.keys().find_map(|var| local_node(var)),
+            _ => None,
+        };
+        let node = local.as_ref().unwrap_or(&copy.source);
+        let Some((var, call)) = self.copies.growth.growing(node) else {
             return false;
         };
         if self.copies.endless.insert(copy.source.clone()) {
@@ -757,7 +862,7 @@ impl LowerCtx {
     /// Lowers the copies that the functions lowered so far need, and those that these need.
     pub(super) fn lower_copies(&mut self, bag: &mut DiagnosticBag) {
         while let Some(copy) = self.copies.pending.pop_front() {
-            if self.report_endless(&copy, bag) {
+            if self.report_endless(&copy, bag) || self.report_excess(&copy, bag) {
                 continue;
             }
             let PendingCopy {
