@@ -5,7 +5,7 @@
 //! module that declares them (see [`crate::typesys::declared_name`]), so two
 //! modules can declare the same name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::diagnostic::{ByteRange, Span};
@@ -68,7 +68,7 @@ pub(crate) struct InstanceId {
     /// The name of the class, with the module that declares it.
     class: String,
     /// The types that the instance is for, with its type variables.
-    head: Vec<TypeId>,
+    pub(crate) head: Vec<TypeId>,
 }
 
 #[derive(Debug)]
@@ -76,6 +76,32 @@ pub(crate) struct InstanceDecl {
     pub(crate) id: InstanceId,
     declaration: ByteRange,
     pub(crate) context: Vec<Constraint<TypeId>>,
+}
+
+impl InstanceDecl {
+    /// Matches the head with `args` and binds its variables.
+    fn matches(&self, types: &TypeTable, args: &[TypeId], bound: &mut Evidence) -> HeadMatch {
+        self.id
+            .head
+            .iter()
+            .zip(args)
+            .fold(HeadMatch::Yes, |acc, (&pattern, &arg)| {
+                match types.match_head(pattern, arg, bound) {
+                    HeadMatch::No => HeadMatch::No,
+                    found if acc == HeadMatch::Yes => found,
+                    _ => acc,
+                }
+            })
+    }
+
+    /// The variables of the context, whose types a copy of a method depends on.
+    pub(crate) fn context_vars(&self, types: &TypeTable) -> BTreeSet<String> {
+        self.context
+            .iter()
+            .flat_map(|(_, args)| args)
+            .flat_map(|&arg| types.variables(arg))
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +166,26 @@ impl InstanceTable {
             .find(|decl| decl.id.module == module && decl.declaration == declaration)
     }
 
+    /// The instances of `class` that can apply to `args`, whatever their contexts need. One
+    /// whose head surely applies comes alone, with the types of its variables.
+    pub(crate) fn candidates(
+        &self,
+        types: &TypeTable,
+        class: &str,
+        args: &[TypeId],
+    ) -> Vec<(&InstanceDecl, Option<Evidence>)> {
+        let mut open = Vec::new();
+        for decl in self.by_class.get(class).into_iter().flatten() {
+            let mut bound = Evidence::new();
+            match decl.matches(types, args, &mut bound) {
+                HeadMatch::No => {}
+                HeadMatch::Open => open.push((decl, None)),
+                HeadMatch::Yes => return vec![(decl, Some(bound))],
+            }
+        }
+        open
+    }
+
     /// The instance of `class` whose head applies to `args`.
     pub(crate) fn select(
         &self,
@@ -161,19 +207,7 @@ impl InstanceTable {
         let mut open = false;
         for decl in self.by_class.get(class).into_iter().flatten() {
             let mut bound = Evidence::new();
-            let matched =
-                decl.id
-                    .head
-                    .iter()
-                    .zip(args)
-                    .fold(HeadMatch::Yes, |acc, (&pattern, &arg)| {
-                        match types.match_head(pattern, arg, &mut bound) {
-                            HeadMatch::No => HeadMatch::No,
-                            found if acc == HeadMatch::Yes => found,
-                            _ => acc,
-                        }
-                    });
-            match matched {
+            match decl.matches(types, args, &mut bound) {
                 HeadMatch::No => {}
                 HeadMatch::Open => open = true,
                 HeadMatch::Yes => {

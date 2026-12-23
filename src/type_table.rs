@@ -3,7 +3,7 @@
 //! Each structure exists once, so a type such as `(a, a)` nested `n` times takes
 //! `n` entries, and two types are equal when their [`TypeId`]s are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::instances::Evidence;
 use crate::syntax::Multiplicity;
@@ -304,6 +304,31 @@ impl TypeTable {
                 TypeNode::Node(_, parts) => parts.iter().any(|p| self.mentions(*p, var)),
                 TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => false,
             }
+    }
+
+    /// The type variables of `id` that have a name.
+    pub(crate) fn variables(&self, id: TypeId) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = vec![id];
+        while let Some(id) = rest.pop() {
+            if !self.fact(id).has_var {
+                continue;
+            }
+            match self.node(id) {
+                TypeNode::Var(name) => {
+                    found.insert(name.clone());
+                }
+                TypeNode::App(f, a) => rest.extend([*f, *a]),
+                TypeNode::Node(_, parts) => rest.extend(parts),
+                TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => {}
+            }
+        }
+        found
+    }
+
+    /// Whether `id` is a type variable, and not a larger type.
+    pub(crate) fn is_variable(&self, id: TypeId) -> bool {
+        matches!(self.node(id), TypeNode::Var(_))
     }
 
     /// The first type variable of `id` that has a name.
