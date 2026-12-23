@@ -17,7 +17,7 @@ use emet::ffi::{
 };
 use emet::json::JsonValue;
 
-const EXPECTED_MIMOID_REV: &str = "35907aaa4b480885c9319f66c1329424a70973fd";
+const EXPECTED_MIMOID_REV: &str = "11b1d8ef449f2fdf463f0a23f8a9f15919440e95";
 const OLD_MIMOID_REV: &str = "755c17731763d79c7d50194cfd0f4f3ecce73952";
 
 static WASI_CARGO_LOCK: Mutex<()> = Mutex::new(());
