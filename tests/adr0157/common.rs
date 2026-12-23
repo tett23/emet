@@ -16,6 +16,8 @@ const CALLBACKS: &str = include_str!("callbacks.tsv");
 const VALUE_PROGRAMS: usize = 8;
 /// The large rows in one program. More of them go over the memory limit together.
 const LARGE_ROWS: usize = 5;
+/// The programs of large rows that run at the same time.
+const LARGE_WORKERS: usize = 4;
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 const MEMORY_LIMIT_KIB: u64 = 1024 * 1024;
 
@@ -624,10 +626,27 @@ pub fn large_rows() -> Vec<(String, String, String)> {
 /// Runs the large rows together, and each alone after a failure to name the function.
 pub fn check_large_rows(backend: &str, run: impl Fn(&str) -> Result<i64, String> + Sync) {
     let rows = large_rows();
-    let failures: Vec<String> = rows
-        .chunks(LARGE_ROWS)
-        .flat_map(|chunk| wrong_large_rows(backend, chunk, &run))
-        .collect();
+    let chunks: Vec<_> = rows.chunks(LARGE_ROWS).collect();
+    let (chunks, next, run) = (&chunks, &AtomicUsize::new(0), &run);
+    // One after another, these programs take most of the time of `adr0157`.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(LARGE_WORKERS));
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut wrong = Vec::new();
+                    while let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        wrong.extend(wrong_large_rows(backend, chunk, run));
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().expect("large rows of one program"))
+            .collect()
+    });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
