@@ -200,10 +200,11 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     // 0162.
     assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
 
-    // 1. Legacy module without v2 features stays schema_version = 1, flags = 0.
+    // 1. Legacy module without v2 features stays schema_version = 1, flags = 0. A literal of
+    //    `Int` is a v2 feature (Emet ADR 0144).
     let v1_bytes = compile_source_to_mcore_ir(
         "Legacy.emet",
-        "pub main :: Int\nmain = 42\n",
+        "pub main :: Bool\nmain = True\n",
         &BuildConfig::default(),
     )
     .expect("compile v1");
