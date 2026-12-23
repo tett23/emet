@@ -31,7 +31,7 @@ fn adr0051_i2_freeze_and_slice() {
         .unwrap();
     assert_eq!(public_value(&selected), public_bytes(&input[9..14]));
 
-    let frozen = freeze_runtime_val(&selected, &mut Freezer::default());
+    let frozen = freeze_runtime_val(&selected);
     let (RuntimeVal::Bytes(base), RuntimeVal::Bytes(selected), FrozenVal::Bytes(frozen_slice)) =
         (base, selected, &frozen)
     else {
@@ -43,7 +43,9 @@ fn adr0051_i2_freeze_and_slice() {
     }
     std::thread::spawn(move || {
         let program = Program::from_module(&Module::default());
-        let RuntimeVal::Bytes(thawed) = thaw_frozen_val(&frozen, &program) else {
+        let RuntimeVal::Bytes(thawed) =
+            thaw_frozen_val(&frozen, &program, &mut Restored::default())
+        else {
             panic!("restored Bytes must have packed storage");
         };
         assert!(base.shares_buffer(&thawed));

@@ -74,7 +74,7 @@ fn adr0165_i1_empty_fields_do_not_allocate() {
 fn adr0165_i1_threads_share_the_elements() {
     let program = Program::from_module(&Module::default());
     let tree = nested(60, |v| data(fields![v.clone(), v]));
-    let frozen = freeze_runtime_val(&tree, &mut Freezer::default());
+    let frozen = freeze_runtime_val(&tree);
     let FrozenVal::Data { fields, .. } = &frozen else {
         panic!("a tree")
     };
@@ -86,7 +86,9 @@ fn adr0165_i1_threads_share_the_elements() {
         panic!("two trees")
     };
     assert!(Arc::ptr_eq(a, b));
-    let RuntimeVal::Data { fields, .. } = thaw_frozen_val(&frozen, &program) else {
+    let RuntimeVal::Data { fields, .. } =
+        thaw_frozen_val(&frozen, &program, &mut Restored::default())
+    else {
         panic!("a tree")
     };
     let [

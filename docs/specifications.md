@@ -569,7 +569,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する（[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)、[ADR 0041](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)）。
 内部表現では、`Program` 構築時と `thaw_frozen_val` 時に公開 AST を共有不変 IR（`EvalExprRef`、`EvalExpr`、`EvalPattern`、事前グループ化 `EvalWhereTemplate`、および末尾再開分類済み `EvalHandlerOp`）へ変換して継続フレームをスライス添字カーソル化し、空束縛時の親環境再利用、`Rc<str>` キーの上限 `8` 変数 `SmallScope`（`9` 変数以上は `BTreeMap` へフォールバック）、`Program::cached_top_env`、ならびに `is_local` 静的スコープ判定で複製と割り当てを省く。
 - **値の要素の共有**：評価器は、タプル、データ構築子の値、および部分適用の要素の並びを、値の写しの間で共有する。要素を書き換える処理は、並びが共有されていれば一段写してから書き換える（[ADR 0165](adr/0165-share-fields-of-evaluator-values.md)）。
-  テストの本体を別のスレッドへ渡す変換も、一回の変換の間、この三種類の値の共有を保つ。ただし、変換の途中の環境に戻って層を省いた並びは、省いた場所でだけ正しいので使い回さない。
+  テストの本体を別のスレッドへ渡す変換も、一回の変換の間、この三種類の値の共有を保つ。
   このため、公開の型 `FrozenVal` の `Tuple` の中身、`Data` の `fields`、および部分適用（`PartialFn`、`PartialCtor`、`PartialClassMethod`、`BuiltinFn`）の `args` は、`Arc<Vec<FrozenVal>>` で持つ。公開の型 `Value` は、要素を `Vec` で持ち、共有しない。
   評価器の値の要素の破棄は、値の深さだけ再帰せず、待ちの一覧から一つずつ行う。
 - **値をたどるステップ**：値の全体の評価、比較、および公開の値への変換（ホスト関数へ渡す引数を含む）は、要素へ降りるたびに 1 ステップを数え、`EvalConfig::step_limit` を超えると `E04100` で止まる（[ADR 0165](adr/0165-share-fields-of-evaluator-values.md)）。
@@ -605,6 +605,10 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   同じ呼び出しでは各サンクのセルを共有し、評価したサンクは結果をセルに保存する。
   フレームを凍結するときは、局所関数を元の等式として、評価済みのサンクを値として、未評価のサンクと見張りの解放されたサンクを元の式として写し、式を評価しない。
   見張りが生きているサンクは `Unit` とする。
+  一回の凍結は、関数が捕まえた環境の層と、可変の参照、可変の配列、および関数や `Map` などの入れ物を通って届く評価済みの `lazy` の値を、一つの表に一度だけ写し、番号で指す。
+  このため、同じ環境を捕まえた関数は復元した後も同じ環境を捕まえ、値の中の関数から自分の環境に戻る値も写せる。公開の型 `FrozenVal` は、これらを中身を公開しない `FrozenRef` で持つ。
+  未評価の `lazy` の値は `Unit` に写し、未評価のリストの尾はそこで終わりにする。クラスの証拠は写さない。
+  試験の関数を一つ動かして結果を凍結した後は、評価が誤りや panic で止まったときも、復元で作ったセルと層を空にし、循環した環境を残さない（[ADR 0166](adr/0166-keep-captured-environments-shared-when-freezing.md)）。
   復元は、一つの層を一つの局所フレームとして作り直し、未評価のサンクは復元した先で初めて要求されたときに一度だけ評価する（[ADR 0049](adr/0049-break-local-where-reference-cycles.md)、[ADR 0082](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)）。
 - **木構造評価器からコンパイル基盤への段階移行**：最初に `peg-hs` rc7 の AST JSON（および rc8 の CBOR 出力）を入力とする Rust 製木構造評価器を実装して意味論とテストを確立し、最小のコードがコンパイルできるようになった段階から木構造評価器を参照オラクルとした差動テストを行いつつコンパイル基盤（`mCore`、`mSSA`、`emetc` 等）へ段階移行する。
 - **バイナリ形式 `mcore-ir v1/v2`（`MCOR`）生成契約と `mimoid` バックエンド統合**：最適化コンパイラバックエンド `tett23/mimoid`（自身も `[dependencies]` が空の純粋 Rust クレート）との接続および直接呼び出しのため、`mcore-ir v1`/`v2`（`MCOR`）バイナリの生成と検証と復号を行う（[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)、[ADR 0038](adr/0038-mimoid-head-sync-and-compile-options.md)、[ADR 0109](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)、[ADR 0113](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)、[ADR 0123](adr/0123-mimoid-tuple-ord-ascii-escapes-and-cabal-source-dirs.md)、[ADR 0130](adr/0130-sync-mcore-ir-lean-model-and-specs-for-host-call.md)）。
