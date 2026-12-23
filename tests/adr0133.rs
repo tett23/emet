@@ -1,9 +1,13 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
+use wasmtime::wasmtime;
 
 const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
@@ -35,14 +39,6 @@ fn host_target() -> TargetTriple {
     } else {
         TargetTriple::X86_64UnknownLinuxGnu
     }
-}
-
-fn wasmtime_bin() -> Option<PathBuf> {
-    let bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
 }
 
 fn write_files(dir: &Path, files: &[(&str, &str)]) {
@@ -86,7 +82,7 @@ fn compile_and_run_native(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<String> {
+fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> String {
     let cfg = BuildConfig {
         target: TargetTriple::Wasm32WasiP1,
         emit: EmitKind::Auto,
@@ -100,8 +96,7 @@ fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<Str
     let wasm_path = dir.join(wasm_name);
     fs::write(&wasm_path, &art.wasm).expect("write wasm");
 
-    let bin = wasmtime_bin()?;
-    let out = Command::new(&bin)
+    let out = Command::new(wasmtime())
         .arg("run")
         .arg(&wasm_path)
         .output()
@@ -113,7 +108,7 @@ fn compile_and_run_wasi_default_stack(dir: &Path, wasm_name: &str) -> Option<Str
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout),
     );
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -225,13 +220,12 @@ report =
         "unexpected native output for unforced strictLen"
     );
 
-    if let Some(wasi_out) = compile_and_run_wasi_default_stack(&dir, "deep.wasm") {
-        assert_eq!(
-            wasi_out.trim(),
-            native_out.trim(),
-            "native vs wasmtime output mismatch for unforced strictLen"
-        );
-    }
+    let wasi_out = compile_and_run_wasi_default_stack(&dir, "deep.wasm");
+    assert_eq!(
+        wasi_out.trim(),
+        native_out.trim(),
+        "native vs wasmtime output mismatch for unforced strictLen"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

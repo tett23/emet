@@ -2,6 +2,8 @@
 //! function of the same name on every backend: the evaluator, the mSSA VM, native, and wasm.
 
 mod backends;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
 
 use backends::assert_rows;
 

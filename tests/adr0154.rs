@@ -3,6 +3,8 @@
 //! runs these programs.
 
 mod backends;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
 
 use std::fmt::Write as _;
 

@@ -223,6 +223,30 @@ adr0157_stdlib_shards() {
   grep -F 'no target for the shard: stdlib-wasm' "$work/errors" > /dev/null
 }
 
+# Only DIR/support/wasmtime.rs looks for wasmtime, so that no test passes without
+# running its Wasm part (Emet ADR 0162).
+one_wasmtime_lookup() {
+  others=$(cd "$1" && find . -name '*.rs' ! -path ./support/wasmtime.rs -exec grep -lF '"wasmtime"' {} + || true)
+  if [ -n "$others" ]; then
+    printf 'use tests/support/wasmtime.rs to find wasmtime, in:\n%s\n' "$others" >&2
+    return 1
+  fi
+}
+
+adr0162_i3_one_wasmtime_lookup() {
+  mkdir -p "$work/tests/support" "$work/tests/nested"
+  printf 'PathBuf::from("wasmtime")\n' > "$work/tests/support/wasmtime.rs"
+  printf '// wasmtime\n' > "$work/tests/alpha.rs"
+  one_wasmtime_lookup "$work/tests"
+  cp "$work/tests/support/wasmtime.rs" "$work/tests/nested/beta.rs"
+  if one_wasmtime_lookup "$work/tests" 2> "$work/errors"; then
+    printf 'expected another lookup of wasmtime to fail\n' >&2
+    exit 1
+  fi
+  grep -F './nested/beta.rs' "$work/errors" > /dev/null
+  one_wasmtime_lookup "$(dirname "$script")/../../tests"
+}
+
 run_check() {
   case "$1" in
     adr0065_i1_i2_i3_run_time_partition | adr0065_i4_dedicated_targets | \
@@ -238,6 +262,8 @@ if [ "$#" -eq 1 ]; then
   run_check "$1"
   exit 0
 fi
+
+adr0162_i3_one_wasmtime_lookup
 
 printf '%s\n' adr0040 zeta adr0037 alpha adr0041 adr0039 adr0030 gamma adr0038 > "$TEST_TARGETS"
 test "$(list 0)" = "$(printf '%s\n' adr0030 gamma)"

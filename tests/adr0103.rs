@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::manifest::{DependencyLang, EmetManifest};
 use emet::typesys::check_project_dir;
+use wasmtime::wasmtime;
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -76,14 +80,7 @@ fn run_native_exe_stdout(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
-    let wasmtime_bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&wasmtime_bin).arg("--version").output().ok()?;
-    if !probe.status.success() {
-        return None;
-    }
+fn run_wasm_main(dir: &Path) -> String {
     let cfg = BuildConfig {
         target: TargetTriple::Wasm32UnknownUnknown,
         emit: EmitKind::Auto,
@@ -92,7 +89,7 @@ fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
     let art = compile_package_to_artifacts(dir, &cfg).expect("compile wasm");
     let wasm_path = dir.join("out.wasm");
     fs::write(&wasm_path, &art.wasm).expect("write wasm");
-    let out = Command::new(&wasmtime_bin)
+    let out = Command::new(wasmtime())
         .arg("run")
         .arg("--invoke")
         .arg("main")
@@ -104,7 +101,7 @@ fn run_wasm_main_if_available(dir: &Path) -> Option<String> {
         "wasmtime failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 #[test]
@@ -161,9 +158,7 @@ unbox (Box x) = x
         bag.resolve()
     );
 
-    if let Some(wasm_out) = run_wasm_main_if_available(&dir) {
-        assert_eq!(wasm_out, "47");
-    }
+    assert_eq!(run_wasm_main(&dir), "47");
 
     let native_out = run_native_exe_stdout(&dir);
     assert_eq!(native_out, "47");
@@ -328,9 +323,7 @@ hsTake n xs = take n xs
         bag.resolve()
     );
 
-    if let Some(wasm_out) = run_wasm_main_if_available(&dir) {
-        assert_eq!(wasm_out, "10");
-    }
+    assert_eq!(run_wasm_main(&dir), "10");
 
     let native_out = run_native_exe_stdout(&dir);
     assert_eq!(native_out, "10");
@@ -383,9 +376,7 @@ oddHs n = if n == 0 then False else evenEm (n - 1)
         bag.resolve()
     );
 
-    if let Some(wasm_out) = run_wasm_main_if_available(&dir) {
-        assert_eq!(wasm_out, "1");
-    }
+    assert_eq!(run_wasm_main(&dir), "1");
 
     let native_out = run_native_exe_stdout(&dir);
     assert_eq!(native_out, "1");

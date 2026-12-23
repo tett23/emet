@@ -961,6 +961,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   `EMET_TEST_PROFILE` は未設定か空なら `test` プロファイルを、`dev` なら `--profile dev` を選び、それ以外の値ではスクリプトが失敗する（[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md)）。
 - 二つの `rust-stdlib` は、標準ライブラリの関数の表（`tests/adr0157/cases.tsv`）を、評価器、mSSA VM、ネイティブで動かす `adr0157` と、wasm32-wasip1 で動かす `adr0157_wasm` を受け持つ。後者は、`scripts/ci/install-wasmtime.sh` が SHA-256 を確かめて入れる wasmtime 50.0.1 を使い、`wasmtime` が無ければ失敗する（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）。
 - 残りの通常のターゲットは、テストの実行時間を重みとして二つの `rust-integration` に配分する。
+- 二つの `rust-integration` も、`scripts/ci/install-wasmtime.sh` で同じ wasmtime を入れ、ビルドした wasm を動かす試験に使う。`tests/support/wasmtime.rs` が、`EMET_WASMTIME`、または `PATH` の `wasmtime` を探し、動かなければ試験を失敗させる。手元でも同じである。ほかのファイルが `wasmtime` を探すと、`scripts/ci/test-native-test-targets.sh` が失敗する（[ADR 0162](adr/0162-run-wasm-tests-with-wasmtime-in-ci.md)）。
   重みは [重みの表](../scripts/ci/integration-test-weights.tsv) にあり、ターゲットの名前とミリ秒の整数を並べる。
   値は `test` プロファイルの CI のログに出る `finished in` の秒数の中央値で、表は計測したコミットと Actions の実行 ID を記録する。
   表にないターゲットの重みは、表にある現行のターゲットの重みの中央値（昇順で ⌈n/2⌉ 番目）とする。

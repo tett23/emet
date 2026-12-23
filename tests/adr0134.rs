@@ -2,6 +2,9 @@
 //! top-level 0-arity binding is a CAF. The tree evaluator, the built-in mSSA
 //! VM, the native backend, and wasm32-wasip1 agree on the boundary table.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +16,7 @@ use emet::diagnostic::DiagnosticBag;
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 /// Self-written `take`, `sum`, and an encoding of a list as one `Int`, so
 /// that the native and wasm runs do not depend on the standard library.
@@ -550,13 +554,6 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 /// Builds `src` with the `emet` CLI; returns the artifact or the build
 /// diagnostics.
 fn build(dir: &Path, src: &str, emit: &str, target: &str, out: &str) -> Result<PathBuf, String> {
@@ -643,7 +640,7 @@ fn compiled_outcome(
 
 struct CompiledRuns {
     native: Option<(Outcome, Duration)>,
-    wasm: Option<(Outcome, Duration)>,
+    wasm: (Outcome, Duration),
 }
 
 fn compiled_runs(row: &Row) -> CompiledRuns {
@@ -654,16 +651,14 @@ fn compiled_runs(row: &Row) -> CompiledRuns {
             Command::new(exe)
         })
     });
-    let wasm = wasmtime().map(|bin| {
-        compiled_outcome(
-            build(&dir, &src, "wasm", "wasm32-wasip1", "main.wasm"),
-            |wasm| {
-                let mut cmd = Command::new(&bin);
-                cmd.arg("run").arg(wasm);
-                cmd
-            },
-        )
-    });
+    let wasm = compiled_outcome(
+        build(&dir, &src, "wasm", "wasm32-wasip1", "main.wasm"),
+        |wasm| {
+            let mut cmd = Command::new(wasmtime());
+            cmd.arg("run").arg(wasm);
+            cmd
+        },
+    );
     let _ = std::fs::remove_dir_all(&dir);
     CompiledRuns { native, wasm }
 }
@@ -677,12 +672,11 @@ fn adr0134_a1_backend_agreement() {
         let vm = outcome_of(vm_eval(&src, "main"), &row.expected);
         let compiled = compiled_runs(&row);
         let native = compiled.native.map(|(o, _)| o);
-        let wasm = compiled.wasm.map(|(o, _)| o);
         let all = [
             ("tree", Some(tree), &row.expected),
             ("vm", Some(vm), &row.expected),
             ("native", native, &row.expected),
-            ("wasm", wasm, &row.expected),
+            ("wasm", Some(compiled.wasm.0), &row.expected),
         ];
         for (backend, got, expected) in all {
             if let Some(got) = got
@@ -707,7 +701,7 @@ fn adr0134_a2_terminates_within_limit() {
     let mut failures = Vec::new();
     for row in boundary_rows().into_iter().filter(|r| r.a2) {
         let compiled = compiled_runs(&row);
-        for (backend, run) in [("native", compiled.native), ("wasm", compiled.wasm)] {
+        for (backend, run) in [("native", compiled.native), ("wasm", Some(compiled.wasm))] {
             if let Some((got, elapsed)) = run
                 && (got != row.expected || elapsed > LIMIT)
             {

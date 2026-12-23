@@ -1,11 +1,16 @@
 //! The table of the standard-library functions and the programs made from it, shared by
 //! `tests/adr0157.rs` and `tests/adr0157_wasm.rs` (Emet ADR 0157).
 
+#[path = "../support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use wasmtime::wasmtime;
 
 pub const HELPERS: &str = include_str!("helpers.txt");
 const CASES: &str = include_str!("cases.tsv");
@@ -586,8 +591,7 @@ fn command(target: Target, artifact: &Path) -> Command {
     match target {
         Target::Native(_) => Command::new(artifact),
         Target::Wasm => {
-            let wasmtime = std::env::var_os("EMET_WASMTIME").unwrap_or_else(|| "wasmtime".into());
-            let mut command = Command::new(wasmtime);
+            let mut command = Command::new(wasmtime());
             command.arg("run").arg(artifact);
             command
         }

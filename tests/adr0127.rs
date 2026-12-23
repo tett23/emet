@@ -1,3 +1,6 @@
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +11,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::haskell_import::{HaskellDepSources, collect_haskell_dep_sources, compile_haskell_deps};
 use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
+use wasmtime::wasmtime;
 
 const EXPECTED_MIMOID_REV: &str = "d38130c131dd15429cbdf39ca9406aa52bee2ac6";
 
@@ -81,7 +85,7 @@ fn compile_and_run_native(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn compile_and_run_wasi_if_available(dir: &Path) -> Option<String> {
+fn compile_and_run_wasi(dir: &Path) -> String {
     let cfg = BuildConfig {
         target: TargetTriple::Wasm32WasiP1,
         emit: EmitKind::Auto,
@@ -95,14 +99,7 @@ fn compile_and_run_wasi_if_available(dir: &Path) -> Option<String> {
     let wasm_path = dir.join("out.wasm");
     fs::write(&wasm_path, &art.wasm).expect("write wasm");
 
-    let wasmtime_bin = std::env::var_os("EMET_WASMTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("wasmtime"));
-    let probe = Command::new(&wasmtime_bin).arg("--version").output().ok()?;
-    if !probe.status.success() {
-        return None;
-    }
-    let out = Command::new(&wasmtime_bin)
+    let out = Command::new(wasmtime())
         .arg("run")
         .arg(&wasm_path)
         .output()
@@ -113,7 +110,7 @@ fn compile_and_run_wasi_if_available(dir: &Path) -> Option<String> {
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn assert_qualified_export<'a>(
@@ -293,9 +290,8 @@ main =
     let native_out = compile_and_run_native(&dir);
     assert_eq!(native_out, "2364", "unexpected native output");
 
-    if let Some(wasi_out) = compile_and_run_wasi_if_available(&dir) {
-        assert_eq!(wasi_out, native_out, "native vs wasm32-wasip1 mismatch");
-    }
+    let wasi_out = compile_and_run_wasi(&dir);
+    assert_eq!(wasi_out, native_out, "native vs wasm32-wasip1 mismatch");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -393,9 +389,8 @@ main =
     let native_out = compile_and_run_native(&dir);
     assert_eq!(native_out, "1286", "unexpected native output");
 
-    if let Some(wasi_out) = compile_and_run_wasi_if_available(&dir) {
-        assert_eq!(wasi_out, native_out, "native vs wasm32-wasip1 mismatch");
-    }
+    let wasi_out = compile_and_run_wasi(&dir);
+    assert_eq!(wasi_out, native_out, "native vs wasm32-wasip1 mismatch");
 
     let _ = fs::remove_dir_all(&dir);
 }

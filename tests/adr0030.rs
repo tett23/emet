@@ -406,6 +406,7 @@ fn adr0053_i2_i3_job_inputs() {
 
     let integration = workflow_job(&ci_yml, "rust-integration");
     assert!(integration.contains("shard: [0, 1]"));
+    assert!(integration.contains("sh scripts/ci/install-wasmtime.sh"));
     assert!(integration.contains("sh scripts/ci/native-test-targets.sh run ${{ matrix.shard }}"));
     let lsp = workflow_job(&ci_yml, "rust-lsp-budget");
     assert!(

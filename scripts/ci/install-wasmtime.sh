@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the wasmtime that runs the Wasm tests in CI (Emet ADR 0157).
+# Install the wasmtime that runs the Wasm tests in CI (Emet ADR 0157 and 0162).
 # usage: install-wasmtime.sh DIR
 # Prints the path of the executable. An archive with another SHA-256 is not extracted.
 set -eu
