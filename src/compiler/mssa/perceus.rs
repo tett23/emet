@@ -52,7 +52,9 @@ fn inst_uses(inst: &SsaInst) -> Vec<VReg> {
             v.extend(captures);
             v
         }
+        SsaInst::RecordSet { src, value, .. } => vec![*src, *value],
         SsaInst::FieldGet { src, .. }
+        | SsaInst::RecordRest { src, .. }
         | SsaInst::CheckAlt { src, .. }
         | SsaInst::LoadField { src, .. }
         | SsaInst::Force { src, .. }
@@ -71,6 +73,8 @@ fn inst_def(inst: &SsaInst) -> Option<VReg> {
         | SsaInst::AllocTuple { dst, .. }
         | SsaInst::AllocList { dst, .. }
         | SsaInst::FieldGet { dst, .. }
+        | SsaInst::RecordSet { dst, .. }
+        | SsaInst::RecordRest { dst, .. }
         | SsaInst::CheckAlt { dst, .. }
         | SsaInst::LoadField { dst, .. }
         | SsaInst::Call { dst, .. }
@@ -209,6 +213,8 @@ fn insert_rc_ops(func: &mut SsaFunc, stats: &mut PerceusStats) {
                 | SsaInst::AllocList { dst, .. }
                 | SsaInst::LoadField { dst, .. }
                 | SsaInst::FieldGet { dst, .. }
+                | SsaInst::RecordSet { dst, .. }
+                | SsaInst::RecordRest { dst, .. }
                 | SsaInst::Call { dst, .. }
                 | SsaInst::CallClosure { dst, .. }
                 | SsaInst::Force { dst, .. } => {
@@ -241,6 +247,7 @@ fn insert_rc_ops(func: &mut SsaFunc, stats: &mut PerceusStats) {
                 | SsaInst::AllocTuple { items: args, .. }
                 | SsaInst::AllocList { items: args, .. } => Some(args.as_slice()),
                 SsaInst::CallClosure { args, .. } => Some(args.as_slice()),
+                SsaInst::RecordSet { value, .. } => Some(std::slice::from_ref(value)),
                 _ => None,
             };
             if let Some(args) = consumes_args {
@@ -502,6 +509,13 @@ fn insert_local_allocs(func: &mut SsaFunc, stats: &mut PerceusStats) {
                 }
                 SsaInst::Prim { args, .. } => {
                     escaping.extend(args);
+                }
+                // The new record has the value and the fields of the old one.
+                SsaInst::RecordSet { src, value, .. } => {
+                    escaping.extend([*src, *value]);
+                }
+                SsaInst::RecordRest { src, .. } => {
+                    escaping.insert(*src);
                 }
                 _ => {}
             }

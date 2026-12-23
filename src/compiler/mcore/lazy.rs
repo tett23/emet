@@ -249,7 +249,14 @@ fn push_children<'e>(expr: &'e CoreExpr, out: &mut Vec<&'e CoreExpr>) {
         }
         CoreExpr::Force(inner)
         | CoreExpr::Resume(inner)
-        | CoreExpr::FieldGet { target: inner, .. } => out.push(inner),
+        | CoreExpr::FieldGet { target: inner, .. }
+        | CoreExpr::RecordGet { record: inner, .. }
+        | CoreExpr::RecordRest { record: inner, .. } => out.push(inner),
+        CoreExpr::RecordMake { fields } => out.extend(fields.iter().map(|(_, value)| value)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            out.push(record);
+            out.push(value);
+        }
         CoreExpr::Join { body, cont, .. } => {
             out.push(body);
             out.push(cont);
@@ -428,7 +435,7 @@ fn force_argument(expr: CoreExpr) -> CoreExpr {
 /// Forces the values that an operation demands, because a value can be an
 /// explicit `lazy` thunk anywhere: the scrutinee of `Case`, the condition of
 /// `If` and `Assume`, the operands of primitives other than `:`, the callee
-/// of a closure call, and the target of a field access.
+/// of a closure call, and the target of a field access or an operation on a record.
 pub(super) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
     let expr = map_children(expr, &mut force_demanded_values);
     match expr {
@@ -467,9 +474,31 @@ pub(super) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
             args,
             is_tail,
         },
-        CoreExpr::FieldGet { target, field } => CoreExpr::FieldGet {
+        CoreExpr::FieldGet {
+            target,
+            field,
+            type_name,
+        } => CoreExpr::FieldGet {
             target: Box::new(force_value(*target)),
             field,
+            type_name,
+        },
+        CoreExpr::RecordGet { record, label } => CoreExpr::RecordGet {
+            record: Box::new(force_value(*record)),
+            label,
+        },
+        CoreExpr::RecordSet {
+            record,
+            label,
+            value,
+        } => CoreExpr::RecordSet {
+            record: Box::new(force_value(*record)),
+            label,
+            value,
+        },
+        CoreExpr::RecordRest { record, removed } => CoreExpr::RecordRest {
+            record: Box::new(force_value(*record)),
+            removed,
         },
         other => other,
     }
@@ -485,6 +514,9 @@ fn force_value(expr: CoreExpr) -> CoreExpr {
         | CoreExpr::MakeCon { .. }
         | CoreExpr::MakeTuple(_)
         | CoreExpr::MakeList(_)
+        | CoreExpr::RecordMake { .. }
+        | CoreExpr::RecordSet { .. }
+        | CoreExpr::RecordRest { .. }
         | CoreExpr::Closure { .. } => expr,
         CoreExpr::Prim { op, .. } if op != PrimOp::Cons => expr,
         other => CoreExpr::Force(Box::new(other)),
@@ -570,9 +602,34 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
         },
         CoreExpr::MakeTuple(items) => CoreExpr::MakeTuple(items.into_iter().map(&mut *f).collect()),
         CoreExpr::MakeList(items) => CoreExpr::MakeList(items.into_iter().map(&mut *f).collect()),
-        CoreExpr::FieldGet { target, field } => CoreExpr::FieldGet {
+        CoreExpr::FieldGet {
+            target,
+            field,
+            type_name,
+        } => CoreExpr::FieldGet {
             target: boxed(target, f),
             field,
+            type_name,
+        },
+        CoreExpr::RecordMake { fields } => CoreExpr::RecordMake {
+            fields: fields.into_iter().map(|(l, v)| (l, f(v))).collect(),
+        },
+        CoreExpr::RecordGet { record, label } => CoreExpr::RecordGet {
+            record: boxed(record, f),
+            label,
+        },
+        CoreExpr::RecordSet {
+            record,
+            label,
+            value,
+        } => CoreExpr::RecordSet {
+            record: boxed(record, f),
+            label,
+            value: boxed(value, f),
+        },
+        CoreExpr::RecordRest { record, removed } => CoreExpr::RecordRest {
+            record: boxed(record, f),
+            removed,
         },
         CoreExpr::Case {
             scrutinee,

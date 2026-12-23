@@ -291,8 +291,16 @@ fn expr_has_closure_call(expr: &CoreExpr) -> bool {
     match expr {
         CoreExpr::CallClosure { .. } => true,
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            expr_has_closure_call(e)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => expr_has_closure_call(e),
+        CoreExpr::RecordMake { fields } => {
+            fields.iter().any(|(_, field)| expr_has_closure_call(field))
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            expr_has_closure_call(record) || expr_has_closure_call(value)
         }
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             expr_has_closure_call(value) || expr_has_closure_call(body)
@@ -352,8 +360,16 @@ fn expr_may_bypass_ev(expr: &CoreExpr, may_bypass_ev: &BTreeSet<String>) -> bool
                 || args.iter().any(|a| expr_may_bypass_ev(a, may_bypass_ev))
         }
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            expr_may_bypass_ev(e, may_bypass_ev)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => expr_may_bypass_ev(e, may_bypass_ev),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .any(|(_, field)| expr_may_bypass_ev(field, may_bypass_ev)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            expr_may_bypass_ev(record, may_bypass_ev) || expr_may_bypass_ev(value, may_bypass_ev)
         }
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             expr_may_bypass_ev(value, may_bypass_ev) || expr_may_bypass_ev(body, may_bypass_ev)
@@ -421,7 +437,14 @@ fn expr_has_effects(expr: &CoreExpr) -> bool {
     match expr {
         CoreExpr::Perform { .. } | CoreExpr::Handle { .. } | CoreExpr::Resume(_) => true,
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
-        CoreExpr::Force(e) | CoreExpr::FieldGet { target: e, .. } => expr_has_effects(e),
+        CoreExpr::Force(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => expr_has_effects(e),
+        CoreExpr::RecordMake { fields } => fields.iter().any(|(_, field)| expr_has_effects(field)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            expr_has_effects(record) || expr_has_effects(value)
+        }
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             expr_has_effects(value) || expr_has_effects(body)
         }
@@ -486,8 +509,21 @@ fn collect_ops(expr: &CoreExpr, op_ids: &mut BTreeMap<String, i64>) {
             }
         }
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => {
             collect_ops(e, op_ids);
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                collect_ops(field, op_ids);
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            collect_ops(record, op_ids);
+            collect_ops(value, op_ids);
         }
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             collect_ops(value, op_ids);
@@ -656,9 +692,46 @@ fn analyze_expr(
             }
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => {
             analyze_expr(
                 e,
+                top_fns,
+                handled_ops,
+                unhandled,
+                calls,
+                escaped_fns,
+                non_tr,
+            );
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                analyze_expr(
+                    field,
+                    top_fns,
+                    handled_ops,
+                    unhandled,
+                    calls,
+                    escaped_fns,
+                    non_tr,
+                );
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            analyze_expr(
+                record,
+                top_fns,
+                handled_ops,
+                unhandled,
+                calls,
+                escaped_fns,
+                non_tr,
+            );
+            analyze_expr(
+                value,
                 top_fns,
                 handled_ops,
                 unhandled,
@@ -870,7 +943,14 @@ fn contains_resume(expr: &CoreExpr) -> bool {
     match expr {
         CoreExpr::Resume(_) => true,
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
-        CoreExpr::Force(e) | CoreExpr::FieldGet { target: e, .. } => contains_resume(e),
+        CoreExpr::Force(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => contains_resume(e),
+        CoreExpr::RecordMake { fields } => fields.iter().any(|(_, field)| contains_resume(field)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            contains_resume(record) || contains_resume(value)
+        }
         CoreExpr::Let { value, body, .. }
         | CoreExpr::LetThunk { value, body, .. }
         | CoreExpr::Join {
@@ -930,8 +1010,21 @@ fn collect_free_vars(
             }
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => {
             collect_free_vars(e, bound, top_fns, out);
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                collect_free_vars(field, bound, top_fns, out);
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            collect_free_vars(record, bound, top_fns, out);
+            collect_free_vars(value, bound, top_fns, out);
         }
         CoreExpr::Let {
             name, value, body, ..
@@ -1195,9 +1288,37 @@ fn rewrite_expr(
         CoreExpr::Resume(e) => {
             CoreExpr::Resume(Box::new(rewrite_expr(ctx, *e, ev_var, local_handlers)))
         }
-        CoreExpr::FieldGet { target, field } => CoreExpr::FieldGet {
+        CoreExpr::FieldGet {
+            target,
+            field,
+            type_name,
+        } => CoreExpr::FieldGet {
             target: Box::new(rewrite_expr(ctx, *target, ev_var, local_handlers)),
             field,
+            type_name,
+        },
+        CoreExpr::RecordMake { fields } => CoreExpr::RecordMake {
+            fields: fields
+                .into_iter()
+                .map(|(label, value)| (label, rewrite_expr(ctx, value, ev_var, local_handlers)))
+                .collect(),
+        },
+        CoreExpr::RecordGet { record, label } => CoreExpr::RecordGet {
+            record: Box::new(rewrite_expr(ctx, *record, ev_var, local_handlers)),
+            label,
+        },
+        CoreExpr::RecordSet {
+            record,
+            label,
+            value,
+        } => CoreExpr::RecordSet {
+            record: Box::new(rewrite_expr(ctx, *record, ev_var, local_handlers)),
+            label,
+            value: Box::new(rewrite_expr(ctx, *value, ev_var, local_handlers)),
+        },
+        CoreExpr::RecordRest { record, removed } => CoreExpr::RecordRest {
+            record: Box::new(rewrite_expr(ctx, *record, ev_var, local_handlers)),
+            removed,
         },
         CoreExpr::Let {
             name,

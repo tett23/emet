@@ -91,6 +91,16 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
                 collect_handlers(f, out);
             }
         }
+        FrontendExpr::RecordMake { fields } => {
+            for (_, f) in fields {
+                collect_handlers(f, out);
+            }
+        }
+        FrontendExpr::RecordGet { record, .. } => collect_handlers(record, out),
+        FrontendExpr::RecordSet { record, value, .. } => {
+            collect_handlers(record, out);
+            collect_handlers(value, out);
+        }
         FrontendExpr::Case {
             scrutinee,
             alts,
@@ -166,6 +176,11 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         | FrontendExpr::HostCall { args, .. }
         | FrontendExpr::Perform { args, .. } => args.iter().any(expr_has_closure),
         FrontendExpr::MakeCon { fields, .. } => fields.iter().any(expr_has_closure),
+        FrontendExpr::RecordMake { fields } => fields.iter().any(|(_, f)| expr_has_closure(f)),
+        FrontendExpr::RecordGet { record, .. } => expr_has_closure(record),
+        FrontendExpr::RecordSet { record, value, .. } => {
+            expr_has_closure(record) || expr_has_closure(value)
+        }
         FrontendExpr::Case {
             scrutinee,
             alts,

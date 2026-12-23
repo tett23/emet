@@ -671,6 +671,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                         CoreExpr::FieldGet {
                             target: Box::new(CoreExpr::Var("p".to_owned())),
                             field: "x".to_owned(),
+                            type_name: None,
                         },
                         CoreExpr::MakeList(vec![CoreExpr::Prim {
                             op: CorePrimOp::Pow,

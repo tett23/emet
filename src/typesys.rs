@@ -1502,6 +1502,25 @@ pub(crate) struct ResolvedClassSites {
     pub(crate) appends: BTreeMap<ByteRange, Ty>,
     /// References to generalized `where` functions (Emet ADR 0157).
     pub(crate) local_instances: BTreeMap<ByteRange, LocalInstance>,
+    /// Projections, updates, extensions and record patterns, and the type each one works on
+    /// (Emet ADR 0149).
+    pub(crate) records: BTreeMap<ByteRange, RecordSite>,
+}
+
+/// The type that an operation on a record works on (Emet ADR 0149).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordSite {
+    pub(crate) target: RecordTarget,
+    /// The type is `lazy`, so the operation forces the value first.
+    pub(crate) lazy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecordTarget {
+    /// A structural record.
+    Structural,
+    /// A `data` type, by its [`declared_name`].
+    Nominal(String),
 }
 
 /// The instantiation of a generalized `where` function at one reference
@@ -1517,6 +1536,7 @@ impl ResolvedClassSites {
             && self.eager_args.is_empty()
             && self.declared.is_empty()
             && self.appends.is_empty()
+            && self.records.is_empty()
     }
 
     /// Adds the references that `other` has.
@@ -1527,6 +1547,7 @@ impl ResolvedClassSites {
         self.eager_args.extend(other.eager_args);
         self.appends.extend(other.appends);
         self.local_instances.extend(other.local_instances);
+        self.records.extend(other.records);
     }
 
     /// The argument of the standard class `class_name` at `span`.
@@ -7062,6 +7083,13 @@ struct TypeEngine<'a> {
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
     record_row_metas: BTreeMap<usize, RecordRow>,
+    /// The labels that each row inference variable and each row skolem lacks (Emet ADR 0149).
+    row_lacks: BTreeMap<usize, BTreeSet<String>>,
+    skolem_lacks: BTreeMap<usize, BTreeSet<String>>,
+    /// Projections from a value whose type was not known when they were checked.
+    pending_projections: Vec<PendingProjection>,
+    /// The number of errors before this function was checked.
+    errors_before: usize,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
@@ -7133,16 +7161,95 @@ struct TypeEngine<'a> {
     app_arg_mults: BTreeMap<usize, Multiplicity>,
 }
 
+/// A projection whose target type was not known when it was checked (Emet ADR 0149).
+struct PendingProjection {
+    span: ByteRange,
+    field: String,
+    target: Ty,
+    result: Ty,
+    assumptions: Vec<Pred>,
+    local_eqs: BTreeMap<usize, Ty>,
+}
+
+/// The structural record type of the row `row`.
+fn record_ty(row: RecordRow) -> Ty {
+    Ty::App(
+        Box::new(Ty::Con("Record".to_owned())),
+        Box::new(Ty::RecordRow(row)),
+    )
+}
+
+/// The row of a structural record type.
+fn record_row_of(ty: &Ty) -> Option<RecordRow> {
+    let Ty::App(con, row) = ty else { return None };
+    if !matches!(con.as_ref(), Ty::Con(c) if c == "Record") {
+        return None;
+    }
+    match row.as_ref() {
+        Ty::RecordRow(row) => Some(row.clone()),
+        Ty::Row(row) if row.effects.is_empty() => Some(RecordRow {
+            fields: BTreeMap::new(),
+            tail: row.tail.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Calls `f` with each record row in `ty`.
+fn visit_record_rows(ty: &Ty, f: &mut dyn FnMut(&RecordRow)) {
+    let effects = |row: &EffRow, f: &mut dyn FnMut(&RecordRow)| {
+        for e in &row.effects {
+            visit_record_rows(e, f);
+        }
+    };
+    match ty {
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+            visit_record_rows(a, f);
+        }
+        Ty::Tuple(xs) | Ty::SynApp { args: xs, .. } => {
+            for x in xs {
+                visit_record_rows(x, f);
+            }
+        }
+        Ty::Fun {
+            param, effect, ret, ..
+        } => {
+            visit_record_rows(param, f);
+            effects(effect, f);
+            visit_record_rows(ret, f);
+        }
+        Ty::Eff(effect, inner) => {
+            effects(effect, f);
+            visit_record_rows(inner, f);
+        }
+        Ty::App(a, b) | Ty::Arith(_, a, b) => {
+            visit_record_rows(a, f);
+            visit_record_rows(b, f);
+        }
+        Ty::Forall { body, .. } | Ty::Lam { body, .. } => visit_record_rows(body, f),
+        Ty::Row(row) => effects(row, f),
+        Ty::RecordRow(row) => {
+            f(row);
+            for v in row.fields.values() {
+                visit_record_rows(v, f);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The state of the inference variables, to try a unification and undo it.
 struct MetaSnapshot {
     metas: Vec<Option<Ty>>,
     row_metas: Vec<Option<EffRow>>,
     record_row_metas: BTreeMap<usize, RecordRow>,
+    row_lacks: BTreeMap<usize, BTreeSet<String>>,
     kind_bindings: Vec<Option<Kind>>,
 }
 
 impl<'a> TypeEngine<'a> {
     fn new(file: &'a str, source: &'a str, env: &'a TypeEnv, bag: &'a mut DiagnosticBag) -> Self {
+        let errors_before = bag.error_count();
         Self {
             file,
             source,
@@ -7151,6 +7258,10 @@ impl<'a> TypeEngine<'a> {
             metas: Vec::new(),
             row_metas: Vec::new(),
             record_row_metas: BTreeMap::new(),
+            row_lacks: BTreeMap::new(),
+            skolem_lacks: BTreeMap::new(),
+            pending_projections: Vec::new(),
+            errors_before,
             next_skolem: 1,
             pending_classes: Vec::new(),
             pending_calls: Vec::new(),
@@ -7195,6 +7306,7 @@ impl<'a> TypeEngine<'a> {
             metas: self.metas.clone(),
             row_metas: self.row_metas.clone(),
             record_row_metas: self.record_row_metas.clone(),
+            row_lacks: self.row_lacks.clone(),
             kind_bindings: self.kinds.bindings.clone(),
         }
     }
@@ -7208,6 +7320,7 @@ impl<'a> TypeEngine<'a> {
         self.row_metas = s.row_metas;
         self.row_metas.resize(rn, None);
         self.record_row_metas = s.record_row_metas;
+        self.row_lacks = s.row_lacks;
         let kn = self.kinds.bindings.len();
         self.kinds.bindings = s.kind_bindings;
         self.kinds.bindings.resize(kn, None);
@@ -7260,7 +7373,11 @@ impl<'a> TypeEngine<'a> {
                 map.insert(name.clone(), t);
             }
         }
-        subst_ty_with_rows(body, &map, &row_map)
+        let opened = subst_ty_with_rows(body, &map, &row_map);
+        if !row_map.is_empty() {
+            self.note_row_lacks(&opened);
+        }
+        opened
     }
 
     /// The kinds of the binders of a `forall` in this engine (Emet ADR 0078): an annotated
@@ -7424,6 +7541,68 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
+    /// Records that the row variables of `ty` lack the labels written before them (Emet ADR
+    /// 0149). `ty` comes from a type that the program declares.
+    fn note_row_lacks(&mut self, ty: &Ty) {
+        let resolved = self.resolve(ty);
+        let mut rows = Vec::new();
+        visit_record_rows(&resolved, &mut |row| rows.push(row.clone()));
+        for row in rows {
+            let labels = row.fields.into_keys();
+            match row.tail {
+                RowTail::Meta { id, .. } => self.row_lacks.entry(id).or_default().extend(labels),
+                RowTail::Skolem { id, .. } => {
+                    self.skolem_lacks.entry(id).or_default().extend(labels);
+                }
+                RowTail::Closed | RowTail::Var(_) => {}
+            }
+        }
+    }
+
+    /// Requires that the end `tail` of a row, which is resolved, lacks `labels`.
+    fn require_lacks(
+        &mut self,
+        tail: &RowTail,
+        labels: impl IntoIterator<Item = String>,
+    ) -> Result<(), TypeErrKind> {
+        match tail {
+            RowTail::Meta { id, .. } => {
+                let mut labels = labels.into_iter().peekable();
+                if labels.peek().is_some() {
+                    self.row_lacks.entry(*id).or_default().extend(labels);
+                }
+                Ok(())
+            }
+            RowTail::Skolem { id, name, .. } => {
+                let known = self.skolem_lacks.get(id);
+                match labels
+                    .into_iter()
+                    .find(|l| !known.is_some_and(|k| k.contains(l)))
+                {
+                    Some(label) => Err(TypeErrKind::UnknownLack {
+                        label,
+                        row: name.clone(),
+                    }),
+                    None => Ok(()),
+                }
+            }
+            RowTail::Closed | RowTail::Var(_) => Ok(()),
+        }
+    }
+
+    /// Solves the row inference variable `id` of a record to `row`, which must not have the
+    /// labels that the variable lacks.
+    fn bind_record_row(&mut self, id: usize, row: RecordRow) -> Result<(), TypeErrKind> {
+        if let Some(lacks) = self.row_lacks.get(&id).cloned() {
+            if let Some(label) = lacks.iter().find(|l| row.fields.contains_key(*l)) {
+                return Err(TypeErrKind::DuplicateLabel(label.clone()));
+            }
+            self.require_lacks(&row.tail, lacks)?;
+        }
+        self.record_row_metas.insert(id, row);
+        Ok(())
+    }
+
     fn resolve_record_row(&self, row: &RecordRow) -> RecordRow {
         let mut fields = BTreeMap::new();
         for (k, v) in &row.fields {
@@ -7471,14 +7650,13 @@ impl<'a> TypeEngine<'a> {
             } if *l > level => Err(TypeErrKind::Escape(name.clone())),
             RowTail::Meta { id: mid, level: l } if *l > level => {
                 let outer = self.fresh_row_tail_meta_at(level);
-                self.record_row_metas.insert(
+                self.bind_record_row(
                     *mid,
                     RecordRow {
                         fields: BTreeMap::new(),
                         tail: outer,
                     },
-                );
-                Ok(())
+                )
             }
             _ => Ok(()),
         }
@@ -7514,6 +7692,17 @@ impl<'a> TypeEngine<'a> {
         }
         let a = self.resolve_record_row(&a);
         let b = self.resolve_record_row(&b);
+        // The rest of a row lacks the labels written before it (Emet ADR 0149).
+        for row in [&a, &b] {
+            if let RowTail::Meta { id, .. } = &row.tail
+                && !row.fields.is_empty()
+            {
+                self.row_lacks
+                    .entry(*id)
+                    .or_default()
+                    .extend(row.fields.keys().cloned());
+            }
+        }
         let err = || TypeErrKind::mismatch(Ty::RecordRow(a.clone()), Ty::RecordRow(b.clone()));
         match (only_a.is_empty(), only_b.is_empty()) {
             (true, true) => match (&a.tail, &b.tail) {
@@ -7525,26 +7714,20 @@ impl<'a> TypeEngine<'a> {
                     Ok(())
                 }
                 (RowTail::Var(v1), RowTail::Var(v2)) if v1 == v2 => Ok(()),
-                (RowTail::Meta { id, .. }, other) => {
-                    self.record_row_metas.insert(
-                        *id,
-                        RecordRow {
-                            fields: BTreeMap::new(),
-                            tail: other.clone(),
-                        },
-                    );
-                    Ok(())
-                }
-                (other, RowTail::Meta { id, .. }) => {
-                    self.record_row_metas.insert(
-                        *id,
-                        RecordRow {
-                            fields: BTreeMap::new(),
-                            tail: other.clone(),
-                        },
-                    );
-                    Ok(())
-                }
+                (RowTail::Meta { id, .. }, other) => self.bind_record_row(
+                    *id,
+                    RecordRow {
+                        fields: BTreeMap::new(),
+                        tail: other.clone(),
+                    },
+                ),
+                (other, RowTail::Meta { id, .. }) => self.bind_record_row(
+                    *id,
+                    RecordRow {
+                        fields: BTreeMap::new(),
+                        tail: other.clone(),
+                    },
+                ),
                 _ => Err(err()),
             },
             (false, true) => {
@@ -7554,14 +7737,13 @@ impl<'a> TypeEngine<'a> {
                 if matches!(a.tail, RowTail::Meta { id: id1, .. } if id1 == id) {
                     return Err(err());
                 }
-                self.record_row_metas.insert(
+                self.bind_record_row(
                     id,
                     RecordRow {
                         fields: only_a,
                         tail: a.tail.clone(),
                     },
-                );
-                Ok(())
+                )
             }
             (true, false) => {
                 let RowTail::Meta { id, .. } = a.tail else {
@@ -7570,14 +7752,13 @@ impl<'a> TypeEngine<'a> {
                 if matches!(b.tail, RowTail::Meta { id: id2, .. } if id2 == id) {
                     return Err(err());
                 }
-                self.record_row_metas.insert(
+                self.bind_record_row(
                     id,
                     RecordRow {
                         fields: only_b,
                         tail: b.tail.clone(),
                     },
-                );
-                Ok(())
+                )
             }
             (false, false) => {
                 let (RowTail::Meta { id: id1, .. }, RowTail::Meta { id: id2, .. }) =
@@ -7589,21 +7770,20 @@ impl<'a> TypeEngine<'a> {
                     return Err(err());
                 }
                 let shared_tail = self.fresh_row_tail_meta();
-                self.record_row_metas.insert(
+                self.bind_record_row(
                     *id1,
                     RecordRow {
                         fields: only_b,
                         tail: shared_tail.clone(),
                     },
-                );
-                self.record_row_metas.insert(
+                )?;
+                self.bind_record_row(
                     *id2,
                     RecordRow {
                         fields: only_a,
                         tail: shared_tail,
                     },
-                );
-                Ok(())
+                )
             }
         }
     }
@@ -7881,6 +8061,10 @@ impl<'a> TypeEngine<'a> {
             return Err(TypeErrKind::effect_mismatch(own, resolved));
         }
         self.check_escape_row(level, &resolved)?;
+        if let Some(lacks) = self.row_lacks.get(&id).cloned() {
+            let tail = self.resolve_row(&row).tail;
+            self.require_lacks(&tail, lacks)?;
+        }
         self.row_metas[id] = Some(row);
         Ok(())
     }
@@ -7941,6 +8125,9 @@ impl<'a> TypeEngine<'a> {
             } if *l > level => Err(TypeErrKind::Escape(name.clone())),
             RowTail::Meta { id: mid, level: l } if *l > level => {
                 let outer = self.fresh_row_tail_meta_at(level);
+                if let Some(lacks) = self.row_lacks.get(mid).cloned() {
+                    self.require_lacks(&outer, lacks)?;
+                }
                 self.row_metas[*mid] = Some(EffRow {
                     effects: Vec::new(),
                     tail: outer,
@@ -8069,6 +8256,9 @@ impl<'a> TypeEngine<'a> {
             self.pending_calls.push((span, map.clone()));
         }
         let inst = subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap);
+        if !row_map.is_empty() {
+            self.note_row_lacks(&inst);
+        }
         // A variable of a `forall` type, such as a rank-2 parameter, is instantiated
         // where it is used (Emet ADR 0076).
         let inst = self.instantiate_forall(&inst);
@@ -8243,11 +8433,11 @@ impl<'a> TypeEngine<'a> {
                     .collect(),
             })
             .collect();
-        (
-            assumed,
-            subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap),
-            map,
-        )
+        let rigid = subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap);
+        if !row_map.is_empty() {
+            self.note_row_lacks(&rigid);
+        }
+        (assumed, rigid, map)
     }
 
     fn collect_metas(&self, ty: &Ty, out: &mut BTreeSet<usize>) {
@@ -8403,6 +8593,28 @@ impl<'a> TypeEngine<'a> {
             .extend(metas.iter().map(|m| (*m, haskell.contains(m))));
     }
 
+    /// Keeps the row variables of `ids` whose lacked labels all appear before them in `ty`.
+    /// A use of the generalized type would not know the other labels (Emet ADR 0149).
+    fn retain_expressible_rows(&self, ty: &Ty, ids: &mut BTreeSet<usize>) {
+        if !ids.iter().any(|id| self.row_lacks.contains_key(id)) {
+            return;
+        }
+        let mut written: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        visit_record_rows(&self.resolve(ty), &mut |row| {
+            if let RowTail::Meta { id, .. } = &row.tail {
+                written
+                    .entry(*id)
+                    .or_default()
+                    .extend(row.fields.keys().cloned());
+            }
+        });
+        ids.retain(|id| {
+            self.row_lacks
+                .get(id)
+                .is_none_or(|lacks| written.get(id).is_some_and(|w| lacks.is_subset(w)))
+        });
+    }
+
     fn generalize(
         &mut self,
         ty: &Ty,
@@ -8418,6 +8630,7 @@ impl<'a> TypeEngine<'a> {
         self.note_generalized(ty, &map.keys().copied().collect());
         let mut row_ids = BTreeSet::new();
         self.collect_all_row_meta_ids(ty, &mut row_ids);
+        self.retain_expressible_rows(ty, &mut row_ids);
         self.generalized_rows
             .extend(row_ids.difference(env_row_metas).copied());
         let row_map: BTreeMap<usize, RowTail> = row_ids
@@ -9206,6 +9419,24 @@ impl<'a> TypeEngine<'a> {
                     ),
                 ));
             }
+            TypeErrKind::DuplicateLabel(label) => {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02108"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "duplicate field `{label}`: the rest of this record must not have `{label}`; pass a record without it, or update it with `:=`"
+                    ),
+                ));
+            }
+            TypeErrKind::UnknownLack { label, row } => {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02108"),
+                    span_for(self.file, self.source, span),
+                    format!(
+                        "the row variable `{row}` may have the field `{label}`; write `{label}` before `| {row}` in the type signature"
+                    ),
+                ));
+            }
             TypeErrKind::Escape(name) => {
                 self.bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02116"),
@@ -9976,9 +10207,10 @@ impl<'a> TypeEngine<'a> {
                     refs,
                     ambient,
                 );
+                let base_ty = subst_skolem(&self.resolve(&base_ty), local_eqs);
+                self.note_record_site(span, RecordTarget::Structural, &base_ty);
+                let base_ty = base_ty.strip_refined().clone();
                 let mut seen = BTreeSet::new();
-                let mut upd_req_fields = BTreeMap::new();
-                let mut ext_fields = BTreeMap::new();
                 for op in ops {
                     if !seen.insert(op.field.clone()) {
                         self.bag.push(Diagnostic::error(
@@ -9987,73 +10219,67 @@ impl<'a> TypeEngine<'a> {
                             format!("duplicate field `{}` in record update", op.field),
                         ));
                     }
-                    let vty = self.infer_expr(
-                        &op.value.node,
-                        op.value.span,
-                        scope,
-                        assumptions,
-                        local_eqs,
-                        refs,
-                        ambient,
-                    );
-                    if op.is_update {
-                        upd_req_fields.insert(op.field.clone(), vty);
-                    } else {
-                        ext_fields.insert(op.field.clone(), vty);
-                    }
                 }
-                let req_tail = self.fresh_row_tail_meta();
-                let req_rec = Ty::App(
-                    Box::new(Ty::Con("Record".to_owned())),
-                    Box::new(Ty::RecordRow(RecordRow {
-                        fields: upd_req_fields,
-                        tail: req_tail,
-                    })),
-                );
-                if let Err(err) = self.unify_sub(&base_ty, &req_rec, assumptions, local_eqs) {
+                // The updated fields have the types that they have in the base, which the
+                // values are checked against (Emet ADR 0149).
+                let updated: BTreeMap<String, Ty> = ops
+                    .iter()
+                    .filter(|op| op.is_update)
+                    .map(|op| (op.field.clone(), self.fresh_meta()))
+                    .collect();
+                let required = record_ty(RecordRow {
+                    fields: updated.clone(),
+                    tail: self.fresh_row_tail_meta(),
+                });
+                if let Err(err) = self.unify_exact(&base_ty, &required, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
                     return self.fresh_meta();
                 }
-                let resolved_base = self.resolve(&base_ty);
-                if let Ty::App(con, row_arg) = &resolved_base
-                    && matches!(con.as_ref(), Ty::Con(c) if c == "Record")
-                {
-                    let rec = match row_arg.as_ref() {
-                        Ty::RecordRow(r) => r.clone(),
-                        Ty::Row(eff) if eff.effects.is_empty() => RecordRow {
-                            fields: BTreeMap::new(),
-                            tail: eff.tail.clone(),
-                        },
-                        _ => return resolved_base,
-                    };
-                    let mut out_fields = rec.fields;
-                    for (k, v) in ext_fields {
-                        match out_fields.entry(k) {
-                            std::collections::btree_map::Entry::Occupied(entry) => {
-                                self.bag.push(Diagnostic::error(
-                                    DiagnosticCode::from_static("E02108"),
-                                    span_for(self.file, self.source, span),
-                                    format!(
-                                        "duplicate field `{}` in record extension",
-                                        entry.key()
-                                    ),
-                                ));
-                            }
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(v);
-                            }
-                        }
+                let mut extended = BTreeMap::new();
+                for op in ops {
+                    if op.is_update {
+                        self.check_expr(
+                            &op.value.node,
+                            op.value.span,
+                            &updated[&op.field],
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                            ambient,
+                        );
+                    } else {
+                        let ty = self.infer_expr(
+                            &op.value.node,
+                            op.value.span,
+                            scope,
+                            assumptions,
+                            local_eqs,
+                            refs,
+                            ambient,
+                        );
+                        extended.insert(op.field.clone(), ty);
                     }
-                    Ty::App(
-                        Box::new(Ty::Con("Record".to_owned())),
-                        Box::new(Ty::RecordRow(RecordRow {
-                            fields: out_fields,
-                            tail: rec.tail,
-                        })),
-                    )
-                } else {
-                    resolved_base
                 }
+                let resolved_base = self.resolve(&base_ty);
+                let Some(mut row) = record_row_of(&resolved_base) else {
+                    return resolved_base;
+                };
+                for (label, ty) in extended {
+                    if row.fields.contains_key(&label) {
+                        self.bag.push(Diagnostic::error(
+                            DiagnosticCode::from_static("E02108"),
+                            span_for(self.file, self.source, span),
+                            format!("duplicate field `{label}` in record extension"),
+                        ));
+                        continue;
+                    }
+                    if let Err(err) = self.require_lacks(&row.tail, [label.clone()]) {
+                        self.emit_type_err(span, err);
+                    }
+                    row.fields.insert(label, ty);
+                }
+                record_ty(row)
             }
             Expr::Record { name, fields } => {
                 if self.env.haskell_ctors.contains_key(name) {
@@ -10224,83 +10450,21 @@ impl<'a> TypeEngine<'a> {
                     refs,
                     ambient,
                 );
-                let resolved = self.resolve(&target_ty);
-                if let Ty::App(con, row_arg) = &resolved
-                    && matches!(con.as_ref(), Ty::Con(c) if c == "Record")
+                if let Some(ty) =
+                    self.project_field(span, field, &target_ty, assumptions, local_eqs)
                 {
-                    match row_arg.as_ref() {
-                        Ty::RecordRow(rec) => {
-                            if let Some(fty) = rec.fields.get(field) {
-                                return fty.clone();
-                            }
-                            if matches!(rec.tail, RowTail::Meta { .. }) {
-                                let fty = self.fresh_meta();
-                                let tail = self.fresh_row_tail_meta();
-                                let expected_rec = Ty::App(
-                                    Box::new(Ty::Con("Record".to_owned())),
-                                    Box::new(Ty::RecordRow(RecordRow {
-                                        fields: [(field.clone(), fty.clone())]
-                                            .into_iter()
-                                            .collect(),
-                                        tail,
-                                    })),
-                                );
-                                if let Err(err) =
-                                    self.unify_sub(&resolved, &expected_rec, assumptions, local_eqs)
-                                {
-                                    self.emit_type_err(span, err);
-                                }
-                                return self.resolve(&fty);
-                            }
-                            self.bag.push(Diagnostic::error(
-                                DiagnosticCode::from_static("E02108"),
-                                span_for(self.file, self.source, span),
-                                format!("unknown field `{field}` on record `{resolved}`"),
-                            ));
-                            return self.fresh_meta();
-                        }
-                        Ty::Row(eff) if eff.effects.is_empty() => {
-                            let fty = self.fresh_meta();
-                            let tail = self.fresh_row_tail_meta();
-                            let expected_rec = Ty::App(
-                                Box::new(Ty::Con("Record".to_owned())),
-                                Box::new(Ty::RecordRow(RecordRow {
-                                    fields: [(field.clone(), fty.clone())].into_iter().collect(),
-                                    tail,
-                                })),
-                            );
-                            if let Err(err) =
-                                self.unify_sub(&resolved, &expected_rec, assumptions, local_eqs)
-                            {
-                                self.emit_type_err(span, err);
-                            }
-                            return self.resolve(&fty);
-                        }
-                        _ => {}
-                    }
+                    return ty;
                 }
-                if let Some(tname) = head_con_name(&resolved) {
-                    for (_, cdef) in self.env.iter_ctors() {
-                        if cdef.type_name == tname
-                            && let Some(fnames) = &cdef.field_names
-                            && let Some(idx) = fnames.iter().position(|f| f == field)
-                        {
-                            let mut map = BTreeMap::new();
-                            for (q, m) in self.ctor_metas(cdef) {
-                                map.insert(q, m);
-                            }
-                            let row_map = self.ctor_row_map(cdef);
-                            let ret = subst_ty_with_rows(&cdef.ret_type, &map, &row_map);
-                            let _ = self.unify_sub(&resolved, &ret, assumptions, local_eqs);
-                            return self.resolve(&subst_ty_with_rows(
-                                &cdef.field_types[idx],
-                                &map,
-                                &row_map,
-                            ));
-                        }
-                    }
-                }
-                self.fresh_meta()
+                let result = self.fresh_meta();
+                self.pending_projections.push(PendingProjection {
+                    span,
+                    field: field.clone(),
+                    target: target_ty,
+                    result: result.clone(),
+                    assumptions: assumptions.to_vec(),
+                    local_eqs: local_eqs.clone(),
+                });
+                result
             }
             Expr::Neg(inner) => {
                 let inner_ty = self.infer_expr(
@@ -11668,9 +11832,16 @@ impl<'a> TypeEngine<'a> {
     fn ctor_row_map(&mut self, cdef: &CtorDef) -> BTreeMap<String, EffRow> {
         let mut rows = BTreeSet::new();
         collect_free_row_vars(&cdef.ret_type, &mut rows);
-        rows.into_iter()
+        let rows: BTreeMap<String, EffRow> = rows
+            .into_iter()
             .map(|r| (r, self.fresh_row_meta()))
-            .collect()
+            .collect();
+        if !rows.is_empty() {
+            for field in &cdef.field_types {
+                self.note_row_lacks(&subst_ty_with_rows(field, &BTreeMap::new(), &rows));
+            }
+        }
+        rows
     }
 
     /// The kinds of the variables of the constructor `cdef` that are parameters of its
@@ -11946,6 +12117,8 @@ impl<'a> TypeEngine<'a> {
                 true
             }
             Pattern::AnonRecord { fields, rest } => {
+                self.note_record_site(span, RecordTarget::Structural, &exp);
+                let exp = exp.strip_refined().clone();
                 let mut pat_fields = BTreeMap::new();
                 for (fname, fpat) in fields {
                     if pat_fields.contains_key(fname) {
@@ -12240,6 +12413,120 @@ impl<'a> TypeEngine<'a> {
             {
                 self.emit_type_err(ob.span, TypeErrKind::index_mismatch(lhs, rhs));
             }
+        }
+    }
+
+    /// The type of the field `field` of a value of type `target`, recording the projection at
+    /// `span`, or `None` while the type of the value is not known (Emet ADR 0149).
+    fn project_field(
+        &mut self,
+        span: ByteRange,
+        field: &str,
+        target: &Ty,
+        assumptions: &[Pred],
+        local_eqs: &BTreeMap<usize, Ty>,
+    ) -> Option<Ty> {
+        let target = subst_skolem(&self.resolve(target), local_eqs);
+        let ty = target.strip_refined().clone();
+        if matches!(ty, Ty::Meta { .. }) {
+            return None;
+        }
+        if let Some(row) = record_row_of(&ty) {
+            self.note_record_site(span, RecordTarget::Structural, &target);
+            if let Some(fty) = row.fields.get(field) {
+                return Some(fty.clone());
+            }
+            if !matches!(row.tail, RowTail::Meta { .. }) {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02108"),
+                    span_for(self.file, self.source, span),
+                    format!("unknown field `{field}` on record `{ty}`"),
+                ));
+                return Some(self.fresh_meta());
+            }
+            let fty = self.fresh_meta();
+            let required = record_ty(RecordRow {
+                fields: BTreeMap::from([(field.to_owned(), fty.clone())]),
+                tail: self.fresh_row_tail_meta(),
+            });
+            if let Err(err) = self.unify_sub(&ty, &required, assumptions, local_eqs) {
+                self.emit_type_err(span, err);
+            }
+            return Some(self.resolve(&fty));
+        }
+        if let Some(tname) = head_con_name(&ty) {
+            for (_, cdef) in self.env.iter_ctors() {
+                if cdef.type_name == tname
+                    && let Some(fnames) = &cdef.field_names
+                    && let Some(idx) = fnames.iter().position(|f| f == field)
+                {
+                    let name = match self.env.type_modules.get(&tname) {
+                        Some(module) => declared_name(&tname, module),
+                        None => tname,
+                    };
+                    self.note_record_site(span, RecordTarget::Nominal(name), &target);
+                    let map: BTreeMap<String, Ty> = self.ctor_metas(cdef).into_iter().collect();
+                    let row_map = self.ctor_row_map(cdef);
+                    let ret = subst_ty_with_rows(&cdef.ret_type, &map, &row_map);
+                    let _ = self.unify_sub(&ty, &ret, assumptions, local_eqs);
+                    return Some(self.resolve(&subst_ty_with_rows(
+                        &cdef.field_types[idx],
+                        &map,
+                        &row_map,
+                    )));
+                }
+            }
+        }
+        self.bag.push(Diagnostic::error(
+            DiagnosticCode::from_static("E02108"),
+            span_for(self.file, self.source, span),
+            format!("unknown field `{field}` on type `{ty}`"),
+        ));
+        Some(self.fresh_meta())
+    }
+
+    fn note_record_site(&mut self, span: ByteRange, target: RecordTarget, ty: &Ty) {
+        let lazy = matches!(ty, Ty::Lazy(_));
+        self.resolved_class_sites
+            .records
+            .insert(span, RecordSite { target, lazy });
+    }
+
+    /// Types the projections whose target has become known. With `last`, reports the others.
+    fn resolve_projections(&mut self, last: bool) {
+        loop {
+            let pending = std::mem::take(&mut self.pending_projections);
+            let before = pending.len();
+            for p in pending {
+                match self.project_field(p.span, &p.field, &p.target, &p.assumptions, &p.local_eqs)
+                {
+                    Some(ty) => {
+                        if let Err(err) =
+                            self.unify_sub(&ty, &p.result, &p.assumptions, &p.local_eqs)
+                        {
+                            self.emit_type_err(p.span, err);
+                        }
+                    }
+                    None => self.pending_projections.push(p),
+                }
+            }
+            if self.pending_projections.len() == before || self.pending_projections.is_empty() {
+                break;
+            }
+        }
+        // An error found before can be the reason why a type is not known.
+        if !last || self.bag.error_count() > self.errors_before {
+            return;
+        }
+        for p in std::mem::take(&mut self.pending_projections) {
+            self.bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02108"),
+                span_for(self.file, self.source, p.span),
+                format!(
+                    "cannot determine the record type for field `{}`; add a type annotation",
+                    p.field
+                ),
+            ));
         }
     }
 
@@ -12593,6 +12880,13 @@ enum TypeErrKind {
     /// A type of the kind `found` for an inference variable of the kind `expected` (Emet
     /// ADR 0078).
     KindMismatch(Box<(Ty, Kind, Kind)>),
+    /// The rest of a record has this label, which the type writes before it (Emet ADR 0149).
+    DuplicateLabel(String),
+    /// The row variable `row` of a signature may have `label`.
+    UnknownLack {
+        label: String,
+        row: String,
+    },
 }
 
 impl TypeErrKind {
@@ -16049,6 +16343,7 @@ fn check_fun_group_with_ambient_and_allowed(
                     ty: engine.resolve(&inf_ty),
                 }
             } else {
+                engine.resolve_projections(false);
                 let id = format!("{}:{wname}", weq_list[0].1.start);
                 engine.record_generalized_local(&id, wname, &inf_ty, &env_metas);
                 engine.generalize(&inf_ty, &env_metas, &env_row_metas)
@@ -16195,8 +16490,10 @@ fn check_fun_group_with_ambient_and_allowed(
     }
 
     // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
+    engine.resolve_projections(false);
     engine.resolve_pending_applications();
     engine.resolve_pending_indices();
+    engine.resolve_projections(true);
     engine.resolve_class_constraints(&assumed_classes);
     if let Some(fn_ty) = &inferred_top_fn_ty {
         // The caller chooses the types left undecided in a function without a signature.

@@ -2307,7 +2307,19 @@ fn collect_core_expr_refs(
         CoreExpr::Force(inner) | CoreExpr::Resume(inner) => {
             collect_core_expr_refs(inner, defined_funcs, bound, funcs, ctors, accessed_fields);
         }
-        CoreExpr::FieldGet { target, field } => {
+        CoreExpr::RecordGet { record, .. } | CoreExpr::RecordRest { record, .. } => {
+            collect_core_expr_refs(record, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                collect_core_expr_refs(field, defined_funcs, bound, funcs, ctors, accessed_fields);
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            collect_core_expr_refs(record, defined_funcs, bound, funcs, ctors, accessed_fields);
+            collect_core_expr_refs(value, defined_funcs, bound, funcs, ctors, accessed_fields);
+        }
+        CoreExpr::FieldGet { target, field, .. } => {
             accessed_fields.insert(field.clone());
             collect_core_expr_refs(target, defined_funcs, bound, funcs, ctors, accessed_fields);
         }
@@ -2930,7 +2942,47 @@ fn core_expr_check_host_and_effects(
                 effect_hit,
             );
         }
-        CoreExpr::FieldGet { target, field } => {
+        CoreExpr::RecordGet { record, .. } | CoreExpr::RecordRest { record, .. } => {
+            core_expr_check_host_and_effects(
+                record,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                core_expr_check_host_and_effects(
+                    field,
+                    origin,
+                    host_modules,
+                    bound,
+                    host_hit,
+                    effect_hit,
+                );
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            core_expr_check_host_and_effects(
+                record,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+            core_expr_check_host_and_effects(
+                value,
+                origin,
+                host_modules,
+                bound,
+                host_hit,
+                effect_hit,
+            );
+        }
+        CoreExpr::FieldGet { target, field, .. } => {
             if let CoreExpr::Var(mod_alias) = target.as_ref()
                 && !bound.contains(mod_alias)
                 && let Some(full_mod) = origin.and_then(|o| o.imported_host_modules.get(mod_alias))
@@ -3264,8 +3316,16 @@ fn core_expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
                     .any(|b| core_expr_mentions_var(&b.value, target))
                     || core_expr_mentions_var(body, target))
         }
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            core_expr_mentions_var(e, target)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => core_expr_mentions_var(e, target),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .any(|(_, field)| core_expr_mentions_var(field, target)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            core_expr_mentions_var(record, target) || core_expr_mentions_var(value, target)
         }
         CoreExpr::Join {
             params, body, cont, ..
@@ -3432,8 +3492,16 @@ fn core_expr_has_cyclic_letrec(expr: &CoreExpr) -> bool {
         | CoreExpr::Assume { cond: value, body } => {
             core_expr_has_cyclic_letrec(value) || core_expr_has_cyclic_letrec(body)
         }
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            core_expr_has_cyclic_letrec(e)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => core_expr_has_cyclic_letrec(e),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .any(|(_, field)| core_expr_has_cyclic_letrec(field)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            core_expr_has_cyclic_letrec(record) || core_expr_has_cyclic_letrec(value)
         }
         CoreExpr::Join { body, cont, .. } => {
             core_expr_has_cyclic_letrec(body) || core_expr_has_cyclic_letrec(cont)
@@ -3505,7 +3573,16 @@ fn core_expr_has_lazy_thunk(expr: &CoreExpr) -> bool {
             bindings.iter().any(|b| core_expr_has_lazy_thunk(&b.value))
                 || core_expr_has_lazy_thunk(body)
         }
-        CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => core_expr_has_lazy_thunk(e),
+        CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => core_expr_has_lazy_thunk(e),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .any(|(_, field)| core_expr_has_lazy_thunk(field)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            core_expr_has_lazy_thunk(record) || core_expr_has_lazy_thunk(value)
+        }
         CoreExpr::Join { body, cont, .. } => {
             core_expr_has_lazy_thunk(body) || core_expr_has_lazy_thunk(cont)
         }
