@@ -403,14 +403,11 @@ fn adr0137_i3_lazy_parameter_evaluated_once() {
     assert_eq!(vm_eval(&r.src).expect("vm"), int(42));
 }
 
-/// `emet build --no-opt --dump-mcore` of `strict_control`, recorded before
-/// the change of ADR 0137.
+/// The function `k` in `emet build --no-opt --dump-mcore` of `strict_control`, recorded
+/// before the change of ADR 0137.
 const STRICT_CONTROL_MCORE: &str = "\
-; mCore IR
 fn k(_arg_0, _arg_1) [purity=TotalPure, pub=false] =
   Let { name: \"a\", value: Var(\"_arg_0\"), body: Let { name: \"b\", value: Var(\"_arg_1\"), body: Var(\"a\"), purity: TotalPure }, purity: TotalPure }
-fn main() [purity=PartialPure, pub=true] =
-  App { func: \"k\", args: [IntLit(5), IntLit(6)], is_tail: true }
 ";
 
 #[test]
@@ -428,7 +425,11 @@ fn adr0137_i4_strict_calls_unchanged() {
         .expect("run emet build");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(res.status.success(), "{res:?}");
-    assert_eq!(String::from_utf8_lossy(&res.stderr), STRICT_CONTROL_MCORE);
+    let mcore = String::from_utf8_lossy(&res.stderr);
+    assert!(mcore.contains(STRICT_CONTROL_MCORE), "{mcore}");
+    // The arguments are integers, not thunks.
+    let call = "App { func: \"k\", args: [BigIntLit { neg: false, words: [5] }, BigIntLit";
+    assert!(mcore.contains(call), "{mcore}");
     assert!(interpreted_failures(&["strict_control"]).is_empty());
 }
 

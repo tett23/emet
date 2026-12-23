@@ -264,8 +264,8 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
         ..BuildConfig::default()
     };
 
-    // Pure i64 program serializes as MCOR v1 (schema_version=1, flags=0).
-    let v1_src = "main :: Int\nmain = 42\n";
+    // A program without an integer serializes as MCOR v1 (schema_version=1, flags=0).
+    let v1_src = "main :: Bool\nmain = True\n";
     let v1_bytes = compile_source_to_mcore_ir("V1.emet", v1_src, &cfg).expect("compile v1");
     assert_eq!(&v1_bytes[0..8], b"MCOR\x01\x00\x00\x00");
     let v1_mod = FrontendCoreModule::from_binary_bytes(&v1_bytes).expect("decode v1");

@@ -1,11 +1,20 @@
 //! Emet ADR 0144: `Int` and `Nat` are exact integers, and the arithmetic of a fixed-width
 //! integer stops when the result leaves the range of its type.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use emet::check::check_module;
+use emet::compiler::{BuildConfig, compile_and_run_compiled};
 use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 const FILE: &str = "adr0144.emet";
 
@@ -68,6 +77,7 @@ fn show(value: &Value) -> String {
             let xs: Vec<_> = xs.iter().map(show).collect();
             format!("({})", xs.join(", "))
         }
+        Value::String(text) => text.clone(),
         other => format!("{other:?}"),
     }
 }
@@ -94,14 +104,157 @@ fn tree(src: &str) -> Outcome {
     }
 }
 
-/// Runs `main = expr` with each declaration, type, and expression, and compares the results.
+/// The mSSA VM.
+fn vm(src: &str) -> Outcome {
+    let config = EvalConfig::default();
+    let build = BuildConfig::default();
+    match compile_and_run_compiled(FILE, src, "main", vec![], &config, &build) {
+        Ok(run) => Outcome::Value(show(&run.value)),
+        Err(bag) => Outcome::Stops(error_codes(&bag).join(" ")),
+    }
+}
+
+fn host_target() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("aarch64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else {
+        None
+    }
+}
+
+/// Builds `src` in `dir` for `target`. The codes of the errors when the build fails.
+fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, String> {
+    let input = dir.join("main.emet");
+    std::fs::write(&input, src).expect("write source");
+    let artifact = dir.join("main.out");
+    let output = Command::new(env!("CARGO_BIN_EXE_emet"))
+        .arg("build")
+        .arg(&input)
+        .args(["--emit", emit, "--target", target, "-o"])
+        .arg(&artifact)
+        .output()
+        .expect("run emet build");
+    if output.status.success() {
+        return Ok(artifact);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let codes: Vec<&str> = stderr
+        .split("error[")
+        .skip(1)
+        .filter_map(|rest| rest.split(']').next())
+        .collect();
+    Err(if codes.is_empty() {
+        stderr.into_owned()
+    } else {
+        codes.join(" ")
+    })
+}
+
+/// What an executable does. The runtime errors have the codes of the evaluator.
+fn run(mut command: Command) -> Outcome {
+    let output = command.output().expect("run the program");
+    let stdout = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned();
+    if output.status.success() {
+        return Outcome::Value(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let error = stderr
+        .split("mimoid: runtime error ")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next());
+    match (error, output.status.code()) {
+        (Some(error), Some(70)) if stdout.is_empty() => stops(match error {
+            "6" => "E04104",
+            "10" => "E04103",
+            "12" => "E04109",
+            other => return Outcome::Stops(format!("runtime error {other}")),
+        }),
+        (_, code) => Outcome::Stops(format!("exit {code:?}, stdout {stdout:?}, stderr {stderr}")),
+    }
+}
+
+/// The native program, or the wasm program. `None` when the host has no native target.
+fn compiled(src: &str, is_wasm: bool) -> Option<Outcome> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let wasmtime = if is_wasm { Some(wasmtime()) } else { None };
+    let (emit, target) = if is_wasm {
+        ("wasm", "wasm32-wasip1")
+    } else {
+        ("exe", host_target()?)
+    };
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("emet_adr0144_{}_{next}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create a directory");
+    let outcome = match build(&dir, src, emit, target) {
+        Ok(artifact) => run(match wasmtime {
+            Some(wasmtime) => {
+                let mut command = Command::new(wasmtime);
+                command.arg("run").arg(artifact);
+                command
+            }
+            None => Command::new(artifact),
+        }),
+        Err(codes) => Outcome::Stops(codes),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(outcome)
+}
+
+/// The functions that only the evaluator calculates.
+const ONLY_EVALUATOR: [&str; 14] = [
+    "gcd", "lcm", "quotRem", "divMod", "succ", "pred", "toEnum", "enumFrom", "abs", "negate",
+    "subtract", "setBit", "clearBit", "testBit",
+];
+
+/// The functions that the mSSA VM does not calculate.
+const NOT_IN_VM: [&str; 5] = ["Bits.", "div ", "mod ", "quot ", "rem "];
+
+/// Runs `main = expr` with each declaration, type, and expression, and compares the results
+/// of all ways to run it.
 fn assert_rows(rows: &[(&str, &str, &str, Outcome)]) {
     let wrong: Vec<String> = rows
         .iter()
-        .filter_map(|(decls, ty, expr, expected)| {
-            let actual = tree(&program(decls, ty, expr));
-            (actual != *expected)
-                .then(|| format!("{expr} :: {ty}: expected {expected:?}, got {actual:?}\n{decls}"))
+        .flat_map(|(decls, ty, expr, expected)| {
+            let src = program(decls, ty, expr);
+            let has = |names: &[&str]| {
+                names
+                    .iter()
+                    .any(|name| expr.contains(name) || decls.contains(name))
+            };
+            let mut runs = vec![("evaluator", tree(&src), expected.clone())];
+            // A native program does not show the values in a list or in a tuple.
+            let is_shown = !ty.starts_with(['(', 'L']);
+            if is_shown && !has(&ONLY_EVALUATOR) && !has(&["minBound", "maxBound"]) {
+                if !has(&NOT_IN_VM) {
+                    runs.push(("mSSA VM", vm(&src), expected.clone()));
+                }
+                // A negative exponent has the runtime error of a value that is too large.
+                let expected = match expected {
+                    Outcome::Stops(code) if code == "E02101" => stops("E04104"),
+                    Outcome::Value(value) if value == "True" => self::value("1"),
+                    Outcome::Value(value) if value == "False" => self::value("0"),
+                    expected => expected.clone(),
+                };
+                for (name, is_wasm) in [("native", false), ("wasm", true)] {
+                    if let Some(actual) = compiled(&src, is_wasm) {
+                        runs.push((name, actual, expected.clone()));
+                    }
+                }
+            }
+            runs.into_iter()
+                .filter(|(_, actual, expected)| actual != expected)
+                .map(|(name, actual, expected)| {
+                    format!(
+                        "{name}: {expr} :: {ty}: expected {expected:?}, got {actual:?}\n{decls}"
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -125,12 +278,9 @@ fn adr0144_i8_rat_and_unresolved_operands_are_rejected() {
     let mixed = function("Int8 -> Int8", "x = x / 2");
     assert_check(&mixed, "Int8", "f 7", &["E02101"]);
     let open = function("a -> a -> a", "x y = x / y");
-    assert_rows(&[(
-        &open,
-        "Int8",
-        "f (Int.toInt8 7) (Int.toInt8 2)",
-        stops("E02101"),
-    )]);
+    let src = program(&open, "Int8", "f (Int.toInt8 7) (Int.toInt8 2)");
+    assert_eq!(tree(&src), stops("E02101"));
+    assert_eq!(vm(&src), stops("E02101"));
 }
 
 #[test]
@@ -722,4 +872,284 @@ fn adr0144_i13_constant_overflow_is_reported() {
     assert_rows(&[(&binding, "Int8", "f True", self::overflow())]);
     // A constant that has no value is not reported here.
     assert_check(&id, "Int8", "f (1 % 0)", &[]);
+}
+
+/// The integers next to the ends of the immediates and of the machine integers.
+fn boundaries() -> Vec<BigInt> {
+    let one = BigInt::from_i64(1);
+    let mut out = Vec::new();
+    for exponent in [31, 62, 63, 64] {
+        let power = (0..exponent).fold(one.clone(), |n, _| n.add(&n));
+        for n in [
+            power.add(&BigInt::from_i64(-1)),
+            power.clone(),
+            power.add(&one),
+        ] {
+            out.push(n.negate());
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// `n` as an expression of the type `Int`.
+fn literal(n: &BigInt) -> String {
+    if n.is_neg() {
+        format!("({n})")
+    } else {
+        n.to_string()
+    }
+}
+
+#[test]
+fn adr0144_i1_exact_results_match_evaluator() {
+    let one = |ty: &str, body: &str| function(&format!("{ty} -> {ty}"), body);
+    let two = |body: &str| function("Int -> Int -> Int", body);
+    let inc = one("Int", "x = x + 1");
+    let sq = one("Int", "x = x * x");
+    let pred = one("Int", "x = x - 1");
+    let mul = two("x y = x * y");
+    let sub = two("x y = x - y");
+    let pow = two("x y = x ** y");
+    let rem = two("x y = x % y");
+    let nat = function("Nat -> Nat -> Int", "x y = x - y");
+    let go = "go :: Int -> Int -> Int\ngo 0 acc = acc\ngo n acc = go (n - 1) (acc + n)\n";
+    let show = function("Int -> String", "x = show x");
+    let big = "big :: Int\nbig = 2 ** 100\n";
+    let same = "same :: a -> a -> Bool\nsame x y = x == y\n";
+    let num = "f :: Num a => a -> a -> a\nf x y = x + y\n";
+    let pattern = "f :: Int -> Int\nf 9223372036854775808 = 1\nf (-3) = 3\nf _ = 2\n";
+    let boxed = "\
+data Box a = Box a
+
+open :: Box a -> a
+open (Box x) = x
+
+through :: Int -> Int
+through n = case ([n], (n, Box n)) of {
+  ([a], (b, c)) -> (\\k -> k + a - b) (open c)
+  _ -> 0
+}
+";
+    let lazy = "\
+large :: Int
+large = 2 ** 4095
+
+f :: Bool -> Int
+f c = c ? y : 0
+  where {
+    y = large + large
+  }
+";
+    assert_rows(&[
+        (
+            &inc,
+            "Int",
+            "f 4611686018427387903",
+            value("4611686018427387904"),
+        ),
+        (
+            &inc,
+            "Int",
+            "f 9223372036854775807",
+            value("9223372036854775808"),
+        ),
+        (
+            &pred,
+            "Int",
+            "f (-4611686018427387904)",
+            value("-4611686018427387905"),
+        ),
+        (
+            &mul,
+            "Int",
+            "f (-2147483648) (-2147483648)",
+            value("4611686018427387904"),
+        ),
+        (
+            &mul,
+            "Int",
+            "f (-2147483648) 2147483648",
+            value("-4611686018427387904"),
+        ),
+        (&sq, "Bool", "f 4294967296 == 0", value("False")),
+        (&nat, "Int", "f 3 5", value("-2")),
+        (
+            &sub,
+            "Int",
+            "f 0 (f 0 9223372036854775808)",
+            value("9223372036854775808"),
+        ),
+        (go, "Int", "go 10 0", value("55")),
+        (go, "Int", "go 100000 0", value("5000050000")),
+        (
+            big,
+            "Int",
+            "big + 3",
+            value("1267650600228229401496703205379"),
+        ),
+        (big, "Int", "(big + 1) - big", value("1")),
+        (
+            &show,
+            "String",
+            "f (2 ** 100)",
+            value("1267650600228229401496703205376"),
+        ),
+        (
+            &show,
+            "String",
+            "f (-(2 ** 100))",
+            value("-1267650600228229401496703205376"),
+        ),
+        (
+            &show,
+            "String",
+            "f (10 ** 36)",
+            value("1000000000000000000000000000000000000"),
+        ),
+        (&show, "String", "f 0", value("0")),
+        (same, "Bool", "same (div 7 2) 3", value("True")),
+        (
+            &format!("{same}{big}"),
+            "Bool",
+            "same big (big + 0)",
+            value("True"),
+        ),
+        (same, "Bool", "same 'a' 'b'", value("False")),
+        (
+            num,
+            "Int",
+            "f (div 9223372036854775807 1) 1",
+            value("9223372036854775808"),
+        ),
+        (pattern, "Int", "f (9223372036854775807 + 1)", value("1")),
+        (pattern, "Int", "f (-3)", value("3")),
+        (pattern, "Int", "f 5", value("2")),
+        (
+            &format!("{boxed}{big}"),
+            "Int",
+            "through big",
+            value("1267650600228229401496703205376"),
+        ),
+        (&rem, "Int", "f (-7) 3", value("-1")),
+        (&rem, "Int", "f 7 (-3)", value("1")),
+        ("", "Int", "mod (-7) 3", value("2")),
+        ("", "Int", "div (-7) 3", value("-3")),
+        ("", "Int", "div (-7) (-3)", value("3")),
+        ("", "Int", "div (10 - 3) (-3)", value("-2")),
+        ("", "Int", "quot (-7) 3", value("-2")),
+        ("", "Int", "rem (-7) 3", value("-1")),
+        (
+            big,
+            "Int",
+            "div big 3",
+            value("422550200076076467165567735125"),
+        ),
+        (big, "Int", "mod (0 - big) 3", value("2")),
+        ("", "Bool", "div (2 ** 4095) 1 == 2 ** 4095", value("True")),
+        (&pow, "Int", "f (-1) 18446744073709551616", value("1")),
+        (&pow, "Int", "f 0 0", value("1")),
+        (lazy, "Int", "f False", value("0")),
+    ]);
+    // Ten thousands of digits.
+    let max = "(2 ** 4095 - 1) + 2 ** 4095";
+    let digits = |n: &str| {
+        let src = program("", "String", &format!("show ({n})"));
+        [
+            Some(tree(&src)),
+            compiled(&src, false),
+            compiled(&src, true),
+        ]
+    };
+    for n in [max.to_owned(), format!("0 - ({max})")] {
+        let [expected, native, wasm] = digits(&n);
+        for actual in [native, wasm].into_iter().flatten() {
+            assert_eq!(Some(actual), expected, "show ({n})");
+        }
+    }
+}
+
+#[test]
+fn adr0144_i2_overflow_and_division_by_zero_stop() {
+    let pow = function("Int -> Int -> Int", "x y = x ** y");
+    let max = "((2 ** 4095 - 1) + 2 ** 4095)";
+    assert_rows(&[
+        (&pow, "Int", "f 2 4096", stops("E04104")),
+        (&pow, "Int", "f 2 (-1)", stops("E02101")),
+        ("", "Int", &format!("{max} + 1"), stops("E04104")),
+        ("", "Int", "div 1 0", stops("E04103")),
+        ("", "Int", "1 % 0", stops("E04103")),
+        ("", "Int", "mod (2 ** 100) 0", stops("E04103")),
+    ]);
+}
+
+#[test]
+fn adr0144_i8_operands_that_native_code_rejects() {
+    let rejected = |decls: &str, ty: &str, expr: &str, code: &str| {
+        let src = program(decls, ty, expr);
+        for is_wasm in [false, true] {
+            if let Some(actual) = compiled(&src, is_wasm) {
+                let Outcome::Stops(codes) = &actual else {
+                    panic!("{actual:?}\n{src}");
+                };
+                assert!(codes.starts_with(code), "{codes}\n{src}");
+            }
+        }
+    };
+    let rat = "f :: Rat -> Rat -> Rat\nf x y = x / y\n";
+    rejected(rat, "Bool", "f 1 2 == 0", "E09002");
+    let open = function("a -> a -> a", "x y = x / y");
+    rejected(&open, "Int8", "f (Int.toInt8 7) (Int.toInt8 2)", "E09002");
+    let forall = "\
+use :: (forall a. a -> a -> Bool) -> Bool
+use g = g 1 2
+
+same :: a -> a -> Bool
+same x y = x == y
+";
+    rejected(forall, "Bool", "use same", "E09008");
+}
+
+#[test]
+fn adr0144_a2_generated_expressions_agree() {
+    let numbers = boundaries();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = |bound: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        usize::try_from(seed >> 33).expect("31 bits") % bound
+    };
+    // Each function takes its numbers from the arguments, so nothing is a constant.
+    let mut decls = String::new();
+    let mut calls = Vec::new();
+    for i in 0..40 {
+        let mut expr = "a".to_owned();
+        for operand in ["b", "c", "d"] {
+            let op = ["+", "-", "*", "-", "+", "%"][pick(6)];
+            let divisor = op == "%";
+            let right = if divisor {
+                format!("({operand} * {operand} + 1)")
+            } else {
+                operand.to_owned()
+            };
+            expr = format!("({expr} {op} {right})");
+        }
+        let compared = ["<", "<=", "==", "/=", ">", ">="][pick(6)];
+        decls.push_str(&format!(
+            "f{i} :: Int -> Int -> Int -> Int -> String\nf{i} a b c d = ({expr} {compared} (a * d)) ? show {expr} : show (0 - {expr})\n"
+        ));
+        let args: Vec<String> = (0..4)
+            .map(|_| literal(&numbers[pick(numbers.len())]))
+            .collect();
+        calls.push(format!("f{i} {}", args.join(" ")));
+    }
+    let src = program(&decls, "String", &calls.join(" ++ \" \" ++ "));
+    let Outcome::Value(expected) = tree(&src) else {
+        panic!("the evaluator stops: {:?}\n{src}", tree(&src));
+    };
+    assert_eq!(vm(&src), value(&expected), "mSSA VM\n{src}");
+    for is_wasm in [false, true] {
+        if let Some(actual) = compiled(&src, is_wasm) {
+            assert_eq!(actual, value(&expected), "wasm: {is_wasm}\n{src}");
+        }
+    }
 }

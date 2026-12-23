@@ -789,7 +789,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
 
   固定幅の型（`Int8` から `Int64`、64 ビットの符号の無い整数の `Word`、`Word8` から `Word64`）の値は、いつもその型の範囲に入る（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
-  `+`、`-`、`*`、`**`、符号の反転、`div`、`quot`、`gcd`、`lcm`、`abs`、`negate`、`subtract`、`succ`、`pred`、`toEnum` の結果が範囲に入らなければ、評価器は `E04109` で止まる。
+  `+`、`-`、`*`、`**`、符号の反転、`div`、`quot`、`gcd`、`lcm`、`abs`、`negate`、`subtract`、`succ`、`pred`、`toEnum` の結果が範囲に入らなければ、評価器と mSSA VM は `E04109` で、ネイティブと wasm の実行形式は `mimoid: runtime error 12: fixed-width integer overflow` と終了コード `70` で止まる。
   `Int.toInt8` や `Word.toWord8` などの変換と、`Int.add8` や `Word.add8` などの関数も、引数か結果が範囲に入らなければ同じ失敗で止まる。
   Haskell では、`div` と `quot` のほかのこれらの計算は折り返し、`fromIntegral` は下位の桁を取る。
   あふれは演算ごとに調べるので、`Word8` の `5 - 10 + 10` は `5 - 10` で止まる。
@@ -801,6 +801,21 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `List Nat` の変数を `List Int8` として使うような、値の中の `Nat` の変換は `E02101` で拒むので、`List.map Int.toInt8 xs` のように要素ごとに変換する。
   ホストが渡した固定幅の値も、同じ範囲の検査を受ける。
   型検査器は、演算、数のリテラル、数のパターンの位置ごとに相手の型を記録する。型変数の値を計算する関数には、型クラス制約が無くても、呼び出しの位置の型を渡す。
+
+  ネイティブと wasm では、`Int` と `Nat` の値は mimoid の正確な整数とし、固定幅の型の値はその型の生の値とする（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
+  正確な整数は、63 ビットに入る値では印の付いた即値になり、ほかの値ではヒープに置かれる。演算は、即値どうしなら 64 ビットの命令で計算し、ほかは正確に計算する。
+  mCore の `Prim` は、相手の型の種別（`Int` と `Nat`、固定幅、`Rat`、ほかの型、未決定）を持つ。
+  本体が型変数の値の比較か算術を含む関数は、`where` の関数も含めて、呼び出しの型の種別ごとに複製する。種別が決まらない演算が使われる関数に残れば、ビルドを `E09008` で拒む。`Rat` の演算と `/` は `E09002` で拒む。
+  ネイティブと wasm が計算する整数の関数は、`div`、`mod`、`quot`、`rem`、`show`、`String.fromInt`、`String.fromNat`、固定幅の定数、変換、関数、折り返す関数、および `Bits` の `bitAnd`、`bitOr`、`bitXor`、`shiftL`、`shiftR`、`unsignedShiftR`、`wrappingShiftL` に限る。ほかの整数の組み込みは、「経路ごとに使えない関数」のとおりビルドで拒む。
+
+  列の長さ、添字、バイト、文字の番号は、`Int` と `Nat` に出会う場所で変換する。
+  個数と添字は 64 ビットの範囲の端に丸め、`Text.justifyLeft` などの幅と可変配列の大きさは、64 ビットに入らなければ `runtime error 11` で止まる。
+  ホスト効果の引数と、ライブラリが公開する関数の戻り値も、64 ビットに入らなければ同じ失敗で止まり、逆の向きの値は正確な整数にする。リストや組の中の整数は変換しない。
+  `Haskell.fromInt` は、64 ビットに入らない値の結果を使うと止まり、`Haskell.toInt` は全ての値を同じ値にする。import した Haskell の中の算術は、Haskell のまま折り返す。
+  実行形式の `main` が整数なら、十進の文字列にして出力する。
+
+  結果の絶対値が `2^4096` 以上になる計算と負の指数の冪は `runtime error 6` で、`0` での除算は `runtime error 10` で止まる。実行形式の終了コードは `70` である。
+  結果を使わない計算は最適化で消えることがあり、そのあふれでは止まらないことがある。
 
   値がコンパイル時に決まる式が固定幅の型の範囲に入らないとき、`emet check` は `E02128` を出す。
   決まる式は、整数のリテラルとその符号の反転、`Int.maxBound8` などの定数と型の決まる `minBound` と `maxBound`、決まる式どうしの `+`、`-`、`*`、`%`、`**` と符号の反転、および引数が全て決まる式である固定幅の関数の呼び出しに限り、変数、束縛、利用者の関数、条件式、`Bits` の関数の値は追わない。
@@ -849,17 +864,18 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   | --- | --- |
   | `List` | `elem` `notElem` `lookup` `minimum` `maximum` `sort` `sortOn` `nub` `group` `isPrefixOf` `isSuffixOf` `isInfixOf` `stripPrefix` `delete` `union` `intersect` `insert` `elemIndex` `elemIndices` |
   | `NonEmpty` | `minimum` `maximum` `sort1` `group1` |
-  | `String` | `toUpper` `toLower` `fromInt` `fromNat` `fromRat` `toNat` |
+  | `String` | `toUpper` `toLower` `fromRat` `toNat` |
   | `Char` | `isAlpha` `isAlphaNum` `isSpace` `isUpper` `isLower` `isControl` `isPrint` `toUpper` `toLower` |
   | `Text`、`Bytes` | `toUpper` `toLower` `toCaseFold`、`sha256` |
-  | `Map`、`Set`、`IntMap`、`IntSet`、`Graph`、`Array`、`Bits`、`ByteString.Char8` | 全て |
-  | `Int`、`Word` | 固定幅の定数、変換、計算と `Int.toRat` |
+  | `Map`、`Set`、`IntMap`、`IntSet`、`Graph`、`Array`、`ByteString.Char8` | 全て |
+  | `Bits` | `bitAnd` `bitOr` `bitXor` `shiftL` `shiftR` `unsignedShiftR` `wrappingShiftL` のほかの全て |
+  | `Int` | `toRat` |
   | `Integral` | `even` `odd` |
   | `Ratio` | `add` `sub` `mul` `div` のほかの全て |
   | `Function` | `bracket` `bracketEither` `bracketExcept` |
 
   クラスのメソッドと、入出力や効果の関数は、この表に含めない。
-  mSSA VM は、`String.fromInt` などの同じ関数の多くと `List.range` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8` の関数は、mSSA VM では全て動く。
+  mSSA VM は、同じ関数の多くと、`List.range`、`String.fromInt`、`String.fromNat`、`Bits` の全ての関数、`div`、`mod`、`quot`、`rem` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8` の関数は、mSSA VM では全て動く。
   拒む診断は ``error[E09008]: `Ratio.floor` is not supported on this target`` の形で、利用者のソースコードの中の参照を指す。標準ライブラリの本体を通して届くときは、利用者が書いた最初の関数の参照を指す。
   一度のビルドは、入口から届く参照のうち拒むものを、位置の順に全て報告する。入口から届かない関数の中の参照は拒まない。`emet check` と `--emit mcore-ir` は、対象を決めないので拒まない。
 - **文字列の長さと連結**（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）：`String.length`、`String.take`、`String.drop` は、どの経路でも Unicode のスカラー値を数える。

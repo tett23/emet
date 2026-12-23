@@ -295,17 +295,6 @@ impl TypeTable {
         }
     }
 
-    /// Whether `id` has the type variable `var`.
-    pub(crate) fn mentions(&self, id: TypeId, var: &str) -> bool {
-        self.fact(id).has_var
-            && match self.node(id) {
-                TypeNode::Var(name) => name == var,
-                TypeNode::App(f, a) => self.mentions(*f, var) || self.mentions(*a, var),
-                TypeNode::Node(_, parts) => parts.iter().any(|p| self.mentions(*p, var)),
-                TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => false,
-            }
-    }
-
     /// The type variables of `id` that have a name.
     pub(crate) fn variables(&self, id: TypeId) -> BTreeSet<String> {
         let mut found = BTreeSet::new();

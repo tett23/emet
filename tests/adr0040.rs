@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use emet::check::check_module;
 use emet::compiler::BuildConfig;
 use emet::compiler::mcore::{
-    CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, PackageModuleInput, PrimOp, Purity,
-    lower_modules_to_mcore, optimize_mcore,
+    CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, OperandRepr, PackageModuleInput, PrimOp,
+    Purity, lower_modules_to_mcore, optimize_mcore,
 };
 use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
 use emet::diagnostic::{DiagnosticBag, Severity};
@@ -560,6 +560,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                     name: "unused_partial".to_owned(),
                     value: Box::new(CoreExpr::Prim {
                         op: PrimOp::Div,
+                        repr: OperandRepr::Exact,
                         args: vec![
                             CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(1))),
                             CoreExpr::Var("n".to_owned()),
@@ -571,6 +572,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                         cycle_mode: emet::compiler::mcore::CycleMode::StrictCycleError,
                         value: Box::new(CoreExpr::Prim {
                             op: PrimOp::Add,
+                            repr: OperandRepr::Other,
                             args: vec![
                                 CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(2))),
                                 CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(3))),
@@ -579,6 +581,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                         body: Box::new(CoreExpr::If {
                             cond: Box::new(CoreExpr::Prim {
                                 op: PrimOp::Eq,
+                                repr: OperandRepr::Exact,
                                 args: vec![
                                     CoreExpr::Var("n".to_owned()),
                                     CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0))),
@@ -593,6 +596,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                                 func: "main".to_owned(),
                                 args: vec![CoreExpr::Prim {
                                     op: PrimOp::Sub,
+                                    repr: OperandRepr::Exact,
                                     args: vec![
                                         CoreExpr::Var("n".to_owned()),
                                         CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(1))),

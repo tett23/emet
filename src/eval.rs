@@ -7580,7 +7580,9 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::BinOpRhs { op, lhs, ty });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                Ok(StepResult::Next(self.apply_binop(op, ty, lhs, val, 0, tail)?))
+                Ok(StepResult::Next(
+                    self.apply_binop(op, ty, lhs, val, 0, tail)?,
+                ))
             }
             Frame::RetryBinOp {
                 op,

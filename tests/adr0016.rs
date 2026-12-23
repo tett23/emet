@@ -6,12 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use emet::compiler::mcore::{
     CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode,
-    PrimOp as CorePrimOp, Purity,
+    OperandRepr, PrimOp as CorePrimOp, Purity,
 };
 use emet::compiler::mcore_ir::{
     BuiltinKind, ConstraintPred, FrontendAlt, FrontendBuiltin, FrontendCoreModule, FrontendCtor,
     FrontendExpr, FrontendFunc, FrontendHandler, FrontendPrimOp, FrontendValType, HandlerKind,
-    MAX_EXACT_INT_WORDS, MCORE_BIN_FLAGS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
+    MAX_EXACT_INT_WORDS, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
     MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir,
     emit_mcore_ir_from_module, lower_core_to_mcore_ir,
 };
@@ -132,9 +132,11 @@ main = sumTupleAndList (1, 2) [3, 4] True \"ok\"
         assert_eq!(&bytes[0..4], MCORE_BIN_MAGIC);
         assert_eq!(
             u16::from_le_bytes([bytes[4], bytes[5]]),
-            u16::try_from(MCORE_IR_SCHEMA_VERSION).unwrap()
+            u16::try_from(MCORE_IR_SCHEMA_VERSION_V2).unwrap()
         );
-        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), MCORE_BIN_FLAGS);
+        // An `Int` literal is an exact integer (ADR 0144).
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        assert_ne!(flags & MCORE_BIN_FLAG_BIGINT_LITS, 0);
 
         let table = extract_string_table(&bytes);
         let unique: BTreeSet<&str> = table.iter().map(String::as_str).collect();
@@ -374,7 +376,7 @@ main = addOne 41
     assert!(out.is_empty());
     assert!(err.is_empty());
     let file_bytes = fs::read(&expected_mcore).expect("App.mcore must exist");
-    assert_eq!(&file_bytes[0..8], b"MCOR\x01\x00\x00\x00");
+    assert_eq!(&file_bytes[0..6], b"MCOR\x02\x00");
     FrontendCoreModule::from_binary_bytes(&file_bytes).expect("written .mcore must decode");
 
     // 2. `-o -` writes raw MCOR binary to stdout while `--dump-mcore` and `--stats` go only to stderr.
@@ -398,7 +400,7 @@ main = addOne 41
         "build", src_str, "--emit", "mcore-ir", "--no-opt", "-o", "-",
     ]);
     assert_eq!(noopt_code, 0, "stderr: {noopt_err}");
-    assert!(noopt_out.starts_with(b"MCOR\x01\x00\x00\x00"));
+    assert!(noopt_out.starts_with(b"MCOR\x02\x00"));
     FrontendCoreModule::from_binary_bytes(&noopt_out).expect("no-opt output must decode");
 
     // 4. Out-of-representation error (Rat) exits with code 1 and empty stdout.
@@ -661,6 +663,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             body: CoreExpr::Assume {
                 cond: Box::new(CoreExpr::Prim {
                     op: CorePrimOp::Gt,
+                    repr: OperandRepr::Exact,
                     args: vec![
                         CoreExpr::Var("n".to_owned()),
                         CoreExpr::Lit(CoreLit::Int(emet::numeric::BigInt::zero())),
@@ -675,6 +678,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                         },
                         CoreExpr::MakeList(vec![CoreExpr::Prim {
                             op: CorePrimOp::Pow,
+                            repr: OperandRepr::Exact,
                             args: vec![
                                 CoreExpr::Var("n".to_owned()),
                                 CoreExpr::Lit(CoreLit::Int(emet::numeric::BigInt::from_i64(2))),
@@ -697,9 +701,11 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                                     bindings: vec!["hd".to_owned(), "tl".to_owned()],
                                     body: CoreExpr::Prim {
                                         op: CorePrimOp::Concat,
+                                        repr: OperandRepr::Other,
                                         args: vec![
                                             CoreExpr::Prim {
                                                 op: CorePrimOp::Cons,
+                                                repr: OperandRepr::Other,
                                                 args: vec![
                                                     CoreExpr::Var("px".to_owned()),
                                                     CoreExpr::Var("tl".to_owned()),
@@ -837,7 +843,7 @@ pub main :: Int
 main = add 20 22
 ";
     let mcor_bytes = compile_source_to_mcore_ir("Interop.emet", src, &cfg).expect("compile");
-    assert_eq!(&mcor_bytes[0..8], b"MCOR\x01\x00\x00\x00");
+    assert_eq!(&mcor_bytes[0..6], b"MCOR\x02\x00");
 
     if let Ok(mimoid_bin) = std::env::var("MIMOID_BIN") {
         let dir = unique_temp_dir("mimoid_interop");

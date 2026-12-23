@@ -62,16 +62,20 @@ pub(crate) fn lower_byte_text_builtins(module: &mut FrontendCoreModule) {
         });
     }
     module.funcs.extend(generated);
+    add_used_ctors(module);
 
+    module
+        .builtins
+        .retain(|b| !ctx.lowered_builtins.contains(&b.name) && !is_supported_builtin(&b.name));
+}
+
+/// Declares the standard constructors that the functions of the module use.
+pub(crate) fn add_used_ctors(module: &mut FrontendCoreModule) {
     let mut used_ctors = BTreeSet::new();
     for func in &module.funcs {
         collect_used_ctors(&func.body, &mut used_ctors);
     }
     ensure_standard_ctors(module, &used_ctors);
-
-    module
-        .builtins
-        .retain(|b| !ctx.lowered_builtins.contains(&b.name) && !is_supported_builtin(&b.name));
 }
 
 #[derive(Default)]

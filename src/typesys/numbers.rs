@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The operand of a fixed-width operator that is a `Nat` and is not converted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NatSide {
     None,
     Left,
@@ -49,8 +49,18 @@ pub(crate) struct NumberSites {
     references: BTreeMap<ByteRange, Reference>,
     /// The types of the parameters of the functions that receive fixed-width integers.
     pub(crate) fixed_params: BTreeMap<String, Vec<Ty>>,
+    /// The types of the parameters and of the result of the functions with an integer among
+    /// them.
+    pub(crate) signatures: BTreeMap<String, Signature>,
     /// Functions with an operator on numbers whose type is a variable.
     open: BTreeSet<String>,
+}
+
+/// The types of the parameters and of the result of a function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Signature {
+    pub(crate) params: Vec<Ty>,
+    pub(crate) result: Ty,
 }
 
 #[derive(Debug, Clone)]
@@ -70,12 +80,19 @@ impl NumberSites {
             && self.fixed_params.is_empty()
     }
 
+    /// Whether the numbers of the function `name` depend on its type variables. Known after
+    /// [`settle`].
+    pub(crate) fn is_open(&self, name: &str) -> bool {
+        self.open.contains(name)
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.operands.extend(other.operands);
         self.nat_to_fixed.extend(other.nat_to_fixed);
         self.local_calls.extend(other.local_calls);
         self.references.extend(other.references);
         self.fixed_params.extend(other.fixed_params);
+        self.signatures.extend(other.signatures);
         self.open.extend(other.open);
     }
 }
@@ -116,6 +133,7 @@ pub(crate) fn settle<'a>(modules: impl Iterator<Item = &'a mut ResolvedClassSite
                 sites.calls.insert(span, reference.types);
             }
         }
+        sites.numbers.open.clone_from(&needed);
     }
 }
 
@@ -173,7 +191,7 @@ impl PendingNumbers {
 }
 
 /// The fixed-width type `ty`.
-pub(super) fn fixed_ty(ty: &Ty) -> Option<FixedTy> {
+pub(crate) fn fixed_ty(ty: &Ty) -> Option<FixedTy> {
     match ty.strip_refined() {
         Ty::Con(name) => FixedTy::from_name(name),
         _ => None,
@@ -200,6 +218,15 @@ pub(crate) fn fixed_host_result(signature: &str, arity: usize) -> Option<Ty> {
     let scheme = stdlib_scheme_aliases(signature, &BTreeMap::new());
     let (_, _, result) = split_ty_fun_params_with_eff(&scheme.ty, arity);
     has_fixed(&result).then_some(result)
+}
+
+/// The types of the parameters and the result of the function `canonical` of the standard
+/// library.
+pub(crate) fn standard_types(canonical: &str) -> Option<(Vec<Ty>, Ty)> {
+    let function = crate::stdlib::lookup_by_canonical(canonical)?;
+    let scheme = stdlib_scheme_aliases(function.signature, &BTreeMap::new());
+    let (params, _, result) = split_ty_fun_params_with_eff(&scheme.ty, function.arity);
+    Some((params, result))
 }
 
 fn open_functions(ty: &Ty, owner: &str, out: &mut BTreeSet<String>) {
@@ -674,7 +701,20 @@ impl TypeEngine<'_> {
         equations: &[(&FunEq, ByteRange)],
     ) -> NumberSites {
         let arity = equations.first().map_or(0, |(eq, _)| eq.params.len());
-        let (params, _, _) = split_ty_fun_params_with_eff(&self.resolve(ty), arity);
+        let (params, _, result) = split_ty_fun_params_with_eff(&self.resolve(ty), arity);
+        let is_integer = |ty: &Ty| {
+            matches!(ty.unlazy().strip_refined(), Ty::Int | Ty::Nat) || fixed_ty(ty).is_some()
+        };
+        if params.iter().chain([&result]).any(is_integer) {
+            let signature = Signature {
+                params: params.clone(),
+                result,
+            };
+            self.numbers
+                .sites
+                .signatures
+                .insert(function.to_owned(), signature);
+        }
         if params.iter().any(has_fixed) {
             self.numbers
                 .sites

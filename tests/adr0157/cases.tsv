@@ -103,8 +103,8 @@ List.unzip3	triple ints ints ints (List.unzip3 [])	"([],[],[])"
 List.minimum	List.minimum	E09008
 List.maximum	List.maximum	E09008
 Ord.getDown	int (Ord.getDown (Ord.Down 5))	"5"
-Int.minBound64	Int.minBound64	E09008
-Int.maxBound64	Int.maxBound64	E09008
+Int.minBound64	bool (Int.minBound64 == (-9223372036854775808))	"yes"
+Int.maxBound64	bool (Int.maxBound64 == 9223372036854775807)	"yes"
 Maybe.map	maybeOf int (Maybe.map (\x -> x * 10) (Just 3))	"some 30"
 Maybe.map	maybeOf int (Maybe.map (\x -> x * 10) Nothing)	"none"
 List.foldr	int (List.foldr minus 10 [1, 2, 3])	"-8"
@@ -259,8 +259,8 @@ String.drop	text (String.drop 9 "日本語")	"''"
 String.reverse	text (String.reverse "aé日😀")	"'😀日éa'"
 String.append	text (String.append "日" "本")	"'日本'"
 String.fromChar	text (String.fromChar '😀')	"'😀'"
-String.fromInt	String.fromInt	E09008
-String.fromNat	String.fromNat	E09008
+String.fromInt	String.fromInt (0 - 2 ** 70)	"-1180591620717411303424"
+String.fromNat	String.fromNat 1180591620717411303424	"1180591620717411303424"
 String.fromRat	String.fromRat	E09008
 String.join	text (String.join "-" ["a", "b"])	"'a-b'"
 String.toNat	String.toNat	E09008
@@ -544,7 +544,6 @@ Array.accumArray	Array.accumArray	E09008
 Array.ixmap	Array.ixmap	E09008
 Array.denseFromList	Array.denseFromList	E09008
 Array.denseToList	Array.denseToList	E09008
-Array.denseLength	Array.denseLength	E09008
 Array.denseAt	Array.denseAt	E09008
 Array.denseSlice	Array.denseSlice	E09008
 Vec.head	int (Vec.head vec)	"1"
@@ -582,68 +581,68 @@ Type.Equality.castWith	int (Type.Equality.castWith Type.Equality.Refl 5)	"5"
 Int.abs	int (Int.abs (0 - 5))	"5"
 Int.negate	int (Int.negate 5)	"-5"
 Int.signum	int (Int.signum (0 - 5))	"-1"
-Int.minBound8	Int.minBound8	E09008
-Int.maxBound8	Int.maxBound8	E09008
-Int.minBound16	Int.minBound16	E09008
-Int.maxBound16	Int.maxBound16	E09008
-Int.minBound32	Int.minBound32	E09008
-Int.maxBound32	Int.maxBound32	E09008
-Int.toInt8	Int.toInt8	E09008
-Int.toInt16	Int.toInt16	E09008
-Int.toInt32	Int.toInt32	E09008
-Int.toInt64	Int.toInt64	E09008
-Int.fromInt8	Int.fromInt8	E09008
-Int.fromInt16	Int.fromInt16	E09008
-Int.fromInt32	Int.fromInt32	E09008
-Int.fromInt64	Int.fromInt64	E09008
-Int.add8	Int.add8	E09008
-Int.sub8	Int.sub8	E09008
-Int.mul8	Int.mul8	E09008
-Int.add16	Int.add16	E09008
-Int.sub16	Int.sub16	E09008
-Int.mul16	Int.mul16	E09008
-Int.add32	Int.add32	E09008
-Int.sub32	Int.sub32	E09008
-Int.mul32	Int.mul32	E09008
-Int.add64	Int.add64	E09008
-Int.sub64	Int.sub64	E09008
-Int.mul64	Int.mul64	E09008
+Int.minBound8	bool (Int.fromInt8 (Int.minBound8) == (-128))	"yes"
+Int.maxBound8	bool (Int.maxBound8 == 127)	"yes"
+Int.minBound16	bool (Int.fromInt16 (Int.minBound16) == (-32768))	"yes"
+Int.maxBound16	bool (Int.maxBound16 == 32767)	"yes"
+Int.minBound32	bool (Int.fromInt32 (Int.minBound32) == (-2147483648))	"yes"
+Int.maxBound32	bool (Int.maxBound32 == 2147483647)	"yes"
+Int.toInt8	bool (Int.toInt8 100 == 100)	"yes"
+Int.toInt16	bool (Int.toInt16 100 == 100)	"yes"
+Int.toInt32	bool (Int.toInt32 100 == 100)	"yes"
+Int.toInt64	bool (Int.toInt64 100 == 100)	"yes"
+Int.fromInt8	bool (Int.fromInt8 100 == 100)	"yes"
+Int.fromInt16	bool (Int.fromInt16 100 == 100)	"yes"
+Int.fromInt32	bool (Int.fromInt32 100 == 100)	"yes"
+Int.fromInt64	bool (Int.fromInt64 100 == 100)	"yes"
+Int.add8	bool (Int.add8 5 4 == 9)	"yes"
+Int.sub8	bool (Int.sub8 5 4 == 1)	"yes"
+Int.mul8	bool (Int.mul8 5 4 == 20)	"yes"
+Int.add16	bool (Int.add16 5 4 == 9)	"yes"
+Int.sub16	bool (Int.sub16 5 4 == 1)	"yes"
+Int.mul16	bool (Int.mul16 5 4 == 20)	"yes"
+Int.add32	bool (Int.add32 5 4 == 9)	"yes"
+Int.sub32	bool (Int.sub32 5 4 == 1)	"yes"
+Int.mul32	bool (Int.mul32 5 4 == 20)	"yes"
+Int.add64	bool (Int.add64 5 4 == 9)	"yes"
+Int.sub64	bool (Int.sub64 5 4 == 1)	"yes"
+Int.mul64	bool (Int.mul64 5 4 == 20)	"yes"
 Int.toRat	Int.toRat	E09008
 Word.fromNat	int (Word.fromNat 5)	"5"
-Word.toWord8	Word.toWord8	E09008
-Word.toWord16	Word.toWord16	E09008
-Word.toWord32	Word.toWord32	E09008
-Word.toWord64	Word.toWord64	E09008
-Word.minBound8	Word.minBound8	E09008
-Word.maxBound8	Word.maxBound8	E09008
-Word.minBound16	Word.minBound16	E09008
-Word.maxBound16	Word.maxBound16	E09008
-Word.minBound32	Word.minBound32	E09008
-Word.maxBound32	Word.maxBound32	E09008
-Word.minBound64	Word.minBound64	E09008
-Word.maxBound64	Word.maxBound64	E09008
-Word.fromWord8	Word.fromWord8	E09008
-Word.fromWord16	Word.fromWord16	E09008
-Word.fromWord32	Word.fromWord32	E09008
-Word.fromWord64	Word.fromWord64	E09008
-Word.add8	Word.add8	E09008
-Word.sub8	Word.sub8	E09008
-Word.mul8	Word.mul8	E09008
-Word.add16	Word.add16	E09008
-Word.sub16	Word.sub16	E09008
-Word.mul16	Word.mul16	E09008
-Word.add32	Word.add32	E09008
-Word.sub32	Word.sub32	E09008
-Word.mul32	Word.mul32	E09008
-Word.add64	Word.add64	E09008
-Word.sub64	Word.sub64	E09008
-Word.mul64	Word.mul64	E09008
-Bits.bitAnd	Bits.bitAnd	E09008
-Bits.bitOr	Bits.bitOr	E09008
-Bits.bitXor	Bits.bitXor	E09008
+Word.toWord8	bool (Word.toWord8 100 == 100)	"yes"
+Word.toWord16	bool (Word.toWord16 100 == 100)	"yes"
+Word.toWord32	bool (Word.toWord32 100 == 100)	"yes"
+Word.toWord64	bool (Word.toWord64 100 == 100)	"yes"
+Word.minBound8	bool (Word.minBound8 == 0)	"yes"
+Word.maxBound8	bool (Word.maxBound8 == 255)	"yes"
+Word.minBound16	bool (Word.minBound16 == 0)	"yes"
+Word.maxBound16	bool (Word.maxBound16 == 65535)	"yes"
+Word.minBound32	bool (Word.minBound32 == 0)	"yes"
+Word.maxBound32	bool (Word.maxBound32 == 4294967295)	"yes"
+Word.minBound64	bool (Word.minBound64 == 0)	"yes"
+Word.maxBound64	bool (Word.maxBound64 == 18446744073709551615)	"yes"
+Word.fromWord8	bool (Word.fromWord8 100 == 100)	"yes"
+Word.fromWord16	bool (Word.fromWord16 100 == 100)	"yes"
+Word.fromWord32	bool (Word.fromWord32 100 == 100)	"yes"
+Word.fromWord64	bool (Word.fromWord64 100 == 100)	"yes"
+Word.add8	bool (Word.add8 5 4 == 9)	"yes"
+Word.sub8	bool (Word.sub8 5 4 == 1)	"yes"
+Word.mul8	bool (Word.mul8 5 4 == 20)	"yes"
+Word.add16	bool (Word.add16 5 4 == 9)	"yes"
+Word.sub16	bool (Word.sub16 5 4 == 1)	"yes"
+Word.mul16	bool (Word.mul16 5 4 == 20)	"yes"
+Word.add32	bool (Word.add32 5 4 == 9)	"yes"
+Word.sub32	bool (Word.sub32 5 4 == 1)	"yes"
+Word.mul32	bool (Word.mul32 5 4 == 20)	"yes"
+Word.add64	bool (Word.add64 5 4 == 9)	"yes"
+Word.sub64	bool (Word.sub64 5 4 == 1)	"yes"
+Word.mul64	bool (Word.mul64 5 4 == 20)	"yes"
+Bits.bitAnd	bool (Bits.bitAnd 12 10 == 8)	"yes"
+Bits.bitOr	bool (Bits.bitOr 12 10 == 14)	"yes"
+Bits.bitXor	bool (Bits.bitXor 12 10 == 6)	"yes"
 Bits.bitNot	Bits.bitNot	E09008
-Bits.shiftL	Bits.shiftL	E09008
-Bits.shiftR	Bits.shiftR	E09008
+Bits.shiftL	bool (Bits.shiftL 3 4 == 48)	"yes"
+Bits.shiftR	bool (Bits.shiftR (-9) 1 == (-5))	"yes"
 Bits.popCount	Bits.popCount	E09008
 Bits.testBit	Bits.testBit	E09008
 Bits.setBit	Bits.setBit	E09008
@@ -652,6 +651,40 @@ Bits.complementBit	Bits.complementBit	E09008
 Bits.bitSize	Bits.bitSize	E09008
 Bits.rotateL	Bits.rotateL	E09008
 Bits.rotateR	Bits.rotateR	E09008
+Int.wrappingAdd8	bool (Int.fromInt8 (Int.wrappingAdd8 127 1) == (-128))	"yes"
+Int.wrappingAdd16	bool (Int.fromInt16 (Int.wrappingAdd16 32767 1) == (-32768))	"yes"
+Int.wrappingAdd32	bool (Int.fromInt32 (Int.wrappingAdd32 2147483647 1) == (-2147483648))	"yes"
+Int.wrappingAdd64	bool (Int.fromInt64 (Int.wrappingAdd64 9223372036854775807 1) == (-9223372036854775808))	"yes"
+Int.wrappingSub8	bool (Int.wrappingSub8 (-128) 1 == 127)	"yes"
+Int.wrappingSub16	bool (Int.wrappingSub16 (-32768) 1 == 32767)	"yes"
+Int.wrappingSub32	bool (Int.wrappingSub32 (-2147483648) 1 == 2147483647)	"yes"
+Int.wrappingSub64	bool (Int.wrappingSub64 (-9223372036854775808) 1 == 9223372036854775807)	"yes"
+Int.wrappingMul8	bool (Int.fromInt8 (Int.wrappingMul8 127 2) == (-2))	"yes"
+Int.wrappingMul16	bool (Int.fromInt16 (Int.wrappingMul16 32767 2) == (-2))	"yes"
+Int.wrappingMul32	bool (Int.fromInt32 (Int.wrappingMul32 2147483647 2) == (-2))	"yes"
+Int.wrappingMul64	bool (Int.fromInt64 (Int.wrappingMul64 9223372036854775807 2) == (-2))	"yes"
+Int.wrapToInt8	bool (Int.fromInt8 (Int.wrapToInt8 (2 ** 70 - 3)) == (-3))	"yes"
+Int.wrapToInt16	bool (Int.fromInt16 (Int.wrapToInt16 (2 ** 70 - 3)) == (-3))	"yes"
+Int.wrapToInt32	bool (Int.fromInt32 (Int.wrapToInt32 (2 ** 70 - 3)) == (-3))	"yes"
+Int.wrapToInt64	bool (Int.fromInt64 (Int.wrapToInt64 (2 ** 70 - 3)) == (-3))	"yes"
+Word.wrappingAdd8	bool (Word.wrappingAdd8 255 1 == 0)	"yes"
+Word.wrappingAdd16	bool (Word.wrappingAdd16 65535 1 == 0)	"yes"
+Word.wrappingAdd32	bool (Word.wrappingAdd32 4294967295 1 == 0)	"yes"
+Word.wrappingAdd64	bool (Word.wrappingAdd64 18446744073709551615 1 == 0)	"yes"
+Word.wrappingSub8	bool (Word.wrappingSub8 0 1 == 255)	"yes"
+Word.wrappingSub16	bool (Word.wrappingSub16 0 1 == 65535)	"yes"
+Word.wrappingSub32	bool (Word.wrappingSub32 0 1 == 4294967295)	"yes"
+Word.wrappingSub64	bool (Word.wrappingSub64 0 1 == 18446744073709551615)	"yes"
+Word.wrappingMul8	bool (Word.wrappingMul8 255 2 == 254)	"yes"
+Word.wrappingMul16	bool (Word.wrappingMul16 65535 2 == 65534)	"yes"
+Word.wrappingMul32	bool (Word.wrappingMul32 4294967295 2 == 4294967294)	"yes"
+Word.wrappingMul64	bool (Word.wrappingMul64 18446744073709551615 2 == 18446744073709551614)	"yes"
+Word.wrapToWord8	bool (Word.wrapToWord8 (2 ** 70 - 3) == 253)	"yes"
+Word.wrapToWord16	bool (Word.wrapToWord16 (2 ** 70 - 3) == 65533)	"yes"
+Word.wrapToWord32	bool (Word.wrapToWord32 (2 ** 70 - 3) == 4294967293)	"yes"
+Word.wrapToWord64	bool (Word.wrapToWord64 (2 ** 70 - 3) == 18446744073709551613)	"yes"
+Bits.unsignedShiftR	bool (Bits.unsignedShiftR (-1) 60 == 15)	"yes"
+Bits.wrappingShiftL	bool (Bits.wrappingShiftL 3 63 == (-9223372036854775808))	"yes"
 Ratio.make	Ratio.make	E09008
 Ratio.fromInt	Ratio.fromInt	E09008
 Ratio.numerator	Ratio.numerator	E09008

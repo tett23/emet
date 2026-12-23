@@ -210,48 +210,90 @@ pub fn div_mod(a: &BigInt, b: &BigInt) -> Result<(BigInt, BigInt), NumericError>
     Ok((quot.add(&step), rem.add(&BigInt::from_nat(b.abs()))))
 }
 
+/// What a function of `std::Int` or `std::Word` does with a fixed width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedOp {
+    Min,
+    Max,
+    /// The conversion to or from the type.
+    Convert,
+    /// The conversion that keeps only the last bits.
+    WrapTo,
+    /// `add`, `sub`, or `mul`.
+    Checked(BinOp),
+    /// `wrappingAdd`, `wrappingSub`, or `wrappingMul`.
+    Wrapping(BinOp),
+}
+
+impl FixedOp {
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Min | Self::Max => 0,
+            Self::Convert | Self::WrapTo => 1,
+            Self::Checked(_) | Self::Wrapping(_) => 2,
+        }
+    }
+}
+
+/// The type and the operation of the function `name` of `std::Int` or `std::Word`.
+/// `None` for a function without a fixed width.
+#[must_use]
+pub fn function(name: &str) -> Option<(FixedTy, FixedOp)> {
+    let (type_name, function) = match name.strip_prefix("Int.") {
+        Some(function) => ("Int", function),
+        None => ("Word", name.strip_prefix("Word.")?),
+    };
+    let digits = function.find(|c: char| c.is_ascii_digit())?;
+    let (function, digits) = function.split_at(digits);
+    let ty = FixedTy::from_name(&format!("{type_name}{digits}"))?;
+    let op = match function.strip_suffix(type_name).unwrap_or(function) {
+        "minBound" => FixedOp::Min,
+        "maxBound" => FixedOp::Max,
+        "to" | "from" => FixedOp::Convert,
+        "wrapTo" => FixedOp::WrapTo,
+        "add" => FixedOp::Checked(BinOp::Add),
+        "sub" => FixedOp::Checked(BinOp::Sub),
+        "mul" => FixedOp::Checked(BinOp::Mul),
+        "wrappingAdd" => FixedOp::Wrapping(BinOp::Add),
+        "wrappingSub" => FixedOp::Wrapping(BinOp::Sub),
+        "wrappingMul" => FixedOp::Wrapping(BinOp::Mul),
+        _ => return None,
+    };
+    Some((ty, op))
+}
+
 /// Applies the function `name` of `std::Int` or `std::Word` that has a fixed width.
 /// `None` when `name` is another function, or when the number of arguments is wrong.
 #[must_use]
 pub fn call(name: &str, args: &[BigInt]) -> Option<Result<BigInt, FixedError>> {
-    let (signed, function) = match name.strip_prefix("Int.") {
-        Some(function) => (true, function),
-        None => (false, name.strip_prefix("Word.")?),
-    };
-    let digits = function.find(|c: char| c.is_ascii_digit())?;
-    let (function, digits) = function.split_at(digits);
-    let type_name = if signed { "Int" } else { "Word" };
-    let ty = FixedTy::from_name(&format!("{type_name}{digits}"))?;
-    let function = match function.strip_suffix(type_name) {
-        Some(conversion) => conversion,
-        None => function,
-    };
-    let result = match (function, args) {
-        ("minBound", []) => Ok(ty.min()),
-        ("maxBound", []) => Ok(ty.max()),
-        ("to" | "from", [value]) => ty.in_range(value.clone()),
-        ("wrapTo", [value]) => Ok(ty.wrap(value)),
-        ("add" | "sub" | "mul", [a, b]) => {
-            let op = match function {
-                "add" => BinOp::Add,
-                "sub" => BinOp::Sub,
-                _ => BinOp::Mul,
-            };
-            ty.in_range(a.clone())
-                .and_then(|_| ty.in_range(b.clone()))
-                .and_then(|_| ty.arithmetic(op, a, b))
-        }
-        ("wrappingAdd" | "wrappingSub" | "wrappingMul", [a, b]) => {
-            let value = match function {
-                "wrappingAdd" => a.add(b),
-                "wrappingSub" => a.add(&b.negate()),
+    let (ty, op) = function(name)?;
+    Some(match (op, args) {
+        (FixedOp::Min, []) => Ok(ty.min()),
+        (FixedOp::Max, []) => Ok(ty.max()),
+        (FixedOp::Convert, [value]) => ty.in_range(value.clone()),
+        (FixedOp::WrapTo, [value]) => Ok(ty.wrap(value)),
+        (FixedOp::Checked(op), [a, b]) => ty
+            .in_range(a.clone())
+            .and_then(|_| ty.in_range(b.clone()))
+            .and_then(|_| ty.arithmetic(op, a, b)),
+        (FixedOp::Wrapping(op), [a, b]) => {
+            let value = match op {
+                BinOp::Add => a.add(b),
+                BinOp::Sub => a.add(&b.negate()),
                 _ => a.mul(b),
             };
             Ok(ty.wrap(&value))
         }
         _ => return None,
-    };
-    Some(result)
+    })
+}
+
+/// Whether the function `name` of `std::Int` or `std::Word` has a `Nat` as its result.
+#[must_use]
+pub fn returns_nat(name: &str) -> bool {
+    (name.starts_with("Word.") && !name.contains("64"))
+        || matches!(name, "Word.toWord64" | "Word.fromWord64")
 }
 
 /// The result of a function of `std::Bits`.

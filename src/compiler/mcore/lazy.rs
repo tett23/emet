@@ -9,7 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{CoreAlt, CoreExpr, CoreFunc, CoreHandler, CoreRecBinding, PrimOp, expr_mentions_var};
+use super::{
+    CoreAlt, CoreExpr, CoreFunc, CoreHandler, CoreRecBinding, OperandRepr, PrimOp,
+    expr_mentions_var,
+};
 
 /// Prefix of the fresh names of explicit `lazy` thunks.
 pub(super) const LAZY_THUNK_PREFIX: &str = "lazy";
@@ -358,8 +361,10 @@ fn force_strict_positions(
         CoreExpr::Prim {
             op: PrimOp::Cons,
             args,
+            ..
         } => with_forced(args, next_name, |args| CoreExpr::Prim {
             op: PrimOp::Cons,
+            repr: OperandRepr::Other,
             args,
         }),
         // The names of the constructors of Haskell are qualified.
@@ -461,7 +466,8 @@ pub(super) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
             cond: Box::new(force_value(*cond)),
             body,
         },
-        CoreExpr::Prim { op, args } if op != PrimOp::Cons => CoreExpr::Prim {
+        CoreExpr::Prim { op, repr, args } if op != PrimOp::Cons => CoreExpr::Prim {
+            repr,
             op,
             args: args.into_iter().map(force_value).collect(),
         },
@@ -581,7 +587,8 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
             name,
             args: args.into_iter().map(&mut *f).collect(),
         },
-        CoreExpr::Prim { op, args } => CoreExpr::Prim {
+        CoreExpr::Prim { op, repr, args } => CoreExpr::Prim {
+            repr,
             op,
             args: args.into_iter().map(&mut *f).collect(),
         },

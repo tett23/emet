@@ -416,6 +416,10 @@ fn adr0148_i3_other_patterns_are_unchanged() {
     let actual = format!("{:#?}\n", mcore_ir(OTHER_PATTERNS));
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/adr0148/other_patterns.mcore-ir.txt");
+    // Set it when another change alters the output of every program.
+    if std::env::var_os("EMET_ADR0148_BLESS").is_some() {
+        std::fs::write(&path, &actual).expect("write the mcore-ir");
+    }
     let expected = std::fs::read_to_string(&path)
         .expect("read the saved mcore-ir")
         .replace("\r\n", "\n");

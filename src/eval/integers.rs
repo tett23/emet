@@ -14,7 +14,8 @@ use crate::typesys::{Ty, head_con_name};
 use super::classes::ClassRuntime;
 use super::{
     Env, EvalExpr, EvalExprRef, EvalQualifiedTarget, EvalRes, LowerCtx, Machine, RuntimeVal,
-    expect_int, fields, list_cell_to_vec, lower_selected_expr, map_num_err, standard_canonical, to_numeric,
+    expect_int, fields, list_cell_to_vec, lower_selected_expr, map_num_err, standard_canonical,
+    to_numeric,
 };
 
 /// The type of the numbers of an operator or a method, when it has a range to check.
@@ -267,10 +268,8 @@ pub(super) fn call(name: &str, args: &[RuntimeVal]) -> Option<EvalRes<RuntimeVal
         });
     }
     // A function whose result is a `Nat` gives the evaluator's value of `Nat`.
-    let is_nat = name.starts_with("Word.") && !name.contains("64");
-    let is_nat = is_nat || matches!(name, "Word.toWord64" | "Word.fromWord64");
     Some(match fixed_int::call(name, &args)? {
-        Ok(n) if is_nat => Ok(RuntimeVal::Nat(n.abs())),
+        Ok(n) if fixed_int::returns_nat(name) => Ok(RuntimeVal::Nat(n.abs())),
         Ok(n) => Ok(RuntimeVal::Int(n)),
         Err(err) => Err(fixed_err(err)),
     })

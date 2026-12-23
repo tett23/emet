@@ -1,4 +1,6 @@
-use super::{CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, LowerCtx, PrimOp, Purity};
+use super::{
+    CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, LowerCtx, OperandRepr, PrimOp, Purity,
+};
 
 impl LowerCtx {
     pub(super) fn ensure_typeclass_builtin(&mut self, name: &str) {
@@ -241,6 +243,7 @@ impl LowerCtx {
                 ],
                 default: Some(Box::new(CoreExpr::Prim {
                     op: PrimOp::ListAppend,
+                    repr: OperandRepr::Other,
                     args: vec![var("left"), var("right")],
                 })),
             },
@@ -644,6 +647,7 @@ fn lower_list_map(on_cons: CoreExpr) -> CoreExpr {
 fn cons(head: CoreExpr, tail: CoreExpr) -> CoreExpr {
     CoreExpr::Prim {
         op: PrimOp::Cons,
+        repr: OperandRepr::Other,
         args: vec![head, tail],
     }
 }

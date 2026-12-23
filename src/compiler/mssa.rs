@@ -14,15 +14,17 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use crate::compiler::mcore::{
-    CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, PrimOp,
+    CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, OperandRepr, PrimOp,
+    SHOW_INTEGER, to_fixed_target,
 };
 use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
+use crate::fixed_int::{self, FixedError, FixedTy};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::packed::builtins::{dispatch_packed_builtin, vm_builtin};
 use crate::packed::{ByteSlice, TextSlice};
-use crate::syntax::TypeExpr;
+use crate::syntax::{BinOp, TypeExpr};
 
 mod bytes;
 mod packed_values;
@@ -79,6 +81,7 @@ pub enum SsaInst {
     Prim {
         dst: VReg,
         op: PrimOp,
+        repr: OperandRepr,
         args: Vec<VReg>,
     },
     AllocCon {
@@ -650,7 +653,7 @@ fn lower_val(
             }
             Ok(b.fresh_vreg())
         }
-        CoreExpr::Prim { op, args } => {
+        CoreExpr::Prim { op, repr, args } => {
             let mut arg_regs = Vec::with_capacity(args.len());
             for a in args {
                 arg_regs.push(lower_val(b, a, env)?);
@@ -659,6 +662,7 @@ fn lower_val(
             b.emit(SsaInst::Prim {
                 dst,
                 op: *op,
+                repr: *repr,
                 args: arg_regs,
             });
             Ok(dst)
@@ -1147,20 +1151,40 @@ enum VmIntrinsic {
     PureFeedback,
     KleisliFeedback,
     ReaderFeedback,
-    ArrowChoice { left: bool },
-    ChoiceApply { left: bool, kleisli: bool },
-    MapReaderChoice { left: bool },
+    ArrowChoice {
+        left: bool,
+    },
+    ChoiceApply {
+        left: bool,
+        kleisli: bool,
+    },
+    MapReaderChoice {
+        left: bool,
+    },
     ReaderPure,
-    ArrowPair { second: bool },
-    PairApply { second: bool, kleisli: bool },
-    PairReader { second: bool },
-    ArrowSplit { fanout: bool },
+    ArrowPair {
+        second: bool,
+    },
+    PairApply {
+        second: bool,
+        kleisli: bool,
+    },
+    PairReader {
+        second: bool,
+    },
+    ArrowSplit {
+        fanout: bool,
+    },
     ArrowSplitChoice,
-    SplitChoiceApply { kleisli: bool },
+    SplitChoiceApply {
+        kleisli: bool,
+    },
     ArrowFanin,
     FaninApply,
     ArrKleisli(&'static str),
-    CategoryId { op: bool },
+    CategoryId {
+        op: bool,
+    },
     IdentityApply,
     CategoryKleisliId(&'static str),
     CategoryKleisliIdApply,
@@ -1169,10 +1193,19 @@ enum VmIntrinsic {
     ArrApply,
     ShowValue,
     Optional,
-    AlternativeFold { list: bool },
+    AlternativeFold {
+        list: bool,
+    },
     ReadInt,
+    /// A function of `std::Int` or `std::Word` with a fixed width.
+    FixedWidth(&'static str, usize),
+    /// The conversion of an `Int` or a `Nat` to a fixed-width integer.
+    ToFixed(FixedTy),
     StringLength,
-    SplitApply { kleisli: bool, fanout: bool },
+    SplitApply {
+        kleisli: bool,
+        fanout: bool,
+    },
     SplitReader,
 }
 
@@ -1212,6 +1245,8 @@ impl VmIntrinsic {
             | Self::FaninApply
             | Self::ArrApply => 3,
             Self::SplitReader => 4,
+            Self::FixedWidth(_, arity) => arity,
+            Self::ToFixed(_) => 1,
         }
     }
 
@@ -1295,7 +1330,7 @@ impl VmIntrinsic {
             "__typeclass_kleisli_cid_apply" => Self::CategoryKleisliIdApply,
             "__typeclass_compose_kleisli_apply" => Self::ComposeKleisli,
             "__typeclass_compose_reader_apply" => Self::ComposeReader,
-            "__typeclass_show_value" => Self::ShowValue,
+            "__typeclass_show_value" | SHOW_INTEGER => Self::ShowValue,
             "__typeclass_alternative_fold_maybe" => Self::AlternativeFold { list: false },
             "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
             "Alternative.optional" => Self::Optional,
@@ -1303,6 +1338,11 @@ impl VmIntrinsic {
             "String.length" => Self::StringLength,
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 Self::CategoryKleisliId(monad)
+            }
+            _ if let Some(ty) = to_fixed_target(name) => Self::ToFixed(ty),
+            _ if fixed_int::function(name).is_some() => {
+                let function = crate::stdlib::lookup_by_canonical(name)?;
+                Self::FixedWidth(function.canonical, function.arity)
             }
             _ => Self::ArrKleisli(crate::stdlib::arrow_arr_monad(name)?),
         })
@@ -1521,7 +1561,12 @@ impl<'a> Vm<'a> {
         let tail = self.force_keeping_lazy(tail, depth)?;
         match tail {
             VmVal::Lazy(_) | VmVal::LazyCons(_) => Ok(VmVal::LazyCons(Rc::new((head, tail)))),
-            tail => eval_vm_prim(PrimOp::Cons, &[head, tail], &self.ctor_order),
+            tail => eval_vm_prim(
+                PrimOp::Cons,
+                OperandRepr::Other,
+                &[head, tail],
+                &self.ctor_order,
+            ),
         }
     }
 
@@ -1797,6 +1842,23 @@ impl<'a> Vm<'a> {
             (VmIntrinsic::ReadInt, [VmVal::String(value)]) => Ok(bytes::maybe(
                 BigInt::from_decimal(value.trim()).ok().map(VmVal::Int),
             )),
+            (VmIntrinsic::ToFixed(ty), [value]) => {
+                let value = vm_int(value).ok_or_else(|| not_an_integer("conversion"))?;
+                ty.in_range(value)
+                    .map(|n| fixed_value(ty, n))
+                    .map_err(fixed_err)
+            }
+            (VmIntrinsic::FixedWidth(name, _), args) => {
+                let args: Option<Vec<BigInt>> = args.iter().map(vm_int).collect();
+                let result = args
+                    .and_then(|args| fixed_int::call(name, &args))
+                    .ok_or_else(|| not_an_integer(name))?;
+                match result {
+                    Ok(n) if fixed_int::returns_nat(name) => Ok(VmVal::Nat(n.abs())),
+                    Ok(n) => Ok(VmVal::Int(n)),
+                    Err(err) => Err(fixed_err(err)),
+                }
+            }
             (VmIntrinsic::StringLength, [VmVal::String(value)]) => {
                 Ok(VmVal::Int(BigInt::from_i64(value.chars().count() as i64)))
             }
@@ -1969,6 +2031,7 @@ impl<'a> Vm<'a> {
                         SsaInst::Prim {
                             dst,
                             op,
+                            repr,
                             args: pargs,
                         } => {
                             if let (PrimOp::Cons, [h, t]) = (op, pargs.as_slice()) {
@@ -1984,7 +2047,7 @@ impl<'a> Vm<'a> {
                                 let val = self.force(regs[*r].clone(), depth)?;
                                 vals.push(self.force_list_spine(val, depth)?);
                             }
-                            regs[*dst] = eval_vm_prim(*op, &vals, &self.ctor_order)?;
+                            regs[*dst] = eval_vm_prim(*op, *repr, &vals, &self.ctor_order)?;
                         }
                         SsaInst::AllocCon {
                             dst,
@@ -2440,6 +2503,7 @@ fn lit_to_vm(lit: &CoreLit) -> VmVal {
         CoreLit::Nat(n) => VmVal::Nat(n.clone()),
         CoreLit::Int(i) => VmVal::Int(i.clone()),
         CoreLit::Rat(r) => VmVal::Rat(r.clone()),
+        CoreLit::Fixed { ty, value } => fixed_value(*ty, value.clone()),
         CoreLit::Char(c) => VmVal::Char(*c),
         CoreLit::String(s) => VmVal::String(s.clone()),
         CoreLit::Symbol(s) => VmVal::Symbol(s.clone()),
@@ -2548,11 +2612,77 @@ fn map_num_err(err: NumericError) -> Box<Diagnostic> {
     vm_err(code, err.to_string())
 }
 
+/// The value of an arithmetic operator whose result has the type `ty`. `None` for another
+/// operator.
+fn eval_fixed_prim(
+    op: PrimOp,
+    ty: FixedTy,
+    args: &[VmVal],
+) -> Option<Result<VmVal, Box<Diagnostic>>> {
+    let op = match op {
+        PrimOp::Neg => {
+            let n = vm_int(args.first()?)?.negate();
+            return Some(
+                ty.in_range(n)
+                    .map(|n| fixed_value(ty, n))
+                    .map_err(fixed_err),
+            );
+        }
+        PrimOp::Add => BinOp::Add,
+        PrimOp::Sub => BinOp::Sub,
+        PrimOp::Mul => BinOp::Mul,
+        PrimOp::Mod => BinOp::Mod,
+        PrimOp::Pow => BinOp::Pow,
+        PrimOp::Div => {
+            return Some(Err(vm_err(
+                "E02101",
+                format!("operator `/` has no result of type `{ty}`; use `div` or `quot`"),
+            )));
+        }
+        _ => return None,
+    };
+    let [lhs, rhs] = args else {
+        return None;
+    };
+    let result = ty.arithmetic(op, &vm_int(lhs)?, &vm_int(rhs)?);
+    Some(result.map(|n| fixed_value(ty, n)).map_err(fixed_err))
+}
+
+fn not_an_integer(name: &str) -> Box<Diagnostic> {
+    vm_err("E02101", format!("`{name}` requires integers"))
+}
+
+fn vm_int(val: &VmVal) -> Option<BigInt> {
+    to_numeric(val)?.widen_to_int()
+}
+
+/// The value `n` of the type `ty`: a type without a sign has the values of `Nat`.
+fn fixed_value(ty: FixedTy, n: BigInt) -> VmVal {
+    if ty.signed {
+        VmVal::Int(n)
+    } else {
+        VmVal::Nat(n.abs())
+    }
+}
+
+fn fixed_err(err: FixedError) -> Box<Diagnostic> {
+    match err {
+        FixedError::Number(err) => map_num_err(err),
+        err => vm_err("E04109", err.to_string()),
+    }
+}
+
 fn eval_vm_prim(
     op: PrimOp,
+    repr: OperandRepr,
     args: &[VmVal],
     ctor_order: &BTreeMap<String, usize>,
 ) -> Result<VmVal, Box<Diagnostic>> {
+    if let OperandRepr::Fixed { ty, .. } = repr
+        && let Some(result) = eval_fixed_prim(op, ty, args)
+    {
+        return result;
+    }
     if op == PrimOp::Neg {
         let Some(a) = args.first().and_then(to_numeric) else {
             return Err(vm_err("E02101", "unary `-` requires numeric operand"));
