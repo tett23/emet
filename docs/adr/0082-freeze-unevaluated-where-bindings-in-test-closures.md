@@ -1,6 +1,6 @@
 # ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない
 
-Status: accepted
+Status: superseded [{"part":"「型とデータ構造」の `captured_layers`","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"},{"part":"「実装しないこと」のうち、モジュールの `where` の層の凍結を変えない点","by":["docs/adr/0166-keep-captured-environments-shared-when-freezing.md"],"kind":"replace"}]
 
 ## 文脈
 
