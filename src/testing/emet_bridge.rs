@@ -1428,14 +1428,14 @@ fn frozen_to_gen(unit: Arc<EvalUnit>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                     type_name: "Maybe".to_owned(),
                     ctor_name: "Just".to_owned(),
                     type_module: None,
-                    fields: vec![v.clone()],
+                    fields: vec![v.clone()].into(),
                     field_names: None,
                 },
                 None => FrozenVal::Data {
                     type_name: "Maybe".to_owned(),
                     ctor_name: "Nothing".to_owned(),
                     type_module: None,
-                    fields: Vec::new(),
+                    fields: Vec::new().into(),
                     field_names: None,
                 },
             }))
@@ -1449,7 +1449,7 @@ fn frozen_to_gen(unit: Arc<EvalUnit>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                         type_name: "Either".to_owned(),
                         ctor_name: "Right".to_owned(),
                         type_module: None,
-                        fields: vec![b.clone()],
+                        fields: vec![b.clone()].into(),
                         field_names: None,
                     })
                 } else {
@@ -1457,7 +1457,7 @@ fn frozen_to_gen(unit: Arc<EvalUnit>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                         type_name: "Either".to_owned(),
                         ctor_name: "Left".to_owned(),
                         type_module: None,
-                        fields: vec![a.clone()],
+                        fields: vec![a.clone()].into(),
                         field_names: None,
                     })
                 }
@@ -1466,7 +1466,8 @@ fn frozen_to_gen(unit: Arc<EvalUnit>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
         ("Tuple", [ga, gb]) => {
             let gen_a = frozen_to_gen(Arc::clone(&unit), ga)?;
             let gen_b = frozen_to_gen(unit, gb)?;
-            Ok(Gen::tuple(gen_a, gen_b).map(|(a, b)| FrozenVal::Tuple(vec![a.clone(), b.clone()])))
+            Ok(Gen::tuple(gen_a, gen_b)
+                .map(|(a, b)| FrozenVal::Tuple(vec![a.clone(), b.clone()].into())))
         }
         ("Constant", [x]) => Ok(Gen::constant(x.clone())),
         ("Element", [FrozenVal::List(xs)]) => {
@@ -1557,14 +1558,16 @@ fn frozen_to_gen(unit: Arc<EvalUnit>, val: &FrozenVal) -> Result<Gen<FrozenVal>,
                         .table
                         .values()
                         .map(|(k, v)| {
-                            FrozenVal::Tuple(vec![FrozenVal::Int(BigInt::from_i64(*k)), v.clone()])
+                            FrozenVal::Tuple(
+                                vec![FrozenVal::Int(BigInt::from_i64(*k)), v.clone()].into(),
+                            )
                         })
                         .collect();
                     FrozenVal::Data {
                         type_name: "Fun".to_owned(),
                         ctor_name: "Fun".to_owned(),
                         type_module: None,
-                        fields: vec![FrozenVal::List(entries), cf.default.clone()],
+                        fields: vec![FrozenVal::List(entries), cf.default.clone()].into(),
                         field_names: None,
                     }
                 }),

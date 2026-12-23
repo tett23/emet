@@ -447,7 +447,7 @@ fn adr0047_i1_public_api_literals() {
         type_name: "Maybe".to_owned(),
         ctor_name: "Just".to_owned(),
         type_module: None,
-        fields: vec![FrozenVal::Unit],
+        fields: vec![FrozenVal::Unit].into(),
         field_names: None,
     };
     let FrozenVal::Data {

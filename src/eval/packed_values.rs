@@ -41,7 +41,7 @@ impl PackedValue for RuntimeVal {
             PackedAtom::Char(value) => Self::Char(value),
             PackedAtom::Bool(value) => Self::Bool(value),
             PackedAtom::List(items) => vec_to_list_val(items),
-            PackedAtom::Tuple(items) => Self::Tuple(items),
+            PackedAtom::Tuple(items) => Self::Tuple(items.into()),
             PackedAtom::Maybe(value) => value.map_or_else(make_nothing, make_just),
             PackedAtom::Ordering(value) => make_ordering(match value {
                 std::cmp::Ordering::Less => "LT",
@@ -72,7 +72,7 @@ impl PackedValue for RuntimeVal {
             type_name: type_name.to_owned(),
             ctor_name: ctor_name.to_owned(),
             type_module: None,
-            fields,
+            fields: fields.into(),
             field_names: None,
             test_registration: None,
         }

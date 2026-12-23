@@ -29,9 +29,9 @@ fn adr0051_i2_freeze_and_slice() {
     let selected = machine
         .eval_builtin_fn("Bytes.slice", &[int(9), int(14), base.clone()])
         .unwrap();
-    assert_eq!(runtime_to_value(&selected), public_bytes(&input[9..14]));
+    assert_eq!(public_value(&selected), public_bytes(&input[9..14]));
 
-    let frozen = freeze_runtime_val(&selected, &mut BTreeSet::new());
+    let frozen = freeze_runtime_val(&selected, &mut Freezer::default());
     let (RuntimeVal::Bytes(base), RuntimeVal::Bytes(selected), FrozenVal::Bytes(frozen_slice)) =
         (base, selected, &frozen)
     else {
@@ -64,9 +64,9 @@ fn adr0051_i3_a2_public_round_trip() {
         let public = public_bytes(&raw);
         let packed = value_to_runtime(public.clone());
         assert!(matches!(packed, RuntimeVal::Bytes(_)));
-        assert_eq!(runtime_to_value(&packed), public);
+        assert_eq!(public_value(&packed), public);
         assert_eq!(
-            runtime_to_value(
+            public_value(
                 &machine
                     .eval_builtin_fn("Bytes.length", std::slice::from_ref(&packed))
                     .unwrap()
@@ -74,7 +74,7 @@ fn adr0051_i3_a2_public_round_trip() {
             Value::Int(BigInt::from_i64(raw.len() as i64)),
         );
         assert_eq!(
-            runtime_to_value(
+            public_value(
                 &machine
                     .eval_builtin_fn("Bytes.null", std::slice::from_ref(&packed))
                     .unwrap()
@@ -85,11 +85,11 @@ fn adr0051_i3_a2_public_round_trip() {
             .eval_builtin_fn("Bytes.slice", &[int(-1), int(2), packed.clone()])
             .unwrap();
         let read = &raw[..raw.len().min(2)];
-        assert_eq!(runtime_to_value(&range), public_bytes(read));
+        assert_eq!(public_value(&range), public_bytes(read));
         let inverted = machine
             .eval_builtin_fn("Bytes.slice", &[int(2), int(1), packed])
             .unwrap();
-        assert_eq!(runtime_to_value(&inverted), public_bytes(&[]));
+        assert_eq!(public_value(&inverted), public_bytes(&[]));
     }
     let imported = Value::Data {
         type_name: "Bytes".to_owned(),
@@ -100,7 +100,7 @@ fn adr0051_i3_a2_public_round_trip() {
     };
     let other_type = value_to_runtime(imported.clone());
     assert!(matches!(other_type, RuntimeVal::Data { .. }));
-    assert_eq!(runtime_to_value(&other_type), imported);
+    assert_eq!(public_value(&other_type), imported);
 
     let malformed = Value::Data {
         type_name: "Bytes".to_owned(),
@@ -110,7 +110,7 @@ fn adr0051_i3_a2_public_round_trip() {
         field_names: None,
     };
     let legacy = value_to_runtime(malformed.clone());
-    assert_eq!(runtime_to_value(&legacy), malformed);
+    assert_eq!(public_value(&legacy), malformed);
     let error = machine
         .eval_builtin_fn("Bytes.length", &[legacy])
         .unwrap_err();
