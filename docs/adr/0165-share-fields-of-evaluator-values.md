@@ -1,6 +1,6 @@
 # ADR 0165: 評価器の値の要素を共有する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
