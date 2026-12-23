@@ -1,6 +1,6 @@
 # ADR 0149: 名前の無いレコードを mimoid のレコード演算に変換し、更新する値の型をフィールドの型で調べる
 
-Status: accepted-pending {"depends":["docs/adr/0155-select-class-instances-by-type.md"]}
+Status: accepted
 
 ## 文脈
 
