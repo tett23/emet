@@ -533,6 +533,14 @@ impl DiagnosticBag {
         resolved
     }
 
+    /// The number of errors, including those that another diagnostic causes.
+    pub(crate) fn error_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+
     /// Returns `true` if any resolved diagnostic is an error (or warning when `deny_warnings`).
     #[must_use]
     pub fn has_errors(&self, deny_warnings: bool) -> bool {

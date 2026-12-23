@@ -9,7 +9,8 @@
   - `MCORE_MAX_EXPR_DEPTH = 4096` and bounded expression decoding including
     `Closure`, `CallClosure`, `Perform`, `Handle`, `Resume`, `HostOpaqueLit` (23),
     `BigIntLit` (24), `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28),
-    `TryCatch` (29), and `HostCall` (33; tags `30..=32` unassigned)
+    `TryCatch` (29), `RecordMake` (30), `RecordGet` (31), `RecordSet` (32; ADR 0149),
+    and `HostCall` (33)
     (`maxExprDepth`, `decodeExprFuel`, `validHeaderFlags`, `validHostCallFlag`,
     `validValTypeTag`, `validPrimOpTag`, `validInlineHintTag`, `validBigIntWords`)
 -/
@@ -158,7 +159,7 @@ theorem uleb128_roundtrip (n : Nat) (tail : List Nat) (hBound : n < 2 ^ 64) :
 /-- Maximum expression nesting depth matching `MCORE_MAX_EXPR_DEPTH` in `src/compiler/mcore_ir.rs`. -/
 def maxExprDepth : Nat := 4096
 
-/-- Core expression shape modeling leaf, unary, binary, ternary, effect/closure, `LetRec`, and `HostCall` nodes. -/
+/-- Core expression shape modeling leaf, unary, binary, ternary, effect/closure, `LetRec`, `RecordMake`, and `HostCall` nodes. -/
 inductive ExprNode where
   | leaf (tag : Nat)
   | unary (tag : Nat) (inner : ExprNode)
@@ -168,6 +169,7 @@ inductive ExprNode where
   | handleNode (body handler ret : ExprNode)
   | closureNode (capture : ExprNode)
   | letRecNode (bindings : List ExprNode) (body : ExprNode)
+  | recordMakeNode (fields : List ExprNode)
   | hostCallNode (args : List ExprNode)
   deriving Repr
 
@@ -182,6 +184,7 @@ mutual
     | .handleNode body handler ret => 1 + max body.depth (max handler.depth ret.depth)
     | .closureNode capture => 1 + capture.depth
     | .letRecNode bindings body => 1 + max (ExprNode.listDepth bindings) body.depth
+    | .recordMakeNode fields => 1 + ExprNode.listDepth fields
     | .hostCallNode args => 1 + ExprNode.listDepth args
 
   /-- Maximum nesting depth across a list of sibling `ExprNode` bindings. -/
@@ -234,10 +237,11 @@ theorem decodeExprListAux_depth_le (f : List Nat → Option (ExprNode × List Na
   Fuel-bounded expression decoder matching the iterative stack decoder's depth bound:
   each recursion decrements remaining depth `fuel` by 1 (`fuel + 1 → fuel`), and `fuel = 0`
   immediately rejects with `none`, guaranteeing termination on arbitrary byte streams.
-  Covers tags `0..=29` and `HostCall` (33) including `Closure` (17), `CallClosure` (18),
+  Covers tags `0..=33` including `Closure` (17), `CallClosure` (18),
   `Perform` (19), `Handle` (20), `Resume` (21), `Assume` (22), `HostOpaqueLit` (23),
   `BigIntLit` (24), `LetRec` (25), `FloatLit` (26), `While` (27), `Throw` (28),
-  and `TryCatch` (29). Unassigned tags `30..=32` are rejected with `none`.
+  `TryCatch` (29), `RecordMake` (30), `RecordGet` (31), `RecordSet` (32), and `HostCall` (33).
+  Field labels are not modeled. Tags above `33` are rejected with `none`.
 -/
 def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | 0, _ => none
@@ -245,11 +249,11 @@ def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
   | fuel + 1, tag :: rest =>
       if tag ≤ 5 ∨ tag = 23 ∨ tag = 24 ∨ tag = 26 then
         some (.leaf tag, rest)
-      else if tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28 then
+      else if tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28 ∨ tag = 31 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (inner, rem) => some (.unary tag inner, rem)
-      else if tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29 then
+      else if tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29 ∨ tag = 32 then
         match decodeExprFuel fuel rest with
         | none => none
         | some (lhs, rem1) =>
@@ -294,6 +298,13 @@ def decodeExprFuel : Nat → List Nat → Option (ExprNode × List Nat)
                 match decodeExprFuel fuel rem1 with
                 | none => none
                 | some (body, rem2) => some (.letRecNode bindings body, rem2)
+      else if tag = 30 then
+        match rest with
+        | [] => none
+        | count :: rem0 =>
+            match decodeExprListAux (decodeExprFuel fuel) count rem0 with
+            | none => none
+            | some (fields, rem1) => some (.recordMakeNode fields, rem1)
       else if tag = 33 then
         match rest with
         | [] => none
@@ -327,7 +338,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
             simp [ExprNode.depth]
             omega
           · simp only [hleaf, ↓reduceIte] at h
-            by_cases hunary : tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28
+            by_cases hunary : tag = 8 ∨ tag = 21 ∨ tag = 22 ∨ tag = 28 ∨ tag = 31
             · simp only [hunary, ↓reduceIte] at h
               cases h1 : decodeExprFuel k rest with
               | none => simp [h1] at h
@@ -339,7 +350,7 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                   simp only [ExprNode.depth]
                   omega
             · simp only [hunary, ↓reduceIte] at h
-              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29
+              by_cases hbin : tag = 6 ∨ tag = 7 ∨ tag = 9 ∨ tag = 18 ∨ tag = 27 ∨ tag = 29 ∨ tag = 32
               · simp only [hbin, ↓reduceIte] at h
                 cases h1 : decodeExprFuel k rest with
                 | none => simp [h1] at h
@@ -451,22 +462,38 @@ theorem decodeExprFuel_depth_le (fuel : Nat) (tokens : List Nat) (node : ExprNod
                                       simp only [ExprNode.depth]
                                       omega
                         · simp only [hletrec, ↓reduceIte] at h
-                          by_cases hhost : tag = 33
-                          · simp only [hhost, ↓reduceIte] at h
+                          by_cases hrec : tag = 30
+                          · simp only [hrec, ↓reduceIte] at h
                             cases rest with
                             | nil => simp at h
                             | cons count rem0 =>
                                 cases h1 : decodeExprListAux (decodeExprFuel k) count rem0 with
                                 | none => simp [h1] at h
                                 | some res1 =>
-                                    rcases res1 with ⟨args, r1⟩
+                                    rcases res1 with ⟨fields, r1⟩
                                     simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
                                     rcases h with ⟨rfl, _⟩
                                     have hd1 := decodeExprListAux_depth_le (decodeExprFuel k) k
-                                      (fun ts x r hx => ih ts x r hx) count rem0 args r1 h1
+                                      (fun ts x r hx => ih ts x r hx) count rem0 fields r1 h1
                                     simp only [ExprNode.depth]
                                     omega
-                          · simp [hhost] at h
+                          · simp only [hrec, ↓reduceIte] at h
+                            by_cases hhost : tag = 33
+                            · simp only [hhost, ↓reduceIte] at h
+                              cases rest with
+                              | nil => simp at h
+                              | cons count rem0 =>
+                                  cases h1 : decodeExprListAux (decodeExprFuel k) count rem0 with
+                                  | none => simp [h1] at h
+                                  | some res1 =>
+                                      rcases res1 with ⟨args, r1⟩
+                                      simp only [h1, Option.some.injEq, Prod.mk.injEq] at h
+                                      rcases h with ⟨rfl, _⟩
+                                      have hd1 := decodeExprListAux_depth_le (decodeExprFuel k) k
+                                        (fun ts x r hx => ih ts x r hx) count rem0 args r1 h1
+                                      simp only [ExprNode.depth]
+                                      omega
+                            · simp [hhost] at h
 
 /-- Under initial budget `maxExprDepth = 4096`, decoding terminates and bounds depth by `4096`. -/
 theorem mcoreIr_depth_4096_bounded (tokens : List Nat) (node : ExprNode) (rem : List Nat)
@@ -600,14 +627,18 @@ theorem v1_rejects_hostCall_flag (flags : Nat) :
     validHostCallFlag 1 flags = false := by
   simp [validHostCallFlag]
 
-theorem unassigned_tags_30_to_32_rejected (fuel tag : Nat) (rest : List Nat)
-    (htag : tag = 30 ∨ tag = 31 ∨ tag = 32) :
+theorem unassigned_tags_above_33_rejected (fuel tag : Nat) (rest : List Nat)
+    (htag : 33 < tag) :
     decodeExprFuel fuel (tag :: rest) = none := by
   cases fuel with
   | zero => rfl
   | succ k =>
       unfold decodeExprFuel
-      rcases htag with rfl | rfl | rfl <;> simp
+      repeat rw [if_neg (by omega)]
+
+theorem recordMake_zero_fields_decode (fuel : Nat) (rest : List Nat) :
+    decodeExprFuel (fuel + 1) (30 :: 0 :: rest) = some (.recordMakeNode [], rest) := by
+  simp [decodeExprFuel, decodeExprListAux]
 
 theorem hostCall_zero_args_decode (fuel : Nat) (rest : List Nat) :
     decodeExprFuel (fuel + 1) (33 :: 0 :: rest) = some (.hostCallNode [], rest) := by

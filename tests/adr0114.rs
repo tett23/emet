@@ -176,6 +176,16 @@ fn collect_builtin_calls_in_expr(expr: &FrontendExpr, out: &mut Vec<String>) {
                 collect_builtin_calls_in_expr(a, out);
             }
         }
+        FrontendExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                collect_builtin_calls_in_expr(field, out);
+            }
+        }
+        FrontendExpr::RecordGet { record, .. } => collect_builtin_calls_in_expr(record, out),
+        FrontendExpr::RecordSet { record, value, .. } => {
+            collect_builtin_calls_in_expr(record, out);
+            collect_builtin_calls_in_expr(value, out);
+        }
         FrontendExpr::CallClosure { closure, args, .. } => {
             collect_builtin_calls_in_expr(closure, out);
             for a in args {

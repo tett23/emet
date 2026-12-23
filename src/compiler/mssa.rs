@@ -114,6 +114,19 @@ pub enum SsaInst {
         src: VReg,
         field: String,
     },
+    /// A copy of the structural record `src` in which `label` is `value` (Emet ADR 0149).
+    RecordSet {
+        dst: VReg,
+        src: VReg,
+        label: String,
+        value: VReg,
+    },
+    /// The structural record `src` without the fields `removed` (Emet ADR 0149).
+    RecordRest {
+        dst: VReg,
+        src: VReg,
+        removed: Vec<String>,
+    },
     CheckAlt {
         dst: VReg,
         src: VReg,
@@ -692,7 +705,55 @@ fn lower_val(
             b.emit(SsaInst::AllocList { dst, items: regs });
             Ok(dst)
         }
-        CoreExpr::FieldGet { target, field } => {
+        // A structural record has the form that it has in the evaluator (Emet ADR 0149).
+        CoreExpr::RecordMake { fields } => {
+            let mut regs = Vec::with_capacity(fields.len());
+            for (_, value) in fields {
+                regs.push(lower_val(b, value, env)?);
+            }
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::AllocCon {
+                dst,
+                type_name: "Record".to_owned(),
+                type_module: None,
+                tag: 0,
+                ctor_name: "__Record".to_owned(),
+                field_names: Some(fields.iter().map(|(label, _)| label.clone()).collect()),
+                fields: regs,
+            });
+            Ok(dst)
+        }
+        CoreExpr::RecordSet {
+            record,
+            label,
+            value,
+        } => {
+            let src = lower_val(b, record, env)?;
+            let value = lower_val(b, value, env)?;
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::RecordSet {
+                dst,
+                src,
+                label: label.clone(),
+                value,
+            });
+            Ok(dst)
+        }
+        CoreExpr::RecordRest { record, removed } => {
+            let src = lower_val(b, record, env)?;
+            let dst = b.fresh_vreg();
+            b.emit(SsaInst::RecordRest {
+                dst,
+                src,
+                removed: removed.clone(),
+            });
+            Ok(dst)
+        }
+        CoreExpr::FieldGet { target, field, .. }
+        | CoreExpr::RecordGet {
+            record: target,
+            label: field,
+        } => {
             let src = lower_val(b, target, env)?;
             let dst = b.fresh_vreg();
             b.emit(SsaInst::FieldGet {
@@ -1381,6 +1442,18 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    fn structural_record(&self, names: Vec<String>, fields: Vec<VmVal>) -> VmVal {
+        VmVal::Data {
+            type_name: "Record".to_owned(),
+            type_module: None,
+            tag: 0,
+            ctor_name: "__Record".to_owned(),
+            field_names: Some(names),
+            fields,
+            rc: VmRc::new_one(&self.live_heap_cells),
+        }
+    }
+
     /// Forces a value put in a strict place (an argument, a field, an
     /// element), but keeps an explicit `lazy` thunk as it is (Emet ADR 0134).
     fn force_keeping_lazy(&mut self, val: VmVal, depth: usize) -> Result<VmVal, Box<Diagnostic>> {
@@ -2009,6 +2082,34 @@ impl<'a> Vm<'a> {
                             })?;
                             regs[*dst] = fields[idx].clone();
                         }
+                        SsaInst::RecordSet {
+                            dst,
+                            src,
+                            label,
+                            value,
+                        } => {
+                            let record = self.force(regs[*src].clone(), depth)?;
+                            let value = self.force_keeping_lazy(regs[*value].clone(), depth)?;
+                            let (mut names, mut fields) = record_fields(record)?;
+                            match names.binary_search(label) {
+                                Ok(idx) => fields[idx] = value,
+                                Err(idx) => {
+                                    names.insert(idx, label.clone());
+                                    fields.insert(idx, value);
+                                }
+                            }
+                            regs[*dst] = self.structural_record(names, fields);
+                        }
+                        SsaInst::RecordRest { dst, src, removed } => {
+                            let record = self.force(regs[*src].clone(), depth)?;
+                            let (names, fields) = record_fields(record)?;
+                            let (names, fields) = names
+                                .into_iter()
+                                .zip(fields)
+                                .filter(|(name, _)| !removed.contains(name))
+                                .unzip();
+                            regs[*dst] = self.structural_record(names, fields);
+                        }
                         SsaInst::CheckAlt { dst, src, pat } => {
                             let v = self.force(regs[*src].clone(), depth)?;
                             let matched = match_alt_tag(&v, pat, &self.ctor_order)?;
@@ -2309,6 +2410,18 @@ fn resolve_closure_target(val: VmVal) -> Result<(String, Vec<VmVal>), Box<Diagno
             }
         }
         _ => Err(vm_err("E02101", "attempted to invoke non-function value")),
+    }
+}
+
+/// The labels and the values of a structural record.
+fn record_fields(record: VmVal) -> Result<(Vec<String>, Vec<VmVal>), Box<Diagnostic>> {
+    match record {
+        VmVal::Data {
+            field_names: Some(names),
+            fields,
+            ..
+        } => Ok((names, fields)),
+        _ => Err(vm_err("E02108", "record operation on non-record")),
     }
 }
 

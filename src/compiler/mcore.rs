@@ -24,9 +24,9 @@ use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
-    Pattern, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
+    Pattern, Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
-use crate::typesys::ResolvedClassSites;
+use crate::typesys::{RecordSite, RecordTarget, ResolvedClassSites};
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -293,6 +293,27 @@ pub enum CoreExpr {
         body: Box<CoreExpr>,
     },
     Force(Box<CoreExpr>),
+    /// A structural record (Emet ADR 0149).
+    RecordMake {
+        /// The labels and the values, sorted by the label.
+        fields: Vec<(String, CoreExpr)>,
+    },
+    RecordGet {
+        record: Box<CoreExpr>,
+        label: String,
+    },
+    /// A copy of the record in which `label` has a new value, or is added.
+    RecordSet {
+        record: Box<CoreExpr>,
+        label: String,
+        value: Box<CoreExpr>,
+    },
+    /// The record that `| rest` of a pattern binds.
+    RecordRest {
+        record: Box<CoreExpr>,
+        /// The labels that the pattern matched, which the rest does not have.
+        removed: Vec<String>,
+    },
     Join {
         name: String,
         params: Vec<String>,
@@ -320,6 +341,9 @@ pub enum CoreExpr {
     FieldGet {
         target: Box<CoreExpr>,
         field: String,
+        /// The type whose constructors have the field, by its declared name, when the type
+        /// checker recorded it (Emet ADR 0149).
+        type_name: Option<String>,
     },
     Case {
         scrutinee: Box<CoreExpr>,
@@ -391,6 +415,14 @@ impl CoreExpr {
                     .fold(Purity::TotalPure, |acc, f| acc.join(f.purity()))
             }
             Self::FieldGet { target, .. } => Purity::PartialPure.join(target.purity()),
+            Self::RecordMake { fields } => fields
+                .iter()
+                .fold(Purity::TotalPure, |acc, (_, f)| acc.join(f.purity())),
+            Self::RecordGet { record, .. } => Purity::PartialPure.join(record.purity()),
+            Self::RecordSet { record, value, .. } => Purity::PartialPure
+                .join(record.purity())
+                .join(value.purity()),
+            Self::RecordRest { record, .. } => Purity::PartialPure.join(record.purity()),
             Self::Case {
                 scrutinee,
                 alts,
@@ -451,7 +483,15 @@ impl CoreExpr {
     pub fn size(&self) -> usize {
         match self {
             Self::Var(_) | Self::Lit(_) | Self::Erased | Self::MatchFail => 1,
-            Self::Force(e) | Self::Resume(e) | Self::FieldGet { target: e, .. } => 1 + e.size(),
+            Self::Force(e)
+            | Self::Resume(e)
+            | Self::FieldGet { target: e, .. }
+            | Self::RecordGet { record: e, .. }
+            | Self::RecordRest { record: e, .. } => 1 + e.size(),
+            Self::RecordMake { fields } => {
+                1 + fields.iter().map(|(_, field)| field.size()).sum::<usize>()
+            }
+            Self::RecordSet { record, value, .. } => 1 + record.size() + value.size(),
             Self::Let { value, body, .. }
             | Self::LetThunk { value, body, .. }
             | Self::Assume { cond: value, body } => 1 + value.size() + body.size(),
@@ -923,6 +963,16 @@ impl LowerCtx {
             func,
             captures: fields,
         }
+    }
+
+    /// What the type checker recorded for the operation on a record at `span` of the module
+    /// being lowered (Emet ADR 0149).
+    fn record_site(&self, span: Option<ByteRange>) -> Option<RecordSite> {
+        self.class_sites
+            .get(&self.current_module)?
+            .records
+            .get(&span?)
+            .cloned()
     }
 
     fn get_ctor(&self, ctor_name: &str) -> Option<&CtorMeta> {
@@ -1666,8 +1716,21 @@ fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut CoreExpr)) {
             }
             visit_core_expr_mut(body, f);
         }
-        CoreExpr::Force(e) | CoreExpr::FieldGet { target: e, .. } | CoreExpr::Resume(e) => {
+        CoreExpr::Force(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::Resume(e)
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => {
             visit_core_expr_mut(e, f);
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                visit_core_expr_mut(field, f);
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            visit_core_expr_mut(record, f);
+            visit_core_expr_mut(value, f);
         }
         CoreExpr::Join { body, cont, .. } => {
             visit_core_expr_mut(body, f);
@@ -2488,12 +2551,12 @@ fn lower_function_body(
         let on_fail = fail_continuation(fail_join.as_deref());
         let on_match = lower_eq_body(ctx, &eq.body, &eq_scope, true, &on_fail, bag)?;
         let erased = ctx.fn_erased_params.get(name).cloned().unwrap_or_default();
-        let param_pairs: Vec<(CoreExpr, &Pattern)> = eq
+        let param_pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = eq
             .params
             .iter()
             .enumerate()
             .filter(|(i, _)| !erased.get(*i).copied().unwrap_or(false))
-            .map(|(i, pat)| (CoreExpr::Var(format!("_arg_{i}")), &pat.node))
+            .map(|(i, pat)| (CoreExpr::Var(format!("_arg_{i}")), pat))
             .collect();
         let matched = compile_pattern_sequence(ctx, &param_pairs, on_match, on_fail, bag)?;
         body = join_next(fail_join, body, matched);
@@ -2719,7 +2782,7 @@ fn lower_eq_body(
 
 fn compile_pattern_sequence(
     ctx: &mut LowerCtx,
-    pairs: &[(CoreExpr, &Pattern)],
+    pairs: &[(CoreExpr, &Spanned<Pattern>)],
     on_match: CoreExpr,
     on_fail: CoreExpr,
     bag: &mut DiagnosticBag,
@@ -2736,12 +2799,12 @@ fn compile_pattern_sequence(
 fn compile_single_pattern(
     ctx: &mut LowerCtx,
     scrut: CoreExpr,
-    pat: &Pattern,
+    pat: &Spanned<Pattern>,
     on_match: CoreExpr,
     on_fail: CoreExpr,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
-    match pat {
+    match &pat.node {
         Pattern::Wildcard => Ok(on_match),
         Pattern::Var(name) => Ok(CoreExpr::Let {
             name: name.clone(),
@@ -2749,20 +2812,11 @@ fn compile_single_pattern(
             body: Box::new(on_match),
             purity: Purity::TotalPure,
         }),
-        Pattern::Lazy(inner) => {
-            compile_single_pattern(ctx, scrut, &inner.node, on_match, on_fail, bag)
-        }
+        Pattern::Lazy(inner) => compile_single_pattern(ctx, scrut, inner, on_match, on_fail, bag),
         Pattern::Or(pats) => {
             let mut acc = on_fail;
             for p in pats.iter().rev() {
-                acc = compile_single_pattern(
-                    ctx,
-                    scrut.clone(),
-                    &p.node,
-                    on_match.clone(),
-                    acc,
-                    bag,
-                )?;
+                acc = compile_single_pattern(ctx, scrut.clone(), p, on_match.clone(), acc, bag)?;
             }
             Ok(acc)
         }
@@ -2807,10 +2861,10 @@ fn compile_single_pattern(
         )),
         Pattern::Tuple(elems) => {
             let vars: Vec<String> = (0..elems.len()).map(|_| ctx.fresh("tup")).collect();
-            let sub_pairs: Vec<(CoreExpr, &Pattern)> = vars
+            let sub_pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = vars
                 .iter()
                 .zip(elems.iter())
-                .map(|(v, p)| (CoreExpr::Var(v.clone()), &p.node))
+                .map(|(v, p)| (CoreExpr::Var(v.clone()), p))
                 .collect();
             let sub_body =
                 compile_pattern_sequence(ctx, &sub_pairs, on_match, on_fail.clone(), bag)?;
@@ -2838,7 +2892,7 @@ fn compile_single_pattern(
             } else {
                 let head_var = ctx.fresh("hd");
                 let tail_var = ctx.fresh("tl");
-                let tail_pat = Pattern::List(elems[1..].to_vec());
+                let tail_pat = Spanned::new(Pattern::List(elems[1..].to_vec()), pat.span);
                 let tail_body = compile_single_pattern(
                     ctx,
                     CoreExpr::Var(tail_var.clone()),
@@ -2850,7 +2904,7 @@ fn compile_single_pattern(
                 let full_body = compile_single_pattern(
                     ctx,
                     CoreExpr::Var(head_var.clone()),
-                    &elems[0].node,
+                    &elems[0],
                     tail_body,
                     on_fail.clone(),
                     bag,
@@ -2872,7 +2926,7 @@ fn compile_single_pattern(
             let tail_body = compile_single_pattern(
                 ctx,
                 CoreExpr::Var(tail_var.clone()),
-                &tl.node,
+                tl,
                 on_match,
                 on_fail.clone(),
                 bag,
@@ -2880,7 +2934,7 @@ fn compile_single_pattern(
             let full_body = compile_single_pattern(
                 ctx,
                 CoreExpr::Var(head_var.clone()),
-                &hd.node,
+                hd,
                 tail_body,
                 on_fail.clone(),
                 bag,
@@ -2898,10 +2952,10 @@ fn compile_single_pattern(
         Pattern::Con { name, args } => {
             let (tag, ctor_name) = pattern_tag(ctx.pattern_ctor(name), name);
             let vars: Vec<String> = (0..args.len()).map(|_| ctx.fresh("fld")).collect();
-            let sub_pairs: Vec<(CoreExpr, &Pattern)> = vars
+            let sub_pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = vars
                 .iter()
                 .zip(args.iter())
-                .map(|(v, p)| (CoreExpr::Var(v.clone()), &p.node))
+                .map(|(v, p)| (CoreExpr::Var(v.clone()), p))
                 .collect();
             let sub_body =
                 compile_pattern_sequence(ctx, &sub_pairs, on_match, on_fail.clone(), bag)?;
@@ -2915,9 +2969,45 @@ fn compile_single_pattern(
                 default: Some(Box::new(on_fail)),
             })
         }
-        Pattern::AnonRecord { .. } => {
-            // Anonymous record pattern matching is supported by the evaluator; fallback in mcore.
-            Ok(on_match)
+        Pattern::AnonRecord { fields, rest } => {
+            let lazy = ctx
+                .record_site(Some(pat.span))
+                .is_some_and(|site| site.lazy);
+            let record = ctx.fresh("rec");
+            let target = CoreExpr::Var(record.clone());
+            let mut matched = on_match;
+            if let Some(rest) = rest {
+                matched = bind(
+                    rest.clone(),
+                    CoreExpr::RecordRest {
+                        record: Box::new(target.clone()),
+                        removed: fields.iter().map(|(label, _)| label.clone()).collect(),
+                    },
+                    matched,
+                );
+            }
+            // A field that does not match continues with `on_fail` before the fields written
+            // after it (Emet ADR 0149).
+            for (label, field_pat) in fields.iter().rev() {
+                let var = ctx.fresh("rfld");
+                let inner = compile_single_pattern(
+                    ctx,
+                    CoreExpr::Var(var.clone()),
+                    field_pat,
+                    matched,
+                    on_fail.clone(),
+                    bag,
+                )?;
+                matched = bind(
+                    var,
+                    CoreExpr::RecordGet {
+                        record: Box::new(target.clone()),
+                        label: label.clone(),
+                    },
+                    inner,
+                );
+            }
+            Ok(bind(record, forced_if(lazy, scrut), matched))
         }
         Pattern::Record { name, fields } => {
             let meta = ctx.pattern_ctor(name).cloned();
@@ -2926,10 +3016,10 @@ fn compile_single_pattern(
                 .and_then(|m| m.field_names)
                 .unwrap_or_else(|| fields.iter().map(|(f, _)| f.clone()).collect());
             let vars: Vec<String> = (0..field_order.len()).map(|_| ctx.fresh("rfld")).collect();
-            let mut sub_pairs: Vec<(CoreExpr, &Pattern)> = Vec::new();
+            let mut sub_pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = Vec::new();
             for (var, fname) in vars.iter().zip(field_order.iter()) {
                 if let Some((_, pat)) = fields.iter().find(|(k, _)| k == fname) {
-                    sub_pairs.push((CoreExpr::Var(var.clone()), &pat.node));
+                    sub_pairs.push((CoreExpr::Var(var.clone()), pat));
                 }
             }
             let sub_body =
@@ -2944,6 +3034,24 @@ fn compile_single_pattern(
                 default: Some(Box::new(on_fail)),
             })
         }
+    }
+}
+
+/// `value` bound to `name` in `body`.
+fn bind(name: String, value: CoreExpr, body: CoreExpr) -> CoreExpr {
+    CoreExpr::Let {
+        name,
+        purity: value.purity(),
+        value: Box::new(value),
+        body: Box::new(body),
+    }
+}
+
+fn forced_if(lazy: bool, value: CoreExpr) -> CoreExpr {
+    if lazy {
+        CoreExpr::Force(Box::new(value))
+    } else {
+        value
     }
 }
 
@@ -3540,30 +3648,42 @@ fn lower_expr(
             Ok(CoreExpr::MakeList(items))
         }
         Expr::AnonRecord { fields } => {
-            let mut pairs: Vec<(String, CoreExpr)> = Vec::with_capacity(fields.len());
-            for (k, v) in fields {
-                pairs.push((k.clone(), lower_spanned_expr(ctx, v, scope, false, bag)?));
+            // The values are evaluated in the order in which they are written, before the
+            // fields are sorted (Emet ADR 0149).
+            let mut bindings = Vec::with_capacity(fields.len());
+            let mut sorted = Vec::with_capacity(fields.len());
+            for (label, value) in fields {
+                let value = lower_spanned_expr(ctx, value, scope, false, bag)?;
+                let var = ctx.fresh("rfld");
+                sorted.push((label.clone(), CoreExpr::Var(var.clone())));
+                bindings.push((var, value));
             }
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            let (names, vals): (Vec<String>, Vec<CoreExpr>) = pairs.into_iter().unzip();
-            Ok(CoreExpr::MakeCon {
-                type_name: "Record".to_owned(),
-                type_module: None,
-                tag: 0,
-                ctor_name: "__Record".to_owned(),
-                field_names: Some(names),
-                fields: vals,
-            })
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(bindings.into_iter().rev().fold(
+                CoreExpr::RecordMake { fields: sorted },
+                |body, (var, value)| bind(var, value, body),
+            ))
         }
         Expr::RecordUpdate { base, ops } => {
-            let mut args = vec![lower_spanned_expr(ctx, base, scope, false, bag)?];
+            let lazy = ctx.record_site(span).is_some_and(|site| site.lazy);
+            let base = lower_spanned_expr(ctx, base, scope, false, bag)?;
+            let record = ctx.fresh("rec");
+            let mut bindings = vec![(record.clone(), forced_if(lazy, base))];
+            let mut updated = CoreExpr::Var(record);
             for op in ops {
-                args.push(lower_spanned_expr(ctx, &op.value, scope, false, bag)?);
+                let value = lower_spanned_expr(ctx, &op.value, scope, false, bag)?;
+                let var = ctx.fresh("rfld");
+                updated = CoreExpr::RecordSet {
+                    record: Box::new(updated),
+                    label: op.field.clone(),
+                    value: Box::new(CoreExpr::Var(var.clone())),
+                };
+                bindings.push((var, value));
             }
-            Ok(args
+            Ok(bindings
                 .into_iter()
-                .next()
-                .unwrap_or(CoreExpr::Lit(CoreLit::Unit)))
+                .rev()
+                .fold(updated, |body, (var, value)| bind(var, value, body)))
         }
         Expr::Record { name, fields } => {
             let meta = ctx.lookup_ctor(&scope.module_id, name).cloned();
@@ -3652,9 +3772,45 @@ fn lower_expr(
                     return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
                 }
             }
-            Ok(CoreExpr::FieldGet {
-                target: Box::new(lower_spanned_expr(ctx, target, scope, false, bag)?),
-                field: field.clone(),
+            let site = ctx.record_site(span);
+            // A function of a host module has no record; the names of modules start with a
+            // capital letter.
+            let of_module = extract_field_chain(&target.node, field)
+                .is_some_and(|(root, _)| root.starts_with(char::is_uppercase));
+            if site.is_none() && !of_module && !ctx.class_sites.is_empty() {
+                bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E09003"),
+                    Span::new("", 1, 1, span.unwrap_or(ByteRange::new(0, 0))),
+                    format!("the type of the record is not known for field `{field}`"),
+                ));
+                return Err(bag.clone());
+            }
+            let lazy = site.as_ref().is_some_and(|site| site.lazy);
+            let target = forced_if(lazy, lower_spanned_expr(ctx, target, scope, false, bag)?);
+            Ok(match site.map(|site| site.target) {
+                Some(RecordTarget::Structural) => {
+                    // The backend splits an expression at `perform` in the value of a
+                    // `Let`, but not in the operand of a record operation.
+                    let record = ctx.fresh("rec");
+                    bind(
+                        record.clone(),
+                        target,
+                        CoreExpr::RecordGet {
+                            record: Box::new(CoreExpr::Var(record)),
+                            label: field.clone(),
+                        },
+                    )
+                }
+                Some(RecordTarget::Nominal(name)) => CoreExpr::FieldGet {
+                    target: Box::new(target),
+                    field: field.clone(),
+                    type_name: Some(name),
+                },
+                None => CoreExpr::FieldGet {
+                    target: Box::new(target),
+                    field: field.clone(),
+                    type_name: None,
+                },
             })
         }
         Expr::Neg(inner) => {
@@ -3784,7 +3940,7 @@ fn lower_expr(
                 let matched = compile_single_pattern(
                     ctx,
                     CoreExpr::Var(scrut_var.clone()),
-                    &br.node.pat.node,
+                    &br.node.pat,
                     arm_body,
                     on_fail,
                     bag,
@@ -3849,12 +4005,12 @@ fn lower_expr(
                         let v = ctx.fresh("ret");
                         Some((v, Box::new(lowered_ret)))
                     }
-                    other_pat => {
+                    _ => {
                         let v = ctx.fresh("ret");
                         let wrapped = compile_single_pattern(
                             ctx,
                             CoreExpr::Var(v.clone()),
-                            other_pat,
+                            &rc.node.pat,
                             lowered_ret,
                             CoreExpr::MatchFail,
                             bag,
@@ -3870,17 +4026,17 @@ fn lower_expr(
             for clause in op_clauses {
                 let raw_kind = classify_handler_clause(&clause.node.body.node);
                 let mut params = Vec::with_capacity(clause.node.params.len());
-                let mut non_trivial: Vec<(CoreExpr, &Pattern)> = Vec::new();
+                let mut non_trivial: Vec<(CoreExpr, &Spanned<Pattern>)> = Vec::new();
                 let mut clause_scope = scope.clone();
                 for pat in &clause.node.params {
                     clause_scope.bind_pattern(&pat.node);
                     match &pat.node {
                         Pattern::Var(v) => params.push(v.clone()),
                         Pattern::Wildcard | Pattern::Unit => params.push(ctx.fresh("hp")),
-                        other => {
+                        _ => {
                             let pvar = ctx.fresh("hp");
                             params.push(pvar.clone());
-                            non_trivial.push((CoreExpr::Var(pvar), other));
+                            non_trivial.push((CoreExpr::Var(pvar), pat));
                         }
                     }
                 }
@@ -3952,10 +4108,10 @@ fn lower_lambda(
         body_scope.bind_pattern(&p.node);
     }
     let on_match = lower_spanned_expr(ctx, body, &body_scope, true, bag)?;
-    let pairs: Vec<(CoreExpr, &Pattern)> = arg_names
+    let pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = arg_names
         .iter()
         .zip(params)
-        .map(|(a, p)| (CoreExpr::Var(a.clone()), &p.node))
+        .map(|(a, p)| (CoreExpr::Var(a.clone()), p))
         .collect();
     let lifted_body = compile_pattern_sequence(ctx, &pairs, on_match, CoreExpr::MatchFail, bag)?;
     let mut free = BTreeSet::new();
@@ -3998,8 +4154,21 @@ fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut B
             }
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => {
             collect_core_free_vars(e, bound, out);
+        }
+        CoreExpr::RecordMake { fields } => {
+            for (_, field) in fields {
+                collect_core_free_vars(field, bound, out);
+            }
+        }
+        CoreExpr::RecordSet { record, value, .. } => {
+            collect_core_free_vars(record, bound, out);
+            collect_core_free_vars(value, bound, out);
         }
         CoreExpr::Let {
             name, value, body, ..
@@ -4511,7 +4680,7 @@ fn lower_app_chain(
             })
         }
         other => {
-            let callee = lower_expr(ctx, other, None, scope, false, bag)?;
+            let callee = lower_expr(ctx, other, head_span, scope, false, bag)?;
             Ok(CoreExpr::CallClosure {
                 callee: Box::new(callee),
                 args,
@@ -4919,8 +5088,17 @@ fn optimize_expr(
 fn count_tail_calls_fast(expr: &CoreExpr) -> usize {
     match expr {
         CoreExpr::App { is_tail: true, .. } | CoreExpr::CallClosure { is_tail: true, .. } => 1,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            count_tail_calls_fast(e)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => count_tail_calls_fast(e),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .map(|(_, field)| count_tail_calls_fast(field))
+            .sum(),
+        CoreExpr::RecordSet { record, value, .. } => {
+            count_tail_calls_fast(record) + count_tail_calls_fast(value)
         }
         CoreExpr::Let { value, body, .. }
         | CoreExpr::LetThunk { value, body, .. }
@@ -4998,8 +5176,17 @@ fn collect_fv_and_tail_calls(expr: &CoreExpr, out_fv: &mut BTreeSet<String>) -> 
             0
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => 0,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            collect_fv_and_tail_calls(e, out_fv)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => collect_fv_and_tail_calls(e, out_fv),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .map(|(_, field)| collect_fv_and_tail_calls(field, out_fv))
+            .sum(),
+        CoreExpr::RecordSet { record, value, .. } => {
+            collect_fv_and_tail_calls(record, out_fv) + collect_fv_and_tail_calls(value, out_fv)
         }
         CoreExpr::Let {
             name, value, body, ..
@@ -5130,8 +5317,16 @@ fn expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
     match expr {
         CoreExpr::Var(v) => v == target,
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
-        CoreExpr::Force(e) | CoreExpr::Resume(e) | CoreExpr::FieldGet { target: e, .. } => {
-            expr_mentions_var(e, target)
+        CoreExpr::Force(e)
+        | CoreExpr::Resume(e)
+        | CoreExpr::FieldGet { target: e, .. }
+        | CoreExpr::RecordGet { record: e, .. }
+        | CoreExpr::RecordRest { record: e, .. } => expr_mentions_var(e, target),
+        CoreExpr::RecordMake { fields } => fields
+            .iter()
+            .any(|(_, field)| expr_mentions_var(field, target)),
+        CoreExpr::RecordSet { record, value, .. } => {
+            expr_mentions_var(record, target) || expr_mentions_var(value, target)
         }
         CoreExpr::Let {
             name, value, body, ..
@@ -5320,9 +5515,33 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
         CoreExpr::MakeList(xs) => {
             let _ = writeln!(out, "{pad}MakeList({})", xs.len());
         }
-        CoreExpr::FieldGet { field, target } => {
+        CoreExpr::FieldGet { field, target, .. } => {
             let _ = writeln!(out, "{pad}FieldGet(.{field})");
             dump_expr(out, target, indent + 2);
+        }
+        CoreExpr::RecordMake { fields } => {
+            let labels: Vec<&str> = fields.iter().map(|(label, _)| label.as_str()).collect();
+            let _ = writeln!(out, "{pad}RecordMake({})", labels.join(", "));
+            for (_, value) in fields {
+                dump_expr(out, value, indent + 2);
+            }
+        }
+        CoreExpr::RecordGet { record, label } => {
+            let _ = writeln!(out, "{pad}RecordGet(.{label})");
+            dump_expr(out, record, indent + 2);
+        }
+        CoreExpr::RecordSet {
+            record,
+            label,
+            value,
+        } => {
+            let _ = writeln!(out, "{pad}RecordSet(.{label})");
+            dump_expr(out, record, indent + 2);
+            dump_expr(out, value, indent + 2);
+        }
+        CoreExpr::RecordRest { record, removed } => {
+            let _ = writeln!(out, "{pad}RecordRest(-{})", removed.join(", -"));
+            dump_expr(out, record, indent + 2);
         }
         CoreExpr::Case {
             scrutinee,

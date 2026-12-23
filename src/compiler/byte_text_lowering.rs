@@ -142,6 +142,18 @@ impl LowerCtx {
                     self.rewrite_expr(a);
                 }
             }
+            FrontendExpr::RecordMake { fields } => {
+                for (_, value) in fields {
+                    self.rewrite_expr(value);
+                }
+            }
+            FrontendExpr::RecordGet { record, .. } => {
+                self.rewrite_expr(record);
+            }
+            FrontendExpr::RecordSet { record, value, .. } => {
+                self.rewrite_expr(record);
+                self.rewrite_expr(value);
+            }
             FrontendExpr::CallClosure { closure, args, .. } => {
                 self.rewrite_expr(closure);
                 for a in args {
@@ -4545,6 +4557,18 @@ fn collect_helper_deps(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
                 collect_helper_deps(a, out);
             }
         }
+        FrontendExpr::RecordMake { fields } => {
+            for (_, value) in fields {
+                collect_helper_deps(value, out);
+            }
+        }
+        FrontendExpr::RecordGet { record, .. } => {
+            collect_helper_deps(record, out);
+        }
+        FrontendExpr::RecordSet { record, value, .. } => {
+            collect_helper_deps(record, out);
+            collect_helper_deps(value, out);
+        }
         FrontendExpr::CallClosure { closure, args, .. } => {
             collect_helper_deps(closure, out);
             for a in args {
@@ -4644,6 +4668,18 @@ fn collect_used_ctors(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
             for a in args {
                 collect_used_ctors(a, out);
             }
+        }
+        FrontendExpr::RecordMake { fields } => {
+            for (_, value) in fields {
+                collect_used_ctors(value, out);
+            }
+        }
+        FrontendExpr::RecordGet { record, .. } => {
+            collect_used_ctors(record, out);
+        }
+        FrontendExpr::RecordSet { record, value, .. } => {
+            collect_used_ctors(record, out);
+            collect_used_ctors(value, out);
         }
         FrontendExpr::CallClosure { closure, args, .. } => {
             collect_used_ctors(closure, out);
