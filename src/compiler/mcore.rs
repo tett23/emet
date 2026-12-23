@@ -658,6 +658,8 @@ struct FnLowerScope {
     module_renames: BTreeMap<String, String>,
     qualified_aliases: BTreeMap<String, String>,
     where_fns: BTreeMap<String, WhereFnInfo>,
+    /// The variables in scope, which hide the functions of the same name.
+    locals: BTreeSet<String>,
     var_types: BTreeMap<String, String>,
     var_type_exprs: BTreeMap<String, TypeExpr>,
     spec_type_map: BTreeMap<String, String>,
@@ -670,6 +672,37 @@ struct FnLowerScope {
     /// The function whose calls tell how its types grow, in the first version of its body
     /// that is lowered (Emet ADR 0154).
     growth_of: Option<Rc<CopySource>>,
+}
+
+impl FnLowerScope {
+    /// Brings the variable `name` into scope, and hides what had this name.
+    fn bind(&mut self, name: &str) {
+        self.where_fns.remove(name);
+        self.var_types.remove(name);
+        self.var_type_exprs.remove(name);
+        self.locals.insert(name.to_owned());
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern) {
+        let mut vars = BTreeSet::new();
+        collect_pat_vars_syntax(pat, &mut vars);
+        for v in &vars {
+            self.bind(v);
+        }
+    }
+
+    /// Whether `name` is a variable or a `where` function, not a top-level name.
+    fn is_local(&self, name: &str) -> bool {
+        self.locals.contains(name) || self.where_fns.contains_key(name)
+    }
+
+    /// The function that the unqualified `name` refers to outside the local scope.
+    fn global(&self, name: &str) -> String {
+        self.module_renames
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
+    }
 }
 
 struct LowerCtx {
@@ -1450,6 +1483,7 @@ fn lower_modules_to_mcore_internal(
             module_renames: inst.module_renames,
             qualified_aliases: inst.qualified_aliases,
             where_fns: BTreeMap::new(),
+            locals: BTreeSet::new(),
             var_types: BTreeMap::new(),
             var_type_exprs: BTreeMap::new(),
             spec_type_map,
@@ -1515,6 +1549,7 @@ fn lower_modules_to_mcore_internal(
                 module_renames: pfn.module_renames,
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
+                locals: BTreeSet::new(),
                 var_types,
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
@@ -1549,6 +1584,7 @@ fn lower_modules_to_mcore_internal(
                 module_renames: pfn.module_renames,
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
+                locals: BTreeSet::new(),
                 var_types,
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
@@ -2359,6 +2395,7 @@ fn lower_function_body(
             let warity = weqs.first().map_or(0, |e| e.params.len());
             if warity == 0 && weqs.len() == 1 {
                 thunk_names.insert(wname.clone());
+                fn_scope.bind(wname);
             } else {
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
@@ -2369,6 +2406,7 @@ fn lower_function_body(
                     .collect();
                 ctx.fn_arities
                     .insert(lifted_name.clone(), warity + captures.len());
+                fn_scope.locals.remove(wname);
                 fn_scope.where_fns.insert(
                     wname.clone(),
                     WhereFnInfo {
@@ -2434,6 +2472,7 @@ fn lower_function_body(
     for (rev_idx, eq) in eqs.iter().rev().enumerate() {
         let mut eq_scope = fn_scope.clone();
         for (p_idx, pat) in eq.params.iter().enumerate() {
+            eq_scope.bind_pattern(&pat.node);
             let arg_name = format!("_arg_{p_idx}");
             if let Some(arg_ty) = fn_scope.var_types.get(&arg_name).cloned() {
                 bind_pattern_var_types(&pat.node, &arg_ty, &mut eq_scope.var_types);
@@ -2948,15 +2987,10 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
         Expr::Tuple(xs) => Some(format!("__Tuple{}", xs.len())),
         Expr::List(_) => Some("List".to_owned()),
         Expr::Var(v) => {
-            if let Some(t) = scope.var_types.get(v) {
-                return Some(t.clone());
+            if scope.is_local(v) {
+                return scope.var_types.get(v).cloned();
             }
-            let resolved = scope
-                .module_renames
-                .get(v)
-                .cloned()
-                .unwrap_or_else(|| v.clone());
-            ctx.fn_ret_types.get(&resolved).cloned()
+            ctx.fn_ret_types.get(&scope.global(v)).cloned()
         }
         Expr::BinOp { op, lhs, rhs } => match op {
             BinOp::Eq
@@ -3010,14 +3044,8 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
                 Expr::Con(c) => ctx
                     .lookup_ctor(&scope.module_id, c)
                     .map(|m| m.type_name.clone()),
-                Expr::Var(v) => {
-                    let resolved = scope
-                        .module_renames
-                        .get(v)
-                        .cloned()
-                        .unwrap_or_else(|| v.clone());
-                    ctx.fn_ret_types.get(&resolved).cloned()
-                }
+                Expr::Var(v) if scope.is_local(v) => None,
+                Expr::Var(v) => ctx.fn_ret_types.get(&scope.global(v)).cloned(),
                 Expr::Qualified(segs) => infer_qualified_ret_head(ctx, segs, scope),
                 Expr::FieldAccess { target, field } => {
                     if let Some((alias, segs)) = extract_field_chain(&target.node, field) {
@@ -3398,11 +3426,10 @@ fn lower_expr(
                     captures,
                 });
             }
-            let mut resolved = scope
-                .module_renames
-                .get(v)
-                .cloned()
-                .unwrap_or_else(|| v.clone());
+            if scope.locals.contains(v) {
+                return Ok(CoreExpr::Var(v.clone()));
+            }
+            let mut resolved = scope.global(v);
             if let Some(copy) = ctx
                 .declared_method(v, span, scope, bag)
                 .or_else(|| ctx.constrained_call(&resolved, span, scope, bag))
@@ -3574,8 +3601,7 @@ fn lower_expr(
         }
         Expr::FieldAccess { target, field } => {
             if let Some((root_var, rest_segs)) = extract_field_chain(&target.node, field)
-                && !scope.var_types.contains_key(root_var)
-                && !scope.where_fns.contains_key(root_var)
+                && !scope.is_local(root_var)
             {
                 let (mod_key, sym) = match rest_segs.split_last() {
                     Some((last, prefix)) => {
@@ -3742,6 +3768,7 @@ fn lower_expr(
             let mut acc = CoreExpr::MatchFail;
             for (rev_idx, br) in branches.iter().rev().enumerate() {
                 let mut br_scope = scope.clone();
+                br_scope.bind_pattern(&br.node.pat.node);
                 if let Some(ty) = &scrut_ty {
                     bind_pattern_var_types(&br.node.pat.node, ty, &mut br_scope.var_types);
                 }
@@ -3809,6 +3836,7 @@ fn lower_expr(
             let lowered_body = lower_spanned_expr(ctx, body, scope, false, bag)?;
             let ret = if let Some(rc) = return_clauses.first() {
                 let mut ret_scope = scope.clone();
+                ret_scope.bind_pattern(&rc.node.pat.node);
                 let body_ty = infer_expr_type_head(ctx, &body.node, scope);
                 if let Some(ty) = &body_ty {
                     bind_pattern_var_types(&rc.node.pat.node, ty, &mut ret_scope.var_types);
@@ -3843,7 +3871,9 @@ fn lower_expr(
                 let raw_kind = classify_handler_clause(&clause.node.body.node);
                 let mut params = Vec::with_capacity(clause.node.params.len());
                 let mut non_trivial: Vec<(CoreExpr, &Pattern)> = Vec::new();
+                let mut clause_scope = scope.clone();
                 for pat in &clause.node.params {
+                    clause_scope.bind_pattern(&pat.node);
                     match &pat.node {
                         Pattern::Var(v) => params.push(v.clone()),
                         Pattern::Wildcard | Pattern::Unit => params.push(ctx.fresh("hp")),
@@ -3854,7 +3884,8 @@ fn lower_expr(
                         }
                     }
                 }
-                let inner_body = lower_spanned_expr(ctx, &clause.node.body, scope, false, bag)?;
+                let inner_body =
+                    lower_spanned_expr(ctx, &clause.node.body, &clause_scope, false, bag)?;
                 let compiled_body = if non_trivial.is_empty() {
                     inner_body
                 } else {
@@ -3917,14 +3948,8 @@ fn lower_lambda(
         .map(|i| format!("_larg_{id}_{i}"))
         .collect();
     let mut body_scope = scope.clone();
-    let mut param_vars = BTreeSet::new();
     for p in params {
-        collect_pat_vars_syntax(&p.node, &mut param_vars);
-    }
-    for v in &param_vars {
-        body_scope.var_types.remove(v);
-        body_scope.var_type_exprs.remove(v);
-        body_scope.where_fns.remove(v);
+        body_scope.bind_pattern(&p.node);
     }
     let on_match = lower_spanned_expr(ctx, body, &body_scope, true, bag)?;
     let pairs: Vec<(CoreExpr, &Pattern)> = arg_names
@@ -4072,19 +4097,13 @@ fn class_method_target(
     )?;
     let sites = &sites;
     let name = match expr {
-        Expr::Var(v) if !scope.var_types.contains_key(v) && !scope.where_fns.contains_key(v) => {
-            scope
-                .module_renames
-                .get(v)
-                .cloned()
-                .unwrap_or_else(|| v.clone())
-        }
+        Expr::Var(v) if !scope.is_local(v) => scope.global(v),
         Expr::Qualified(segs) => {
             resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
         }
         Expr::FieldAccess { target, field } => {
             let (root, rest) = extract_field_chain(&target.node, field)?;
-            if scope.var_types.contains_key(root) || scope.where_fns.contains_key(root) {
+            if scope.is_local(root) {
                 return None;
             }
             let segments = std::iter::once(root)
@@ -4186,7 +4205,7 @@ fn haskell_strict_args(
                 .get(&(scope.module_id.clone(), name.clone()))?;
             return ctx.haskell_strict_fields.get(&meta.ctor_name).cloned();
         }
-        Expr::Var(name) if scope.where_fns.contains_key(name) => return None,
+        Expr::Var(name) if scope.is_local(name) => return None,
         Expr::Var(name) => scope.module_renames.get(name)?.clone(),
         Expr::Qualified(segs) => {
             resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
@@ -4261,11 +4280,10 @@ fn callee_lazy_params(ctx: &LowerCtx, head: &Expr, scope: &FnLowerScope) -> Vec<
             if let Some(wf) = scope.where_fns.get(name) {
                 return wf.lazy_params.clone();
             }
-            scope
-                .module_renames
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone())
+            if scope.locals.contains(name) {
+                return Vec::new();
+            }
+            scope.global(name)
         }
         Expr::Qualified(segs) if segs.len() >= 2 => {
             resolve_qualified_symbol(segs, scope, &ctx.haskell_qualified_symbols)
@@ -4349,11 +4367,14 @@ fn lower_app_chain(
                 ));
             }
 
-            let resolved = scope
-                .module_renames
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
+            if scope.locals.contains(name) {
+                return Ok(CoreExpr::CallClosure {
+                    callee: Box::new(CoreExpr::Var(name.clone())),
+                    args,
+                    is_tail: tail_pos,
+                });
+            }
+            let resolved = scope.global(name);
 
             // 1. Class method call resolution: the instance that the type checker's types
             //    select (Emet ADR 0155), or without them a guess from the enclosing
