@@ -35,3 +35,24 @@ pub mul32 :: Nat -> Nat -> Nat
 pub add64 :: Int -> Int -> Int
 pub sub64 :: Int -> Int -> Int
 pub mul64 :: Int -> Int -> Int
+
+pub wrappingAdd8 :: Word8 -> Word8 -> Word8
+pub wrappingSub8 :: Word8 -> Word8 -> Word8
+pub wrappingMul8 :: Word8 -> Word8 -> Word8
+
+pub wrappingAdd16 :: Word16 -> Word16 -> Word16
+pub wrappingSub16 :: Word16 -> Word16 -> Word16
+pub wrappingMul16 :: Word16 -> Word16 -> Word16
+
+pub wrappingAdd32 :: Word32 -> Word32 -> Word32
+pub wrappingSub32 :: Word32 -> Word32 -> Word32
+pub wrappingMul32 :: Word32 -> Word32 -> Word32
+
+pub wrappingAdd64 :: Word64 -> Word64 -> Word64
+pub wrappingSub64 :: Word64 -> Word64 -> Word64
+pub wrappingMul64 :: Word64 -> Word64 -> Word64
+
+pub wrapToWord8 :: Int -> Word8
+pub wrapToWord16 :: Int -> Word16
+pub wrapToWord32 :: Int -> Word32
+pub wrapToWord64 :: Int -> Word64

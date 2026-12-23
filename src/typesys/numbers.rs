@@ -14,8 +14,8 @@ use crate::syntax::{BinOp, EqBody, Expr, FunEq, GuardCond, Pattern, Spanned, Whe
 use super::{
     NumericTier, Pred, ResolvedClassSites, Scheme, Ty, TypeEngine, TypeErrKind,
     extract_field_chain_ty, replace_metas_with_vars_and_rows, span_for,
-    split_ty_fun_params_with_eff, stdlib_scheme_aliases, subst_skolem, subst_ty, ty_is_open,
-    with_optional_help,
+    split_ty_fun_params_with_eff, stdlib_scheme_aliases, subst_skolem, subst_ty,
+    with_declared_names, with_optional_help,
 };
 
 /// The operand of a fixed-width operator that is a `Nat` and is not converted.
@@ -178,6 +178,11 @@ pub(super) fn fixed_ty(ty: &Ty) -> Option<FixedTy> {
         Ty::Con(name) => FixedTy::from_name(name),
         _ => None,
     }
+}
+
+/// Whether `ty` is a type variable.
+fn ty_is_open(ty: &Ty) -> bool {
+    matches!(ty.unlazy().strip_refined(), Ty::Var(_) | Ty::Skolem { .. })
 }
 
 /// Whether a value of the type `ty` has a fixed-width integer in it.
@@ -647,9 +652,6 @@ impl TypeEngine<'_> {
                 one(lhs, NatSide::Right)
             }
             (Ty::Meta { .. }, _) => one(rhs, NatSide::None),
-            // A type variable has a numeric tier too.
-            _ if ty_is_open(&lhs) => one(lhs, NatSide::None),
-            _ if ty_is_open(&rhs) => one(rhs, NatSide::None),
             _ => {
                 let tiers = lhs.numeric_tier().zip(rhs.numeric_tier());
                 let ty = match tiers.map(|(l, r)| join_numeric_tier(l, r)) {
@@ -706,7 +708,10 @@ impl TypeEngine<'_> {
             };
             let types: BTreeMap<String, Ty> = types
                 .iter()
-                .map(|(var, ty)| (format!("{prefix}{var}"), self.named(ty)))
+                .map(|(var, ty)| {
+                    let ty = with_declared_names(&self.named(ty), &self.env.type_modules);
+                    (format!("{prefix}{var}"), ty)
+                })
                 .collect();
             let mut callers = BTreeSet::new();
             for ty in types.values() {

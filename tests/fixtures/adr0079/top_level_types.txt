@@ -46,6 +46,7 @@ tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	testOne	Unit -> <Fail> Unit
 tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	testTwo	Unit -> <Fail> Unit
 tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	tests	TestTree
 tests/fixtures/adr0063/sources/0bdcf20e93f84f41.emet	main	(Maybe Maybe Int, List Maybe Bool)
+tests/fixtures/adr0063/sources/0bfc2a7045fb38db.emet	testFixed	(Int8, Int8, Int8, Word8, Word8, Nat, Maybe Rat, Int, Maybe Int)
 tests/fixtures/adr0063/sources/0c038034192decfb.emet	_std	Fractional a => a -> a
 tests/fixtures/adr0063/sources/0c343e0d64ad0e3f.emet	main	Int
 tests/fixtures/adr0063/sources/0c80f68881c888cb.emet	_std	String -> Bytes -> <File> Unit
@@ -946,7 +947,6 @@ tests/fixtures/adr0063/sources/a910819336af09e6.emet	_std	Monad m => (m a) -> (m
 tests/fixtures/adr0063/sources/a977b8a9f7536365.emet	_std	(path :: String) -> <(File path)> String
 tests/fixtures/adr0063/sources/a97cdf09ac65e6a9.emet	f	Unit -> <(File "a"), (File "b") | e> String
 tests/fixtures/adr0063/sources/a9b125e496809565.emet	f	Int -> <Console, File> Int
-tests/fixtures/adr0063/sources/aa0d7eb2092ff8d6.emet	testFixed	(Int8, Int8, Int8, Word8, Word8, Nat, Maybe Rat, Int, Maybe Int)
 tests/fixtures/adr0063/sources/aa352445b653bc89.emet	_std	(a -> b) -> List List a -> List List b
 tests/fixtures/adr0063/sources/ab15f5e9f4545e91.emet	main	Maybe Int
 tests/fixtures/adr0063/sources/ab15f5e9f4545e91.emet	strictCycle	Int -> Maybe Int
@@ -1638,6 +1638,8 @@ stdlib/Bits.emet	setBit	Int -> Int -> Int
 stdlib/Bits.emet	shiftL	Int -> Int -> Int
 stdlib/Bits.emet	shiftR	Int -> Int -> Int
 stdlib/Bits.emet	testBit	Int -> Int -> Bool
+stdlib/Bits.emet	unsignedShiftR	Int -> Int -> Int
+stdlib/Bits.emet	wrappingShiftL	Int -> Int -> Int
 stdlib/Bool.emet	bool	a -> a -> Bool -> a
 stdlib/Bool.emet	not	Bool -> Bool
 stdlib/Bounded.emet	maxInt64	Int
@@ -1843,6 +1845,22 @@ stdlib/Int.emet	toInt32	Int -> Int32
 stdlib/Int.emet	toInt64	Int -> Int64
 stdlib/Int.emet	toInt8	Int -> Int8
 stdlib/Int.emet	toRat	Int -> Rat
+stdlib/Int.emet	wrapToInt16	Int -> Int16
+stdlib/Int.emet	wrapToInt32	Int -> Int32
+stdlib/Int.emet	wrapToInt64	Int -> Int64
+stdlib/Int.emet	wrapToInt8	Int -> Int8
+stdlib/Int.emet	wrappingAdd16	Int16 -> Int16 -> Int16
+stdlib/Int.emet	wrappingAdd32	Int32 -> Int32 -> Int32
+stdlib/Int.emet	wrappingAdd64	Int64 -> Int64 -> Int64
+stdlib/Int.emet	wrappingAdd8	Int8 -> Int8 -> Int8
+stdlib/Int.emet	wrappingMul16	Int16 -> Int16 -> Int16
+stdlib/Int.emet	wrappingMul32	Int32 -> Int32 -> Int32
+stdlib/Int.emet	wrappingMul64	Int64 -> Int64 -> Int64
+stdlib/Int.emet	wrappingMul8	Int8 -> Int8 -> Int8
+stdlib/Int.emet	wrappingSub16	Int16 -> Int16 -> Int16
+stdlib/Int.emet	wrappingSub32	Int32 -> Int32 -> Int32
+stdlib/Int.emet	wrappingSub64	Int64 -> Int64 -> Int64
+stdlib/Int.emet	wrappingSub8	Int8 -> Int8 -> Int8
 stdlib/Integral.emet	divMod	Integral a => a -> a -> (a, a)
 stdlib/Integral.emet	gcd	Integral a => a -> a -> a
 stdlib/Integral.emet	lcm	Integral a => a -> a -> a
@@ -2290,3 +2308,19 @@ stdlib/Word.emet	toWord16	Int -> Nat
 stdlib/Word.emet	toWord32	Int -> Nat
 stdlib/Word.emet	toWord64	Int -> Nat
 stdlib/Word.emet	toWord8	Int -> Nat
+stdlib/Word.emet	wrapToWord16	Int -> Word16
+stdlib/Word.emet	wrapToWord32	Int -> Word32
+stdlib/Word.emet	wrapToWord64	Int -> Word64
+stdlib/Word.emet	wrapToWord8	Int -> Word8
+stdlib/Word.emet	wrappingAdd16	Word16 -> Word16 -> Word16
+stdlib/Word.emet	wrappingAdd32	Word32 -> Word32 -> Word32
+stdlib/Word.emet	wrappingAdd64	Word64 -> Word64 -> Word64
+stdlib/Word.emet	wrappingAdd8	Word8 -> Word8 -> Word8
+stdlib/Word.emet	wrappingMul16	Word16 -> Word16 -> Word16
+stdlib/Word.emet	wrappingMul32	Word32 -> Word32 -> Word32
+stdlib/Word.emet	wrappingMul64	Word64 -> Word64 -> Word64
+stdlib/Word.emet	wrappingMul8	Word8 -> Word8 -> Word8
+stdlib/Word.emet	wrappingSub16	Word16 -> Word16 -> Word16
+stdlib/Word.emet	wrappingSub32	Word32 -> Word32 -> Word32
+stdlib/Word.emet	wrappingSub64	Word64 -> Word64 -> Word64
+stdlib/Word.emet	wrappingSub8	Word8 -> Word8 -> Word8

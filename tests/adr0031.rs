@@ -514,8 +514,12 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
             },
         };
         let quoted = format!("\"{symbol}\"");
+        // The functions on fixed-width integers and bits (Emet ADR 0144).
+        let ones = vec![BigInt::from_i64(1); sig.arity];
+        let is_fixed_width = emet::fixed_int::call(sig.canonical, &ones).is_some()
+            || emet::fixed_int::call_bits(sig.canonical, &ones).is_some();
         assert!(
-            implementation.contains(&quoted),
+            is_fixed_width || implementation.contains(&quoted),
             "pure STD_EXPORTS canonical `{}` must have an evaluator handler",
             sig.canonical
         );
@@ -744,7 +748,7 @@ import std::Ratio
 import std::Monad
 
 testFixed :: (Int8, Int8, Int8, Word8, Word8, Nat, Maybe Rat, Int, Maybe Int)
-testFixed = (Int.minBound8, Int.maxBound8, Int.add8 120 20, Word.minBound8, Word.maxBound8, Word.add8 250 10, Ratio.make 3 4, Bits.setBit 1 3, Monad.bindMaybe (Just 10) incM)
+testFixed = (Int.minBound8, Int.maxBound8, Int.wrappingAdd8 120 20, Word.minBound8, Word.maxBound8, Word.fromWord8 (Word.wrappingAdd8 250 10), Ratio.make 3 4, Bits.setBit 1 3, Monad.bindMaybe (Just 10) incM)
   where {
     incM x = Just (x + 1)
   }

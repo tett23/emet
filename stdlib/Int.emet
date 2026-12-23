@@ -44,4 +44,25 @@ pub add64 :: Int64 -> Int64 -> Int64
 pub sub64 :: Int64 -> Int64 -> Int64
 pub mul64 :: Int64 -> Int64 -> Int64
 
+pub wrappingAdd8 :: Int8 -> Int8 -> Int8
+pub wrappingSub8 :: Int8 -> Int8 -> Int8
+pub wrappingMul8 :: Int8 -> Int8 -> Int8
+
+pub wrappingAdd16 :: Int16 -> Int16 -> Int16
+pub wrappingSub16 :: Int16 -> Int16 -> Int16
+pub wrappingMul16 :: Int16 -> Int16 -> Int16
+
+pub wrappingAdd32 :: Int32 -> Int32 -> Int32
+pub wrappingSub32 :: Int32 -> Int32 -> Int32
+pub wrappingMul32 :: Int32 -> Int32 -> Int32
+
+pub wrappingAdd64 :: Int64 -> Int64 -> Int64
+pub wrappingSub64 :: Int64 -> Int64 -> Int64
+pub wrappingMul64 :: Int64 -> Int64 -> Int64
+
+pub wrapToInt8 :: Int -> Int8
+pub wrapToInt16 :: Int -> Int16
+pub wrapToInt32 :: Int -> Int32
+pub wrapToInt64 :: Int -> Int64
+
 pub toRat :: Int -> Rat

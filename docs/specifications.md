@@ -696,9 +696,9 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | --- | --- | --- | --- |
 | `00` | 予約（登録禁止） | 内部フォールバック用プレースホルダ専用（`BUILTIN_ENTRIES` 登録不可） | `E00000` |
 | `01` | 割当済み | 字句、構文、CST、パーサバックエンド、プラグマ禁止 | `E01001` から `E01015` |
-| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02126` |
+| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02126`、`E02128` |
 | `03` | 割当済み | モジュール依存、`emet.toml`、可視性、`import` 解決 | `E03001` から `E03012` |
-| `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04108` |
+| `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04109` |
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
 | `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
@@ -787,6 +787,32 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 - **言語側標準ライブラリ**：`Prelude`、基礎となる 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `ByteString`, `ByteString.Char8`, `Text`, `Text.Encoding`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）を含む全 70 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
   また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
+
+  固定幅の型（`Int8` から `Int64`、64 ビットの符号の無い整数の `Word`、`Word8` から `Word64`）の値は、いつもその型の範囲に入る（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
+  `+`、`-`、`*`、`**`、符号の反転、`div`、`quot`、`gcd`、`lcm`、`abs`、`negate`、`subtract`、`succ`、`pred`、`toEnum` の結果が範囲に入らなければ、評価器は `E04109` で止まる。
+  `Int.toInt8` や `Word.toWord8` などの変換と、`Int.add8` や `Word.add8` などの関数も、引数か結果が範囲に入らなければ同じ失敗で止まる。
+  Haskell では、`div` と `quot` のほかのこれらの計算は折り返し、`fromIntegral` は下位の桁を取る。
+  あふれは演算ごとに調べるので、`Word8` の `5 - 10 + 10` は `5 - 10` で止まる。
+  最小値を `-1` で割った剰余は `0` であり、`enumFromTo` と `enumFromThenTo` は列に入らない次の値が範囲の外でも止まらない。
+  固定幅の型の `/` は、結果が有理数になるので `E02101` とし、help に `div` と `quot` を示す。
+
+  固定幅の値と `Nat` の値を混ぜた算術と比較は、両辺を正確な整数で計算し、結果だけを型の範囲と比べる。
+  `Nat` の式を、関数の引数、結果、束縛、およびリスト、タプル、構築子の式の要素として固定幅の型の位置に書いたときは、値が範囲に入らなければ止まる。
+  `List Nat` の変数を `List Int8` として使うような、値の中の `Nat` の変換は `E02101` で拒むので、`List.map Int.toInt8 xs` のように要素ごとに変換する。
+  ホストが渡した固定幅の値も、同じ範囲の検査を受ける。
+  型検査器は、演算、数のリテラル、数のパターンの位置ごとに相手の型を記録する。型変数の値を計算する関数には、型クラス制約が無くても、呼び出しの位置の型を渡す。
+
+  値がコンパイル時に決まる式が固定幅の型の範囲に入らないとき、`emet check` は `E02128` を出す。
+  決まる式は、整数のリテラルとその符号の反転、`Int.maxBound8` などの定数と型の決まる `minBound` と `maxBound`、決まる式どうしの `+`、`-`、`*`、`%`、`**` と符号の反転、および引数が全て決まる式である固定幅の関数の呼び出しに限り、変数、束縛、利用者の関数、条件式、`Bits` の関数の値は追わない。
+
+  折り返す計算は、名前で選ぶ。
+  `Int.wrappingAdd8`、`Int.wrappingSub8`、`Int.wrappingMul8` と、`Word` の同じ関数、および 16、32、64 ビットの関数は、数学の結果の下位の桁を返す。
+  `Int.wrapToInt8` から `Int.wrapToInt64` と、`Word.wrapToWord8` から `Word.wrapToWord64` は、任意の大きさの `Int` の下位の桁を取る。
+
+  `Bits` の関数は、`Int` の値を 64 ビットの符号つき整数として扱い、値がその範囲に入らなければ `E04109` で止まる。
+  `shiftL` は桁を失うときに止まり、負の量と負のビットの番号も止まる。Haskell は、`shiftL` では桁を捨て、負の量の `rotateL` では逆に回る。
+  `rotateL` と `rotateR` は量を 64 で割った余りだけ回し、`shiftR` は量が 64 以上なら `0` か `-1` を返す。
+  `Bits.unsignedShiftR` は上を `0` で埋めて右にずらし、`Bits.wrappingShiftL` は桁を捨てて左にずらす。
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
   また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
   このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。

@@ -8,6 +8,7 @@
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
 mod classes;
+mod integers;
 mod typeclassopedia;
 mod unit;
 
@@ -24,6 +25,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
+use crate::fixed_int::FixedTy;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
 use crate::packed::builtins::{
@@ -40,7 +42,8 @@ use crate::syntax::{
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::type_table::{TypeId, TypeTable};
-use crate::typesys::{ResolvedClassSites, check_module_for_lowering, concretize_type};
+use crate::typesys::numbers::fixed_host_result;
+use crate::typesys::{ResolvedClassSites, Ty, check_module_for_lowering, concretize_type};
 use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
@@ -477,6 +480,27 @@ enum EvalExpr {
         op: BinOp,
         lhs: EvalExprRef,
         rhs: EvalExprRef,
+        /// The type of the result of an arithmetic operator (Emet ADR 0144).
+        ty: Option<integers::NumberTy>,
+    },
+    /// The value of the expression, which has to fit in the type (Emet ADR 0144).
+    InRange {
+        value: EvalExprRef,
+        ty: integers::NumberTy,
+    },
+    /// A method whose result depends on the range of a type that is known at run time
+    /// (Emet ADR 0144).
+    NumberMethod {
+        canonical: Rc<str>,
+        arity: usize,
+        ty: integers::NumberTy,
+        fallback: EvalExprRef,
+    },
+    /// A reference to a local function together with the types of its type variables
+    /// (Emet ADR 0144).
+    LocalEvidence {
+        function: EvalExprRef,
+        types: Rc<classes::PassedTypes>,
     },
     ShortCircuit {
         is_or: bool,
@@ -1364,6 +1388,8 @@ struct HostFnBinding {
     arity: usize,
     required_effect: Option<String>,
     callback: HostFnCallback,
+    /// The type of the result when it has a fixed-width integer in it.
+    fixed_result: Option<Ty>,
 }
 
 impl std::fmt::Debug for HostFnBinding {
@@ -1407,6 +1433,9 @@ struct Program {
     qualified_host_functions: BTreeMap<String, BTreeMap<String, HostFnBinding>>,
     custom_host_effects: BTreeSet<String>,
     cached_top_env: Env,
+    /// The types of the parameters of the functions of the entry module that receive
+    /// fixed-width integers (Emet ADR 0144).
+    fixed_params: BTreeMap<String, Vec<Ty>>,
     /// The scope of each module of an [`EvalUnit`] (Emet ADR 0145). Empty for a program of
     /// one standalone module and for the programs of the REPL and the embedding API.
     scopes: BTreeMap<String, unit::ModuleScope>,
@@ -1539,6 +1568,7 @@ impl Program {
                     arity: f.arity,
                     required_effect: f.required_effect.clone(),
                     callback: Arc::clone(&f.callback),
+                    fixed_result: fixed_host_result(&f.signature, f.arity),
                 };
                 host_functions_by_key.insert(key, binding.clone());
                 mod_map.insert(f.name.clone(), binding.clone());
@@ -2399,6 +2429,10 @@ impl Program {
             custom_host_effects,
             cached_top_env,
             scopes: BTreeMap::new(),
+            fixed_params: class_sites
+                .and_then(|sites| sites.get(entry_module_key))
+                .map(|sites| sites.numbers.fixed_params.clone())
+                .unwrap_or_default(),
             class_sites: Arc::default(),
             haskell_names: Arc::default(),
             classes,
@@ -3003,6 +3037,16 @@ fn typed_standard_target(
 }
 
 fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_>) -> EvalExprRef {
+    integers::lower_numbers(expr, locals, ctx)
+        .unwrap_or_else(|| lower_selected_expr(expr, locals, ctx))
+}
+
+/// Lowers an expression whose numbers are lowered (see [`integers::lower_numbers`]).
+fn lower_selected_expr(
+    expr: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> EvalExprRef {
     if let Some(sites) = ctx.class_sites {
         if let Some(classes) = sites.concrete.get(&expr.span)
             && let Some((canonical, arity)) =
@@ -3313,6 +3357,7 @@ fn lower_expr_node(
                     op: *other,
                     lhs: l,
                     rhs: r,
+                    ty: integers::operator_ty(*other, expr.span, ctx),
                 },
             }
         }
@@ -4239,14 +4284,20 @@ enum Frame {
         tail: bool,
     },
     UnaryNeg,
+    /// Checks that the value fits in the type (Emet ADR 0144).
+    InRange(FixedTy),
+    /// Gives a local function the types of its type variables (Emet ADR 0144).
+    LocalEvidence(Rc<Evidence>),
     BinOpLhs {
         op: BinOp,
         rhs: EvalExprRef,
         env: Env,
+        ty: Option<FixedTy>,
     },
     BinOpRhs {
         op: BinOp,
         lhs: RuntimeVal,
+        ty: Option<FixedTy>,
     },
     /// Runs an operator again after forcing the `lazy` list tail that it
     /// reached (Emet ADR 0134).
@@ -4256,6 +4307,7 @@ enum Frame {
         rhs: RuntimeVal,
         /// The compared pairs that already counted as steps.
         counted_pairs: u64,
+        ty: Option<FixedTy>,
     },
     /// Runs a builtin again after forcing the `lazy` list tail that it
     /// reached (Emet ADR 0134).
@@ -5578,6 +5630,11 @@ impl<'a> Machine<'a> {
         if args.len() > fn_def.arity {
             return Err(Self::err("E02105", "too many arguments passed to function"));
         }
+        if let Some(params) = self.program.fixed_params.get(&fn_def.name) {
+            for (ty, arg) in params.iter().zip(&args) {
+                integers::check_host_value(ty, arg)?;
+            }
+        }
         if args.len() < fn_def.arity {
             let val = RuntimeVal::PartialFn {
                 fn_def,
@@ -5998,9 +6055,56 @@ impl<'a> Machine<'a> {
                     tail: false,
                 })
             }
-            EvalExpr::BinOp { op, lhs, rhs } => {
+            EvalExpr::InRange { value, ty } => {
+                let ty = ty.resolve(&env, &self.program.classes);
+                if let Some(ty) = ty {
+                    self.kont.push(Frame::InRange(ty));
+                }
+                Ok(Control::Eval {
+                    expr: value.clone(),
+                    env,
+                    tail: tail && ty.is_none(),
+                })
+            }
+            EvalExpr::NumberMethod {
+                canonical,
+                arity,
+                ty,
+                fallback,
+            } => match ty.resolve(&env, &self.program.classes) {
+                Some(ty) if *arity == 0 => {
+                    let name = integers::typed_name(canonical, ty);
+                    self.eval_builtin_fn_control(&name, Vec::new(), tail)
+                }
+                Some(ty) => Ok(Control::ApplyVal {
+                    val: RuntimeVal::BuiltinFn {
+                        name: integers::typed_name(canonical, ty),
+                        arity: *arity,
+                        args: Fields::default(),
+                    },
+                    tail,
+                }),
+                None => Ok(Control::Eval {
+                    expr: fallback.clone(),
+                    env,
+                    tail,
+                }),
+            },
+            EvalExpr::LocalEvidence { function, types } => {
+                let evidence = self.program.classes.local_evidence(types, env.evidence());
+                self.kont.push(Frame::LocalEvidence(evidence));
+                Ok(Control::Eval {
+                    expr: function.clone(),
+                    env,
+                    tail: false,
+                })
+            }
+            EvalExpr::BinOp { op, lhs, rhs, ty } => {
                 self.kont.push(Frame::BinOpLhs {
                     op: *op,
+                    ty: ty
+                        .as_ref()
+                        .and_then(|ty| ty.resolve(&env, &self.program.classes)),
                     rhs: rhs.clone(),
                     env: env.clone(),
                 });
@@ -7433,19 +7537,31 @@ impl<'a> Machine<'a> {
                 };
                 Ok(StepResult::Next(Control::ApplyVal { val: negated, tail }))
             }
-            Frame::BinOpLhs { op, rhs, env } => {
-                if matches!(val, RuntimeVal::Thunk(_)) && !keeps_lazy_operand(op, &val) {
-                    self.kont.push(Frame::BinOpLhs { op, rhs, env });
+            Frame::InRange(ty) => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::InRange(ty));
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                self.kont.push(Frame::BinOpRhs { op, lhs: val });
+                let val = integers::in_range(ty, val)?;
+                Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+            }
+            Frame::LocalEvidence(evidence) => {
+                let val = integers::with_local_evidence(val, evidence);
+                Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+            }
+            Frame::BinOpLhs { op, rhs, env, ty } => {
+                if matches!(val, RuntimeVal::Thunk(_)) && !keeps_lazy_operand(op, &val) {
+                    self.kont.push(Frame::BinOpLhs { op, rhs, env, ty });
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                self.kont.push(Frame::BinOpRhs { op, lhs: val, ty });
                 Ok(StepResult::Next(Control::Eval {
                     expr: rhs,
                     env,
                     tail: false,
                 }))
             }
-            Frame::BinOpRhs { op, lhs } => {
+            Frame::BinOpRhs { op, lhs, ty } => {
                 if let RuntimeVal::Thunk(thunk) = &val
                     && keeps_lazy_operand(op, &val)
                 {
@@ -7461,18 +7577,20 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if matches!(val, RuntimeVal::Thunk(_)) {
-                    self.kont.push(Frame::BinOpRhs { op, lhs });
+                    self.kont.push(Frame::BinOpRhs { op, lhs, ty });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                Ok(StepResult::Next(self.apply_binop(op, lhs, val, 0, tail)?))
+                Ok(StepResult::Next(self.apply_binop(op, ty, lhs, val, 0, tail)?))
             }
             Frame::RetryBinOp {
                 op,
                 lhs,
                 rhs,
                 counted_pairs,
+                ty,
             } => Ok(StepResult::Next(self.apply_binop(
                 op,
+                ty,
                 lhs,
                 rhs,
                 counted_pairs,
@@ -8818,11 +8936,16 @@ impl<'a> Machine<'a> {
     fn apply_binop(
         &mut self,
         op: BinOp,
+        ty: Option<FixedTy>,
         lhs: RuntimeVal,
         rhs: RuntimeVal,
         counted_pairs: u64,
         tail: bool,
     ) -> EvalRes<Control> {
+        if let Some(ty) = ty {
+            let val = integers::arithmetic(op, ty, &lhs, &rhs)?;
+            return Ok(Control::ApplyVal { val, tail });
+        }
         if !lazy_list_cells_created() {
             let val = eval_binop(
                 op,
@@ -8849,6 +8972,7 @@ impl<'a> Machine<'a> {
                 lhs,
                 rhs,
                 counted_pairs,
+                ty,
             });
             return self.force_or_continue(RuntimeVal::Thunk(thunk), false);
         }
@@ -9042,10 +9166,11 @@ impl<'a> Machine<'a> {
                 ));
             }
         };
-        Ok(Control::ApplyVal {
-            val: value_to_runtime(ret),
-            tail,
-        })
+        let val = value_to_runtime(ret);
+        if let Some(ty) = &binding.fixed_result {
+            integers::check_host_value(ty, &val)?;
+        }
+        Ok(Control::ApplyVal { val, tail })
     }
 
     fn eval_builtin_fn_control(
@@ -13433,6 +13558,16 @@ impl<'a> Machine<'a> {
     }
 
     fn eval_builtin_fn(&mut self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
+        if let Some(result) = integers::call(name, args) {
+            return result;
+        }
+        if let Some((method, ty)) = integers::split_typed_name(name) {
+            if let Some(result) = integers::from_type(method, ty, args) {
+                return result;
+            }
+            let val = self.eval_builtin_fn(method, args)?;
+            return integers::in_range(ty, val);
+        }
         match (name, args) {
             ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
@@ -15886,96 +16021,6 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Int(BigInt::from_i64(s)))
             }
-            ("Int.minBound8", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i8::MIN)))),
-            ("Int.maxBound8", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i8::MAX)))),
-            ("Int.minBound16", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i16::MIN)))),
-            ("Int.maxBound16", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i16::MAX)))),
-            ("Int.minBound32", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i32::MIN)))),
-            ("Int.maxBound32", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(i32::MAX)))),
-            ("Int.minBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MIN))),
-            ("Int.maxBound64", []) => Ok(RuntimeVal::Int(BigInt::from_i64(i64::MAX))),
-            ("Int.toInt8", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as i8;
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
-            }
-            ("Int.toInt16", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as i16;
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
-            }
-            ("Int.toInt32", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as i32;
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
-            }
-            ("Int.toInt64", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0);
-                Ok(RuntimeVal::Int(BigInt::from_i64(v)))
-            }
-            ("Int.fromInt8" | "Int.fromInt16" | "Int.fromInt32" | "Int.fromInt64", [n]) => {
-                Ok(RuntimeVal::Int(expect_int(n)?))
-            }
-            ("Int.add8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i8);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.sub8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i8);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.mul8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i8)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i8);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.add16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i16);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.sub16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i16);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.mul16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i16)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i16);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.add32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as i32);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.sub32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as i32);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.mul32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as i32)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as i32);
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(x))))
-            }
-            ("Int.add64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Int.sub64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Int.mul64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
             ("Int.toRat", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
             ("Integral.even", [n]) => {
                 let (_, rem) = expect_int(n)?
@@ -15989,256 +16034,12 @@ impl<'a> Machine<'a> {
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Bool(!rem.is_zero()))
             }
-            ("Integral.quot", [a, b]) => {
-                let (q, _) = expect_int(a)?
-                    .div_rem_trunc(&expect_int(b)?)
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Int(q))
-            }
-            ("Integral.rem", [a, b]) => {
-                let (_, r) = expect_int(a)?
-                    .div_rem_trunc(&expect_int(b)?)
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Int(r))
-            }
-            ("Integral.div", [a, b]) => {
-                let ia =
-                    runtime_int_to_i64(a).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                let ib =
-                    runtime_int_to_i64(b).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                if ib == 0 {
-                    return Err(Self::err("E04103", "division by zero"));
-                }
-                Ok(RuntimeVal::Int(BigInt::from_i64(ia.div_euclid(ib))))
-            }
-            ("Integral.mod", [a, b]) => {
-                let ia =
-                    runtime_int_to_i64(a).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                let ib =
-                    runtime_int_to_i64(b).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                if ib == 0 {
-                    return Err(Self::err("E04103", "modulo by zero"));
-                }
-                Ok(RuntimeVal::Int(BigInt::from_i64(ia.rem_euclid(ib))))
-            }
-            ("Integral.quotRem", [a, b]) => {
-                let (q, r) = expect_int(a)?
-                    .div_rem_trunc(&expect_int(b)?)
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Tuple(fields![
-                    RuntimeVal::Int(q),
-                    RuntimeVal::Int(r),
-                ]))
-            }
-            ("Integral.divMod", [a, b]) => {
-                let ia =
-                    runtime_int_to_i64(a).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                let ib =
-                    runtime_int_to_i64(b).ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                if ib == 0 {
-                    return Err(Self::err("E04103", "division by zero"));
-                }
-                let q = ia
-                    .checked_div_euclid(ib)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                let r = ia
-                    .checked_rem_euclid(ib)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?;
-                Ok(RuntimeVal::Tuple(fields![
-                    RuntimeVal::Int(BigInt::from_i64(q)),
-                    RuntimeVal::Int(BigInt::from_i64(r)),
-                ]))
-            }
-            ("Integral.gcd", [a, b]) => {
-                let mut x = runtime_int_to_i64(a)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
-                    .unsigned_abs();
-                let mut y = runtime_int_to_i64(b)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
-                    .unsigned_abs();
-                while y != 0 {
-                    let r = x % y;
-                    x = y;
-                    y = r;
-                }
-                Ok(RuntimeVal::Int(BigInt::from_i64(x as i64)))
-            }
-            ("Integral.lcm", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
-                    .unsigned_abs();
-                let y = runtime_int_to_i64(b)
-                    .ok_or_else(|| Self::err("E04104", "int overflow"))?
-                    .unsigned_abs();
-                if x == 0 || y == 0 {
-                    return Ok(RuntimeVal::Int(BigInt::from_i64(0)));
-                }
-                let (mut gx, mut gy) = (x, y);
-                while gy != 0 {
-                    let r = gx % gy;
-                    gx = gy;
-                    gy = r;
-                }
-                Ok(RuntimeVal::Int(BigInt::from_i64(((x / gx) * y) as i64)))
-            }
+            (
+                "Integral.quot" | "Integral.rem" | "Integral.quotRem" | "Integral.div"
+                | "Integral.mod" | "Integral.divMod" | "Integral.gcd" | "Integral.lcm",
+                [a, b],
+            ) => integers::integral(name, a, b),
             ("Word.fromNat", [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
-            ("Word.toWord8", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as u8;
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
-            }
-            ("Word.toWord16", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as u16;
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
-            }
-            ("Word.toWord32", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as u32;
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(v))))
-            }
-            ("Word.toWord64", [n]) => {
-                let v = runtime_int_to_i64(n).unwrap_or(0) as u64;
-                Ok(RuntimeVal::Nat(BigNat::from_u64(v)))
-            }
-            ("Word.minBound8" | "Word.minBound16" | "Word.minBound32" | "Word.minBound64", []) => {
-                Ok(RuntimeVal::Nat(BigNat::from_u64(0)))
-            }
-            ("Word.maxBound8", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u8::MAX)))),
-            ("Word.maxBound16", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u16::MAX)))),
-            ("Word.maxBound32", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(u32::MAX)))),
-            ("Word.maxBound64", []) => Ok(RuntimeVal::Nat(BigNat::from_u64(u64::MAX))),
-            ("Word.fromWord8" | "Word.fromWord16" | "Word.fromWord32" | "Word.fromWord64", [n]) => {
-                let v = match n {
-                    RuntimeVal::Nat(nat) => nat.clone(),
-                    _ => BigNat::from_u64(runtime_int_to_i64(n).unwrap_or(0) as u64),
-                };
-                Ok(RuntimeVal::Nat(v))
-            }
-            ("Word.add8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u8);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.sub8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u8);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.mul8", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u8)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u8);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.add16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u16);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.sub16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u16);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.mul16", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u16)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u16);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.add32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0) as u32);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.sub32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0) as u32);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.mul32", [a, b]) => {
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u32)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0) as u32);
-                Ok(RuntimeVal::Nat(BigNat::from_u64(u64::from(x))))
-            }
-            ("Word.add64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_add(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Word.sub64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_sub(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Word.mul64", [a, b]) => {
-                let x = runtime_int_to_i64(a)
-                    .unwrap_or(0)
-                    .wrapping_mul(runtime_int_to_i64(b).unwrap_or(0));
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.bitAnd", [a, b]) => {
-                let x = runtime_int_to_i64(a).unwrap_or(0) & runtime_int_to_i64(b).unwrap_or(0);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.bitOr", [a, b]) => {
-                let x = runtime_int_to_i64(a).unwrap_or(0) | runtime_int_to_i64(b).unwrap_or(0);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.bitXor", [a, b]) => {
-                let x = runtime_int_to_i64(a).unwrap_or(0) ^ runtime_int_to_i64(b).unwrap_or(0);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.bitNot", [a]) => {
-                let x = !runtime_int_to_i64(a).unwrap_or(0);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.shiftL", [a, b]) => {
-                let s = runtime_int_to_usize(b) as u32;
-                let x = runtime_int_to_i64(a).unwrap_or(0).wrapping_shl(s);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.shiftR", [a, b]) => {
-                let s = runtime_int_to_usize(b) as u32;
-                let x = runtime_int_to_i64(a).unwrap_or(0).wrapping_shr(s);
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.popCount", [a]) => {
-                let c = runtime_int_to_i64(a).unwrap_or(0).count_ones();
-                Ok(RuntimeVal::Int(BigInt::from_i64(i64::from(c))))
-            }
-            ("Bits.testBit", [a, b]) => {
-                let idx = runtime_int_to_usize(b);
-                let x = runtime_int_to_i64(a).unwrap_or(0);
-                Ok(RuntimeVal::Bool(idx < 64 && ((x >> idx) & 1) != 0))
-            }
-            ("Bits.setBit", [a, b]) => {
-                let idx = runtime_int_to_usize(b);
-                let x = runtime_int_to_i64(a).unwrap_or(0);
-                let res = if idx < 64 { x | (1i64 << idx) } else { x };
-                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
-            }
-            ("Bits.clearBit", [a, b]) => {
-                let idx = runtime_int_to_usize(b);
-                let x = runtime_int_to_i64(a).unwrap_or(0);
-                let res = if idx < 64 { x & !(1i64 << idx) } else { x };
-                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
-            }
-            ("Bits.complementBit", [a, b]) => {
-                let idx = runtime_int_to_usize(b);
-                let x = runtime_int_to_i64(a).unwrap_or(0);
-                let res = if idx < 64 { x ^ (1i64 << idx) } else { x };
-                Ok(RuntimeVal::Int(BigInt::from_i64(res)))
-            }
-            ("Bits.bitSize", [_]) => Ok(RuntimeVal::Int(BigInt::from_i64(64))),
-            ("Bits.rotateL", [a, b]) => {
-                let s = (runtime_int_to_usize(b) % 64) as u32;
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u64).rotate_left(s) as i64;
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
-            ("Bits.rotateR", [a, b]) => {
-                let s = (runtime_int_to_usize(b) % 64) as u32;
-                let x = (runtime_int_to_i64(a).unwrap_or(0) as u64).rotate_right(s) as i64;
-                Ok(RuntimeVal::Int(BigInt::from_i64(x)))
-            }
             ("Ratio.make", [a, b]) => {
                 let num = expect_int(a)?;
                 let den = expect_int(b)?;
@@ -17803,13 +17604,7 @@ fn vec_to_list_val(items: Vec<RuntimeVal>) -> RuntimeVal {
 }
 
 fn runtime_int_to_i64(val: &RuntimeVal) -> Option<i64> {
-    let int_val = to_numeric(val)?.widen_to_int()?;
-    let mag = int_val.magnitude().to_u64()?;
-    if int_val.is_neg() {
-        i64::try_from(mag).ok().map(|v| -v)
-    } else {
-        i64::try_from(mag).ok()
-    }
+    crate::fixed_int::to_i64(&to_numeric(val)?.widen_to_int()?)
 }
 
 fn runtime_int_to_usize(val: &RuntimeVal) -> usize {
