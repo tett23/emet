@@ -842,6 +842,9 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   超える計算は、評価器と mSSA VM では `E04104` で止まる。引数から超過が分かるときは、結果の領域を確保しない。評価器と mSSA VM で結果の領域を確保できないときは、`E04110` で止まる。
   `readInt`、`Read.read`、`String.toNat`、`ByteString.Char8.readInt` も、書式の正しい数が限りを超えるときは止まる。`Nothing` は、書式が誤っているときと、固定幅の型の範囲に入らないときだけに返す。
   ネイティブと wasm では、結果が `2^32` ビットを超える計算と負の指数の冪は `runtime error 6` で、`0` での除算は `runtime error 10` で止まる。実行形式の終了コードは `70` である。
+  既定の設定で作る単一スレッドの wasm は、メモリーの上限を持たず、上限はホストが決める（[ADR 0169](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)）。ホストが決めなければ、32 ビットの番地で表せる 4 GiB か、ホストの処理系の限りまで使う。
+  `wasmtime` では、`wasmtime run -W max-memory-size=67108864 <wasm>` のように、バイト数で限る。
+  メモリーが足りないときの止まりかたは二つある。正確な整数の領域を確保できないときは、`runtime error 4` を標準エラー出力に書き、終了コード `70` で終わる。ほかの確保の失敗は、文面を出さずに wasm のトラップで止まる。
   結果を使わない計算は最適化で消えることがあり、そのあふれでは止まらないことがある。
 
   値がコンパイル時に決まる式が固定幅の型の範囲に入らないとき、`emet check` は `E02128` を出す。
@@ -1238,5 +1241,6 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する](adr/0147-compare-structured-values-natively.md)（`superseded`）
 - [ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う](adr/0152-use-instances-in-comparison-operators.md)（`superseded-pending`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
-- [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`accepted-pending`）
+- [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`superseded-pending`）
 - [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`accepted-pending`）
+- [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted-pending`）

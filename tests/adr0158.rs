@@ -296,13 +296,16 @@ fn adr0158_i2_results_above_the_limit_stop() {
     }
 }
 
-/// The module of a single-threaded program has no limit of its memory, so the host sets it.
-/// The squares before the one that does not fit take most of the time.
+/// The module of a single-threaded program has no limit of its memory, so the host sets it
+/// (Emet ADR 0169). The squares before the one that does not fit take most of the time.
 #[test]
-fn adr0158_i1_wasm_stops_at_the_memory_limit_of_the_host() {
-    let src = program("Int", "pow 2 (pow 2 30)");
+fn adr0169_i1_host_memory_limit_stops_large_powers() {
     let limit = ["-W", "max-memory-size=67108864"];
-    let actual = compiled_with("memory", &src, true, &limit);
+    let fits = program("Int", "pow 2 (pow 2 25) > 0 ? 1 : 0");
+    let actual = compiled_with("fits", &fits, true, &limit);
+    assert_eq!(actual, Some(Ok("1".to_owned())));
+    let large = program("Int", "pow 2 (pow 2 30)");
+    let actual = compiled_with("large", &large, true, &limit);
     assert_eq!(actual, Some(stops("error 4")));
 }
 
