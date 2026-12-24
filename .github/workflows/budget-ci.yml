@@ -73,6 +73,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('scripts/setup-peg-hs.sh', 'scripts/ci/peg-hs-env.sh') }}
       - name: Set up the pinned peg-hs (Emet ADR 0063)
         run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Install valgrind to count instructions (Emet ADR 0158)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
       - name: Summarize CI latency and measure budgets without tokens
         id: measure
         env:

@@ -65,6 +65,11 @@ LC_ALL=C awk -F "$(printf '\037')" '
                 if ($5 != "2" || $8 + 0 > 2) {
                     fail("emet check parse count must be at most 2, got: " $8)
                 }
+            } else if (index(command, "sh scripts/bench/numeric-insns.sh ") == 1) {
+                # Like the LSP budgets, overruns warn without failing (Emet ADR 0158).
+                if ($8 + 0 > $5 + 0) {
+                    printf "::warning::numeric budget exceeded: %s = %s (limit %s)\n", $2, $8, $5
+                }
             } else {
                 fail("unexpected measurement: " command)
             }
