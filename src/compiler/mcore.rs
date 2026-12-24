@@ -3259,8 +3259,9 @@ fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Op
                 if let Some(hs_sym) = ctx
                     .haskell_qualified_symbols
                     .get(&(mod_id.clone(), (*sym).to_owned()))
+                    && let Some(rt) = ctx.fn_ret_types.get(hs_sym)
                 {
-                    return ctx.fn_ret_types.get(hs_sym).cloned();
+                    return Some(rt.clone());
                 }
                 let mangled = mangle_module_symbol(mod_id, false, sym);
                 if let Some(rt) = ctx.fn_ret_types.get(&mangled) {
@@ -3412,8 +3413,9 @@ fn extract_field_chain<'a>(
 }
 
 /// The function of the standard library that the qualified name `segs` means although its
-/// qualifier is also the name of the imported Haskell module `mod_id`, which does not have the
-/// function. `List.map` is one after `import hs::Data::List::{intersperse}`.
+/// qualifier is also the name of the imported Haskell module `mod_id`. The type checker reads
+/// such a name as the one of the standard library, also when the Haskell module has a function
+/// of that name. `List.map` is one after `import hs::Data::List::{intersperse}`.
 fn std_export_behind_haskell(
     segs: &[String],
     mod_id: &str,
@@ -3442,11 +3444,11 @@ fn resolve_qualified_symbol(
             .get(&mod_part)
             .or_else(|| scope.qualified_aliases.get(&segs[0]))
         {
-            if let Some(hs_sym) = haskell_qualified.get(&(mod_id.clone(), sym.clone())) {
-                return hs_sym.clone();
-            }
             if let Some(spec) = std_export_behind_haskell(segs, mod_id, haskell_qualified) {
                 return spec.canonical.to_owned();
+            }
+            if let Some(hs_sym) = haskell_qualified.get(&(mod_id.clone(), sym.clone())) {
+                return hs_sym.clone();
             }
             return mangle_module_symbol(mod_id, false, sym);
         }
@@ -3729,6 +3731,8 @@ fn lower_expr(
                     && !ctx
                         .haskell_qualified_symbols
                         .contains_key(&(mod_id.clone(), sym.clone()))
+                    && std_export_behind_haskell(segs, mod_id, &ctx.haskell_qualified_symbols)
+                        .is_none()
                     && let Some(reason) = ctx
                         .haskell_ineligible_symbols
                         .get(&(mod_id.clone(), sym.clone()))
@@ -3893,6 +3897,16 @@ fn lower_expr(
                         .checked_sub(2)
                         .and_then(|idx| scope.qualified_aliases.get(rest_segs[idx]))
                 }) {
+                    let segs: Vec<String> = mod_key
+                        .split("::")
+                        .chain([sym.as_str()])
+                        .map(str::to_owned)
+                        .collect();
+                    if std_export_behind_haskell(&segs, mod_id, &ctx.haskell_qualified_symbols)
+                        .is_some()
+                    {
+                        return lower_expr(ctx, &Expr::Qualified(segs), span, scope, tail_pos, bag);
+                    }
                     if let Some(hs_sym) = ctx
                         .haskell_qualified_symbols
                         .get(&(mod_id.clone(), sym.clone()))
@@ -3911,16 +3925,6 @@ fn lower_expr(
                             ),
                         ));
                         return Err(bag.clone());
-                    }
-                    let segs: Vec<String> = mod_key
-                        .split("::")
-                        .chain([sym.as_str()])
-                        .map(str::to_owned)
-                        .collect();
-                    if std_export_behind_haskell(&segs, mod_id, &ctx.haskell_qualified_symbols)
-                        .is_some()
-                    {
-                        return lower_expr(ctx, &Expr::Qualified(segs), span, scope, tail_pos, bag);
                     }
                     let symbol = mangle_module_symbol(mod_id, false, &sym);
                     return Ok(match ctx.reference_copy(&symbol, span, scope, bag) {
@@ -4860,6 +4864,8 @@ fn lower_app_chain(
                     && !ctx
                         .haskell_qualified_symbols
                         .contains_key(&(mod_id.clone(), sym.clone()))
+                    && std_export_behind_haskell(segs, mod_id, &ctx.haskell_qualified_symbols)
+                        .is_none()
                     && let Some(reason) = ctx
                         .haskell_ineligible_symbols
                         .get(&(mod_id.clone(), sym.clone()))
