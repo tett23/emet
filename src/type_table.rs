@@ -15,7 +15,7 @@ const MAX_SHOWN: usize = 200;
 /// The constructor of pairs.
 const PAIR: &str = "__Tuple2";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TypeId(u32);
 
 /// `List a`, `Maybe a`, pairs, and pure functions are applications of their
@@ -36,7 +36,7 @@ enum TypeNode {
 }
 
 /// What a type contains.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Facts {
     /// The nesting of the type arguments.
     depth: u32,
@@ -65,7 +65,7 @@ impl HeadMatch {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TypeTable {
     nodes: Vec<TypeNode>,
     facts: Vec<Facts>,
@@ -147,7 +147,7 @@ impl TypeTable {
     }
 
     pub(crate) fn intern(&mut self, ty: &Ty) -> TypeId {
-        match ty.strip_refined() {
+        match ty.unlazy().strip_refined() {
             Ty::Nat => self.con("Nat"),
             Ty::Int => self.con("Int"),
             Ty::Rat => self.con("Rat"),
@@ -237,6 +237,15 @@ impl TypeTable {
         self.rebuild(id, &mut |table, _| table.add(TypeNode::Hole))
     }
 
+    /// Replaces the variables by a type that is not known, whose values cannot be compared.
+    pub(crate) fn hide_variables(&mut self, id: TypeId) -> TypeId {
+        self.rebuild(id, &mut |table, _| {
+            let unknown = table.add(TypeNode::Opaque("_".to_owned()));
+            table.facts[unknown.0 as usize].unknown = true;
+            unknown
+        })
+    }
+
     /// Matches the instance head `pattern` with `ty` and binds its variables.
     pub(crate) fn match_head(
         &self,
@@ -285,6 +294,34 @@ impl TypeTable {
                 _ => return None,
             }
         }
+    }
+
+    /// The constructor of `id` and its arguments. A tuple has the constructor `__Tuple<n>`.
+    /// `None` for a type variable and for a type without a constructor.
+    pub(crate) fn parts(&self, id: TypeId) -> Option<(&str, Vec<TypeId>)> {
+        let mut args = Vec::new();
+        let mut head = id;
+        loop {
+            match self.node(head) {
+                TypeNode::App(f, a) => {
+                    args.push(*a);
+                    head = *f;
+                }
+                TypeNode::Con(name) => {
+                    args.reverse();
+                    return Some((name, args));
+                }
+                TypeNode::Node(label, parts) if args.is_empty() => {
+                    return Some((label, parts.clone()));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether another function leaves `id` open, so no value of this type is known.
+    pub(crate) fn is_hole(&self, id: TypeId) -> bool {
+        matches!(self.node(id), TypeNode::Hole)
     }
 
     /// The last argument of the application `id`.

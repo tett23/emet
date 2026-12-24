@@ -52,9 +52,12 @@ pub(crate) struct NumberSites {
     /// The types of the parameters and of the result of the functions with an integer among
     /// them.
     pub(crate) signatures: BTreeMap<String, Signature>,
-    /// Functions with an operator on numbers whose type is a variable.
-    open: BTreeSet<String>,
+    /// The type variables that the operators of a function depend on, by its name.
+    open: OpenVars,
 }
+
+/// Type variables, by the function that has them.
+type OpenVars = BTreeMap<String, BTreeSet<String>>;
 
 /// The types of the parameters and of the result of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +71,24 @@ struct Reference {
     target: String,
     is_local: bool,
     types: BTreeMap<String, Ty>,
-    /// The functions whose type variables are in `types`.
-    callers: BTreeSet<String>,
+    /// The type variables in each of `types`, by the function that has them.
+    callers: BTreeMap<String, OpenVars>,
+}
+
+impl Reference {
+    /// The entries of `callers` for the variables `needed` of the target. The name of a
+    /// method is no unique function, and the variables of an instance are not those of the
+    /// class, so an unknown variable stands for all.
+    fn needed_callers<'a>(
+        &'a self,
+        needed: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a OpenVars> {
+        let all = needed.iter().any(|var| !self.types.contains_key(var));
+        self.callers
+            .iter()
+            .filter(move |(var, _)| all || needed.contains(*var))
+            .map(|(_, vars)| vars)
+    }
 }
 
 impl NumberSites {
@@ -81,10 +100,22 @@ impl NumberSites {
             && self.signatures.is_empty()
     }
 
-    /// Whether the numbers of the function `name` depend on its type variables. Known after
-    /// [`settle`].
+    /// Whether the operators of the function `name` depend on its type variables. Known
+    /// after [`settle`].
     pub(crate) fn is_open(&self, name: &str) -> bool {
-        self.open.contains(name)
+        self.open.contains_key(name)
+    }
+
+    /// Whether the operators of the function `name` depend on the variable `var` of one of
+    /// its callers' references.
+    pub(crate) fn depends_on(&self, name: &str, var: &str) -> bool {
+        self.open.get(name).is_some_and(|vars| vars.contains(var))
+    }
+
+    /// Whether the operators of a local function depend on its variable `var`.
+    pub(crate) fn local_depends_on(&self, var: &str) -> bool {
+        var.rsplit_once('.')
+            .is_some_and(|(function, _)| self.depends_on(function, var))
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
@@ -94,7 +125,7 @@ impl NumberSites {
         self.references.extend(other.references);
         self.fixed_params.extend(other.fixed_params);
         self.signatures.extend(other.signatures);
-        self.open.extend(other.open);
+        add_vars(&mut self.open, &other.open);
     }
 }
 
@@ -103,29 +134,32 @@ impl NumberSites {
 /// its types, which it does not use.
 pub(crate) fn settle<'a>(modules: impl Iterator<Item = &'a mut ResolvedClassSites>) {
     let mut modules: Vec<_> = modules.collect();
-    let mut needed: BTreeSet<String> = BTreeSet::new();
-    // The functions that pass their own type variables to a function.
-    let mut callers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut needed = OpenVars::new();
+    // The references, by the function that they name.
+    let mut references: BTreeMap<&str, Vec<&Reference>> = BTreeMap::new();
     for sites in &modules {
-        needed.extend(sites.numbers.open.iter().cloned());
+        add_vars(&mut needed, &sites.numbers.open);
         for reference in sites.numbers.references.values() {
-            callers
-                .entry(reference.target.clone())
+            references
+                .entry(&reference.target)
                 .or_default()
-                .extend(reference.callers.iter().cloned());
+                .push(reference);
         }
     }
-    let mut queue: Vec<String> = needed.iter().cloned().collect();
+    let mut queue: Vec<String> = needed.keys().cloned().collect();
     while let Some(target) = queue.pop() {
-        for caller in callers.get(&target).into_iter().flatten() {
-            if needed.insert(caller.clone()) {
-                queue.push(caller.clone());
+        let Some(vars) = needed.get(&target).cloned() else {
+            continue;
+        };
+        for reference in references.get(target.as_str()).into_iter().flatten() {
+            for callers in reference.needed_callers(&vars) {
+                queue.extend(add_vars(&mut needed, callers));
             }
         }
     }
     for sites in &mut modules {
         for (span, reference) in std::mem::take(&mut sites.numbers.references) {
-            if !needed.contains(&reference.target) {
+            if !needed.contains_key(&reference.target) {
                 continue;
             }
             if reference.is_local {
@@ -136,6 +170,20 @@ pub(crate) fn settle<'a>(modules: impl Iterator<Item = &'a mut ResolvedClassSite
         }
         sites.numbers.open.clone_from(&needed);
     }
+}
+
+/// Adds `vars` to `out`, and returns the functions with a new variable.
+fn add_vars(out: &mut OpenVars, vars: &OpenVars) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (function, vars) in vars {
+        let known = out.entry(function.clone()).or_default();
+        let before = known.len();
+        known.extend(vars.iter().cloned());
+        if known.len() > before {
+            changed.push(function.clone());
+        }
+    }
+    changed
 }
 
 /// What one function group records before its types are known.
@@ -230,13 +278,19 @@ pub(crate) fn standard_types(canonical: &str) -> Option<(Vec<Ty>, Ty)> {
     Some((params, result))
 }
 
-fn open_functions(ty: &Ty, owner: &str, out: &mut BTreeSet<String>) {
+/// The type variables in `ty`, a type in the function `owner`.
+fn open_vars(ty: &Ty, owner: &str) -> OpenVars {
     let mut vars = BTreeSet::new();
     collect_open_vars(ty, &mut vars);
-    out.extend(vars.iter().map(|var| match var.rsplit_once('.') {
-        Some((function, _)) => function.to_owned(),
-        None => owner.to_owned(),
-    }));
+    let mut out = OpenVars::new();
+    for var in vars {
+        let function = var
+            .rsplit_once('.')
+            .map_or(owner, |(function, _)| function)
+            .to_owned();
+        out.entry(function).or_default().insert(var);
+    }
+    out
 }
 
 fn collect_open_vars(ty: &Ty, out: &mut BTreeSet<String>) {
@@ -343,11 +397,12 @@ impl TypeEngine<'_> {
             .push((span, lhs.clone(), rhs.cloned()));
     }
 
-    /// Records the types of the references to methods of the number classes.
+    /// Records the types of the references to methods of the number classes, of `Eq`, and of
+    /// `Ord`.
     pub(super) fn note_number_classes(&mut self) {
         for obligation in &self.pending_classes {
             let class = &obligation.constraint;
-            if let ("Num" | "Integral" | "Enum" | "Bounded", [ty]) =
+            if let ("Num" | "Integral" | "Enum" | "Bounded" | "Eq" | "Ord", [ty]) =
                 (class.class_name.as_str(), class.args.as_slice())
             {
                 self.numbers
@@ -723,10 +778,15 @@ impl TypeEngine<'_> {
                 .insert(function.to_owned(), params);
         }
         for (span, lhs, rhs) in std::mem::take(&mut self.numbers.operands) {
-            let operand = self.operand(&lhs, rhs.as_ref());
-            if ty_is_open(&operand.ty) {
-                open_functions(&operand.ty, function, &mut self.numbers.sites.open);
+            // An operator on a type of `Eq` or `Ord` also has a record of its class, which
+            // does not tell on which side a `Nat` is.
+            if rhs.is_none() && self.numbers.sites.operands.contains_key(&span) {
+                continue;
             }
+            let mut operand = self.operand(&lhs, rhs.as_ref());
+            operand.ty = with_declared_names(&operand.ty, &self.env.type_modules);
+            let vars = open_vars(&operand.ty, function);
+            add_vars(&mut self.numbers.sites.open, &vars);
             self.numbers.sites.operands.insert(span, operand);
         }
         let mut constants = Constants {
@@ -754,10 +814,10 @@ impl TypeEngine<'_> {
                     (format!("{prefix}{var}"), ty)
                 })
                 .collect();
-            let mut callers = BTreeSet::new();
-            for ty in types.values() {
-                open_functions(ty, function, &mut callers);
-            }
+            let callers = types
+                .iter()
+                .map(|(var, ty)| (var.clone(), open_vars(ty, function)))
+                .collect();
             self.numbers.sites.references.insert(
                 span,
                 Reference {

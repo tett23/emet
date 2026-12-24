@@ -3,6 +3,7 @@
 
 pub(crate) mod backend_support;
 mod byte_text_lowering;
+mod compare_lowering;
 mod exact_int;
 pub mod mcore;
 pub mod mcore_ir;

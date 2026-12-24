@@ -111,9 +111,9 @@ change c = c
     );
     assert!(
         compare_vm_vals(
-            &VmVal::Text(TextSlice::new("x")),
-            &VmVal::String("x".to_owned()),
-            &BTreeMap::new(),
+            VmVal::Text(TextSlice::new("x")),
+            VmVal::String("x".to_owned()),
+            &mut Ok,
         )
         .is_err()
     );

@@ -1376,7 +1376,6 @@ fn call_target_arity(target: &VmCallTarget<'_>) -> usize {
 
 struct Vm<'a> {
     funcs: BTreeMap<String, &'a SsaFunc>,
-    ctor_order: BTreeMap<String, usize>,
     config: &'a EvalConfig,
     steps: u64,
     tail_calls: u64,
@@ -1433,11 +1432,6 @@ impl<'a> Vm<'a> {
     fn new(program: &'a SsaProgram, config: &'a EvalConfig) -> Self {
         Self {
             funcs: program.funcs.iter().map(|f| (f.name.clone(), f)).collect(),
-            ctor_order: program
-                .ctors
-                .iter()
-                .map(|(name, meta)| (name.clone(), meta.order))
-                .collect(),
             config,
             steps: 0,
             tail_calls: 0,
@@ -1549,6 +1543,28 @@ impl<'a> Vm<'a> {
             .collect()
     }
 
+    fn compare(
+        &mut self,
+        op: PrimOp,
+        x: VmVal,
+        y: VmVal,
+        depth: usize,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        // Both operands are evaluated before the comparison.
+        let x = self.force(x, depth)?;
+        let y = self.force(y, depth)?;
+        let order = compare_vm_vals(x, y, &mut |val| self.force(val, depth))?;
+        Ok(VmVal::Bool(match op {
+            PrimOp::Eq => order.is_eq(),
+            PrimOp::Ne => order.is_ne(),
+            PrimOp::Lt => order.is_lt(),
+            PrimOp::Le => order.is_le(),
+            PrimOp::Gt => order.is_gt(),
+            PrimOp::Ge => order.is_ge(),
+            _ => return Ok(VmVal::Int(BigInt::from_i64(order as i64))),
+        }))
+    }
+
     /// Builds `head : tail`. A tail that is an explicit `lazy` thunk or a
     /// list with such a tail makes a `LazyCons` cell (Emet ADR 0134).
     fn cons_keeping_lazy(
@@ -1561,12 +1577,7 @@ impl<'a> Vm<'a> {
         let tail = self.force_keeping_lazy(tail, depth)?;
         match tail {
             VmVal::Lazy(_) | VmVal::LazyCons(_) => Ok(VmVal::LazyCons(Rc::new((head, tail)))),
-            tail => eval_vm_prim(
-                PrimOp::Cons,
-                OperandRepr::Other,
-                &[head, tail],
-                &self.ctor_order,
-            ),
+            tail => eval_vm_prim(PrimOp::Cons, OperandRepr::Other, &[head, tail]),
         }
     }
 
@@ -2042,12 +2053,17 @@ impl<'a> Vm<'a> {
                                 )?;
                                 continue;
                             }
+                            if let (true, [x, y]) = (op.compares(), pargs.as_slice()) {
+                                let (x, y) = (regs[*x].clone(), regs[*y].clone());
+                                regs[*dst] = self.compare(*op, x, y, depth)?;
+                                continue;
+                            }
                             let mut vals = Vec::with_capacity(pargs.len());
                             for r in pargs {
                                 let val = self.force(regs[*r].clone(), depth)?;
                                 vals.push(self.force_list_spine(val, depth)?);
                             }
-                            regs[*dst] = eval_vm_prim(*op, *repr, &vals, &self.ctor_order)?;
+                            regs[*dst] = eval_vm_prim(*op, *repr, &vals)?;
                         }
                         SsaInst::AllocCon {
                             dst,
@@ -2175,7 +2191,7 @@ impl<'a> Vm<'a> {
                         }
                         SsaInst::CheckAlt { dst, src, pat } => {
                             let v = self.force(regs[*src].clone(), depth)?;
-                            let matched = match_alt_tag(&v, pat, &self.ctor_order)?;
+                            let matched = match_alt_tag(&v, pat)?;
                             regs[*dst] = VmVal::Bool(matched);
                         }
                         SsaInst::LoadField {
@@ -2672,12 +2688,7 @@ fn fixed_err(err: FixedError) -> Box<Diagnostic> {
     }
 }
 
-fn eval_vm_prim(
-    op: PrimOp,
-    repr: OperandRepr,
-    args: &[VmVal],
-    ctor_order: &BTreeMap<String, usize>,
-) -> Result<VmVal, Box<Diagnostic>> {
+fn eval_vm_prim(op: PrimOp, repr: OperandRepr, args: &[VmVal]) -> Result<VmVal, Box<Diagnostic>> {
     if let OperandRepr::Fixed { ty, .. } = repr
         && let Some(result) = eval_fixed_prim(op, ty, args)
     {
@@ -2717,26 +2728,20 @@ fn eval_vm_prim(
             }
             _ => Err(vm_err("E02101", "right operand of `:` must be List")),
         },
-        PrimOp::Eq | PrimOp::Ne | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge => {
-            let ord = compare_vm_vals(lhs, rhs, ctor_order)?;
-            let b = match op {
-                PrimOp::Eq => ord == Ordering::Equal,
-                PrimOp::Ne => ord != Ordering::Equal,
-                PrimOp::Lt => ord == Ordering::Less,
-                PrimOp::Le => ord != Ordering::Greater,
-                PrimOp::Gt => ord == Ordering::Greater,
-                PrimOp::Ge => ord != Ordering::Less,
-                _ => unreachable!(),
-            };
-            Ok(VmVal::Bool(b))
-        }
         PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div | PrimOp::Mod | PrimOp::Pow => {
             let (Some(a), Some(b)) = (to_numeric(lhs), to_numeric(rhs)) else {
                 return Err(vm_err("E02101", "numeric operation on non-number"));
             };
             eval_numeric_binop(op, a, b).map_err(map_num_err)
         }
-        PrimOp::Neg => unreachable!(),
+        PrimOp::Neg
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::Compare => unreachable!("compared by `Vm::compare`"),
     }
 }
 
@@ -2814,30 +2819,80 @@ fn eval_numeric_binop(op: PrimOp, a: NumericValue, b: NumericValue) -> Result<Vm
     }
 }
 
+/// What a comparison still has to look at.
+enum VmComparison {
+    Values(Box<(VmVal, VmVal)>),
+    /// The order when everything before is equal.
+    Rest(Ordering),
+}
+
+impl VmComparison {
+    fn values(a: VmVal, b: VmVal) -> Self {
+        Self::Values(Box::new((a, b)))
+    }
+}
+
+/// Compares from the first element. `force` evaluates a value just before it is compared.
+/// The pairs that are left are in a list, so deep values do not use the stack (Emet ADR
+/// 0147).
 fn compare_vm_vals(
-    a: &VmVal,
-    b: &VmVal,
-    ctor_order: &BTreeMap<String, usize>,
+    a: VmVal,
+    b: VmVal,
+    force: &mut dyn FnMut(VmVal) -> Result<VmVal, Box<Diagnostic>>,
 ) -> Result<Ordering, Box<Diagnostic>> {
-    if let (Some(na), Some(nb)) = (to_numeric(a), to_numeric(b)) {
+    let mut pending = vec![VmComparison::values(a, b)];
+    while let Some(next) = pending.pop() {
+        let order = match next {
+            VmComparison::Rest(order) => order,
+            VmComparison::Values(pair) => {
+                let (a, b) = *pair;
+                compare_vm_heads(force(a)?, force(b)?, &mut pending)?
+            }
+        };
+        if order != Ordering::Equal {
+            return Ok(order);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Compares two evaluated values, except the values inside them, which it adds to `pending`.
+fn compare_vm_heads(
+    a: VmVal,
+    b: VmVal,
+    pending: &mut Vec<VmComparison>,
+) -> Result<Ordering, Box<Diagnostic>> {
+    fn all(
+        pending: &mut Vec<VmComparison>,
+        xs: Vec<VmVal>,
+        ys: Vec<VmVal>,
+    ) -> Result<Ordering, Box<Diagnostic>> {
+        let pairs = xs.into_iter().zip(ys);
+        let start = pending.len();
+        pending.extend(pairs.map(|(x, y)| VmComparison::values(x, y)));
+        pending[start..].reverse();
+        Ok(Ordering::Equal)
+    }
+    if let (Some(na), Some(nb)) = (to_numeric(&a), to_numeric(&b)) {
         return Ok(na.cmp(&nb));
     }
     match (a, b) {
         (VmVal::Unit, VmVal::Unit) => Ok(Ordering::Equal),
-        (VmVal::Bool(x), VmVal::Bool(y)) => Ok(x.cmp(y)),
-        (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(y)),
-        (VmVal::String(x), VmVal::String(y)) => Ok(x.cmp(y)),
+        (VmVal::Bool(x), VmVal::Bool(y)) => Ok(x.cmp(&y)),
+        (VmVal::Char(x), VmVal::Char(y)) => Ok(x.cmp(&y)),
+        (VmVal::String(x), VmVal::String(y)) | (VmVal::Symbol(x), VmVal::Symbol(y)) => {
+            Ok(x.cmp(&y))
+        }
         (VmVal::Bytes(x), VmVal::Bytes(y)) | (VmVal::ByteString(x), VmVal::ByteString(y)) => {
             Ok(x.as_slice().cmp(y.as_slice()))
         }
         (VmVal::Text(x), VmVal::Text(y)) => Ok(x.as_str().cmp(y.as_str())),
-        (VmVal::Bytes(x), VmVal::Data { type_name, .. }) if type_name == "Bytes" => {
-            compare_vm_vals(&bytes::as_vm_data(x), b, ctor_order)
+        (VmVal::Bytes(x), b @ VmVal::Data { .. }) => {
+            compare_vm_heads(bytes::as_vm_data(&x), b, pending)
         }
-        (VmVal::Data { type_name, .. }, VmVal::Bytes(y)) if type_name == "Bytes" => {
-            compare_vm_vals(a, &bytes::as_vm_data(y), ctor_order)
+        (a @ VmVal::Data { .. }, VmVal::Bytes(y)) => {
+            compare_vm_heads(a, bytes::as_vm_data(&y), pending)
         }
-        (VmVal::Symbol(x), VmVal::Symbol(y)) => Ok(x.cmp(y)),
         (
             VmVal::HostOpaque {
                 type_tag: t1,
@@ -2847,61 +2902,64 @@ fn compare_vm_vals(
                 type_tag: t2,
                 handle: h2,
             },
-        ) if t1 == t2 => Ok(h1.cmp(h2)),
-        (VmVal::Tuple(xs), VmVal::Tuple(ys)) if xs.len() == ys.len() => {
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let ord = compare_vm_vals(x, y, ctor_order)?;
-                if ord != Ordering::Equal {
-                    return Ok(ord);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
+        ) if t1 == t2 => Ok(h1.cmp(&h2)),
+        (VmVal::Tuple(xs), VmVal::Tuple(ys)) if xs.len() == ys.len() => all(pending, xs, ys),
         (VmVal::List(xs), VmVal::List(ys)) => {
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let ord = compare_vm_vals(x, y, ctor_order)?;
-                if ord != Ordering::Equal {
-                    return Ok(ord);
+            pending.push(VmComparison::Rest(xs.len().cmp(&ys.len())));
+            all(pending, xs, ys)
+        }
+        (a @ (VmVal::List(_) | VmVal::LazyCons(_)), b @ (VmVal::List(_) | VmVal::LazyCons(_))) => {
+            match (split_vm_list(a), split_vm_list(b)) {
+                (Some((x, xs)), Some((y, ys))) => {
+                    pending.push(VmComparison::values(xs, ys));
+                    pending.push(VmComparison::values(x, y));
+                    Ok(Ordering::Equal)
                 }
+                (xs, ys) => Ok(xs.is_some().cmp(&ys.is_some())),
             }
-            Ok(xs.len().cmp(&ys.len()))
         }
         (
             VmVal::Data {
                 type_name: t1,
-                ctor_name: c1,
+                type_module: m1,
+                tag: tag1,
                 fields: f1,
                 ..
             },
             VmVal::Data {
                 type_name: t2,
-                ctor_name: c2,
+                type_module: m2,
+                tag: tag2,
                 fields: f2,
                 ..
             },
-        ) if t1 == t2 => {
-            let o1 = ctor_order.get(c1).copied().unwrap_or(0);
-            let o2 = ctor_order.get(c2).copied().unwrap_or(0);
-            if o1 != o2 {
-                return Ok(o1.cmp(&o2));
+        ) if t1 == t2 && m1 == m2 => {
+            // The tag is the position of the constructor in the declaration.
+            if tag1 != tag2 {
+                Ok(tag1.cmp(&tag2))
+            } else if t1 == "Down" && m1.is_none() {
+                all(pending, f2, f1)
+            } else {
+                all(pending, f1, f2)
             }
-            for (x, y) in f1.iter().zip(f2.iter()) {
-                let ord = compare_vm_vals(x, y, ctor_order)?;
-                if ord != Ordering::Equal {
-                    return Ok(ord);
-                }
-            }
-            Ok(Ordering::Equal)
         }
         _ => Err(vm_err("E02101", "values are not comparable")),
     }
 }
 
-fn match_alt_tag(
-    val: &VmVal,
-    pat: &CoreAltTag,
-    ctor_order: &BTreeMap<String, usize>,
-) -> Result<bool, Box<Diagnostic>> {
+/// The first element and the rest of a list.
+fn split_vm_list(list: VmVal) -> Option<(VmVal, VmVal)> {
+    match list {
+        VmVal::LazyCons(cell) => Some((*cell).clone()),
+        VmVal::List(mut items) if !items.is_empty() => {
+            let head = items.remove(0);
+            Some((head, VmVal::List(items)))
+        }
+        _ => None,
+    }
+}
+
+fn match_alt_tag(val: &VmVal, pat: &CoreAltTag) -> Result<bool, Box<Diagnostic>> {
     match (val, pat) {
         (VmVal::Bool(b), CoreAltTag::Ctor { ctor_name, .. }) => {
             Ok((*b && ctor_name == "True") || (!*b && ctor_name == "False"))
@@ -2920,7 +2978,8 @@ fn match_alt_tag(
         (VmVal::LazyCons(_), CoreAltTag::ListCons) => Ok(true),
         (v, CoreAltTag::Lit(lit)) => {
             let lv = lit_to_vm(lit);
-            Ok(compare_vm_vals(v, &lv, ctor_order)? == Ordering::Equal)
+            let order = compare_vm_vals(v.clone(), lv, &mut Ok)?;
+            Ok(order == Ordering::Equal)
         }
         _ => Ok(false),
     }

@@ -8,6 +8,7 @@
 //! - Deterministic step limit (`E04100`) and non-tail depth limit (`E04101`)
 
 mod classes;
+mod comparison;
 mod integers;
 mod typeclassopedia;
 mod unit;
@@ -44,6 +45,7 @@ use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::numbers::fixed_host_result;
 use crate::typesys::{ResolvedClassSites, Ty, check_module_for_lowering, concretize_type};
+use comparison::{CompareOp, ProgramComparison, compare_vals};
 use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
@@ -1475,7 +1477,8 @@ impl Program {
         let mut derived_traversables = BTreeSet::new();
         let mut derived_via = BTreeMap::new();
         let mut module_ctors: BTreeMap<String, BTreeMap<String, CtorDef>> = BTreeMap::new();
-        let mut ctor_order: BTreeMap<String, usize> = BTreeMap::new();
+        // The module, the name, and the position of each constructor.
+        let mut ctor_order: Vec<(Option<String>, String, usize)> = Vec::new();
         let mut class_methods: BTreeMap<String, ClassMethodDispatch> = BTreeMap::new();
         let classes = classes::ClassRuntime::new(class_sites);
         for &(mname, arity, dispatch_arg_pos, canonical) in [
@@ -1617,8 +1620,8 @@ impl Program {
                 field_types: Vec::new(),
             },
         );
-        ctor_order.insert("False".to_owned(), 0);
-        ctor_order.insert("True".to_owned(), 1);
+        ctor_order.push((None, "False".to_owned(), 0));
+        ctor_order.push((None, "True".to_owned(), 1));
 
         ctors.insert(
             "Nothing".to_owned(),
@@ -1644,8 +1647,8 @@ impl Program {
                 field_types: vec![TypeExpr::Var("a".to_owned())],
             },
         );
-        ctor_order.insert("Nothing".to_owned(), 0);
-        ctor_order.insert("Just".to_owned(), 1);
+        ctor_order.push((None, "Nothing".to_owned(), 0));
+        ctor_order.push((None, "Just".to_owned(), 1));
 
         for (ord_idx, ord_ctor) in ["LT", "EQ", "GT"].iter().enumerate() {
             ctors.insert(
@@ -1660,7 +1663,7 @@ impl Program {
                     field_types: Vec::new(),
                 },
             );
-            ctor_order.insert((*ord_ctor).to_owned(), ord_idx);
+            ctor_order.push((None, (*ord_ctor).to_owned(), ord_idx));
         }
         ctors.insert(
             "Left".to_owned(),
@@ -1686,8 +1689,8 @@ impl Program {
                 field_types: vec![TypeExpr::Var("b".to_owned())],
             },
         );
-        ctor_order.insert("Left".to_owned(), 0);
-        ctor_order.insert("Right".to_owned(), 1);
+        ctor_order.push((None, "Left".to_owned(), 0));
+        ctor_order.push((None, "Right".to_owned(), 1));
         ctors.insert(
             "NonEmpty".to_owned(),
             CtorDef {
@@ -1712,7 +1715,7 @@ impl Program {
                 ],
             },
         );
-        ctor_order.insert("NonEmpty".to_owned(), 0);
+        ctor_order.push((None, "NonEmpty".to_owned(), 0));
         for (idx, (cname, tname, arity)) in [
             ("EmptyL", "ViewL", 0),
             ("ConsL", "ViewL", 2),
@@ -1735,7 +1738,7 @@ impl Program {
         .into_iter()
         .enumerate()
         {
-            ctor_order.insert(cname.to_owned(), idx % 2);
+            ctor_order.push((None, cname.to_owned(), idx % 2));
             ctors.insert(
                 cname.to_owned(),
                 CtorDef {
@@ -1765,7 +1768,7 @@ impl Program {
                             let CtorKind::Positional(fields) = &ctor.node.kind else {
                                 continue;
                             };
-                            ctor_order.insert(ctor.node.name.clone(), index);
+                            ctor_order.push((None, ctor.node.name.clone(), index));
                             ctors.insert(
                                 ctor.node.name.clone(),
                                 CtorDef {
@@ -1829,7 +1832,7 @@ impl Program {
                     field_types: Vec::new(),
                 },
             );
-            ctor_order.insert((*dep_ctor).to_owned(), idx);
+            ctor_order.push((None, (*dep_ctor).to_owned(), idx));
         }
         for (idx, del_ctor) in ["Never", "OnPass", "Always"].iter().enumerate() {
             ctors.insert(
@@ -1844,7 +1847,7 @@ impl Program {
                     field_types: Vec::new(),
                 },
             );
-            ctor_order.insert((*del_ctor).to_owned(), idx);
+            ctor_order.push((None, (*del_ctor).to_owned(), idx));
         }
 
         let mut std_unqualified = BTreeMap::new();
@@ -2016,7 +2019,11 @@ impl Program {
                             .into_iter()
                             .enumerate()
                         {
-                            ctor_order.insert(cdef.ctor_name.clone(), ord_idx);
+                            ctor_order.push((
+                                cdef.type_module.clone(),
+                                cdef.ctor_name.clone(),
+                                ord_idx,
+                            ));
                             module_ctors
                                 .entry(imp_mod.module_key.clone())
                                 .or_default()
@@ -2253,7 +2260,11 @@ impl Program {
                         .into_iter()
                         .enumerate()
                     {
-                        ctor_order.insert(cdef.ctor_name.clone(), ord_idx);
+                        ctor_order.push((
+                            cdef.type_module.clone(),
+                            cdef.ctor_name.clone(),
+                            ord_idx,
+                        ));
                         module_ctors
                             .entry(entry_module_key.to_owned())
                             .or_default()
@@ -2411,7 +2422,7 @@ impl Program {
             qualified_functions,
             ctors,
             module_ctors,
-            ctor_order,
+            ctor_order: unit::ctor_positions(ctor_order),
             derived_functors,
             derived_foldables,
             derived_traversables,
@@ -4299,16 +4310,9 @@ enum Frame {
         lhs: RuntimeVal,
         ty: Option<FixedTy>,
     },
-    /// Runs an operator again after forcing the `lazy` list tail that it
-    /// reached (Emet ADR 0134).
-    RetryBinOp {
-        op: BinOp,
-        lhs: RuntimeVal,
-        rhs: RuntimeVal,
-        /// The compared pairs that already counted as steps.
-        counted_pairs: u64,
-        ty: Option<FixedTy>,
-    },
+    /// Continues a comparison after evaluating the thunk that it reached
+    /// (Emet ADR 0147).
+    Compare(Box<ProgramComparison>),
     /// Runs a builtin again after forcing the `lazy` list tail that it
     /// reached (Emet ADR 0134).
     RetryBuiltin {
@@ -7580,24 +7584,11 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::BinOpRhs { op, lhs, ty });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                Ok(StepResult::Next(
-                    self.apply_binop(op, ty, lhs, val, 0, tail)?,
-                ))
+                Ok(StepResult::Next(self.apply_binop(op, ty, lhs, val, tail)?))
             }
-            Frame::RetryBinOp {
-                op,
-                lhs,
-                rhs,
-                counted_pairs,
-                ty,
-            } => Ok(StepResult::Next(self.apply_binop(
-                op,
-                ty,
-                lhs,
-                rhs,
-                counted_pairs,
-                tail,
-            )?)),
+            Frame::Compare(comparison) => {
+                Ok(StepResult::Next(self.resume_comparison(comparison, val)?))
+            }
             Frame::RetryBuiltin {
                 range,
                 name,
@@ -8931,54 +8922,23 @@ impl<'a> Machine<'a> {
         res
     }
 
-    /// Applies a strict operator. When the operator reaches a `lazy` list
-    /// tail that has not been evaluated, the tail is forced and the operator
-    /// runs again (Emet ADR 0134). `counted_pairs` are the compared pairs that
-    /// the earlier runs counted as steps (Emet ADR 0165).
+    /// Applies a strict operator.
     fn apply_binop(
         &mut self,
         op: BinOp,
         ty: Option<FixedTy>,
         lhs: RuntimeVal,
         rhs: RuntimeVal,
-        counted_pairs: u64,
         tail: bool,
     ) -> EvalRes<Control> {
-        if let Some(ty) = ty {
-            let val = integers::arithmetic(op, ty, &lhs, &rhs)?;
-            return Ok(Control::ApplyVal { val, tail });
-        }
-        if !lazy_list_cells_created() {
-            let val = eval_binop(
-                op,
-                lhs,
-                rhs,
-                &self.order,
-                self.effective_config.max_return_spread,
-            )?;
-            return Ok(Control::ApplyVal { val, tail });
-        }
-        let _ = take_pending_lazy_list();
-        let (res, counted_pairs) = self.order.meter.count_pairs_from(counted_pairs, || {
-            eval_binop(
-                op,
-                lhs.clone(),
-                rhs.clone(),
-                &self.order,
-                self.effective_config.max_return_spread,
-            )
-        });
-        if let Some(thunk) = take_pending_lazy_list() {
-            self.kont.push(Frame::RetryBinOp {
-                op,
-                lhs,
-                rhs,
-                counted_pairs,
-                ty,
-            });
-            return self.force_or_continue(RuntimeVal::Thunk(thunk), false);
-        }
-        Ok(Control::ApplyVal { val: res?, tail })
+        let val = if let Some(ty) = ty {
+            integers::arithmetic(op, ty, &lhs, &rhs)?
+        } else if let Some(op) = CompareOp::operator(op) {
+            return self.compare(op, lhs, rhs, tail, None);
+        } else {
+            eval_binop(op, lhs, rhs, self.effective_config.max_return_spread)?
+        };
+        Ok(Control::ApplyVal { val, tail })
     }
 
     fn deep_force_runtime(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
@@ -9258,7 +9218,13 @@ impl<'a> Machine<'a> {
         }
 
         let b_start_us = self.profiler.as_mut().map(|p| p.charge_current());
-        let res = if lazy_list_cells_created() {
+        let res = if let Some(op) = CompareOp::method(name)
+            && args.len() == 2
+        {
+            let mut args = args.into_iter();
+            let (lhs, rhs) = (args.next().unwrap(), args.next().unwrap());
+            self.compare(op, lhs, rhs, tail, range)
+        } else if lazy_list_cells_created() {
             self.eval_builtin_retrying_lazy_lists(range, name, args, tail, counted_pairs)
         } else {
             self.eval_builtin_fn_control_inner(name, args, tail)
@@ -13573,46 +13539,10 @@ impl<'a> Machine<'a> {
         match (name, args) {
             ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
-            ("eq", [a, b]) => {
+            ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
+                let op = CompareOp::method(name).expect("a method that compares");
                 let ord = compare_vals(a, b, &self.order)?;
-                Ok(RuntimeVal::Bool(ord == Ordering::Equal))
-            }
-            ("Eq.neq", [a, b]) => {
-                let ord = compare_vals(a, b, &self.order)?;
-                Ok(RuntimeVal::Bool(ord != Ordering::Equal))
-            }
-            ("compare", [a, b]) => {
-                let ord = compare_vals(a, b, &self.order)?;
-                let v = match ord {
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                    Ordering::Greater => 1,
-                };
-                Ok(RuntimeVal::Int(BigInt::from_i64(v)))
-            }
-            ("Ord.ordering", [a, b]) => {
-                let ord = compare_vals(a, b, &self.order)?;
-                let ctor = match ord {
-                    Ordering::Less => "LT",
-                    Ordering::Equal => "EQ",
-                    Ordering::Greater => "GT",
-                };
-                Ok(RuntimeVal::Data {
-                    type_name: "Ordering".to_owned(),
-                    ctor_name: ctor.to_owned(),
-                    type_module: None,
-                    fields: Fields::default(),
-                    field_names: None,
-                    test_registration: None,
-                })
-            }
-            ("Ord.min", [a, b]) => {
-                let ord = compare_vals(a, b, &self.order)?;
-                Ok(if ord == Ordering::Greater { b } else { a }.clone())
-            }
-            ("Ord.max", [a, b]) => {
-                let ord = compare_vals(a, b, &self.order)?;
-                Ok(if ord == Ordering::Less { b } else { a }.clone())
+                Ok(op.result(ord, a.clone(), b.clone()))
             }
             (
                 "Ord.getDown",
@@ -15958,7 +15888,6 @@ impl<'a> Machine<'a> {
                 BinOp::Sub,
                 b.clone(),
                 a.clone(),
-                &self.order,
                 self.effective_config.max_return_spread,
             ),
             ("Real.toRational", [n]) => Ok(RuntimeVal::Rat(expect_rat(n)?)),
@@ -18341,7 +18270,6 @@ fn eval_binop(
     op: BinOp,
     lhs: RuntimeVal,
     rhs: RuntimeVal,
-    order: &ValueOrder<'_>,
     max_return_spread: Option<u64>,
 ) -> EvalRes<RuntimeVal> {
     match op {
@@ -18372,17 +18300,7 @@ fn eval_binop(
             _ => Err(Machine::err("E02101", "right operand of `:` must be List")),
         },
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let ord = compare_vals(&lhs, &rhs, order)?;
-            let b = match op {
-                BinOp::Eq => ord == Ordering::Equal,
-                BinOp::Ne => ord != Ordering::Equal,
-                BinOp::Lt => ord == Ordering::Less,
-                BinOp::Le => ord != Ordering::Greater,
-                BinOp::Gt => ord == Ordering::Greater,
-                BinOp::Ge => ord != Ordering::Less,
-                _ => unreachable!(),
-            };
-            Ok(RuntimeVal::Bool(b))
+            unreachable!("compared by `Machine::compare`")
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
             let (Some(a), Some(b)) = (to_numeric(&lhs), to_numeric(&rhs)) else {
@@ -18392,201 +18310,6 @@ fn eval_binop(
         }
         BinOp::And | BinOp::Or => unreachable!("short-circuited"),
     }
-}
-
-/// The position of the constructor `ctor` in its type. A name that two modules give
-/// different positions is only listed with the module (see [`unit`]).
-fn ctor_rank(order: &BTreeMap<String, usize>, module: Option<&str>, ctor: &str) -> usize {
-    order
-        .get(ctor)
-        .or_else(|| order.get(&unit::module_ctor_key(module, ctor)))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// Compares two values. Each pair of elements counts as a step (Emet ADR 0165).
-fn compare_vals(a: &RuntimeVal, b: &RuntimeVal, order: &ValueOrder<'_>) -> EvalRes<Ordering> {
-    if let (Some(na), Some(nb)) = (to_numeric(a), to_numeric(b)) {
-        return Ok(na.cmp(&nb));
-    }
-    match (a, b) {
-        (RuntimeVal::Unit, RuntimeVal::Unit) => Ok(Ordering::Equal),
-        (RuntimeVal::Bool(x), RuntimeVal::Bool(y)) => Ok(x.cmp(y)),
-        (RuntimeVal::Char(x), RuntimeVal::Char(y)) => Ok(x.cmp(y)),
-        (RuntimeVal::String(x), RuntimeVal::String(y)) => Ok(x.cmp(y)),
-        (RuntimeVal::Bytes(x), RuntimeVal::Bytes(y))
-        | (RuntimeVal::ByteString(x), RuntimeVal::ByteString(y)) => {
-            Ok(x.as_slice().cmp(y.as_slice()))
-        }
-        (RuntimeVal::Text(x), RuntimeVal::Text(y)) => Ok(x.as_str().cmp(y.as_str())),
-        (RuntimeVal::MapTree(a), RuntimeVal::MapTree(b)) => {
-            let av = a.to_vec();
-            let bv = b.to_vec();
-            for ((ak, av_v), (bk, bv_v)) in av.iter().zip(bv.iter()) {
-                let kc = compare_elems(ak, bk, order)?;
-                if kc != Ordering::Equal {
-                    return Ok(kc);
-                }
-                let vc = compare_elems(av_v, bv_v, order)?;
-                if vc != Ordering::Equal {
-                    return Ok(vc);
-                }
-            }
-            Ok(av.len().cmp(&bv.len()))
-        }
-        (RuntimeVal::SetTree(a), RuntimeVal::SetTree(b)) => {
-            let av = a.to_vec();
-            let bv = b.to_vec();
-            for (x, y) in av.iter().zip(bv.iter()) {
-                let c = compare_elems(x, y, order)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(av.len().cmp(&bv.len()))
-        }
-        (RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)) => {
-            let av = a.to_vec();
-            let bv = b.to_vec();
-            for ((ak, av_v), (bk, bv_v)) in av.iter().zip(bv.iter()) {
-                order.meter.tick_pair()?;
-                let kc = ak.cmp(bk);
-                if kc != Ordering::Equal {
-                    return Ok(kc);
-                }
-                let vc = compare_elems(av_v, bv_v, order)?;
-                if vc != Ordering::Equal {
-                    return Ok(vc);
-                }
-            }
-            Ok(av.len().cmp(&bv.len()))
-        }
-        (RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)) => Ok(a.to_vec().cmp(&b.to_vec())),
-        (RuntimeVal::SeqTree(a), RuntimeVal::SeqTree(b)) => {
-            let av = a.to_vec();
-            let bv = b.to_vec();
-            for (x, y) in av.iter().zip(bv.iter()) {
-                let c = compare_elems(x, y, order)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(av.len().cmp(&bv.len()))
-        }
-        (RuntimeVal::GraphVal(a), RuntimeVal::GraphVal(b)) => {
-            Ok((a.bounds, &a.edge_list).cmp(&(b.bounds, &b.edge_list)))
-        }
-        (RuntimeVal::ArrayVal(a), RuntimeVal::ArrayVal(b)) => {
-            let c1 = compare_elems(&a.lo, &b.lo, order)?;
-            if c1 != Ordering::Equal {
-                return Ok(c1);
-            }
-            let c2 = compare_elems(&a.hi, &b.hi, order)?;
-            if c2 != Ordering::Equal {
-                return Ok(c2);
-            }
-            for (x, y) in a.elems.iter().zip(b.elems.iter()) {
-                let c = compare_elems(x, y, order)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(a.elems.len().cmp(&b.elems.len()))
-        }
-        (RuntimeVal::DenseArrayVal(a), RuntimeVal::DenseArrayVal(b)) => {
-            for (x, y) in a.iter().zip(b.iter()) {
-                let c = compare_elems(x, y, order)?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(a.len().cmp(&b.len()))
-        }
-        (RuntimeVal::Bytes(x), RuntimeVal::Data { type_name, .. }) if type_name == "Bytes" => {
-            compare_vals(&bytes_runtime_data(x), b, order)
-        }
-        (RuntimeVal::Data { type_name, .. }, RuntimeVal::Bytes(y)) if type_name == "Bytes" => {
-            compare_vals(a, &bytes_runtime_data(y), order)
-        }
-        (RuntimeVal::Symbol(x), RuntimeVal::Symbol(y)) => Ok(x.cmp(y)),
-        (
-            RuntimeVal::HostOpaque {
-                type_tag: t1,
-                handle: h1,
-            },
-            RuntimeVal::HostOpaque {
-                type_tag: t2,
-                handle: h2,
-            },
-        ) if t1 == t2 => Ok(h1.cmp(h2)),
-        (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let ord = compare_elems(x, y, order)?;
-                if ord != Ordering::Equal {
-                    return Ok(ord);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (RuntimeVal::List(c1), RuntimeVal::List(c2)) => {
-            let mut cur1 = Rc::clone(c1);
-            let mut cur2 = Rc::clone(c2);
-            loop {
-                match (list_uncons(&cur1), list_uncons(&cur2)) {
-                    (None, None) => return Ok(Ordering::Equal),
-                    (None, Some(_)) => return Ok(Ordering::Less),
-                    (Some(_), None) => return Ok(Ordering::Greater),
-                    (Some((h1, t1)), Some((h2, t2))) => {
-                        let ord = compare_elems(&h1, &h2, order)?;
-                        if ord != Ordering::Equal {
-                            return Ok(ord);
-                        }
-                        cur1 = t1;
-                        cur2 = t2;
-                    }
-                }
-            }
-        }
-        (
-            RuntimeVal::Data {
-                type_name: t1,
-                ctor_name: c1,
-                type_module: m1,
-                fields: f1,
-                ..
-            },
-            RuntimeVal::Data {
-                type_name: t2,
-                ctor_name: c2,
-                type_module: m2,
-                fields: f2,
-                ..
-            },
-        ) if t1 == t2 => {
-            if t1 == "Down" && f1.len() == 1 && f2.len() == 1 {
-                return compare_elems(&f2[0], &f1[0], order);
-            }
-            let o1 = ctor_rank(order.ctor_order, m1.as_deref(), c1);
-            let o2 = ctor_rank(order.ctor_order, m2.as_deref(), c2);
-            if o1 != o2 {
-                return Ok(o1.cmp(&o2));
-            }
-            for (x, y) in f1.iter().zip(f2.iter()) {
-                let ord = compare_elems(x, y, order)?;
-                if ord != Ordering::Equal {
-                    return Ok(ord);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        _ => Err(Machine::err("E02101", "values are not comparable")),
-    }
-}
-
-/// Compares two elements of the values that are being compared.
-fn compare_elems(a: &RuntimeVal, b: &RuntimeVal, order: &ValueOrder<'_>) -> EvalRes<Ordering> {
-    order.meter.tick_pair()?;
-    compare_vals(a, b, order)
 }
 
 fn eval_numeric_binop(

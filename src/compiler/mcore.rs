@@ -6,19 +6,23 @@
 //! (`TotalPure` < `PartialPure` < `ReadOnlyEffect` < `MutOrHostEffect`).
 
 pub(crate) mod appends;
+mod comparisons;
 mod copies;
 mod evidence;
 mod lazy;
 mod numbers;
 mod typeclassopedia;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
+pub use self::comparisons::Comparisons;
+pub(crate) use self::comparisons::{ComparedCtor, order_lit};
 use self::copies::{BodyOrigin, Copies, CopySource};
+pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
+pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
-pub use self::numbers::{NatSide, OperandRepr};
 pub(crate) use self::numbers::{split_typed_name, to_fixed_target};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
@@ -31,6 +35,7 @@ use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
     Pattern, Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
+use crate::type_table::TypeId;
 use crate::typesys::numbers::Signature;
 use crate::typesys::{RecordSite, RecordTarget, ResolvedClassSites};
 
@@ -166,6 +171,8 @@ pub enum PrimOp {
     Le,
     Gt,
     Ge,
+    /// `compare`. The result is the `Int` `-1`, `0`, or `1` (Emet ADR 0147).
+    Compare,
     /// `++` on strings, or on operands whose type lowering does not know.
     Concat,
     /// `++` on lists (Emet ADR 0157).
@@ -192,11 +199,21 @@ impl PrimOp {
             | Self::Le
             | Self::Gt
             | Self::Ge
+            | Self::Compare
             | Self::Concat
             | Self::ListAppend
             | Self::UndecidedAppend
             | Self::Cons => Purity::TotalPure,
         }
+    }
+
+    /// Whether the operator compares its operands.
+    #[must_use]
+    pub const fn compares(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Compare
+        )
     }
 
     /// Returns the textual symbol for IR dumps.
@@ -216,6 +233,7 @@ impl PrimOp {
             Self::Le => "<=",
             Self::Gt => ">",
             Self::Ge => ">=",
+            Self::Compare => "compare",
             Self::Concat | Self::ListAppend | Self::UndecidedAppend => "++",
             Self::Cons => ":",
         }
@@ -584,6 +602,8 @@ pub struct CoreProgram {
     /// Top-level 0-arity bindings that are CAFs (Emet ADR 0134), by function
     /// name, with the index of their origin in `origins`.
     pub cafs: BTreeMap<String, u32>,
+    /// The types of the operands of [`OperandRepr::Structural`].
+    pub comparisons: Comparisons,
 }
 
 /// Optimization pass telemetry reported by `--stats`.
@@ -816,6 +836,10 @@ struct LowerCtx {
     /// The constructors of the standard modules that the modules import, which a
     /// constructor of the user hides (Emet ADR 0157).
     std_ctors: BTreeMap<String, CtorMeta>,
+    /// The types that the program compares by their structure, with the first position.
+    compared: BTreeMap<TypeId, (String, ByteRange)>,
+    /// The functions for the methods of `Eq` and `Ord` that are values, by method and type.
+    comparison_functions: HashMap<(comparisons::Method, OperandRepr), String>,
     append_sites: appends::AppendSites,
     references: Vec<StdReference>,
 }
@@ -1152,6 +1176,8 @@ fn lower_modules_to_mcore_internal(
         current_origin: None,
         generic_origin: None,
         std_ctors: BTreeMap::new(),
+        compared: BTreeMap::new(),
+        comparison_functions: HashMap::new(),
         append_sites: appends::AppendSites::default(),
         references: Vec::new(),
     };
@@ -1632,6 +1658,8 @@ fn lower_modules_to_mcore_internal(
                 ctx.cafs.insert(pfn.core_name.clone(), origin);
             }
             ctx.current_origin = caf_origin;
+            let is_open = ctx.open_fns.contains_key(&pfn.core_name);
+            let growth_of = ctx.copies.first_open_version(&pfn.core_name, is_open);
             let scope = FnLowerScope {
                 module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
@@ -1644,7 +1672,7 @@ fn lower_modules_to_mcore_internal(
                 dict_params: BTreeMap::new(),
                 evidence: Evidence::new(),
                 without_evidence: false,
-                growth_of: None,
+                growth_of,
                 current_copies: BTreeMap::new(),
             };
             let func = lower_function(
@@ -1701,6 +1729,7 @@ fn lower_modules_to_mcore_internal(
     }
     ctx.current_origin = None;
     ctx.lower_copies(&mut bag);
+    let comparisons = ctx.take_comparisons();
     funcs.extend(ctx.extra_funcs);
     let mut references = ctx.references;
     appends::specialize(&mut funcs, &ctx.append_sites, &mut references);
@@ -1734,6 +1763,7 @@ fn lower_modules_to_mcore_internal(
                 ctors,
                 origins: ctx.origins,
                 cafs: ctx.cafs,
+                comparisons,
             },
             func_constraints,
             exports,
@@ -3604,6 +3634,9 @@ fn lower_expr(
     tail_pos: bool,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
+    if let Some(method) = ctx.comparison_method(expr, span, scope, bag) {
+        return Ok(ctx.apply_comparison(method, Vec::new(), false));
+    }
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
         ctx.record_reference(&func, span, scope);
         ctx.ensure_typeclass_builtin(&func);
@@ -3957,10 +3990,13 @@ fn lower_expr(
             other => {
                 let l = lower_spanned_expr(ctx, lhs, scope, false, bag)?;
                 let r = lower_spanned_expr(ctx, rhs, scope, false, bag)?;
-                if matches!(
-                    other,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                ) {
+                // The standard library has no types from the type checker.
+                if !ctx.class_sites.contains_key(&scope.module_id)
+                    && matches!(
+                        other,
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    )
+                {
                     let lhs_ty = infer_expr_type_head(ctx, &lhs.node, scope);
                     let rhs_ty = infer_expr_type_head(ctx, &rhs.node, scope);
                     if matches!(lhs_ty.as_deref(), Some("ByteString" | "Bytes"))
@@ -4001,6 +4037,7 @@ fn lower_expr(
                 }
                 let repr = match other {
                     BinOp::Concat | BinOp::Cons => OperandRepr::Other,
+                    _ if map_binop(*other).compares() => ctx.comparison_repr(span, scope),
                     _ => ctx.operand_repr(span, scope),
                 };
                 Ok(CoreExpr::Prim {
@@ -4623,6 +4660,9 @@ fn lower_app_chain(
         } else {
             lower_spanned_expr(ctx, arg, scope, false, bag)?
         });
+    }
+    if let Some(method) = ctx.comparison_method(head, head_span, scope, bag) {
+        return Ok(ctx.apply_comparison(method, args, tail_pos));
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
         ctx.record_reference(&func, head_span, scope);

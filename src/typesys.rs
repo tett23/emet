@@ -17,7 +17,7 @@ use crate::embed::HostModuleSpec;
 use crate::fixed_int::FixedTy;
 use crate::haskell_import::names::{self, HaskellTypes};
 use crate::haskell_import::{CompiledHaskellBundle, CompiledHaskellDep, HaskellIneligible};
-use crate::instances::{CheckedInstance, DeclaredClasses, Evidence};
+use crate::instances::{CheckedCtor, CheckedData, CheckedInstance, DeclaredClasses, Evidence};
 use crate::module::{
     ImportItems, ModuleId, PackageOrigin, ProjectResolution,
     resolve_project_with_options_and_parallel,
@@ -1510,6 +1510,8 @@ pub(crate) struct ResolvedClassSites {
     /// Projections, updates, extensions and record patterns, and the type each one works on
     /// (Emet ADR 0149).
     pub(crate) records: BTreeMap<ByteRange, RecordSite>,
+    /// The module is one of the standard library, compiled as itself.
+    pub(crate) is_standard: bool,
 }
 
 /// The type that an operation on a record works on (Emet ADR 0149).
@@ -13800,10 +13802,11 @@ pub(crate) fn check_module_for_lowering_with_boundary(
 ) -> ResolvedClassSites {
     crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
     crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
-    check_module_artifacts_internal_with_boundary(
+    let (_, mut sites) = check_module_artifacts_internal_with_boundary(
         file, source, module, bag, profile, true, boundary,
-    )
-    .1
+    );
+    sites.is_standard = matches!(boundary, CompileBoundary::StdlibSelf { .. });
+    sites
 }
 
 fn check_module_artifacts_internal(
@@ -14827,6 +14830,29 @@ fn declared_constraints(constraints: &[ClassConstraint], env: &TypeEnv) -> Vec<(
         .collect()
 }
 
+/// The `data` types whose constructors `env` has, by their [`declared_name`].
+fn declared_data(env: &TypeEnv) -> BTreeMap<String, CheckedData> {
+    let mut data: BTreeMap<String, CheckedData> = BTreeMap::new();
+    let named = |ty: &Ty| with_declared_names(ty, &env.type_modules);
+    for (name, ctor) in env.iter_ctors() {
+        let Some(ty) = head_con_name(&named(&ctor.ret_type)) else {
+            continue;
+        };
+        data.entry(ty)
+            .or_insert_with(|| CheckedData {
+                module: ctor.type_module.clone(),
+                ctors: Vec::new(),
+            })
+            .ctors
+            .push(CheckedCtor {
+                name: name.clone(),
+                fields: ctor.field_types.iter().map(named).collect(),
+                result: named(&ctor.ret_type),
+            });
+    }
+    data
+}
+
 /// Records for the lowerings which classes the names of a module mean (Emet ADR 0155).
 fn record_declared_classes(
     file: &str,
@@ -14847,9 +14873,11 @@ fn record_declared_classes(
         })
         .collect();
     let methods = env.method_classes.clone();
+    let data = declared_data(env);
     if let Some(sites) = env.resolved_class_sites.as_mut() {
         sites.declared.functions = functions;
         sites.declared.methods = methods;
+        sites.declared.data = data;
         sites.declared.source = Some((file.to_owned(), Arc::from(source)));
     }
 }
@@ -15657,7 +15685,12 @@ fn check_module_with_env_repl_allowed_and_profile(
                         args: lowered_args.clone(),
                         span: decl.span,
                     });
-                if let Some(class) = &cinfo.declared
+                // The methods of `Eq` and `Ord` use the instances of the program (Emet ADR 0147).
+                let is_comparison = matches!(class_name.as_str(), "Eq" | "Ord");
+                if let Some(class) = cinfo
+                    .declared
+                    .as_ref()
+                    .or_else(|| is_comparison.then_some(class_name))
                     && env.resolved_class_sites.is_some()
                 {
                     let instance = CheckedInstance {

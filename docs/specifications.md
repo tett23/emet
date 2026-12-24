@@ -825,6 +825,28 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `Int.wrappingAdd8`、`Int.wrappingSub8`、`Int.wrappingMul8` と、`Word` の同じ関数、および 16、32、64 ビットの関数は、数学の結果の下位の桁を返す。
   `Int.wrapToInt8` から `Int.wrapToInt64` と、`Word.wrapToWord8` から `Word.wrapToWord64` は、任意の大きさの `Int` の下位の桁を取る。
 
+  構造を持つ値の比較は、評価器、mSSA VM、ネイティブ、wasm で同じ結果になる（[ADR 0147](adr/0147-compare-structured-values-natively.md)）。
+
+  | 型 | `==` | 順序 |
+  | --- | --- | --- |
+  | `Int`、`Nat`、固定幅の整数 | 値の一致 | 値の大小 |
+  | `Char`、`Bool`、`()` | 値の一致 | 文字の番号の順、`False`、`True` の順、いつも等しい |
+  | `String`、`Text`、`Symbol` | UTF-8 のバイト列の一致 | UTF-8 のバイト列の辞書順 |
+  | `Bytes`、`ByteString` | バイト列の一致 | バイト列の辞書順 |
+  | リスト | 長さと全ての要素の一致 | 辞書順。片方が先頭部分なら、短いほうが小さい |
+  | 組 | 全ての要素の一致 | 先頭の要素から順に比べる |
+  | データ型、名前の付いたレコード | 構築子と全てのフィールドの一致 | その型での構築子の宣言の順、次にフィールドの順 |
+  | `Down a` | 中の値の一致 | 中の値の逆の順 |
+
+  演算子 `==`、`/=`、`<`、`<=`、`>`、`>=` と、要素やフィールドの比較は、いつもこの表に従い、利用者のインスタンスを使わない。
+  `Eq` と `Ord` のメソッドは、比べる値の型そのものにソースに書いたインスタンスがあり、そのメソッドの定義があれば、それを呼び、なければこの表に従う。
+  `compare` は `-1`、`0`、`1` を、`ordering` は `LT`、`EQ`、`GT` を返し、`min` と `max` は、等しいときに一つめの引数を返す。
+  比較は先頭から進み、要素やフィールドのサンクを、比べる直前に評価する。最初の違いより後ろのサンクは評価しない。`List.sort` や `Map` のような組み込みの中の比較は、要素のサンクを評価しない。
+  評価器の演算子とメソッドの比較は、値の入れ子の深さでスタックを使い切らない。ネイティブと wasm では、最後のフィールドのほかの入れ子の深さだけスタックを使い、深さ 2000 までを保証する。
+
+  ネイティブと wasm の比較は、使う型ごとに作る比較関数で計算する。
+  比べる型の中に、関数、Haskell の型、`Map`、`Set`、`Array` のように値の形を持たない標準の型、名前の無いレコードがあれば、ビルドを `E09008`（`cannot compare values of type`）で拒む。一つの比較から 256 種類を超える型の関数が要る型も同じである。`Rat` の比較は `E09002` で拒む。
+
   `Bits` の関数は、`Int` の値を 64 ビットの符号つき整数として扱い、値がその範囲に入らなければ `E04109` で止まる。
   `shiftL` は桁を失うときに止まり、負の量と負のビットの番号も止まる。Haskell は、`shiftL` では桁を捨て、負の量の `rotateL` では逆に回る。
   `rotateL` と `rotateR` は量を 64 で割った余りだけ回し、`shiftR` は量が 64 以上なら `0` か `-1` を返す。
@@ -1174,4 +1196,5 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)（`accepted`）
 - [ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)（`accepted`）
 - [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`accepted`）
+- [ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する](adr/0147-compare-structured-values-natively.md)（`superseded`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
