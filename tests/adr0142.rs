@@ -238,7 +238,8 @@ main = o (up 60 (i 1))",
     // subtrees that `insert` leaves alone would otherwise be chains of calls that wait, and
     // mimoid evaluates a chain of 100,000 calls (10,000 on wasmtime) on the stack, also
     // without Emet. A tree with lazy fields leaves such chains, and mimoid alone
-    // overflows the stack of wasmtime from 963 values on.
+    // overflows the stack of wasmtime from 963 values on. The limit was 989 values before
+    // mimoid ADR 0222, which made each level use 3% more of the stack.
     let tree = |fields: &str| {
         format!(
             "module M (Tree, leaf, insert, size) where

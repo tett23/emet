@@ -153,6 +153,11 @@ fn run_within(mut command: Command, dir: &Path) -> (ExitStatus, String, String) 
 
 /// Builds and runs `src`. `None` when the host has no native target.
 fn compiled(name: &str, src: &str, is_wasm: bool) -> Option<Outcome> {
+    compiled_with(name, src, is_wasm, &[])
+}
+
+/// Like `compiled`, with options for wasmtime.
+fn compiled_with(name: &str, src: &str, is_wasm: bool, options: &[&str]) -> Option<Outcome> {
     let (emit, target) = if is_wasm {
         ("wasm", "wasm32-wasip1")
     } else {
@@ -164,7 +169,7 @@ fn compiled(name: &str, src: &str, is_wasm: bool) -> Option<Outcome> {
     let outcome = build(&dir, src, emit, target).and_then(|artifact| {
         let command = if is_wasm {
             let mut command = Command::new(wasmtime());
-            command.arg("run").arg(artifact);
+            command.arg("run").args(options).arg(artifact);
             command
         } else {
             Command::new(artifact)
@@ -289,6 +294,16 @@ fn adr0158_i2_results_above_the_limit_stop() {
     if let Some(actual) = compiled("narrow", &src, false) {
         assert_eq!(actual, stops("error 12"));
     }
+}
+
+/// The module of a single-threaded program has no limit of its memory, so the host sets it.
+/// The squares before the one that does not fit take most of the time.
+#[test]
+fn adr0158_i1_wasm_stops_at_the_memory_limit_of_the_host() {
+    let src = program("Int", "pow 2 (pow 2 30)");
+    let limit = ["-W", "max-memory-size=67108864"];
+    let actual = compiled_with("memory", &src, true, &limit);
+    assert_eq!(actual, Some(stops("error 4")));
 }
 
 fn power(base: i64, exponent: i64) -> BigInt {
