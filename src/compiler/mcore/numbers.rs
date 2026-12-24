@@ -1,0 +1,397 @@
+//! The representation of the numbers in `mCore` (Emet ADR 0144).
+//!
+//! The type checker records the type of each number operator. A function whose numbers have
+//! the type of a type variable is lowered once for each representation that a reference to
+//! it needs, together with the copies of the constrained functions.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::diagnostic::{ByteRange, DiagnosticBag};
+use crate::fixed_int::FixedTy;
+use crate::instances::Evidence;
+use crate::numeric::BigInt;
+use crate::syntax::{Expr, FunEq, Spanned};
+use crate::type_table::{TypeId, TypeTable};
+use crate::typesys::Ty;
+pub use crate::typesys::numbers::NatSide;
+
+use super::copies::CopySource;
+use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
+
+/// The representation of the operands of a primitive operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperandRepr {
+    /// `Int` and `Nat`.
+    Exact,
+    /// A fixed-width integer. The operand on the side `nat` is a `Nat`.
+    Fixed {
+        ty: FixedTy,
+        nat: NatSide,
+    },
+    Rat,
+    /// `Char`, `Bool`, `()`, and the types that are not numbers.
+    Other,
+    /// The type is not known. The conversion to `mcore-ir` rejects it.
+    Unresolved,
+}
+
+impl OperandRepr {
+    /// A 64-bit integer that the compiler itself uses.
+    pub(crate) const RAW: Self = Self::Fixed {
+        ty: FixedTy::INT64,
+        nat: NatSide::None,
+    };
+
+    /// The purity of `op` on these operands. Arithmetic stops when the result is too large.
+    #[must_use]
+    pub const fn purity(self, op: PrimOp) -> Purity {
+        let stops = match op {
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul => !matches!(self, Self::Rat | Self::Other),
+            PrimOp::Neg => matches!(self, Self::Fixed { .. } | Self::Unresolved),
+            _ => return op.purity(),
+        };
+        if stops {
+            Purity::PartialPure
+        } else {
+            Purity::TotalPure
+        }
+    }
+}
+
+/// The literal of a 64-bit integer that the compiler itself uses.
+pub(super) fn raw_lit(n: i64) -> CoreExpr {
+    CoreExpr::Lit(CoreLit::Fixed {
+        ty: FixedTy::INT64,
+        value: BigInt::from_i64(n),
+    })
+}
+
+/// The builtin that converts an exact integer to `ty`, and stops when it does not fit.
+const TO_FIXED: &str = "__to_fixed::";
+
+/// The type of the result of a builtin that [`TO_FIXED`] starts.
+pub(crate) fn to_fixed_target(name: &str) -> Option<FixedTy> {
+    FixedTy::from_name(name.strip_prefix(TO_FIXED)?)
+}
+
+/// The method `canonical` for the integer type `ty`.
+fn typed_name(canonical: &str, ty: &str) -> String {
+    format!("{canonical}::{ty}")
+}
+
+/// The method and the fixed-width type that a call names. The type is `None` for `Int`.
+pub(crate) fn split_typed_name(name: &str) -> Option<(&str, Option<FixedTy>)> {
+    let (canonical, ty) = name.split_once("::")?;
+    let ty = match ty {
+        "Int" => None,
+        _ => Some(FixedTy::from_name(ty)?),
+    };
+    Some((canonical, ty))
+}
+
+/// The local function that copies are made from.
+pub(super) struct LocalBody {
+    pub(super) eqs: Vec<FunEq>,
+    pub(super) captures: Vec<String>,
+    pub(super) scope: FnLowerScope,
+}
+
+/// The number that `expr` is, when it is a literal.
+fn literal(expr: &Expr) -> Option<BigInt> {
+    match expr {
+        Expr::Nat(n) => Some(BigInt::from_nat(n.clone())),
+        Expr::Neg(inner) => match &inner.node {
+            Expr::Nat(n) => Some(BigInt::from_nat(n.clone()).negate()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl LowerCtx {
+    /// The representation of the numbers at `span`. Without the types of the type checker,
+    /// as in the standard library, a number is an `Int`.
+    pub(super) fn operand_repr(
+        &self,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> OperandRepr {
+        let Some(sites) = self.class_sites.get(&scope.module_id) else {
+            return OperandRepr::Exact;
+        };
+        let Some(operand) = span.and_then(|span| sites.numbers.operands.get(&span)) else {
+            return OperandRepr::Unresolved;
+        };
+        match self.ty_repr(&operand.ty, scope) {
+            OperandRepr::Fixed { ty, .. } => OperandRepr::Fixed {
+                ty,
+                nat: operand.nat,
+            },
+            repr => repr,
+        }
+    }
+
+    fn ty_repr(&self, ty: &Ty, scope: &FnLowerScope) -> OperandRepr {
+        match ty.unlazy().strip_refined() {
+            Ty::Nat | Ty::Int => OperandRepr::Exact,
+            Ty::Rat => OperandRepr::Rat,
+            Ty::Con(name) => named_repr(name),
+            Ty::Var(name) | Ty::Skolem { name, .. } => scope
+                .evidence
+                .get(name)
+                .map_or(OperandRepr::Unresolved, |&ty| {
+                    type_repr(self.copies.types(), ty)
+                }),
+            Ty::Meta { .. } => OperandRepr::Unresolved,
+            _ => OperandRepr::Other,
+        }
+    }
+
+    /// The types of a reference, reduced to what the numbers depend on, so that types with
+    /// one representation share a copy.
+    pub(super) fn number_evidence<'t>(
+        &mut self,
+        types: impl IntoIterator<Item = (&'t String, &'t Ty)>,
+        scope: &FnLowerScope,
+    ) -> Evidence {
+        let table = self.copies.types_mut();
+        let evidence: Evidence = types
+            .into_iter()
+            .map(|(var, ty)| {
+                let ty = table.intern(ty);
+                (var.clone(), table.substitute(ty, &scope.evidence))
+            })
+            .collect();
+        reduced(self.copies.types_mut(), &evidence)
+    }
+
+    /// The copy of the function `function` for the numbers of the reference at `span`.
+    /// `None` when its numbers do not depend on the types of the reference.
+    pub(super) fn number_copy(
+        &mut self,
+        function: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> Option<String> {
+        let arity = self
+            .open_fns
+            .get(function)?
+            .eqs
+            .first()
+            .map_or(0, |eq| eq.params.len());
+        let types = span.and_then(|span| {
+            let sites = self.class_sites.get(&scope.module_id)?;
+            sites.calls.get(&span).cloned()
+        });
+        let Some(types) = types else {
+            // A function without a signature calls itself.
+            return scope.current_copies.get(function).cloned();
+        };
+        let evidence = self.number_evidence(&types, scope);
+        let source = CopySource::Open(function.to_owned());
+        let at = (scope.module_id.clone(), span);
+        Some(self.copy(source, evidence, &format!("{function}__at"), arity, at))
+    }
+
+    /// Adds the types of the type variables without a constraint that the numbers of the
+    /// constrained function `function` depend on.
+    pub(super) fn add_number_types(
+        &mut self,
+        function: &str,
+        span: ByteRange,
+        scope: &FnLowerScope,
+        evidence: &mut Evidence,
+    ) {
+        let types = self.constrained_fns.get(function).and_then(|pending| {
+            let sites = self.class_sites.get(&pending.module_id)?;
+            sites.numbers.is_open(&pending.source_name).then_some(())?;
+            self.class_sites
+                .get(&scope.module_id)?
+                .calls
+                .get(&span)
+                .cloned()
+        });
+        let Some(mut types) = types else {
+            return;
+        };
+        types.retain(|var, _| !evidence.contains_key(var));
+        evidence.extend(self.number_evidence(&types, scope));
+    }
+
+    /// The copy of the function `function` that the reference at `span` needs, with its
+    /// number of parameters.
+    pub(super) fn reference_copy(
+        &mut self,
+        function: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+        bag: &mut DiagnosticBag,
+    ) -> Option<(String, Option<usize>)> {
+        let copy = self
+            .constrained_call(function, span, scope, bag)
+            .or_else(|| self.number_copy(function, span, scope))?;
+        let arity = self.fn_arities.get(&copy).copied();
+        Some((copy, arity))
+    }
+
+    /// The local function `lifted`, or its copy for the numbers of the reference at `span`.
+    pub(super) fn local_function(
+        &mut self,
+        lifted: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> String {
+        let types = span.and_then(|span| {
+            let sites = self.class_sites.get(&scope.module_id)?;
+            sites.numbers.local_calls.get(&span).cloned()
+        });
+        let Some(types) = types else {
+            return scope
+                .current_copies
+                .get(lifted)
+                .map_or(lifted, String::as_str)
+                .to_owned();
+        };
+        let evidence = self.number_evidence(&types, scope);
+        let arity = self.fn_arities.get(lifted).copied().unwrap_or(0);
+        let source = CopySource::Local(lifted.to_owned());
+        let at = (scope.module_id.clone(), span);
+        self.copy(source, evidence, &format!("{lifted}__at"), arity, at)
+    }
+
+    /// Keeps the body of the local function `lifted` when a reference may need a copy.
+    pub(super) fn add_local_body(
+        &mut self,
+        lifted: &str,
+        eqs: &[FunEq],
+        captures: &[String],
+        scope: &FnLowerScope,
+    ) {
+        let has_copies = self
+            .class_sites
+            .get(&scope.module_id)
+            .is_some_and(|sites| !sites.numbers.local_calls.is_empty());
+        if has_copies {
+            let body = LocalBody {
+                eqs: eqs.to_vec(),
+                captures: captures.to_vec(),
+                scope: scope.clone(),
+            };
+            self.local_bodies.insert(lifted.to_owned(), Rc::new(body));
+        }
+    }
+
+    pub(super) fn lower_local_copy(
+        &mut self,
+        lifted: &str,
+        name: &str,
+        evidence: Evidence,
+        bag: &mut DiagnosticBag,
+    ) -> Option<CoreFunc> {
+        let body = self.local_bodies.get(lifted).cloned()?;
+        let mut scope = body.scope.clone();
+        scope.evidence.extend(evidence);
+        scope.growth_of = None;
+        scope
+            .current_copies
+            .insert(lifted.to_owned(), name.to_owned());
+        let mut func = lower_function(self, name, false, None, &body.eqs, &scope, bag).ok()?;
+        func.params.splice(0..0, body.captures.iter().cloned());
+        Some(func)
+    }
+
+    /// The value of `expr` in the place of a fixed-width integer, when the type checker
+    /// found it there.
+    pub(super) fn lower_number(
+        &mut self,
+        expr: &Spanned<Expr>,
+        scope: &FnLowerScope,
+    ) -> Option<LoweredNumber> {
+        let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
+        let converted = numbers.nat_to_fixed.get(&expr.span).copied();
+        let value = literal(&expr.node);
+        let ty = match (converted, &value) {
+            (Some(ty), _) => ty,
+            // The sign belongs to the literal.
+            (None, Some(_)) if matches!(expr.node, Expr::Neg(_)) => {
+                let ty = &numbers.operands.get(&expr.span)?.ty;
+                match self.ty_repr(ty, scope) {
+                    OperandRepr::Fixed { ty, .. } => ty,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(match value {
+            Some(value) => LoweredNumber::Literal(CoreExpr::Lit(CoreLit::Fixed { ty, value })),
+            None => LoweredNumber::Conversion(format!("{TO_FIXED}{ty}")),
+        })
+    }
+
+    /// The method of a number class at `span` for the type of the integers there.
+    pub(super) fn typed_method(
+        &self,
+        canonical: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> Option<(String, usize)> {
+        let is_division = matches!(
+            canonical,
+            "Integral.div" | "Integral.mod" | "Integral.quot" | "Integral.rem"
+        );
+        if !is_division || !self.class_sites.contains_key(&scope.module_id) {
+            return None;
+        }
+        let ty = match self.operand_repr(span, scope) {
+            OperandRepr::Exact => "Int".to_owned(),
+            OperandRepr::Fixed { ty, .. } => ty.to_string(),
+            _ => return None,
+        };
+        Some((typed_name(canonical, &ty), 2))
+    }
+}
+
+/// An expression in the place of a fixed-width integer.
+pub(super) enum LoweredNumber {
+    Literal(CoreExpr),
+    /// The builtin that converts the value.
+    Conversion(String),
+}
+
+fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
+    match types.head_name(ty) {
+        Some("Int" | "Nat") => OperandRepr::Exact,
+        Some("Rat") => OperandRepr::Rat,
+        Some(name) => named_repr(name),
+        None if types.is_open(ty) => OperandRepr::Unresolved,
+        None => OperandRepr::Other,
+    }
+}
+
+/// The types `evidence`, each as one type of its representation.
+pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
+    evidence
+        .iter()
+        .filter_map(|(var, &ty)| {
+            let ty = match type_repr(types, ty) {
+                OperandRepr::Exact => Ty::Int,
+                OperandRepr::Fixed { ty, .. } => Ty::Con(ty.to_string()),
+                OperandRepr::Rat => Ty::Rat,
+                OperandRepr::Other => Ty::Unit,
+                OperandRepr::Unresolved => return None,
+            };
+            Some((var.clone(), types.intern(&ty)))
+        })
+        .collect()
+}
+
+fn named_repr(name: &str) -> OperandRepr {
+    FixedTy::from_name(name).map_or(OperandRepr::Other, |ty| OperandRepr::Fixed {
+        ty,
+        nat: NatSide::None,
+    })
+}
+
+/// The functions without a class constraint whose numbers depend on their type variables.
+pub(super) type OpenFns = BTreeMap<String, super::PendingTopFn>;

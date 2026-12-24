@@ -225,7 +225,7 @@ fn adr0109_i3_emet_lowering_defaults_and_mcore_ir_preserves_v2_hints_and_primops
     // Emet lowering sets unique_params = empty and inline_hint = None, keeping v1 for simple modules.
     let bytes = compile_source_to_mcore_ir(
         "Simple.emet",
-        "pub main :: Int\nmain = 42\n",
+        "pub main :: Bool\nmain = True\n",
         &BuildConfig::default(),
     )
     .expect("compile Simple.emet");

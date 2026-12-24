@@ -3,6 +3,7 @@
 
 pub(crate) mod backend_support;
 mod byte_text_lowering;
+mod exact_int;
 pub mod mcore;
 pub mod mcore_ir;
 pub mod mssa;
@@ -362,6 +363,31 @@ pub struct BuildConfig {
     pub boundary: CompileBoundary,
 }
 
+/// The end that a program adds to the text of an integer that `main` returns. `None` when
+/// the output `emit` for `target` is not a program that prints the value of `main`.
+pub(crate) fn printed_end(target: TargetTriple, emit: EmitKind) -> Option<&'static str> {
+    let is_library = match emit {
+        EmitKind::Exe => false,
+        EmitKind::Obj | EmitKind::StaticLib | EmitKind::SharedLib => true,
+        EmitKind::Auto | EmitKind::Wasm | EmitKind::McoreIr => matches!(
+            target,
+            TargetTriple::Wasm32UnknownUnknown | TargetTriple::Wasm32WasiP2
+        ),
+    };
+    // On wasm32-wasip1, mimoid ends a number with a newline, but not a text.
+    match target {
+        _ if is_library => None,
+        TargetTriple::Wasm32WasiP1 => Some("\n"),
+        _ => Some(""),
+    }
+}
+
+impl BuildConfig {
+    fn printed_end(&self) -> Option<&'static str> {
+        printed_end(self.target, self.emit)
+    }
+}
+
 impl Default for BuildConfig {
     fn default() -> Self {
         Self {
@@ -433,25 +459,26 @@ pub fn compile_package_to_artifacts(
 }
 
 fn compile_lowered_to_artifacts(
-    lowered: LoweredPackage,
+    mut lowered: LoweredPackage,
     config: &BuildConfig,
 ) -> Result<CompiledArtifacts, DiagnosticBag> {
-    let mut core = lowered.program;
     let stats = if config.optimize {
-        optimize_mcore(&mut core)
+        optimize_mcore(&mut lowered.program)
     } else {
         OptimizationStats::default()
     };
     let mut frontend = lower_core_to_mcore_ir_with_haskell(
-        &core,
+        &lowered.program,
         &lowered.func_constraints,
         &[],
+        lowered.exports(config.printed_end()),
         Some(&lowered.compiled_haskell),
     )?;
     backend_support::check_backend_support(&mut frontend, &lowered.references)?;
     let mcor_bytes = frontend.to_binary_bytes()?;
     let mimoid_out =
         compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
+    let core = lowered.program;
     let ssa = lower_mcore_to_mssa(&core).unwrap_or_else(|_| SsaProgram {
         funcs: Vec::new(),
         ctors: core.ctors.clone(),
@@ -1349,10 +1376,12 @@ fn build_single_file_mcore_ir_profiled(
     prof.frontend_timings_us.mcore_lower_and_opt_us = lower_timer.elapsed_us();
 
     let encode_timer = ProfileTimer::start();
-    let frontend = mcore_ir::lower_core_to_mcore_ir_with_options(
+    let frontend = mcore_ir::lower_core_to_mcore_ir_with_haskell(
         &lowered.program,
         &lowered.func_constraints,
         &[],
+        lowered.exports(cfg.printed_end()),
+        None,
     )
     .map_err(|err_bag| {
         let rendered = format_diagnostics(&err_bag, &sm, cfg.format, false);
@@ -1621,6 +1650,7 @@ fn build_package_mcore_ir_profiled(
         &lowered.program,
         &lowered.func_constraints,
         &[],
+        lowered.exports(cfg.printed_end()),
         Some(&lowered.compiled_haskell),
     )
     .map_err(|err_bag| {

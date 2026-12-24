@@ -111,7 +111,7 @@ pub(crate) struct InstanceTable {
 
 #[derive(Debug)]
 pub(crate) enum Selection<'a> {
-    /// The instance, and the types of the variables of its context.
+    /// The instance, and the types of the variables of its head.
     Found(&'a InstanceDecl, Evidence),
     /// A type variable leaves open which instance applies, for this constraint.
     Undetermined(Constraint<TypeId>),
@@ -214,15 +214,10 @@ impl InstanceTable {
                     if let Err(goal) = self.solve(types, &decl.context, &bound, contexts) {
                         return Selection::Undetermined(goal);
                     }
-                    let mut evidence = Evidence::new();
-                    for (_, args) in &decl.context {
-                        for (var, &ty) in &bound {
-                            if args.iter().any(|&arg| types.mentions(arg, var)) {
-                                evidence.insert(var.clone(), types.detach(ty));
-                            }
-                        }
+                    for ty in bound.values_mut() {
+                        *ty = types.detach(*ty);
                     }
-                    return Selection::Found(decl, evidence);
+                    return Selection::Found(decl, bound);
                 }
             }
         }
@@ -335,7 +330,7 @@ mod tests {
     #[test]
     fn adr0155_i4_select_with_type_variables() {
         assert_eq!(select(&boxed(Ty::Int)), Ok((2, "a = Int".to_owned())));
-        assert_eq!(select(&list(var("b"))), Ok((1, String::new())));
+        assert_eq!(select(&list(var("b"))), Ok((1, "a = _".to_owned())));
         // The context of `Box` has an instance whatever `b` is.
         assert_eq!(
             select(&boxed(list(var("b")))),
@@ -349,7 +344,10 @@ mod tests {
     #[test]
     fn adr0155_i4_repeated_variable_needs_equal_types() {
         let pair = |a: Ty, b: Ty| Ty::Tuple(vec![a, b]);
-        assert_eq!(select(&pair(var("b"), var("b"))), Ok((3, String::new())));
+        assert_eq!(
+            select(&pair(var("b"), var("b"))),
+            Ok((3, "a = _".to_owned()))
+        );
         assert_eq!(select(&pair(var("b"), var("c"))), Err("(b, c)".to_owned()));
         assert_eq!(select(&pair(Ty::Int, Ty::Bool)), Err("missing".to_owned()));
     }

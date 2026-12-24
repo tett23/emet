@@ -7,11 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::numeric::BigInt;
-
+use super::numbers::raw_lit;
 use super::{
-    CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreHandler, CoreLit, CoreProgram, CoreRecBinding,
-    CtorMeta, HandlerKind, OptimizationStats, PrimOp, Purity,
+    CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreHandler, CoreProgram, CoreRecBinding, CtorMeta,
+    HandlerKind, OperandRepr, OptimizationStats, PrimOp, Purity,
 };
 
 const EV_TYPE: &str = "__EvVec";
@@ -230,6 +229,7 @@ fn build_ev_lookup_fn() -> CoreFunc {
                 body: CoreExpr::If {
                     cond: Box::new(CoreExpr::Prim {
                         op: PrimOp::Eq,
+                        repr: OperandRepr::RAW,
                         args: vec![CoreExpr::Var(id_var), CoreExpr::Var(op_id.clone())],
                     }),
                     then_br: Box::new(CoreExpr::Var(fn_var)),
@@ -279,11 +279,7 @@ fn ev_cons_expr(op_id: i64, closure: CoreExpr, rest: CoreExpr) -> CoreExpr {
         tag: 1,
         ctor_name: EV_CONS_CTOR.to_owned(),
         field_names: None,
-        fields: vec![
-            CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(op_id))),
-            closure,
-            rest,
-        ],
+        fields: vec![raw_lit(op_id), closure, rest],
     }
 }
 
@@ -1240,10 +1236,7 @@ fn rewrite_expr(
                     name: h_var.clone(),
                     value: Box::new(CoreExpr::App {
                         func: EV_LOOKUP_FN.to_owned(),
-                        args: vec![
-                            CoreExpr::Var(ev.to_owned()),
-                            CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(op_id))),
-                        ],
+                        args: vec![CoreExpr::Var(ev.to_owned()), raw_lit(op_id)],
                         is_tail: false,
                     }),
                     body: Box::new(CoreExpr::CallClosure {
@@ -1371,7 +1364,8 @@ fn rewrite_expr(
                 .map(|a| rewrite_expr(ctx, a, ev_var, local_handlers))
                 .collect(),
         },
-        CoreExpr::Prim { op, args } => CoreExpr::Prim {
+        CoreExpr::Prim { op, repr, args } => CoreExpr::Prim {
+            repr,
             op,
             args: args
                 .into_iter()

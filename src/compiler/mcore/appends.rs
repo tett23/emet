@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{CoreExpr, CoreFunc, PrimOp, StdReference, visit_core_expr_mut};
+use super::{CoreExpr, CoreFunc, OperandRepr, PrimOp, StdReference, visit_core_expr_mut};
 use crate::typesys::{LocalInstance, Ty};
 
 /// The name of a `++` whose operand type is not decided, both in diagnostics and as the
@@ -79,6 +79,7 @@ impl AppendSites {
         }
         CoreExpr::Prim {
             op: operand.op(),
+            repr: OperandRepr::Other,
             args,
         }
     }
@@ -203,6 +204,7 @@ pub(super) fn specialize(
                 let operand = apply(Operand::Var(var.clone()), &subst);
                 *node = CoreExpr::Prim {
                     op: operand.op(),
+                    repr: OperandRepr::Other,
                     args: std::mem::take(args),
                 };
                 return;

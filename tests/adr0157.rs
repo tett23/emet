@@ -20,7 +20,18 @@ use emet::eval::EvalConfig;
 
 /// The functions that the mSSA VM gets in the second stage of ADR 0157, although native and
 /// Wasm programs already run them.
-const LATER_ON_VM: [&str; 1] = ["List.range"];
+const LATER_ON_VM: [&str; 10] = [
+    "List.range",
+    "String.fromInt",
+    "String.fromNat",
+    "Bits.bitAnd",
+    "Bits.bitOr",
+    "Bits.bitXor",
+    "Bits.shiftL",
+    "Bits.shiftR",
+    "Bits.unsignedShiftR",
+    "Bits.wrappingShiftL",
+];
 
 fn vm(source: &str) -> Result<i64, String> {
     compile_and_run_compiled(

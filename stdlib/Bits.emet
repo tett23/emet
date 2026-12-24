@@ -25,3 +25,7 @@ pub bitSize :: Int -> Int
 pub rotateL :: Int -> Int -> Int
 
 pub rotateR :: Int -> Int -> Int
+
+pub unsignedShiftR :: Int -> Int -> Int
+
+pub wrappingShiftL :: Int -> Int -> Int

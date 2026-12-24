@@ -283,6 +283,14 @@ fn adr0099_i3_all_stdlib_files_compile() {
                     failures.push(format!("{rel}: emitted empty MCOR binary"));
                 }
             }
+            // `Ratio.add` and the like use the operators on `Rat`, which compiled code rejects
+            // (Emet ADR 0144).
+            Err(err_bag)
+                if rel == "stdlib/Ratio.emet"
+                    && err_bag
+                        .resolve()
+                        .iter()
+                        .all(|d| d.code().as_str() == "E09002") => {}
             Err(err_bag) => {
                 failures.push(format!(
                     "{rel}: MCOR compile failed: {:?}",

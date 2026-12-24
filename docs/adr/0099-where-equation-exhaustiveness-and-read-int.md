@@ -1,6 +1,6 @@
 # ADR 0099: where 節の複数等式網羅性検査の統合と Read Int インスタンス追加
 
-Status: accepted
+Status: superseded [{"part":"I3 のうち `stdlib/Ratio.emet`","by":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md"],"kind":"replace","note":"`Rat` の演算は `E09002` で拒むので、`stdlib/Ratio.emet` はコンパイルできない。残りのファイルは I3 のとおりコンパイルできる"}]
 
 ## 文脈
 

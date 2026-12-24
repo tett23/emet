@@ -3,17 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::compiler::BuildConfig;
 use crate::compiler::mcore::{
-    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage,
+    CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
     OptimizationStats, PrimOp as CorePrimOp, StdReference, lower_module_to_mcore_for_lowering,
     optimize_mcore,
 };
+use crate::compiler::{BuildConfig, exact_int};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::embed::HostModuleSpec;
-use crate::numeric::{BigInt, BigNat};
+use crate::embed::{HostEffectOpSpec, HostModuleSpec};
+use crate::fixed_int::FixedTy;
+use crate::numeric::BigInt;
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
 use crate::typesys::bare_name;
+use crate::typesys::numbers::Signature;
 
 pub use crate::compiler::mcore::{CycleMode, Purity};
 pub use crate::effects::HandlerKind;
@@ -72,7 +74,7 @@ fn builtin_arity(name: &str) -> Option<usize> {
         "__typeclass_compose_kleisli_apply" => Some(3),
         "__typeclass_cid_op" => Some(0),
         _ if crate::stdlib::category_cid_monad(name).is_some() => Some(0),
-        _ => crate::stdlib::lookup_by_canonical(name).map(|builtin| builtin.arity),
+        _ => exact_int::builtin_arity(name),
     }
 }
 
@@ -1700,14 +1702,45 @@ pub fn lower_core_to_mcore_ir_with_options(
     func_constraints: &BTreeMap<String, Vec<String>>,
     host_modules: &[HostModuleSpec],
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
-    lower_core_to_mcore_ir_with_haskell(program, func_constraints, host_modules, None)
+    let exports = Exports {
+        signatures: &BTreeMap::new(),
+        printed_end: None,
+    };
+    lower_core_to_mcore_ir_with_haskell(program, func_constraints, host_modules, exports, None)
 }
 
 /// Lowers an Emet [`CoreProgram`] and merges compiled Haskell dependencies before validation.
+impl LoweredPackage {
+    /// The public functions of the package. `printed_end` is the end of the
+    /// integer that a program prints.
+    pub(crate) fn exports(&self, printed_end: Option<&'static str>) -> Exports<'_> {
+        Exports {
+            signatures: &self.exports,
+            printed_end,
+        }
+    }
+}
+
+/// The function with the body of the public function `name`, whose own integers are exact
+/// (Emet ADR 0144).
+pub(crate) fn exact_function_name(name: &str) -> String {
+    format!("{name}__exact")
+}
+
+/// How code outside Emet uses the public functions.
+#[derive(Clone, Copy)]
+pub(crate) struct Exports<'a> {
+    /// The types of the public functions with an integer in their type.
+    pub(crate) signatures: &'a BTreeMap<String, Signature>,
+    /// The end of the integer that `main` prints, when the output is a program.
+    pub(crate) printed_end: Option<&'static str>,
+}
+
 pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     program: &CoreProgram,
     func_constraints: &BTreeMap<String, Vec<String>>,
     host_modules: &[HostModuleSpec],
+    exports: Exports<'_>,
     haskell_bundle: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
     let mut opaque_names = BTreeSet::new();
@@ -1744,6 +1777,15 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             }
         }
     }
+    let exported: BTreeMap<&str, &Signature> = program
+        .funcs
+        .iter()
+        .filter_map(|func| {
+            let signature = exports.signatures.get(&func.name)?;
+            (func.is_pub && signature.params.len() == func.params.len())
+                .then_some((func.name.as_str(), signature))
+        })
+        .collect();
     let mut ctx = LowerIrCtx {
         program_ctors: &program.ctors,
         defined_funcs,
@@ -1751,6 +1793,10 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         builtins: BTreeMap::new(),
         next_id: 0,
         bag: DiagnosticBag::new(),
+        integers: exact_int::Builder::default(),
+        builtin_functions: BTreeMap::new(),
+        host_ops: unhandled_host_ops(program, host_modules),
+        exported,
     };
 
     let mut funcs = Vec::with_capacity(program.funcs.len());
@@ -1764,9 +1810,20 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
                 val_type_from_type_expr_with_opaque(ty, &opaque_names)
             });
         let constraints = func_constraints.get(&cf.name).cloned().unwrap_or_default();
+        let signature = ctx.exported.get(cf.name.as_str()).copied();
+        let name = ctx.function_name(&cf.name);
+        if let Some(signature) = signature {
+            let printed_end = exports.printed_end.filter(|_| cf.name == "main");
+            funcs.push(exact_int::exported_function(
+                &cf.name,
+                &name,
+                signature,
+                printed_end,
+            ));
+        }
         funcs.push(FrontendFunc {
-            name: cf.name.clone(),
-            is_pub: cf.is_pub,
+            name,
+            is_pub: cf.is_pub && signature.is_none(),
             params: cf.params.clone(),
             param_types,
             ret_type,
@@ -1779,6 +1836,8 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         });
     }
 
+    funcs.extend(std::mem::take(&mut ctx.builtin_functions).into_values());
+    reject_unresolved(&mut funcs, &mut ctx.builtins, &mut ctx.bag);
     if ctx.bag.has_errors(false) {
         return Err(ctx.bag);
     }
@@ -1789,18 +1848,22 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     // refers to, such as `main`, is not listed, and a module without
     // `BlackholeAt` thunks or listed CAFs carries no origins and keeps its
     // bytes (Emet ADR 0134, 0135).
-    let referenced = referenced_func_names(&funcs);
+    let referenced = referenced_func_names(
+        funcs
+            .iter()
+            .filter(|func| !ctx.exported.contains_key(func.name.as_str())),
+    );
     let cafs: Vec<FrontendCafDecl> = program
         .funcs
         .iter()
         .filter(|cf| {
             cf.params.is_empty()
                 && cf.purity != Purity::MutOrHostEffect
-                && referenced.contains(&cf.name)
+                && referenced.contains(&ctx.function_name(&cf.name))
         })
         .filter_map(|cf| {
             program.cafs.get(&cf.name).map(|o| FrontendCafDecl {
-                func: cf.name.clone(),
+                func: ctx.function_name(&cf.name),
                 origin: Some(*o),
             })
         })
@@ -1830,11 +1893,60 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         crate::haskell_import::merge_haskell_into_frontend(&mut module, bundle)?;
     }
     super::byte_text_lowering::lower_byte_text_builtins(&mut module);
+    add_integer_helpers(&mut module);
     if module.has_v2_features() {
         module.schema_version = MCORE_IR_SCHEMA_VERSION_V2;
     }
     module.validate()?;
     Ok(module)
+}
+
+/// Adds the functions on integers that the module calls, with their builtins and
+/// constructors.
+fn add_integer_helpers(module: &mut FrontendCoreModule) {
+    module.funcs.extend(exact_int::helpers(&module.funcs));
+    let mut stops = BTreeSet::new();
+    for func in &module.funcs {
+        visit_frontend_expr(&func.body, &mut |expr| {
+            if let FrontendExpr::BuiltinCall { name, .. } = expr
+                && exact_int::STOPS.contains(&name.as_str())
+            {
+                stops.insert(name.clone());
+            }
+        });
+    }
+    for builtin in &module.builtins {
+        stops.remove(&builtin.name);
+    }
+    module
+        .builtins
+        .extend(stops.into_iter().map(|name| FrontendBuiltin {
+            name,
+            arity: 0,
+            kind: BuiltinKind::Stub,
+        }));
+    super::byte_text_lowering::add_used_ctors(module);
+}
+
+/// The operations of `host_modules` that no handler of the program handles.
+fn unhandled_host_ops<'a>(
+    program: &CoreProgram,
+    host_modules: &'a [HostModuleSpec],
+) -> BTreeMap<(String, String), &'a HostEffectOpSpec> {
+    if host_modules.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut handled = BTreeSet::new();
+    for func in &program.funcs {
+        super::mcore::handled_ops(&func.body, &mut handled);
+    }
+    host_modules
+        .iter()
+        .flat_map(|module| &module.effects)
+        .flat_map(|effect| effect.ops.iter().map(move |op| (&effect.name, op)))
+        .filter(|(_, op)| !handled.contains(&op.op))
+        .map(|(effect, op)| ((effect.clone(), op.op.clone()), op))
+        .collect()
 }
 
 /// Intermediate artifacts produced when emitting `mcore-ir v1`/`v2` from an Emet [`Module`].
@@ -1874,6 +1986,7 @@ pub fn emit_mcore_ir_from_lowered_with_host(
         &lowered.program,
         &lowered.func_constraints,
         host_modules,
+        lowered.exports(config.printed_end()),
         Some(&lowered.compiled_haskell),
     )?;
     let binary = frontend.to_binary_bytes()?;
@@ -1957,6 +2070,13 @@ struct LowerIrCtx<'a> {
     builtins: BTreeMap<String, FrontendBuiltin>,
     next_id: usize,
     bag: DiagnosticBag,
+    integers: exact_int::Builder,
+    /// The functions that call a builtin with conversions, by name.
+    builtin_functions: BTreeMap<String, FrontendFunc>,
+    /// The operations of the host that no handler of the program handles.
+    host_ops: BTreeMap<(String, String), &'a HostEffectOpSpec>,
+    /// The public functions that code outside Emet calls with 64-bit integers.
+    exported: BTreeMap<&'a str, &'a Signature>,
 }
 
 impl<'a> LowerIrCtx<'a> {
@@ -2015,44 +2135,9 @@ impl<'a> LowerIrCtx<'a> {
         match lit {
             CoreLit::Unit => FrontendExpr::UnitLit,
             CoreLit::Bool(b) => FrontendExpr::BoolLit(*b),
-            CoreLit::Int(n) => {
-                if let Some(v) = bigint_to_i64(n) {
-                    FrontendExpr::IntLit(v)
-                } else {
-                    let (neg, words) = n.to_sign_and_u64_words();
-                    if words.len() <= MAX_EXACT_INT_WORDS {
-                        FrontendExpr::BigIntLit { neg, words }
-                    } else {
-                        self.bag.push(Diagnostic::error(
-                            CODE_INT_OVERFLOW,
-                            mcore_ir_span(),
-                            format!(
-                                "integer literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
-                            ),
-                        ));
-                        FrontendExpr::IntLit(0)
-                    }
-                }
-            }
-            CoreLit::Nat(n) => {
-                if let Some(v) = bignat_to_i64(n) {
-                    FrontendExpr::IntLit(v)
-                } else {
-                    let words = n.to_u64_words();
-                    if words.len() <= MAX_EXACT_INT_WORDS {
-                        FrontendExpr::BigIntLit { neg: false, words }
-                    } else {
-                        self.bag.push(Diagnostic::error(
-                            CODE_INT_OVERFLOW,
-                            mcore_ir_span(),
-                            format!(
-                                "natural literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
-                            ),
-                        ));
-                        FrontendExpr::IntLit(0)
-                    }
-                }
-            }
+            CoreLit::Int(n) => self.lower_integer(n),
+            CoreLit::Nat(n) => self.lower_integer(&BigInt::from_nat(n.clone())),
+            CoreLit::Fixed { ty, value } => exact_int::fixed_lit(*ty, value),
             CoreLit::Rat(r) => {
                 self.bag.push(Diagnostic::error(
                     CODE_UNSUPPORTED_RAT,
@@ -2064,6 +2149,89 @@ impl<'a> LowerIrCtx<'a> {
             CoreLit::Char(c) => FrontendExpr::IntLit(i64::from(*c as u32)),
             CoreLit::String(s) => FrontendExpr::StrLit(s.clone()),
             CoreLit::Symbol(s) => FrontendExpr::StrLit(format!(":{s}")),
+        }
+    }
+
+    /// The name of the function `name` of Emet. A public function with integers has the
+    /// name of its function for the outside.
+    fn function_name(&self, name: &str) -> String {
+        if self.exported.contains_key(name) {
+            exact_function_name(name)
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// The exact integer `n`. The size has a limit (Emet ADR 0144).
+    fn lower_integer(&mut self, n: &BigInt) -> FrontendExpr {
+        if n.to_sign_and_u64_words().1.len() > MAX_EXACT_INT_WORDS {
+            self.bag.push(Diagnostic::error(
+                CODE_INT_OVERFLOW,
+                mcore_ir_span(),
+                format!(
+                    "integer literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
+                ),
+            ));
+            return FrontendExpr::IntLit(0);
+        }
+        exact_int::lit(n)
+    }
+
+    /// Calls the builtin `name` of the runtime system or of the code generator.
+    fn call_builtin(&mut self, name: &str, args: Vec<FrontendExpr>) -> FrontendExpr {
+        if let Some(prim) = lower_mutable_prim(name, &args) {
+            return prim;
+        }
+        self.ensure_builtin(name, args.len(), BuiltinKind::Stub);
+        FrontendExpr::BuiltinCall {
+            name: name.to_owned(),
+            args,
+        }
+    }
+
+    /// The function for the builtin `name` as a value.
+    fn builtin_value(&mut self, name: &str, arity: usize) -> String {
+        let function = exact_int::builtin_function_name(name);
+        if self.builtin_functions.contains_key(&function) {
+            return function;
+        }
+        let built = exact_int::builtin_function(name, arity, |args| self.call_builtin(name, args));
+        match built {
+            Some(built) => {
+                self.builtin_functions.insert(function.clone(), built);
+                function
+            }
+            None => {
+                self.ensure_builtin(name, arity, BuiltinKind::Stub);
+                name.to_owned()
+            }
+        }
+    }
+
+    fn lower_perform(
+        &mut self,
+        effect: Option<&String>,
+        op: &str,
+        args: &[CoreExpr],
+    ) -> FrontendExpr {
+        let args = args.iter().map(|a| self.lower_expr(a)).collect();
+        let perform = |args| FrontendExpr::Perform {
+            eff: effect.cloned(),
+            op: op.to_owned(),
+            args,
+        };
+        let spec = self
+            .host_ops
+            .iter()
+            .find_map(|((host_effect, host_op), spec)| {
+                let is_effect = effect.is_none_or(|effect| effect == host_effect);
+                (is_effect && host_op == op).then_some(*spec)
+            });
+        match spec {
+            Some(spec) => {
+                exact_int::host_call(&mut self.integers, &spec.args, &spec.ret, args, perform)
+            }
+            None => perform(args),
         }
     }
 
@@ -2121,7 +2289,7 @@ impl<'a> LowerIrCtx<'a> {
                 name: name.clone(),
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
             },
-            CoreExpr::Prim { op, args } => self.lower_prim(*op, args),
+            CoreExpr::Prim { op, repr, args } => self.lower_prim(*op, *repr, args),
             CoreExpr::MakeCon {
                 tag,
                 ctor_name,
@@ -2206,18 +2374,25 @@ impl<'a> LowerIrCtx<'a> {
             } => {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
-                if !self.defined_funcs.contains(func)
-                    && let Some(prim) = lower_mutable_prim(func, &lowered_args)
-                {
-                    prim
-                } else if !self.defined_funcs.contains(func)
-                    && let Some(arity) = builtin_arity(func)
-                {
-                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
-                    FrontendExpr::BuiltinCall {
-                        name: func.clone(),
+                if self.defined_funcs.contains(func) {
+                    return FrontendExpr::App {
+                        func: self.function_name(func),
                         args: lowered_args,
-                    }
+                        is_tail: *is_tail,
+                    };
+                }
+                let mut integers = std::mem::take(&mut self.integers);
+                let converted =
+                    exact_int::builtin_call(&mut integers, func, lowered_args.clone(), |args| {
+                        self.call_builtin(func, args)
+                    });
+                self.integers = integers;
+                if let Some(converted) = converted {
+                    converted
+                } else if builtin_arity(func).is_some()
+                    || lower_mutable_prim(func, &lowered_args).is_some()
+                {
+                    self.call_builtin(func, lowered_args)
                 } else {
                     FrontendExpr::App {
                         func: func.clone(),
@@ -2227,13 +2402,14 @@ impl<'a> LowerIrCtx<'a> {
                 }
             }
             CoreExpr::Closure { func, captures } => {
-                if !self.defined_funcs.contains(func)
-                    && let Some(arity) = builtin_arity(func)
-                {
-                    self.ensure_builtin(func, arity, BuiltinKind::Stub);
-                }
+                let func = match builtin_arity(func) {
+                    Some(arity) if !self.defined_funcs.contains(func) => {
+                        self.builtin_value(func, arity)
+                    }
+                    _ => self.function_name(func),
+                };
                 FrontendExpr::Closure {
-                    func: func.clone(),
+                    func,
                     captures: captures.iter().map(|c| self.lower_expr(c)).collect(),
                 }
             }
@@ -2246,11 +2422,7 @@ impl<'a> LowerIrCtx<'a> {
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                 is_tail: *is_tail,
             },
-            CoreExpr::Perform { effect, op, args } => FrontendExpr::Perform {
-                eff: effect.clone(),
-                op: op.clone(),
-                args: args.iter().map(|a| self.lower_expr(a)).collect(),
-            },
+            CoreExpr::Perform { effect, op, args } => self.lower_perform(effect.as_ref(), op, args),
             CoreExpr::Handle {
                 body,
                 handlers,
@@ -2301,10 +2473,36 @@ impl<'a> LowerIrCtx<'a> {
         }
     }
 
-    fn lower_prim(&mut self, op: CorePrimOp, args: &[CoreExpr]) -> FrontendExpr {
+    fn lower_prim(&mut self, op: CorePrimOp, repr: OperandRepr, args: &[CoreExpr]) -> FrontendExpr {
         let lowered_args: Vec<FrontendExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
         let has_str = args.iter().any(is_string_core_expr)
             || lowered_args.iter().any(is_string_frontend_expr);
+        // Code that the type checker did not see has no types.
+        let is_number = !has_str && !args.iter().any(is_raw_lit);
+        match repr {
+            OperandRepr::Rat | OperandRepr::Exact | OperandRepr::Fixed { .. }
+                if op == CorePrimOp::Div || repr == OperandRepr::Rat =>
+            {
+                self.bag.push(Diagnostic::error(
+                    CODE_UNSUPPORTED_RAT,
+                    mcore_ir_span(),
+                    format!("operator `{op}` on rational numbers is not supported in mcore-ir"),
+                ));
+                return FrontendExpr::UnitLit;
+            }
+            OperandRepr::Exact if is_number => return self.integers.exact_op(op, lowered_args),
+            OperandRepr::Fixed { ty, nat } if is_number => {
+                return self.integers.fixed_op(op, ty, nat, lowered_args);
+            }
+            OperandRepr::Unresolved if is_number => {
+                self.ensure_builtin(UNRESOLVED, lowered_args.len(), BuiltinKind::Stub);
+                return FrontendExpr::BuiltinCall {
+                    name: UNRESOLVED.to_owned(),
+                    args: lowered_args,
+                };
+            }
+            _ => {}
+        }
         match op {
             CorePrimOp::Add => FrontendExpr::Prim {
                 op: FrontendPrimOp::Add,
@@ -2590,23 +2788,6 @@ impl<'a> LowerIrCtx<'a> {
     }
 }
 
-fn bignat_to_i64(n: &BigNat) -> Option<i64> {
-    n.to_u64().and_then(|u| i64::try_from(u).ok())
-}
-
-fn bigint_to_i64(n: &BigInt) -> Option<i64> {
-    let mag = n.magnitude().to_u64()?;
-    if n.is_neg() {
-        if mag == i64::MIN.unsigned_abs() {
-            Some(i64::MIN)
-        } else {
-            i64::try_from(mag).ok().map(|v| -v)
-        }
-    } else {
-        i64::try_from(mag).ok()
-    }
-}
-
 fn lower_mutable_prim(func: &str, args: &[FrontendExpr]) -> Option<FrontendExpr> {
     let op = match (func, args.len()) {
         ("ST.newSTRef" | "Mut.newMutRef", 1) => FrontendPrimOp::RefNew,
@@ -2627,13 +2808,13 @@ fn lower_mutable_prim(func: &str, args: &[FrontendExpr]) -> Option<FrontendExpr>
 fn is_zero_lit(expr: &CoreExpr) -> bool {
     match expr {
         CoreExpr::Lit(CoreLit::Nat(n)) => n.is_zero(),
-        CoreExpr::Lit(CoreLit::Int(n)) => n.is_zero(),
+        CoreExpr::Lit(CoreLit::Int(n) | CoreLit::Fixed { value: n, .. }) => n.is_zero(),
         _ => false,
     }
 }
 
 fn extract_constraint_pred(cond: &CoreExpr) -> Option<ConstraintPred> {
-    let CoreExpr::Prim { op, args } = cond else {
+    let CoreExpr::Prim { op, args, .. } = cond else {
         return None;
     };
     if args.len() != 2 {
@@ -2653,6 +2834,87 @@ fn extract_constraint_pred(cond: &CoreExpr) -> Option<ConstraintPred> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether `expr` is a literal of a type that is not a number.
+fn is_raw_lit(expr: &CoreExpr) -> bool {
+    matches!(
+        expr,
+        CoreExpr::Lit(CoreLit::Char(_) | CoreLit::Bool(_) | CoreLit::Unit)
+    )
+}
+
+/// Calls of this builtin stand for the operators whose operands have an unknown type.
+const UNRESOLVED: &str = "__unresolved_number_type";
+
+/// Rejects the operators whose operands have an unknown type in the functions that the
+/// program uses, and removes the other functions with such operators (Emet ADR 0144).
+fn reject_unresolved(
+    funcs: &mut Vec<FrontendFunc>,
+    builtins: &mut BTreeMap<String, FrontendBuiltin>,
+    bag: &mut DiagnosticBag,
+) {
+    if !builtins.contains_key(UNRESOLVED) {
+        return;
+    }
+    let is_unresolved = |func: &FrontendFunc| {
+        expr_any(
+            &func.body,
+            &|expr| matches!(expr, FrontendExpr::BuiltinCall { name, .. } if name == UNRESOLVED),
+        )
+    };
+    let by_name: BTreeMap<&str, &FrontendFunc> = funcs
+        .iter()
+        .map(|func| (func.name.as_str(), func))
+        .collect();
+    let has_main = by_name.contains_key("main");
+    let mut queue: Vec<&FrontendFunc> = funcs
+        .iter()
+        .filter(|func| {
+            if has_main {
+                func.name == "main"
+            } else {
+                func.is_pub
+            }
+        })
+        .collect();
+    let mut used: BTreeSet<&str> = queue.iter().map(|func| func.name.as_str()).collect();
+    while let Some(func) = queue.pop() {
+        if is_unresolved(func) {
+            bag.push(
+                Diagnostic::error(
+                    CODE_INVALID_MODULE,
+                    mcore_ir_span(),
+                    format!(
+                        "cannot compile `{}`: the type of the values that an operator calculates with or compares is not known",
+                        func.name.trim_end_matches("__exact")
+                    ),
+                )
+                .with_help("give the function a type without a type variable"),
+            );
+        }
+        visit_frontend_expr(&func.body, &mut |expr| {
+            let (FrontendExpr::App { func: name, .. } | FrontendExpr::Closure { func: name, .. }) =
+                expr
+            else {
+                return;
+            };
+            if let Some(func) = by_name.get(name.as_str())
+                && used.insert(func.name.as_str())
+            {
+                queue.push(func);
+            }
+        });
+    }
+    let unused: BTreeSet<String> = funcs
+        .iter()
+        .filter(|func| !func.is_pub && !used.contains(func.name.as_str()) && is_unresolved(func))
+        .map(|func| func.name.clone())
+        .collect();
+    funcs.retain(|func| !unused.contains(&func.name));
+    if !funcs.iter().any(is_unresolved) {
+        builtins.remove(UNRESOLVED);
     }
 }
 
@@ -2678,7 +2940,9 @@ fn val_type_from_type_expr_with_opaque(
     match ty {
         TypeExpr::Unit => FrontendValType::Scalar,
         TypeExpr::Con(name) => match name.as_str() {
-            "Int" | "Nat" | "Bool" | "Char" | "Unit" => FrontendValType::Scalar,
+            "Int" | "Nat" => FrontendValType::SmallInt,
+            "Bool" | "Char" | "Unit" => FrontendValType::Scalar,
+            name if FixedTy::from_name(name).is_some() => FrontendValType::Scalar,
             "String" | "Symbol" => FrontendValType::HeapPtr,
             other if opaque_names.contains(other) => FrontendValType::HostOpaque,
             _ => FrontendValType::Unknown,
@@ -2703,6 +2967,7 @@ fn val_type_from_type_str(raw: &str, opaque_names: &BTreeSet<String>) -> Fronten
     }
     match trimmed {
         "Int" | "Nat" | "Bool" | "Char" | "Unit" | "()" => FrontendValType::Scalar,
+        name if FixedTy::from_name(name).is_some() => FrontendValType::Scalar,
         "String" | "Symbol" => FrontendValType::HeapPtr,
         s if s.contains("->") || (s.starts_with('(') && s.ends_with(')')) => {
             FrontendValType::HeapPtr
@@ -3043,7 +3308,7 @@ fn expr_has_mut_exc_v2(root: &FrontendExpr) -> bool {
 }
 
 /// Names of the functions that a body refers to by `Var` or by `App`.
-fn referenced_func_names(funcs: &[FrontendFunc]) -> BTreeSet<String> {
+fn referenced_func_names<'f>(funcs: impl Iterator<Item = &'f FrontendFunc>) -> BTreeSet<String> {
     let names = std::cell::RefCell::new(BTreeSet::new());
     for f in funcs {
         expr_any(&f.body, &|e| {
@@ -5812,6 +6077,92 @@ fn demote_escaped_tail_resumptive_handlers(funcs: &mut [FrontendFunc]) {
 
     for f in funcs.iter_mut() {
         demote_handlers_in_expr(&mut f.body, &escaped_ops);
+    }
+}
+
+/// Visits `expr` and all expressions in it, without recursion.
+pub(super) fn visit_frontend_expr<'e>(
+    expr: &'e FrontendExpr,
+    visit: &mut impl FnMut(&'e FrontendExpr),
+) {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        visit(expr);
+        match expr {
+            FrontendExpr::RecordMake { fields } => {
+                stack.extend(fields.iter().map(|(_, field)| field));
+            }
+            FrontendExpr::RecordGet { record, .. } => stack.push(record),
+            FrontendExpr::RecordSet { record, value, .. } => {
+                stack.push(record);
+                stack.push(value);
+            }
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
+            | FrontendExpr::FloatLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. }
+            | FrontendExpr::LetThunk { value, body, .. }
+            | FrontendExpr::While { cond: value, body }
+            | FrontendExpr::Join {
+                body: value,
+                cont: body,
+                ..
+            }
+            | FrontendExpr::TryCatch {
+                body: value,
+                handler: body,
+                ..
+            } => stack.extend([&**value, &**body]),
+            FrontendExpr::LetRec { bindings, body } => {
+                stack.extend(bindings.iter().map(|binding| &*binding.value));
+                stack.push(body);
+            }
+            FrontendExpr::Force(inner)
+            | FrontendExpr::Resume(inner)
+            | FrontendExpr::Throw(inner)
+            | FrontendExpr::Assume { body: inner, .. } => stack.push(inner),
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::HostCall { args, .. }
+            | FrontendExpr::Perform { args, .. }
+            | FrontendExpr::MakeCon { fields: args, .. }
+            | FrontendExpr::Closure { captures: args, .. } => stack.extend(args),
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.push(closure);
+                stack.extend(args);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                stack.push(scrutinee);
+                stack.extend(alts.iter().map(|alt| &alt.body));
+                stack.extend(default.as_deref());
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => stack.extend([&**cond, &**then_br, &**else_br]),
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                stack.push(body);
+                stack.extend(handlers.iter().map(|handler| &handler.body));
+                stack.extend(ret.as_ref().map(|(_, body)| &**body));
+            }
+        }
     }
 }
 

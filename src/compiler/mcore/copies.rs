@@ -14,6 +14,7 @@ use crate::syntax::{ClassMethodSig, FunEq, Spanned, TypeExpr, TypeParam};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::{ResolvedClassSites, bare_name, ty_has_meta};
 
+use super::numbers::reduced;
 use super::{
     FnLowerScope, LowerCtx, PackageModuleInput, PendingTopFn, collect_param_type_heads,
     constraint_vars, extract_type_constraints, lower_function, return_type_after_arity,
@@ -48,6 +49,10 @@ pub(super) enum CopySource {
         function: String,
         head: String,
     },
+    /// A function without a constraint whose numbers depend on its type variables.
+    Open(String),
+    /// A local function whose numbers depend on its type variables.
+    Local(String),
 }
 
 /// Where the body of a method is written.
@@ -155,6 +160,10 @@ impl Copies {
             measured: BTreeSet::new(),
             endless: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn types(&self) -> &TypeTable {
+        &self.types
     }
 
     pub(super) fn types_mut(&mut self) -> &mut TypeTable {
@@ -453,14 +462,21 @@ impl LowerCtx {
             name: name.to_owned(),
         };
         if let Some(body) = methods.get(&(instance.id.clone(), name.to_owned())) {
-            if instance.context.is_empty() {
-                return Some(Target::Function(body.core_name.clone()));
-            }
             let source = CopySource::Method {
                 instance: instance.id.clone(),
                 method: name.to_owned(),
             };
-            return Some(copy(source, evidence, body));
+            let vars = instance.context_vars(types);
+            let (mut context, others): (Evidence, Evidence) = evidence
+                .into_iter()
+                .partition(|(var, _)| vars.contains(var));
+            if sites.numbers.is_open(name) {
+                context.extend(reduced(types, &others));
+            }
+            if context.is_empty() {
+                return Some(Target::Function(body.core_name.clone()));
+            }
+            return Some(copy(source, context, body));
         }
         let DefaultBody { body, vars, .. } = defaults.get(&(class.clone(), name.to_owned()))?;
         let mut evidence = Evidence::new();
@@ -494,7 +510,10 @@ impl LowerCtx {
         scope: &FnLowerScope,
         bag: &mut DiagnosticBag,
     ) -> Option<String> {
-        let target = self.function_target(function, span?, scope)?;
+        let mut target = self.function_target(function, span?, scope)?;
+        if let Target::Copy { evidence, .. } = &mut target {
+            self.add_number_types(function, span?, scope, evidence);
+        }
         self.use_target(target, function, span, scope, bag)
     }
 
@@ -676,7 +695,9 @@ impl LowerCtx {
                     .get(function)
                     .map_or(function, |pending| &pending.source_name),
                 CopySource::Method { method, .. } | CopySource::Default { method, .. } => method,
-                CopySource::Head { function, .. } => function,
+                CopySource::Head { function, .. }
+                | CopySource::Open(function)
+                | CopySource::Local(function) => function,
             };
             let message =
                 format!("cannot compile `{name}`: type variable `{var}` grows without bound");
@@ -688,7 +709,7 @@ impl LowerCtx {
     }
 
     /// The name of the copy of `source` for `evidence`, which the queue lowers.
-    fn copy(
+    pub(super) fn copy(
         &mut self,
         source: CopySource,
         evidence: Evidence,
@@ -758,6 +779,13 @@ impl LowerCtx {
                     };
                     self.lower_function_copy(&pending, name, head, evidence, bag)
                 }
+                CopySource::Open(function) => {
+                    let Some(pending) = self.open_fns.get(function).cloned() else {
+                        continue;
+                    };
+                    self.lower_function_copy(&pending, name, None, evidence, bag)
+                }
+                CopySource::Local(function) => self.lower_local_copy(function, name, evidence, bag),
                 CopySource::Method { instance, method } => {
                     let key = (instance.clone(), method.clone());
                     let body = self.copies.methods.get(&key).cloned();
@@ -830,6 +858,7 @@ impl LowerCtx {
             spec_type_map,
             evidence,
             without_evidence,
+            current_copies: BTreeMap::from([(pending.core_name.clone(), name.to_owned())]),
             ..FnLowerScope::default()
         };
         lower_function(self, name, false, return_type, &pending.eqs, &scope, bag).ok()

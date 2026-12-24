@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::exact_int::builtin_function_name;
 use super::mcore::StdReference;
-use super::mcore_ir::{FrontendCoreModule, FrontendExpr, expr_any};
+use super::mcore_ir::{FrontendCoreModule, FrontendExpr, exact_function_name, expr_any};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 
 const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
@@ -123,18 +124,30 @@ pub(crate) fn check_backend_support(
 
     let mut found: BTreeMap<(String, usize, usize, &str), &StdReference> = BTreeMap::new();
     for reference in references {
-        let Some(uses) = graph.uses.get(&reference.caller) else {
+        // The body of a public function with integers has its own function.
+        let exact = exact_function_name(&reference.caller);
+        let Some((caller, uses)) = [&exact, &reference.caller]
+            .into_iter()
+            .find_map(|name| graph.uses.get_key_value(name))
+        else {
             continue;
         };
-        if !reachable.contains(reference.caller.as_str()) {
+        if !reachable.contains(caller.as_str()) {
             continue;
         }
         let names: BTreeSet<&str> = if uses.unsupported.contains(&reference.callee) {
             BTreeSet::from([reference.callee.as_str()])
-        } else if uses.funcs.contains(&reference.callee) {
-            graph.unsupported_from(&graph.reachable(std::iter::once(reference.callee.as_str())))
         } else {
-            continue;
+            // A builtin with integers is a value through a function that converts them
+            // (Emet ADR 0144).
+            let converts = builtin_function_name(&reference.callee);
+            let Some(callee) = [&reference.callee, &converts]
+                .into_iter()
+                .find_map(|name| uses.funcs.get(name))
+            else {
+                continue;
+            };
+            graph.unsupported_from(&graph.reachable(std::iter::once(callee.as_str())))
         };
         let file = reference
             .span

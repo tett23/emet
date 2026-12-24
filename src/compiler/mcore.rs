@@ -9,6 +9,7 @@ pub(crate) mod appends;
 mod copies;
 mod evidence;
 mod lazy;
+mod numbers;
 mod typeclassopedia;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +17,13 @@ use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
 use self::copies::{BodyOrigin, Copies, CopySource};
+use self::numbers::{LocalBody, LoweredNumber, OpenFns};
+pub use self::numbers::{NatSide, OperandRepr};
+pub(crate) use self::numbers::{split_typed_name, to_fixed_target};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
+use crate::fixed_int::FixedTy;
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -26,6 +31,7 @@ use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
     Pattern, Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
+use crate::typesys::numbers::Signature;
 use crate::typesys::{RecordSite, RecordTarget, ResolvedClassSites};
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
@@ -230,6 +236,11 @@ pub enum CoreLit {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    /// A value of the fixed-width type `ty`, in its range.
+    Fixed {
+        ty: FixedTy,
+        value: BigInt,
+    },
     Char(char),
     String(String),
     Symbol(String),
@@ -326,6 +337,7 @@ pub enum CoreExpr {
     },
     Prim {
         op: PrimOp,
+        repr: OperandRepr,
         args: Vec<CoreExpr>,
     },
     MakeCon {
@@ -408,7 +420,9 @@ impl CoreExpr {
             Self::Jump { args, .. } => args
                 .iter()
                 .fold(Purity::TotalPure, |acc, a| acc.join(a.purity())),
-            Self::Prim { op, args } => args.iter().fold(op.purity(), |acc, a| acc.join(a.purity())),
+            Self::Prim { op, repr, args } => args
+                .iter()
+                .fold(repr.purity(*op), |acc, a| acc.join(a.purity())),
             Self::MakeCon { fields, .. } | Self::MakeTuple(fields) | Self::MakeList(fields) => {
                 fields
                     .iter()
@@ -596,6 +610,8 @@ pub struct LoweredPackage {
     /// The references to standard library functions in the user's modules
     /// (Emet ADR 0157).
     pub references: Vec<StdReference>,
+    /// The types of the public functions with an integer in their type.
+    pub(crate) exports: BTreeMap<String, Signature>,
 }
 
 /// A reference to a standard library function that the user wrote. The diagnostic of a
@@ -712,6 +728,8 @@ struct FnLowerScope {
     /// The function whose calls tell how its types grow, in the first version of its body
     /// that is lowered (Emet ADR 0154).
     growth_of: Option<Rc<CopySource>>,
+    /// The functions whose copies are being lowered, with the names of these copies.
+    current_copies: BTreeMap<String, String>,
 }
 
 impl FnLowerScope {
@@ -762,6 +780,9 @@ struct LowerCtx {
     method_to_class: BTreeMap<String, ClassMethodMeta>,
     instance_methods: BTreeMap<(String, String, String), String>,
     constrained_fns: BTreeMap<String, PendingTopFn>,
+    open_fns: OpenFns,
+    /// The local functions, by the name of the function that each becomes.
+    local_bodies: BTreeMap<String, Rc<LocalBody>>,
     copies: Copies,
     func_constraints: BTreeMap<String, Vec<String>>,
     next_id: usize,
@@ -881,13 +902,14 @@ impl LowerCtx {
         span: Option<ByteRange>,
         scope: &FnLowerScope,
     ) -> String {
+        let local = self.local_function(lifted, span, scope);
         let instance = span.and_then(|sp| {
             self.class_sites
                 .get(&scope.module_id)?
                 .local_instances
                 .get(&sp)
         });
-        self.append_sites.instance_name(lifted, instance)
+        self.append_sites.instance_name(&local, instance)
     }
 
     fn push_origin(&mut self, module_id: &str, site: Option<(String, ByteRange)>) -> u32 {
@@ -1109,6 +1131,8 @@ fn lower_modules_to_mcore_internal(
         method_to_class: BTreeMap::new(),
         instance_methods: BTreeMap::new(),
         constrained_fns: BTreeMap::new(),
+        open_fns: BTreeMap::new(),
+        local_bodies: BTreeMap::new(),
         copies,
         func_constraints: BTreeMap::new(),
         next_id: 0,
@@ -1172,6 +1196,7 @@ fn lower_modules_to_mcore_internal(
     }
 
     let mut bag = DiagnosticBag::new();
+    let mut exports = BTreeMap::new();
     let mut pending_fns: Vec<PendingTopFn> = Vec::new();
     let mut pending_instances: Vec<PendingInstance> = Vec::new();
 
@@ -1519,6 +1544,18 @@ fn lower_modules_to_mcore_internal(
                 ctx.constrained_fns.insert(core_name.clone(), pfn.clone());
                 let labels: Vec<String> = constraints.iter().map(format_constraint_label).collect();
                 ctx.func_constraints.insert(core_name, labels);
+            } else if ctx
+                .class_sites
+                .get(&pfn.module_id)
+                .is_some_and(|sites| sites.numbers.is_open(&pfn.source_name))
+            {
+                ctx.open_fns.insert(core_name, pfn.clone());
+            }
+            if pfn.is_pub
+                && let Some(sites) = ctx.class_sites.get(&pfn.module_id)
+                && let Some(signature) = sites.numbers.signatures.get(&pfn.source_name)
+            {
+                exports.insert(pfn.core_name.clone(), signature.clone());
             }
             pending_fns.push(pfn);
         }
@@ -1541,6 +1578,7 @@ fn lower_modules_to_mcore_internal(
             evidence: Evidence::new(),
             without_evidence: false,
             growth_of: None,
+            current_copies: BTreeMap::new(),
         };
         let func = lower_function(
             &mut ctx,
@@ -1607,6 +1645,7 @@ fn lower_modules_to_mcore_internal(
                 evidence: Evidence::new(),
                 without_evidence: false,
                 growth_of: None,
+                current_copies: BTreeMap::new(),
             };
             let func = lower_function(
                 &mut ctx,
@@ -1642,6 +1681,7 @@ fn lower_modules_to_mcore_internal(
                 evidence: Evidence::new(),
                 without_evidence: true,
                 growth_of,
+                current_copies: BTreeMap::new(),
             };
             let mut func = lower_function(
                 &mut ctx,
@@ -1696,10 +1736,20 @@ fn lower_modules_to_mcore_internal(
                 cafs: ctx.cafs,
             },
             func_constraints,
+            exports,
             compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
             references,
         })
     }
+}
+
+/// Adds the operations that a handler in `expr` handles.
+pub(crate) fn handled_ops(expr: &CoreExpr, out: &mut BTreeSet<String>) {
+    visit_core_expr_mut(&mut expr.clone(), &mut |expr| {
+        if let CoreExpr::Handle { handlers, .. } = expr {
+            out.extend(handlers.iter().map(|handler| handler.op.clone()));
+        }
+    });
 }
 
 fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut CoreExpr)) {
@@ -2520,6 +2570,7 @@ fn lower_function_body(
             let mut sub_scope = fn_scope.clone();
             sub_scope.var_types.clear();
             sub_scope.var_type_exprs.clear();
+            ctx.add_local_body(&lifted_name, &weqs, &captures, &sub_scope);
             let mut lifted =
                 lower_function(ctx, &lifted_name, false, None, &weqs, &sub_scope, bag)?;
             if !captures.is_empty() {
@@ -2558,7 +2609,8 @@ fn lower_function_body(
             .filter(|(i, _)| !erased.get(*i).copied().unwrap_or(false))
             .map(|(i, pat)| (CoreExpr::Var(format!("_arg_{i}")), pat))
             .collect();
-        let matched = compile_pattern_sequence(ctx, &param_pairs, on_match, on_fail, bag)?;
+        let matched =
+            compile_pattern_sequence(ctx, &param_pairs, &fn_scope, on_match, on_fail, bag)?;
         body = join_next(fail_join, body, matched);
     }
 
@@ -2783,6 +2835,7 @@ fn lower_eq_body(
 fn compile_pattern_sequence(
     ctx: &mut LowerCtx,
     pairs: &[(CoreExpr, &Spanned<Pattern>)],
+    scope: &FnLowerScope,
     on_match: CoreExpr,
     on_fail: CoreExpr,
     bag: &mut DiagnosticBag,
@@ -2792,18 +2845,28 @@ fn compile_pattern_sequence(
     }
     let (scrut, pat) = (&pairs[0].0, pairs[0].1);
     let rest = &pairs[1..];
-    let inner = compile_pattern_sequence(ctx, rest, on_match, on_fail.clone(), bag)?;
-    compile_single_pattern(ctx, scrut.clone(), pat, inner, on_fail, bag)
+    let inner = compile_pattern_sequence(ctx, rest, scope, on_match, on_fail.clone(), bag)?;
+    compile_single_pattern(ctx, scrut.clone(), pat, scope, inner, on_fail, bag)
 }
 
 fn compile_single_pattern(
     ctx: &mut LowerCtx,
     scrut: CoreExpr,
     pat: &Spanned<Pattern>,
+    scope: &FnLowerScope,
     on_match: CoreExpr,
     on_fail: CoreExpr,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
+    let lit_match = |lit: CoreLit, repr, on_match, on_fail| CoreExpr::If {
+        cond: Box::new(CoreExpr::Prim {
+            op: PrimOp::Eq,
+            repr,
+            args: vec![scrut.clone(), CoreExpr::Lit(lit)],
+        }),
+        then_br: Box::new(on_match),
+        else_br: Box::new(on_fail),
+    };
     match &pat.node {
         Pattern::Wildcard => Ok(on_match),
         Pattern::Var(name) => Ok(CoreExpr::Let {
@@ -2812,11 +2875,21 @@ fn compile_single_pattern(
             body: Box::new(on_match),
             purity: Purity::TotalPure,
         }),
-        Pattern::Lazy(inner) => compile_single_pattern(ctx, scrut, inner, on_match, on_fail, bag),
+        Pattern::Lazy(inner) => {
+            compile_single_pattern(ctx, scrut, inner, scope, on_match, on_fail, bag)
+        }
         Pattern::Or(pats) => {
             let mut acc = on_fail;
             for p in pats.iter().rev() {
-                acc = compile_single_pattern(ctx, scrut.clone(), p, on_match.clone(), acc, bag)?;
+                acc = compile_single_pattern(
+                    ctx,
+                    scrut.clone(),
+                    p,
+                    scope,
+                    on_match.clone(),
+                    acc,
+                    bag,
+                )?;
             }
             Ok(acc)
         }
@@ -2834,31 +2907,43 @@ fn compile_single_pattern(
                 else_br: Box::new(else_br),
             })
         }
-        Pattern::Nat(n) => Ok(lit_match(scrut, CoreLit::Nat(n.clone()), on_match, on_fail)),
-        Pattern::NegNat(n) => {
-            let neg = BigInt::from_nat(n.clone()).negate();
-            Ok(lit_match(scrut, CoreLit::Int(neg), on_match, on_fail))
+        Pattern::Nat(_) | Pattern::NegNat(_) => {
+            let repr = ctx.operand_repr(Some(pat.span), scope);
+            let lit = match (&pat.node, repr) {
+                (Pattern::NegNat(n), OperandRepr::Fixed { ty, .. }) => CoreLit::Fixed {
+                    ty,
+                    value: BigInt::from_nat(n.clone()).negate(),
+                },
+                (Pattern::NegNat(n), _) => CoreLit::Int(BigInt::from_nat(n.clone()).negate()),
+                (Pattern::Nat(n), OperandRepr::Fixed { ty, .. }) => CoreLit::Fixed {
+                    ty,
+                    value: BigInt::from_nat(n.clone()),
+                },
+                (Pattern::Nat(n), _) => CoreLit::Nat(n.clone()),
+                _ => unreachable!("the pattern is a number"),
+            };
+            Ok(lit_match(lit, repr, on_match, on_fail))
         }
-        Pattern::Rat(r) => Ok(lit_match(scrut, CoreLit::Rat(r.clone()), on_match, on_fail)),
-        Pattern::NegRat(r) => Ok(lit_match(
-            scrut,
-            CoreLit::Rat(r.negate()),
-            on_match,
-            on_fail,
-        )),
-        Pattern::Char(c) => Ok(lit_match(scrut, CoreLit::Char(*c), on_match, on_fail)),
-        Pattern::String(s) => Ok(lit_match(
-            scrut,
-            CoreLit::String(s.clone()),
-            on_match,
-            on_fail,
-        )),
-        Pattern::Symbol(s) => Ok(lit_match(
-            scrut,
-            CoreLit::Symbol(s.clone()),
-            on_match,
-            on_fail,
-        )),
+        Pattern::Rat(r) => {
+            let lit = CoreLit::Rat(r.clone());
+            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
+        }
+        Pattern::NegRat(r) => {
+            let lit = CoreLit::Rat(r.negate());
+            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
+        }
+        Pattern::Char(c) => {
+            let lit = CoreLit::Char(*c);
+            Ok(lit_match(lit, OperandRepr::Other, on_match, on_fail))
+        }
+        Pattern::String(s) => {
+            let lit = CoreLit::String(s.clone());
+            Ok(lit_match(lit, OperandRepr::Other, on_match, on_fail))
+        }
+        Pattern::Symbol(s) => {
+            let lit = CoreLit::Symbol(s.clone());
+            Ok(lit_match(lit, OperandRepr::Other, on_match, on_fail))
+        }
         Pattern::Tuple(elems) => {
             let vars: Vec<String> = (0..elems.len()).map(|_| ctx.fresh("tup")).collect();
             let sub_pairs: Vec<(CoreExpr, &Spanned<Pattern>)> = vars
@@ -2867,7 +2952,7 @@ fn compile_single_pattern(
                 .map(|(v, p)| (CoreExpr::Var(v.clone()), p))
                 .collect();
             let sub_body =
-                compile_pattern_sequence(ctx, &sub_pairs, on_match, on_fail.clone(), bag)?;
+                compile_pattern_sequence(ctx, &sub_pairs, scope, on_match, on_fail.clone(), bag)?;
             Ok(CoreExpr::Case {
                 scrutinee: Box::new(scrut),
                 alts: vec![CoreAlt {
@@ -2897,6 +2982,7 @@ fn compile_single_pattern(
                     ctx,
                     CoreExpr::Var(tail_var.clone()),
                     &tail_pat,
+                    scope,
                     on_match,
                     on_fail.clone(),
                     bag,
@@ -2905,6 +2991,7 @@ fn compile_single_pattern(
                     ctx,
                     CoreExpr::Var(head_var.clone()),
                     &elems[0],
+                    scope,
                     tail_body,
                     on_fail.clone(),
                     bag,
@@ -2927,6 +3014,7 @@ fn compile_single_pattern(
                 ctx,
                 CoreExpr::Var(tail_var.clone()),
                 tl,
+                scope,
                 on_match,
                 on_fail.clone(),
                 bag,
@@ -2935,6 +3023,7 @@ fn compile_single_pattern(
                 ctx,
                 CoreExpr::Var(head_var.clone()),
                 hd,
+                scope,
                 tail_body,
                 on_fail.clone(),
                 bag,
@@ -2958,7 +3047,7 @@ fn compile_single_pattern(
                 .map(|(v, p)| (CoreExpr::Var(v.clone()), p))
                 .collect();
             let sub_body =
-                compile_pattern_sequence(ctx, &sub_pairs, on_match, on_fail.clone(), bag)?;
+                compile_pattern_sequence(ctx, &sub_pairs, scope, on_match, on_fail.clone(), bag)?;
             Ok(CoreExpr::Case {
                 scrutinee: Box::new(scrut),
                 alts: vec![CoreAlt {
@@ -2994,6 +3083,7 @@ fn compile_single_pattern(
                     ctx,
                     CoreExpr::Var(var.clone()),
                     field_pat,
+                    scope,
                     matched,
                     on_fail.clone(),
                     bag,
@@ -3023,7 +3113,7 @@ fn compile_single_pattern(
                 }
             }
             let sub_body =
-                compile_pattern_sequence(ctx, &sub_pairs, on_match, on_fail.clone(), bag)?;
+                compile_pattern_sequence(ctx, &sub_pairs, scope, on_match, on_fail.clone(), bag)?;
             Ok(CoreExpr::Case {
                 scrutinee: Box::new(scrut),
                 alts: vec![CoreAlt {
@@ -3058,17 +3148,6 @@ fn forced_if(lazy: bool, value: CoreExpr) -> CoreExpr {
 /// The tag and the name that a pattern of the constructor `name` matches.
 fn pattern_tag(meta: Option<&CtorMeta>, name: &str) -> (u32, String) {
     meta.map_or_else(|| (0, name.to_owned()), |m| (m.tag, m.ctor_name.clone()))
-}
-
-fn lit_match(scrut: CoreExpr, lit: CoreLit, on_match: CoreExpr, on_fail: CoreExpr) -> CoreExpr {
-    CoreExpr::If {
-        cond: Box::new(CoreExpr::Prim {
-            op: PrimOp::Eq,
-            args: vec![scrut, CoreExpr::Lit(lit)],
-        }),
-        then_br: Box::new(on_match),
-        else_br: Box::new(on_fail),
-    }
 }
 
 fn infer_expr_type_head(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Option<String> {
@@ -3502,6 +3581,18 @@ fn lower_spanned_expr(
     tail_pos: bool,
     bag: &mut DiagnosticBag,
 ) -> Result<CoreExpr, DiagnosticBag> {
+    match ctx.lower_number(expr, scope) {
+        Some(LoweredNumber::Literal(literal)) => return Ok(literal),
+        Some(LoweredNumber::Conversion(func)) => {
+            let value = lower_expr(ctx, &expr.node, Some(expr.span), scope, false, bag)?;
+            return Ok(CoreExpr::App {
+                func,
+                args: vec![value],
+                is_tail: false,
+            });
+        }
+        None => {}
+    }
     lower_expr(ctx, &expr.node, Some(expr.span), scope, tail_pos, bag)
 }
 
@@ -3541,6 +3632,7 @@ fn lower_expr(
             if let Some(copy) = ctx
                 .declared_method(v, span, scope, bag)
                 .or_else(|| ctx.constrained_call(&resolved, span, scope, bag))
+                .or_else(|| ctx.number_copy(&resolved, span, scope))
             {
                 resolved = copy;
             }
@@ -3599,6 +3691,8 @@ fn lower_expr(
                 &ctx.fn_arities,
                 &ctx.haskell_qualified_symbols,
             );
+            let copy = ctx.reference_copy(&resolved, span, scope, bag);
+            let (resolved, arity_opt) = copy.unwrap_or((resolved, arity_opt));
             if let Some(arity) = arity_opt {
                 ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
@@ -3769,7 +3863,19 @@ fn lower_expr(
                     {
                         return lower_expr(ctx, &Expr::Qualified(segs), span, scope, tail_pos, bag);
                     }
-                    return Ok(CoreExpr::Var(mangle_module_symbol(mod_id, false, &sym)));
+                    let symbol = mangle_module_symbol(mod_id, false, &sym);
+                    return Ok(match ctx.reference_copy(&symbol, span, scope, bag) {
+                        Some((func, Some(arity))) if arity > 0 => CoreExpr::Closure {
+                            func,
+                            captures: Vec::new(),
+                        },
+                        Some((func, _)) => CoreExpr::App {
+                            func,
+                            args: Vec::new(),
+                            is_tail: tail_pos,
+                        },
+                        None => CoreExpr::Var(symbol),
+                    });
                 }
             }
             let site = ctx.record_site(span);
@@ -3822,6 +3928,7 @@ fn lower_expr(
                 Expr::Rat(r) => Ok(CoreExpr::Lit(CoreLit::Rat(r.negate()))),
                 _ => Ok(CoreExpr::Prim {
                     op: PrimOp::Neg,
+                    repr: ctx.operand_repr(span, scope),
                     args: vec![lower_spanned_expr(ctx, inner, scope, false, bag)?],
                 }),
             }
@@ -3866,7 +3973,8 @@ fn lower_expr(
                         };
                         return Ok(CoreExpr::Prim {
                             op: map_binop(*other),
-                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0)))],
+                            repr: OperandRepr::Exact,
+                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::zero()))],
                         });
                     }
                     if matches!(lhs_ty.as_deref(), Some("Text"))
@@ -3879,7 +3987,8 @@ fn lower_expr(
                         };
                         return Ok(CoreExpr::Prim {
                             op: map_binop(*other),
-                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::from_i64(0)))],
+                            repr: OperandRepr::Exact,
+                            args: vec![cmp, CoreExpr::Lit(CoreLit::Int(BigInt::zero()))],
                         });
                     }
                 }
@@ -3890,8 +3999,13 @@ fn lower_expr(
                     ctx.record_reference(appends::UNDECIDED, span, scope);
                     return Ok(lowered);
                 }
+                let repr = match other {
+                    BinOp::Concat | BinOp::Cons => OperandRepr::Other,
+                    _ => ctx.operand_repr(span, scope),
+                };
                 Ok(CoreExpr::Prim {
                     op: map_binop(*other),
+                    repr,
                     args: vec![l, r],
                 })
             }
@@ -3941,6 +4055,7 @@ fn lower_expr(
                     ctx,
                     CoreExpr::Var(scrut_var.clone()),
                     &br.node.pat,
+                    &br_scope,
                     arm_body,
                     on_fail,
                     bag,
@@ -4011,6 +4126,7 @@ fn lower_expr(
                             ctx,
                             CoreExpr::Var(v.clone()),
                             &rc.node.pat,
+                            scope,
                             lowered_ret,
                             CoreExpr::MatchFail,
                             bag,
@@ -4048,6 +4164,7 @@ fn lower_expr(
                     compile_pattern_sequence(
                         ctx,
                         &non_trivial,
+                        scope,
                         inner_body,
                         CoreExpr::MatchFail,
                         bag,
@@ -4113,7 +4230,8 @@ fn lower_lambda(
         .zip(params)
         .map(|(a, p)| (CoreExpr::Var(a.clone()), p))
         .collect();
-    let lifted_body = compile_pattern_sequence(ctx, &pairs, on_match, CoreExpr::MatchFail, bag)?;
+    let lifted_body =
+        compile_pattern_sequence(ctx, &pairs, scope, on_match, CoreExpr::MatchFail, bag)?;
     let mut free = BTreeSet::new();
     collect_core_free_vars(&lifted_body, &BTreeSet::new(), &mut free);
     for a in &arg_names {
@@ -4253,18 +4371,11 @@ fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut B
     }
 }
 
-fn class_method_target(
-    ctx: &mut LowerCtx,
-    expr: &Expr,
-    span: Option<ByteRange>,
-    scope: &FnLowerScope,
-) -> Option<(String, usize)> {
-    let sites = ctx.class_sites.get(&scope.module_id)?.site(
-        span?,
-        ctx.copies.types_mut(),
-        &scope.evidence,
-    )?;
-    let sites = &sites;
+/// `show` for `Int` and `Nat`.
+pub(crate) const SHOW_INTEGER: &str = "__typeclass_show_integer";
+
+/// The canonical name of the standard function or method that `expr` names.
+fn standard_name(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Option<String> {
     let name = match expr {
         Expr::Var(v) if !scope.is_local(v) => scope.global(v),
         Expr::Qualified(segs) => {
@@ -4286,20 +4397,34 @@ fn class_method_target(
         _ => return None,
     };
     // A package function of the same name takes precedence over a builtin.
-    if ctx.fn_ret_types.contains_key(&name) {
-        return None;
+    (!ctx.fn_ret_types.contains_key(&name)).then_some(name)
+}
+
+fn class_method_target(
+    ctx: &mut LowerCtx,
+    expr: &Expr,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+) -> Option<(String, usize)> {
+    let name = standard_name(ctx, expr, scope)?;
+    if let Some(typed) = ctx.typed_method(&name, span, scope) {
+        return Some(typed);
     }
+    let sites = ctx.class_sites.get(&scope.module_id)?.site(
+        span?,
+        ctx.copies.types_mut(),
+        &scope.evidence,
+    )?;
+    let sites = &sites;
     let target = match name.as_str() {
         "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
         "Category.cid" => crate::stdlib::category_cid_target(sites).map(|target| (target, 0)),
-        "show"
-            if matches!(
-                sites.get("Show").copied(),
-                Some("Nat" | "Int" | "Rat" | "Identity")
-            ) =>
-        {
+        "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int")) => {
+            Some((SHOW_INTEGER, 1))
+        }
+        "show" if matches!(sites.get("Show").copied(), Some("Rat" | "Identity")) => {
             Some(("__typeclass_show_value", 1))
         }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {
@@ -4600,7 +4725,10 @@ fn lower_app_chain(
 
             // 2. Constrained polymorphic function call specialization, first
             //    with the evidence the type checker resolved (Emet ADR 0054).
-            if let Some(spec_fn) = ctx.constrained_call(&resolved, head_span, scope, bag) {
+            if let Some(spec_fn) = ctx
+                .constrained_call(&resolved, head_span, scope, bag)
+                .or_else(|| ctx.number_copy(&resolved, head_span, scope))
+            {
                 let arity = ctx.fn_arities.get(&spec_fn).copied().unwrap_or(args.len());
                 return Ok(build_saturated_call(spec_fn, args, arity, tail_pos));
             }
@@ -4667,6 +4795,8 @@ fn lower_app_chain(
                 &ctx.fn_arities,
                 &ctx.haskell_qualified_symbols,
             );
+            let copy = ctx.reference_copy(&resolved, head_span, scope, bag);
+            let (resolved, arity_opt) = copy.unwrap_or((resolved, arity_opt));
             if let Some(arity) = arity_opt {
                 ctx.record_reference(&resolved, head_span, scope);
                 return Ok(lower_known_application(
@@ -5488,8 +5618,13 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
         CoreExpr::Jump { name, args } => {
             let _ = writeln!(out, "{pad}Jump {name}({} args)", args.len());
         }
-        CoreExpr::Prim { op, args } => {
-            let _ = writeln!(out, "{pad}Prim({op})");
+        CoreExpr::Prim { op, repr, args } => {
+            let _ = match repr {
+                OperandRepr::Fixed { ty, .. } if *repr != OperandRepr::RAW => {
+                    writeln!(out, "{pad}Prim({op} {ty})")
+                }
+                _ => writeln!(out, "{pad}Prim({op})"),
+            };
             for a in args {
                 dump_expr(out, a, indent + 2);
             }

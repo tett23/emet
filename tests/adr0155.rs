@@ -873,6 +873,10 @@ fn adr0155_i7_other_programs_unchanged() {
             .iter()
             .filter(|f| !f.name.contains('.'))
             .map(|f| without_numbers(&format!("{:?} {:?} = {:?}", f.name, f.params, f.body)))
+            // The record has neither the kind of the operands nor `show` of an integer
+            // (ADR 0144).
+            .map(|f| f.replace(", repr: Exact", "").replace(", repr: Other", ""))
+            .map(|f| f.replace("__typeclass_show_integer", "__typeclass_show_value"))
             .collect();
         funcs.sort();
         let _ = write!(dump, "# {name}\n{}\n", funcs.join("\n"));

@@ -46,6 +46,7 @@ tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	testOne	Unit -> <Fail> Unit
 tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	testTwo	Unit -> <Fail> Unit
 tests/fixtures/adr0063/sources/0bcc3a51e6570eba.emet	tests	TestTree
 tests/fixtures/adr0063/sources/0bdcf20e93f84f41.emet	main	(Maybe Maybe Int, List Maybe Bool)
+tests/fixtures/adr0063/sources/0bfc2a7045fb38db.emet	testFixed	(Int8, Int8, Int8, Word8, Word8, Nat, Maybe Rat, Int, Maybe Int)
 tests/fixtures/adr0063/sources/0c038034192decfb.emet	_std	Fractional a => a -> a
 tests/fixtures/adr0063/sources/0c343e0d64ad0e3f.emet	main	Int
 tests/fixtures/adr0063/sources/0c80f68881c888cb.emet	_std	String -> Bytes -> <File> Unit
@@ -942,7 +943,6 @@ tests/fixtures/adr0063/sources/a910819336af09e6.emet	_std	Monad m => (m a) -> (m
 tests/fixtures/adr0063/sources/a977b8a9f7536365.emet	_std	(path :: String) -> <(File path)> String
 tests/fixtures/adr0063/sources/a97cdf09ac65e6a9.emet	f	Unit -> <(File "a"), (File "b") | e> String
 tests/fixtures/adr0063/sources/a9b125e496809565.emet	f	Int -> <Console, File> Int
-tests/fixtures/adr0063/sources/aa0d7eb2092ff8d6.emet	testFixed	(Int8, Int8, Int8, Word8, Word8, Nat, Maybe Rat, Int, Maybe Int)
 tests/fixtures/adr0063/sources/aa352445b653bc89.emet	_std	(a -> b) -> List List a -> List List b
 tests/fixtures/adr0063/sources/ab15f5e9f4545e91.emet	main	Maybe Int
 tests/fixtures/adr0063/sources/ab15f5e9f4545e91.emet	strictCycle	Int -> Maybe Int

@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use super::{PackedAtom, PackedRef, PackedResult, PackedValue, packed_error};
+use super::{PackedAtom, PackedRef, PackedResult, PackedValue, offset, packed_error};
 use crate::containers::AvlSeqNode;
 use crate::numeric::BigInt;
 
@@ -162,11 +162,7 @@ impl<V: PackedValue> Args<'_, V> {
     fn int(&self, i: usize) -> PackedResult<Option<i64>> {
         match self.args[i].packed_ref() {
             PackedRef::Nat(n) => Ok(n.to_u64().and_then(|v| i64::try_from(v).ok())),
-            PackedRef::Int(n) => Ok(n
-                .magnitude()
-                .to_u64()
-                .and_then(|v| i64::try_from(v).ok())
-                .map(|v| if n.is_neg() { -v } else { v })),
+            PackedRef::Int(n) => Ok(crate::fixed_int::to_i64(n)),
             _ => wrong(self.name),
         }
     }
@@ -175,8 +171,11 @@ impl<V: PackedValue> Args<'_, V> {
         Ok(self.int(i)?.and_then(|v| usize::try_from(v).ok()))
     }
 
+    /// The number of elements to take or to skip. A number outside of 64 bits becomes the
+    /// nearest end of the range.
     fn count(&self, i: usize) -> PackedResult<usize> {
-        Ok(self.index(i)?.unwrap_or(0))
+        self.int(i)?;
+        Ok(offset(&self.args[i]))
     }
 
     fn seq(&self, i: usize) -> PackedResult<&Rc<AvlSeqNode<V>>> {
@@ -637,6 +636,9 @@ pub(super) fn list_fn<V: PackedValue>(
             }
         }
         "iterateN" => {
+            if a.int(0)?.is_none() {
+                return Err(packed_error("the length does not fit in 64 bits"));
+            }
             let count = a.count(0)?;
             let f = &args[1];
             let mut out = Vec::new();

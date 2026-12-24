@@ -249,3 +249,4 @@ Haskell.fromFun	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toFun	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.fromFun2	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toFun2	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Array.denseLength	compiled programs cannot build a dense array	ADR 0144

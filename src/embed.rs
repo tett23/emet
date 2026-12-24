@@ -1037,10 +1037,18 @@ impl LoadedProgram {
         let mcore_lower_and_opt_us = lower_timer.as_ref().map_or(0, ProfileTimer::elapsed_us);
 
         let encode_timer = opts.enable_profiling.then(ProfileTimer::start);
+        let emit = match opts.emit {
+            EmbedEmitKind::Auto => crate::compiler::EmitKind::Auto,
+            EmbedEmitKind::Exe => crate::compiler::EmitKind::Exe,
+            EmbedEmitKind::Obj => crate::compiler::EmitKind::Obj,
+            EmbedEmitKind::StaticLib => crate::compiler::EmitKind::StaticLib,
+            EmbedEmitKind::SharedLib => crate::compiler::EmitKind::SharedLib,
+        };
         let mut frontend = lower_core_to_mcore_ir_with_haskell(
             &lowered.program,
             &lowered.func_constraints,
             &self.host_modules,
+            lowered.exports(crate::compiler::printed_end(opts.target, emit)),
             Some(&lowered.compiled_haskell),
         )?;
         crate::compiler::backend_support::check_backend_support(

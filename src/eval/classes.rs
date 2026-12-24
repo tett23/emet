@@ -64,6 +64,12 @@ impl MethodRef {
 #[derive(Debug)]
 pub(super) struct FunctionRef {
     pub(super) fn_idx: usize,
+    types: PassedTypes,
+}
+
+/// The types that a reference passes to a function.
+#[derive(Debug)]
+pub(super) struct PassedTypes {
     vars: Evidence,
     cache: RefCell<Option<Cached<Rc<Evidence>>>>,
 }
@@ -202,9 +208,42 @@ impl ClassRuntime {
     ) -> FunctionRef {
         FunctionRef {
             fn_idx,
+            types: self.passed_types(evidence),
+        }
+    }
+
+    pub(super) fn passed_types(
+        &self,
+        evidence: &BTreeMap<String, crate::typesys::Ty>,
+    ) -> PassedTypes {
+        PassedTypes {
             vars: self.intern_all(evidence).into_iter().collect(),
             cache: RefCell::new(None),
         }
+    }
+
+    /// The evidence of a local function: `types`, and the types of the function around it,
+    /// which its body also sees (Emet ADR 0144).
+    pub(super) fn local_evidence(
+        &self,
+        types: &PassedTypes,
+        outer: Option<&Rc<Evidence>>,
+    ) -> Rc<Evidence> {
+        if let Some(evidence) = Cached::get(&types.cache, outer) {
+            return evidence;
+        }
+        let mut evidence = Evidence::clone(&self.pass(&types.vars, outer));
+        for (var, ty) in outer.into_iter().flat_map(|outer| outer.iter()) {
+            evidence.entry(var.clone()).or_insert(*ty);
+        }
+        let evidence = self.share(evidence);
+        Cached::set(&types.cache, outer, Rc::clone(&evidence));
+        evidence
+    }
+
+    /// The fixed-width integer type that `evidence` gives the type variable `var`.
+    pub(super) fn fixed_type(&self, var: &str, evidence: &Evidence) -> Option<FixedTy> {
+        FixedTy::from_name(self.types.borrow().head_name(*evidence.get(var)?)?)
     }
 
     /// The types `vars` of a reference in a function with the evidence `outer`, for the
@@ -239,11 +278,11 @@ impl ClassRuntime {
         function: &FunctionRef,
         outer: Option<&Rc<Evidence>>,
     ) -> Rc<Evidence> {
-        if let Some(evidence) = Cached::get(&function.cache, outer) {
+        if let Some(evidence) = Cached::get(&function.types.cache, outer) {
             return evidence;
         }
-        let evidence = self.pass(&function.vars, outer);
-        Cached::set(&function.cache, outer, Rc::clone(&evidence));
+        let evidence = self.pass(&function.types.vars, outer);
+        Cached::set(&function.types.cache, outer, Rc::clone(&evidence));
         evidence
     }
 
@@ -296,7 +335,7 @@ impl ClassRuntime {
         drop(types);
         let key = (instance.id.clone(), method.name.clone());
         if let Some(function) = self.methods.borrow().get(&key) {
-            let evidence = (!instance.context.is_empty()).then(|| self.share(evidence));
+            let evidence = (!evidence.is_empty()).then(|| self.share(evidence));
             return Some((Rc::clone(function), evidence));
         }
         let key = (method.class.clone(), method.name.clone());

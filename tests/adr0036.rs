@@ -516,9 +516,11 @@ fn adr0036_a1_eval_compiler_and_stdlib_catalog_parity() {
 
     // 2. Every function among the 11 lowers to an MCOR builtin or function via mcore/mcore_ir.
     //    `String.fromChar` and `String.join` lower to the helpers that they share with
-    //    `Text` (Emet ADR 0157).
+    //    `Text` (Emet ADR 0157). The operators on `Rat` do not lower, and
+    //    exact integers have their own `show` (Emet ADR 0144).
     let ir_src = "\
 import std::List
+import std::Ratio
 import std::String
 
 step :: Int -> Int -> Int
@@ -536,7 +538,7 @@ main = (
   String.fromChar 'a',
   String.fromInt 1,
   String.fromNat 1,
-  String.fromRat (1 / 2),
+  String.fromRat (Ratio.fromInt 1),
   String.join \",\" [\"a\"],
   String.map idChar \"a\",
   String.toNat \"1\"
@@ -558,8 +560,8 @@ main = (
         "List.isEmpty",
         "List.range",
         "__emet_text_singleton",
-        "String.fromInt",
-        "String.fromNat",
+        // `String.fromInt` and `String.fromNat`.
+        "__emet_int_show",
         "String.fromRat",
         "__emet_text_intercalate",
         "String.map",
