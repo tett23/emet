@@ -220,6 +220,8 @@ Test.Prop.applyFun	runs only in the evaluator, inside `emet test`	ADR 0157
 Test.Golden.goldenVsStringDiff	runs only in the evaluator, inside `emet test`	ADR 0157
 Haskell.fromInt	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toInt	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromInteger	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.toInteger	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.fromChar	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toChar	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.fromBool	the evaluator does not run Haskell (`E08007`)	ADR 0153

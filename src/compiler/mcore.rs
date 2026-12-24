@@ -3377,7 +3377,7 @@ fn std_qualified_ret_head(alias: &str, sym: &str) -> Option<&'static str> {
             _ => None,
         },
         "Haskell" => match sym {
-            "toInt" | "toOrdering" => Some("Int"),
+            "toInt" | "toInteger" | "toOrdering" => Some("Int"),
             "toChar" => Some("Char"),
             "toBool" => Some("Bool"),
             "toString" => Some("String"),

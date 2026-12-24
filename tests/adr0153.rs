@@ -141,13 +141,89 @@ main = digits 0 (List.map Haskell.toInt hsInts) * 1000 + digits 0 (sorted [3, 1,
 }
 
 #[test]
+fn adr0153_i1_haskell_number_types_are_distinct() {
+    let types = [
+        ("Prelude", "Integer"),
+        ("Prelude", "Word"),
+        ("Prelude", "Float"),
+        ("Prelude", "Double"),
+        ("Data::Int", "Int8"),
+        ("Data::Int", "Int16"),
+        ("Data::Int", "Int32"),
+        ("Data::Int", "Int64"),
+        ("Data::Word", "Word8"),
+        ("Data::Word", "Word16"),
+        ("Data::Word", "Word32"),
+        ("Data::Word", "Word64"),
+        ("Numeric::Natural", "Natural"),
+    ];
+    let source = |name: &str| {
+        format!(
+            "module M (next, small) where
+import Data.Int
+import Data.Word
+import Numeric.Natural
+next :: {name} -> {name}
+next n = n + 1
+small :: Int -> {name}
+small = fromIntegral
+"
+        )
+    };
+    for (module, name) in types {
+        let hs = source(name);
+        assert_runs(
+            name,
+            &[("M.hs", &hs)],
+            &format!(
+                "import std::Haskell
+import h::{{next, small}}
+
+two :: hs::{module}::{name}
+two = next (small (Haskell.fromInt 1))
+
+pub main :: Int
+main = case two of {{ _ -> 1 }}
+"
+            ),
+            "1",
+        );
+        let help = if name == "Integer" {
+            "Haskell.fromInteger"
+        } else {
+            ""
+        };
+        for (argument, help) in [("(Haskell.fromInt 1)", ""), ("1", help)] {
+            assert_rejected(
+                &format!("{name} from {argument}"),
+                &[("M.hs", &hs)],
+                &format!(
+                    "import std::Haskell
+import h::{{next}}
+
+pub main :: Int
+main = case next {argument} of {{ _ -> 1 }} -- here
+"
+                ),
+                "E02101",
+                "-- here",
+                name,
+                help,
+            );
+        }
+    }
+}
+
+#[test]
 fn adr0153_i2_conversions_round_trip() {
     let hs = [(
         "M.hs",
-        "module M (same, pack', unpack') where
+        "module M (same, square, pack', unpack') where
 import qualified Data.Text as T
 same :: a -> a
 same x = x
+square :: Integer -> Integer
+square n = n * n
 pack' :: String -> T.Text
 pack' = T.pack
 unpack' :: T.Text -> String
@@ -160,6 +236,11 @@ unpack' = T.unpack
         "Haskell.toInt (same (Haskell.fromInt (0 - 1))) == 0 - 1",
         "Haskell.toInt (same (Haskell.fromInt 9223372036854775807)) == 9223372036854775807",
         "Haskell.toInt (same (Haskell.fromInt (0 - 9223372036854775807 - 1))) == 0 - 9223372036854775807 - 1",
+        "Haskell.toInteger (same (Haskell.fromInteger 0)) == 0",
+        "Haskell.toInteger (same (Haskell.fromInteger (0 - 9223372036854775807 - 1))) == 0 - 9223372036854775807 - 1",
+        "Haskell.toInteger (same (Haskell.fromInteger (2 ** 200))) == 2 ** 200",
+        "Haskell.toInteger (same (Haskell.fromInteger (0 - 2 ** 200))) == 0 - 2 ** 200",
+        "Haskell.toInteger (square (Haskell.fromInteger (2 ** 100 + 1))) == 2 ** 200 + 2 ** 101 + 1",
         "Haskell.toBool (same (Haskell.fromBool True))",
         "not (Haskell.toBool (same (Haskell.fromBool False)))",
         "Haskell.toUnit (same (Haskell.fromUnit ())) == ()",
@@ -200,7 +281,7 @@ unpack' = T.unpack
         "import std::Haskell
 import std::Text
 import std::ByteString
-import h::{{same, pack'}}
+import h::{{same, square, pack'}}
 
 ints :: List hs::Prelude::Int -> Int
 ints xs = case xs of {{ [] -> 0; h : t -> Haskell.toInt h + 1 + ints t }}
@@ -405,7 +486,7 @@ import hs::Data::Text::{pack}
 
 type HsInt = hs::Prelude::Int
 
-one :: HsInt -> hs::Data::Map::Map HsInt hs::Prelude::Integer
+one :: HsInt -> hs::Data::Map::Map HsInt hs::Prelude::Int
 one n = singleton n n
 
 pub main :: Int

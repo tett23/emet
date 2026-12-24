@@ -57,7 +57,9 @@ Haskell の型は Emet の型と別の型であり、値は暗黙に変換され
 
 | Haskell の型 | Emet での名前 |
 | --- | --- |
-| `Int`、`Integer`、`Double`、`Float`、`Char`、`Bool`、`Ordering` | `hs::Prelude::Int` など |
+| `Int`、`Word`、`Integer`、`Double`、`Float`、`Char`、`Bool`、`Ordering` | `hs::Prelude::Int` など |
+| `Int8` から `Int64`、`Word8` から `Word64` | `hs::Data::Int::Int8`、`hs::Data::Word::Word8` など |
+| `Natural` | `hs::Numeric::Natural::Natural` |
 | `String`、`Maybe a`、`Either a b` | `hs::Prelude::String`、`hs::Prelude::Maybe a`、`hs::Prelude::Either a b` |
 | `[a]` | `hs::Prelude::List a` |
 | `()` | `hs::Prelude::Unit` |
@@ -78,6 +80,7 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 | 関数 | 変換する型 |
 | --- | --- |
 | `fromInt`、`toInt` | `Int` と `hs::Prelude::Int` |
+| `fromInteger`、`toInteger` | `Int` と `hs::Prelude::Integer`。大きさの限りが無く、値はいつも同じである |
 | `fromChar`、`toChar` | `Char` と `hs::Prelude::Char` |
 | `fromBool`、`toBool` | `Bool` と `hs::Prelude::Bool` |
 | `fromOrdering`、`toOrdering` | `Int` と `hs::Prelude::Ordering`。`LT`、`EQ`、`GT` が `-1`、`0`、`1` になり、負の数、`0`、正の数が `LT`、`EQ`、`GT` になる |
@@ -98,6 +101,8 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 `to…` は引数を最も外側まで評価し、`toMaybe`、`toEither`、`toPair`、`toTriple`、`uncons` は中の値を評価しない。
 `toList` はリストの終わりまでたどり、要素は評価しない。`toString`、`toText`、`toByteString` は全体を評価する。
 `toChar` と `toString` は、Unicode のスカラー値でない数（負の数、`0x10FFFF` より大きい数、サロゲート）を評価すると、`mimoid: runtime error 13: character is not a Unicode scalar value` を標準エラー出力に書き、終了コード `70` で止まる。
+`Word`、`Natural`、`Int8` などの固定幅の型には、変換の関数が無い。
+これらの型を使う関数は、`Int` か `Integer` で受け渡しする関数を Haskell の側に書いて使う。
 `Double` と `Float` の変換は [ADR 0146](adr/0146-add-float-and-double-types.md) の実装で足す。
 
 次は、Emet の型だけの関数にするラッパーの例である。

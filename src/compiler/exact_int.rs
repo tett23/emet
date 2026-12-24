@@ -621,6 +621,10 @@ pub(super) fn builtin_call(
     if let Some(result) = b.calculate(name, &args) {
         return Some(result);
     }
+    if matches!(name, "Haskell.fromInteger" | "Haskell.toInteger") {
+        // An `Integer` of mimoid is the same exact integer.
+        return None;
+    }
     if name.ends_with(".__compare") {
         // The method `compare` of a packed type: `-1`, `0` or `1`.
         return Some(immediate(call(args)));
