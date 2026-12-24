@@ -1046,7 +1046,14 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         if let Some(ref art) = ir_art
             && extra_mcor_bytes.is_empty()
         {
-            let ssa_opt = if cfg.dump_mssa {
+            let ssa_opt = if cfg.dump_mssa && mcore::has_effects(&art.core) {
+                let _ = writeln!(
+                    stderr,
+                    "note: `--dump-mssa` cannot show a program with `handle` or `perform` for \
+                     `--emit mcore-ir`; use `--emit exe` or `--emit wasm` to see the mSSA of mimoid"
+                );
+                None
+            } else if cfg.dump_mssa {
                 let sm = SourceMap::new();
                 match lower_mcore_to_mssa(&art.core) {
                     Ok(s) => Some(s),

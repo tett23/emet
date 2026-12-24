@@ -266,6 +266,7 @@ main = handle (
         .expect("main func");
     assert!(matches!(main_fn.body, CoreExpr::Handle { .. }));
     let _dummy = CoreHandler {
+        effect: None,
         op: "ask".to_owned(),
         params: Vec::new(),
         kind: EffectHandlerKind::TailResumptive,
@@ -285,13 +286,13 @@ main = handle (
     for f in &decoded.funcs {
         collect_handlers(&f.body, &mut seen_handlers);
     }
-    // Note: ADR 0088 evidence passing lowers tail-resumptive `ask` handlers to direct calls.
+    // Every handler stays in the module, because mimoid lowers them (Emet ADR 0161).
     assert!(
-        seen_handlers.contains(&("failWith".to_owned(), HandlerKind::Abortive)),
+        seen_handlers.contains(&("Abort.failWith".to_owned(), HandlerKind::Abortive)),
         "expected Abortive failWith handler, got {seen_handlers:?}"
     );
     assert!(
-        seen_handlers.contains(&("emit".to_owned(), HandlerKind::GeneralCont)),
+        seen_handlers.contains(&("Yield.emit".to_owned(), HandlerKind::GeneralCont)),
         "expected GeneralCont emit handler, got {seen_handlers:?}"
     );
 

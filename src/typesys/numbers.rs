@@ -62,11 +62,22 @@ pub(crate) struct NumberSites {
 /// Type variables, by the function that has them.
 type OpenVars = BTreeMap<String, BTreeSet<String>>;
 
-/// The types of the parameters and of the result of a function.
+/// The types of the parameters and of the result of a function, and the names of the effects
+/// of a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Signature {
     pub(crate) params: Vec<Ty>,
+    pub(crate) effects: Vec<String>,
     pub(crate) result: Ty,
+}
+
+/// The name of an effect in a row, without its arguments.
+fn effect_name(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Con(name) => Some(name),
+        Ty::App(head, _) => effect_name(head),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -782,13 +793,16 @@ impl TypeEngine<'_> {
         equations: &[(&FunEq, ByteRange)],
     ) -> NumberSites {
         let arity = equations.first().map_or(0, |(eq, _)| eq.params.len());
-        let (params, _, result) = split_ty_fun_params_with_eff(&self.resolve(ty), arity);
+        let (params, row, result) = split_ty_fun_params_with_eff(&self.resolve(ty), arity);
         let is_integer = |ty: &Ty| {
             matches!(ty.unlazy().strip_refined(), Ty::Int | Ty::Nat) || fixed_ty(ty).is_some()
         };
         if params.iter().chain([&result]).any(is_integer) {
             let signature = Signature {
                 params: params.clone(),
+                effects: (row.effects.iter().filter_map(effect_name))
+                    .map(str::to_owned)
+                    .collect(),
                 result,
             };
             self.numbers
