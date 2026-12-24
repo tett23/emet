@@ -2024,6 +2024,8 @@ mod imp {
                 Box::new(hs_value_ty_to_emet(f)),
                 Box::new(hs_value_ty_to_emet(a)),
             ),
+            // The checks at the boundary reject everything that has this type.
+            hty::Ty::Forall(_) | hty::Ty::Bound(..) => EmetTy::Con("forall".to_owned()),
         }
     }
 
@@ -2207,6 +2209,7 @@ mod imp {
             let scheme = hty::Scheme {
                 ngen: u32::try_from(vars.len()).unwrap_or(0),
                 preds: Vec::new(),
+                equalities: Vec::new(),
                 ty: hs_ty,
             };
             for mod_name in &b.hs_module_names {
@@ -2414,6 +2417,9 @@ mod imp {
                     stack.push(a);
                     stack.push(f);
                 }
+                hty::Ty::Forall(_) | hty::Ty::Bound(..) => {
+                    return Some("uses a type with a `forall` or a context of its own".to_owned());
+                }
                 hty::Ty::Var(_) | hty::Ty::Gen(_) => {}
             }
         }
@@ -2424,12 +2430,20 @@ mod imp {
         scheme: &hty::Scheme,
         ineligible_data: &BTreeSet<String>,
     ) -> Option<String> {
+        let equal = scheme.equalities.iter().flat_map(|(a, b)| [a, b]);
         scheme
             .preds
             .iter()
             .flat_map(|pred| &pred.args)
+            .chain(equal)
             .chain([&scheme.ty])
             .find_map(|ty| hs_ty_boundary_ineligible_reason(ty, ineligible_data))
+            .or_else(|| {
+                // Emet cannot check that the types of a call satisfy an equality.
+                let (a, b) = scheme.equalities.iter().find(|(a, b)| a != b)?;
+                let [a, b] = [a, b].map(hs_value_ty_to_emet);
+                Some(format!("requires the type equality `{a} ~ {b}`"))
+            })
     }
 
     fn split_hs_fun_params_raw(mut ty: &hty::Ty) -> Vec<&hty::Ty> {
@@ -2490,6 +2504,11 @@ mod imp {
         qualified_name.rsplit_once('.').map_or("", |(m, _)| m)
     }
 
+    /// Whether some constructor holds dictionaries or types that only Haskell knows.
+    pub(super) fn has_existential(d: &mimoid_hs::HaskellDataSig) -> bool {
+        d.constructors.iter().any(|c| c.is_existential)
+    }
+
     /// The data type `d` as the module that exports it shows it.
     fn data_bridge(
         d: &mimoid_hs::HaskellDataSig,
@@ -2514,9 +2533,11 @@ mod imp {
         let kind = params.iter().rev().fold(Kind::Star, |k, (_, p)| {
             Kind::Arrow(Box::new(p.clone()), Box::new(k))
         });
-        // A value of `Bool` is a raw `0` or `1`, not a constructor.
+        // A value of `Bool` is a raw `0` or `1`, not a constructor. A type with an existential
+        // constructor has none that Emet can use, so that no `case` misses its values.
         let visible: &[_] = match d.qualified_name.as_str() {
             "Prelude.Bool" => &[],
+            _ if has_existential(d) => &[],
             _ => &d.constructors,
         };
         let constructors = visible
@@ -2650,6 +2671,16 @@ mod imp {
         for d in &hs_data {
             let Some(reason) = shared_types.ineligible.get(&d.qualified_name) else {
                 data_types.push(data_bridge(d, &meta.ctor_tags, shared_types));
+                if has_existential(d) {
+                    let reason = format!(
+                        "belongs to `{}`, which has a constructor with type variables or a context of its own",
+                        d.qualified_name
+                    );
+                    for c in &d.constructors {
+                        ineligible_exports
+                            .insert(c.name.clone(), HaskellIneligible::new(reason.clone()));
+                    }
+                }
                 continue;
             };
             for name in std::iter::once(&d.name).chain(d.constructors.iter().map(|c| &c.name)) {
@@ -3243,6 +3274,51 @@ mod tests {
             let reason = imp::hs_scheme_boundary_ineligible_reason(&scheme, &BTreeSet::new());
             assert!(reason.is_some(), "{:?}", scheme.ty);
         }
+    }
+
+    #[test]
+    fn adr0153_i1_quantified_types_and_equalities_are_ineligible() {
+        use mimoid_hs::types::{Quantified, Scheme, Ty, fun, tcon};
+
+        let reason =
+            |scheme: &Scheme| imp::hs_scheme_boundary_ineligible_reason(scheme, &BTreeSet::new());
+        let int = || tcon("Prelude.Int");
+        let id = Ty::Forall(Box::new(Quantified {
+            nvars: 1,
+            preds: Vec::new(),
+            ty: fun(Ty::Bound(0, 0), Ty::Bound(0, 0)),
+        }));
+        assert!(reason(&Scheme::mono(fun(id, int()))).is_some());
+
+        let mut scheme = Scheme::mono(fun(Ty::Gen(0), Ty::Gen(0)));
+        scheme.ngen = 1;
+        scheme.equalities = vec![(int(), int())];
+        assert_eq!(reason(&scheme), None);
+        scheme.equalities.push((Ty::Gen(0), int()));
+        assert!(reason(&scheme).is_some_and(|r| r.contains("requires the type equality")));
+    }
+
+    #[test]
+    fn adr0153_i1_existential_constructors_are_hidden() {
+        use mimoid_hs::types::{Scheme, tcon};
+
+        let constructor = |name: &str, is_existential| mimoid_hs::HaskellCtorSig {
+            name: name.to_owned(),
+            arity: 0,
+            fields: Vec::new(),
+            scheme: Scheme::mono(tcon("Q.Shape")),
+            is_existential,
+        };
+        let mut data = mimoid_hs::HaskellDataSig {
+            name: "Shape".to_owned(),
+            qualified_name: "Q.Shape".to_owned(),
+            arity: 0,
+            constructors: vec![constructor("Dot", false)],
+            declared_constructors: vec!["Shape".to_owned(), "Dot".to_owned()],
+        };
+        assert!(!imp::has_existential(&data));
+        data.constructors.push(constructor("Shape", true));
+        assert!(imp::has_existential(&data));
     }
 
     #[test]
