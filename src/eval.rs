@@ -7290,6 +7290,24 @@ impl<'a> Machine<'a> {
         Ok(Control::ApplyVal { val, tail: true })
     }
 
+    /// Drops the hints of the functions that a tail call has left, down to
+    /// where the frame on top returns, so that a tail call takes no memory.
+    /// Only the last hint is read before that frame cuts them all.
+    fn drop_hints_of_finished_callers(&mut self) {
+        let base = match self.kont.last() {
+            Some(
+                Frame::CallReturn { saved_hint_len }
+                | Frame::ForceThunk { saved_hint_len, .. }
+                | Frame::Handle { saved_hint_len, .. }
+                | Frame::StdEffectHandler { saved_hint_len, .. },
+            ) => *saved_hint_len,
+            // the bottom of a run, where no frame waits for a hint
+            None | Some(Frame::ForceTopResult | Frame::SubcallStop) => 0,
+            _ => return,
+        };
+        self.target_type_hints.truncate(base);
+    }
+
     fn step_invoke_fn(
         &mut self,
         fn_def: Rc<FnDef>,
@@ -7304,6 +7322,7 @@ impl<'a> Machine<'a> {
             self.stats.trace.push(format!("call:{}", fn_def.name));
         }
         if let Some(ref hint) = fn_def.return_type_hint {
+            self.drop_hints_of_finished_callers();
             self.target_type_hints.push(hint.clone());
         }
         let base_env = defining.unwrap_or_else(|| {
@@ -21234,3 +21253,6 @@ mod list_drop_tests;
 
 #[cfg(test)]
 mod shared_fields_tests;
+
+#[cfg(test)]
+mod tail_call_hints_tests;
