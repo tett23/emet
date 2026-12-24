@@ -296,16 +296,22 @@ fn adr0158_i2_results_above_the_limit_stop() {
     }
 }
 
-/// The module of a single-threaded program has no limit of its memory, so the host sets it
-/// (Emet ADR 0169). The squares before the one that does not fit take most of the time.
+/// The options that limit the memory of a program to 64 MiB. Its module has no limit, so the
+/// host sets it (Emet ADR 0169).
+const MEMORY_LIMIT: [&str; 2] = ["-W", "max-memory-size=67108864"];
+
+#[test]
+fn adr0169_i1_host_memory_limit_keeps_powers_that_fit() {
+    let src = program("Int", "pow 2 (pow 2 25) > 0 ? 1 : 0");
+    let actual = compiled_with("fits", &src, true, &MEMORY_LIMIT);
+    assert_eq!(actual, Some(Ok("1".to_owned())));
+}
+
+/// The squares before the one that does not fit take most of the time.
 #[test]
 fn adr0169_i1_host_memory_limit_stops_large_powers() {
-    let limit = ["-W", "max-memory-size=67108864"];
-    let fits = program("Int", "pow 2 (pow 2 25) > 0 ? 1 : 0");
-    let actual = compiled_with("fits", &fits, true, &limit);
-    assert_eq!(actual, Some(Ok("1".to_owned())));
-    let large = program("Int", "pow 2 (pow 2 30)");
-    let actual = compiled_with("large", &large, true, &limit);
+    let src = program("Int", "pow 2 (pow 2 30)");
+    let actual = compiled_with("large", &src, true, &MEMORY_LIMIT);
     assert_eq!(actual, Some(stops("error 4")));
 }
 
