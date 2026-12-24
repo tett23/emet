@@ -1510,6 +1510,8 @@ pub(crate) struct ResolvedClassSites {
     /// Projections, updates, extensions and record patterns, and the type each one works on
     /// (Emet ADR 0149).
     pub(crate) records: BTreeMap<ByteRange, RecordSite>,
+    /// The module is one of the standard library, compiled as itself.
+    pub(crate) is_standard: bool,
 }
 
 /// The type that an operation on a record works on (Emet ADR 0149).
@@ -13800,10 +13802,11 @@ pub(crate) fn check_module_for_lowering_with_boundary(
 ) -> ResolvedClassSites {
     crate::module::check_duplicate_and_conflicting_imports_in_module(file, source, module, bag);
     crate::module::check_standalone_explicit_import_collisions(file, source, module, bag);
-    check_module_artifacts_internal_with_boundary(
+    let (_, mut sites) = check_module_artifacts_internal_with_boundary(
         file, source, module, bag, profile, true, boundary,
-    )
-    .1
+    );
+    sites.is_standard = matches!(boundary, CompileBoundary::StdlibSelf { .. });
+    sites
 }
 
 fn check_module_artifacts_internal(

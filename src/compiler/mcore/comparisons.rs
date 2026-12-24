@@ -116,17 +116,18 @@ impl LowerCtx {
         scope: &FnLowerScope,
         bag: &mut DiagnosticBag,
     ) -> Option<Comparison> {
-        if !self.class_sites.contains_key(&scope.module_id) {
-            return None;
-        }
+        let is_standard = self.class_sites.get(&scope.module_id)?.is_standard;
         let method = Method::from_canonical(&standard_name(self, expr, scope)?)?;
         if let Some(written) = self.written_comparison(method.names(), span, scope, bag) {
             return Some(Comparison::Written(written));
         }
-        Some(Comparison::Structural(
-            method,
-            self.comparison_repr(span, scope),
-        ))
+        let repr = self.comparison_repr(span, scope);
+        // The callers of a function of the standard library decide the type, so the reference
+        // stays a builtin.
+        if is_standard && repr == OperandRepr::Unresolved {
+            return None;
+        }
+        Some(Comparison::Structural(method, repr))
     }
 
     pub(super) fn apply_comparison(
