@@ -897,24 +897,26 @@ main = (nth 0 == 0 && nth 1 == 55295 && nth 2 == 57344 && nth 3 == 1114111) ? un
         ),
         "a\u{FFFD}b",
     );
-    for n in 4..8 {
+    // `chr` stops on a number outside of the range before the conversion sees it.
+    const RANGE: &str = "uncaught exception";
+    for (n, message) in [(4, MESSAGE), (5, MESSAGE), (6, RANGE), (7, RANGE)] {
         assert_fails(
             &format!("toChar (at {n})"),
             &hs,
             &format!(
                 "{IMPORTS}\npub main :: Int\nmain = Haskell.toInt (code (Haskell.fromChar (Haskell.toChar (at (Haskell.fromInt {n})))))\n"
             ),
-            MESSAGE,
+            message,
         );
     }
-    for n in 0..3 {
+    for (n, message) in [(0, MESSAGE), (1, RANGE), (2, RANGE)] {
         assert_fails(
             &format!("toString (str {n})"),
             &hs,
             &format!(
                 "{IMPORTS}\npub main :: String\nmain = Haskell.toString (str (Haskell.fromInt {n}))\n"
             ),
-            MESSAGE,
+            message,
         );
     }
 }

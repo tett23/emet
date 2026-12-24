@@ -177,6 +177,8 @@ pub enum FrontendPrimOp {
     BytesGetU32,
     BytesSetU32,
     BytesFill,
+    FloatToBits,
+    BitsToFloat,
 }
 
 /// Static numeric constraint predicate attached to `Assume` nodes or function signatures.
@@ -4264,6 +4266,8 @@ const fn prim_op_tag(op: FrontendPrimOp) -> u8 {
         FrontendPrimOp::BytesGetU32 => 63,
         FrontendPrimOp::BytesSetU32 => 64,
         FrontendPrimOp::BytesFill => 65,
+        FrontendPrimOp::FloatToBits => 66,
+        FrontendPrimOp::BitsToFloat => 67,
     }
 }
 
@@ -4356,7 +4360,7 @@ fn decode_prim_op(tag: u8, version: u16) -> Result<FrontendPrimOp, DiagnosticBag
             58 => Ok(FrontendPrimOp::BytesSet),
             _ => unreachable!(),
         },
-        59..=65 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => match tag {
+        59..=67 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => match tag {
             59 => Ok(FrontendPrimOp::ExactIsSmall),
             60 => Ok(FrontendPrimOp::ExactSmallVal),
             61 => Ok(FrontendPrimOp::ExactFromSmall),
@@ -4364,6 +4368,8 @@ fn decode_prim_op(tag: u8, version: u16) -> Result<FrontendPrimOp, DiagnosticBag
             63 => Ok(FrontendPrimOp::BytesGetU32),
             64 => Ok(FrontendPrimOp::BytesSetU32),
             65 => Ok(FrontendPrimOp::BytesFill),
+            66 => Ok(FrontendPrimOp::FloatToBits),
+            67 => Ok(FrontendPrimOp::BitsToFloat),
             _ => unreachable!(),
         },
         _ => Err(err_bag(

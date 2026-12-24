@@ -13,6 +13,23 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 
 const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
 
+/// The builtins that mimoid replaces with its functions on exact integers. The `Integer` of
+/// Haskell uses them (mimoid ADR 0185).
+const EXACT_BUILTINS: &[(&str, usize)] = &[
+    ("__exact_quot", 2),
+    ("__exact_rem", 2),
+    ("__exact_shl", 2),
+    ("__exact_shr", 2),
+    ("__exact_pow", 2),
+    ("__exact_bit_length", 1),
+    ("__exact_to_decimal", 1),
+    ("__exact_from_decimal", 1),
+];
+
+fn is_supported(name: &str, arity: usize) -> bool {
+    mimoid::builtins::is_backend_builtin(name, arity) || EXACT_BUILTINS.contains(&(name, arity))
+}
+
 /// The functions and the unsupported builtins that one function refers to.
 #[derive(Default)]
 struct Uses {
@@ -41,7 +58,7 @@ impl CallGraph {
                     let mut uses = uses.borrow_mut();
                     match e {
                         FrontendExpr::BuiltinCall { name, args } => {
-                            if !mimoid::builtins::is_backend_builtin(name, args.len()) {
+                            if !is_supported(name, args.len()) {
                                 uses.unsupported.insert(name.clone());
                             }
                         }
@@ -52,7 +69,7 @@ impl CallGraph {
                                 uses.funcs.insert(func.clone());
                             } else if let Some(arity) = arities.get(func.as_str())
                                 && !matches!(e, FrontendExpr::Var(_))
-                                && !mimoid::builtins::is_backend_builtin(func, *arity)
+                                && !is_supported(func, *arity)
                             {
                                 uses.unsupported.insert(func.clone());
                             }

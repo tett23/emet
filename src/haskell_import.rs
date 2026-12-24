@@ -1760,6 +1760,7 @@ mod imp {
             let compiled = compile_program_with_parser_and_options(&files, &opts, &parser)
                 .map_err(|msg| {
                     if let Some(name) = extract_quoted_after(&msg, "unknown function '")
+                        .or_else(|| extract_quoted_after(&msg, "does not export '"))
                         && let Some(diag) = combined.modules.iter().find_map(|m| {
                             Some(rejected_import(&rejected, m, Some(name))?.diagnostic(m))
                         })
@@ -2036,7 +2037,7 @@ mod imp {
             .iter()
             .map(|p| ClassConstraint {
                 class_name: strip_hs_qual(&p.class).to_owned(),
-                args: vec![hs_value_ty_to_emet(&p.ty)],
+                args: p.args.iter().map(hs_value_ty_to_emet).collect(),
             })
             .collect();
         EmetScheme {
@@ -2365,6 +2366,7 @@ mod imp {
                 | "Handle"
                 | "System.IO.Handle"
                 | "GHC.IO.Handle.Types.Handle"
+                | "GHC.Internal.Handle.Handle"
                 | "IORef"
                 | "Data.IORef.IORef"
                 | "STRef"
@@ -2423,7 +2425,7 @@ mod imp {
         scheme
             .preds
             .iter()
-            .map(|pred| &pred.ty)
+            .flat_map(|pred| &pred.args)
             .chain([&scheme.ty])
             .find_map(|ty| hs_ty_boundary_ineligible_reason(ty, ineligible_data))
     }
@@ -2661,9 +2663,12 @@ mod imp {
             }
             if let Some(pred) = exp.scheme.preds.first() {
                 let reason = format!(
-                    "class constraint {} {} is not supported at the Emet boundary",
+                    "class constraint {}{} is not supported at the Emet boundary",
                     strip_hs_qual(&pred.class),
-                    hs_value_ty_to_emet(&pred.ty)
+                    pred.args
+                        .iter()
+                        .map(|ty| format!(" {}", hs_value_ty_to_emet(ty)))
+                        .collect::<String>()
                 );
                 ineligible_exports.insert(exp.name, HaskellIneligible::wrapper(reason));
                 continue;
