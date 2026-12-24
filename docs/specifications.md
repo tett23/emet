@@ -1238,3 +1238,5 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する](adr/0147-compare-structured-values-natively.md)（`superseded`）
 - [ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う](adr/0152-use-instances-in-comparison-operators.md)（`superseded-pending`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
+- [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`accepted-pending`）
+- [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`accepted-pending`）
