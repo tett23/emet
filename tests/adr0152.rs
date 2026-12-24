@@ -90,25 +90,22 @@ fn assert_truths(decls: &str, rows: &[(&str, bool)]) {
     assert_digits("", decls, &rows);
 }
 
-/// Checks the digits in the evaluator, and that each compiled program stops with a code. One
+/// Checks the digits in the evaluator, and that the VM stops with the code of each row. One
 /// check rejects the programs for every target, so only the first is built for Wasm.
-fn assert_evaluator_only(imports: &str, decls: &str, rows: &[(&str, u8)], vm_code: &str) {
-    let exprs: Vec<String> = rows.iter().map(|(expr, _)| (*expr).to_owned()).collect();
-    let digits: String = rows.iter().map(|(_, digit)| digit.to_string()).collect();
+fn assert_evaluator_only(imports: &str, decls: &str, rows: &[(&str, u8, &str)]) {
+    let exprs: Vec<String> = rows.iter().map(|row| row.0.to_owned()).collect();
+    let digits: String = rows.iter().map(|row| row.1.to_string()).collect();
     let src = program(imports, decls, &exprs);
     check(&src);
     assert_eq!(tree(&src), format!("1{digits}"), "{exprs:?}");
-    for (index, expr) in exprs.iter().enumerate() {
+    for (index, (expr, &(_, _, vm_code))) in exprs.iter().zip(rows).enumerate() {
         let src = program(imports, decls, std::slice::from_ref(expr));
         let run = vm(&src);
         assert!(run.contains(vm_code), "{expr}: {run}");
         let targets: &[bool] = if index == 0 { &[false, true] } else { &[false] };
         for &is_wasm in targets {
             if let Some(run) = compiled(&src, is_wasm) {
-                // The Wasm backend rejects a handler before it looks for the functions.
-                let is_handler = is_wasm && decls.contains("= handle ");
-                let code = if is_handler { "E04001" } else { "E09008" };
-                assert!(run.contains(code), "{expr}: {run}");
+                assert!(run.contains("E09008"), "{expr}: {run}");
             }
         }
     }
@@ -195,15 +192,16 @@ fn adr0152_i2_i6_elements_follow_instances() {
     assert_evaluator_only(
         "",
         nest,
-        &[("bit (Cons (K 1 2) Nil == Cons (K 1 3) Nil)", 1)],
-        "E09008",
+        &[("bit (Cons (K 1 2) Nil == Cons (K 1 3) Nil)", 1, "E09008")],
     );
     let grows = "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : f (n - 1) [x]\n";
     assert_evaluator_only(
         "",
         grows,
-        &[("bit (f 0 (K 1 2))", 1), ("bit (f 300 (K 1 2))", 1)],
-        "E09008",
+        &[
+            ("bit (f 0 (K 1 2))", 1, "E09008"),
+            ("bit (f 300 (K 1 2))", 1, "E09008"),
+        ],
     );
 }
 
@@ -220,6 +218,10 @@ fn adr0152_i3_library_functions_follow_instances() {
             ("List.length (List.nub [K 1 2, K 2 2, K 1 3])", 2),
         ],
     );
+}
+
+#[test]
+fn adr0152_i3_ordered_containers_follow_instances() {
     assert_evaluator_only(
         "",
         "head :: List K -> Int\nhead (K a _ : _) = a\nhead [] = 0\n\n\
@@ -227,31 +229,47 @@ fn adr0152_i3_library_functions_follow_instances() {
          data E = E Int Int deriving (Ord)\n\n\
          instance Eq E where {\n  eq x y = True\n}\n",
         &[
-            ("head (List.sort [K 1 0, K 2 0])", 2),
-            ("Map.size (Map.fromList [(K 1 2, 0), (K 1 3, 0)])", 1),
+            ("head (List.sort [K 1 0, K 2 0])", 2, "E02102"),
+            (
+                "Map.size (Map.fromList [(K 1 2, 0), (K 1 3, 0)])",
+                1,
+                "E02102",
+            ),
             (
                 "bit (Map.keys (Map.fromList [(K 1 0, 0), (K 2 0, 0)]) == [K 2 0, K 1 0])",
                 1,
+                "E02102",
             ),
-            ("Map.size (append (one 2) (one 3))", 1),
-            ("Map.size (mconcat [one 2, one 3])", 1),
+            ("Map.size (append (one 2) (one 3))", 1, "E02102"),
+            ("Map.size (mconcat [one 2, one 3])", 1, "E02102"),
             (
                 "Set.size (append (Set.fromList [K 1 2]) (Set.fromList [K 1 3]))",
                 1,
+                "E02102",
             ),
-            ("Set.size (Set.fromList [K 1 2, K 1 3])", 1),
-            ("Map.size (Map.fromList [(E 1 2, 0), (E 1 3, 0)])", 2),
+            ("Set.size (Set.fromList [K 1 2, K 1 3])", 1, "E02102"),
+            (
+                "Map.size (Map.fromList [(E 1 2, 0), (E 1 3, 0)])",
+                2,
+                "E02102",
+            ),
         ],
-        "E02102",
     );
+}
+
+#[test]
+fn adr0152_i3_should_be_follows_instances() {
+    // The VM has no handlers.
     assert_evaluator_only(
         "import std::Test\n",
         "data J = J Int Int deriving (Show)\n\n\
          instance Eq J where {\n  eq (J a _) (J b _) = a == b\n}\n\n\
          passes :: J -> J -> Int\n\
          passes x y = handle (case shouldBe x y of { () -> 1 }) with {\n  fail _ -> 0\n}\n",
-        &[("passes (J 1 2) (J 1 3)", 1), ("passes (J 1 2) (J 2 2)", 0)],
-        "E02102",
+        &[
+            ("passes (J 1 2) (J 1 3)", 1, "E04001"),
+            ("passes (J 1 2) (J 2 2)", 0, "E04001"),
+        ],
     );
 }
 
