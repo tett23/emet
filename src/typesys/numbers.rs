@@ -778,6 +778,11 @@ impl TypeEngine<'_> {
                 .insert(function.to_owned(), params);
         }
         for (span, lhs, rhs) in std::mem::take(&mut self.numbers.operands) {
+            // An operator on a type of `Eq` or `Ord` also has a record of its class, which
+            // does not tell on which side a `Nat` is.
+            if rhs.is_none() && self.numbers.sites.operands.contains_key(&span) {
+                continue;
+            }
             let mut operand = self.operand(&lhs, rhs.as_ref());
             operand.ty = with_declared_names(&operand.ty, &self.env.type_modules);
             let vars = open_vars(&operand.ty, function);

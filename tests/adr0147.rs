@@ -15,6 +15,8 @@ use emet::syntax::parse_module;
 const FILE: &str = "adr0147.emet";
 
 const PRELUDE: &str = "\
+import std::Int
+import std::Word
 import std::Ord
 
 data Color = Red | Green | Blue deriving (Eq, Ord)
@@ -396,6 +398,59 @@ fn adr0147_i6_scalar_comparisons_are_unchanged() {
     assert_eq!(comparison_functions(&scalar), 0);
     let structural = program("", &["bit ([1] == [1])".to_owned()]);
     assert!(comparison_functions(&structural) > 0);
+}
+
+#[test]
+fn adr0147_i6_fixed_width_values_are_compared_with_literals() {
+    assert_truths(
+        "big :: Int -> Int64
+big n = Int.toInt64 n
+
+small :: Int -> Int8
+small n = Int.toInt8 n
+
+top :: Int -> Word64
+top n = Word.toWord64 n
+",
+        &[
+            ("big 4611686018427387904 == 4611686018427387904", true),
+            ("big (-2) < 4611686018427387904", true),
+            ("big (-4611686018427387905) == 0", false),
+            ("4611686018427387905 > big 4611686018427387904", true),
+            ("small 127 == 127", true),
+            ("small (-1) < 0", true),
+            ("small 64 /= 64", false),
+            ("top 18446744073709551615 == 18446744073709551615", true),
+            ("top 18446744073709551615 > 9223372036854775808", true),
+            ("Int.maxBound8 == 127", true),
+            ("127 /= Int.maxBound8", false),
+            ("small 5 + 1 == 6", true),
+            ("9 == 10 - small 1", true),
+            ("small 5 * 2 - 1 < 9", false),
+            ("-(small 5) < 0", true),
+            ("compare (small 5) 6 < 0", true),
+            ("max (small 5) 6 == 6", true),
+            ("eq (small 5) 5", true),
+            ("same (small 5) 5", true),
+            ("[small 5] == [5]", true),
+        ],
+    );
+}
+
+#[test]
+fn adr0147_i4_rational_numbers_are_compared_with_literals() {
+    let src = program(
+        "half :: Rat\nhalf = 1 / 2\n",
+        &["half < 1", "0 < half", "half + half == 1", "2 == half * 4"]
+            .map(|expr| format!("bit ({expr})")),
+    );
+    check(&src);
+    assert_eq!((tree(&src), vm(&src)), ("11111".into(), "11111".into()));
+    for is_wasm in [false, true] {
+        if let Some(message) = compiled(&src, is_wasm) {
+            assert!(message.contains("E09002"), "{message}");
+        }
+    }
 }
 
 /// Declares `deep n`, a tree with `n` levels on the left.
