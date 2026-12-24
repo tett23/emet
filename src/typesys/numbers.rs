@@ -40,6 +40,9 @@ pub(crate) struct NumberSites {
     /// classes. A variable of a local function has the name
     /// `function.local.variable`.
     pub(crate) operands: BTreeMap<ByteRange, Operand>,
+    /// The types of the values that references with `Semigroup` or `Monoid` join (Emet ADR
+    /// 0152).
+    pub(crate) joined: BTreeMap<ByteRange, Ty>,
     /// The expressions of the type `Nat` in the place of a fixed-width integer.
     pub(crate) nat_to_fixed: BTreeMap<ByteRange, FixedTy>,
     /// References to local functions whose numbers depend on the types of the reference.
@@ -94,10 +97,17 @@ impl Reference {
 impl NumberSites {
     pub(crate) fn is_empty(&self) -> bool {
         self.operands.is_empty()
+            && self.joined.is_empty()
             && self.nat_to_fixed.is_empty()
             && self.references.is_empty()
             && self.fixed_params.is_empty()
             && self.signatures.is_empty()
+    }
+
+    /// The type of the values that the operator or the reference at `span` compares or joins.
+    pub(crate) fn compared_type(&self, span: ByteRange) -> Option<&Ty> {
+        let operand = self.operands.get(&span).map(|operand| &operand.ty);
+        operand.or_else(|| self.joined.get(&span))
     }
 
     /// Whether the operators of the function `name` depend on its type variables. Known
@@ -120,6 +130,7 @@ impl NumberSites {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.operands.extend(other.operands);
+        self.joined.extend(other.joined);
         self.nat_to_fixed.extend(other.nat_to_fixed);
         self.local_calls.extend(other.local_calls);
         self.references.extend(other.references);
@@ -213,6 +224,12 @@ impl PendingNumbers {
         if !types.is_empty() {
             self.references.insert(span, types.clone());
         }
+    }
+
+    /// The type of the first operand of the operator at `span`, checked last.
+    pub(super) fn operand_type(&self, span: ByteRange) -> Option<&Ty> {
+        let (_, ty, _) = self.operands.iter().rev().find(|(at, ..)| *at == span)?;
+        Some(ty)
     }
 
     pub(super) fn standard(&mut self, span: ByteRange, canonical: &'static str) {
@@ -408,6 +425,14 @@ impl TypeEngine<'_> {
                 self.numbers
                     .operands
                     .push((obligation.span, ty.clone(), None));
+            }
+            if let ("Semigroup" | "Monoid", [ty]) =
+                (class.class_name.as_str(), class.args.as_slice())
+            {
+                self.numbers
+                    .sites
+                    .joined
+                    .insert(obligation.span, ty.clone());
             }
         }
     }
@@ -789,6 +814,11 @@ impl TypeEngine<'_> {
             add_vars(&mut self.numbers.sites.open, &vars);
             self.numbers.sites.operands.insert(span, operand);
         }
+        let mut joined = std::mem::take(&mut self.numbers.sites.joined);
+        for ty in joined.values_mut() {
+            *ty = with_declared_names(&self.named(ty), &self.env.type_modules);
+        }
+        self.numbers.sites.joined = joined;
         let mut constants = Constants {
             engine: self,
             function,

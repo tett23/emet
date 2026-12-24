@@ -952,7 +952,7 @@ fn adr0144_i1_exact_results_match_evaluator() {
     let go = "go :: Int -> Int -> Int\ngo 0 acc = acc\ngo n acc = go (n - 1) (acc + n)\n";
     let show = function("Int -> String", "x = show x");
     let big = "big :: Int\nbig = 2 ** 100\n";
-    let same = "same :: a -> a -> Bool\nsame x y = x == y\n";
+    let same = "same :: Eq a => a -> a -> Bool\nsame x y = x == y\n";
     let num = "f :: Num a => a -> a -> a\nf x y = x + y\n";
     let pattern = "f :: Int -> Int\nf 9223372036854775808 = 1\nf (-3) = 3\nf _ = 2\n";
     let boxed = "\
@@ -1140,10 +1140,10 @@ fn adr0144_i8_operands_that_native_code_rejects() {
 use :: (forall a. a -> a -> Bool) -> Bool
 use g = g 1 2
 
-same :: a -> a -> Bool
+same :: Eq a => a -> a -> Bool
 same x y = x == y
 ";
-    rejected(forall, "Bool", "use same", "E09008");
+    rejected(forall, "Bool", "use same", "E02114");
 }
 
 #[test]
@@ -1290,7 +1290,7 @@ fn adr0144_i7_small_programs_are_unchanged() {
     }
     let inc = function("Int -> Int", "n = n + 1");
     let go = "go :: Int -> Int -> Int\ngo n acc = n == 0 ? acc : go (n - 1) (acc + n)\n";
-    let same = "same :: a -> a -> Bool\nsame x y = x == y\n";
+    let same = "same :: Eq a => a -> a -> Bool\nsame x y = x == y\n";
     let fib = "fib :: Int -> Int\nfib 0 = 0\nfib 1 = 1\nfib n = fib (n - 1) + fib (n - 2)\n";
     let folded = "\
 step :: Int -> Int -> Int

@@ -45,7 +45,7 @@ use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::numbers::fixed_host_result;
 use crate::typesys::{ResolvedClassSites, Ty, check_module_for_lowering, concretize_type};
-use comparison::{CompareOp, ProgramComparison, compare_vals};
+use comparison::{CompareOp, PLANNED, Planned, ProgramComparison, compare_vals, merge_sort};
 use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
@@ -440,6 +440,8 @@ enum EvalExpr {
     /// A reference to a constrained function together with the types its
     /// type variables were instantiated with (Emet ADR 0054).
     EvidenceFn(Rc<classes::FunctionRef>),
+    /// An operator or a builtin that may compare by a written instance (Emet ADR 0152).
+    Comparison(Rc<classes::ComparisonRef>),
     /// A method of a class that a program declares, with the types that the type checker
     /// resolved for the class (Emet ADR 0155).
     DeclaredMethod(Rc<classes::MethodRef>),
@@ -3052,12 +3054,38 @@ fn lower_expr(expr: &Spanned<Expr>, locals: &BTreeSet<String>, ctx: &LowerCtx<'_
         .unwrap_or_else(|| lower_selected_expr(expr, locals, ctx))
 }
 
+/// The reference `expr` to a builtin that compares values by an instance of its signature.
+fn comparison_ref(
+    expr: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> Option<classes::ComparisonRef> {
+    if !ctx.classes.has_written_comparison() {
+        return None;
+    }
+    let canonical = standard_canonical(&expr.node, locals, ctx)?;
+    let builtin = crate::stdlib::lookup_by_canonical(&canonical)?;
+    let (constraints, _) = builtin.signature.split_once("=>")?;
+    let class = constraints
+        .split(['(', ')', ',', ' '])
+        .find(|word| matches!(*word, "Eq" | "Ord" | "Semigroup" | "Monoid"))?;
+    ctx.classes.comparison_ref(
+        ctx.class_sites,
+        (canonical, builtin.arity),
+        class,
+        expr.span,
+    )
+}
+
 /// Lowers an expression whose numbers are lowered (see [`integers::lower_numbers`]).
 fn lower_selected_expr(
     expr: &Spanned<Expr>,
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
 ) -> EvalExprRef {
+    if let Some(reference) = comparison_ref(expr, locals, ctx) {
+        return EvalExprRef::new(EvalExpr::Comparison(Rc::new(reference)));
+    }
     if let Some(sites) = ctx.class_sites {
         if let Some(classes) = sites.concrete.get(&expr.span)
             && let Some((canonical, arity)) =
@@ -3353,6 +3381,20 @@ fn lower_expr_node(
         Expr::BinOp { op, lhs, rhs } => {
             let l = lower_expr(lhs, locals, ctx);
             let r = lower_expr(rhs, locals, ctx);
+            if let Some(name) = CompareOp::operator_name(*op)
+                && let Some(reference) = ctx.classes.comparison_ref(
+                    ctx.class_sites,
+                    (Rc::from(name), 2),
+                    CompareOp::Operator(*op).kind().class(),
+                    expr.span,
+                )
+            {
+                return EvalExprRef::new(EvalExpr::App {
+                    head: EvalExprRef::new(EvalExpr::Comparison(Rc::new(reference))),
+                    args: Rc::from([l, r]),
+                    range: expr.span,
+                });
+            }
             match op {
                 BinOp::And => EvalExpr::ShortCircuit {
                     is_or: false,
@@ -4313,6 +4355,8 @@ enum Frame {
     /// Continues a comparison after evaluating the thunk that it reached
     /// (Emet ADR 0147).
     Compare(Box<ProgramComparison>),
+    /// A frame of a builtin that compares by the plan (Emet ADR 0152).
+    Planned(Planned, Box<Frame>),
     /// Runs a builtin again after forcing the `lazy` list tail that it
     /// reached (Emet ADR 0134).
     RetryBuiltin {
@@ -5402,8 +5446,10 @@ struct Machine<'a> {
     exit_code: Option<i64>,
     /// Memo cells of the top-level 0-arity bindings of this run, keyed by
     /// the address of their `FnDef` (Emet ADR 0134).
-    cafs: Rc<RefCell<BTreeMap<usize, ResolvedThunk>>>,
+    cafs: Cafs,
 }
+
+type Cafs = Rc<RefCell<BTreeMap<usize, ResolvedThunk>>>;
 
 type EvalRes<T> = Result<T, Box<Diagnostic>>;
 
@@ -5495,6 +5541,9 @@ impl StepMeter {
 #[derive(Clone)]
 struct ValueOrder<'a> {
     ctor_order: &'a BTreeMap<String, usize>,
+    classes: &'a classes::ClassRuntime,
+    /// How the running builtin compares, when a written instance decides (Emet ADR 0152).
+    planned: Option<(Planned, Rc<comparison::Methods<'a>>)>,
     meter: Rc<StepMeter>,
 }
 
@@ -5508,10 +5557,8 @@ impl<'a> Machine<'a> {
         let reentrant_guard = steps_cell.as_ref().map(|c| ReentrantChildGuard {
             steps_cell: Rc::clone(c),
         });
-        let order = ValueOrder {
-            ctor_order: &program.ctor_order,
-            meter: Rc::new(StepMeter::new(effective_config.step_limit, steps_cell)),
-        };
+        let meter = Rc::new(StepMeter::new(effective_config.step_limit, steps_cell));
+        let order = ValueOrder::new(program, meter);
         let profiler = effective_config
             .enable_profiling
             .then(EvalProfilerState::start);
@@ -5542,10 +5589,10 @@ impl<'a> Machine<'a> {
             rng: TestRng::new(self.config.seed),
             stats: EvalStats::default(),
             profiler: None,
-            order: ValueOrder {
-                ctor_order: self.order.ctor_order,
-                meter: Rc::new(StepMeter::new(self.effective_config.step_limit, None)),
-            },
+            order: ValueOrder::new(
+                self.program,
+                Rc::new(StepMeter::new(self.effective_config.step_limit, None)),
+            ),
             _reentrant_guard: None,
             non_tail_depth: 0,
             kont: Vec::new(),
@@ -6491,6 +6538,13 @@ impl<'a> Machine<'a> {
                     }),
                 }
             }
+            EvalExpr::Comparison(reference) => Ok(Control::ApplyVal {
+                val: self
+                    .program
+                    .classes
+                    .planned_comparison(reference, env.evidence()),
+                tail,
+            }),
             EvalExpr::DeclaredMethod(method) => {
                 match self.program.classes.select(method, env.evidence()) {
                     Some((fn_def, Some(evidence))) => {
@@ -7108,6 +7162,7 @@ impl<'a> Machine<'a> {
             }
             "tell" => {
                 let w = args.into_iter().next().unwrap_or(RuntimeVal::Unit);
+                let order = self.joined_order();
                 let mut cur_idx = handler_idx;
                 loop {
                     let is_listen = match &mut self.kont[cur_idx] {
@@ -7120,7 +7175,7 @@ impl<'a> Machine<'a> {
                                 Some(prev) => Some(semigroup_append_vals(
                                     prev,
                                     w.clone(),
-                                    &self.order,
+                                    &order,
                                     &self.program.derived_via,
                                 )?),
                             };
@@ -7588,6 +7643,9 @@ impl<'a> Machine<'a> {
             }
             Frame::Compare(comparison) => {
                 Ok(StepResult::Next(self.resume_comparison(comparison, val)?))
+            }
+            Frame::Planned(plan, frame) => {
+                self.with_plan(plan, |machine| machine.step_frame(*frame, val, tail))
             }
             Frame::RetryBuiltin {
                 range,
@@ -8532,7 +8590,7 @@ impl<'a> Machine<'a> {
                         tail,
                     }))
                 } else if args.len() == arity {
-                    Ok(StepResult::Next(self.eval_builtin_fn_control_at(
+                    Ok(StepResult::Next(self.eval_applied_builtin(
                         &name,
                         args.into_vec(),
                         tail,
@@ -8541,7 +8599,7 @@ impl<'a> Machine<'a> {
                 } else {
                     let rest = args.split_off(arity);
                     self.kont.push(Frame::ApplyExcess { extra: rest, tail });
-                    Ok(StepResult::Next(self.eval_builtin_fn_control_at(
+                    Ok(StepResult::Next(self.eval_applied_builtin(
                         &name,
                         args.into_vec(),
                         false,
@@ -8751,7 +8809,7 @@ impl<'a> Machine<'a> {
         } else {
             None
         };
-        let mut control = match sub.apply_saturated_ctrl(fn_val, args, true) {
+        let control = match sub.apply_saturated_ctrl(fn_val, args, true) {
             Ok(c) => c,
             Err(e) => {
                 if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
@@ -8761,61 +8819,7 @@ impl<'a> Machine<'a> {
                 return Err(e);
             }
         };
-        let res: EvalRes<RuntimeVal> = loop {
-            if sub.exit_code.is_some() {
-                break Ok(RuntimeVal::Unit);
-            }
-            if let Err(e) = sub.tick() {
-                break Err(e);
-            }
-            control = match control {
-                Control::Exit(code) => {
-                    sub.exit_code = Some(code);
-                    break Ok(RuntimeVal::Unit);
-                }
-                Control::Eval { expr, env, tail } => match sub.step_eval(expr, env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::InvokeFn {
-                    fn_def,
-                    defining,
-                    args,
-                    tail,
-                } => match sub.step_invoke_fn(fn_def, defining, args, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::MatchEqs {
-                    fn_def,
-                    eq_idx,
-                    args,
-                    fn_env,
-                    tail,
-                } => match sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::MatchCase {
-                    scrutinee,
-                    branches,
-                    branch_idx,
-                    env,
-                    tail,
-                } => match sub.step_match_case(scrutinee, branches, branch_idx, env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::ApplyVal { val, tail } => match sub.kont.pop() {
-                    None => break Ok(val),
-                    Some(frame) => match sub.step_frame(frame, val, tail) {
-                        Ok(StepResult::Next(next)) => next,
-                        Ok(StepResult::Done(final_val)) => break Ok(final_val),
-                        Err(e) => break Err(e),
-                    },
-                },
-            };
-        };
+        let res = sub.run_to_value(control);
         if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
             p.pop_frames_down_to(len);
             p.subcall_root_pending = false;
@@ -8827,6 +8831,65 @@ impl<'a> Machine<'a> {
             self.exit_code = sub.exit_code;
         }
         res
+    }
+
+    /// Runs until the frame [`Frame::SubcallStop`] receives a value.
+    fn run_to_value(&mut self, mut control: Control) -> EvalRes<RuntimeVal> {
+        loop {
+            if self.exit_code.is_some() {
+                break Ok(RuntimeVal::Unit);
+            }
+            if let Err(e) = self.tick() {
+                break Err(e);
+            }
+            control = match control {
+                Control::Exit(code) => {
+                    self.exit_code = Some(code);
+                    break Ok(RuntimeVal::Unit);
+                }
+                Control::Eval { expr, env, tail } => match self.step_eval(expr, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
+                Control::InvokeFn {
+                    fn_def,
+                    defining,
+                    args,
+                    tail,
+                } => match self.step_invoke_fn(fn_def, defining, args, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
+                Control::MatchEqs {
+                    fn_def,
+                    eq_idx,
+                    args,
+                    fn_env,
+                    tail,
+                } => match self.step_match_eqs(fn_def, eq_idx, args, fn_env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
+                Control::MatchCase {
+                    scrutinee,
+                    branches,
+                    branch_idx,
+                    env,
+                    tail,
+                } => match self.step_match_case(scrutinee, branches, branch_idx, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
+                Control::ApplyVal { val, tail } => match self.kont.pop() {
+                    None => break Ok(val),
+                    Some(frame) => match self.step_frame(frame, val, tail) {
+                        Ok(StepResult::Next(next)) => next,
+                        Ok(StepResult::Done(final_val)) => break Ok(final_val),
+                        Err(e) => break Err(e),
+                    },
+                },
+            };
+        }
     }
 
     fn force_single_thunk(&mut self, val: RuntimeVal) -> EvalRes<RuntimeVal> {
@@ -8845,7 +8908,7 @@ impl<'a> Machine<'a> {
         } else {
             None
         };
-        let mut control = match sub.force_or_continue(val, true) {
+        let control = match sub.force_or_continue(val, true) {
             Ok(c) => c,
             Err(e) => {
                 if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
@@ -8855,61 +8918,7 @@ impl<'a> Machine<'a> {
                 return Err(e);
             }
         };
-        let res: EvalRes<RuntimeVal> = loop {
-            if sub.exit_code.is_some() {
-                break Ok(RuntimeVal::Unit);
-            }
-            if let Err(e) = sub.tick() {
-                break Err(e);
-            }
-            control = match control {
-                Control::Exit(code) => {
-                    sub.exit_code = Some(code);
-                    break Ok(RuntimeVal::Unit);
-                }
-                Control::Eval { expr, env, tail } => match sub.step_eval(expr, env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::InvokeFn {
-                    fn_def,
-                    defining,
-                    args,
-                    tail,
-                } => match sub.step_invoke_fn(fn_def, defining, args, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::MatchEqs {
-                    fn_def,
-                    eq_idx,
-                    args,
-                    fn_env,
-                    tail,
-                } => match sub.step_match_eqs(fn_def, eq_idx, args, fn_env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::MatchCase {
-                    scrutinee,
-                    branches,
-                    branch_idx,
-                    env,
-                    tail,
-                } => match sub.step_match_case(scrutinee, branches, branch_idx, env, tail) {
-                    Ok(c) => c,
-                    Err(e) => break Err(e),
-                },
-                Control::ApplyVal { val, tail } => match sub.kont.pop() {
-                    None => break Ok(val),
-                    Some(frame) => match sub.step_frame(frame, val, tail) {
-                        Ok(StepResult::Next(next)) => next,
-                        Ok(StepResult::Done(final_val)) => break Ok(final_val),
-                        Err(e) => break Err(e),
-                    },
-                },
-            };
-        };
+        let res = sub.run_to_value(control);
         if let (Some(len), Some(mut p)) = (saved_frame_len, sub.profiler.take()) {
             p.pop_frames_down_to(len);
             self.profiler = Some(p);
@@ -9144,6 +9153,21 @@ impl<'a> Machine<'a> {
         self.eval_builtin_fn_control_at(name, args, tail, None)
     }
 
+    /// Runs a builtin that is a value of the program. It does not compare by the plan of the
+    /// builtin that called it.
+    fn eval_applied_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+        range: Option<ByteRange>,
+    ) -> EvalRes<Control> {
+        let planned = self.order.planned.take();
+        let result = self.eval_builtin_fn_control_at(name, args, tail, range);
+        self.order.planned = planned;
+        result
+    }
+
     fn eval_builtin_fn_control_at(
         &mut self,
         name: &str,
@@ -9218,6 +9242,12 @@ impl<'a> Machine<'a> {
         }
 
         let b_start_us = self.profiler.as_mut().map(|p| p.charge_current());
+        let planned_name = match args.get(1) {
+            Some(RuntimeVal::String(planned)) if name == PLANNED && self.profiler.is_some() => {
+                Some(planned.clone())
+            }
+            _ => None,
+        };
         let res = if let Some(op) = CompareOp::method(name)
             && args.len() == 2
         {
@@ -9226,11 +9256,14 @@ impl<'a> Machine<'a> {
             self.compare(op, lhs, rhs, tail, range)
         } else if lazy_list_cells_created() {
             self.eval_builtin_retrying_lazy_lists(range, name, args, tail, counted_pairs)
+        } else if name == PLANNED {
+            self.run_planned(args, tail, range)
         } else {
             self.eval_builtin_fn_control_inner(name, args, tail)
         };
         if let (Some(start_us), Some(p)) = (b_start_us, self.profiler.as_mut()) {
             let end_us = p.charge_current();
+            let name = planned_name.as_deref().unwrap_or(name);
             p.record_builtin(name, end_us.saturating_sub(start_us));
         }
         res
@@ -9252,7 +9285,11 @@ impl<'a> Machine<'a> {
         let kont_len = self.kont.len();
         let meter = Rc::clone(&self.order.meter);
         let (res, counted_pairs) = meter.count_pairs_from(counted_pairs, || {
-            self.eval_builtin_fn_control_inner(name, args.clone(), tail)
+            if name == PLANNED {
+                self.run_planned(args.clone(), tail, range)
+            } else {
+                self.eval_builtin_fn_control_inner(name, args.clone(), tail)
+            }
         });
         let Some(thunk) = take_pending_lazy_list() else {
             return res;
@@ -10595,39 +10632,23 @@ impl<'a> Machine<'a> {
             ("List.sortBy", [_, RuntimeVal::List(_)]) => {
                 let mut xs = pop_list_vec(&mut args);
                 let cmp = args.pop().unwrap();
-                let mut err: Option<Box<Diagnostic>> = None;
-                xs.sort_by(|a, b| {
-                    if err.is_some() {
-                        return Ordering::Equal;
-                    }
-                    match self.eval_pure_subcall(cmp.clone(), vec![a.clone(), b.clone()]) {
-                        Ok(val) => match to_numeric(&val).and_then(|n| n.widen_to_int()) {
-                            Some(i) => {
-                                if i.is_neg() {
-                                    Ordering::Less
-                                } else if i.is_zero() {
-                                    Ordering::Equal
-                                } else {
-                                    Ordering::Greater
-                                }
-                            }
-                            None => {
-                                err = Some(Self::err(
-                                    "E02101",
-                                    "List.sortBy comparator must return Int",
-                                ));
-                                Ordering::Equal
-                            }
-                        },
-                        Err(e) => {
-                            err = Some(e);
-                            Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
+                xs = merge_sort(xs, &mut |a, b| {
+                    let val = self.eval_pure_subcall(cmp.clone(), vec![a.clone(), b.clone()])?;
+                    let order = to_numeric(&val).and_then(|n| n.widen_to_int());
+                    let Some(order) = order else {
+                        return Err(Self::err(
+                            "E02101",
+                            "List.sortBy comparator must return Int",
+                        ));
+                    };
+                    Ok(if order.is_neg() {
+                        Ordering::Less
+                    } else if order.is_zero() {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Greater
+                    })
+                })?;
                 Ok(Control::ApplyVal {
                     val: vec_to_list_val(xs),
                     tail,
@@ -11670,9 +11691,12 @@ impl<'a> Machine<'a> {
             } => {
                 let next_acc = match acc {
                     None => val,
-                    Some(prev) => {
-                        semigroup_append_vals(prev, val, &self.order, &self.program.derived_via)?
-                    }
+                    Some(prev) => semigroup_append_vals(
+                        prev,
+                        val,
+                        &self.joined_order(),
+                        &self.program.derived_via,
+                    )?,
                 };
                 if let Some(next) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::FoldMap {
@@ -13053,22 +13077,8 @@ impl<'a> Machine<'a> {
                         false,
                     )?))
                 } else {
-                    let mut err: Option<Box<Diagnostic>> = None;
-                    pairs.sort_by(|(k1, _), (k2, _)| {
-                        if err.is_some() {
-                            return Ordering::Equal;
-                        }
-                        match compare_vals(k1, k2, &self.order) {
-                            Ok(o) => o,
-                            Err(e) => {
-                                err = Some(e);
-                                Ordering::Equal
-                            }
-                        }
-                    });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
+                    pairs =
+                        merge_sort(pairs, &mut |(a, _), (b, _)| compare_vals(a, b, &self.order))?;
                     let sorted = pairs.into_iter().map(|(_, item)| item).collect();
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: vec_to_list_val(sorted),
@@ -14005,22 +14015,7 @@ impl<'a> Machine<'a> {
             }
             ("List.sort", [RuntimeVal::List(c)]) => {
                 let mut xs = list_cell_to_vec(c);
-                let mut err: Option<Box<Diagnostic>> = None;
-                xs.sort_by(|a, b| {
-                    if err.is_some() {
-                        return Ordering::Equal;
-                    }
-                    match compare_vals(a, b, &self.order) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            err = Some(e);
-                            Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
+                xs = merge_sort(xs, &mut |a, b| compare_vals(a, b, &self.order))?;
                 Ok(vec_to_list_val(xs))
             }
             ("List.nub", [RuntimeVal::List(c)]) => {
@@ -14223,22 +14218,7 @@ impl<'a> Machine<'a> {
             }
             ("NonEmpty.sort1", [ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
-                let mut err: Option<Box<Diagnostic>> = None;
-                elems.sort_by(|a, b| {
-                    if err.is_some() {
-                        return Ordering::Equal;
-                    }
-                    match compare_vals(a, b, &self.order) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            err = Some(e);
-                            Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
+                elems = merge_sort(elems, &mut |a, b| compare_vals(a, b, &self.order))?;
                 pack_non_empty(elems)
             }
             ("NonEmpty.group1", [ne]) => eval_nonempty_group1(&unpack_non_empty(ne)?, &self.order),
@@ -15915,9 +15895,12 @@ impl<'a> Machine<'a> {
             ("RealFrac.ceiling", [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
             ("RealFrac.truncate", [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
             ("RealFrac.round", [_v]) => self.eval_builtin_fn("Ratio.round", args),
-            ("Semigroup.append", [a, b]) => {
-                semigroup_append_vals(a.clone(), b.clone(), &self.order, &self.program.derived_via)
-            }
+            ("Semigroup.append", [a, b]) => semigroup_append_vals(
+                a.clone(),
+                b.clone(),
+                &self.joined_order(),
+                &self.program.derived_via,
+            ),
             ("Monoid.mempty", []) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(mempty_for_type_expr(hint))
@@ -15927,8 +15910,12 @@ impl<'a> Machine<'a> {
                 let mut iter = xs.into_iter();
                 if let Some(mut acc) = iter.next() {
                     for x in iter {
-                        acc =
-                            semigroup_append_vals(acc, x, &self.order, &self.program.derived_via)?;
+                        acc = semigroup_append_vals(
+                            acc,
+                            x,
+                            &self.joined_order(),
+                            &self.program.derived_via,
+                        )?;
                     }
                     Ok(acc)
                 } else {
@@ -16679,6 +16666,7 @@ fn semigroup_append_vals(
     order: &ValueOrder<'_>,
     derived_via: &BTreeMap<(String, String), String>,
 ) -> EvalRes<RuntimeVal> {
+    let keys = order.keys();
     match (a, b) {
         (RuntimeVal::ByteString(a), RuntimeVal::ByteString(b)) => {
             Ok(RuntimeVal::ByteString(append_bytes(&a, &b)))
@@ -16713,7 +16701,7 @@ fn semigroup_append_vals(
             let mut acc = Rc::clone(&a);
             for item in b.to_vec() {
                 acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |x, y| {
-                    compare_vals(x, y, order)
+                    compare_vals(x, y, &keys)
                 })?;
             }
             Ok(RuntimeVal::SetTree(acc))
@@ -16722,7 +16710,7 @@ fn semigroup_append_vals(
             let mut acc = Rc::clone(&b);
             for (k, v) in a.to_vec() {
                 acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
-                    compare_vals(x, y, order)
+                    compare_vals(x, y, &keys)
                 })?;
             }
             Ok(RuntimeVal::MapTree(acc))
@@ -16770,7 +16758,7 @@ fn semigroup_append_vals(
         ) if ta == "Set" && tb == "Set" => {
             let mut out = unpack_set_items(a_val)?;
             for item in unpack_set_items(b_val)? {
-                out = set_insert_sorted(out, item, order)?;
+                out = set_insert_sorted(out, item, &keys)?;
             }
             Ok(pack_set_items(out))
         }
@@ -16784,7 +16772,7 @@ fn semigroup_append_vals(
         ) if ta == "Map" && tb == "Map" => {
             let mut out = unpack_map_entries(b_val)?;
             for (k, v) in unpack_map_entries(a_val)? {
-                out = map_insert_sorted(out, k, v, order)?;
+                out = map_insert_sorted(out, k, v, &keys)?;
             }
             Ok(pack_map_entries(out))
         }
@@ -16804,7 +16792,12 @@ fn semigroup_append_vals(
         ) if ca == "Just" && cb == "Just" && fa.len() == 1 && fb.len() == 1 => {
             let x = fa.pop().unwrap();
             let y = fb.pop().unwrap();
-            Ok(make_just(semigroup_append_vals(x, y, order, derived_via)?))
+            Ok(make_just(semigroup_append_vals(
+                x,
+                y,
+                &order.joined_part(0),
+                derived_via,
+            )?))
         }
         (RuntimeVal::Data { ctor_name, .. }, y) if ctor_name == "Left" => Ok(y),
         (ref x @ RuntimeVal::Data { ref ctor_name, .. }, _) if ctor_name == "Right" => {
@@ -16812,8 +16805,9 @@ fn semigroup_append_vals(
         }
         (RuntimeVal::Tuple(xs), RuntimeVal::Tuple(ys)) if xs.len() == ys.len() => {
             let mut out = Vec::with_capacity(xs.len());
-            for (x, y) in xs.into_iter().zip(ys) {
-                out.push(semigroup_append_vals(x, y, order, derived_via)?);
+            for (index, (x, y)) in xs.into_iter().zip(ys).enumerate() {
+                let order = order.joined_part(index);
+                out.push(semigroup_append_vals(x, y, &order, derived_via)?);
             }
             Ok(RuntimeVal::Tuple(out.into()))
         }
@@ -16895,7 +16889,12 @@ fn semigroup_append_vals(
                 if via == "Generically" {
                     let mut out = Vec::with_capacity(fa.len());
                     for (x, y) in fa.into_iter().zip(fb) {
-                        out.push(semigroup_append_vals(x, y, order, derived_via)?);
+                        out.push(semigroup_append_vals(
+                            x,
+                            y,
+                            &order.unknown_part(),
+                            derived_via,
+                        )?);
                     }
                     return Ok(RuntimeVal::Data {
                         type_name: ta,
@@ -16923,7 +16922,7 @@ fn semigroup_append_vals(
                         field_names: None,
                         test_registration: None,
                     };
-                    let res = semigroup_append_vals(wa, wb, order, derived_via)?;
+                    let res = semigroup_append_vals(wa, wb, &order.unknown_part(), derived_via)?;
                     if let RuntimeVal::Data { fields, .. } = res {
                         return Ok(RuntimeVal::Data {
                             type_name: ta,

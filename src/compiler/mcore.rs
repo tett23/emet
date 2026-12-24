@@ -11,9 +11,10 @@ mod copies;
 mod evidence;
 mod lazy;
 mod numbers;
+mod planned;
 mod typeclassopedia;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
@@ -24,6 +25,7 @@ pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
 pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
 pub(crate) use self::numbers::{split_typed_name, to_fixed_target};
+use crate::comparison::{CompareKind, PlanId};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
@@ -839,7 +841,11 @@ struct LowerCtx {
     /// The types that the program compares by their structure, with the first position.
     compared: BTreeMap<TypeId, (String, ByteRange)>,
     /// The functions for the methods of `Eq` and `Ord` that are values, by method and type.
-    comparison_functions: HashMap<(comparisons::Method, OperandRepr), String>,
+    comparison_functions: BTreeMap<(comparisons::Method, planned::Comparer), String>,
+    /// What compares the values of each type that reaches a written instance.
+    comparers: BTreeMap<PlanId, planned::Comparer>,
+    /// The functions that change the newtypes in a value for `deriving via`.
+    conversions: BTreeMap<(TypeId, TypeId), String>,
     append_sites: appends::AppendSites,
     references: Vec<StdReference>,
 }
@@ -1177,7 +1183,9 @@ fn lower_modules_to_mcore_internal(
         generic_origin: None,
         std_ctors: BTreeMap::new(),
         compared: BTreeMap::new(),
-        comparison_functions: HashMap::new(),
+        comparison_functions: BTreeMap::new(),
+        comparers: BTreeMap::new(),
+        conversions: BTreeMap::new(),
         append_sites: appends::AppendSites::default(),
         references: Vec::new(),
     };
@@ -1928,7 +1936,11 @@ fn resolve_reachable_stdlib_funcs(
         {
             continue;
         }
-        let Some((mod_part, fn_name)) = target.rsplit_once('.') else {
+        let (source, comparer) = match target.split_once(planned::BY) {
+            Some((source, comparer)) => (source, Some(comparer)),
+            None => (target.as_str(), None),
+        };
+        let Some((mod_part, fn_name)) = source.rsplit_once('.') else {
             continue;
         };
         let norm_mod = crate::stdlib::normalize_module_name(mod_part).to_owned();
@@ -1960,7 +1972,7 @@ fn resolve_reachable_stdlib_funcs(
             .program
             .funcs
             .iter()
-            .find(|f| f.name == fn_name || f.name == target)
+            .find(|f| f.name == fn_name || f.name == source)
         else {
             continue;
         };
@@ -1969,13 +1981,21 @@ fn resolve_reachable_stdlib_funcs(
         imported_fn.name = target.clone();
         imported_fn.is_pub = false;
         visit_core_expr_mut(&mut imported_fn.body, &mut |node| {
-            if let CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } = node
-                && local_fn_names.contains(func.as_str())
-            {
-                *func = format!("{norm_mod}.{func}");
+            if let CoreExpr::Closure { func, .. } | CoreExpr::App { func, .. } = node {
+                if local_fn_names.contains(func.as_str()) {
+                    let by = comparer.map(|name| format!("{}{name}", planned::BY));
+                    *func = format!("{norm_mod}.{func}{}", by.unwrap_or_default());
+                } else if let ("eq", Some(comparer)) = (func.as_str(), comparer) {
+                    comparer.clone_into(func);
+                }
             }
         });
-        if let Some(constraints) = lowered.func_constraints.get(fn_name) {
+        if comparer.is_some() {
+            // The comparison takes the place of the dictionary.
+            imported_fn
+                .params
+                .retain(|name| !name.starts_with("__dict_"));
+        } else if let Some(constraints) = lowered.func_constraints.get(fn_name) {
             func_constraints
                 .entry(target.clone())
                 .or_insert_with(|| constraints.clone());
@@ -3637,6 +3657,12 @@ fn lower_expr(
     if let Some(method) = ctx.comparison_method(expr, span, scope, bag) {
         return Ok(ctx.apply_comparison(method, Vec::new(), false));
     }
+    if let Some((func, _)) = ctx.planned_standard(expr, span, scope, bag) {
+        return Ok(CoreExpr::Closure {
+            func,
+            captures: Vec::new(),
+        });
+    }
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
         ctx.record_reference(&func, span, scope);
         ctx.ensure_typeclass_builtin(&func);
@@ -4034,6 +4060,23 @@ fn lower_expr(
                     let lowered = ctx.append_sites.lower(ty, vec![l, r]);
                     ctx.record_reference(appends::UNDECIDED, span, scope);
                     return Ok(lowered);
+                }
+                let op = map_binop(*other);
+                if op.compares() && *other != BinOp::Cons {
+                    let kind = if matches!(op, PrimOp::Eq | PrimOp::Ne) {
+                        CompareKind::Eq
+                    } else {
+                        CompareKind::Ord
+                    };
+                    if op == PrimOp::Ne
+                        && let Some(neq) = ctx.written_neq(span, scope, bag)
+                    {
+                        let arity = ctx.fn_arities.get(&neq).copied().unwrap_or(2);
+                        return Ok(build_saturated_call(neq, vec![l, r], arity, tail_pos));
+                    }
+                    if let Some(comparer) = ctx.planned_comparer(kind, span, scope, bag) {
+                        return Ok(ctx.planned_operator(op, &comparer, l, r));
+                    }
                 }
                 let repr = match other {
                     BinOp::Concat | BinOp::Cons => OperandRepr::Other,
@@ -4663,6 +4706,9 @@ fn lower_app_chain(
     }
     if let Some(method) = ctx.comparison_method(head, head_span, scope, bag) {
         return Ok(ctx.apply_comparison(method, args, tail_pos));
+    }
+    if let Some((func, arity)) = ctx.planned_standard(head, head_span, scope, bag) {
+        return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
         ctx.record_reference(&func, head_span, scope);

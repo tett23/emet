@@ -35,6 +35,10 @@ pub(crate) struct CheckedData {
     /// The module that declares the type. `None` for the standard library.
     pub(crate) module: Option<String>,
     pub(crate) ctors: Vec<CheckedCtor>,
+    pub(crate) is_newtype: bool,
+    /// The types that `deriving via` takes the instances of `Eq` and `Ord` from, by the class
+    /// (Emet ADR 0152).
+    pub(crate) via: BTreeMap<String, Ty>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +187,11 @@ impl InstanceTable {
             .get(class)?
             .iter()
             .find(|decl| decl.id.module == module && decl.declaration == declaration)
+    }
+
+    /// The instances of `class`.
+    pub(crate) fn of_class(&self, class: &str) -> &[InstanceDecl] {
+        self.by_class.get(class).map_or(&[], Vec::as_slice)
     }
 
     /// The instances of `class` that can apply to `args`, whatever their contexts need. One

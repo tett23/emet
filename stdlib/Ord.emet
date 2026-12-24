@@ -2,6 +2,9 @@ import std::Eq
 
 pub data Ordering = LT | EQ | GT
 
+-- | An order. `x < y` is `compare x y < 0`, and `<=`, `>`, and `>=` are alike.
+-- An instance must not use these operators on its own type, which calls `compare` without an
+-- end. Use `deriving (Ord)` to compare the constructors and the fields in their order.
 pub class Eq a => Ord a where {
   compare :: a -> a -> Int
   ordering :: a -> a -> Ordering
