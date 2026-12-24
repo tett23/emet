@@ -174,6 +174,7 @@ impl BaseTypeEnv {
                 class_name: class.to_owned(),
                 args: vec![arg],
                 span: ByteRange::new(0, 0),
+                is_written: false,
             };
             if let Some(data) = self.typeclassopedia_data.values_mut().find(|data| {
                 head.as_ref()

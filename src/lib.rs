@@ -2,6 +2,7 @@
 
 pub mod cbor;
 pub mod check;
+mod comparison;
 pub mod compiler;
 pub mod containers;
 pub mod cst;

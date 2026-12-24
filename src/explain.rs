@@ -418,8 +418,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         code: DiagnosticCode::from_static("E02114"),
         title: "Unsatisfied type class constraint or incomplete instance",
         cause: "Required type class instance, superclass instance, or instance method implementation is missing",
-        explanation: "Every constrained call must have a matching instance in scope, and every `instance` must satisfy all superclass constraints and implement all methods without defaults.",
-        example: "Provide the missing `instance` declaration (including superclass instances) and implement all class methods.",
+        explanation: "Every constrained call must have a matching instance in scope, and every `instance` must satisfy all superclass constraints and implement all methods without defaults. The operators `==` and `!=` need `Eq`, and `<`, `<=`, `>`, and `>=` need `Ord` (Emet ADR 0152).",
+        example: "-- Add the instance with `deriving`, or write an `instance` declaration.\ndata Color = Red | Green deriving (Eq, Ord)\n\n-- Add the constraint to the signature of a function that compares a type variable.\nsame :: Eq a => a -> a -> Bool\nsame x y = x == y",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E02115"),

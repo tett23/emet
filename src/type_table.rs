@@ -224,6 +224,11 @@ impl TypeTable {
         }
     }
 
+    /// A type that nothing here decides.
+    pub(crate) fn unknown(&mut self) -> TypeId {
+        self.add(TypeNode::Hole)
+    }
+
     /// Replaces the variables that `evidence` names.
     pub(crate) fn substitute(&mut self, id: TypeId, evidence: &Evidence) -> TypeId {
         self.rebuild(id, &mut |table, name| match evidence.get(name) {
@@ -317,6 +322,27 @@ impl TypeTable {
                 _ => return None,
             }
         }
+    }
+
+    /// The names of the type constructors in `id`.
+    pub(crate) fn constructors(&self, id: TypeId) -> BTreeSet<&str> {
+        let mut found = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut rest = vec![id];
+        while let Some(id) = rest.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.node(id) {
+                TypeNode::Con(name) => {
+                    found.insert(name.as_str());
+                }
+                TypeNode::App(f, a) => rest.extend([*f, *a]),
+                TypeNode::Node(_, parts) => rest.extend(parts),
+                TypeNode::Var(_) | TypeNode::Hole | TypeNode::Opaque(_) => {}
+            }
+        }
+        found
     }
 
     /// Whether another function leaves `id` open, so no value of this type is known.

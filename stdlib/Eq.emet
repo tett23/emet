@@ -1,3 +1,6 @@
+-- | Equality. `x == y` is `eq x y`, and `x /= y` is `neq x y`.
+-- An instance must not define `eq x y = x == y`, which calls itself without an end. Use
+-- `deriving (Eq)` to compare the constructors and the fields.
 pub class Eq a where {
   eq :: a -> a -> Bool
   neq :: a -> a -> Bool

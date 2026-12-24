@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
+use crate::comparison::{CompareNode, ComparePlans, PlanId};
 use crate::compiler::spec_plan::{Flow, GrowingCall, GrowthGraph};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, Span};
 use crate::instances::{Constraint, Evidence, InstanceId, InstanceTable, Selection};
@@ -29,7 +30,7 @@ const MAX_COPIES: usize = 65_536;
 /// The most growing calls that a diagnostic points to.
 const MAX_SHOWN_CALLS: usize = 4;
 
-const CODE: DiagnosticCode = DiagnosticCode::from_static("E09008");
+pub(super) const CODE: DiagnosticCode = DiagnosticCode::from_static("E09008");
 
 /// The function that a copy is made from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,6 +111,7 @@ pub(super) struct DeclaredInstance {
 pub(super) struct Copies {
     types: TypeTable,
     instances: InstanceTable,
+    pub(super) plans: ComparePlans,
     methods: BTreeMap<(InstanceId, String), MethodBody>,
     defaults: BTreeMap<(String, String), DefaultBody>,
     names: BTreeMap<(CopySource, Evidence), String>,
@@ -147,10 +149,12 @@ impl Copies {
         let modules = class_sites
             .iter()
             .map(|(module, sites)| (module, &sites.declared));
-        let instances = InstanceTable::new(modules, &mut types);
+        let instances = InstanceTable::new(modules.clone(), &mut types);
+        let plans = ComparePlans::new(modules, &instances, &mut types);
         Self {
             types,
             instances,
+            plans,
             methods: BTreeMap::new(),
             defaults: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -168,6 +172,19 @@ impl Copies {
 
     pub(super) fn types_mut(&mut self) -> &mut TypeTable {
         &mut self.types
+    }
+
+    pub(super) fn plan_node(&mut self, plan: PlanId) -> CompareNode {
+        self.plans.node(plan, &mut self.types, &self.instances)
+    }
+
+    /// The types of the fields of each constructor of `ty`, a type of the constructor `name`.
+    pub(super) fn data_fields(
+        &mut self,
+        name: &str,
+        ty: TypeId,
+    ) -> Option<Vec<(String, Vec<TypeId>)>> {
+        self.plans.fields(name, ty, &mut self.types)
     }
 
     /// The constrained function `function`, unless a version of its body was lowered before.
@@ -239,7 +256,7 @@ impl Copies {
 
     /// Adds the types that the reference at `call` in `caller` to the method `name` of
     /// `class` gives to the methods of the instances that can apply to `args`.
-    fn add_method_flows(
+    pub(super) fn add_method_flows(
         &mut self,
         caller: &CopySource,
         (class, name): (&str, &str),
@@ -349,7 +366,7 @@ fn constraint_heads(pending: &PendingTopFn) -> impl Iterator<Item = String> + '_
 }
 
 /// The reference to `name` at `span`. The type that it gives follows the message.
-fn growing_call(name: &str, span: ByteRange, scope: &FnLowerScope) -> GrowingCall {
+pub(super) fn growing_call(name: &str, span: ByteRange, scope: &FnLowerScope) -> GrowingCall {
     GrowingCall {
         module: scope.module_id.clone(),
         span,
@@ -373,6 +390,22 @@ enum Target {
     },
     /// A type variable leaves this constraint open.
     Open(Constraint<TypeId>),
+}
+
+fn method_copy(
+    source: CopySource,
+    evidence: Evidence,
+    body: &MethodBody,
+    (class, name): (&str, &str),
+) -> Target {
+    Target::Copy {
+        source,
+        evidence,
+        core_name: body.core_name.clone(),
+        arity: body.arity(),
+        class: class.to_owned(),
+        name: name.to_owned(),
+    }
 }
 
 impl LowerCtx {
@@ -513,11 +546,7 @@ impl LowerCtx {
                 .add_method_flows(caller, (class, name), &args, &vars, &call);
         }
         let Copies {
-            types,
-            instances,
-            methods,
-            defaults,
-            ..
+            types, instances, ..
         } = &mut self.copies;
         let args: Vec<_> = args
             .iter()
@@ -531,33 +560,14 @@ impl LowerCtx {
             Selection::Undetermined(goal) => return Some(Target::Open(goal)),
             Selection::Missing => return Some(Target::Open((class.to_owned(), args))),
         };
-        let copy = |source, evidence, body: &MethodBody| Target::Copy {
-            source,
-            evidence,
-            core_name: body.core_name.clone(),
-            arity: body.arity(),
-            class: class.to_owned(),
-            name: name.to_owned(),
-        };
-        if let Some(body) = methods.get(&(instance.id.clone(), name.to_owned())) {
-            let source = CopySource::Method {
-                instance: instance.id.clone(),
-                method: name.to_owned(),
-            };
-            let vars = instance.context_vars(types);
-            let (mut context, others): (Evidence, Evidence) = evidence
-                .into_iter()
-                .partition(|(var, _)| vars.contains(var));
-            if sites.numbers.is_open(name) {
-                let mut others = others;
-                others.retain(|var, _| sites.numbers.depends_on(name, var));
-                context.extend(reduced(types, &others));
-            }
-            if context.is_empty() {
-                return Some(Target::Function(body.core_name.clone()));
-            }
-            return Some(copy(source, context, body));
+        let instance = instance.id.clone();
+        if let Some(target) = self.method_of((class, name), &instance, evidence, scope) {
+            return Some(target);
         }
+        let Copies {
+            types, defaults, ..
+        } = &mut self.copies;
+        let sites = self.class_sites.get(&scope.module_id)?;
         let DefaultBody { body, vars, .. } = defaults.get(&(class.to_owned(), name.to_owned()))?;
         let mut evidence = Evidence::new();
         for (var, ty) in sites.calls.get(&span)? {
@@ -577,7 +587,58 @@ impl LowerCtx {
             class: class.to_owned(),
             method: name.to_owned(),
         };
-        Some(copy(source, evidence, body))
+        Some(method_copy(source, evidence, body, (class, name)))
+    }
+
+    /// The method `name` that `instance` writes, for the types `evidence` of its variables.
+    fn method_of(
+        &mut self,
+        (class, name): (&str, &str),
+        instance: &InstanceId,
+        evidence: Evidence,
+        scope: &FnLowerScope,
+    ) -> Option<Target> {
+        let sites = self.class_sites.get(&scope.module_id)?;
+        let Copies {
+            types,
+            instances,
+            methods,
+            ..
+        } = &mut self.copies;
+        let body = methods.get(&(instance.clone(), name.to_owned()))?;
+        let declared = instances.of_class(class);
+        let vars = declared
+            .iter()
+            .find(|declared| declared.id == *instance)?
+            .context_vars(types);
+        let (mut context, mut others): (Evidence, Evidence) = evidence
+            .into_iter()
+            .partition(|(var, _)| vars.contains(var));
+        if sites.numbers.is_open(name) {
+            others.retain(|var, _| sites.numbers.depends_on(name, var));
+            context.extend(reduced(types, &others));
+        }
+        if context.is_empty() {
+            return Some(Target::Function(body.core_name.clone()));
+        }
+        let source = CopySource::Method {
+            instance: instance.clone(),
+            method: name.to_owned(),
+        };
+        Some(method_copy(source, context, body, (class, name)))
+    }
+
+    /// The function for the method of `instance` that a comparison at `span` calls.
+    pub(super) fn written_copy(
+        &mut self,
+        (class, name): (&str, &str),
+        (instance, evidence): (&InstanceId, Evidence),
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+        bag: &mut DiagnosticBag,
+    ) -> Option<String> {
+        let target = self.method_of((class, name), instance, evidence, scope)?;
+        self.use_target(target, name, span, scope, bag)
     }
 
     /// The copy of the constrained function `function` for the reference at `span`. `None`

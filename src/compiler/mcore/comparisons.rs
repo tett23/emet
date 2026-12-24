@@ -2,15 +2,17 @@
 
 use std::collections::BTreeMap;
 
+use crate::comparison::CompareKind;
 use crate::diagnostic::{ByteRange, DiagnosticBag, Span};
 use crate::numeric::{BigInt, BigNat};
 use crate::syntax::Expr;
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::bare_name;
 
+use super::planned::Comparer;
 use super::{
-    CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx, OperandRepr, PrimOp, Purity,
-    build_saturated_call, standard_name,
+    CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx,
+    OperandRepr, PrimOp, build_saturated_call, standard_name,
 };
 
 /// The types of the values that a program compares by their structure.
@@ -67,20 +69,28 @@ impl Method {
             Self::Max => ("Ord", "max"),
         }
     }
+
+    const fn kind(self) -> CompareKind {
+        match self {
+            Self::Eq | Self::Neq => CompareKind::Eq,
+            Self::Compare | Self::Ordering | Self::Min | Self::Max => CompareKind::Ord,
+        }
+    }
 }
 
 /// What a reference to a method of `Eq` or `Ord` calls.
 pub(super) enum Comparison {
     /// The method that an instance of the program writes.
     Written(String),
-    Structural(Method, OperandRepr),
+    /// The meaning of the method for the comparison of the type.
+    Default(Method, Comparer),
 }
 
-fn var(name: &str) -> CoreExpr {
+pub(super) fn var(name: &str) -> CoreExpr {
     CoreExpr::Var(name.to_owned())
 }
 
-fn prim(op: PrimOp, repr: OperandRepr, x: CoreExpr, y: CoreExpr) -> CoreExpr {
+pub(super) fn prim(op: PrimOp, repr: OperandRepr, x: CoreExpr, y: CoreExpr) -> CoreExpr {
     CoreExpr::Prim {
         op,
         repr,
@@ -88,7 +98,7 @@ fn prim(op: PrimOp, repr: OperandRepr, x: CoreExpr, y: CoreExpr) -> CoreExpr {
     }
 }
 
-fn if_(cond: CoreExpr, then_br: CoreExpr, else_br: CoreExpr) -> CoreExpr {
+pub(super) fn if_(cond: CoreExpr, then_br: CoreExpr, else_br: CoreExpr) -> CoreExpr {
     CoreExpr::If {
         cond: Box::new(cond),
         then_br: Box::new(then_br),
@@ -96,13 +106,33 @@ fn if_(cond: CoreExpr, then_br: CoreExpr, else_br: CoreExpr) -> CoreExpr {
     }
 }
 
-fn let_(name: String, value: CoreExpr, body: CoreExpr) -> CoreExpr {
+pub(super) fn let_(name: String, value: CoreExpr, body: CoreExpr) -> CoreExpr {
     CoreExpr::Let {
         name,
+        purity: value.purity(),
         value: Box::new(value),
         body: Box::new(body),
-        purity: Purity::TotalPure,
     }
+}
+
+pub(super) fn case(scrutinee: CoreExpr, alts: Vec<CoreAlt>, default: Option<CoreExpr>) -> CoreExpr {
+    CoreExpr::Case {
+        scrutinee: Box::new(scrutinee),
+        alts,
+        default: default.map(Box::new),
+    }
+}
+
+pub(super) const fn alt(pat: CoreAltTag, bindings: Vec<String>, body: CoreExpr) -> CoreAlt {
+    CoreAlt {
+        pat,
+        bindings,
+        body,
+    }
+}
+
+pub(super) const fn bool_lit(value: bool) -> CoreExpr {
+    CoreExpr::Lit(CoreLit::Bool(value))
 }
 
 impl LowerCtx {
@@ -121,13 +151,16 @@ impl LowerCtx {
         if let Some(written) = self.written_comparison(method.names(), span, scope, bag) {
             return Some(Comparison::Written(written));
         }
+        if let Some(comparer) = self.planned_comparer(method.kind(), span, scope, bag) {
+            return Some(Comparison::Default(method, comparer));
+        }
         let repr = self.comparison_repr(span, scope);
         // The callers of a function of the standard library decide the type, so the reference
         // stays a builtin.
         if is_standard && repr == OperandRepr::Unresolved {
             return None;
         }
-        Some(Comparison::Structural(method, repr))
+        Some(Comparison::Default(method, Comparer::Repr(repr)))
     }
 
     pub(super) fn apply_comparison(
@@ -141,26 +174,28 @@ impl LowerCtx {
                 let arity = self.fn_arities.get(&function).copied().unwrap_or(2);
                 (function, arity)
             }
-            Comparison::Structural(method, repr) if args.len() == 2 => {
+            Comparison::Default(method, comparer) if args.len() == 2 => {
                 let y = args.remove(1);
                 let x = args.remove(0);
-                return self.comparison(method, repr, x, y);
+                return self.comparison(method, &comparer, x, y);
             }
-            Comparison::Structural(method, repr) => (self.comparison_function(method, repr), 2),
+            Comparison::Default(method, comparer) => {
+                (self.comparison_function(method, &comparer), 2)
+            }
         };
         build_saturated_call(function, args, arity, is_tail)
     }
 
     /// The function for `method` on values of one type, for the places that need a function.
-    fn comparison_function(&mut self, method: Method, repr: OperandRepr) -> String {
-        if let Some(name) = self.comparison_functions.get(&(method, repr)) {
+    fn comparison_function(&mut self, method: Method, comparer: &Comparer) -> String {
+        let key = (method, comparer.clone());
+        if let Some(name) = self.comparison_functions.get(&key) {
             return name.clone();
         }
         let name = self.fresh(&format!("compare_{}", method.names().1));
-        self.comparison_functions
-            .insert((method, repr), name.clone());
+        self.comparison_functions.insert(key, name.clone());
         self.fn_arities.insert(name.clone(), 2);
-        let body = self.comparison(method, repr, var("x"), var("y"));
+        let body = self.comparison(method, comparer, var("x"), var("y"));
         self.extra_funcs.push(CoreFunc {
             name: name.clone(),
             is_pub: false,
@@ -175,15 +210,15 @@ impl LowerCtx {
     fn comparison(
         &mut self,
         method: Method,
-        repr: OperandRepr,
+        comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
     ) -> CoreExpr {
         let zero = || CoreExpr::Lit(CoreLit::Nat(BigNat::zero()));
         match method {
-            Method::Eq => prim(PrimOp::Eq, repr, x, y),
-            Method::Neq => prim(PrimOp::Ne, repr, x, y),
-            Method::Compare => prim(PrimOp::Compare, repr, x, y),
+            Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y),
+            Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y),
+            Method::Compare => self.planned_order(comparer, x, y),
             Method::Ordering => {
                 let order = self.fresh("order");
                 let is = |op| prim(op, OperandRepr::Exact, var(&order), zero());
@@ -196,12 +231,13 @@ impl LowerCtx {
                         self.ordering_ctor("GT"),
                     ),
                 );
-                let_(order, prim(PrimOp::Compare, repr, x, y), body)
+                let value = self.planned_order(comparer, x, y);
+                let_(order, value, body)
             }
             // The first argument when the two are equal.
             Method::Min | Method::Max => {
                 let (a, b) = (self.fresh("a"), self.fresh("b"));
-                let order = prim(PrimOp::Compare, repr, var(&a), var(&b));
+                let order = self.planned_order(comparer, var(&a), var(&b));
                 let op = if method == Method::Min {
                     PrimOp::Le
                 } else {

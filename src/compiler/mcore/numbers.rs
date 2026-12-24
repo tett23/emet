@@ -20,11 +20,11 @@ use super::copies::CopySource;
 use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
 
 /// A type in [`super::Comparisons`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComparedType(pub(crate) TypeId);
 
 /// The representation of the operands of a primitive operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperandRepr {
     /// `Int` and `Nat`.
     Exact,
@@ -157,9 +157,32 @@ impl LowerCtx {
         let types = self.copies.types_mut();
         let ty = types.intern(&ty);
         let ty = types.substitute(ty, &scope.evidence);
+        self.structural_repr(ty, span, scope)
+    }
+
+    /// The representation of the values of the type `ty` for the comparison at `span`.
+    pub(super) fn compared_repr(
+        &mut self,
+        ty: TypeId,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> OperandRepr {
+        match (type_repr(self.copies.types(), ty), span) {
+            (OperandRepr::Other, Some(span)) => self.structural_repr(ty, span, scope),
+            (repr, _) => repr,
+        }
+    }
+
+    fn structural_repr(
+        &mut self,
+        ty: TypeId,
+        span: ByteRange,
+        scope: &FnLowerScope,
+    ) -> OperandRepr {
+        let types = self.copies.types_mut();
         let ty = types.hide_variables(ty);
         if !is_structural(types, ty) {
-            return repr;
+            return OperandRepr::Other;
         }
         let at = (scope.module_id.clone(), span);
         self.compared.entry(ty).or_insert(at);

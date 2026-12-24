@@ -2,6 +2,7 @@
 //! GADT local equality refinement, and decidable linear integer arithmetic (LIA)
 //! solver for refinements, dependent types, and `assume` (ADR 0003).
 
+mod comparisons;
 mod cycles;
 pub(crate) mod numbers;
 mod typeclassopedia;
@@ -202,7 +203,7 @@ pub fn extract_lia_domain(var: &str, base: &Ty, pred: &Pred) -> RefinedDomain {
             Pred::And(a, b) => {
                 collect_conjuncts(var, a, lo, hi) && collect_conjuncts(var, b, lo, hi)
             }
-            Pred::Or(_, _) => false,
+            Pred::Or(_, _) | Pred::Compared { .. } => false,
             Pred::LeZero(expr) => {
                 // Only univariate linear constraints `coeff * var + constant <= 0` yield direct bounds.
                 if expr.coeffs.len() > 1 {
@@ -340,6 +341,14 @@ pub enum Pred {
     LeZero(LinExpr),
     And(Box<Pred>, Box<Pred>),
     Or(Box<Pred>, Box<Pred>),
+    /// The result of a comparison that may call a method of the program, which says nothing
+    /// about its operands (Emet ADR 0152).
+    Compared {
+        op: BinOp,
+        holds: bool,
+        lhs: LinExpr,
+        rhs: LinExpr,
+    },
 }
 
 impl Pred {
@@ -354,6 +363,48 @@ impl Pred {
             },
             Self::And(a, b) => Self::Or(Box::new(a.not()), Box::new(b.not())),
             Self::Or(a, b) => Self::And(Box::new(a.not()), Box::new(b.not())),
+            Self::Compared {
+                op,
+                holds,
+                lhs,
+                rhs,
+            } => Self::Compared {
+                op: *op,
+                holds: !holds,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            },
+        }
+    }
+
+    /// The equation or the inequation that `op` states.
+    fn comparison(op: BinOp, lhs: &LinExpr, rhs: &LinExpr) -> Self {
+        match op {
+            BinOp::Eq => Self::eq(lhs, rhs),
+            BinOp::Ne => Self::ne(lhs, rhs),
+            BinOp::Lt => Self::lt(lhs, rhs),
+            BinOp::Le => Self::le(lhs, rhs),
+            BinOp::Gt => Self::gt(lhs, rhs),
+            BinOp::Ge => Self::ge(lhs, rhs),
+            _ => Self::True,
+        }
+    }
+
+    /// Replaces the comparisons whose operators are not `is_opaque` by what they state.
+    fn settle(&self, is_opaque: &dyn Fn(BinOp) -> bool) -> Self {
+        match self {
+            Self::Compared {
+                op,
+                holds,
+                lhs,
+                rhs,
+            } if !is_opaque(*op) => {
+                let stated = Self::comparison(*op, lhs, rhs);
+                if *holds { stated } else { stated.not() }
+            }
+            Self::And(a, b) => Self::and(a.settle(is_opaque), b.settle(is_opaque)),
+            Self::Or(a, b) => Self::or(a.settle(is_opaque), b.settle(is_opaque)),
+            other => other.clone(),
         }
     }
 
@@ -422,6 +473,23 @@ impl Pred {
                 .map_or(Self::True, Self::LeZero),
             Self::And(a, b) => Self::and(a.substitute_var(var, rep), b.substitute_var(var, rep)),
             Self::Or(a, b) => Self::or(a.substitute_var(var, rep), b.substitute_var(var, rep)),
+            Self::Compared {
+                op,
+                holds,
+                lhs,
+                rhs,
+            } => match (
+                lhs.substitute_var(var, rep, 1),
+                rhs.substitute_var(var, rep, 1),
+            ) {
+                (Some(lhs), Some(rhs)) => Self::Compared {
+                    op: *op,
+                    holds: *holds,
+                    lhs,
+                    rhs,
+                },
+                _ => Self::True,
+            },
         }
     }
 }
@@ -439,20 +507,7 @@ pub fn entails(assumptions: &[Pred], goal: &Pred) -> bool {
 pub fn is_conjunction_of_preds_sat(preds: &[Pred]) -> bool {
     let mut ineqs = Vec::new();
     let mut disj = Vec::new();
-    let mut stack: Vec<Pred> = preds.to_vec();
-    while let Some(p) = stack.pop() {
-        match p {
-            Pred::True => {}
-            Pred::False => return false,
-            Pred::LeZero(e) => ineqs.push(e),
-            Pred::And(a, b) => {
-                stack.push(*a);
-                stack.push(*b);
-            }
-            Pred::Or(a, b) => disj.push((*a, *b)),
-        }
-    }
-    solve_branch(ineqs, disj)
+    push_preds(preds.to_vec(), &mut ineqs, &mut disj) && solve_branch(ineqs, disj)
 }
 
 fn solve_branch(mut ineqs: Vec<LinExpr>, mut disj: Vec<(Pred, Pred)>) -> bool {
@@ -504,6 +559,16 @@ fn push_preds(preds: Vec<Pred>, ineqs: &mut Vec<LinExpr>, disj: &mut Vec<(Pred, 
                 stack.push(*b);
             }
             Pred::Or(a, b) => disj.push((*a, *b)),
+            Pred::Compared {
+                op,
+                holds,
+                lhs,
+                rhs,
+            } => {
+                let name = format!("__compared_{op:?}_{lhs:?}_{rhs:?}");
+                let value = LinExpr::constant(i128::from(holds));
+                stack.push(Pred::eq(&LinExpr::var(name), &value));
+            }
         }
     }
     true
@@ -1463,12 +1528,15 @@ struct InstanceInfo {
     class_name: String,
     args: Vec<Ty>,
     span: ByteRange,
+    /// Whether the program writes the methods, or takes them from another type with
+    /// `deriving via`.
+    is_written: bool,
 }
 
 /// The name of a class or a type together with the module that declares it, so that
 /// two modules can declare the same name (Emet ADR 0155). The names of the standard
 /// library stay as they are.
-fn declared_name(name: &str, module: &str) -> String {
+pub(crate) fn declared_name(name: &str, module: &str) -> String {
     format!("{name}@{module}")
 }
 
@@ -3013,6 +3081,7 @@ impl TypeEnv {
                         class_name: cls.to_owned(),
                         args: vec![down_a.clone()],
                         span: ByteRange::new(0, 0),
+                        is_written: false,
                     });
             }
             self.instances
@@ -3023,6 +3092,7 @@ impl TypeEnv {
                     class_name: "Functor".to_owned(),
                     args: vec![Ty::Con("Down".to_owned())],
                     span: ByteRange::new(0, 0),
+                    is_written: false,
                 });
         } else if norm == "Void" && !self.has_type("Void") {
             self.types.insert(
@@ -4048,6 +4118,7 @@ impl BaseTypeEnv {
                     class_name: cls.to_owned(),
                     args: vec![arg],
                     span: ByteRange::new(0, 0),
+                    is_written: false,
                 });
         };
 
@@ -4172,6 +4243,11 @@ impl BaseTypeEnv {
                     Ty::Var("d".to_owned()),
                 ]),
             );
+        }
+
+        for cls in ["Eq", "Ord"] {
+            let fin = app_con1("Fin", Ty::Var("n".to_owned()));
+            add_inst(self, cls, Vec::new(), fin);
         }
 
         // Read
@@ -4520,6 +4596,9 @@ impl TypeEnv {
         }
         for cls_name in &pub_classes {
             if let Some(cinfo) = self.get_class(cls_name) {
+                if cinfo.declared.is_some() {
+                    target.hide_standard_class(cls_name);
+                }
                 target.classes.insert(cls_name.clone(), cinfo.clone());
                 for mname in cinfo.methods.keys() {
                     if let Some(sig) = self.top_sigs.get(mname) {
@@ -4562,16 +4641,17 @@ impl TypeEnv {
                 target.clear_instances(cls_name);
             }
             for inst in insts {
-                if inst.span != ByteRange::new(0, 0)
-                    && !target
-                        .iter_instances(cls_name)
-                        .any(|e| e.class_name == inst.class_name && e.args == inst.args)
+                if inst.span == ByteRange::new(0, 0) {
+                    continue;
+                }
+                let Some((cls_name, inst)) = self.exported_instance(target, cls_name, inst) else {
+                    continue;
+                };
+                if !target
+                    .iter_instances(&cls_name)
+                    .any(|e| e.class_name == inst.class_name && e.args == inst.args)
                 {
-                    target
-                        .instances
-                        .entry(cls_name.clone())
-                        .or_default()
-                        .push(inst.clone());
+                    target.instances.entry(cls_name).or_default().push(inst);
                 }
             }
         }
@@ -5538,15 +5618,7 @@ fn expr_to_pred(expr: &Expr) -> Pred {
             else {
                 return Pred::True;
             };
-            match op {
-                BinOp::Eq => Pred::eq(&l, &r),
-                BinOp::Ne => Pred::ne(&l, &r),
-                BinOp::Lt => Pred::lt(&l, &r),
-                BinOp::Le => Pred::le(&l, &r),
-                BinOp::Gt => Pred::gt(&l, &r),
-                BinOp::Ge => Pred::ge(&l, &r),
-                _ => Pred::True,
-            }
+            Pred::comparison(*op, &l, &r)
         }
         _ => Pred::eq(
             &LinExpr::var(format!("__bterm_{expr:?}")),
@@ -5761,11 +5833,15 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             ret: Box::new(lower_ty(&ret.node, cx)),
         },
         TypeExpr::Constrained { ty, .. } => lower_ty(&ty.node, cx),
-        TypeExpr::Refined { var, base, pred } => Ty::Refined {
-            var: var.clone(),
-            base: Box::new(lower_ty(&base.node, cx)),
-            pred: Box::new(expr_to_pred(&pred.node)),
-        },
+        TypeExpr::Refined { var, base, pred } => {
+            let base = lower_ty(&base.node, cx);
+            let pred = comparisons::written_pred(&base, &pred.node);
+            Ty::Refined {
+                var: var.clone(),
+                base: Box::new(base),
+                pred: Box::new(pred),
+            }
+        }
         TypeExpr::IntLit(n) => lower_int_lit(n),
         TypeExpr::Lit(TypeLit::Rat(r)) => r
             .to_integer()
@@ -7106,6 +7182,12 @@ struct TypeEngine<'a> {
     errors_before: usize,
     next_skolem: usize,
     pending_classes: Vec<PendingClassObligation>,
+    /// The constraints in the signatures of the function and of its local functions.
+    assumed_classes: Vec<ClassConstraint>,
+    /// The inference variables of the last local function that was generalized.
+    generalized_vars: BTreeMap<usize, Ty>,
+    /// The type variables of these signatures, with the names of the functions.
+    signature_vars: BTreeMap<usize, String>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
     pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
     /// The operand types of `++`, resolved when the function group is checked
@@ -7280,6 +7362,9 @@ impl<'a> TypeEngine<'a> {
             errors_before,
             next_skolem: 1,
             pending_classes: Vec::new(),
+            assumed_classes: Vec::new(),
+            signature_vars: BTreeMap::new(),
+            generalized_vars: BTreeMap::new(),
             pending_calls: Vec::new(),
             pending_appends: Vec::new(),
             pending_locals: Vec::new(),
@@ -8270,7 +8355,13 @@ impl<'a> TypeEngine<'a> {
             });
         }
         self.numbers.reference(span, &map);
-        if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() {
+        // The types of a local function are those of its numbers (see [`Self::generalize`]).
+        let is_local = scheme.constraints.iter().any(|c| {
+            let mut vars = BTreeSet::new();
+            c.args.iter().for_each(|a| collect_free_vars(a, &mut vars));
+            vars.iter().any(|v| v.starts_with(GENERALIZED))
+        });
+        if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() && !is_local {
             self.pending_calls.push((span, map.clone()));
         }
         let inst = subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap);
@@ -8646,6 +8737,8 @@ impl<'a> TypeEngine<'a> {
             map.insert(*m, Ty::Var(generalized_var_name(idx)));
         }
         self.note_generalized(ty, &map.keys().copied().collect());
+        self.generalized_vars.clone_from(&map);
+        let constraints = self.comparison_constraints(&map);
         self.numbers.generalized(&map);
         let mut row_ids = BTreeSet::new();
         self.collect_all_row_meta_ids(ty, &mut row_ids);
@@ -8681,7 +8774,7 @@ impl<'a> TypeEngine<'a> {
         Scheme {
             var_kinds,
             kind_vars,
-            constraints: Vec::new(),
+            constraints,
             ty: replace_metas_with_vars_and_rows(&resolved, &map, &row_map),
         }
     }
@@ -9351,6 +9444,7 @@ impl<'a> TypeEngine<'a> {
             Some(lin) => pred.substitute_var(&var, &lin),
             None => (*pred).clone(),
         };
+        let goal = self.refinement_pred(&base, &goal);
         // Also incorporate any refinement predicate from `expr` itself if `expr` is a variable with a refined type
         let mut extra_assumptions = assumptions.to_vec();
         if let Expr::Var(vname) = expr
@@ -9362,7 +9456,8 @@ impl<'a> TypeEngine<'a> {
                 pred: rpred,
             } = self.resolve(&sc.ty).unlazy()
             {
-                extra_assumptions.push(rpred.substitute_var(rv, &LinExpr::var(vname)));
+                let known = self.refinement_pred(rbase, rpred);
+                extra_assumptions.push(known.substitute_var(rv, &LinExpr::var(vname)));
                 if matches!(rbase.strip_refined(), Ty::Nat) {
                     extra_assumptions.push(Pred::ge(&LinExpr::var(vname), &LinExpr::constant(0)));
                 }
@@ -9844,7 +9939,7 @@ impl<'a> TypeEngine<'a> {
                     self.emit_type_err(cond.span, err);
                 }
                 let mut next_assumptions = assumptions.to_vec();
-                next_assumptions.push(expr_to_pred(&cond.node));
+                next_assumptions.push(self.condition_pred(cond));
                 self.check_expr(
                     &body.node,
                     body.span,
@@ -9873,7 +9968,7 @@ impl<'a> TypeEngine<'a> {
                 if let Err(err) = self.unify_sub(&cond_ty, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
-                let p = expr_to_pred(&cond.node);
+                let p = self.condition_pred(cond);
                 let mut then_assumptions = assumptions.to_vec();
                 then_assumptions.push(p.clone());
                 let _ = self.check_expr(
@@ -10674,7 +10769,7 @@ impl<'a> TypeEngine<'a> {
                 if let Err(err) = self.unify_sub(&ct, &Ty::Bool, assumptions, local_eqs) {
                     self.emit_type_err(cond.span, err);
                 }
-                let p = expr_to_pred(&cond.node);
+                let p = self.condition_pred(cond);
                 let mut t_assump = assumptions.to_vec();
                 t_assump.push(p.clone());
                 let tt = self.infer_expr(
@@ -10787,7 +10882,7 @@ impl<'a> TypeEngine<'a> {
                     self.emit_type_err(cond.span, err);
                 }
                 let mut next = assumptions.to_vec();
-                next.push(expr_to_pred(&cond.node));
+                next.push(self.condition_pred(cond));
                 self.infer_expr(
                     &body.node, body.span, scope, &next, local_eqs, refs, ambient,
                 )
@@ -11581,7 +11676,7 @@ impl<'a> TypeEngine<'a> {
                     let mut branch_assumptions = assumptions.to_vec();
                     let mut branch_eqs = local_eqs.clone();
                     if let Pattern::Bool(val) = b.node.pat.node {
-                        let p = expr_to_pred(&scrutinee.node);
+                        let p = self.condition_pred(scrutinee);
                         branch_assumptions.push(if val { p } else { p.not() });
                     }
                     let reachable = self.bind_pattern(
@@ -11643,7 +11738,7 @@ impl<'a> TypeEngine<'a> {
                             {
                                 self.emit_type_err(ce.span, err);
                             }
-                            let p = expr_to_pred(&ce.node);
+                            let p = self.condition_pred(ce);
                             let mut next = running_assumptions.clone();
                             next.push(p.clone());
                             running_assumptions.push(p.not());
@@ -11781,19 +11876,7 @@ impl<'a> TypeEngine<'a> {
                     ));
                     return Ty::Bool;
                 };
-                if matches!(cmp_ty, Ty::Con(_)) || matches!(cmp_ty, Ty::App(_, _)) {
-                    let cls = match op {
-                        BinOp::Eq | BinOp::Ne => "Eq",
-                        _ => "Ord",
-                    };
-                    self.pending_classes.push(PendingClassObligation {
-                        constraint: ClassConstraint {
-                            class_name: cls.to_owned(),
-                            args: vec![cmp_ty],
-                        },
-                        span,
-                    });
-                }
+                self.require_comparable(op, cmp_ty, span);
                 Ty::Bool
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
@@ -12274,10 +12357,11 @@ impl<'a> TypeEngine<'a> {
     ) {
         let resolved = self.resolve(ty);
         if let Ty::Refined { var, base, pred } = resolved.unlazy() {
+            let known = self.refinement_pred(base, pred);
             if let Some(v) = var_name {
-                assumptions.push(pred.substitute_var(var, &LinExpr::var(v)));
+                assumptions.push(known.substitute_var(var, &LinExpr::var(v)));
             } else {
-                assumptions.push((**pred).clone());
+                assumptions.push(known);
             }
             if matches!(base.strip_refined(), Ty::Nat) {
                 let target = var_name.unwrap_or(var);
@@ -12571,7 +12655,7 @@ impl<'a> TypeEngine<'a> {
         }
     }
 
-    fn resolve_class_constraints(&mut self, assumed: &[ClassConstraint]) {
+    fn resolve_class_constraints(&mut self) {
         // Default ambiguous numeric metas via module `default (...)` (default `Rat`).
         let num_ids: Vec<usize> = self.numeric_metas.iter().copied().collect();
         for id in num_ids {
@@ -12656,9 +12740,15 @@ impl<'a> TypeEngine<'a> {
                     .methods
                     .entry(ob.span)
                     .or_default()
-                    .insert(c.class_name.clone(), vec![ty]);
+                    .insert(comparisons::shown_class(&c.class_name).to_owned(), vec![ty]);
             }
-            if !self.entails_class(&c, assumed, 0) {
+            if let [ty] = c.args.as_slice()
+                && self.env.is_standard_comparison(&c.class_name)
+            {
+                self.check_comparable(&c.class_name, ty, ob.span);
+                continue;
+            }
+            if !self.entails_class(&c, &self.assumed_classes, 0) {
                 let args_str: Vec<String> = c.args.iter().map(ToString::to_string).collect();
                 let types = self.env.haskell_types.names();
                 let help = c
@@ -12822,6 +12912,12 @@ impl<'a> TypeEngine<'a> {
         }
         if goal.class_name == "Coercible" && goal.args.len() == 2 {
             return are_coercible(self.env, &goal.args[0], &goal.args[1]);
+        }
+        if let [ty] = goal.args.as_slice()
+            && self.env.is_standard_comparison(&goal.class_name)
+        {
+            let found = self.comparable(&goal.class_name, ty, assumed, depth, &mut Vec::new());
+            return matches!(found, comparisons::Comparable::Yes);
         }
         // 1. Direct or superclass match in `assumed`
         for a in assumed {
@@ -14842,6 +14938,16 @@ fn declared_data(env: &TypeEnv) -> BTreeMap<String, CheckedData> {
             .or_insert_with(|| CheckedData {
                 module: ctor.type_module.clone(),
                 ctors: Vec::new(),
+                is_newtype: [&env.newtypes, &env.base.newtypes]
+                    .iter()
+                    .any(|types| types.contains_key(&ctor.type_name)),
+                via: ["Eq", "Ord"]
+                    .into_iter()
+                    .filter_map(|class| {
+                        let key = (class.to_owned(), ctor.type_name.clone());
+                        Some((class.to_owned(), named(env.derived_via.get(&key)?)))
+                    })
+                    .collect(),
             })
             .ctors
             .push(CheckedCtor {
@@ -15473,6 +15579,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             }
 
             let _ = temp_kind;
+            env.hide_standard_class(name);
             env.clear_instances(name);
             env.classes.insert(
                 name.clone(),
@@ -15684,6 +15791,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                         class_name: class_name.clone(),
                         args: lowered_args.clone(),
                         span: decl.span,
+                        is_written: true,
                     });
                 // The methods of `Eq` and `Ord` use the instances of the program (Emet ADR 0147).
                 let is_comparison = matches!(class_name.as_str(), "Eq" | "Ord");
@@ -15770,6 +15878,8 @@ fn check_module_with_env_repl_allowed_and_profile(
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
         pt.record(&mut p.instances_resolve_us);
     }
+
+    comparisons::check_derived_comparisons(file, source, module, env, bag);
 
     // 5. Collect top-level `TypeSig`s and check their kinds
     let mut top_sig_exprs: BTreeMap<String, (TypeExpr, ByteRange)> = BTreeMap::new();
@@ -16168,8 +16278,10 @@ struct FunGroupCheckOutput {
 }
 
 /// The name of the generalized type variable with the index `idx`.
+const GENERALIZED: &str = "__g";
+
 fn generalized_var_name(idx: usize) -> String {
-    format!("__g{idx}")
+    format!("{GENERALIZED}{idx}")
 }
 
 fn normalize_display_ty(engine: &TypeEngine<'_>, ty: &Ty) -> Ty {
@@ -16210,9 +16322,9 @@ fn check_fun_group_with_ambient_and_allowed(
     let function_name = group.first().map_or("", |(eq, _)| eq.name.as_str());
     let mut base_scope = ScopeEnv::new(&env.base.builtin_sigs, &env.builtin_sigs, &env.top_sigs);
 
-    let (assumed_classes, rigid_sig_ty, _sk_map) = match sig {
-        Some(s) => engine.rigidify_scheme(s),
-        None => (Vec::new(), engine.fresh_meta(), BTreeMap::new()),
+    let rigid_sig_ty = match sig {
+        Some(s) => engine.assume_signature(function_name, s).0,
+        None => engine.fresh_meta(),
     };
 
     // Extract parameter refinement predicates from the signature (in source variable names)
@@ -16264,8 +16376,10 @@ fn check_fun_group_with_ambient_and_allowed(
         }
     }
 
+    // A local function can have the name of a function outside, which has another type.
+    let mut unsigned: BTreeSet<&str> = BTreeSet::new();
     for (weq, _) in &where_eqs {
-        if !base_scope.contains_key(&weq.name) {
+        if !where_sigs.contains_key(&weq.name) && unsigned.insert(&weq.name) {
             let placeholder = engine.fresh_meta();
             base_scope.insert(
                 weq.name.clone(),
@@ -16307,11 +16421,12 @@ fn check_fun_group_with_ambient_and_allowed(
     }
 
     let mut where_refs_in_where: BTreeSet<String> = BTreeSet::new();
+    let mut generalized: Vec<(String, BTreeMap<usize, Ty>)> = Vec::new();
     for (wname, weq_list) in &where_grouped {
         let mut inferred_fn_ty: Option<Ty> = None;
         let expected_scheme = where_sigs.get(wname).cloned();
         let expected_rigid = expected_scheme.as_ref().map(|s| {
-            let (_, ty, vars) = engine.rigidify_scheme(s);
+            let (ty, vars) = engine.assume_signature(wname, s);
             engine.note_local_function(function_name, wname, Some(&vars));
             ty
         });
@@ -16426,10 +16541,21 @@ fn check_fun_group_with_ambient_and_allowed(
                 engine.resolve_projections(false);
                 let id = format!("{}:{wname}", weq_list[0].1.start);
                 engine.record_generalized_local(&id, wname, &inf_ty, &env_metas);
-                engine.generalize(&inf_ty, &env_metas, &env_row_metas)
+                let scheme = engine.generalize(&inf_ty, &env_metas, &env_row_metas);
+                let vars = std::mem::take(&mut engine.generalized_vars);
+                generalized.push((wname.clone(), vars));
+                scheme
             };
             engine.note_local_function(function_name, wname, None);
             base_scope.insert(wname.clone(), gen_scheme);
+        }
+    }
+
+    // A function may refer to one whose constraints were not known yet.
+    for (wname, vars) in generalized {
+        if let Some(mut scheme) = base_scope.get(&wname).cloned() {
+            scheme.constraints = engine.comparison_constraints(&vars);
+            base_scope.insert(wname, scheme);
         }
     }
 
@@ -16576,7 +16702,7 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_pending_indices();
     engine.note_number_classes();
     engine.resolve_projections(true);
-    engine.resolve_class_constraints(&assumed_classes);
+    engine.resolve_class_constraints();
     if let Some(fn_ty) = &inferred_top_fn_ty {
         // The caller chooses the types left undecided in a function without a signature.
         let mut undecided = BTreeSet::new();
@@ -17807,7 +17933,8 @@ fn collect_sig_param_preds(ty: &Ty) -> Vec<Pred> {
         match param.unlazy() {
             Ty::Refined { var, pred, .. } => {
                 let target = param_name.as_deref().unwrap_or(var.as_str());
-                out.push(pred.substitute_var(var, &LinExpr::var(target)));
+                let known = pred.settle(&|_| false);
+                out.push(known.substitute_var(var, &LinExpr::var(target)));
             }
             Ty::Nat => {
                 if let Some(target) = param_name.as_deref() {
@@ -17952,20 +18079,6 @@ fn register_deriving(
         }
         derived_set.insert(cls.clone());
     }
-    if derived_set.contains("Ord") && !derived_set.contains("Eq") {
-        // Check if Eq already exists for `type_name`, else report E02114
-        let has_eq = env
-            .iter_instances("Eq")
-            .any(|i| i.args.first().and_then(head_con_name).as_deref() == Some(type_name));
-        if !has_eq {
-            bag.push(Diagnostic::error(
-                DiagnosticCode::from_static("E02114"),
-                span_for(file, source, span),
-                format!("deriving `Ord` on `{type_name}` requires an `Eq` instance"),
-            ));
-        }
-    }
-
     // A parameter of kind `Row` takes no constraint (Emet ADR 0077).
     let row_params: BTreeSet<String> = env
         .get_type(type_name)
@@ -18014,6 +18127,7 @@ fn register_deriving(
                         class_name: cls.clone(),
                         args: vec![hkt_head],
                         span,
+                        is_written: false,
                     });
             }
             continue;
@@ -18048,6 +18162,7 @@ fn register_deriving(
                     class_name: cls.clone(),
                     args: vec![head.clone()],
                     span,
+                    is_written: false,
                 });
         }
     }
@@ -18099,6 +18214,7 @@ fn register_deriving(
                         class_name: cls.clone(),
                         args: vec![head.clone()],
                         span,
+                        is_written: true,
                     });
                 env.derived_via
                     .insert((cls.clone(), type_name.to_owned()), via_ty.clone());

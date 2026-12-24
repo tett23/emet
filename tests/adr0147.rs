@@ -1,20 +1,16 @@
 //! Emet ADR 0147: the comparison of structured values has one result in the tree evaluator,
 //! the mSSA VM, the native backend, and wasm32-wasip1.
 
-#[path = "support/wasmtime.rs"]
-mod wasmtime;
-
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use emet::check::check_module;
-use emet::compiler::{BuildConfig, compile_and_run_compiled, mcore_ir};
-use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
-use emet::eval::{EvalConfig, Value, compile_and_eval};
-use emet::syntax::parse_module;
-use wasmtime::wasmtime;
+use emet::compiler::{BuildConfig, mcore_ir};
+
+use runs::{assert_runs, check, compiled, host_target, tree, vm};
+
+#[path = "support/runs.rs"]
+#[allow(dead_code)]
+mod runs;
 
 const FILE: &str = "adr0147.emet";
 
@@ -38,10 +34,10 @@ digit n = n + 1
 int :: Int -> Int
 int n = n
 
-same :: a -> a -> Bool
+same :: Eq a => a -> a -> Bool
 same x y = x == y
 
-lt :: a -> a -> Bool
+lt :: Ord a => a -> a -> Bool
 lt x y = x < y
 
 has :: Eq a => a -> List a -> Bool
@@ -58,135 +54,6 @@ fn program(decls: &str, exprs: &[String]) -> String {
     format!(
         "{PRELUDE}next :: Int -> Int -> Int\nnext n d = n * 10 + d\n\n{decls}\n\npub main :: Int\nmain = {main}\n"
     )
-}
-
-fn render(bag: &DiagnosticBag, src: &str) -> String {
-    format_human(&bag.resolve(), &SourceMap::new().with(FILE, src), false)
-}
-
-fn show(value: &Value) -> String {
-    match value {
-        Value::Nat(n) => n.to_string(),
-        Value::Int(n) => n.to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
-fn check(src: &str) {
-    let mut bag = DiagnosticBag::new();
-    if let Some(module) = parse_module(FILE, src, &mut bag) {
-        check_module(FILE, src, &module, &mut bag);
-    }
-    assert!(!bag.has_errors(false), "{}\n{src}", render(&bag, src));
-}
-
-fn tree(src: &str) -> String {
-    match compile_and_eval(FILE, src, "main", vec![], &EvalConfig::default()) {
-        Ok(run) => show(&run.value),
-        Err(bag) => render(&bag, src),
-    }
-}
-
-fn vm(src: &str) -> String {
-    let (config, build) = (EvalConfig::default(), BuildConfig::default());
-    match compile_and_run_compiled(FILE, src, "main", vec![], &config, &build) {
-        Ok(run) => show(&run.value),
-        Err(bag) => render(&bag, src),
-    }
-}
-
-fn host_target() -> Option<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("aarch64-apple-darwin")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("aarch64-unknown-linux-gnu")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("x86_64-unknown-linux-gnu")
-    } else {
-        None
-    }
-}
-
-fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, String> {
-    let input = dir.join("main.emet");
-    std::fs::write(&input, src).expect("write source");
-    let artifact = dir.join("main.out");
-    let output = Command::new(env!("CARGO_BIN_EXE_emet"))
-        .arg("build")
-        .arg(&input)
-        .args(["--emit", emit, "--target", target, "-o"])
-        .arg(&artifact)
-        .output()
-        .expect("run emet build");
-    if output.status.success() {
-        Ok(artifact)
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
-    }
-}
-
-/// The output of the native program, or of the wasm program. `None` when the host cannot run
-/// it.
-fn compiled(src: &str, is_wasm: bool) -> Option<String> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let (emit, target, mut command) = if is_wasm {
-        let mut command = Command::new(wasmtime());
-        command.arg("run");
-        ("wasm", "wasm32-wasip1", Some(command))
-    } else {
-        ("exe", host_target()?, None)
-    };
-    let next = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("emet_adr0147_{}_{next}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create a directory");
-    let result = match build(&dir, src, emit, target) {
-        Ok(artifact) => {
-            let command = match &mut command {
-                Some(command) => command.arg(artifact),
-                None => &mut Command::new(artifact),
-            };
-            let output = command.output().expect("run the program");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if output.status.success() {
-                stdout.trim_end().to_owned()
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                format!("{:?}: {stdout}{stderr}", output.status)
-            }
-        }
-        Err(message) => message,
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    Some(result)
-}
-
-fn assert_runs(src: &str, expected: &str, exprs: &[String]) {
-    check(src);
-    let mut runs = vec![("evaluator", tree(src)), ("mSSA VM", vm(src))];
-    runs.extend(compiled(src, false).map(|run| ("native", run)));
-    runs.extend(compiled(src, true).map(|run| ("wasm", run)));
-    let wrong: Vec<String> = runs
-        .into_iter()
-        .filter(|(_, actual)| actual != expected)
-        .map(|(name, actual)| {
-            let differs: Vec<&str> = if actual.len() == expected.len() {
-                let digits = actual.chars().zip(expected.chars()).skip(1);
-                exprs
-                    .iter()
-                    .zip(digits)
-                    .filter(|(_, (a, b))| a != b)
-                    .map(|(expr, _)| expr.as_str())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            format!(
-                "{name}: expected {expected}, got {actual}\n{}",
-                differs.join("\n")
-            )
-        })
-        .collect();
-    assert!(wrong.is_empty(), "{}\n{src}", wrong.join("\n"));
 }
 
 /// Checks the digit of each expression in every way to run it.
@@ -283,9 +150,9 @@ fn adr0147_i2_methods_and_user_instances() {
             ("digit (compare [1, 2] [1])", 2),
             ("digit (compare (Down 1) (Down 2))", 2),
             ("compare Lo Hi", 5),
-            ("digit (compare [Lo] [Hi])", 0),
-            ("bit (Lo < Hi)", 1),
-            ("bit (X == Y)", 0),
+            ("digit (compare [Lo] [Hi])", 2),
+            ("bit (Lo < Hi)", 0),
+            ("bit (X == Y)", 1),
             ("bit (eq X Y)", 1),
             ("bit (eq (Box 1) (Box 2))", 1),
             ("bit (eq (Box \"a\") (Box \"a\"))", 0),
@@ -325,32 +192,18 @@ fn adr0147_i3_thunks_after_difference_are_not_forced() {
 
 #[test]
 fn adr0147_i4_incomparable_types_are_rejected() {
-    let functions = "inc :: Int -> Int\ninc n = n + 1\n\n";
-    let cases = [
-        (functions, "inc == inc", "Int -> Int"),
-        (functions, "[inc] == [inc]", "Int -> Int"),
-        (
-            "import std::Map\n",
-            "Map.fromList [(1, 2)] == Map.fromList [(1, 2)]",
-            "Map",
-        ),
-    ];
-    for (decls, expr, part) in cases {
-        let (imports, decls) = if decls.starts_with("import") {
-            (decls, "")
-        } else {
-            ("", decls)
-        };
-        let src = format!("{imports}{}", program(decls, &[format!("bit ({expr})")]));
-        check(&src);
-        for is_wasm in [false, true] {
-            if let Some(message) = compiled(&src, is_wasm) {
-                assert!(message.contains("E09008"), "{message}");
-                assert!(
-                    message.contains("cannot compare values of type `") && message.contains(part),
-                    "{message}"
-                );
-                assert!(message.contains("main.emet:"), "{message}");
+    let expr = "bit (Map.fromList [(1, 2)] == Map.fromList [(1, 2)])".to_owned();
+    let src = format!("import std::Map\n{}", program("", &[expr]));
+    check(&src);
+    for is_wasm in [false, true] {
+        if let Some(message) = compiled(&src, is_wasm) {
+            for part in [
+                "E09008",
+                "cannot compare values of type `",
+                "Map",
+                "main.emet:",
+            ] {
+                assert!(message.contains(part), "{message}");
             }
         }
     }

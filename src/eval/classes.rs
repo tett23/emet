@@ -1,7 +1,9 @@
 //! The methods of the classes that a program declares, selected by the types that the type
 //! checker resolved (Emet ADR 0155).
 
+use super::comparison::{CompareOp, PLANNED, Planned};
 use super::*;
+use crate::comparison::{CompareKind, CompareNode, ComparePlans, PlanId};
 use crate::instances::{InstanceId, InstanceTable, Selection};
 
 /// The evidence that a reference had under the evidence of the function around it.
@@ -74,10 +76,23 @@ pub(super) struct PassedTypes {
     cache: RefCell<Option<Cached<Rc<Evidence>>>>,
 }
 
+/// A reference to an operator or to a builtin that compares values or joins those with keys,
+/// where the types may reach a written instance of `Eq` or `Ord` (Emet ADR 0152).
+#[derive(Debug)]
+pub(super) struct ComparisonRef {
+    name: Rc<str>,
+    arity: usize,
+    ty: TypeId,
+    kind: CompareKind,
+    is_joined: bool,
+    cache: RefCell<Option<Cached<Planned>>>,
+}
+
 #[derive(Default)]
 pub(super) struct ClassRuntime {
     types: RefCell<TypeTable>,
     instances: InstanceTable,
+    plans: RefCell<ComparePlans>,
     /// The declarations of the modules by module and position.
     declared: BTreeMap<(String, ByteRange), Declared>,
     methods: RefCell<BTreeMap<(InstanceId, String), Rc<FnDef>>>,
@@ -101,6 +116,7 @@ impl ClassRuntime {
                 .map(|(module, sites)| (module, &sites.declared))
         };
         let instances = InstanceTable::new(modules(), &mut types);
+        let plans = ComparePlans::new(modules(), &instances, &mut types);
         let mut declared = BTreeMap::new();
         for (module, classes) in modules() {
             for (&at, class) in &classes.classes {
@@ -116,6 +132,7 @@ impl ClassRuntime {
         Self {
             types: RefCell::new(types),
             instances,
+            plans: RefCell::new(plans),
             declared,
             ..Self::default()
         }
@@ -263,7 +280,7 @@ impl ClassRuntime {
         self.share(passed)
     }
 
-    fn share(&self, evidence: Evidence) -> Rc<Evidence> {
+    pub(super) fn share(&self, evidence: Evidence) -> Rc<Evidence> {
         let mut all = self.evidence.borrow_mut();
         if let Some(shared) = all.get(&evidence) {
             return Rc::clone(shared);
@@ -341,5 +358,246 @@ impl ClassRuntime {
         let key = (method.class.clone(), method.name.clone());
         let function = Rc::clone(self.defaults.borrow().get(&key)?);
         Some((function, Some(self.pass(&method.vars, outer))))
+    }
+
+    /// Whether the program writes an instance of `Eq` or `Ord`.
+    pub(super) fn has_written_comparison(&self) -> bool {
+        self.plans.borrow().has_written()
+    }
+
+    /// The reference at `span` to the operator or the builtin `name`, whose signature has
+    /// `class` for the type of the compared values. `None` when no written method is reached.
+    pub(super) fn comparison_ref(
+        &self,
+        sites: Option<&ResolvedClassSites>,
+        (name, arity): (Rc<str>, usize),
+        class: &str,
+        span: ByteRange,
+    ) -> Option<ComparisonRef> {
+        let kind = match class {
+            "Eq" => CompareKind::Eq,
+            "Ord" | "Semigroup" | "Monoid" => CompareKind::Ord,
+            _ => return None,
+        };
+        if !self.has_written_comparison() {
+            return None;
+        }
+        let ty = sites.and_then(|sites| sites.numbers.compared_type(span));
+        let mut types = self.types.borrow_mut();
+        let ty = match ty {
+            Some(ty) => types.intern(ty),
+            None => types.unknown(),
+        };
+        if !types.is_open(ty) && !self.plans.borrow().reaches(&types, ty, kind) {
+            return None;
+        }
+        Some(ComparisonRef {
+            name,
+            arity,
+            ty,
+            kind,
+            is_joined: !matches!(class, "Eq" | "Ord"),
+            cache: RefCell::new(None),
+        })
+    }
+
+    /// The function that `reference` means in a function with the evidence `outer`.
+    pub(super) fn planned_comparison(
+        &self,
+        reference: &ComparisonRef,
+        outer: Option<&Rc<Evidence>>,
+    ) -> RuntimeVal {
+        let planned = Cached::get(&reference.cache, outer).unwrap_or_else(|| {
+            let ty = match outer {
+                Some(outer) => self.types.borrow_mut().substitute(reference.ty, outer),
+                None => reference.ty,
+            };
+            let plan = self.plans.borrow_mut().plan(ty, reference.kind);
+            let planned = if reference.is_joined {
+                Planned::Joined(plan)
+            } else {
+                Planned::Values(plan)
+            };
+            Cached::set(&reference.cache, outer, planned);
+            planned
+        });
+        let plan = match planned {
+            Planned::Values(plan) | Planned::Joined(plan) => plan,
+        };
+        let is_structural = matches!(self.plan_node(plan), CompareNode::Structural);
+        if is_structural && CompareOp::operator_of(&reference.name).is_none() {
+            return RuntimeVal::BuiltinFn {
+                name: reference.name.to_string(),
+                arity: reference.arity,
+                args: Fields::default(),
+            };
+        }
+        RuntimeVal::BuiltinFn {
+            name: PLANNED.to_owned(),
+            arity: reference.arity + 2,
+            args: fields![
+                planned.encode(),
+                RuntimeVal::String(reference.name.to_string())
+            ],
+        }
+    }
+
+    /// How a builtin joins values whose type is not known.
+    pub(super) fn unknown_joined(&self) -> Option<Planned> {
+        self.has_written_comparison().then(|| {
+            let ty = self.types.borrow_mut().unknown();
+            Planned::Joined(self.plans.borrow_mut().plan(ty, CompareKind::Ord))
+        })
+    }
+
+    pub(super) fn compare_kind(&self, plan: PlanId) -> CompareKind {
+        self.plans.borrow().kind(plan)
+    }
+
+    fn plan_node(&self, plan: PlanId) -> CompareNode {
+        self.plans
+            .borrow_mut()
+            .node(plan, &mut self.types.borrow_mut(), &self.instances)
+    }
+
+    /// How values of the type of `plan` are compared, one of which is `value`.
+    pub(super) fn compare_node(&self, plan: PlanId, value: &RuntimeVal) -> EvalRes<CompareNode> {
+        let node = self.plan_node(plan);
+        if !matches!(node, CompareNode::ByValue) {
+            return Ok(node);
+        }
+        let (type_name, module) = match value {
+            RuntimeVal::Data {
+                type_name,
+                type_module,
+                ..
+            } => (type_name, type_module.as_deref()),
+            RuntimeVal::List(_)
+            | RuntimeVal::Tuple(_)
+            | RuntimeVal::MapTree(_)
+            | RuntimeVal::SetTree(_)
+            | RuntimeVal::IntMapTree(_)
+            | RuntimeVal::SeqTree(_)
+            | RuntimeVal::ArrayVal(_)
+            | RuntimeVal::DenseArrayVal(_) => {
+                return Ok(CompareNode::Elements(self.unknown_plan(plan)));
+            }
+            _ => return Ok(CompareNode::Structural),
+        };
+        let kind = self.compare_kind(plan);
+        let name = module.map_or_else(
+            || type_name.clone(),
+            |module| crate::typesys::declared_name(type_name, module),
+        );
+        let name = if self.plans.borrow().data(&name).is_some() {
+            name
+        } else {
+            type_name.clone()
+        };
+        let closed = self.plans.borrow().closed_type(&name, &self.types.borrow());
+        if let Some(ty) = closed {
+            let plan = self.plans.borrow_mut().plan(ty, kind);
+            return Ok(self.plan_node(plan));
+        }
+        let types = self.types.borrow();
+        let written = ComparePlans::written_for(&name, kind, &types, &self.instances);
+        match written.as_slice() {
+            [] => {}
+            [instance] => {
+                return Ok(CompareNode::Method {
+                    instance: (*instance).clone(),
+                    evidence: Evidence::new(),
+                });
+            }
+            _ => {
+                return Err(Machine::err(
+                    "E02114",
+                    format!(
+                        "more than one `{}` instance applies to `{type_name}`, and the type of \
+                         this comparison is not known",
+                        kind.class()
+                    ),
+                ));
+            }
+        }
+        drop(types);
+        Ok(CompareNode::Elements(self.unknown_plan(plan)))
+    }
+
+    /// The plan for the parts of values whose type is not known.
+    fn unknown_plan(&self, plan: PlanId) -> PlanId {
+        let kind = self.compare_kind(plan);
+        let ty = self.types.borrow_mut().unknown();
+        self.plans.borrow_mut().plan(ty, kind)
+    }
+
+    /// The plan for the argument `index` of the type of `plan`.
+    pub(super) fn type_argument(&self, plan: PlanId, index: usize, kind: CompareKind) -> PlanId {
+        let mut types = self.types.borrow_mut();
+        let mut plans = self.plans.borrow_mut();
+        let argument = types
+            .parts(plans.compared_type(plan))
+            .and_then(|(_, args)| args.get(index).copied());
+        let ty = match argument {
+            Some(ty) => ty,
+            None => types.unknown(),
+        };
+        plans.plan(ty, kind)
+    }
+
+    /// The method `name` that `instance` writes.
+    pub(super) fn written_method(&self, instance: &InstanceId, name: &str) -> Option<Rc<FnDef>> {
+        let key = (instance.clone(), name.to_owned());
+        self.methods.borrow().get(&key).cloned()
+    }
+
+    /// The name of the newtype `ty` and the type of its field.
+    pub(super) fn newtype(&self, ty: TypeId) -> Option<(String, TypeId)> {
+        let mut types = self.types.borrow_mut();
+        let plans = self.plans.borrow();
+        let name = types.parts(ty)?.0.to_owned();
+        if !plans.data(&name)?.is_newtype {
+            return None;
+        }
+        let field = *plans.fields(&name, ty, &mut types)?.first()?.1.first()?;
+        Some((name, field))
+    }
+
+    pub(super) fn newtype_ctor(&self, name: &str) -> Option<String> {
+        let plans = self.plans.borrow();
+        plans.data(name)?.newtype_ctor().map(str::to_owned)
+    }
+
+    /// The types of the parts of `val`, a value of the type `from`, before and after it
+    /// becomes a value of the type `to`.
+    pub(super) fn converted_parts(
+        &self,
+        val: &RuntimeVal,
+        from: TypeId,
+        to: TypeId,
+    ) -> Vec<(TypeId, TypeId)> {
+        let mut types = self.types.borrow_mut();
+        let parts = |ty| {
+            let (name, args) = types.parts(ty)?;
+            Some((name.to_owned(), args))
+        };
+        let (Some((name, from_args)), Some((other, to_args))) = (parts(from), parts(to)) else {
+            return Vec::new();
+        };
+        if name != other {
+            return Vec::new();
+        }
+        let RuntimeVal::Data { ctor_name, .. } = val else {
+            return from_args.into_iter().zip(to_args).collect();
+        };
+        let plans = self.plans.borrow();
+        let mut fields = |ty| {
+            let ctors = plans.fields(&name, ty, &mut types)?;
+            ctors.into_iter().find(|(ctor, _)| ctor == ctor_name)
+        };
+        match (fields(from), fields(to)) {
+            (Some((_, from)), Some((_, to))) => from.into_iter().zip(to).collect(),
+            _ => Vec::new(),
+        }
     }
 }
