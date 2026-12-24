@@ -65,6 +65,18 @@ impl Project {
         Self(dir)
     }
 
+    /// Adds the Haskell dependency `name` to the project.
+    pub fn with_dependency(self, name: &str, hs_files: &[(&str, &str)]) -> Self {
+        let dir = self.0.join(name);
+        fs::create_dir_all(&dir).expect("create the dependency");
+        for (file, src) in hs_files {
+            fs::write(dir.join(file), src).expect("write Haskell module");
+        }
+        let manifest = format!("{MANIFEST}{name} = {{ path = \"{name}\", lang = \"haskell\" }}\n");
+        fs::write(self.0.join("emet.toml"), manifest).expect("write emet.toml");
+        self
+    }
+
     /// Adds the Emet module `name` to the project.
     pub fn with_module(self, name: &str, source: &str) -> Self {
         fs::write(self.0.join("src").join(format!("{name}.emet")), source).expect("write module");
@@ -174,6 +186,27 @@ impl Project {
             assert_eq!(text.trim(), expected, "{label} ({target})");
         }
     }
+
+    /// Checks that the program stops, with all of `has` and none of `lacks` in its messages.
+    /// Returns the outputs.
+    pub fn assert_fails(&self, label: &str, has: &[&str], lacks: &[&str]) -> Vec<Output> {
+        self.assert_checks(label);
+        let outputs = self.run_within(TIME_LIMIT).into_iter();
+        outputs
+            .map(|(target, out)| {
+                let out = out.unwrap_or_else(|| panic!("{label} ({target}): did not end"));
+                assert!(!out.status.success(), "{label} ({target}): {out:?}");
+                let text = String::from_utf8_lossy(&out.stderr);
+                for message in has {
+                    assert!(text.contains(message), "{label} ({target}): {out:?}");
+                }
+                for message in lacks {
+                    assert!(!text.contains(message), "{label} ({target}): {out:?}");
+                }
+                out
+            })
+            .collect()
+    }
 }
 
 impl Drop for Project {
@@ -226,14 +259,7 @@ pub fn assert_runs(label: &str, hs_files: &[(&str, &str)], main_emet: &str, expe
 /// Checks that the program compiles and fails on both targets. `message` is a part of what it
 /// writes to the standard error.
 pub fn assert_fails(label: &str, hs_files: &[(&str, &str)], main_emet: &str, message: &str) {
-    let p = Project::new(hs_files, main_emet);
-    p.assert_checks(label);
-    for (target, out) in p.run_within(TIME_LIMIT) {
-        let out = out.unwrap_or_else(|| panic!("{label} ({target}): did not end"));
-        assert!(!out.status.success(), "{label} ({target}): {out:?}");
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert!(text.contains(message), "{label} ({target}): {out:?}");
-    }
+    Project::new(hs_files, main_emet).assert_fails(label, &[message], &[]);
 }
 
 /// Checks that the program has one diagnostic with `code`, on the line that has `at`.

@@ -6263,6 +6263,89 @@ pub(super) fn visit_frontend_expr<'e>(
     }
 }
 
+/// The same as [`visit_frontend_expr`], for a change of each expression.
+fn visit_frontend_expr_mut(expr: &mut FrontendExpr, visit: &mut impl FnMut(&mut FrontendExpr)) {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        visit(&mut *expr);
+        match expr {
+            FrontendExpr::RecordMake { fields } => {
+                stack.extend(fields.iter_mut().map(|(_, field)| field));
+            }
+            FrontendExpr::RecordGet { record, .. } => stack.push(record),
+            FrontendExpr::RecordSet { record, value, .. } => {
+                stack.push(record);
+                stack.push(value);
+            }
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
+            | FrontendExpr::FloatLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. }
+            | FrontendExpr::LetThunk { value, body, .. }
+            | FrontendExpr::While { cond: value, body }
+            | FrontendExpr::Join {
+                body: value,
+                cont: body,
+                ..
+            }
+            | FrontendExpr::TryCatch {
+                body: value,
+                handler: body,
+                ..
+            } => stack.extend([&mut **value, &mut **body]),
+            FrontendExpr::LetRec { bindings, body } => {
+                stack.extend(bindings.iter_mut().map(|binding| &mut *binding.value));
+                stack.push(body);
+            }
+            FrontendExpr::Force(inner)
+            | FrontendExpr::Resume(inner)
+            | FrontendExpr::Throw(inner)
+            | FrontendExpr::Assume { body: inner, .. } => stack.push(inner),
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::HostCall { args, .. }
+            | FrontendExpr::Perform { args, .. }
+            | FrontendExpr::MakeCon { fields: args, .. }
+            | FrontendExpr::Closure { captures: args, .. } => stack.extend(args),
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.push(closure);
+                stack.extend(args);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                stack.push(scrutinee);
+                stack.extend(alts.iter_mut().map(|alt| &mut alt.body));
+                stack.extend(default.as_deref_mut());
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => stack.extend([&mut **cond, &mut **then_br, &mut **else_br]),
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                stack.push(body);
+                stack.extend(handlers.iter_mut().map(|handler| &mut handler.body));
+                stack.extend(ret.as_mut().map(|(_, body)| &mut **body));
+            }
+        }
+    }
+}
+
 fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -6861,117 +6944,31 @@ fn collect_effect_escape_info(
 }
 
 fn demote_handlers_in_expr(expr: &mut FrontendExpr, escaped_ops: &BTreeSet<String>) {
-    match expr {
-        FrontendExpr::Var(_)
-        | FrontendExpr::IntLit(_)
-        | FrontendExpr::BoolLit(_)
-        | FrontendExpr::StrLit(_)
-        | FrontendExpr::HostOpaqueLit { .. }
-        | FrontendExpr::BigIntLit { .. }
-        | FrontendExpr::FloatLit(_)
-        | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
-        FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
-            demote_handlers_in_expr(value, escaped_ops);
-            demote_handlers_in_expr(body, escaped_ops);
-        }
-        FrontendExpr::LetRec { bindings, body } => {
-            for b in bindings {
-                demote_handlers_in_expr(&mut b.value, escaped_ops);
-            }
-            demote_handlers_in_expr(body, escaped_ops);
-        }
-        FrontendExpr::Force(inner)
-        | FrontendExpr::Resume(inner)
-        | FrontendExpr::Throw(inner)
-        | FrontendExpr::Assume { body: inner, .. } => demote_handlers_in_expr(inner, escaped_ops),
-        FrontendExpr::Join { body, cont, .. } => {
-            demote_handlers_in_expr(body, escaped_ops);
-            demote_handlers_in_expr(cont, escaped_ops);
-        }
-        FrontendExpr::Jump { args, .. }
-        | FrontendExpr::Prim { args, .. }
-        | FrontendExpr::BuiltinCall { args, .. }
-        | FrontendExpr::App { args, .. }
-        | FrontendExpr::HostCall { args, .. }
-        | FrontendExpr::Perform { args, .. } => {
-            for a in args {
-                demote_handlers_in_expr(a, escaped_ops);
-            }
-        }
-        FrontendExpr::RecordMake { fields } => {
-            for (_, value) in fields {
-                demote_handlers_in_expr(value, escaped_ops);
-            }
-        }
-        FrontendExpr::RecordGet { record, .. } => {
-            demote_handlers_in_expr(record, escaped_ops);
-        }
-        FrontendExpr::RecordSet { record, value, .. } => {
-            demote_handlers_in_expr(record, escaped_ops);
-            demote_handlers_in_expr(value, escaped_ops);
-        }
-        FrontendExpr::MakeCon { fields, .. } => {
-            for f in fields {
-                demote_handlers_in_expr(f, escaped_ops);
-            }
-        }
-        FrontendExpr::Case {
-            scrutinee,
-            alts,
-            default,
-        } => {
-            demote_handlers_in_expr(scrutinee, escaped_ops);
-            for alt in alts {
-                demote_handlers_in_expr(&mut alt.body, escaped_ops);
-            }
-            if let Some(d) = default {
-                demote_handlers_in_expr(d, escaped_ops);
-            }
-        }
-        FrontendExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            demote_handlers_in_expr(cond, escaped_ops);
-            demote_handlers_in_expr(then_br, escaped_ops);
-            demote_handlers_in_expr(else_br, escaped_ops);
-        }
-        FrontendExpr::Closure { captures, .. } => {
-            for c in captures {
-                demote_handlers_in_expr(c, escaped_ops);
-            }
-        }
-        FrontendExpr::CallClosure { closure, args, .. } => {
-            demote_handlers_in_expr(closure, escaped_ops);
-            for a in args {
-                demote_handlers_in_expr(a, escaped_ops);
-            }
-        }
-        FrontendExpr::Handle {
-            body,
-            handlers,
-            ret,
-        } => {
-            demote_handlers_in_expr(body, escaped_ops);
+    visit_frontend_expr_mut(expr, &mut |expr| {
+        if let FrontendExpr::Handle { handlers, .. } = expr {
             for h in handlers {
                 if h.kind == HandlerKind::TailResumptive && escaped_ops.contains(&h.op) {
                     h.kind = HandlerKind::GeneralCont;
                 }
-                demote_handlers_in_expr(&mut h.body, escaped_ops);
-            }
-            if let Some((_, rb)) = ret {
-                demote_handlers_in_expr(rb, escaped_ops);
             }
         }
-        FrontendExpr::While { cond, body } => {
-            demote_handlers_in_expr(cond, escaped_ops);
-            demote_handlers_in_expr(body, escaped_ops);
+    });
+}
+
+/// Adds `base` to the origins of the thunks in `expr`, whose table follows `base` others.
+pub(crate) fn shift_origins(expr: &mut FrontendExpr, base: u32) {
+    visit_frontend_expr_mut(expr, &mut |expr| {
+        let modes: Vec<&mut CycleMode> = match expr {
+            FrontendExpr::LetThunk { cycle_mode, .. } => vec![cycle_mode],
+            FrontendExpr::LetRec { bindings, .. } => {
+                bindings.iter_mut().map(|b| &mut b.cycle_mode).collect()
+            }
+            _ => return,
+        };
+        for mode in modes {
+            if let CycleMode::BlackholeAt(origin) = mode {
+                *origin += base;
+            }
         }
-        FrontendExpr::TryCatch { body, handler, .. } => {
-            demote_handlers_in_expr(body, escaped_ops);
-            demote_handlers_in_expr(handler, escaped_ops);
-        }
-    }
+    });
 }

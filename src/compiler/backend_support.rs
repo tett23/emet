@@ -136,6 +136,7 @@ pub(crate) fn check_backend_support(
             .map(str::to_owned)
             .collect();
         module.funcs.retain(|f| !removed.contains(&f.name));
+        module.cafs.retain(|caf| !removed.contains(&caf.func));
         return Ok(!removed.is_empty());
     }
 
