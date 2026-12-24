@@ -1,6 +1,6 @@
 # ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める
 
-Status: accepted-pending {"depends":["docs/adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md"]}
+Status: accepted {"depends":["docs/adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md"]}
 
 ## 文脈
 

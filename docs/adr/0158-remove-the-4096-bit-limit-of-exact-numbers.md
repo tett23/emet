@@ -1,6 +1,6 @@
 # ADR 0158: 正確な数の `2^4096` の上限を無くす
 
-Status: superseded-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0185-remove-the-4096-bit-limit-of-exact-integers.md"],"changes":[{"part":"既定の設定の wasm が 64 MiB で失敗 4 になるという記述と、境界の入力の表の「既定の設定の wasm で、2 ** (2 ** 30)」の行","by":["docs/adr/0169-let-hosts-limit-single-threaded-wasm-memory.md"],"kind":"replace"}]}
+Status: superseded {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","https://github.com/tett23/mimoid/blob/main/docs/adr/0185-remove-the-4096-bit-limit-of-exact-integers.md"],"changes":[{"part":"既定の設定の wasm が 64 MiB で失敗 4 になるという記述と、境界の入力の表の「既定の設定の wasm で、2 ** (2 ** 30)」の行","by":["docs/adr/0169-let-hosts-limit-single-threaded-wasm-memory.md"],"kind":"replace"}]}
 
 ## 文脈
 
