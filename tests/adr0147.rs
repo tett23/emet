@@ -1,6 +1,9 @@
 //! Emet ADR 0147: the comparison of structured values has one result in the tree evaluator,
 //! the mSSA VM, the native backend, and wasm32-wasip1.
 
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +14,7 @@ use emet::compiler::{BuildConfig, compile_and_run_compiled, mcore_ir};
 use emet::diagnostic::{DiagnosticBag, SourceMap, format_human};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::syntax::parse_module;
+use wasmtime::wasmtime;
 
 const FILE: &str = "adr0147.emet";
 
@@ -103,13 +107,6 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn wasmtime() -> Option<PathBuf> {
-    let bin =
-        std::env::var_os("EMET_WASMTIME").map_or_else(|| PathBuf::from("wasmtime"), PathBuf::from);
-    let probe = Command::new(&bin).arg("--version").output().ok()?;
-    probe.status.success().then_some(bin)
-}
-
 fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, String> {
     let input = dir.join("main.emet");
     std::fs::write(&input, src).expect("write source");
@@ -133,7 +130,7 @@ fn build(dir: &Path, src: &str, emit: &str, target: &str) -> Result<PathBuf, Str
 fn compiled(src: &str, is_wasm: bool) -> Option<String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (emit, target, mut command) = if is_wasm {
-        let mut command = Command::new(wasmtime()?);
+        let mut command = Command::new(wasmtime());
         command.arg("run");
         ("wasm", "wasm32-wasip1", Some(command))
     } else {
