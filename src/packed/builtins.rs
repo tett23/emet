@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
-use crate::numeric::{BigInt, BigNat};
+use crate::numeric::{BigInt, BigNat, NumericError, WorkMeter};
 
 use super::{ByteSlice, TextSlice};
 
@@ -65,12 +65,13 @@ type PackedResult<V> = Result<V, Box<Diagnostic>>;
 pub(crate) fn dispatch_packed_builtin<V: PackedValue>(
     name: &str,
     args: &[V],
+    meter: &mut impl WorkMeter,
     mut invoke: impl FnMut(&V, Vec<V>) -> PackedResult<V>,
 ) -> Option<PackedResult<V>> {
     let (module, op) = name.rsplit_once('.')?;
     Some(match module {
         "ByteString" => bytes::byte_string(op, args, &mut invoke),
-        "ByteString.Char8" => bytes::char8(op, args),
+        "ByteString.Char8" => bytes::char8(op, args, meter),
         "Text" => text::text(op, args, &mut invoke),
         "Text.Encoding" => text::encoding(op, args),
         "String" => standard::string_fn(name, op, args, &mut invoke),
@@ -98,8 +99,16 @@ fn packed_order<V: PackedValue>(op: &str, a: &V, b: &V, ordering: Ordering) -> V
 }
 
 fn packed_error(message: impl Into<String>) -> Box<Diagnostic> {
+    packed_diagnostic("E02101", message)
+}
+
+fn packed_number_error(err: &NumericError) -> Box<Diagnostic> {
+    packed_diagnostic(err.code(), err.to_string())
+}
+
+fn packed_diagnostic(code: &'static str, message: impl Into<String>) -> Box<Diagnostic> {
     Box::new(Diagnostic::error(
-        DiagnosticCode::from_static("E02101"),
+        DiagnosticCode::from_static(code),
         Span::new("<packed>", 1, 1, ByteRange::new(0, 0)),
         message,
     ))

@@ -15,7 +15,7 @@ use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::explain::DiagnosticRegistry;
 use emet::json::JsonValue;
 use emet::lsp::LspServer;
-use emet::numeric::{BigInt, BigNat, BigRat};
+use emet::numeric::{BigInt, BigNat, BigRat, Unmetered};
 use emet::stdlib::{
     all_exported_signatures, all_module_names, embedded_stdlib_source, parsed_stdlib_module,
     parsed_stdlib_modules,
@@ -581,7 +581,7 @@ main = (Int.sub16 (Int.toInt16 10) (Int.toInt16 3), Int.mul32 (Int.toInt32 6) (I
                 Value::Int(BigInt::from_i64(3)),
                 Value::Rat(
                     BigRat::from_int(BigInt::from_i64(1))
-                        .checked_div(&BigRat::from_int(BigInt::from_i64(2)))
+                        .checked_div(&BigRat::from_int(BigInt::from_i64(2)), &mut Unmetered)
                         .unwrap()
                 ),
             ]),
@@ -782,7 +782,7 @@ testFixed = (Int.minBound8, Int.maxBound8, Int.wrappingAdd8 120 20, Word.minBoun
                 type_module: None,
                 fields: vec![Value::Rat(
                     BigRat::from_int(BigInt::from_i64(3))
-                        .checked_div(&BigRat::from_int(BigInt::from_i64(4)))
+                        .checked_div(&BigRat::from_int(BigInt::from_i64(4)), &mut Unmetered)
                         .unwrap()
                 )],
                 field_names: None,

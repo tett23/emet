@@ -14,7 +14,7 @@ use crate::cbor::{
 };
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::json::{JsonValue, parse_json, render_json};
-use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::numeric::{BigInt, BigRat, parse_nat_literal};
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
     DataCtor, Decl, EffectOpSig, EffectRowExpr, EqBody, Expr, FunEq, GuardBranch, GuardCond,
@@ -2313,8 +2313,8 @@ fn convert_annotation_value(v: &AstValue) -> Result<AnnotationValue, String> {
             "False" => Ok(AnnotationValue::Bool(false)),
             "AnnInt" | "Int" | "IntLit" | "ExprNat" => {
                 let raw = ast_text(fields.first().ok_or("Int missing digits")?)?;
-                BigInt::from_decimal(raw)
-                    .map(AnnotationValue::Int)
+                parse_nat_literal(raw)
+                    .map(|n| AnnotationValue::Int(BigInt::from_nat(n)))
                     .map_err(|e| e.to_string())
             }
             "AnnRat" | "Rat" | "RatLit" | "ExprRat" => {
@@ -2978,7 +2978,9 @@ fn convert_type(v: &AstValue) -> Result<TypeExpr, String> {
         }
         "TyIntLit" => {
             let raw = ast_text(fields.first().ok_or("TyIntLit missing val")?)?;
-            let n = BigInt::from_decimal(raw).map_err(|e| e.to_string())?;
+            let n = parse_nat_literal(raw)
+                .map(BigInt::from_nat)
+                .map_err(|e| e.to_string())?;
             Ok(TypeExpr::IntLit(n))
         }
         "TyArith" => {
@@ -3030,7 +3032,7 @@ fn convert_pat(v: &AstValue) -> Result<Pattern, String> {
         },
         "PatNat" => {
             let raw = ast_text(fields.first().ok_or("PatNat missing digits")?)?;
-            let n = BigNat::from_decimal(raw).map_err(|e| e.to_string())?;
+            let n = parse_nat_literal(raw).map_err(|e| e.to_string())?;
             Ok(Pattern::Nat(n))
         }
         "PatRat" => {
@@ -3103,7 +3105,7 @@ fn convert_expr(v: &AstValue) -> Result<Expr, String> {
         "ExprNat" => {
             let raw = ast_text(fields.first().ok_or("ExprNat missing digits")?)?;
             Ok(Expr::Nat(
-                BigNat::from_decimal(raw).map_err(|e| e.to_string())?,
+                parse_nat_literal(raw).map_err(|e| e.to_string())?,
             ))
         }
         "ExprRat" => {

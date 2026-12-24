@@ -7,7 +7,9 @@ use super::{
     if_, in_range, int, join, jump, just, let_, lt, make_con, nil, nothing, str_append,
     str_byte_at, str_len, str_lit, str_slice, sub, var,
 };
+use crate::compiler::exact_int::{self, EXACT_FROM_DECIMAL};
 use crate::compiler::mcore_ir::{FrontendAlt, FrontendExpr, FrontendFunc};
+use crate::numeric::BigInt;
 
 /// What a parameter or a result of a helper is. Helpers pass integers as raw 64-bit values,
 /// so Emet ADR 0144 derives the conversions of an exact `Int` from the kinds of integers.
@@ -156,11 +158,77 @@ pub(crate) const STD_HELPERS: &[StdHelper] = &[
         &[Value, Value, Value],
         Value,
     ),
+    helper("Read.readInt", "__emet_read_int", &[Value], Value),
     helper("Fin.fromInt", "__emet_fin_from_int", &[Index, Index], Value),
 ];
 
+/// The methods `read` of the numbers, which have no name in the standard library.
+const READ_METHODS: &[StdHelper] = &[
+    helper("Int.__read", "__emet_read_int", &[Value], Value),
+    helper("Nat.__read", "__emet_read_nat", &[Value], Value),
+];
+
 pub(crate) fn std_helper(builtin: &str) -> Option<&'static StdHelper> {
-    STD_HELPERS.iter().find(|h| h.builtin == builtin)
+    STD_HELPERS
+        .iter()
+        .chain(READ_METHODS)
+        .find(|h| h.builtin == builtin)
+}
+
+/// `read` of the exact integer in the text `s`: digits, after `-` when `signed`. mimoid reads
+/// only digits, so the form is checked first (Emet ADR 0158).
+fn read_number(name: &str, signed: bool) -> FrontendFunc {
+    let digits = || FrontendExpr::BuiltinCall {
+        name: EXACT_FROM_DECIMAL.to_owned(),
+        args: vec![str_slice(
+            var("t"),
+            var("start"),
+            sub(var("len"), var("start")),
+        )],
+    };
+    let (start, number) = if signed {
+        let has_sign = if_(
+            eq(var("len"), int(0)),
+            bool_lit(false),
+            eq(str_byte_at(var("t"), int(0)), int(i64::from(b'-'))),
+        );
+        let negated = sub(exact_int::lit(&BigInt::zero()), digits());
+        (
+            if_(has_sign, int(1), int(0)),
+            if_(eq(var("start"), int(0)), just(digits()), just(negated)),
+        )
+    } else {
+        (int(0), just(digits()))
+    };
+    let is_digit = in_range(
+        str_byte_at(var("t"), var("i")),
+        i64::from(b'0'),
+        i64::from(b'9'),
+    );
+    let check = join(
+        "loop",
+        &["i"],
+        if_(
+            ge(var("i"), var("len")),
+            number,
+            if_(
+                is_digit,
+                jump("loop", vec![add(var("i"), int(1))]),
+                nothing(),
+            ),
+        ),
+        jump("loop", vec![var("start")]),
+    );
+    let read = if_(ge(var("start"), var("len")), nothing(), check);
+    func(
+        name,
+        &["s"],
+        let_(
+            "t",
+            app("__emet_text_strip", vec![var("s")]),
+            let_("len", str_len(var("t")), let_("start", start, read)),
+        ),
+    )
 }
 
 /// `Char.isHexDigit` and `Char.digitToInt` by the ranges of digits: the value of the digit
@@ -251,6 +319,8 @@ fn vec_zip(name: &str, params: &[&str], element: FrontendExpr) -> FrontendFunc {
 
 pub(super) fn build(name: &str) -> Option<FrontendFunc> {
     Some(match name {
+        "__emet_read_int" => read_number(name, true),
+        "__emet_read_nat" => read_number(name, false),
         "__emet_string_chars" => {
             chars_with(name, app("__emet_utf8_decode_at", vec![var("s"), var("p")]))
         }

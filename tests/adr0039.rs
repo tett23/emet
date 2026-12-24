@@ -17,7 +17,7 @@ use emet::fmt::FmtConfig;
 use emet::json::{JsonValue, parse_json, render_json};
 use emet::lint::LintConfig;
 use emet::lsp::{LspServer, run_lsp_with_io};
-use emet::numeric::BigInt;
+use emet::numeric::{BigInt, Unmetered};
 use emet::profiler::{
     EvalProfile, FmtProfile, LintProfile, LspProfile, ProfileMode, ProfileTimer, TestRunProfile,
     TypeCheckProfile,
@@ -831,7 +831,10 @@ runHost x = Clock.now () + kv.bump x
             required_effect: Some("Kv".to_owned()),
             callback: std::sync::Arc::new(|_ctx: &mut HostCallContext<'_>, args: &[Value]| {
                 match args.first() {
-                    Some(Value::Int(i)) => Ok(Value::Int(i.add(&BigInt::from_i64(10)))),
+                    Some(Value::Int(i)) => Ok(Value::Int(
+                        i.checked_add(&BigInt::from_i64(10), &mut Unmetered)
+                            .unwrap(),
+                    )),
                     _ => Ok(Value::Int(BigInt::from_i64(0))),
                 }
             }),

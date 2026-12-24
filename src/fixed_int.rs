@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::numeric::{BigInt, BigNat, NumericError};
+use crate::numeric::{BigInt, BigNat, NumericError, Unmetered, WorkMeter};
 use crate::syntax::BinOp;
 
 /// A fixed-width integer type. `Word` has the range of `Word64`.
@@ -85,15 +85,6 @@ impl FixedTy {
         Some(Self { bits, signed })
     }
 
-    /// The number of values, `2^bits`.
-    fn modulus(self) -> BigInt {
-        let mut value = BigInt::from_i64(1);
-        for _ in 0..self.bits / 8 {
-            value = value.mul(&BigInt::from_i64(256));
-        }
-        value
-    }
-
     #[must_use]
     pub fn min(self) -> BigInt {
         if self.signed {
@@ -137,21 +128,19 @@ impl FixedTy {
     }
 
     /// The value of this type with the low `bits` digits of `value`.
-    ///
-    /// # Panics
-    ///
-    /// Never: the modulus is not zero.
     #[must_use]
     pub fn wrap(self, value: &BigInt) -> BigInt {
-        let modulus = self.modulus();
-        let (_, rem) = value
-            .div_rem_trunc(&modulus)
-            .expect("the modulus is not zero");
-        let rem = if rem.is_neg() { rem.add(&modulus) } else { rem };
-        if rem > self.max() {
-            rem.add(&modulus.negate())
+        let unused = 64 - u32::from(self.bits);
+        let low = value.magnitude().low_word();
+        let low = if value.is_neg() {
+            low.wrapping_neg()
         } else {
-            rem
+            low
+        } << unused;
+        if self.signed {
+            BigInt::from_i64((low as i64) >> unused)
+        } else {
+            BigInt::from_nat(BigNat::from_u64(low >> unused))
         }
     }
 
@@ -162,18 +151,20 @@ impl FixedTy {
     /// Returns [`FixedError`] when the result is outside the range, and when the operation
     /// has no result.
     pub fn arithmetic(self, op: BinOp, a: &BigInt, b: &BigInt) -> Result<BigInt, FixedError> {
+        // The numbers have at most 64 bits, or the result is an error without a calculation.
+        let meter = &mut Unmetered;
         let value = match op {
-            BinOp::Add => a.add(b),
-            BinOp::Sub => a.add(&b.negate()),
-            BinOp::Mul => a.mul(b),
-            BinOp::Mod => a.div_rem_trunc(b)?.1,
+            BinOp::Add => a.checked_add(b, meter)?,
+            BinOp::Sub => a.checked_sub(b, meter)?,
+            BinOp::Mul => a.checked_mul(b, meter)?,
+            BinOp::Mod => a.div_rem_trunc(b, meter)?.1,
             BinOp::Pow => {
                 // The power of any other base with a larger exponent leaves every range.
                 let small_base = a.abs() <= BigNat::one();
                 if !small_base && !b.is_neg() && *b > BigInt::from_i64(64) {
                     return Err(FixedError::Overflow(self));
                 }
-                a.checked_pow(b)?
+                a.checked_pow(b, meter)?
             }
             _ => {
                 return Err(FixedError::Number(NumericError::InvalidLiteral(format!(
@@ -201,13 +192,20 @@ pub fn to_i64(value: &BigInt) -> Option<i64> {
 /// # Errors
 ///
 /// Returns [`NumericError::DivisionByZero`] when `b` is `0`.
-pub fn div_mod(a: &BigInt, b: &BigInt) -> Result<(BigInt, BigInt), NumericError> {
-    let (quot, rem) = a.div_rem_trunc(b)?;
+pub fn div_mod(
+    a: &BigInt,
+    b: &BigInt,
+    meter: &mut impl WorkMeter,
+) -> Result<(BigInt, BigInt), NumericError> {
+    let (quot, rem) = a.div_rem_trunc(b, meter)?;
     if !rem.is_neg() {
         return Ok((quot, rem));
     }
     let step = BigInt::from_i64(if b.is_neg() { 1 } else { -1 });
-    Ok((quot.add(&step), rem.add(&BigInt::from_nat(b.abs()))))
+    Ok((
+        quot.checked_add(&step, meter)?,
+        rem.checked_add(&BigInt::from_nat(b.abs()), meter)?,
+    ))
 }
 
 /// What a function of `std::Int` or `std::Word` does with a fixed width.
@@ -278,12 +276,13 @@ pub fn call(name: &str, args: &[BigInt]) -> Option<Result<BigInt, FixedError>> {
             .and_then(|_| ty.in_range(b.clone()))
             .and_then(|_| ty.arithmetic(op, a, b)),
         (FixedOp::Wrapping(op), [a, b]) => {
+            let (a, b) = (&ty.wrap(a), &ty.wrap(b));
             let value = match op {
-                BinOp::Add => a.add(b),
-                BinOp::Sub => a.add(&b.negate()),
-                _ => a.mul(b),
+                BinOp::Add => a.checked_add(b, &mut Unmetered),
+                BinOp::Sub => a.checked_sub(b, &mut Unmetered),
+                _ => a.checked_mul(b, &mut Unmetered),
             };
-            Ok(ty.wrap(&value))
+            value.map(|n| ty.wrap(&n)).map_err(FixedError::Number)
         }
         _ => return None,
     })
@@ -348,10 +347,7 @@ fn shift_function(name: &str) -> Option<ShiftFunction> {
     }
     /// The amount modulo 64.
     fn turn(amount: &BigInt) -> u32 {
-        let (_, rem) = amount
-            .div_rem_trunc(&BigInt::from_i64(64))
-            .expect("64 is not zero");
-        small(&rem).unwrap_or(0)
+        (amount.magnitude().low_word() % 64) as u32
     }
     fn int(value: i64) -> Result<BitsValue, FixedError> {
         Ok(BitsValue::Int(value))
@@ -416,8 +412,8 @@ mod tests {
                 assert_eq!(ty.check(&value), Some(value.clone()), "{name}");
                 assert_eq!(ty.wrap(&value), value, "{name}");
             }
-            let above = ty.max().add(&one);
-            let below = ty.min().add(&one.negate());
+            let above = ty.max().checked_add(&one, &mut Unmetered).unwrap();
+            let below = ty.min().checked_sub(&one, &mut Unmetered).unwrap();
             assert_eq!(ty.check(&above), None, "{name}");
             assert_eq!(ty.check(&below), None, "{name}");
             assert_eq!(ty.wrap(&above), ty.min(), "{name}");
@@ -441,9 +437,8 @@ mod tests {
         for n in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX] {
             assert_eq!(to_i64(&BigInt::from_i64(n)), Some(n));
         }
-        let one = BigInt::from_i64(1);
-        assert_eq!(to_i64(&BigInt::from_i64(i64::MAX).add(&one)), None);
-        assert_eq!(to_i64(&BigInt::from_i64(i64::MIN).add(&one.negate())), None);
+        assert_eq!(to_i64(&int("9223372036854775808")), None);
+        assert_eq!(to_i64(&int("-9223372036854775809")), None);
     }
 
     #[test]
@@ -467,7 +462,8 @@ mod tests {
     fn div_mod_has_a_remainder_from_zero() {
         for a in -20i64..=20 {
             for b in (-7i64..=7).filter(|b| *b != 0) {
-                let (q, r) = div_mod(&BigInt::from_i64(a), &BigInt::from_i64(b)).expect("b != 0");
+                let (q, r) = div_mod(&BigInt::from_i64(a), &BigInt::from_i64(b), &mut Unmetered)
+                    .expect("b != 0");
                 assert_eq!(q, BigInt::from_i64(a.div_euclid(b)), "{a} {b}");
                 assert_eq!(r, BigInt::from_i64(a.rem_euclid(b)), "{a} {b}");
             }
@@ -475,7 +471,7 @@ mod tests {
     }
 
     fn int(raw: &str) -> BigInt {
-        BigInt::from_decimal(raw).expect(raw)
+        BigInt::from_decimal(raw, &mut Unmetered).expect(raw)
     }
 
     fn apply(name: &str, args: &[&str]) -> Result<String, String> {

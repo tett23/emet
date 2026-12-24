@@ -1797,7 +1797,7 @@ fn concretize_head(class: &str, head: &str, arg: Option<&str>) -> Vec<(String, &
         ("Alternative" | "MonadPlus", "Maybe") => "Maybe",
         ("Alternative" | "MonadPlus", "List") => "List",
         ("Applicative" | "Functor" | "Show", "Identity") => "Identity",
-        ("Show", "Nat") => "Nat",
+        ("Read" | "Show", "Nat") => "Nat",
         ("Read" | "Show", "Int") => "Int",
         ("Show", "Rat") => "Rat",
         ("Arrow" | "ArrowApply", "__Fun") => "__Fun",

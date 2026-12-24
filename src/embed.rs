@@ -18,16 +18,17 @@ use crate::compiler::{
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::eval::{
-    EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule, ResolvedEvalImport,
-    Value, eval_modules_with_host_and_entry,
+    DEFAULT_STEP_LIMIT, EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule,
+    ResolvedEvalImport, Value, eval_modules_with_host_and_entry,
 };
+use crate::ffi::parse_rat_str;
 use crate::fmt::format_source;
 use crate::json::JsonValue;
 use crate::lint::lint_project_with_provider_and_host_options as lint_project_provider_impl;
 use crate::lsp::LspServer;
 use crate::manifest::EmetManifest;
 use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
-use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::numeric::{BigInt, StepLimit};
 use crate::profiler::{CompilePipelineProfile, ProfileTimer};
 use crate::syntax::{
     Annotation, Decl, EqBody, Expr, FunEq, GuardCond, ImportItems as SyntaxImportItems,
@@ -2063,33 +2064,27 @@ fn parse_location(val: &JsonValue) -> Option<IdeLocation> {
     })
 }
 
-fn parse_annotation_value_json(val: &JsonValue) -> Option<AnnotationValue> {
+fn parse_annotation_value_json(val: &JsonValue, meter: &mut StepLimit) -> Option<AnnotationValue> {
     match val {
         JsonValue::Null => Some(AnnotationValue::Unit),
         JsonValue::Bool(b) => Some(AnnotationValue::Bool(*b)),
-        JsonValue::Number(raw) => BigInt::from_decimal(raw).ok().map(AnnotationValue::Int),
+        JsonValue::Number(raw) => BigInt::from_decimal(raw, meter)
+            .ok()
+            .map(AnnotationValue::Int),
         JsonValue::String(s) => Some(AnnotationValue::String(s.clone())),
         JsonValue::Array(xs) => xs
             .iter()
-            .map(parse_annotation_value_json)
+            .map(|x| parse_annotation_value_json(x, meter))
             .collect::<Option<Vec<_>>>()
             .map(AnnotationValue::List),
         JsonValue::Object(_) => {
             if let Some(s) = val.get("$int").and_then(JsonValue::as_str) {
-                return BigInt::from_decimal(s).ok().map(AnnotationValue::Int);
+                return BigInt::from_decimal(s, meter)
+                    .ok()
+                    .map(AnnotationValue::Int);
             }
             if let Some(s) = val.get("$rat").and_then(JsonValue::as_str) {
-                if let Some((num_s, den_s)) = s.split_once('/') {
-                    let num = BigInt::from_decimal(num_s.trim()).ok()?;
-                    let den = BigNat::from_decimal(den_s.trim()).ok()?;
-                    return BigRat::new(num, den).ok().map(AnnotationValue::Rat);
-                }
-                if let Some(rest) = s.strip_prefix('-') {
-                    return BigRat::from_literal(rest)
-                        .ok()
-                        .map(|r| AnnotationValue::Rat(r.negate()));
-                }
-                return BigRat::from_literal(s).ok().map(AnnotationValue::Rat);
+                return parse_rat_str(s, meter).ok().map(AnnotationValue::Rat);
             }
             if let Some(s) = val.get("$char").and_then(JsonValue::as_str) {
                 let mut chars = s.chars();
@@ -2107,7 +2102,7 @@ fn parse_annotation_value_json(val: &JsonValue) -> Option<AnnotationValue> {
             if let Some(arr) = val.get("$tuple").and_then(JsonValue::as_array) {
                 return arr
                     .iter()
-                    .map(parse_annotation_value_json)
+                    .map(|x| parse_annotation_value_json(x, meter))
                     .collect::<Option<Vec<_>>>()
                     .map(AnnotationValue::Tuple);
             }
@@ -2117,6 +2112,7 @@ fn parse_annotation_value_json(val: &JsonValue) -> Option<AnnotationValue> {
 }
 
 fn parse_annotation_info(val: &JsonValue) -> Option<AnnotationInfo> {
+    let mut meter = StepLimit::new(DEFAULT_STEP_LIMIT);
     let name = val.get("name").and_then(JsonValue::as_str)?.to_owned();
     let args = val
         .get("args")
@@ -2132,7 +2128,7 @@ fn parse_annotation_info(val: &JsonValue) -> Option<AnnotationInfo> {
                         .get("key_quoted")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false);
-                    let value = parse_annotation_value_json(a.get("value")?)?;
+                    let value = parse_annotation_value_json(a.get("value")?, &mut meter)?;
                     Some(AnnotationArg {
                         key,
                         key_quoted,

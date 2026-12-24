@@ -14,7 +14,7 @@ use emet::fmt::{format_source, run_fmt_cli_with_stdin};
 use emet::json::{JsonValue, parse_json, render_json};
 use emet::lint::lint_source;
 use emet::lsp::{LspServer, recover_parsed_prefix, run_lsp_with_io};
-use emet::numeric::{BigInt, BigNat, BigRat};
+use emet::numeric::{BigInt, BigNat, BigRat, Unmetered};
 use emet::repl::run_repl_with_io;
 use emet::run_cli;
 use emet::syntax::parse_module;
@@ -520,12 +520,14 @@ main = halfOf 5
     .expect("comp rat");
     assert_eq!(
         eval_rat.value,
-        Value::Rat(BigRat::new(BigInt::from_i64(5), BigNat::from_u64(2)).expect("5/2"))
+        Value::Rat(
+            BigRat::new(BigInt::from_i64(5), BigNat::from_u64(2), &mut Unmetered).expect("5/2")
+        )
     );
     assert_eq!(comp_rat.value, eval_rat.value);
     assert_eq!(
         BigNat::from_u64(5),
-        BigNat::from_decimal("5").expect("nat 5")
+        BigNat::from_decimal("5", &mut Unmetered).expect("nat 5")
     );
 
     // `emet build` CLI produces wasm file and dumps mCore/mSSA/stats to stderr only.

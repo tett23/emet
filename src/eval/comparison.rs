@@ -17,10 +17,10 @@ use crate::syntax::BinOp;
 use crate::type_table::TypeId;
 
 use super::{
-    Control, EvalConfig, EvalRes, EvalStats, Fields, FnDef, Frame, HostEffectHandler, ListCell,
-    Machine, Program, ResolvedThunk, RuntimeVal, StepMeter, TestRng, ValueOrder,
-    bytes_runtime_data, list_cell_to_vec, list_uncons_step, note_pending_lazy_list, to_numeric,
-    unit, vec_to_list_val,
+    ComparisonMeter, Control, EvalConfig, EvalRes, EvalStats, Fields, FnDef, Frame,
+    HostEffectHandler, ListCell, Machine, Program, ResolvedThunk, RuntimeVal, StepMeter, TestRng,
+    ValueOrder, bytes_runtime_data, list_cell_to_vec, list_uncons_step, map_num_err,
+    note_pending_lazy_list, to_numeric, unit, vec_to_list_val,
 };
 
 /// The builtin that runs another one with a plan: the plan and the name come before the
@@ -922,7 +922,8 @@ fn ctor_rank(order: &BTreeMap<String, usize>, module: Option<&str>, ctor: &str) 
 
 fn compare_heads(a: &RuntimeVal, b: &RuntimeVal, order: &ValueOrder<'_>) -> EvalRes<Heads> {
     if let (Some(na), Some(nb)) = (to_numeric(a), to_numeric(b)) {
-        return Ok(Heads::Order(na.cmp(&nb)));
+        let order = na.checked_cmp(&nb, &mut ComparisonMeter(&order.meter));
+        return order.map(Heads::Order).map_err(map_num_err);
     }
     let ord = match (a, b) {
         (RuntimeVal::Unit, RuntimeVal::Unit) => Ordering::Equal,

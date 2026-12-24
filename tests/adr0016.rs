@@ -177,7 +177,7 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
     let big_neg_mod = FrontendCoreModule::from_binary_bytes(&big_neg_bytes).expect("decode BigNeg");
     assert_eq!(big_neg_mod.schema_version, MCORE_IR_SCHEMA_VERSION_V2);
 
-    // > 64-word (>= 2^4096) BigIntLit must fail with E09001 without truncation.
+    // > 65536-word BigIntLit must fail with E09001 without truncation.
     let overflow_mod = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION_V2,
         source_lang: Some("emet".to_owned()),
@@ -205,7 +205,7 @@ fn adr0025_i3_adr0016_i2_out_of_range_literals_bad_headers_and_depth_4097_reject
     };
     let err_pos = overflow_mod
         .validate()
-        .expect_err("65-word BigIntLit must be rejected");
+        .expect_err("65537-word BigIntLit must be rejected");
     let code_pos = first_code(&err_pos).expect("diagnostic code");
     assert_eq!(code_pos, DiagnosticCode::from_static("E09001"));
     assert!(

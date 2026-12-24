@@ -49,7 +49,7 @@ pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_ORIGINS_V2
     | MCORE_BIN_FLAG_CAFS_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
-pub const MAX_EXACT_INT_WORDS: usize = 64;
+pub use crate::numeric::MAX_EXACT_INT_WORDS;
 
 const CODE_INT_OVERFLOW: DiagnosticCode = DiagnosticCode::from_static("E09001");
 const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
@@ -62,7 +62,7 @@ const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008"
 
 fn builtin_arity(name: &str) -> Option<usize> {
     match name {
-        "ByteString.__read" | "ByteString.__show" | "Int.__read" | "Text.__read"
+        "ByteString.__read" | "ByteString.__show" | "Int.__read" | "Nat.__read" | "Text.__read"
         | "Text.__show" => Some(1),
         "ByteString.__compare"
         | "ByteString.__ordering"
@@ -1914,24 +1914,25 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
 /// constructors.
 fn add_integer_helpers(module: &mut FrontendCoreModule) {
     module.funcs.extend(exact_int::helpers(&module.funcs));
-    let mut stops = BTreeSet::new();
+    let mut called = BTreeMap::new();
     for func in &module.funcs {
         visit_frontend_expr(&func.body, &mut |expr| {
-            if let FrontendExpr::BuiltinCall { name, .. } = expr
-                && exact_int::STOPS.contains(&name.as_str())
+            if let FrontendExpr::BuiltinCall { name, args } = expr
+                && (exact_int::STOPS.contains(&name.as_str())
+                    || exact_int::EXACT_BUILTINS.contains(&(name.as_str(), args.len())))
             {
-                stops.insert(name.clone());
+                called.insert(name.clone(), args.len());
             }
         });
     }
     for builtin in &module.builtins {
-        stops.remove(&builtin.name);
+        called.remove(&builtin.name);
     }
     module
         .builtins
-        .extend(stops.into_iter().map(|name| FrontendBuiltin {
+        .extend(called.into_iter().map(|(name, arity)| FrontendBuiltin {
             name,
-            arity: 0,
+            arity,
             kind: BuiltinKind::Stub,
         }));
     super::byte_text_lowering::add_used_ctors(module);
@@ -2245,7 +2246,7 @@ impl<'a> LowerIrCtx<'a> {
                 CODE_INT_OVERFLOW,
                 mcore_ir_span(),
                 format!(
-                    "integer literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
+                    "integer literal exceeds the limit of {MAX_EXACT_INT_WORDS} words for mcore-ir v2"
                 ),
             ));
             return FrontendExpr::IntLit(0);

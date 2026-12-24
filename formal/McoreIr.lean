@@ -583,11 +583,11 @@ theorem handlerKind_unique (e : ClauseExpr) :
   cases mentionsResume e <;> cases isTailResumptive e <;> simp
 
 -- ============================================================================
--- 5. MCOR v2 Header Flags, Tags, 64-Word BigInt Bound, and v2 Extensions (ADR 0025, ADR 0027)
+-- 5. MCOR v2 Header Flags, Tags, 65536-Word BigInt Bound, and v2 Extensions (ADR 0025, ADR 0027)
 -- ============================================================================
 
 /-- Maximum 64-bit limbs allowed in `FrontendExpr::BigIntLit` (`src/compiler/mcore_ir.rs::MAX_EXACT_INT_WORDS`). -/
-def maxExactIntWords : Nat := 64
+def maxExactIntWords : Nat := 65536
 
 /-- Known v2 flag mask (`0x00FF = 255`). -/
 def v2KnownFlagsMask : Nat := 255
@@ -718,11 +718,11 @@ def validBigIntWords (wlen : Nat) : Bool :=
   decide (wlen ≤ maxExactIntWords)
 
 theorem bigIntWords_bounded (wlen : Nat) (h : validBigIntWords wlen = true) :
-    wlen ≤ 64 := by
+    wlen ≤ 65536 := by
   simp [validBigIntWords, maxExactIntWords] at h
   exact h
 
-theorem bigIntWords_overflow_rejected (wlen : Nat) (h : 65 ≤ wlen) :
+theorem bigIntWords_overflow_rejected (wlen : Nat) (h : 65537 ≤ wlen) :
     validBigIntWords wlen = false := by
   simp [validBigIntWords, maxExactIntWords]
   omega
