@@ -105,7 +105,10 @@ fn assert_evaluator_only(imports: &str, decls: &str, rows: &[(&str, u8)], vm_cod
         let targets: &[bool] = if index == 0 { &[false, true] } else { &[false] };
         for &is_wasm in targets {
             if let Some(run) = compiled(&src, is_wasm) {
-                assert!(run.contains("E09008"), "{expr}: {run}");
+                // The Wasm backend rejects a handler before it looks for the functions.
+                let is_handler = is_wasm && decls.contains("= handle ");
+                let code = if is_handler { "E04001" } else { "E09008" };
+                assert!(run.contains(code), "{expr}: {run}");
             }
         }
     }
