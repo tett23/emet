@@ -248,8 +248,8 @@ fn adr0099_i3_all_stdlib_files_compile() {
     collect_emet_files(&stdlib_root, &mut files);
     assert_eq!(
         files.len(),
-        87,
-        "expected 87 stdlib .emet files, found {}",
+        89,
+        "expected 89 stdlib .emet files, found {}",
         files.len()
     );
 
