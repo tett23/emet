@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use crate::comparison::CompareKind;
+use crate::comparison::{CompareKind, CompareNode};
 use crate::compiler::backend_support::{WRITTEN, check_backend_support};
 use crate::compiler::mcore_ir::lower_core_to_mcore_ir_with_constraints;
 use crate::diagnostic::{ByteRange, DiagnosticBag};
@@ -21,6 +21,7 @@ use crate::typesys::{concretize_head, concretize_type};
 
 use super::comparisons::{Method, alt, bool_lit, case, if_, prim, var};
 use super::copies::CopySource;
+use super::numbers::{method_for, type_repr};
 use super::planned::{Comparer, Site};
 use super::{
     Comparisons, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, FnLowerScope,
@@ -31,6 +32,19 @@ use super::{
 
 /// The most types whose functions one comparison needs without a dictionary.
 const MAX_TYPES: usize = 256;
+
+/// The operators in a dictionary of `Ord` whose results do not follow from `compare`, which
+/// returns `1` for NaN.
+const OPERATORS: [&str; 2] = [">", ">="];
+
+/// The values in a dictionary of `Ord` that tell whether `min` and `max` of two equal values
+/// return the second one.
+const SECOND: [&str; 2] = ["min is second", "max is second"];
+
+/// The value in a dictionary of `Ord` that tells whether the values have floating-point
+/// numbers in them. It is also the class of the parameter that only tells this, for an
+/// argument of a type without a value in it.
+const FLOATING: &str = "has floating";
 
 /// The types for which [`standard_target`] has functions of its own.
 const STANDARD_HEADS: [&str; 11] = [
@@ -96,6 +110,19 @@ impl ClassShape {
                     own: Vec::new(),
                 })
                 .collect(),
+        }
+    }
+
+    /// Adds what the dictionaries of `Ord` have besides its methods.
+    fn add_order(&mut self) {
+        let operators = OPERATORS.map(|name| (name, 2));
+        let values = [SECOND[0], SECOND[1], FLOATING].map(|name| (name, 0));
+        for (name, arity) in operators.into_iter().chain(values) {
+            self.methods.push(MethodShape {
+                name: name.to_owned(),
+                arity,
+                own: Vec::new(),
+            });
         }
     }
 
@@ -198,6 +225,15 @@ const fn unit() -> CoreExpr {
     CoreExpr::Lit(CoreLit::Unit)
 }
 
+/// `first || rest`.
+fn either(first: CoreExpr, rest: CoreExpr) -> CoreExpr {
+    match (first, rest) {
+        (CoreExpr::Lit(CoreLit::Bool(false)), other)
+        | (other, CoreExpr::Lit(CoreLit::Bool(false))) => other,
+        (first, rest) => if_(first, bool_lit(true), rest),
+    }
+}
+
 fn call_closure(callee: CoreExpr, args: Vec<CoreExpr>, is_tail: bool) -> CoreExpr {
     CoreExpr::CallClosure {
         callee: Box::new(callee),
@@ -250,6 +286,9 @@ impl LowerCtx {
                 method.own.push((class.clone(), args));
             }
         }
+        if class == CompareKind::Ord.class() {
+            shape.add_order();
+        }
         self.dictionaries
             .shapes
             .insert(class.to_owned(), Rc::new(shape));
@@ -286,6 +325,9 @@ impl LowerCtx {
                         (own.class_name.clone(), args.collect())
                     });
                     method.own = own.collect();
+                }
+                if class == CompareKind::Ord.class() {
+                    shape.add_order();
                 }
                 Some(Rc::new(shape))
             }
@@ -484,13 +526,12 @@ impl LowerCtx {
             Selection::Undetermined(_) => return None,
             Selection::Missing => None,
         };
-        // An argument without a use needs no dictionary.
-        let context: Vec<Option<Constraint<TypeId>>>;
+        // An argument without a use needs no dictionary. `max` of two equal values still
+        // depends on whether it has floating-point numbers.
+        let context: Vec<Result<Constraint<TypeId>, TypeId>>;
         let source;
         if let Some((id, goals, bound)) = found {
-            let goals = goals
-                .iter()
-                .map(|goal| Some(substitute(types, goal, &bound)));
+            let goals = goals.iter().map(|goal| Ok(substitute(types, goal, &bound)));
             context = goals.collect();
             source = DictSource::Instance(class.to_owned(), id);
         } else {
@@ -506,8 +547,11 @@ impl LowerCtx {
                 let used = self.copies.used_params(generic);
                 let goals = args.into_iter().enumerate().map(|(i, arg)| {
                     let used = used.as_ref();
-                    used.is_none_or(|used| used.contains(&i.to_string()))
-                        .then(|| (class.to_owned(), vec![arg]))
+                    if used.is_none_or(|used| used.contains(&i.to_string())) {
+                        Ok((class.to_owned(), vec![arg]))
+                    } else {
+                        Err(arg)
+                    }
                 });
                 context = goals.collect();
                 source = DictSource::Structure(kind, generic);
@@ -522,8 +566,9 @@ impl LowerCtx {
         let mut dicts = Vec::with_capacity(context.len());
         for goal in context {
             dicts.push(match goal {
-                Some((class, args)) => self.dictionary(&class, &args, scope)?,
-                None => unit(),
+                Ok((class, args)) => self.dictionary(&class, &args, scope)?,
+                Err(arg) if class == CompareKind::Ord.class() => self.has_floating(arg, scope),
+                Err(_) => unit(),
             });
         }
         let arity = dicts.len();
@@ -537,6 +582,10 @@ impl LowerCtx {
             return builder.name.clone();
         }
         let name = self.fresh("__dict_from");
+        let used = match &source {
+            DictSource::Structure(CompareKind::Ord, generic) => self.copies.used_params(*generic),
+            _ => None,
+        };
         let (types, instances) = self.copies.types_and_instances();
         let mut evidence = Evidence::new();
         let goals: Vec<Constraint<TypeId>> = match &source {
@@ -554,8 +603,13 @@ impl LowerCtx {
             }
             DictSource::Structure(kind, generic) => {
                 let (_, args) = types.generic(*generic);
-                let goal = |arg| (kind.class().to_owned(), vec![arg]);
-                args.into_iter().map(goal).collect()
+                let goal = |(i, arg): (usize, _)| {
+                    let used = used.as_ref();
+                    let is_used = used.is_none_or(|used| used.contains(&i.to_string()));
+                    let class = if is_used { kind.class() } else { FLOATING };
+                    (class.to_owned(), vec![arg])
+                };
+                args.into_iter().enumerate().map(goal).collect()
             }
             DictSource::Standard(..) => Vec::new(),
         };
@@ -605,6 +659,72 @@ impl LowerCtx {
         }
         let applied = Applied::Method(dict, class.to_owned(), index, own_dicts);
         Some(self.alias(applied, method.arity))
+    }
+
+    /// The function for the operator `op` in the dictionary whose `compare` is `compare`.
+    /// `None` for the operators that follow from it.
+    pub(super) fn dictionary_operator(&mut self, compare: &str, op: PrimOp) -> Option<String> {
+        let name = match op {
+            PrimOp::Gt => OPERATORS[0],
+            PrimOp::Ge => OPERATORS[1],
+            _ => return None,
+        };
+        let Some(Applied::Method(dict, class, ..)) = self.dictionaries.applied.get(compare) else {
+            return None;
+        };
+        let (dict, class) = (dict.clone(), class.clone());
+        let index = self.shape(&class)?.method(name)?;
+        Some(self.alias(Applied::Method(dict, class, index, Vec::new()), 2))
+    }
+
+    /// The value `name` of the dictionary of `Ord` for `ty`, or false without one.
+    fn order_value(&mut self, name: &str, ty: TypeId, scope: &FnLowerScope) -> CoreExpr {
+        let method = (CompareKind::Ord.class(), name);
+        match self.dictionary_method(method, &[ty], &Evidence::new(), scope) {
+            Some(value) => self.saturated(value, Vec::new(), 0, false),
+            None => bool_lit(false),
+        }
+    }
+
+    /// Whether the values of `ty` have floating-point numbers in them, as an expression.
+    fn has_floating(&mut self, ty: TypeId, scope: &FnLowerScope) -> CoreExpr {
+        if self.copies.has_floating_head(ty) {
+            return bool_lit(true);
+        }
+        let Some((_, args)) = self.copies.types().parts(ty) else {
+            let known = |dict: &&GivenDict| dict.class == FLOATING && dict.args == [ty];
+            if let Some(dict) = scope.dicts.iter().find(known) {
+                return var(&dict.var);
+            }
+            return if self.copies.types().has_given(ty) {
+                self.order_value(FLOATING, ty, scope)
+            } else {
+                bool_lit(false)
+            };
+        };
+        args.into_iter().rev().fold(bool_lit(false), |rest, arg| {
+            let first = self.has_floating(arg, scope);
+            either(first, rest)
+        })
+    }
+
+    /// Whether `max`, or `min`, of two equal values of `ty` returns the second one, as an
+    /// expression. `ComparePlans::takes_second` tells it for a type without a given one.
+    fn takes_second_of(&mut self, ty: TypeId, is_max: bool, scope: &FnLowerScope) -> CoreExpr {
+        match self.copies.expanded_node(ty, CompareKind::Ord) {
+            CompareNode::Given => self.order_value(SECOND[usize::from(is_max)], ty, scope),
+            CompareNode::Method { .. } => bool_lit(false),
+            CompareNode::Via { to, .. } => self.takes_second_of(to, is_max, scope),
+            CompareNode::Down(value) => {
+                let value = self.copies.plans_type(value);
+                match self.takes_second_of(value, !is_max, scope) {
+                    CoreExpr::Lit(CoreLit::Bool(second)) => bool_lit(!second),
+                    second => if_(second, bool_lit(false), bool_lit(true)),
+                }
+            }
+            _ if is_max => self.has_floating(ty, scope),
+            _ => bool_lit(false),
+        }
     }
 
     /// The method for the reference at `span` to `canonical` of a class of the standard
@@ -756,7 +876,9 @@ impl LowerCtx {
             own_dicts.push(GivenDict { class, args, var });
         }
         scope.dicts.extend(own_dicts.iter().cloned());
+        let is_method = !OPERATORS.contains(&method.as_str()) && arity > 0;
         let function = match source {
+            _ if class == CompareKind::Ord.class() && !is_method => None,
             DictSource::Standard(_, ty, is_written) => {
                 let (_, instances) = self.copies.types_and_instances();
                 // The builtin does not receive the instances for its own constraints.
@@ -805,6 +927,15 @@ impl LowerCtx {
         let body = if let Some(function) = function {
             let arity = self.fn_arities.get(&function).copied().unwrap_or(arity);
             self.saturated(function, values, arity, true)
+        } else if class == CompareKind::Ord.class() && arity == 0 {
+            let ty = args[0];
+            match SECOND.iter().position(|name| name == method) {
+                Some(is_max) => match source {
+                    DictSource::Instance(..) => bool_lit(false),
+                    _ => self.takes_second_of(ty, is_max == 1, &scope),
+                },
+                None => self.has_floating(ty, &scope),
+            }
         } else if let (Some(method), Ok([x, y])) =
             (Method::from_name(method), <[CoreExpr; 2]>::try_from(values))
         {
@@ -826,7 +957,25 @@ impl LowerCtx {
             };
             // A nested value takes one call for each level, as in a function without
             // dictionaries.
-            self.comparison(method, &primary, x, y, true)
+            let second = match (method, source) {
+                (Method::Min(_) | Method::Max(_), DictSource::Structure(_, ty)) => {
+                    self.takes_second_of(*ty, matches!(method, Method::Max(_)), &scope)
+                }
+                _ => bool_lit(false),
+            };
+            match second {
+                CoreExpr::Lit(CoreLit::Bool(second)) => {
+                    let method = method.returning(second);
+                    self.comparison(method, &primary, x, y, true)
+                }
+                second => {
+                    let first = method.returning(false);
+                    let first = self.comparison(first, &primary, x.clone(), y.clone(), true);
+                    let method = method.returning(true);
+                    let last = self.comparison(method, &primary, x, y, true);
+                    if_(second, last, first)
+                }
+            }
         } else {
             CoreExpr::MatchFail
         };
@@ -896,7 +1045,9 @@ impl LowerCtx {
             self.fn_arities.insert(function.clone(), export.arity);
             return Some(function);
         }
-        let (function, arity) = standard_target(export.canonical, &sites)
+        let repr = type_repr(self.copies.types(), ty);
+        let (function, arity) = method_for(export.canonical, repr)
+            .or_else(|| standard_target(export.canonical, &sites))
             .unwrap_or_else(|| (export.canonical.to_owned(), export.arity));
         self.ensure_typeclass_builtin(&function);
         self.fn_arities.insert(function.clone(), arity);

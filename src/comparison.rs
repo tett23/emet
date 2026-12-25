@@ -204,7 +204,7 @@ impl ComparePlans {
     }
 
     /// Whether the values of `ty` have floating-point numbers in them.
-    fn has_floating(&self, types: &TypeTable, ty: TypeId) -> bool {
+    pub(crate) fn has_floating(&self, types: &TypeTable, ty: TypeId) -> bool {
         let names = types.constructors(ty);
         names.iter().any(|name| self.floating.contains(*name))
     }

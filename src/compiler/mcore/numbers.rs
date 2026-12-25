@@ -411,6 +411,13 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<LoweredNumber> {
         let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
+        if let Some(ty) = numbers.literals.get(&expr.span)
+            && !matches!(ty, Ty::Floating(_))
+        {
+            let ty = ty.clone();
+            self.check_number_type("a number literal", &ty, Some(expr.span), scope);
+        }
+        let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
         if let Some(literal) = floating_literal(numbers, expr, &|ty| self.ty_repr(ty, scope)) {
             return Some(LoweredNumber::Literal(CoreExpr::Lit(CoreLit::Floating(
                 literal,
@@ -460,23 +467,22 @@ impl LowerCtx {
         span: Option<ByteRange>,
         scope: &FnLowerScope,
     ) -> Option<(String, usize)> {
-        if let Some(method) = floating::method_name(canonical, FloatWidth::F64)
-            && let OperandRepr::Float(width) = self.operand_repr(span, scope)
+        if canonical == "Fractional.realToFrac"
+            && let Some(numbers) = self.class_sites.get(&scope.module_id).map(|s| &s.numbers)
+            && let Some(ty) = numbers.converted.get(&span?).cloned()
         {
-            if canonical == "Fractional.realToFrac"
-                && let Some(name) = self.conversion_function(width, span?, scope)
-            {
-                return Some((name, 1));
-            }
-            let (_, op) = floating::function(&method)?;
-            return Some((floating::method_name(canonical, width)?, op.arity()));
+            // The conversion keeps NaN, which `toRational` in a dictionary does not have.
+            self.check_number_type("`realToFrac`", &ty, span, scope);
         }
-        if matches!(
-            canonical,
-            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
-        ) && matches!(self.operand_repr(span, scope), OperandRepr::Rat)
+        let repr = self.operand_repr(span, scope);
+        if let OperandRepr::Float(width) = repr
+            && canonical == "Fractional.realToFrac"
+            && let Some(name) = self.conversion_function(width, span?, scope)
         {
-            return Some((format!("{canonical}{FOR_RAT}"), 1));
+            return Some((name, 1));
+        }
+        if let Some(typed) = method_for(canonical, repr) {
+            return Some(typed);
         }
         let is_division = matches!(
             canonical,
@@ -495,6 +501,24 @@ impl LowerCtx {
     }
 }
 
+/// The builtin for the method of a number class for the numbers `repr`, with its number of
+/// parameters, when they have one of their own.
+pub(super) fn method_for(canonical: &str, repr: OperandRepr) -> Option<(String, usize)> {
+    match repr {
+        OperandRepr::Float(width) => {
+            let method = floating::method_name(canonical, width)?;
+            let (_, op) = floating::function(&method)?;
+            Some((method, op.arity()))
+        }
+        OperandRepr::Rat => matches!(
+            canonical,
+            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
+        )
+        .then(|| (format!("{canonical}{FOR_RAT}"), 1)),
+        _ => None,
+    }
+}
+
 /// An expression in the place of a fixed-width integer.
 pub(super) enum LoweredNumber {
     Literal(CoreExpr),
@@ -502,7 +526,7 @@ pub(super) enum LoweredNumber {
     Conversion(String),
 }
 
-fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
+pub(super) fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
     match types.head_name(ty) {
         Some("Int" | "Nat") => OperandRepr::Exact,
         Some("Rat") => OperandRepr::Rat,

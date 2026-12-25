@@ -43,6 +43,9 @@ pub(super) enum Method {
     Ordering,
     Min(Tie),
     Max(Tie),
+    /// `>` and `>=`, which only the dictionaries have (see [`super::dictionaries::OPERATORS`]).
+    Greater,
+    GreaterEqual,
 }
 
 /// The argument that `min` or `max` returns when the two are equal.
@@ -74,6 +77,8 @@ impl Method {
             Self::Ordering,
             Self::Min(Tie::First),
             Self::Max(Tie::First),
+            Self::Greater,
+            Self::GreaterEqual,
         ];
         all.into_iter().find(|method| method.names().1 == name)
     }
@@ -92,7 +97,15 @@ impl Method {
             Self::Ordering => ("Ord", "ordering"),
             Self::Min(_) => ("Ord", "min"),
             Self::Max(_) => ("Ord", "max"),
+            Self::Greater => ("Ord", ">"),
+            Self::GreaterEqual => ("Ord", ">="),
         }
+    }
+
+    /// This method, where `max` or `min` returns the second one of two equal arguments when
+    /// `is_second` holds.
+    pub(super) fn returning(self, is_second: bool) -> Self {
+        self.choosing(&mut |_| is_second)
     }
 
     /// This method, where `takes_second` tells for `max` or `min` which one of two equal
@@ -115,7 +128,12 @@ impl Method {
     pub(super) const fn kind(self) -> CompareKind {
         match self {
             Self::Eq | Self::Neq => CompareKind::Eq,
-            Self::Compare | Self::Ordering | Self::Min(_) | Self::Max(_) => CompareKind::Ord,
+            Self::Compare
+            | Self::Ordering
+            | Self::Min(_)
+            | Self::Max(_)
+            | Self::Greater
+            | Self::GreaterEqual => CompareKind::Ord,
         }
     }
 }
@@ -270,6 +288,8 @@ impl LowerCtx {
             Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y, is_tail),
             Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y, false),
             Method::Compare => self.planned_order(comparer, x, y, is_tail),
+            Method::Greater => self.ordered(PrimOp::Gt, comparer, x, y),
+            Method::GreaterEqual => self.ordered(PrimOp::Ge, comparer, x, y),
             Method::Ordering => {
                 let order = self.fresh("order");
                 let is = |op| prim(op, OperandRepr::Exact, var(&order), zero());

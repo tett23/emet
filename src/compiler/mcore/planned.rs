@@ -327,10 +327,30 @@ impl LowerCtx {
                 if_(equal, bool_lit(false), bool_lit(true))
             }
             _ => {
-                let order = self.planned_order(comparer, x, y, false);
-                prim(op, OperandRepr::Exact, order, order_lit(0))
+                if let Comparer::Method(function) = comparer
+                    && let Some(operator) = self.dictionary_operator(function, op)
+                {
+                    return self.saturated(operator, vec![x, y], 2, is_tail);
+                }
+                self.ordered(op, comparer, x, y)
             }
         }
+    }
+
+    /// The operator `op`, one of `<`, `<=`, `>`, and `>=`, by the order of `x` and `y`. For
+    /// NaN, `compare` returns `1` although each of these is false.
+    pub(super) fn ordered(
+        &mut self,
+        op: PrimOp,
+        comparer: &Comparer,
+        x: CoreExpr,
+        y: CoreExpr,
+    ) -> CoreExpr {
+        if let Comparer::Repr(repr @ OperandRepr::Float(_)) = comparer {
+            return prim(op, *repr, x, y);
+        }
+        let order = self.planned_order(comparer, x, y, false);
+        prim(op, OperandRepr::Exact, order, order_lit(0))
     }
 
     /// The result of `compare` for `x` and `y`: that of a written method as it is.

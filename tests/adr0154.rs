@@ -31,7 +31,13 @@ int b = b ? 1 : 0
 
 /// `decls`, and `main` with the value of `body`.
 fn program(decls: &str, body: &str) -> String {
-    format!("{CONSTANTS}{decls}\n\npub main :: Int\nmain = {body}\n")
+    // Imports come first.
+    let (imports, decls) = match decls.strip_prefix("import ") {
+        Some(rest) => rest.split_once("\n\n").expect("an import and declarations"),
+        None => ("", decls),
+    };
+    let import = if imports.is_empty() { "" } else { "import " };
+    format!("{import}{imports}\n\n{CONSTANTS}{decls}\n\npub main :: Int\nmain = {body}\n")
 }
 
 /// The evaluator gives `want`. The other backends report the operator `op` on `var`, and the
@@ -590,4 +596,271 @@ fn adr0154_a2_random_growing_programs() {
         let want = backends::tree_eval(&src).unwrap_or_else(|e| panic!("{number}: {e}\n{src}"));
         assert_rows(&[("random", src, want)]);
     }
+}
+
+const FLOATING: &str = "\
+import std::Ord
+
+data Box a = Box a deriving (Eq, Ord)
+
+data Point a = Point Double a deriving (Eq, Ord)
+
+newtype Back = Back Double deriving (Eq) deriving (Ord) via (Down Double)
+
+data Tagged a = Tagged Key deriving (Eq, Ord)
+
+data Key = Key Int Int
+
+instance Eq Key where {
+  eq (Key a _) (Key b _) = a == b
+}
+
+instance Ord Key where {
+  compare (Key a _) (Key b _) = compare a b
+}
+
+data Near = Near Double Int
+
+instance Eq Near where {
+  eq (Near a _) (Near b _) = a == b
+}
+
+instance Ord Near where {
+  compare (Near a _) (Near b _) = compare a b
+}
+
+nan :: Double
+nan = Double.nan
+
+zero :: Double
+zero = 0
+
+minus :: Double
+minus = -0.0
+
+small :: Double
+small = 1
+
+large :: Double
+large = 2
+
+nan32 :: Float
+nan32 = Float.nan
+
+zero32 :: Float
+zero32 = 0
+
+minus32 :: Float
+minus32 = -0.0
+
+small32 :: Float
+small32 = 1
+
+seen :: Double -> Int
+seen x = Double.isNaN x ? 3 : Double.isNegativeZero x ? 2 : x == 0 ? 1 : 0
+
+seen32 :: Float -> Int
+seen32 x = Float.isNaN x ? 3 : Float.isNegativeZero x ? 2 : x == 0 ? 1 : 0
+
+tag :: Key -> Int
+tag (Key _ n) = n
+
+taggedTag :: Tagged a -> Int
+taggedTag (Tagged (Key _ n)) = n
+
+backSeen :: Back -> Int
+backSeen (Back x) = seen x
+
+nearTag :: Near -> Int
+nearTag (Near _ n) = n
+
+app :: (a -> a -> Bool) -> a -> a -> Bool
+app g x y = g x y
+
+join :: Int -> List Int -> Int
+join sum [] = sum
+join sum (row : rest) = join (sum * 8192 + row) rest
+
+wrong :: Int -> List Int -> List Int -> Int
+wrong at (x : xs) (y : ys) = x == y ? wrong (at + 1) xs ys : at
+wrong _ _ _ = 0
+
+";
+
+/// A growing function whose last call compares `x` and `y` in every way. `see` tells which one
+/// of two equal values `max` and `min` return.
+fn floating_growth(wrap: &str) -> String {
+    let wrapped = |x: &str| wrap.replace('X', x);
+    format!(
+        "{FLOATING}f :: Ord a => Int -> a -> a -> (a -> Int) -> Int
+f n x y see = n <= 0 ? int (x < y) + 2 * int (x <= y) + 4 * int (x > y) + 8 * int (x >= y) \
+    + 16 * int (x == y) + 32 * int (x /= y) + 64 * (compare x y + 1) \
+    + 256 * see (max x y) + 1024 * see (min x y) + 4096 * int (app (\\p q -> p > q) x y) \
+  : f (n - 1) ({}) ({}) (\\z -> case z of {{\n      {} -> see w\n      _ -> 9\n    }})",
+        wrapped("x"),
+        wrapped("y"),
+        wrapped("w").replace("(w, w)", "(w, _)"),
+    )
+}
+
+/// The pairs of values to compare, and the function that tells which one a value is.
+const FLOATING_PAIRS: [(&str, &str, &str); 17] = [
+    ("nan", "small", "seen"),
+    ("small", "nan", "seen"),
+    ("nan", "nan", "seen"),
+    ("zero", "minus", "seen"),
+    ("minus", "zero", "seen"),
+    ("small", "large", "seen"),
+    ("large", "small", "seen"),
+    ("nan32", "small32", "seen32"),
+    ("zero32", "minus32", "seen32"),
+    ("minus32", "zero32", "seen32"),
+    ("(Key 1 1)", "(Key 1 2)", "tag"),
+    ("(Key 1 1)", "(Key 2 2)", "tag"),
+    ("(Near 0 1)", "(Near (-0.0) 2)", "nearTag"),
+    ("(Near nan 1)", "(Near 1 2)", "nearTag"),
+    ("(Back zero)", "(Back minus)", "backSeen"),
+    ("(Back nan)", "(Back small)", "backSeen"),
+    ("(Back minus)", "(Back zero)", "backSeen"),
+];
+
+/// A dictionary compares floating-point numbers as the evaluator does: every operator but `/=`
+/// is false for NaN, also where `compare` returns 1, and `max` of equal values is the second.
+#[test]
+fn adr0154_i2_dictionaries_compare_floating_point_numbers() {
+    let wraps = [
+        "[X]",
+        "Just X",
+        "(X, X)",
+        "Box X",
+        "Point 1 X",
+        "Down X",
+        "Down [X]",
+        "Down (Just X)",
+    ];
+    let calls: Vec<String> = FLOATING_PAIRS
+        .iter()
+        .flat_map(|(x, y, see)| (0..3).map(move |n| format!("f {n} {x} {y} {see}")))
+        .collect();
+    let mut failed = Vec::new();
+    for wrap in wraps {
+        let decls = floating_growth(wrap);
+        // Each value has 13 bits.
+        let wants = calls.chunks(4).flat_map(|calls| {
+            let src = program(&decls, &format!("join 0 [{}]", calls.join(", ")));
+            let joined = backends::tree_eval(&src).unwrap_or_else(|e| panic!("{wrap}: {e}"));
+            let digit = move |i: usize| (joined >> (13 * i) & 8191).to_string();
+            (0..calls.len()).rev().map(digit)
+        });
+        let wants: Vec<String> = wants.collect();
+        // The result is the number of the first call with another value.
+        let body = format!("wrong 1 [{}] [{}]", calls.join(", "), wants.join(", "));
+        let results = backends::results("floating", &program(&decls, &body));
+        failed.extend(backends::failures(wrap, 0, results));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The values themselves, so that the evaluator cannot be wrong with the others.
+#[test]
+fn adr0154_i2_nan_in_dictionaries() {
+    let decls = floating_growth("[X]");
+    let row = |body: &str| program(&decls, body);
+    let rows = [
+        // Only `/=`, and `compare` is 1. `max` is the first, and `min` is the second.
+        ("nan", row("f 0 nan small seen"), 32 + 128 + 256 * 3),
+        // The elements decide the order of lists, so `>` and `>=` hold.
+        (
+            "list",
+            row("f 1 nan small seen"),
+            4 + 8 + 32 + 128 + 768 + 4096,
+        ),
+        // Equal zeros: `max` is the second, and `min` the first.
+        (
+            "zeros",
+            row("f 1 zero minus seen"),
+            2 + 8 + 16 + 64 + 512 + 1024,
+        ),
+        // Equal values of a written instance: both are the first.
+        (
+            "keys",
+            row("f 1 (Key 1 1) (Key 1 2) tag"),
+            2 + 8 + 16 + 64 + 256 + 1024,
+        ),
+    ];
+    assert_rows(&rows);
+}
+
+/// The functions of [`levels`], each with a value of a class of numbers. The last one is `last`
+/// for the value `y`.
+fn levels_with_number(class: &str, last: &str) -> String {
+    let mut decls = String::new();
+    for i in 0..=9 {
+        let next = i + 1;
+        let body = if i < 9 {
+            format!("f{next} [x] y see + f{next} (Just x) y see")
+        } else {
+            last.to_owned()
+        };
+        let _ = write!(
+            decls,
+            "f{i} :: (Eq a, {class} b) => a -> b -> (b -> Int) -> Int\nf{i} x y see = {body}\n\n"
+        );
+    }
+    decls.push_str(
+        "whole :: Int -> Int\nwhole x = x\n\n\
+         same :: (b -> Int) -> b -> b -> Int\nsame see x y = see x + see y",
+    );
+    program(&decls, "f0 one two whole")
+}
+
+/// `src` with a call for a `Double` too.
+fn with_double(src: &str) -> String {
+    let half = "half :: Double\nhalf = 0.5\n\nbig :: Double -> Int\nbig x = x == 0.5 ? 1 : 0\n\n";
+    src.replace("pub main", &format!("{half}pub main"))
+        .replace("= f0 one two whole", "= f0 one two whole + f0 one half big")
+}
+
+/// A literal of the type of a type variable keeps its type when the function has too many
+/// types for copies.
+#[test]
+fn adr0154_i5_literals_of_a_type_variable() {
+    let literal = levels_with_number("Num", "same see y 1");
+    let pattern = levels_with_number("Num", "case y of {\n    2 -> 5\n    _ -> see y + 1\n  }")
+        .replace("Num b", "Eq b, Num b");
+    let conversion = levels_with_number("Real", "near (Fractional.realToFrac y)").replace(
+        "pub main",
+        "near :: Double -> Int\nnear x = x == 2 ? 3 : x == 0.5 ? 2 : 1\n\npub main",
+    );
+    // `whole 2 + whole 1` is 3, and `big 0.5 + big 1` is 1.
+    let doubles = [
+        ("literal", with_double(&literal), 512 * 3 + 512),
+        ("pattern", with_double(&pattern), 512 * 5 + 512 * 2),
+        ("conversion", with_double(&conversion), 512 * 3 + 512 * 2),
+    ];
+    assert_eq!(copies(&literal, "f9"), (512, 0));
+    assert_rows(&doubles);
+    assert_rows(&[("literal", literal, 512 * 3), ("pattern", pattern, 512 * 5)]);
+}
+
+/// The methods of the classes of numbers in a dictionary for a type of floating-point numbers.
+#[test]
+fn adr0154_i2_number_methods_in_a_dictionary() {
+    let decls = "newtype Wrap a = Wrap a deriving (Eq, Ord)\n\n\
+                 instance Num a => Num (Wrap a) where {\n  \
+                 abs (Wrap x) = Wrap (Num.abs x)\n  \
+                 negate (Wrap x) = Wrap (Num.negate x)\n  \
+                 signum (Wrap x) = Wrap (Num.signum x)\n}\n\n\
+                 f :: Num a => Int -> a -> (a -> Int) -> Int\n\
+                 f n x see = n <= 0 ? see (LAST x) \
+                 : f (n - 1) (Wrap x) (\\w -> case w of {\n      Wrap v -> see v\n    })\n\n\
+                 half :: Double -> Int\n\
+                 half x = x == 0.5 ? 1 : x == -0.5 ? 2 : x == 1 ? 3 : x == -1 ? 4 : 5\n\n\
+                 low :: Double\nlow = -0.5";
+    let rows = [("negate", 1), ("abs", 1), ("signum", 4)].map(|(last, want)| {
+        let decls = decls.replace("LAST", &format!("Num.{last}"));
+        let src = program(&decls, "f 0 low half + 100 * f 2 low half");
+        (last, src, want * 101)
+    });
+    assert_rows(&rows);
 }

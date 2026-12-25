@@ -298,6 +298,11 @@ impl Copies {
             .expand(ty, kind, &mut self.types, &self.instances)
     }
 
+    /// The type whose values `plan` compares.
+    pub(super) fn plans_type(&self, plan: PlanId) -> TypeId {
+        self.plans.compared_type(plan)
+    }
+
     pub(super) fn plan_node(&mut self, plan: PlanId) -> CompareNode {
         self.plans.node(plan, &mut self.types, &self.instances)
     }
@@ -306,6 +311,13 @@ impl Copies {
     pub(super) fn takes_second(&mut self, plan: PlanId, is_max: bool) -> bool {
         self.plans
             .takes_second(plan, is_max, &mut self.types, &self.instances)
+    }
+
+    /// Whether the values of the constructor of `ty` have floating-point numbers in them for
+    /// every argument.
+    pub(super) fn has_floating_head(&mut self, ty: TypeId) -> bool {
+        let (generic, _) = self.types.generic(ty);
+        self.plans.has_floating(&self.types, generic)
     }
 
     /// The types of the fields of each constructor of `ty`, a type of the constructor `name`.
@@ -1150,12 +1162,22 @@ impl LowerCtx {
             let sites = self.class_sites.get(&scope.module_id)?;
             Some(sites.numbers.operands.get(&span)?.ty.clone())
         });
-        let Some(ty) = ty else {
-            return;
-        };
-        self.note_type_use(&ty, scope);
+        if let Some(ty) = ty {
+            self.check_number_type(op, &ty, span, scope);
+        }
+    }
+
+    /// Rejects `op` at `span` when `ty`, the type of its numbers, is a given type.
+    pub(super) fn check_number_type(
+        &mut self,
+        op: &str,
+        ty: &Ty,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) {
+        self.note_type_use(ty, scope);
         let types = &mut self.copies.types;
-        let ty = types.intern(&ty);
+        let ty = types.intern(ty);
         let given = types.substitute(ty, &scope.evidence);
         if !types.has_given(given) || types.parts(given).is_some() {
             return;
