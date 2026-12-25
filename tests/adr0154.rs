@@ -791,6 +791,18 @@ fn adr0154_i2_nan_in_dictionaries() {
     assert_rows(&rows);
 }
 
+/// `max` depends on an argument of the type that no value has, as without dictionaries.
+#[test]
+fn adr0154_i2_argument_without_a_value_in_a_dictionary() {
+    let decls = format!(
+        "{FLOATING}tagged :: a -> Int -> Tagged a\ntagged _ n = Tagged (Key 1 n)\n\n\
+         f :: Ord a => Int -> a -> Int\n\
+         f n x = n <= 0 ? taggedTag (max (tagged x 1) (tagged x 2)) : f (n - 1) [x]"
+    );
+    let body = "f 0 small + 10 * f 2 small + 100 * f 0 one + 1000 * f 2 one";
+    assert_rows(&[("argument", program(&decls, body), 1122)]);
+}
+
 /// The functions of [`levels`], each with a value of a class of numbers. The last one is `last`
 /// for the value `y`.
 fn levels_with_number(class: &str, last: &str) -> String {
