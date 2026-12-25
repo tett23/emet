@@ -146,6 +146,7 @@ impl ClassRuntime {
     pub(in super::super) fn standard_expr(
         &self,
         mut reference: MethodRef,
+        joined: Option<&Rc<ComparisonRef>>,
         sites: &ResolvedClassSites,
         canonical: &str,
         span: ByteRange,
@@ -158,6 +159,8 @@ impl ClassRuntime {
             }
             _ => self.builtin_expr(sites, canonical, span, &fallback),
         };
+        let builtin = or_joined(joined, builtin);
+        let fallback = or_joined(joined, fallback);
         let is_closed = {
             let types = self.types.borrow();
             // The constraints of the method itself select what a builtin instance runs too.

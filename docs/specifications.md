@@ -865,6 +865,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 
   固定幅の型（`Int8` から `Int64`、64 ビットの符号の無い整数の `Word`、`Word8` から `Word64`）の値は、いつもその型の範囲に入る（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
   `+`、`-`、`*`、`**`、符号の反転、`div`、`quot`、`gcd`、`lcm`、`abs`、`negate`、`subtract`、`succ`、`pred`、`toEnum` の結果が範囲に入らなければ、評価器と mSSA VM は `E04109` で、ネイティブと wasm の実行形式は `mimoid: runtime error 12: fixed-width integer overflow` と終了コード `70` で止まる。
+  `Sum` と `Product` の `append` も、中の型が固定幅なら同じ計算とし、`mconcat`、`foldMap`、`Writer`、`deriving ... via` を通しても、範囲に入らなければ止まる。
   `Int.toInt8` や `Word.toWord8` などの変換と、`Int.add8` や `Word.add8` などの関数も、引数か結果が範囲に入らなければ同じ失敗で止まる。
   Haskell では、`div` と `quot` のほかのこれらの計算は折り返し、`fromIntegral` は下位の桁を取る。
   あふれは演算ごとに調べるので、`Word8` の `5 - 10 + 10` は `5 - 10` で止まる。

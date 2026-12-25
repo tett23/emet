@@ -988,6 +988,35 @@ main = 1000 * pick (P 1) True + pick (P 1) two
     assert_rows(&[("pick", src.to_owned(), 101_003)]);
 }
 
+/// A written `Ord` changes how a builtin joins maps, but not which `append` is called.
+#[test]
+fn adr0156_i3_written_order_keeps_the_semigroup() {
+    let order = "\
+newtype K = K Int
+
+instance Eq K where {
+  eq (K a) (K b) = a == b
+}
+
+instance Ord K where {
+  compare (K a) (K b) = compare b a
+}
+
+both :: Semigroup a => a -> a -> a
+both x y = append x y
+
+";
+    assert_rows(&[(
+        "append_in_function",
+        program(
+            "Semigroup Monoid",
+            &format!("{T}{MONOID}{order}"),
+            "un (both (T 1) (T 2)) == un (append (T 1) (T 2)) ? 1 : 0",
+        ),
+        1,
+    )]);
+}
+
 #[test]
 fn adr0156_i3_selected_by_type() {
     let boxes = "\

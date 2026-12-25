@@ -60,6 +60,11 @@ impl fmt::Display for FixedTy {
 }
 
 impl FixedTy {
+    /// The type constructors that [`Self::from_name`] knows.
+    pub const NAMES: [&str; 9] = [
+        "Int8", "Int16", "Int32", "Int64", "Word", "Word8", "Word16", "Word32", "Word64",
+    ];
+
     pub const INT64: Self = Self {
         bits: 64,
         signed: true,

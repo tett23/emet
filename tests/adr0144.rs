@@ -761,6 +761,69 @@ fn adr0144_i11_fixed_width_overflow_stops() {
     assert_rows(&rows);
 }
 
+/// `append` on `Sum` and `Product` calculates like the operators. Only the evaluator has it.
+#[test]
+fn adr0144_i11_totals_stop_on_overflow() {
+    let decls = "\
+import std::Effect
+newtype Via = Via Word8 deriving (Semigroup) via (Sum Word8)
+data Both = Both (Sum Word8) (Sum Int) deriving (Generic) deriving (Semigroup) via (Generically Both)
+total :: Sum Word8 -> Nat
+total (Sum n) = Word.fromWord8 n
+two :: Semigroup a => a -> a -> a
+two x y = append x y
+joined :: Semigroup a => a -> a -> Maybe a
+joined x y = append (Just x) (two (Just x) (Just y))
+big :: Word8
+big = 200
+small :: Word8
+small = 20
+told :: Word8 -> Unit -> <Writer (Sum Word8)> Int
+told n _ = case (perform tell (Sum n), perform tell (Sum n)) of { _ -> 1 }
+";
+    let bytes = |n: i64| value(&n.to_string());
+    for (expr, expected) in [
+        ("total (append (Sum small) (Sum small))", bytes(40)),
+        ("total (append (Sum big) (Sum big))", overflow()),
+        ("total (two (Sum small) (Sum small))", bytes(40)),
+        ("total (two (Sum big) (Sum big))", overflow()),
+        ("total (mconcat [Sum big, Sum small, Sum big])", overflow()),
+        (
+            "total (foldMap (\\n -> Sum n) [big, small, big])",
+            overflow(),
+        ),
+        (
+            "case append (Product big) (Product small) of { Product n -> Word.fromWord8 n }",
+            overflow(),
+        ),
+        (
+            "case joined (Sum big) (Sum small) of { Just s -> total s; Nothing -> 0 }",
+            overflow(),
+        ),
+        (
+            "case append (Sum small, Sum big) (Sum small, Sum big) of { (s, _) -> total s }",
+            overflow(),
+        ),
+        (
+            "case append (Via big) (Via big) of { Via n -> Word.fromWord8 n }",
+            overflow(),
+        ),
+        (
+            "case append (Both (Sum big) (Sum 1)) (Both (Sum big) (Sum 1)) of \
+             { Both s _ -> total s }",
+            overflow(),
+        ),
+        ("total (Effect.execWriter (told small))", bytes(40)),
+        ("total (Effect.execWriter (told big))", overflow()),
+        (
+            "case append (Sum 200) (Sum 200) of { Sum n -> n }",
+            bytes(400),
+        ),
+    ] {
+        assert_eq!(tree(&program(decls, "Nat", expr)), expected, "{expr}");
+    }
+}
+
 #[test]
 fn adr0144_i11_bits_do_not_lose_digits() {
     let min = "-9223372036854775808";

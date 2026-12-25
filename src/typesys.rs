@@ -15231,7 +15231,7 @@ fn declared_data(env: &TypeEnv) -> BTreeMap<String, CheckedData> {
                 is_newtype: [&env.newtypes, &env.base.newtypes]
                     .iter()
                     .any(|types| types.contains_key(&ctor.type_name)),
-                via: ["Eq", "Ord"]
+                via: ["Eq", "Ord", "Semigroup"]
                     .into_iter()
                     .filter_map(|class| {
                         let key = (class.to_owned(), ctor.type_name.clone());
