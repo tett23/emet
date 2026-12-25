@@ -31,8 +31,7 @@ use crate::floating::{self, Floating};
 pub use crate::floating::{DoubleBits, FloatBits};
 use crate::instances::Evidence;
 use crate::numeric::{
-    BigInt, BigNat, BigRat, NumericError, NumericValue, RatLimit, RoundedDecimal, Unmetered,
-    WorkMeter,
+    BigInt, BigNat, BigRat, NumericError, NumericValue, RatLimit, Unmetered, WorkMeter,
 };
 use crate::packed::builtins::{
     append_bytes, append_text, dispatch_packed_builtin, is_evaluator_builtin, read_bytes,
@@ -42,6 +41,7 @@ use crate::packed::{ByteSlice, TextSlice};
 
 mod packed_values;
 use crate::profiler::{EvalProfile, ProfileTimer};
+use crate::ratio::{RatFunction, RatResult};
 use crate::syntax::{
     BinOp, CtorKind, DataCtor, Decl, EqBody, Expr, FloatWidth, FunEq, GuardCond, ImportTarget,
     Module, Pattern, Spanned, TypeExpr, TypeParam, VisibilitySpec, WhereItem, parse_module,
@@ -13707,6 +13707,23 @@ impl<'a> Machine<'a> {
         )?))
     }
 
+    fn eval_rat_function(&self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
+        let args = args.iter().map(expect_rat).collect::<EvalRes<Vec<_>>>()?;
+        let result = RatFunction::from_name(name)
+            .and_then(|function| function.apply(&args, &mut self.work()))
+            .ok_or_else(|| Self::err("E02101", format!("invalid builtin call `{name}`")))?
+            .map_err(|err| Self::err(err.code(), err.to_string()))?;
+        Ok(match result {
+            RatResult::Rat(x) => RuntimeVal::Rat(x),
+            RatResult::Int(n) => RuntimeVal::Int(n),
+            RatResult::Maybe(x) => x.map_or_else(make_nothing, |x| make_just(RuntimeVal::Rat(x))),
+            RatResult::Split(n, x) => {
+                RuntimeVal::Tuple(fields![RuntimeVal::Int(n), RuntimeVal::Rat(x)])
+            }
+            RatResult::Text(text) => RuntimeVal::String(text),
+        })
+    }
+
     fn eval_builtin_fn(&mut self, name: &str, args: &[RuntimeVal]) -> EvalRes<RuntimeVal> {
         if let Some(result) = integers::call(name, args) {
             return result;
@@ -14445,10 +14462,7 @@ impl<'a> Machine<'a> {
             }
             .map(RuntimeVal::String)
             .map_err(map_num_err),
-            ("String.fromRat", [v]) => {
-                let r = expect_rat(v)?;
-                Ok(RuntimeVal::String(format_rat_golem(&r, &mut self.work())?))
-            }
+            ("String.fromRat", args) => self.eval_rat_function(name, args),
             ("String.toNat", [RuntimeVal::String(s)]) => {
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     Ok(make_nothing())
@@ -16078,20 +16092,7 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Rat(rat))
             }
             ("Fractional.realToFrac", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
-            ("RealFrac.properFraction", [v]) => {
-                let r = expect_rat(v)?;
-                let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r
-                    .numerator()
-                    .div_rem_trunc(&den, &mut self.work())
-                    .map_err(map_num_err)?;
-                let frac = BigRat::new(rem, r.denominator().clone(), &mut self.work())
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Tuple(fields![
-                    RuntimeVal::Int(q),
-                    RuntimeVal::Rat(frac),
-                ]))
-            }
+            ("RealFrac.properFraction", [_v]) => self.eval_builtin_fn("Ratio.properFraction", args),
             ("RealFrac.floor", [_v]) => self.eval_builtin_fn("Ratio.floor", args),
             ("RealFrac.ceiling", [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
             ("RealFrac.truncate", [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
@@ -16140,7 +16141,7 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Int(BigInt::from_i64(s)))
             }
-            ("Int.toRat", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
+            ("Int.toRat", args) => self.eval_rat_function(name, args),
             ("Integral.even", [n]) => {
                 let (_, rem) = expect_int(n)?
                     .div_rem_trunc(&BigInt::from_i64(2), &mut self.work())
@@ -16159,35 +16160,19 @@ impl<'a> Machine<'a> {
                 [a, b],
             ) => integers::integral(name, a, b, &mut self.work()),
             ("Word.fromNat", [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
-            ("Ratio.make", [a, b]) => {
-                let num = expect_int(a)?;
-                let den = expect_int(b)?;
-                if den.is_zero() {
-                    Ok(make_nothing())
-                } else {
-                    let r = BigRat::from_int(num)
-                        .checked_div(&BigRat::from_int(den), &mut self.work())
-                        .map_err(map_num_err)?;
-                    Ok(make_just(RuntimeVal::Rat(r)))
-                }
-            }
-            ("Ratio.fromInt", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
-            ("Ratio.numerator", [v]) => {
-                let r = expect_rat(v)?;
-                Ok(RuntimeVal::Int(r.numerator().clone()))
-            }
-            ("Ratio.denominator", [v]) => {
-                let r = expect_rat(v)?;
-                Ok(RuntimeVal::Int(BigInt::from_nat(r.denominator().clone())))
-            }
-            ("Ratio.recip", [v]) => {
-                let r = expect_rat(v)?;
-                let inv = BigRat::one()
-                    .checked_div(&r, &mut self.work())
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Rat(inv))
-            }
-            ("Ratio.properFraction", [_v]) => self.eval_builtin_fn("RealFrac.properFraction", args),
+            (
+                "Ratio.make"
+                | "Ratio.fromInt"
+                | "Ratio.numerator"
+                | "Ratio.denominator"
+                | "Ratio.recip"
+                | "Ratio.properFraction"
+                | "Ratio.floor"
+                | "Ratio.ceiling"
+                | "Ratio.truncate"
+                | "Ratio.round",
+                args,
+            ) => self.eval_rat_function(name, args),
             ("Ratio.add", [a, b]) => {
                 let r = expect_rat(a)?
                     .checked_add(&expect_rat(b)?, &mut self.work())
@@ -16211,73 +16196,6 @@ impl<'a> Machine<'a> {
                     .checked_div(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
-            }
-            ("Ratio.floor", [v]) => {
-                let r = expect_rat(v)?;
-                let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r
-                    .numerator()
-                    .div_rem_trunc(&den, &mut self.work())
-                    .map_err(map_num_err)?;
-                let adjusted = if r.numerator().is_neg() && !rem.is_zero() {
-                    q.checked_sub(&BigInt::one(), &mut self.work())
-                        .map_err(map_num_err)?
-                } else {
-                    q
-                };
-                Ok(RuntimeVal::Int(adjusted))
-            }
-            ("Ratio.ceiling", [v]) => {
-                let r = expect_rat(v)?;
-                let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r
-                    .numerator()
-                    .div_rem_trunc(&den, &mut self.work())
-                    .map_err(map_num_err)?;
-                let adjusted = if !r.numerator().is_neg() && !rem.is_zero() {
-                    q.checked_add(&BigInt::one(), &mut self.work())
-                        .map_err(map_num_err)?
-                } else {
-                    q
-                };
-                Ok(RuntimeVal::Int(adjusted))
-            }
-            ("Ratio.truncate", [v]) => {
-                let r = expect_rat(v)?;
-                let den = BigInt::from_nat(r.denominator().clone());
-                let (q, _) = r
-                    .numerator()
-                    .div_rem_trunc(&den, &mut self.work())
-                    .map_err(map_num_err)?;
-                Ok(RuntimeVal::Int(q))
-            }
-            ("Ratio.round", [v]) => {
-                let r = expect_rat(v)?;
-                let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r
-                    .numerator()
-                    .div_rem_trunc(&den, &mut self.work())
-                    .map_err(map_num_err)?;
-                let two_rem = rem
-                    .checked_mul(&BigInt::from_i64(2), &mut self.work())
-                    .map_err(map_num_err)?;
-                let abs_two_rem = if two_rem.is_neg() {
-                    two_rem.negate()
-                } else {
-                    two_rem
-                };
-                let adjusted = if abs_two_rem >= den {
-                    if r.numerator().is_neg() {
-                        q.checked_sub(&BigInt::one(), &mut self.work())
-                            .map_err(map_num_err)?
-                    } else {
-                        q.checked_add(&BigInt::one(), &mut self.work())
-                            .map_err(map_num_err)?
-                    }
-                } else {
-                    q
-                };
-                Ok(RuntimeVal::Int(adjusted))
             }
             _ => Err(Self::err(
                 "E02101",
@@ -17797,52 +17715,6 @@ fn expect_rat(val: &RuntimeVal) -> EvalRes<BigRat> {
     to_numeric(val)
         .map(|n| n.widen_to_rat())
         .ok_or_else(|| Machine::err("E02101", "expected rational value"))
-}
-
-fn format_rat_golem(rat: &BigRat, meter: &mut impl WorkMeter) -> EvalRes<String> {
-    const MAX_FRAC_DIGITS: u64 = 1000;
-    if let Some(n) = rat.to_integer() {
-        return n.to_decimal(meter).map_err(map_num_err);
-    }
-    let neg = rat.numerator().is_neg();
-    let rounded = rat.rounded_decimal(MAX_FRAC_DIGITS, meter);
-    let (scaled_digits, frac_digits_len) = match rounded.map_err(map_num_err)? {
-        RoundedDecimal::Digits { digits, places } => (digits, places as usize),
-        RoundedDecimal::TooLong { places } => {
-            let places = places.map_or_else(
-                || "rounded decimal places".to_owned(),
-                |places| format!("decimal places ({places})"),
-            );
-            return Err(Machine::err(
-                "E04108",
-                format!("String.fromRat {places} exceed {MAX_FRAC_DIGITS}-digit limit"),
-            ));
-        }
-    };
-
-    let mut out = if neg {
-        String::from("-")
-    } else {
-        String::new()
-    };
-    if frac_digits_len == 0 {
-        out.push_str(&scaled_digits);
-        return Ok(out);
-    }
-    let (int_part, frac_part_raw) = if scaled_digits.len() <= frac_digits_len {
-        let zeros = "0".repeat(frac_digits_len - scaled_digits.len());
-        ("0", format!("{zeros}{scaled_digits}"))
-    } else {
-        let split = scaled_digits.len() - frac_digits_len;
-        (&scaled_digits[..split], scaled_digits[split..].to_owned())
-    };
-    let frac_trimmed = frac_part_raw.trim_end_matches('0');
-    out.push_str(int_part);
-    if !frac_trimmed.is_empty() {
-        out.push('.');
-        out.push_str(frac_trimmed);
-    }
-    Ok(out)
 }
 
 fn pack_bytes(bytes: impl Into<Arc<[u8]>>) -> RuntimeVal {

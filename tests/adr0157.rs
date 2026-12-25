@@ -16,7 +16,8 @@ use common::{
     unsupported, value_rows,
 };
 use emet::compiler::{BuildConfig, compile_and_run_compiled};
-use emet::eval::EvalConfig;
+use emet::diagnostic::DiagnosticBag;
+use emet::eval::{EvalConfig, Value, compile_and_eval};
 
 /// The functions that the mSSA VM gets in the second stage of ADR 0157, although native and
 /// Wasm programs already run them.
@@ -122,6 +123,87 @@ fn adr0157_i2_a1_table_agrees_on_every_backend() {
         assert!(error.contains(&row.function), "{error}");
     }
     on_native(|target| check_value_rows("native", &rows, run_native(target)));
+}
+
+/// Native and Wasm programs have no `Rat`, so the table has no values for these functions.
+#[test]
+fn adr0157_i2_rational_functions_agree_on_the_vm() {
+    const VALUES: &str = "\
+import std::Int
+import std::List
+import std::Ratio
+import std::String
+
+values :: List Rat
+values = [-7 / 2, -10 / 3, -1 / 2, 0, 1 / 3, 1 / 2, 5 / 2, 8 / 3, 4]
+
+zero :: Rat
+zero = 0
+
+";
+    let on_values = |function, expected| {
+        let expression = format!("List.map Ratio.{function} values");
+        ("List Int", expression, Ok(expected))
+    };
+    let row = |ty, expression: &str, expected| (ty, expression.to_owned(), expected);
+    let rows = [
+        on_values("floor", "[-4, -4, -1, 0, 0, 0, 2, 2, 4]"),
+        on_values("ceiling", "[-3, -3, 0, 0, 1, 1, 3, 3, 4]"),
+        on_values("truncate", "[-3, -3, 0, 0, 0, 0, 2, 2, 4]"),
+        on_values("round", "[-4, -3, -1, 0, 0, 1, 3, 3, 4]"),
+        on_values("numerator", "[-7, -10, -1, 0, 1, 1, 5, 8, 4]"),
+        on_values("denominator", "[2, 3, 2, 1, 3, 2, 2, 3, 1]"),
+        row(
+            "(Int, Rat)",
+            "Ratio.properFraction (-7 / 2)",
+            Ok("(-3, -1/2)"),
+        ),
+        row("(Int, Rat)", "Ratio.properFraction 4", Ok("(4, 0)")),
+        row("Rat", "Ratio.recip (-2 / 3)", Ok("-3/2")),
+        row("Rat", "Ratio.recip zero", Err("E04103")),
+        row("Maybe Rat", "Ratio.make 6 (0 - 4)", Ok("Just -3/2")),
+        row("Maybe Rat", "Ratio.make 1 0", Ok("Nothing")),
+        row("Rat", "Ratio.fromInt 3", Ok("3")),
+        row("Rat", "Int.toRat (0 - 3)", Ok("-3")),
+        row(
+            "List String",
+            "List.map String.fromRat [0, -3, 1 / 2, -1 / 8, 1 / 3, 200000 / 3, 1 / 300, 1.05]",
+            Ok(
+                "[\"0\", \"-3\", \"0.5\", \"-0.125\", \"0.33333333333333333\", \
+                \"66666.666666666667\", \"0.0033333333333333333\", \"1.05\"]",
+            ),
+        ),
+        row(
+            "Int",
+            "String.length (String.fromRat (1 / 2 ** 1000))",
+            Ok("1002"),
+        ),
+        row("String", "String.fromRat (1 / 2 ** 1001)", Err("E04108")),
+    ];
+    let code = |bag: DiagnosticBag| bag.resolve()[0].code().to_string();
+    for (ty, expression, expected) in rows {
+        let source =
+            |ty, body: &str| format!("{VALUES}result :: {ty}\nresult = {expression}\n{body}");
+        let (config, build) = (EvalConfig::default(), BuildConfig::default());
+        let plain = source(ty, "");
+        let shown = source(ty, "\npub main :: String\nmain = show result\n");
+        let tree = |source: &str, name| {
+            compile_and_eval("main.emet", source, name, vec![], &config)
+                .map(|run| run.value)
+                .map_err(code)
+        };
+        let vm = compile_and_run_compiled("main.emet", &plain, "result", vec![], &config, &build)
+            .map(|run| run.value)
+            .map_err(code);
+        assert_eq!(
+            tree(&shown, "main"),
+            expected
+                .map(|text| Value::String(text.to_owned()))
+                .map_err(str::to_owned),
+            "{expression}"
+        );
+        assert_eq!(vm, tree(&plain, "result"), "{expression}");
+    }
 }
 
 const FLOOR: &str = "\

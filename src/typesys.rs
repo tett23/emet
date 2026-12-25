@@ -5,6 +5,7 @@
 mod comparisons;
 mod cycles;
 mod floats;
+mod joins;
 pub(crate) mod numbers;
 mod typeclassopedia;
 
@@ -40,6 +41,7 @@ use crate::syntax::{
 use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
 use floats::{LiteralRef, LiteralVar, LiteralVars};
+use joins::Known;
 use numbers::{NumberSites, PendingNumbers};
 
 // ============================================================================
@@ -10979,9 +10981,20 @@ impl<'a> TypeEngine<'a> {
                         branch_tys.push((&b.node.body, bt.clone()));
                         acc = Some(match acc {
                             None => bt,
-                            Some(prev) => self
-                                .join_tys(&prev, &bt, assumptions, local_eqs)
-                                .unwrap_or(prev),
+                            Some(prev) => self.join_part(
+                                "branches",
+                                prev,
+                                &bt,
+                                joins::body_span(&b.node.body, b.span),
+                                Known {
+                                    assumptions,
+                                    local_eqs,
+                                },
+                                Known {
+                                    assumptions: &branch_assumptions,
+                                    local_eqs: &branch_eqs,
+                                },
+                            ),
                         });
                     }
                 }
@@ -11826,9 +11839,22 @@ impl<'a> TypeEngine<'a> {
                             branch_tys.push((&b.node.body, bt.clone()));
                             joined = Some(match joined {
                                 None => bt,
-                                Some(prev) => self
-                                    .join_tys(&prev, &bt, assumptions, local_eqs)
-                                    .unwrap_or(prev),
+                                // The check of each branch reported a mismatch.
+                                Some(prev) if expected.is_some() => prev,
+                                Some(prev) => self.join_part(
+                                    "branches",
+                                    prev,
+                                    &bt,
+                                    joins::body_span(&b.node.body, b.span),
+                                    Known {
+                                        assumptions,
+                                        local_eqs,
+                                    },
+                                    Known {
+                                        assumptions: &branch_assumptions,
+                                        local_eqs: &branch_eqs,
+                                    },
+                                ),
                             });
                         }
                     }
@@ -11893,9 +11919,22 @@ impl<'a> TypeEngine<'a> {
                     branch_tys.push((&b.node.body, bt.clone()));
                     joined = Some(match joined {
                         None => bt,
-                        Some(prev) => self
-                            .join_tys(&prev, &bt, assumptions, local_eqs)
-                            .unwrap_or(prev),
+                        // The check of each branch reported a mismatch.
+                        Some(prev) if expected.is_some() => prev,
+                        Some(prev) => self.join_part(
+                            "branches",
+                            prev,
+                            &bt,
+                            b.node.body.span,
+                            Known {
+                                assumptions,
+                                local_eqs,
+                            },
+                            Known {
+                                assumptions: &branch_assumptions,
+                                local_eqs,
+                            },
+                        ),
                     });
                 }
                 if let (Some(ty), None) = (&joined, expected) {
@@ -11949,18 +11988,23 @@ impl<'a> TypeEngine<'a> {
             BinOp::Concat => match (&l, &r) {
                 (Ty::String, Ty::String) => Ty::String,
                 (Ty::List(a), Ty::List(b)) => {
-                    let elem = self
-                        .join_tys(a, b, assumptions, local_eqs)
-                        .unwrap_or_else(|| (**a).clone());
-                    Ty::List(Box::new(elem))
+                    let known = Known {
+                        assumptions,
+                        local_eqs,
+                    };
+                    Ty::List(Box::new(self.join_elements(a, b, span, known)))
                 }
-                (Ty::Meta { .. }, _) => {
-                    let _ = self.unify_sub(&l, &r, assumptions, local_eqs);
-                    r
-                }
-                (_, Ty::Meta { .. }) => {
-                    let _ = self.unify_sub(&r, &l, assumptions, local_eqs);
-                    l
+                (Ty::Meta { .. }, _) | (_, Ty::Meta { .. }) => {
+                    let known = Known {
+                        assumptions,
+                        local_eqs,
+                    };
+                    let (open, other) = if matches!(l, Ty::Meta { .. }) {
+                        (&l, &r)
+                    } else {
+                        (&r, &l)
+                    };
+                    self.join_open_operand(open, other, span, known)
                 }
                 _ => {
                     self.bag.push(Diagnostic::error(
@@ -16735,7 +16779,8 @@ fn check_fun_group_with_ambient_and_allowed(
     let mut where_refs_in_where: BTreeSet<String> = BTreeSet::new();
     let mut generalized: Vec<(String, BTreeMap<usize, Ty>)> = Vec::new();
     for (wname, weq_list) in &where_grouped {
-        let mut inferred_fn_ty: Option<Ty> = None;
+        let mut inferred_fn: Option<joins::Equations<'_>> = None;
+        let errors_before = engine.bag.error_count();
         let expected_scheme = where_sigs.get(wname).cloned();
         let expected_rigid = expected_scheme.as_ref().map(|s| {
             let (ty, vars) = engine.assume_signature(wname, s);
@@ -16803,7 +16848,7 @@ fn check_fun_group_with_ambient_and_allowed(
             if let Some(bt) = body_ty
                 && expected_rigid.is_none()
             {
-                let mut fn_ty = if param_tys.is_empty() {
+                let fn_ty = if param_tys.is_empty() {
                     let resolved_eff = engine.resolve_row(&w_ambient);
                     if resolved_eff.is_pure() {
                         bt
@@ -16828,20 +16873,26 @@ fn check_fun_group_with_ambient_and_allowed(
                     }
                     acc
                 };
-                if let Some(prev) = inferred_fn_ty {
-                    engine.unify_equation(weq, &fn_ty, &prev, &local_assumptions, &local_eqs);
-                    fn_ty = engine.resolve(&prev);
+                let inside = Known {
+                    assumptions: &local_assumptions,
+                    local_eqs: &local_eqs,
+                };
+                match &mut inferred_fn {
+                    Some(prev) => engine.join_equation(prev, weq, &fn_ty, *span, inside),
+                    None => inferred_fn = Some(joins::Equations::new(weq, fn_ty)),
                 }
-                inferred_fn_ty = Some(fn_ty);
             }
         }
 
-        if let Some(inf_ty) = inferred_fn_ty {
-            if let Some(placeholder) = base_scope.get(wname).map(|s| s.ty.clone()) {
-                for (weq, _) in weq_list {
-                    engine.unify_equation(weq, &inf_ty, &placeholder, &[], &BTreeMap::new());
-                }
+        if let Some(equations) = inferred_fn {
+            engine.convert_equations(&equations);
+            // An error in the function can be the reason of a mismatch with its uses.
+            if engine.bag.error_count() == errors_before
+                && let Some(placeholder) = base_scope.get(wname).map(|s| s.ty.clone())
+            {
+                engine.check_earlier_uses(&equations, &placeholder, weq_list[0].1);
             }
+            let inf_ty = equations.ty;
             let gen_scheme = if weq_list.first().is_some_and(|(e, _)| e.params.is_empty()) {
                 Scheme {
                     var_kinds: BTreeMap::new(),
@@ -16883,7 +16934,7 @@ fn check_fun_group_with_ambient_and_allowed(
     // 2. Check each top-level equation in the group
     let mut referenced_vars: BTreeSet<String> = where_refs_in_where;
     let mut last_body_ty: Option<Ty> = None;
-    let mut inferred_top_fn_ty: Option<Ty> = None;
+    let mut inferred_top_fn: Option<joins::Equations<'_>> = None;
     for (eq, span) in group {
         let mut eq_scope = base_scope.clone();
         let mut eq_assumptions = Vec::new();
@@ -16986,7 +17037,7 @@ fn check_fun_group_with_ambient_and_allowed(
         if sig.is_none()
             && let Some(bt) = body_ty
         {
-            let mut fn_ty = if param_tys.is_empty() {
+            let fn_ty = if param_tys.is_empty() {
                 bt
             } else {
                 let mut acc = bt;
@@ -17001,13 +17052,21 @@ fn check_fun_group_with_ambient_and_allowed(
                 }
                 acc
             };
-            if let Some(prev) = inferred_top_fn_ty {
-                engine.unify_equation(eq, &fn_ty, &prev, &eq_assumptions, &eq_eqs);
-                fn_ty = engine.resolve(&prev);
+            let inside = Known {
+                assumptions: &eq_assumptions,
+                local_eqs: &eq_eqs,
+            };
+            match &mut inferred_top_fn {
+                Some(prev) => engine.join_equation(prev, eq, &fn_ty, *span, inside),
+                None => inferred_top_fn = Some(joins::Equations::new(eq, fn_ty)),
             }
-            inferred_top_fn_ty = Some(fn_ty);
         }
     }
+
+    if let Some(equations) = &inferred_top_fn {
+        engine.convert_equations(equations);
+    }
+    let inferred_top_fn_ty = inferred_top_fn.map(|equations| equations.ty);
 
     // 3. Resolve deferred index obligations, class constraints, and default numeric ambiguities
     engine.resolve_projections(false);

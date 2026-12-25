@@ -6,7 +6,7 @@
 use emet::check::check_module;
 use emet::compiler::{BuildConfig, compile_and_run_compiled};
 use emet::diagnostic::{DiagnosticBag, Severity, SourceMap, format_human};
-use emet::eval::{DoubleBits, EvalConfig, FloatBits, Value, compile_and_eval};
+use emet::eval::{DoubleBits, EvalConfig, FloatBits, Value, compile_and_eval, show_value};
 use emet::numeric::{BigInt, BigNat, BigRat, Unmetered};
 use emet::syntax::parse_module;
 
@@ -444,6 +444,111 @@ r = 1
     rejects(decls, "Rat", "x", &["E02101"], "Rat");
     // A literal has no type of the number that is found later.
     rejects(decls, "Rat", "1.5 + r + x", &["E02101"], "Double");
+}
+
+/// Parts of a value that have no common type are an error at the part, and the type of the
+/// first one is not used for all of them.
+#[test]
+fn adr0146_i2_parts_have_one_type() {
+    let decls = "\
+data T = A | B
+
+data R a where {
+  IntR :: R Int
+  StrR :: R String
+}
+
+t :: T
+t = A
+
+m :: Nat
+m = 7
+
+n :: Int
+n = 0 - 5
+
+x :: Double
+x = 2.5
+
+w :: Word8
+w = 9
+
+-- The pattern makes `a` and `Int` equal inside the second branch.
+known :: R a -> a -> List a
+known r y = (case r of { StrR -> [y]; IntR -> [y + 1] }) ++ [y]
+";
+    let double_nat = "`Nat` and `Double`";
+    let text_nat = "`Nat` and `String`";
+    for (expr, part) in [
+        ("show ([m] ++ [x])", "`List Nat` and `List Double`"),
+        ("show ([m] ++ [\"s\"])", "`List Nat` and `List String`"),
+        ("(\\a -> a ++ m) \"s\"", "`++` requires"),
+        ("show ((case t of { A -> [m]; B -> [x] }) ++ [])", "Double"),
+        (
+            "show y\n  where {\n    y = case t of { A -> m; B -> x }\n  }",
+            double_nat,
+        ),
+        (
+            "show (f 1)\n  where {\n    f 1 = m\n    f _ = \"s\"\n  }",
+            text_nat,
+        ),
+        (
+            "show (f t)\n  where {\n    f A = m\n    f B = x\n  }",
+            double_nat,
+        ),
+        (
+            "show (f 1)\n  where {\n    f k\n      | k > 3 = m\n      | otherwise = \"s\"\n  }",
+            text_nat,
+        ),
+        (
+            "f A m\n  where {\n    f A y = String.fromNat y\n    f B y = y ++ \"s\"\n  }",
+            "expected",
+        ),
+        (
+            "y ++ \"s\"\n  where {\n    y = f t\n    f _ = m\n  }",
+            "Nat",
+        ),
+    ] {
+        let decls = format!("import std::String\n{decls}");
+        rejects(&decls, "String", expr, &["E02101"], part);
+    }
+    let endless = "(\\a -> show (a ++ [a])) []";
+    let codes = ["E02114", "E02101"];
+    rejects(decls, "String", endless, &codes, "expected `List");
+    // The widest type of the equations is the type of the function.
+    let equations = "f t\n  where {\n    f A = 1\n    f B = n\n  }";
+    rejects(
+        decls,
+        "Nat",
+        equations,
+        &["E02101"],
+        "expected `Nat`, found `Int`",
+    );
+    for (ty, expr, expected) in [
+        ("Int", equations, "1"),
+        (
+            "Word8",
+            "f t\n  where {\n    f A = 1\n    f B = w\n  }",
+            "1",
+        ),
+        // The literal makes `k` a `Nat`, and the call passes an `Int`.
+        (
+            "Int",
+            "f 9\n  where {\n    f k = k == 0 ? 0 : f (k - 1)\n  }",
+            "0",
+        ),
+        ("List Int", "known IntR n", "[-4, -5]"),
+        ("List Rat", "[m] ++ [1 / 2]", "[7, 1/2]"),
+        (
+            "Int",
+            "y\n  where {\n    y = case t of { A -> m; B -> n }\n  }",
+            "7",
+        ),
+    ] {
+        let src = format!("{IMPORTS}{decls}\npub main :: {ty}\nmain = {expr}\n");
+        let value = run(&src, &[]).unwrap_or_else(|bag| panic!("{}", render(&bag, &src)));
+        assert_eq!(show_value(&value), expected, "{expr} :: {ty}");
+    }
 }
 
 /// A literal in the place of a type variable has the type that a caller gives the variable.
