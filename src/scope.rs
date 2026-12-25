@@ -476,6 +476,9 @@ impl ExportedModuleSymbols {
                 out.types.insert("Ratio".to_owned());
                 out.types.insert("Rat".to_owned());
             }
+            "Float" | "Double" => {
+                out.types.insert(norm.to_owned());
+            }
             "Test" => {
                 out.types.insert("TestTree".to_owned());
                 out.types.insert("DependencyType".to_owned());
@@ -894,6 +897,8 @@ impl ScopeResolver {
             "Nat",
             "Int",
             "Rat",
+            "Float",
+            "Double",
             "Bool",
             "Unit",
             "Char",

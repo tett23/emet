@@ -9,6 +9,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode};
 use crate::haskell_import::names;
 use crate::syntax::{BinOp, Decl, Expr, Module, Spanned};
 
+use super::floats::COMPARISON_HELP;
 use super::{
     ClassConstraint, InstanceInfo, Kind, LinExpr, Pred, Scheme, Ty, TypeEngine, TypeEnv,
     decompose_app, expr_to_lin_opt, expr_to_pred, head_con_name, match_instance_arg,
@@ -418,7 +419,10 @@ impl TypeEngine<'_> {
                 (format!("no instance for {goal}{reason}"), part)
             }
         };
-        let help = names::operand_help(&part, self.env.haskell_types.names());
+        let help = match &part {
+            Ty::Floating(_) => Some(COMPARISON_HELP.to_owned()),
+            part => names::operand_help(part, self.env.haskell_types.names()),
+        };
         self.bag.push(with_optional_help(
             Diagnostic::error(
                 DiagnosticCode::from_static("E02114"),

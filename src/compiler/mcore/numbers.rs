@@ -9,12 +9,14 @@ use std::rc::Rc;
 
 use crate::diagnostic::{ByteRange, DiagnosticBag};
 use crate::fixed_int::FixedTy;
+use crate::floating::{self, Floating};
 use crate::instances::Evidence;
 use crate::numeric::BigInt;
-use crate::syntax::{Expr, FunEq, Spanned};
+use crate::syntax::{Expr, FloatWidth, FunEq, Spanned};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::Ty;
 pub use crate::typesys::numbers::NatSide;
+use crate::typesys::numbers::NumberSites;
 
 use super::copies::CopySource;
 use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
@@ -34,6 +36,8 @@ pub enum OperandRepr {
         nat: NatSide,
     },
     Rat,
+    /// `Float` or `Double` (Emet ADR 0146).
+    Float(FloatWidth),
     /// `Char`, `Bool`, `()`, and the operands of the operators that do not depend on a type.
     Other,
     /// Another type. A function for the type compares its values (Emet ADR 0147).
@@ -53,7 +57,10 @@ impl OperandRepr {
     #[must_use]
     pub const fn purity(self, op: PrimOp) -> Purity {
         let stops = match op {
-            PrimOp::Add | PrimOp::Sub | PrimOp::Mul => !matches!(self, Self::Rat | Self::Other),
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul => {
+                !matches!(self, Self::Rat | Self::Float(_) | Self::Other)
+            }
+            PrimOp::Div => !matches!(self, Self::Float(_)),
             PrimOp::Neg => matches!(self, Self::Fixed { .. } | Self::Unresolved),
             // The comparison evaluates the values inside the operands.
             _ if op.compares() => matches!(self, Self::Structural(_)),
@@ -78,6 +85,14 @@ pub(crate) fn to_fixed_target(name: &str) -> Option<FixedTy> {
 /// The method `canonical` for the integer type `ty`.
 fn typed_name(canonical: &str, ty: &str) -> String {
     format!("{canonical}::{ty}")
+}
+
+/// The ending of the methods for `Rat`, which only the mSSA VM runs.
+const FOR_RAT: &str = "::Rat";
+
+/// The name of the function `name` in `mcore-ir` and in diagnostics.
+pub(crate) fn without_rat(name: &str) -> &str {
+    name.strip_suffix(FOR_RAT).unwrap_or(name)
 }
 
 /// The method and the fixed-width type that a call names. The type is `None` for `Int`.
@@ -105,6 +120,18 @@ fn literal(expr: &Expr) -> Option<BigInt> {
             Expr::Nat(n) => Some(BigInt::from_nat(n.clone()).negate()),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The value of the literal `expr` of a floating-point type. The sign of a negative number
+/// belongs to it.
+fn floating_literal(numbers: &NumberSites, expr: &Spanned<Expr>) -> Option<Floating> {
+    if let Some(Ty::Floating(width)) = numbers.literals.get(&expr.span) {
+        return floating::literal(*width, &expr.node).ok();
+    }
+    match &expr.node {
+        Expr::Neg(inner) => floating_literal(numbers, inner).map(Floating::negate),
         _ => None,
     }
 }
@@ -185,6 +212,7 @@ impl LowerCtx {
         match ty.unlazy().strip_refined() {
             Ty::Nat | Ty::Int => OperandRepr::Exact,
             Ty::Rat => OperandRepr::Rat,
+            Ty::Floating(width) => OperandRepr::Float(*width),
             Ty::Con(name) => named_repr(name),
             Ty::Var(name) | Ty::Skolem { name, .. } => scope
                 .evidence
@@ -368,6 +396,11 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<LoweredNumber> {
         let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
+        if let Some(literal) = floating_literal(numbers, expr) {
+            return Some(LoweredNumber::Literal(CoreExpr::Lit(CoreLit::Floating(
+                literal,
+            ))));
+        }
         let converted = numbers.nat_to_fixed.get(&expr.span).copied();
         let value = literal(&expr.node);
         let ty = match (converted, &value) {
@@ -395,6 +428,19 @@ impl LowerCtx {
         span: Option<ByteRange>,
         scope: &FnLowerScope,
     ) -> Option<(String, usize)> {
+        if let Some(method) = floating::method_name(canonical, FloatWidth::F64)
+            && let OperandRepr::Float(width) = self.operand_repr(span, scope)
+        {
+            let (_, op) = floating::function(&method)?;
+            return Some((floating::method_name(canonical, width)?, op.arity()));
+        }
+        if matches!(
+            canonical,
+            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
+        ) && matches!(self.operand_repr(span, scope), OperandRepr::Rat)
+        {
+            return Some((format!("{canonical}{FOR_RAT}"), 1));
+        }
         let is_division = matches!(
             canonical,
             "Integral.div" | "Integral.mod" | "Integral.quot" | "Integral.rem"
@@ -422,6 +468,7 @@ fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
     match types.head_name(ty) {
         Some("Int" | "Nat") => OperandRepr::Exact,
         Some("Rat") => OperandRepr::Rat,
+        Some(name) if let Some(width) = FloatWidth::from_name(name) => OperandRepr::Float(width),
         Some(name) => named_repr(name),
         None if types.is_open(ty) => OperandRepr::Unresolved,
         None => OperandRepr::Other,
@@ -447,6 +494,7 @@ pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
                     return Some((var.clone(), types.hide_variables(ty)));
                 }
                 OperandRepr::Other | OperandRepr::Structural(_) => Ty::Unit,
+                OperandRepr::Float(width) => Ty::Floating(width),
                 OperandRepr::Unresolved => return None,
             };
             Some((var.clone(), types.intern(&ty)))

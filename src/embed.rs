@@ -1290,6 +1290,10 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
             name: "Rat".to_owned(),
             args: Vec::new(),
         },
+        Ty::Floating(width) => TypeStruct::Con {
+            name: width.name().to_owned(),
+            args: Vec::new(),
+        },
         Ty::Bool => TypeStruct::Con {
             name: "Bool".to_owned(),
             args: Vec::new(),

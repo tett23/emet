@@ -518,8 +518,10 @@ testStd = (List.reverse [1, 2, 3], Monad.bindMaybe (Just 21) step, Monad.bindMay
         let ones = vec![BigInt::from_i64(1); sig.arity];
         let is_fixed_width = emet::fixed_int::call(sig.canonical, &ones).is_some()
             || emet::fixed_int::call_bits(sig.canonical, &ones).is_some();
+        // The functions on floating-point numbers (Emet ADR 0146).
+        let is_floating = emet::floating::arity(sig.canonical) == Some(sig.arity);
         assert!(
-            is_fixed_width || implementation.contains(&quoted),
+            is_fixed_width || is_floating || implementation.contains(&quoted),
             "pure STD_EXPORTS canonical `{}` must have an evaluator handler",
             sig.canonical
         );

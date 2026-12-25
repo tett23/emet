@@ -6,22 +6,25 @@ use std::rc::Rc;
 
 use crate::diagnostic::ByteRange;
 use crate::fixed_int::{self, BitsValue, FixedError, FixedTy};
+use crate::floating::{self, FloatArg, FloatResult};
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, WorkMeter};
-use crate::syntax::{BinOp, Expr, Spanned};
+use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
 use crate::typesys::{Ty, head_con_name};
 
 use super::classes::ClassRuntime;
 use super::{
     Env, EvalExpr, EvalExprRef, EvalQualifiedTarget, EvalRes, LowerCtx, Machine, RuntimeVal,
-    expect_int, fields, list_cell_to_vec, lower_selected_expr, map_num_err, standard_canonical,
-    to_numeric,
+    expect_int, fields, list_cell_to_vec, lower_selected_expr, make_just, make_nothing,
+    map_num_err, standard_canonical, to_numeric,
 };
 
 /// The type of the numbers of an operator or a method, when it has a range to check.
 #[derive(Debug, Clone)]
 pub(super) enum NumberTy {
     Fixed(FixedTy),
+    /// `Float` or `Double`, which have no range (Emet ADR 0146).
+    Floating(FloatWidth),
     /// A type variable of the enclosing function, whose type is in its evidence.
     Open(Rc<str>),
 }
@@ -30,6 +33,7 @@ impl NumberTy {
     pub(super) fn new(ty: &Ty) -> Option<Self> {
         match ty.unlazy().strip_refined() {
             Ty::Var(name) | Ty::Skolem { name, .. } => Some(Self::Open(Rc::from(name.as_str()))),
+            Ty::Floating(width) => Some(Self::Floating(*width)),
             ty => fixed_ty(ty).map(Self::Fixed),
         }
     }
@@ -38,8 +42,27 @@ impl NumberTy {
     pub(super) fn resolve(&self, env: &Env, classes: &ClassRuntime) -> Option<FixedTy> {
         match self {
             Self::Fixed(ty) => Some(*ty),
-            Self::Open(var) => classes.fixed_type(var, env.evidence()?),
+            Self::Floating(_) => None,
+            Self::Open(var) => FixedTy::from_name(&classes.type_name(var, env.evidence()?)?),
         }
+    }
+
+    /// The name of the builtin for the method `canonical` at this type.
+    pub(super) fn method(
+        &self,
+        canonical: &str,
+        env: &Env,
+        classes: &ClassRuntime,
+    ) -> Option<String> {
+        if let Some(ty) = self.resolve(env, classes) {
+            return has_range(canonical).then(|| typed_name(canonical, ty));
+        }
+        let width = match self {
+            Self::Floating(width) => *width,
+            Self::Fixed(_) => return None,
+            Self::Open(var) => FloatWidth::from_name(&classes.type_name(var, env.evidence()?)?)?,
+        };
+        floating::method_name(canonical, width)
     }
 }
 
@@ -66,6 +89,10 @@ pub(super) fn lower_numbers(
     ctx: &LowerCtx<'_>,
 ) -> Option<EvalExprRef> {
     let numbers = &ctx.class_sites?.numbers;
+    if let Some(Ty::Floating(width)) = numbers.literals.get(&expr.span) {
+        let literal = floating::literal(*width, &expr.node).ok()?;
+        return Some(EvalExprRef::new(EvalExpr::Floating(literal)));
+    }
     if let Some(ty) = numbers.nat_to_fixed.get(&expr.span) {
         let value = lower_selected_expr(expr, locals, ctx);
         // The type checker compared a literal with the range.
@@ -97,7 +124,15 @@ pub(super) fn lower_numbers(
         Expr::Var(_) | Expr::Qualified(_) | Expr::FieldAccess { .. } => {
             let ty = NumberTy::new(&numbers.operands.get(&expr.span)?.ty)?;
             let canonical = standard_canonical(&expr.node, locals, ctx)?;
-            if !has_range(&canonical) {
+            let has_result = match &ty {
+                NumberTy::Fixed(_) => has_range(&canonical),
+                NumberTy::Floating(width) => floating::method_name(&canonical, *width).is_some(),
+                NumberTy::Open(_) => {
+                    has_range(&canonical)
+                        || floating::method_name(&canonical, FloatWidth::F64).is_some()
+                }
+            };
+            if !has_result {
                 return None;
             }
             let arity = crate::stdlib::lookup_by_canonical(&canonical)?.arity;
@@ -106,7 +141,7 @@ pub(super) fn lower_numbers(
                     canonical: Rc::from(typed_name(&canonical, ty)),
                     arity,
                 }),
-                ty @ NumberTy::Open(_) => EvalExpr::NumberMethod {
+                ty => EvalExpr::NumberMethod {
                     canonical,
                     arity,
                     ty,
@@ -248,6 +283,40 @@ pub(super) fn from_type(
         ("Enum.toEnum", [n]) => Some(expect_int(n).and_then(|n| in_range(ty, value_of(ty, n)))),
         _ => None,
     }
+}
+
+/// Applies the function `name` of `std::Float` or `std::Double`, or a method at one of these
+/// types (Emet ADR 0146).
+pub(super) fn call_floating(
+    name: &str,
+    args: &[RuntimeVal],
+    meter: &mut impl WorkMeter,
+) -> Option<EvalRes<RuntimeVal>> {
+    let (width, op) = floating::function(name)?;
+    let args: Option<Vec<_>> = args
+        .iter()
+        .map(|arg| match arg {
+            RuntimeVal::Floating(x) => Some(FloatArg::Floating(*x)),
+            RuntimeVal::String(text) => Some(FloatArg::Text(text)),
+            arg => to_numeric(arg).map(FloatArg::Exact),
+        })
+        .collect();
+    let result = args.map_or(Ok(None), |args| op.apply(width, &args, meter));
+    let result = match result {
+        Ok(result) => result,
+        Err(err) => return Some(Err(map_num_err(err))),
+    };
+    Some(match result {
+        Some(FloatResult::Floating(x)) => Ok(RuntimeVal::Floating(x)),
+        Some(FloatResult::Bool(b)) => Ok(RuntimeVal::Bool(b)),
+        Some(FloatResult::Read(x)) => {
+            Ok(x.map_or_else(make_nothing, |x| make_just(RuntimeVal::Floating(x))))
+        }
+        None => Err(Machine::err(
+            "E02101",
+            format!("`{name}` requires a number"),
+        )),
+    })
 }
 
 /// Applies the function `name` of `std::Int`, `std::Word`, or `std::Bits` that has a

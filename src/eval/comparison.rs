@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::comparison::{CompareKind, CompareNode, PlanId, split_name};
 use crate::diagnostic::ByteRange;
+use crate::floating;
 use crate::instances::{Evidence, InstanceId};
 use crate::numeric::BigInt;
 use crate::syntax::BinOp;
@@ -1026,6 +1027,9 @@ fn compare_heads(a: &RuntimeVal, b: &RuntimeVal, order: &ValueOrder<'_>) -> Eval
                 return Ok(Heads::fields(f1.clone(), f2.clone()));
             }
             ord
+        }
+        (RuntimeVal::Floating(x), RuntimeVal::Floating(_)) => {
+            return Err(Machine::err("E02114", floating::not_comparable(x.width())));
         }
         _ => return Err(not_comparable()),
     };

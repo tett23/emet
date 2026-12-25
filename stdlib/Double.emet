@@ -1,0 +1,17 @@
+pub nan :: Double
+
+pub infinity :: Double
+
+pub fromIntegral :: Int -> Double
+
+pub fromRational :: Rat -> Double
+
+pub isNaN :: Double -> Bool
+
+pub isInfinite :: Double -> Bool
+
+pub isNegativeZero :: Double -> Bool
+
+pub sqrt :: Double -> Double
+
+pub float2Double :: Float -> Double

@@ -23,12 +23,13 @@ use self::copies::{BodyOrigin, Copies, CopySource};
 pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
 pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
-pub(crate) use self::numbers::{split_typed_name, to_fixed_target};
+pub(crate) use self::numbers::{split_typed_name, to_fixed_target, without_rat};
 use crate::comparison::{CompareKind, PlanId};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::fixed_int::FixedTy;
+use crate::floating::Floating;
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -255,6 +256,7 @@ pub enum CoreLit {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Floating(Floating),
     /// A value of the fixed-width type `ty`, in its range.
     Fixed {
         ty: FixedTy,
@@ -896,7 +898,7 @@ impl LowerCtx {
         if is_std && let Some(range) = range {
             self.references.push(StdReference {
                 caller: self.current_fn.clone(),
-                callee: callee.to_owned(),
+                callee: without_rat(callee).to_owned(),
                 module_id: scope.module_id.clone(),
                 range,
                 span: None,
@@ -4511,7 +4513,12 @@ fn class_method_target(
         "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int")) => {
             Some((SHOW_INTEGER, 1))
         }
-        "show" if matches!(sites.get("Show").copied(), Some("Rat" | "Identity")) => {
+        "show"
+            if matches!(
+                sites.get("Show").copied(),
+                Some("Rat" | "Float" | "Double" | "Identity")
+            ) =>
+        {
             Some(("__typeclass_show_value", 1))
         }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {

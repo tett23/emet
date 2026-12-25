@@ -45,6 +45,9 @@ pub(crate) struct NumberSites {
     pub(crate) joined: BTreeMap<ByteRange, Ty>,
     /// The expressions of the type `Nat` in the place of a fixed-width integer.
     pub(crate) nat_to_fixed: BTreeMap<ByteRange, FixedTy>,
+    /// The literals of a floating-point type, which [`crate::floating::literal`] reads
+    /// (Emet ADR 0146).
+    pub(crate) literals: BTreeMap<ByteRange, Ty>,
     /// References to local functions whose numbers depend on the types of the reference.
     pub(crate) local_calls: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
     /// The references to functions with type variables, before [`settle`] keeps those of
@@ -110,6 +113,7 @@ impl NumberSites {
         self.operands.is_empty()
             && self.joined.is_empty()
             && self.nat_to_fixed.is_empty()
+            && self.literals.is_empty()
             && self.references.is_empty()
             && self.fixed_params.is_empty()
             && self.signatures.is_empty()
@@ -143,6 +147,7 @@ impl NumberSites {
         self.operands.extend(other.operands);
         self.joined.extend(other.joined);
         self.nat_to_fixed.extend(other.nat_to_fixed);
+        self.literals.extend(other.literals);
         self.local_calls.extend(other.local_calls);
         self.references.extend(other.references);
         self.fixed_params.extend(other.fixed_params);
@@ -244,9 +249,22 @@ impl PendingNumbers {
     }
 
     pub(super) fn standard(&mut self, span: ByteRange, canonical: &'static str) {
-        if canonical.starts_with("Bounded.") || canonical.contains(|c: char| c.is_ascii_digit()) {
+        if canonical.starts_with("Bounded.")
+            || canonical.contains(|c: char| c.is_ascii_digit())
+            || matches!(canonical, "Double.fromRational" | "Float.fromRational")
+        {
             self.standard.insert(span, canonical);
         }
+    }
+
+    /// The name that [`Self::standard`] recorded.
+    pub(super) fn standard_name(&self, span: ByteRange) -> Option<&'static str> {
+        self.standard.get(&span).copied()
+    }
+
+    /// Records the literal at `span` of the floating-point type `ty`.
+    pub(super) fn literal(&mut self, span: ByteRange, ty: &Ty) {
+        self.sites.literals.insert(span, ty.clone());
     }
 
     pub(super) fn generalized(&mut self, vars: &BTreeMap<usize, Ty>) {
@@ -430,8 +448,10 @@ impl TypeEngine<'_> {
     pub(super) fn note_number_classes(&mut self) {
         for obligation in &self.pending_classes {
             let class = &obligation.constraint;
-            if let ("Num" | "Integral" | "Enum" | "Bounded" | "Eq" | "Ord", [ty]) =
-                (class.class_name.as_str(), class.args.as_slice())
+            if let (
+                "Num" | "Fractional" | "Integral" | "Enum" | "Bounded" | "Read" | "Eq" | "Ord",
+                [ty],
+            ) = (class.class_name.as_str(), class.args.as_slice())
             {
                 self.numbers
                     .operands

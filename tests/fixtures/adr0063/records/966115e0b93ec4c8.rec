@@ -1,0 +1,19 @@
+module: Some(Module { decls: [Spanned { node: TypeSig { annotations: [], vis: Pub, name: "nan", is_lazy: false, ty: Spanned { node: Con("Float"), span: ByteRange { start: 11, end: 16 } } }, span: ByteRange { start: 0, end: 16 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "infinity", is_lazy: false, ty: Spanned { node: Con("Float"), span: ByteRange { start: 34, end: 39 } } }, span: ByteRange { start: 18, end: 39 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "fromIntegral", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Int"), span: ByteRange { start: 61, end: 64 } }, effect: None, ret: Spanned { node: Con("Float"), span: ByteRange { start: 68, end: 73 } } }, span: ByteRange { start: 61, end: 73 } } }, span: ByteRange { start: 41, end: 73 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "fromRational", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Rat"), span: ByteRange { start: 95, end: 98 } }, effect: None, ret: Spanned { node: Con("Float"), span: ByteRange { start: 102, end: 107 } } }, span: ByteRange { start: 95, end: 107 } } }, span: ByteRange { start: 75, end: 107 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "isNaN", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Float"), span: ByteRange { start: 122, end: 127 } }, effect: None, ret: Spanned { node: Con("Bool"), span: ByteRange { start: 131, end: 135 } } }, span: ByteRange { start: 122, end: 135 } } }, span: ByteRange { start: 109, end: 135 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "isInfinite", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Float"), span: ByteRange { start: 155, end: 160 } }, effect: None, ret: Spanned { node: Con("Bool"), span: ByteRange { start: 164, end: 168 } } }, span: ByteRange { start: 155, end: 168 } } }, span: ByteRange { start: 137, end: 168 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "isNegativeZero", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Float"), span: ByteRange { start: 192, end: 197 } }, effect: None, ret: Spanned { node: Con("Bool"), span: ByteRange { start: 201, end: 205 } } }, span: ByteRange { start: 192, end: 205 } } }, span: ByteRange { start: 170, end: 205 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "sqrt", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Float"), span: ByteRange { start: 219, end: 224 } }, effect: None, ret: Spanned { node: Con("Float"), span: ByteRange { start: 228, end: 233 } } }, span: ByteRange { start: 219, end: 233 } } }, span: ByteRange { start: 207, end: 233 } }, Spanned { node: TypeSig { annotations: [], vis: Pub, name: "double2Float", is_lazy: false, ty: Spanned { node: Fun { multiplicity: Many, param: Spanned { node: Con("Double"), span: ByteRange { start: 255, end: 261 } }, effect: None, ret: Spanned { node: Con("Float"), span: ByteRange { start: 265, end: 270 } } }, span: ByteRange { start: 255, end: 270 } } }, span: ByteRange { start: 235, end: 270 } }] })
+format: ok
+pub nan :: Float
+
+pub infinity :: Float
+
+pub fromIntegral :: Int -> Float
+
+pub fromRational :: Rat -> Float
+
+pub isNaN :: Float -> Bool
+
+pub isInfinite :: Float -> Bool
+
+pub isNegativeZero :: Float -> Bool
+
+pub sqrt :: Float -> Float
+
+pub double2Float :: Double -> Float

@@ -259,8 +259,9 @@ impl ClassRuntime {
     }
 
     /// The fixed-width integer type that `evidence` gives the type variable `var`.
-    pub(super) fn fixed_type(&self, var: &str, evidence: &Evidence) -> Option<FixedTy> {
-        FixedTy::from_name(self.types.borrow().head_name(*evidence.get(var)?)?)
+    pub(super) fn type_name(&self, var: &str, evidence: &Evidence) -> Option<String> {
+        let types = self.types.borrow();
+        types.head_name(*evidence.get(var)?).map(str::to_owned)
     }
 
     /// The types `vars` of a reference in a function with the evidence `outer`, for the

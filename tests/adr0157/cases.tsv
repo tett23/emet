@@ -695,6 +695,24 @@ Ratio.floor	Ratio.floor	E09008
 Ratio.ceiling	Ratio.ceiling	E09008
 Ratio.truncate	Ratio.truncate	E09008
 Ratio.round	Ratio.round	E09008
+Float.nan	Float.nan	E09008
+Float.infinity	Float.infinity	E09008
+Float.fromIntegral	Float.fromIntegral	E09008
+Float.fromRational	Float.fromRational	E09008
+Float.isNaN	Float.isNaN	E09008
+Float.isInfinite	Float.isInfinite	E09008
+Float.isNegativeZero	Float.isNegativeZero	E09008
+Float.sqrt	Float.sqrt	E09008
+Float.double2Float	Float.double2Float	E09008
+Double.nan	Double.nan	E09008
+Double.infinity	Double.infinity	E09008
+Double.fromIntegral	Double.fromIntegral	E09008
+Double.fromRational	Double.fromRational	E09008
+Double.isNaN	Double.isNaN	E09008
+Double.isInfinite	Double.isInfinite	E09008
+Double.isNegativeZero	Double.isNegativeZero	E09008
+Double.sqrt	Double.sqrt	E09008
+Double.float2Double	Double.float2Double	E09008
 String.map	text (String.map (\c -> c == 'a' ? '日' : c) "aéa")	"'日é日'"
 Bool.bool	int (Bool.bool 1 2 True)	"2"
 Bool.bool	int (Bool.bool 1 2 False)	"1"

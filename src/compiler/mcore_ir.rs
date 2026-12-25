@@ -7,7 +7,7 @@ use crate::compiler::compare_lowering::{self, CompareFns};
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
     OptimizationStats, PrimOp as CorePrimOp, StdReference, has_lazy_thunks,
-    lower_module_to_mcore_for_lowering, optimize_mcore,
+    lower_module_to_mcore_for_lowering, optimize_mcore, without_rat,
 };
 use crate::compiler::{BuildConfig, exact_int};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -75,7 +75,7 @@ fn builtin_arity(name: &str) -> Option<usize> {
         "__typeclass_compose_kleisli_apply" => Some(3),
         "__typeclass_cid_op" => Some(0),
         _ if crate::stdlib::category_cid_monad(name).is_some() => Some(0),
-        _ => exact_int::builtin_arity(name),
+        _ => exact_int::builtin_arity(name).or_else(|| crate::floating::arity(name)),
     }
 }
 
@@ -2245,6 +2245,16 @@ impl<'a> LowerIrCtx<'a> {
             });
     }
 
+    /// Reports a use of `Float` or `Double`, which `mcore-ir` does not have yet (Emet ADR
+    /// 0146).
+    fn reject_floating(&mut self, what: &str) {
+        self.bag.push(Diagnostic::error(
+            CODE_UNSUPPORTED_RAT,
+            mcore_ir_span(),
+            format!("{what} is not supported in mcore-ir"),
+        ));
+    }
+
     fn lower_lit(&mut self, lit: &CoreLit) -> FrontendExpr {
         match lit {
             CoreLit::Unit => FrontendExpr::UnitLit,
@@ -2258,6 +2268,10 @@ impl<'a> LowerIrCtx<'a> {
                     mcore_ir_span(),
                     format!("exact rational literal `{r}` cannot be represented in mcore-ir v1"),
                 ));
+                FrontendExpr::UnitLit
+            }
+            CoreLit::Floating(x) => {
+                self.reject_floating(&format!("the literal `{x}`"));
                 FrontendExpr::UnitLit
             }
             CoreLit::Char(c) => FrontendExpr::IntLit(i64::from(*c as u32)),
@@ -2489,7 +2503,8 @@ impl<'a> LowerIrCtx<'a> {
             } => {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
-                match func.as_str() {
+                let func = without_rat(func);
+                match func {
                     compare_lowering::STRING_EQ => {
                         return FrontendExpr::Prim {
                             op: FrontendPrimOp::StrEq,
@@ -2526,13 +2541,14 @@ impl<'a> LowerIrCtx<'a> {
                     self.call_builtin(func, lowered_args)
                 } else {
                     FrontendExpr::App {
-                        func: func.clone(),
+                        func: func.to_owned(),
                         args: lowered_args,
                         is_tail: *is_tail,
                     }
                 }
             }
             CoreExpr::Closure { func, captures } => {
+                let func = without_rat(func);
                 let func = match builtin_arity(func) {
                     Some(arity) if !self.defined_funcs.contains(func) => {
                         self.builtin_value(func, arity)
@@ -2622,6 +2638,10 @@ impl<'a> LowerIrCtx<'a> {
                     mcore_ir_span(),
                     format!("operator `{op}` on rational numbers is not supported in mcore-ir"),
                 ));
+                return FrontendExpr::UnitLit;
+            }
+            OperandRepr::Float(width) => {
+                self.reject_floating(&format!("operator `{op}` on `{width}`"));
                 return FrontendExpr::UnitLit;
             }
             OperandRepr::Exact if is_number => return self.integers.exact_op(op, lowered_args),

@@ -11,7 +11,7 @@
 1. **字下げに依存しない構文**：オフサイドルールおよび文末セミコロンを持たず、括弧の入れ子と継続トークンに基づく改行判定のみで宣言とブロックを区切る。
 2. **純粋第一級と Algebraic Effect への統一**：`IO` モナド、抜け道関数 `unsafePerformIO`、代入、可変変数、および言語例外を廃し、すべての作用を Koka 風のエフェクト行で静的に追跡する。
 3. **正格評価を基本とした予測可能性と明示的 `lazy`**：関数引数を左から右へ正格に評価し、`where` 内の 0 引数束縛および明示的に `lazy` キーワードを付けた対象を呼び出し単位の遅延メモ化（循環検出付き）とする。
-4. **厳密数値と末尾呼び出し保証**：浮動小数点数（`Float`、`Double`）を持たない任意精度階層（`Nat <: Int <: Rat`）と、相互再帰を含む末尾呼び出し最適化（TCO: Tail Call Optimization）を言語仕様として保証する。
+4. **厳密数値と末尾呼び出し保証**：`Nat`、`Int`、`Rat` は正確な数で、浮動小数点数（`Float`、`Double`）へ暗黙に変わらない任意精度階層（`Nat <: Int <: Rat`）と、相互再帰を含む末尾呼び出し最適化（TCO: Tail Call Optimization）を言語仕様として保証する。
 5. **型クラス、高階カインド、GADTs、および依存精製型の最初から導入**：高階カインド（HKT: Higher-Kinded Types）、型クラス、および GADTs（Generalized Algebraic Data Types、一般化代数的データ型）に加え、依存型、精製型、および `assume` を言語の基礎として最初から組み込む。
 6. **一つの原因に一つのエラーコード**：異なる原因の誤りを一つの診断コードにまとめず、利用者が診断コードから修正方法を一意に引けるよう原因ごとにコードを分ける。
 7. **diagnostics の決定性**：同じ入力ソースと設定からは、ワーカースレッド数、実行順序、マシン、および実行環境によらず、常に同じコード、メッセージ、スパン、並び順で診断を出力する。
@@ -287,6 +287,7 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 - **数リテラル**：数字列（`[0-9]+`）は `Nat`、小数点 `.` または小文字指数 `e` を含む数値は任意精度有理数 `Rat` として解析する。
   リテラルの値は、65536 語（`2^4194304` 未満、約 126 万桁）までとする（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。`Rat` では、約分した後の分子と分母のそれぞれに、この限りを当てる。
   超えるリテラルは、注釈と型の位置のものも含めて、`emet check` を含む全ての経路で `E09001` になる。桁数と指数から先に調べ、値は作らない。文面には、リテラルの桁を書かない。
+`Float` か `Double` が期待される場所では、どちらの形もその型の値になる（「浮動小数点数」の節）。
 `1.`、`.5`、大文字 `1E3`、および負の数リテラル自体は認めず、負数は単項 `-` または負数パターンとして扱う。
 - **文字と文字列**：文字列は `"`、文字は `'` で囲み、直接の改行は認めない。
 エスケープは `\"`、`\'`、`\\`、`\n`、`\t`、および `\u{16進数}` のみに限定し、閉じ引用符欠落やサロゲートおよび `U+10FFFF` 超過は構文エラーとする。
@@ -369,7 +370,7 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 
 `emet` の型システムは、最上位シグネチャ必須と局所 Hindley-Milner 型推論を土台に、高階カインド（HKT）、型クラス、GADTs、ならびに依存型、精製型、および `assume` を最初から統合する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0003](adr/0003-type-system-hkt-dependent-refinements.md)）。
 
-- **数値階層と基本型**：浮動小数点数を除いた任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、および 2 要素以上タプルを基本型とする。
+- **数値階層と基本型**：任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、2 要素以上タプル、および階層に入らない浮動小数点数の `Float` と `Double` を基本型とする。
 - **高階カインド（HKT）**：値型カインド `*`、型構築子カインド `* -> *`、および依存型用値種別（`Int -> * -> *` 等）を静的に検査し、`Functor f`、`Applicative f`、`Monad m`、`Foldable t`、`Traversable t` などの高階型多相を表現する。
 - **型クラスと導出**：`class`（スーパークラス制約およびメソッド型内のエフェクト行を含む）、`instance`（重複および非整合検出）、制約矢印 `=>`、`deriving`（`Eq`, `Ord`, `Show` 等）、および算術制約曖昧性解決の `default`（既定 `Rat`）を提供する。
 標準環境には 34 の標準型クラスを登録する。
@@ -718,7 +719,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | --- | --- | --- | --- |
 | `00` | 予約（登録禁止） | 内部フォールバック用プレースホルダ専用（`BUILTIN_ENTRIES` 登録不可） | `E00000` |
 | `01` | 割当済み | 字句、構文、CST、パーサバックエンド、プラグマ禁止 | `E01001` から `E01015` |
-| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02126`、`E02128` |
+| `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02128` |
 | `03` | 割当済み | モジュール依存、`emet.toml`、可視性、`import` 解決 | `E03001` から `E03012` |
 | `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04110` |
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
@@ -808,7 +809,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 
 - **言語側標準ライブラリ**：`Prelude`、基礎となる 19 の標準型クラス（`Eq`, `Ord`, `Show`, `Read`, `Enum`, `Bounded`, `Num`, `Real`, `Integral`, `Fractional`, `RealFrac`, `Semigroup`, `Monoid`, `Functor`, `Applicative`, `Monad`, `MonadFail`, `Foldable`, `Traversable`）、データおよび数値モジュール（`List`, `NonEmpty`, `Char`, `String`, `Symbol`, `Bytes`, `ByteString`, `ByteString.Char8`, `Text`, `Text.Encoding`, `Map`, `Set`, `Maybe`, `Either`, `Function`, `Tuple`, `Int`, `Word`, `Bits`, `Ratio`）、エフェクトモジュール（`File`, `Dir`, `Path`, `Env`, `Exit`, `Timeout`, `Process`, `Time`, `Net`, `Console`, `Clock`）、ならびにテストモジュール群（`Test` 配下 8 モジュール）を含む全 70 モジュールを `stdlib/` 配下の `.emet` ファイル群として実装する（[ADR 0007](adr/0007-standard-library-and-independent-runtime.md)、[ADR 0031](adr/0031-complete-stdlib-and-unreserve-golem-types.md)）。
   これらは `include_str!` と `OnceLock` による静的解析済みキャッシュとしてバイナリへ埋め込み、起動時の外部 `stdlib/` ディレクトリ配置を不要としつつ `MemorySourceProvider` からの参照解決および `mcore-ir` 降下を提供する。
-  また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Float`、`Double`、`Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
+  また、`Int8` から `Int64`、および `Word8` から `Word64` の固定幅整数演算とビット演算と有理数演算を備える一方、正格評価に合わせた設計として `Floating`、`RealFloat`、`IO`、および `unsafePerformIO` は含めない。
 
   固定幅の型（`Int8` から `Int64`、64 ビットの符号の無い整数の `Word`、`Word8` から `Word64`）の値は、いつもその型の範囲に入る（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
   `+`、`-`、`*`、`**`、符号の反転、`div`、`quot`、`gcd`、`lcm`、`abs`、`negate`、`subtract`、`succ`、`pred`、`toEnum` の結果が範囲に入らなければ、評価器と mSSA VM は `E04109` で、ネイティブと wasm の実行形式は `mimoid: runtime error 12: fixed-width integer overflow` と終了コード `70` で止まる。
@@ -893,6 +894,27 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `shiftL` は桁を失うときに止まり、負の量と負のビットの番号も止まる。Haskell は、`shiftL` では桁を捨て、負の量の `rotateL` では逆に回る。
   `rotateL` と `rotateR` は量を 64 で割った余りだけ回し、`shiftR` は量が 64 以上なら `0` か `-1` を返す。
   `Bits.unsignedShiftR` は上を `0` で埋めて右にずらし、`Bits.wrappingShiftL` は桁を捨てて左にずらす。
+  浮動小数点数の `Float` は binary32、`Double` は binary64 の値の型である（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
+  import なしで使え、同じ名前の型を定義したモジュールでは、その定義を使う。どちらも `Nat <: Int <: Rat` の階層には入らず、互いにも変わらない。
+  この版で浮動小数点数を計算できるのは評価器と mSSA VM だけである。`emet check` と `emet build` は、リテラルと算術を、`mcore-ir` への変換で `E09002` を出して拒む。ネイティブと wasm のビルドは、`std::Float` と `std::Double` の関数を `E09008` で拒む（「経路ごとに使えない関数」）。
+
+  数のリテラルは、次の場所で `Float` か `Double` の値になり、ほかの場所では `Nat` か `Rat` のままである。型変数の場所には、まだ書けない。
+  期待される型が `Float` か `Double` の場所、その式の `+`、`-`、`*`、`/` の両辺と単項の `-` の中、期待される型がこれらを含むリスト、タプル、コンストラクタと関数の引数、および算術演算子のもう片方の辺が `Float` か `Double` で、この辺がリテラルだけの式であるときである。
+  値は、書かれた十進の値を最近接偶数で一度だけ丸めたもので、`1e400` は無限大になる。`Double.fromRational` と `Float.fromRational` にリテラルだけの式を渡すと、検査のときに正確に計算して一度だけ丸める。
+
+  `+`、`-`、`*`、`/` は同じ型の値どうしだけに使え、結果を一度だけ丸める。0 で割っても止まらず、無限大か NaN になる。`%` と `**` は `E02101` で拒む。
+  `Eq` と `Ord` のインスタンスはまだ無い。比較の演算子、`compare` などのメソッド、リテラルのパターン、これらの型を持つデータ型の `Eq` と `Ord` の `deriving` は、`E02114` で拒む。
+  型の検査を通らないドキュメントテストの式では、実行時に `E02114` で止まる。
+  上位クラスに `Ord` を持つ `Real` と `RealFrac`、および `Enum` のインスタンスも、比較とともに加える。
+  `Show`、`Read`、`Num`、`Fractional` のインスタンスはある。
+  `show` は GHC と同じ最短の桁を書き、`read` は GHC の `readMaybe` と同じ形を読む。
+  `Float` か `Double` を基にする篩型は `E02127` で拒む。
+
+  `std::Double` と `std::Float` は、`fromIntegral`、`fromRational`、`isNaN`、`isInfinite`、`isNegativeZero`、`sqrt`、`nan`、`infinity` を同じ名前で持つ。
+  型の間の変換は `Double.float2Double` と `Float.double2Float` である。
+  埋め込み API の `Value` は、`Value::Float` と `Value::Double` で値を渡す。中身はビット列で比べ、NaN は一つの値とみなす。
+  JSON の境界では、`show` の文字列を使い、`{"$double": "0.1"}` と `{"$float": "0.1"}` で表す。
+
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
   また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
   このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。
@@ -937,6 +959,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   | `Int` | `toRat` |
   | `Integral` | `even` `odd` |
   | `Ratio` | `add` `sub` `mul` `div` のほかの全て |
+  | `Float`、`Double` | 全て |
   | `Function` | `bracket` `bracketEither` `bracketExcept` |
 
   クラスのメソッドと、入出力や効果の関数は、この表に含めない。
