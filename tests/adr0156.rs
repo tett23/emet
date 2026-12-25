@@ -816,7 +816,32 @@ fn main_body(src: &str) -> String {
         .unwrap_or_else(|bag| panic!("{}", render(&bag, src)))
         .core;
     let main = core.funcs.iter().find(|f| f.name == "main").expect("main");
-    format!("{:?}", main.body)
+    let body = format!("{:?}", main.body);
+    NUMBERED
+        .iter()
+        .fold(body, |body, prefix| renumber(&body, prefix))
+}
+
+/// What a number of the lowering follows. A written instance takes some of the numbers, so the
+/// same type, lambda, or copy can have another one.
+const NUMBERED: [&str; 3] = ["TypeId(", "__lambda_main_", "__ev_"];
+
+/// `body` with the numbers after `prefix` replaced by the order of their first use.
+fn renumber(body: &str, prefix: &str) -> String {
+    let mut seen = Vec::new();
+    let mut parts = body.split(prefix);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| !c.is_ascii_digit());
+        let (id, rest) = part.split_at(end.unwrap_or(part.len()));
+        let number = seen.iter().position(|other| *other == id);
+        let number = number.unwrap_or_else(|| {
+            seen.push(id);
+            seen.len() - 1
+        });
+        out.push_str(&format!("{prefix}{number}{rest}"));
+    }
+    out
 }
 
 /// An instance that the types do not reach changes no reference to a builtin.
