@@ -8,6 +8,7 @@
 pub(crate) mod appends;
 mod comparisons;
 mod copies;
+mod dictionaries;
 pub(crate) mod lazy;
 mod numbers;
 mod planned;
@@ -19,7 +20,8 @@ use std::rc::Rc;
 
 pub use self::comparisons::Comparisons;
 pub(crate) use self::comparisons::{ComparedCtor, order_lit};
-use self::copies::{BodyOrigin, Copies, CopySource};
+use self::copies::{BodyOrigin, Copies, CopySource, GivenVars};
+use self::dictionaries::{Dictionaries, GivenDict};
 pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
 pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
@@ -747,6 +749,8 @@ struct FnLowerScope {
     var_type_exprs: BTreeMap<String, TypeExpr>,
     spec_type_map: BTreeMap<String, String>,
     dict_params: BTreeMap<String, String>,
+    /// The dictionaries that this version receives (Emet ADR 0154).
+    dicts: Vec<GivenDict>,
     /// Types instantiated for the constrained function's type variables in
     /// this specialisation (Emet ADR 0054).
     evidence: Evidence,
@@ -811,6 +815,7 @@ struct LowerCtx {
     /// The local functions, by the name of the function that each becomes.
     local_bodies: BTreeMap<String, Rc<LocalBody>>,
     copies: Copies,
+    dictionaries: Dictionaries,
     func_constraints: BTreeMap<String, Vec<String>>,
     next_id: usize,
     extra_funcs: Vec<CoreFunc>,
@@ -957,7 +962,10 @@ impl LowerCtx {
                 .local_instances
                 .get(&sp)
         });
-        self.append_sites.instance_name(&local, instance)
+        let instance = instance.cloned();
+        self.rename_function(local, |ctx, name| {
+            ctx.append_sites.instance_name(name, instance.as_ref())
+        })
     }
 
     fn push_origin(&mut self, module_id: &str, site: Option<(String, ByteRange)>) -> u32 {
@@ -1162,8 +1170,37 @@ fn lower_modules_to_mcore_internal(
     resolve_stdlib_refs: bool,
     haskell_bundle: Option<&CompiledHaskellBundle>,
 ) -> Result<LoweredPackage, DiagnosticBag> {
-    let class_sites = class_sites.unwrap_or_default();
-    let copies = Copies::new(&class_sites);
+    let mut class_sites = class_sites.unwrap_or_default();
+    let mut given = GivenVars::default();
+    // Each attempt gives more type variables than the one before it, or bars more functions from
+    // dictionaries (Emet ADR 0154).
+    loop {
+        match lower_modules_with(
+            modules,
+            (class_sites, given),
+            resolve_stdlib_refs,
+            haskell_bundle,
+        )? {
+            Lowered::Package(package) => return Ok(*package),
+            Lowered::Again(sites, vars) => (class_sites, given) = (sites, vars),
+        }
+    }
+}
+
+/// The result of one attempt to lower a program.
+enum Lowered {
+    Package(Box<LoweredPackage>),
+    /// Some type variables need dictionaries.
+    Again(BTreeMap<String, ResolvedClassSites>, GivenVars),
+}
+
+fn lower_modules_with(
+    modules: &[PackageModuleInput<'_>],
+    (class_sites, given): (BTreeMap<String, ResolvedClassSites>, GivenVars),
+    resolve_stdlib_refs: bool,
+    haskell_bundle: Option<&CompiledHaskellBundle>,
+) -> Result<Lowered, DiagnosticBag> {
+    let copies = Copies::new(&class_sites, given);
     let mut ctx = LowerCtx {
         class_sites,
         base_ctors: default_ctors(),
@@ -1182,6 +1219,7 @@ fn lower_modules_to_mcore_internal(
         open_fns: BTreeMap::new(),
         local_bodies: BTreeMap::new(),
         copies,
+        dictionaries: Dictionaries::default(),
         func_constraints: BTreeMap::new(),
         next_id: 0,
         extra_funcs: Vec::new(),
@@ -1640,6 +1678,7 @@ fn lower_modules_to_mcore_internal(
             var_type_exprs: BTreeMap::new(),
             spec_type_map,
             dict_params: BTreeMap::new(),
+            dicts: Vec::new(),
             evidence: Evidence::new(),
             without_evidence: false,
             growth_of: None,
@@ -1709,6 +1748,7 @@ fn lower_modules_to_mcore_internal(
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params: BTreeMap::new(),
+                dicts: Vec::new(),
                 evidence: Evidence::new(),
                 without_evidence: false,
                 growth_of,
@@ -1745,6 +1785,7 @@ fn lower_modules_to_mcore_internal(
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
                 dict_params,
+                dicts: Vec::new(),
                 evidence: Evidence::new(),
                 without_evidence: true,
                 growth_of,
@@ -1768,6 +1809,9 @@ fn lower_modules_to_mcore_internal(
     }
     ctx.current_origin = None;
     ctx.lower_copies(&mut bag);
+    if let Some(given) = ctx.copies.next_attempt() {
+        return Ok(Lowered::Again(ctx.class_sites, given));
+    }
     let comparisons = ctx.take_comparisons();
     funcs.extend(ctx.extra_funcs);
     let mut references = ctx.references;
@@ -1796,7 +1840,7 @@ fn lower_modules_to_mcore_internal(
         } else if ctx.keeps_lazy_thunks {
             lazy::force_demanded_values_in(&mut funcs);
         }
-        Ok(LoweredPackage {
+        Ok(Lowered::Package(Box::new(LoweredPackage {
             program: CoreProgram {
                 funcs,
                 ctors,
@@ -1808,7 +1852,7 @@ fn lower_modules_to_mcore_internal(
             exports,
             compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
             references,
-        })
+        })))
     }
 }
 
@@ -2605,6 +2649,7 @@ fn lower_function_body(
                 let captures: Vec<String> = fv
                     .into_iter()
                     .filter(|v| thunk_names.contains(v) || parent_scope.var_types.contains_key(v))
+                    .chain(parent_scope.dicts.iter().map(|dict| dict.var.clone()))
                     .collect();
                 ctx.fn_arities
                     .insert(lifted_name.clone(), warity + captures.len());
@@ -3008,6 +3053,7 @@ fn compile_single_pattern(
             })
         }
         Pattern::Nat(_) | Pattern::NegNat(_) | Pattern::Rat(_) | Pattern::NegRat(_) => {
+            ctx.check_arithmetic("a number pattern", Some(pat.span), scope);
             let is_integer = matches!(&pat.node, Pattern::Nat(_) | Pattern::NegNat(_));
             let repr = match ctx.operand_repr(Some(pat.span), scope) {
                 repr @ OperandRepr::Float(_) => repr,
@@ -3580,7 +3626,7 @@ fn lower_known_application(
         }
     } else {
         ctx.ensure_typeclass_builtin(&name);
-        build_saturated_call(name, args, arity, tail)
+        ctx.saturated(name, args, arity, tail)
     }
 }
 
@@ -3714,42 +3760,25 @@ fn lower_expr(
     if let Some(method) = ctx.comparison_method(expr, span, scope, bag) {
         return Ok(ctx.apply_comparison(method, Vec::new(), false));
     }
-    if let Some((func, _)) = ctx.planned_standard(expr, span, scope, bag) {
-        return Ok(CoreExpr::Closure {
-            func,
-            captures: Vec::new(),
-        });
+    if let Some((func, arity)) = ctx.planned_standard(expr, span, scope, bag) {
+        return Ok(ctx.saturated(func, Vec::new(), arity, tail_pos));
     }
     if let Some((func, arity)) = ctx.written_standard(expr, span, scope, bag) {
-        return Ok(if arity == 0 {
-            build_saturated_call(func, Vec::new(), 0, tail_pos)
-        } else {
-            CoreExpr::Closure {
-                func,
-                captures: Vec::new(),
-            }
-        });
+        return Ok(ctx.saturated(func, Vec::new(), arity, tail_pos));
     }
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
         ctx.record_reference(&func, span, scope);
         ctx.ensure_typeclass_builtin(&func);
-        if arity == 0 {
-            return Ok(build_saturated_call(func, Vec::new(), 0, tail_pos));
-        }
-        return Ok(CoreExpr::Closure {
-            func,
-            captures: Vec::new(),
-        });
+        return Ok(ctx.saturated(func, Vec::new(), arity, tail_pos));
     }
     match expr {
         Expr::Var(v) => {
             if let Some(wf) = scope.where_fns.get(v) {
-                let captures = wf.captures.iter().cloned().map(CoreExpr::Var).collect();
+                let captures: Vec<_> = wf.captures.iter().cloned().map(CoreExpr::Var).collect();
                 let func = wf.lifted_name.clone();
-                return Ok(CoreExpr::Closure {
-                    func: ctx.where_fn_name(&func, span, scope),
-                    captures,
-                });
+                let arity = wf.own_arity + captures.len();
+                let func = ctx.where_fn_name(&func, span, scope);
+                return Ok(ctx.saturated(func, captures, arity, tail_pos));
             }
             if scope.locals.contains(v) {
                 return Ok(CoreExpr::Var(v.clone()));
@@ -3765,18 +3794,7 @@ fn lower_expr(
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
                 ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
-                if arity == 0 {
-                    Ok(CoreExpr::App {
-                        func: resolved,
-                        args: Vec::new(),
-                        is_tail: tail_pos,
-                    })
-                } else {
-                    Ok(CoreExpr::Closure {
-                        func: resolved,
-                        captures: Vec::new(),
-                    })
-                }
+                Ok(ctx.saturated(resolved, Vec::new(), arity, tail_pos))
             } else {
                 Ok(CoreExpr::Var(resolved))
             }
@@ -3824,18 +3842,7 @@ fn lower_expr(
             if let Some(arity) = arity_opt {
                 ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
-                if arity == 0 {
-                    Ok(CoreExpr::App {
-                        func: resolved,
-                        args: Vec::new(),
-                        is_tail: tail_pos,
-                    })
-                } else {
-                    Ok(CoreExpr::Closure {
-                        func: resolved,
-                        captures: Vec::new(),
-                    })
-                }
+                Ok(ctx.saturated(resolved, Vec::new(), arity, tail_pos))
             } else {
                 Ok(CoreExpr::Var(resolved))
             }
@@ -3993,15 +4000,9 @@ fn lower_expr(
                     }
                     let symbol = mangle_module_symbol(mod_id, false, &sym);
                     return Ok(match ctx.reference_copy(&symbol, span, scope, bag) {
-                        Some((func, Some(arity))) if arity > 0 => CoreExpr::Closure {
-                            func,
-                            captures: Vec::new(),
-                        },
-                        Some((func, _)) => CoreExpr::App {
-                            func,
-                            args: Vec::new(),
-                            is_tail: tail_pos,
-                        },
+                        Some((func, arity)) => {
+                            ctx.saturated(func, Vec::new(), arity.unwrap_or(0), tail_pos)
+                        }
                         None => CoreExpr::Var(symbol),
                     });
                 }
@@ -4054,11 +4055,14 @@ fn lower_expr(
                     BigInt::from_nat(n.clone()).negate(),
                 ))),
                 Expr::Rat(r) => Ok(CoreExpr::Lit(CoreLit::Rat(r.negate()))),
-                _ => Ok(CoreExpr::Prim {
-                    op: PrimOp::Neg,
-                    repr: ctx.operand_repr(span, scope),
-                    args: vec![lower_spanned_expr(ctx, inner, scope, false, bag)?],
-                }),
+                _ => {
+                    ctx.check_arithmetic("`-`", span, scope);
+                    Ok(CoreExpr::Prim {
+                        op: PrimOp::Neg,
+                        repr: ctx.operand_repr(span, scope),
+                        args: vec![lower_spanned_expr(ctx, inner, scope, false, bag)?],
+                    })
+                }
             }
         }
         Expr::Lazy(inner) => lower_lazy_thunk(ctx, inner, scope, bag),
@@ -4141,7 +4145,7 @@ fn lower_expr(
                         && let Some(neq) = ctx.written_neq(span, scope, bag)
                     {
                         let arity = ctx.fn_arities.get(&neq).copied().unwrap_or(2);
-                        return Ok(build_saturated_call(neq, vec![l, r], arity, tail_pos));
+                        return Ok(ctx.saturated(neq, vec![l, r], arity, tail_pos));
                     }
                     if let Some(comparer) = ctx.planned_comparer(kind, span, scope, bag) {
                         return Ok(ctx.planned_operator(op, &comparer, l, r));
@@ -4150,7 +4154,10 @@ fn lower_expr(
                 let repr = match other {
                     BinOp::Concat | BinOp::Cons => OperandRepr::Other,
                     _ if map_binop(*other).compares() => ctx.comparison_repr(span, scope),
-                    _ => ctx.operand_repr(span, scope),
+                    _ => {
+                        ctx.check_arithmetic(&format!("`{}`", other.symbol()), span, scope);
+                        ctx.operand_repr(span, scope)
+                    }
                 };
                 Ok(CoreExpr::Prim {
                     op: map_binop(*other),
@@ -4568,13 +4575,25 @@ fn class_method_target(
     if let Some(typed) = ctx.typed_method(&name, span, scope) {
         return Some(typed);
     }
+    if let Some(method) = ctx.given_standard_method(&name, span, scope) {
+        let arity = ctx.fn_arities.get(&method).copied().unwrap_or(0);
+        return Some((method, arity));
+    }
     let sites = ctx.class_sites.get(&scope.module_id)?.site(
         span?,
         ctx.copies.types_mut(),
         &scope.evidence,
     )?;
-    let sites = &sites;
-    let target = match name.as_str() {
+    if name == "Foldable.foldMap" && sites.get("Foldable") == Some(&"List") {
+        let function = list_fold_map_target(ctx, span, scope);
+        return Some((function.to_owned(), 2));
+    }
+    standard_target(&name, &sites)
+}
+
+/// The builtin for the method `name` of a class of the standard library at the types `sites`.
+fn standard_target(name: &str, sites: &BTreeMap<String, &'static str>) -> Option<(String, usize)> {
+    let target = match name {
         "Arrow.arr" => crate::stdlib::arrow_arr_target(sites).map(|target| (target, 1)),
         "ArrowApply.appA" => crate::stdlib::arrow_apply_target(sites),
         "ArrowZero.zeroArrow" => crate::stdlib::arrow_zero_target(sites),
@@ -4596,15 +4615,12 @@ fn class_method_target(
         // `Foldable` methods on a list use the `List` definitions (Emet ADR 0136).
         "Foldable.foldr" if sites.get("Foldable") == Some(&"List") => Some(("List.foldr", 3)),
         "Foldable.foldl'" if sites.get("Foldable") == Some(&"List") => Some(("List.foldl'", 3)),
-        "Foldable.foldMap" if sites.get("Foldable") == Some(&"List") => {
-            Some((list_fold_map_target(ctx, span, scope), 2))
-        }
-        _ => crate::stdlib::alternative_target(&name, sites),
+        _ => crate::stdlib::alternative_target(name, sites),
     };
     if let Some((func, arity)) = target {
         return Some((func.to_owned(), arity));
     }
-    let (class, op, arity) = match name.as_str() {
+    let (class, op, arity) = match name {
         "Read.read" => ("Read", "__read", 1),
         "show" => ("Show", "__show", 1),
         "Semigroup.append" => ("Semigroup", "append", 2),
@@ -4788,15 +4804,15 @@ fn lower_app_chain(
         return Ok(ctx.apply_comparison(method, args, tail_pos));
     }
     if let Some((func, arity)) = ctx.planned_standard(head, head_span, scope, bag) {
-        return Ok(build_saturated_call(func, args, arity, tail_pos));
+        return Ok(ctx.saturated(func, args, arity, tail_pos));
     }
     if let Some((func, arity)) = ctx.written_standard(head, head_span, scope, bag) {
-        return Ok(build_saturated_call(func, args, arity, tail_pos));
+        return Ok(ctx.saturated(func, args, arity, tail_pos));
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {
         ctx.record_reference(&func, head_span, scope);
         ctx.ensure_typeclass_builtin(&func);
-        return Ok(build_saturated_call(func, args, arity, tail_pos));
+        return Ok(ctx.saturated(func, args, arity, tail_pos));
     }
 
     match head {
@@ -4822,12 +4838,8 @@ fn lower_app_chain(
                 full_args.extend(args);
                 let lifted_name = wf.lifted_name.clone();
                 let arity = wf.own_arity + wf.captures.len();
-                return Ok(build_saturated_call(
-                    ctx.where_fn_name(&lifted_name, head_span, scope),
-                    full_args,
-                    arity,
-                    tail_pos,
-                ));
+                let func = ctx.where_fn_name(&lifted_name, head_span, scope);
+                return Ok(ctx.saturated(func, full_args, arity, tail_pos));
             }
 
             if scope.locals.contains(name) {
@@ -4844,7 +4856,7 @@ fn lower_app_chain(
             //    specialization and the argument, or the dictionary.
             if let Some(method) = ctx.declared_method(name, head_span, scope, bag) {
                 let arity = ctx.fn_arities.get(&method).copied().unwrap_or(args.len());
-                return Ok(build_saturated_call(method, args, arity, tail_pos));
+                return Ok(ctx.saturated(method, args, arity, tail_pos));
             }
             if let Some(cm) = ctx.method_to_class.get(&resolved).cloned() {
                 let inferred_ty = scope.spec_type_map.values().next().cloned().or_else(|| {
@@ -4899,7 +4911,7 @@ fn lower_app_chain(
                 .or_else(|| ctx.number_copy(&resolved, head_span, scope))
             {
                 let arity = ctx.fn_arities.get(&spec_fn).copied().unwrap_or(args.len());
-                return Ok(build_saturated_call(spec_fn, args, arity, tail_pos));
+                return Ok(ctx.saturated(spec_fn, args, arity, tail_pos));
             }
             if ctx.constrained_fns.contains_key(&resolved) {
                 let inferred_ty = scope.spec_type_map.values().next().cloned().or_else(|| {

@@ -43,6 +43,8 @@ pub(super) struct GrowthGraph<F> {
     vertices: BTreeMap<(F, String), usize>,
     edges: Vec<Edge>,
     known: BTreeSet<EdgeKey>,
+    /// The type variables whose values have an operation that no dictionary has.
+    undictionaried: BTreeSet<usize>,
     /// The cycles for the edges so far.
     cycles: Option<Cycles>,
 }
@@ -62,6 +64,7 @@ impl<F> Default for GrowthGraph<F> {
             vertices: BTreeMap::new(),
             edges: Vec::new(),
             known: BTreeSet::new(),
+            undictionaried: BTreeSet::new(),
             cycles: None,
         }
     }
@@ -85,6 +88,58 @@ impl<F: Ord + Clone> GrowthGraph<F> {
             self.edges.push(Edge { from, to, flow });
             self.cycles = None;
         }
+    }
+
+    /// Adds that `function` uses an operation on values of the type `var` that no dictionary
+    /// has.
+    pub(super) fn needs_type(&mut self, function: &F, var: &str) {
+        let vertex = self.vertex(function, var);
+        self.undictionaried.insert(vertex);
+        self.cycles = None;
+    }
+
+    /// Whether the type of a type variable of `function` gets to such an operation.
+    pub(super) fn reaches_type_use(&self, function: &F) -> bool {
+        let mut next: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for edge in &self.edges {
+            next.entry(edge.from).or_default().push(edge.to);
+        }
+        let mut stack: Vec<usize> = self.variables(function).into_iter().map(|v| v.1).collect();
+        let mut seen: BTreeSet<usize> = stack.iter().copied().collect();
+        while let Some(v) = stack.pop() {
+            if self.undictionaried.contains(&v) {
+                return true;
+            }
+            let after = next.get(&v).into_iter().flatten().copied();
+            stack.extend(after.filter(|&w| seen.insert(w)));
+        }
+        false
+    }
+
+    fn named(&self, vertices: &BTreeSet<usize>) -> Vec<(F, String)> {
+        let all = self.vertices.iter();
+        all.filter(|(_, v)| vertices.contains(v))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// All type variables that grow without end.
+    pub(super) fn all_growing(&mut self) -> Vec<(F, String)> {
+        let vertices = self.cycles().growing.keys().copied().collect();
+        self.named(&vertices)
+    }
+
+    /// The type variables on the cycles of `function` that may grow.
+    pub(super) fn cycle(&mut self, function: &F) -> Vec<(F, String)> {
+        let vars = self.variables(function);
+        let maybe = &self.cycles().maybe_growing;
+        let found: BTreeSet<_> = vars.iter().filter_map(|(_, v)| maybe.get(v)).collect();
+        let vertices = maybe
+            .iter()
+            .filter(|(_, edges)| found.contains(edges))
+            .map(|(&v, _)| v)
+            .collect();
+        self.named(&vertices)
     }
 
     fn cycles(&mut self) -> &Cycles {
@@ -245,6 +300,27 @@ mod tests {
             ("g", "f", flow(None, true)),
         ];
         assert_eq!(growth(&calls), (vec![], vec![1, 1]));
+    }
+
+    #[test]
+    fn adr0154_i3_type_use_is_found_through_calls() {
+        let mut graph = GrowthGraph::default();
+        for (from, to) in [("f", "g"), ("g", "h"), ("k", "g")] {
+            graph.add((&from, "a"), (&to, "a"), flow(None, false));
+        }
+        graph.add((&"g", "a"), (&"f", "a"), flow(Some(1), true));
+        graph.needs_type(&"h", "b");
+        assert!(!graph.reaches_type_use(&"k"));
+        graph.needs_type(&"h", "a");
+        assert!(
+            ["f", "g", "h", "k"]
+                .iter()
+                .all(|f| graph.reaches_type_use(f))
+        );
+        let var = |f| (f, "a".to_owned());
+        assert_eq!(graph.cycle(&"f"), vec![var("f"), var("g")]);
+        assert_eq!(graph.cycle(&"k"), vec![]);
+        assert_eq!(graph.all_growing(), vec![]);
     }
 
     #[test]

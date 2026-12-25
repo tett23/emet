@@ -12,7 +12,7 @@ use crate::typesys::bare_name;
 use super::planned::Comparer;
 use super::{
     CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx,
-    OperandRepr, PrimOp, build_saturated_call, standard_name,
+    OperandRepr, PrimOp, standard_name,
 };
 
 /// The types of the values that a program compares by their structure.
@@ -65,6 +65,24 @@ impl Method {
         })
     }
 
+    /// The method that has the name `name` in its class.
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        let all = [
+            Self::Eq,
+            Self::Neq,
+            Self::Compare,
+            Self::Ordering,
+            Self::Min(Tie::First),
+            Self::Max(Tie::First),
+        ];
+        all.into_iter().find(|method| method.names().1 == name)
+    }
+
+    /// Whether the other methods of the class follow from this one.
+    pub(super) const fn is_primary(self) -> bool {
+        matches!(self, Self::Eq | Self::Compare)
+    }
+
     /// The class and the name in it.
     const fn names(self) -> (&'static str, &'static str) {
         match self {
@@ -94,7 +112,7 @@ impl Method {
         }
     }
 
-    const fn kind(self) -> CompareKind {
+    pub(super) const fn kind(self) -> CompareKind {
         match self {
             Self::Eq | Self::Neq => CompareKind::Eq,
             Self::Compare | Self::Ordering | Self::Min(_) | Self::Max(_) => CompareKind::Ord,
@@ -215,7 +233,7 @@ impl LowerCtx {
                 (self.comparison_function(method, &comparer), 2)
             }
         };
-        build_saturated_call(function, args, arity, is_tail)
+        self.saturated(function, args, arity, is_tail)
     }
 
     /// The function for `method` on values of one type, for the places that need a function.
@@ -239,7 +257,7 @@ impl LowerCtx {
         name
     }
 
-    fn comparison(
+    pub(super) fn comparison(
         &mut self,
         method: Method,
         comparer: &Comparer,

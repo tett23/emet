@@ -18,7 +18,7 @@ use crate::typesys::Ty;
 pub use crate::typesys::numbers::NatSide;
 use crate::typesys::numbers::NumberSites;
 
-use super::copies::CopySource;
+use super::copies::{CopySource, Version};
 use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
 
 /// A type in [`super::Comparisons`].
@@ -277,7 +277,8 @@ impl LowerCtx {
         let source = CopySource::Open(function.to_owned());
         let evidence = self.number_evidence((&source, &name), span, &types, scope);
         let at = (scope.module_id.clone(), span);
-        Some(self.copy(source, evidence, &format!("{function}__at"), arity, at))
+        let prefix = format!("{function}__at");
+        Some(self.copy(source, &evidence, &prefix, arity, (at, scope)))
     }
 
     /// Adds the types of the type variables without a constraint that the numbers of the
@@ -351,7 +352,13 @@ impl LowerCtx {
         let evidence = self.number_evidence((&source, name), span, &types, scope);
         let arity = self.fn_arities.get(lifted).copied().unwrap_or(0);
         let at = (scope.module_id.clone(), span);
-        self.copy(source, evidence, &format!("{lifted}__at"), arity, at)
+        self.copy(
+            source,
+            &evidence,
+            &format!("{lifted}__at"),
+            arity,
+            (at, scope),
+        )
     }
 
     /// Keeps the body of the local function `lifted` when a reference may need a copy.
@@ -380,12 +387,13 @@ impl LowerCtx {
         &mut self,
         lifted: &str,
         name: &str,
-        evidence: Evidence,
+        version: Version,
         bag: &mut DiagnosticBag,
     ) -> Option<CoreFunc> {
         let body = self.local_bodies.get(lifted).cloned()?;
         let mut scope = body.scope.clone();
-        scope.evidence.extend(evidence);
+        scope.evidence.extend(version.evidence);
+        scope.dicts.extend(version.dicts);
         scope.growth_of = None;
         scope
             .current_copies
@@ -447,7 +455,7 @@ impl LowerCtx {
 
     /// The method of a number class at `span` for the type of the integers there.
     pub(super) fn typed_method(
-        &self,
+        &mut self,
         canonical: &str,
         span: Option<ByteRange>,
         scope: &FnLowerScope,
@@ -477,6 +485,7 @@ impl LowerCtx {
         if !is_division || !self.class_sites.contains_key(&scope.module_id) {
             return None;
         }
+        self.check_arithmetic(&format!("`{canonical}`"), span, scope);
         let ty = match self.operand_repr(span, scope) {
             OperandRepr::Exact => "Int".to_owned(),
             OperandRepr::Fixed { ty, .. } => ty.to_string(),
@@ -499,7 +508,7 @@ fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
         Some("Rat") => OperandRepr::Rat,
         Some(name) if let Some(width) = FloatWidth::from_name(name) => OperandRepr::Float(width),
         Some(name) => named_repr(name),
-        None if types.is_open(ty) => OperandRepr::Unresolved,
+        None if types.is_open(ty) || types.has_given(ty) => OperandRepr::Unresolved,
         None => OperandRepr::Other,
     }
 }
@@ -515,6 +524,9 @@ pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
     evidence
         .iter()
         .filter_map(|(var, &ty)| {
+            if types.has_given(ty) {
+                return Some((var.clone(), ty));
+            }
             let ty = match type_repr(types, ty) {
                 OperandRepr::Exact => Ty::Int,
                 OperandRepr::Fixed { ty, .. } => Ty::Con(ty.to_string()),

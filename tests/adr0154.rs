@@ -1,6 +1,6 @@
-//! Emet ADR 0154, stage 1: a constrained function whose type variable takes a larger type
-//! each time the function calls itself is rejected with the call that grows. The evaluator
-//! runs these programs.
+//! Emet ADR 0154: a constrained function whose type variable takes a larger type each time the
+//! function calls itself receives dictionaries. Arithmetic on such a type is rejected with the
+//! call that grows.
 
 mod backends;
 #[path = "support/wasmtime.rs"]
@@ -13,7 +13,7 @@ use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
 use emet::diagnostic::DiagnosticBag;
 use emet::syntax::parse_module;
 
-use backends::{FILE, assert_only_tree, assert_rows, results};
+use backends::{FILE, assert_only_tree, assert_rows};
 
 const CONSTANTS: &str = "\
 one :: Int
@@ -32,14 +32,14 @@ fn program(decls: &str, body: &str) -> String {
     format!("{CONSTANTS}{decls}\n\npub main :: Int\nmain = {body}\n")
 }
 
-/// The evaluator gives `want`. The other backends report `function` and its `var`, and the
+/// The evaluator gives `want`. The other backends report the operator `op` on `var`, and the
 /// call `call` that makes the type `ty` out of it.
 #[track_caller]
-fn assert_grows(name: &str, src: &str, want: i64, (function, var): (&str, &str), call: [&str; 2]) {
-    let message = format!("cannot compile `{function}`: type variable `{var}` grows without bound");
+fn assert_rejected(name: &str, src: &str, want: i64, (op, var): (&str, &str), call: [&str; 2]) {
+    let message = format!("cannot compile {op} on type variable `{var}`");
     assert_only_tree(name, src, want, &message);
     let related = format!(
-        "grows without bound: this call uses `{}` at `{}`",
+        "`{var}` grows without bound: this call uses `{}` at `{}`",
         call[0], call[1]
     );
     assert_only_tree(name, src, want, &related);
@@ -63,157 +63,181 @@ data Box a = Box a
 
 ";
 
+/// Two functions that call each other. The first gives the second `arg`.
+fn mutual(arg: &str) -> String {
+    format!(
+        "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : g (n - 1) {arg}\n\n\
+         g :: Eq b => Int -> b -> Bool\ng n x = n <= 0 ? x == x : f (n - 1) (Just x)"
+    )
+}
+
+const VALUE: &str = "app :: (a -> Bool) -> a -> Bool\napp g x = g x\n\n\
+                     f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : app (f (n - 1)) [x]";
+
+const TWO: &str =
+    "f :: Eq a => Int -> a -> a -> Bool\nf n x y = n <= 0 ? x == y : f (n - 1) [x] [y]";
+
 #[test]
-fn adr0154_i1_growing_calls_terminate() {
-    let f = ("f", "a");
-    let list = ["f", "(List a)"];
-    let maybe = ["f", "(Maybe a)"];
-    let bool = |n: u32| format!("int (f {n} one)");
-    for n in [0, 1, 300] {
-        assert_grows("list", &program(LIST, &bool(n)), 1, f, list);
-    }
-    // The type of the argument decides, not the branch that runs.
-    let branch = "f :: Eq a => Bool -> a -> Bool\nf b x = b ? x == x : f True [x]";
-    assert_grows("branch", &program(branch, "int (f True one)"), 1, f, list);
-    let two = "f :: Eq a => Int -> a -> a -> Bool\nf n x y = n <= 0 ? x == y : f (n - 1) [x] [y]";
-    assert_grows("two", &program(two, "int (f 3 one two)"), 0, f, list);
-    let pair = "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : f (n - 1) (x, x)";
-    assert_grows("pair", &program(pair, &bool(3)), 1, f, ["f", "(a, a)"]);
-    let mutual = |arg: &str| {
-        format!(
-            "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : g (n - 1) {arg}\n\n\
-             g :: Eq b => Int -> b -> Bool\ng n x = n <= 0 ? x == x : f (n - 1) (Just x)"
-        )
-    };
-    assert_grows(
-        "mutual",
-        &program(&mutual("[x]"), &bool(3)),
-        1,
-        f,
-        ["g", "(List a)"],
-    );
-    assert_grows(
-        "half",
-        &program(&mutual("x"), &bool(3)),
-        1,
-        f,
-        ["f", "(Maybe b)"],
-    );
-    let value = "app :: (a -> Bool) -> a -> Bool\napp g x = g x\n\n\
-                 f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : app (f (n - 1)) [x]";
-    assert_grows("value", &program(value, &bool(3)), 1, f, list);
-    let lambda = value.replace("(f (n - 1))", "(\\y -> f (n - 1) y)");
-    assert_grows("lambda", &program(&lambda, &bool(3)), 1, f, list);
+fn adr0154_i1_i2_a1_growing_calls_match_evaluator() {
+    let bool = |decls: &str, n: u32| program(decls, &format!("int (f {n} one)"));
     let local = "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? same [x] [x] : f (n - 1) (Just x)\n  \
                  where {\n    same a b = a == b\n  }";
-    assert_grows("where", &program(local, &bool(3)), 1, f, maybe);
-    let ord = "f :: Ord a => Int -> a -> Bool\nf n x = n <= 0 ? x == x && x <= x : f (n - 1) [x]";
-    assert_grows("ord", &program(ord, &bool(3)), 1, f, list);
-    // Only one of the type variables grows.
-    let one_of_two = "f :: (Eq a, Eq b) => Int -> a -> b -> Bool\n\
-                      f n x y = n <= 0 ? x == x && y == y : f (n - 1) x [y]";
-    assert_grows(
-        "one_of_two",
-        &program(one_of_two, "int (f 3 one two)"),
-        1,
-        ("f", "b"),
-        ["f", "(List b)"],
-    );
+    let ord = "f :: Ord a => Int -> a -> a -> Int\n\
+               f n x y = n <= 0 ? int (x == y) + 2 * int (x < y) + 4 * compare y x : f (n - 1) [x] [y]";
+    let methods = "f :: Ord a => Int -> a -> a -> Int\n\
+                   f n x y = n <= 0 ? int (min x y == x) + 2 * int (x /= y) + 4 * int (g compare x y) \
+                   : f (n - 1) [x] [y]\n\n\
+                   g :: (a -> a -> Int) -> a -> a -> Bool\ng c x y = c x y < 0";
+    let one_of_two = "f :: (Eq a, Eq b) => Int -> a -> b -> Int\n\
+                      f n x y = n <= 0 ? (x == x && y == y ? 1 : 0) : f (n - 1) x [y]";
+    let elements = "f :: Eq a => Int -> a -> a -> Int\n\
+                    f n x y = n <= 0 ? List.length (List.nub [x, y, x, y]) + 10 * int (List.elem x [y, x]) \
+                    : f (n - 1) [x] [y]";
+    let branch = "f :: Eq a => Bool -> a -> Bool\nf b x = b ? x == x : f True [x]";
+    let pair = "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : f (n - 1) (x, x)";
+    let two = |x: &str| program(TWO, x);
+    assert_rows(&[
+        ("list_0", bool(LIST, 0), 1),
+        ("list_1", bool(LIST, 1), 1),
+        ("list_300", bool(LIST, 300), 1),
+        ("branch", program(branch, "int (f True one)"), 1),
+        ("two_same", two("int (f 300 one one)"), 1),
+        ("two_other", two("int (f 300 one two)"), 0),
+        ("pair", bool(pair, 3), 1),
+        ("mutual", bool(&mutual("[x]"), 3), 1),
+        ("half", bool(&mutual("x"), 3), 1),
+        ("value", bool(VALUE, 3), 1),
+        (
+            "lambda",
+            bool(&VALUE.replace("(f (n - 1))", "(\\y -> f (n - 1) y)"), 3),
+            1,
+        ),
+        ("where", bool(local, 3), 1),
+        ("ord_less", program(ord, "f 3 one two"), 6),
+        ("ord_same", program(ord, "f 3 one one"), 1),
+        ("methods", program(methods, "f 3 one two"), 7),
+        ("one_of_two", program(one_of_two, "f 3 one two"), 1),
+        (
+            "elements",
+            format!("import std::List\n\n{}", program(elements, "f 3 one two")),
+            12,
+        ),
+    ]);
 }
 
 #[test]
-fn adr0154_i1_growing_classes_terminate() {
+fn adr0154_i1_i2_a1_growing_classes_match_evaluator() {
     let list = "instance Size a => Size (List a) where {\n  size _ [] = 0\n  \
                 size n (x : xs) = size n x + size n xs\n}\n\n\
                 f :: Size a => Int -> a -> Int\nf n x = n <= 0 ? size n x : f (n - 1) [x]";
-    let program_of = |decls: &str, body: &str| program(&format!("{SIZE}{decls}"), body);
-    assert_grows(
-        "class",
-        &program_of(list, "f 3 one"),
-        1,
-        ("f", "a"),
-        ["f", "(List a)"],
-    );
+    let sized = |decls: &str, body: &str| program(&format!("{SIZE}{decls}"), body);
     let nest = "instance (Size a, Size b) => Size (a, b) where {\n  \
                 size n (x, y) = size n x + size n y\n}\n\n\
                 data Nest a = Nil | Cons a (Nest (a, a))\n\n\
                 instance Size a => Size (Nest a) where {\n  size _ Nil = 0\n  \
                 size n (Cons x r) = size n x + size n r\n}";
-    assert_grows(
-        "nest",
-        &program_of(nest, "size 0 (Cons one (Cons (one, two) Nil))"),
-        4,
-        ("size", "a"),
-        ["size", "(a, a)"],
-    );
     let len = "data Nest a = Nil | Cons a (Nest (a, a))\n\n\
                len :: Eq a => Nest a -> Int\nlen Nil = 0\nlen (Cons _ r) = 1 + len r";
-    assert_grows(
-        "len",
-        &program(len, "len (Cons one (Cons (one, two) Nil))"),
-        2,
-        ("len", "a"),
-        ["len", "(a, a)"],
-    );
-}
-
-/// The instance that the types select decides whether these grow, so the limit of the
-/// copies stops them. The diagnostic shows the call that grows.
-#[test]
-fn adr0154_i1_growth_through_an_instance_reaches_the_limit() {
     // An instance needs the one of its upper class before it.
-    let through = |class: &str, (before, after): (&str, &str), stop: &str| {
+    let through = |class: &str, (before, after): (&str, &str)| {
         let decls = format!(
-            "{SIZE}{before}g :: {class} w => Int -> w -> Int\ng n y = size n y\n\n\
+            "{before}g :: {class} w => Int -> w -> Int\ng n y = size n y\n\n\
              instance {class} a => Size (Box a) where {{\n  \
-             size n (Box x) = n <= 0 ? {stop} : g (n - 1) (Box (Box x))\n}}{after}"
+             size n (Box x) = n <= 0 ? 5 : g (n - 1) (Box (Box x))\n}}{after}"
         );
-        program(&decls, "size 3 (Box two)")
+        sized(&decls, "size 3 (Box two)")
     };
     let big = (
         "class Size a => Big a where {\n  big :: a -> Int\n}\n\n\
          instance Big Int where {\n  big n = n\n}\n\n",
         "\n\ninstance Big a => Big (Box a) where {\n  big _ = 1\n}",
     );
-    let sum = "(n < 0 ? (const 5 (x + x)) : 5)";
-    let konst = "const :: Int -> a -> Int\nconst n _ = n\n\n";
-    for (name, src) in [
-        ("instance", through("Size", ("", ""), "5")),
-        ("upper_class", through("Big", big, "5")),
-        ("sum", through("Size", (konst, ""), sum)),
-    ] {
-        assert_only_tree(name, &src, 5, "grows too deep");
-        let call = "`a` may grow without bound: this call uses `g` at `(Box (Box a))`";
-        assert_only_tree(name, &src, 5, call);
-    }
+    let constant = "class Zero a where {\n  zero :: a\n  zeros :: Int -> List a\n  \
+                    zeros n = [zero, zero]\n}\n\n\
+                    instance Zero Int where {\n  zero = 0\n}\n\n\
+                    instance Zero a => Zero (List a) where {\n  zero = [zero]\n}\n\n\
+                    f :: (Eq a, Zero a) => Int -> a -> Int\n\
+                    f n x = n <= 0 ? int (x == zero) + 2 * int (zeros 1 == [x, x]) : f (n - 1) [x]";
+    let lens = "len (Cons one (Cons (one, two) Nil)) + 10 * len (Cons one Nil)";
+    assert_rows(&[
+        ("class", sized(list, "f 3 one"), 1),
+        (
+            "nest",
+            sized(nest, "size 0 (Cons one (Cons (one, two) Nil))"),
+            4,
+        ),
+        ("len", program(len, lens), 12),
+        ("instance", through("Size", ("", "")), 5),
+        ("upper_class", through("Big", big), 5),
+        ("constant", program(constant, "f 2 (one - one)"), 3),
+        ("constant_other", program(constant, "f 2 one"), 0),
+    ]);
 }
 
-/// The type doubles 60 times. The evaluator does not share the parts of a tuple, so it runs
-/// the small one only.
+/// The comparison of a type that grows inside itself.
+#[test]
+fn adr0154_i2_growing_data_is_compared() {
+    let nest = "data Nest a = Nil | Cons a (Nest (a, a)) deriving (Eq, Ord)\n\n\
+                three :: Int -> Nest Int\n\
+                three n = Cons one (Cons (one, two) (Cons ((one, one), (two, n)) Nil))";
+    let body = "int (three one == three one) + 10 * int (three one == three two) \
+                + 100 * int (three one < three two) + 1000 * int (three two /= three one)";
+    let inside = "data Nest a = Nil | Cons a (Nest (a, a)) deriving (Eq)\n\n\
+                  data Pack = Pack Int (Nest Bool) deriving (Eq)";
+    let packs = "int (Pack one (Cons True Nil) == Pack one (Cons True Nil)) \
+                 + 10 * int ([Pack one Nil] == [Pack one (Cons True Nil)])";
+    assert_rows(&[
+        ("nest", program(nest, body), 1101),
+        ("inside", program(inside, packs), 1),
+    ]);
+}
+
+/// Arithmetic needs the type, so the limits stop the copies.
+#[test]
+fn adr0154_i5_arithmetic_through_an_instance_reaches_the_limit() {
+    let sum = "(n < 0 ? (const 5 (x + x)) : 5)";
+    let decls = format!(
+        "{SIZE}const :: Int -> a -> Int\nconst n _ = n\n\n\
+         g :: Size w => Int -> w -> Int\ng n y = size n y\n\n\
+         instance Size a => Size (Box a) where {{\n  \
+         size n (Box x) = n <= 0 ? {sum} : g (n - 1) (Box (Box x))\n}}"
+    );
+    let src = program(&decls, "size 3 (Box two)");
+    assert_only_tree("sum", &src, 5, "grows too deep");
+    let call = "`a` may grow without bound: this call uses `g` at `(Box (Box a))`";
+    assert_only_tree("sum", &src, 5, call);
+}
+
+/// The type doubles 60 times. Only the native code shares the parts of a tuple, so the others
+/// run the small one.
 #[test]
 fn adr0154_i6_a3_doubling_type_uses_little_memory() {
     let double = "f :: Eq a => Int -> a -> Int\nf n x = n <= 0 ? 7 : f (n - 1) (x, x)";
-    let call = ["f", "(a, a)"];
-    assert_grows("double", &program(double, "f 3 one"), 7, ("f", "a"), call);
-    let err = backends::vm_eval(&program(double, "f 60 one")).expect_err("rejected");
-    assert!(err.contains("grows without bound"), "{err}");
+    assert_rows(&[("double", program(double, "f 3 one"), 7)]);
+    let workspace = backends::Workspace::new("double_60");
+    let input = workspace.write("main.emet", &program(double, "f 60 one"));
+    if let Some(run) = backends::native(&workspace, &input) {
+        assert_eq!(run, Ok(7));
+    }
 }
 
 /// Arithmetic on the type variable that grows, and on another one.
 #[test]
-fn adr0154_i5_arithmetic_is_rejected() {
-    for sum in ["y + y == y + y", "x == x"] {
-        let decls = format!(
+fn adr0154_i5_arithmetic_on_growing_type_is_rejected() {
+    let decls = |sum: &str| {
+        format!(
             "f :: (Eq a, Eq b) => Int -> a -> b -> Bool\n\
              f n x y = n <= 0 ? {sum} : f (n - 1) [x] y"
-        );
-        assert_grows(
-            "arithmetic",
-            &program(&decls, "int (f 3 one two)"),
-            1,
-            ("f", "a"),
-            ["f", "(List a)"],
-        );
+        )
+    };
+    let src = |sum: &str| program(&decls(sum), "int (f 0 one two)");
+    assert_rows(&[("other", src("y + y == y + y"), 1)]);
+    let call = ["f", "(List a)"];
+    for (sum, op) in [
+        ("x == x || x + x == x", "`+`"),
+        ("x == x || (-x) == x", "`-`"),
+    ] {
+        assert_rejected("arithmetic", &src(sum), 1, (op, "a"), call);
     }
 }
 
@@ -258,55 +282,189 @@ fn levels(count: usize) -> String {
     program(&decls, "f0 one")
 }
 
-#[test]
-fn adr0154_i1_i3_copies_of_many_levels_stop() {
-    let err = backends::vm_eval(&levels(17)).expect_err("too many copies");
-    assert!(err.contains("E09008"), "{err}");
-    assert!(err.contains("more than 65536 copies"), "{err}");
+/// The last function adds values of its type variable.
+fn levels_with_sum(count: usize) -> String {
+    let last = format!("f{count} _ = 1");
+    let sum = format!("f{count} x = one == two ? drop (x + x) : 1\n\ndrop :: a -> Int\ndrop _ = 1");
+    levels(count).replace(&last, &sum)
 }
 
-#[test]
-fn adr0154_i3_copy_count() {
-    let copies = |src: &str, function: &str| {
-        let mut bag = DiagnosticBag::new();
-        let module = parse_module(FILE, src, &mut bag).expect("parses");
-        let config = BuildConfig {
-            optimize: false,
-            ..BuildConfig::default()
+/// The functions of [`levels`] with the constraints `goals` and another value, which the last
+/// one shows. The native code shows an `Int`, but no list.
+fn levels_with_show(goals: &str) -> String {
+    let mut decls = String::new();
+    for i in 0..=9 {
+        let next = i + 1;
+        let body = if i < 9 {
+            format!("f{next} [x] y + f{next} (Just x) y")
+        } else {
+            "String.length (show y)".to_owned()
         };
-        let art = emit_mcore_ir_artifacts(FILE, src, &module, &config).expect("compiles");
-        let prefix = format!("{function}__ev_");
-        let names = art.core.funcs.iter().map(|f| &f.name);
-        names.filter(|name| name.starts_with(&prefix)).count()
-    };
-    let swap = program(SWAP, "int (f 3 one True)");
-    assert_eq!(copies(&swap, "f"), 2);
-    assert_eq!(copies(&levels(8), "f8"), 256);
-    assert_eq!(copies(&levels(9), "f9"), 512);
+        let _ = write!(
+            decls,
+            "f{i} :: ({goals}) => a -> b -> Int\nf{i} x y = {body}\n\n"
+        );
+    }
+    program(&decls, "f0 one one")
 }
 
-/// The place of the diagnostic is the reference that needs the copy, and the place of the
-/// second one is the call that grows.
+/// A method of a standard class other than `Eq` and `Ord` does not stop the change to
+/// dictionaries.
 #[test]
-fn adr0154_i1_places_of_the_diagnostic() {
-    let src = program(LIST, "int (f 3 one)");
-    let place = |text: &str, part: &str| {
-        let (line, column) = src
-            .lines()
-            .enumerate()
-            .find_map(|(i, l)| Some((i + 1, l.find(text)? + l[l.find(text)?..].find(part)? + 1)))
-            .expect("in the source");
-        format!("{line}:{column}")
+fn adr0154_i1_i2_many_types_with_show() {
+    let src = levels_with_show("Eq a, Show b");
+    assert_eq!(copies(&src, "f9"), (1, 1));
+    assert_rows(&[("show", src, 512)]);
+}
+
+/// A dictionary of `Show` for a list needs a builtin that the native code lacks, although only
+/// the `Int` is shown, so the functions stay copies.
+#[test]
+fn adr0154_i1_i2_builtin_that_a_target_lacks_is_not_in_a_dictionary() {
+    let src = levels_with_show("Show a, Show b");
+    assert_eq!(copies(&src, "f9"), (512, 0));
+    assert_rows(&[("list", src, 512)]);
+}
+
+/// The versions of `function`, and how many of them receive a dictionary.
+fn copies(src: &str, function: &str) -> (usize, usize) {
+    let mut bag = DiagnosticBag::new();
+    let module = parse_module(FILE, src, &mut bag).expect("parses");
+    let config = BuildConfig {
+        optimize: false,
+        ..BuildConfig::default()
+    };
+    let art = emit_mcore_ir_artifacts(FILE, src, &module, &config).expect("compiles");
+    let prefix = format!("{function}__ev_");
+    let funcs = art.core.funcs.iter();
+    let versions: Vec<_> = funcs.filter(|f| f.name.starts_with(&prefix)).collect();
+    let is_given = |f: &&&emet::compiler::mcore::CoreFunc| {
+        f.params.first().is_some_and(|p| p.starts_with("__dict_"))
+    };
+    (versions.len(), versions.iter().filter(is_given).count())
+}
+
+#[test]
+fn adr0154_i1_i3_copy_count() {
+    let swap = program(SWAP, "int (f 3 one True)");
+    assert_eq!(copies(&swap, "f"), (2, 0));
+    assert_eq!(copies(&levels(8), "f8"), (256, 0));
+    assert_eq!(copies(&levels(9), "f9"), (1, 1));
+    assert_eq!(copies(&levels(17), "f17"), (1, 1));
+    assert_eq!(backends::vm_eval(&levels(17)), Ok(1 << 17));
+    // A dictionary has no arithmetic, so these stay copies.
+    let sum = levels_with_sum(9);
+    assert_eq!(copies(&sum, "f9"), (512, 0));
+    assert_eq!(copies(&program(LIST, "int (f 3 one)"), "f"), (1, 1));
+}
+
+/// The place of the diagnostic is the operator, and the place of the second one is the call
+/// that grows.
+#[test]
+fn adr0154_i5_places_of_the_diagnostic() {
+    let src = program(&LIST.replace("x == x", "x + x == x"), "int (f 3 one)");
+    let place = |text: &str| {
+        let mut lines = src.lines().enumerate();
+        let at = lines.find_map(|(i, l)| Some(format!("{}:{}", i + 1, l.find(text)? + 1)));
+        at.expect("in the source")
     };
     let err = backends::vm_eval(&src).expect_err("rejected");
+    for text in ["x + x", "f (n - 1)"] {
+        assert!(err.contains(&format!("{FILE}:{}", place(text))), "{err}");
+    }
     assert!(
-        err.contains(&format!("{FILE}:{}", place("main = ", "f"))),
-        "{err}"
-    );
-    assert!(
-        err.contains(&format!("{FILE}:{}", place("f (n - 1)", "f"))),
+        err.contains("pass the operation as a function argument"),
         "{err}"
     );
     assert_eq!(err.matches("error[").count(), 1, "{err}");
-    assert_eq!(results("places", &src)[0].1, Ok(1));
+}
+
+/// Numbers from a fixed seed.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from((self.0 >> 33) % n).expect("small")
+    }
+
+    fn of<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64)]
+    }
+}
+
+/// Functions `f<at>_<i>` that call each other with larger types, and their calls.
+fn random_group(random: &mut Random, at: usize) -> (String, String) {
+    let count = 1 + random.below(3);
+    let mut decls = String::new();
+    for i in 0..count {
+        let wrap = |random: &mut Random, x: &str| {
+            random
+                .of(&[
+                    "[X]", "Just X", "(X, X)", "Box X", "X", "Pair X 1", "[X, X]",
+                ])
+                .replace('X', x)
+        };
+        let shape = Random(random.0);
+        let (x, y) = (
+            wrap(&mut Random(shape.0), "x"),
+            wrap(&mut Random(shape.0), "y"),
+        );
+        random.below(2);
+        let next = format!("f{at}_{}", random.below(count as u64));
+        let call = match random.below(3) {
+            0 => format!("{next} (n - 1) ({x}) ({y})"),
+            1 => format!("app ({next} (n - 1) ({x})) ({y})"),
+            _ => format!("app (\\z -> {next} (n - 1) ({x}) z) ({y})"),
+        };
+        let test = random.of(&[
+            "x == y",
+            "[x] /= [y]",
+            "x < y",
+            "compare (x, x) (x, y) <= 0",
+            "same x y",
+            "Box x == Box y",
+            "max x y == x",
+        ]);
+        let _ = write!(
+            decls,
+            "f{at}_{i} :: Ord a => Int -> a -> a -> Bool\n\
+             f{at}_{i} n x y = n <= 0 ? {test} : {call}\n  where {{\n    same a b = a == b\n  }}\n\n"
+        );
+    }
+    let args = random.of(&[
+        "one two",
+        "two two",
+        "(K 1 2) (K 1 3)",
+        "[one] []",
+        "True False",
+    ]);
+    (decls, format!("int (f{at}_0 {} {args})", random.below(6)))
+}
+
+#[test]
+fn adr0154_a2_random_growing_programs() {
+    let types = "data Box a = Box a deriving (Eq, Ord)\n\n\
+                 data Pair a = Pair a Int deriving (Eq, Ord)\n\n\
+                 data K = K Int Int\n\n\
+                 instance Eq K where {\n  eq (K a _) (K b _) = a == b\n}\n\n\
+                 instance Ord K where {\n  compare (K a _) (K b _) = compare a b\n}\n\n\
+                 app :: (a -> Bool) -> a -> Bool\napp g x = g x\n\n";
+    let mut random = Random(154);
+    // Each program has several groups, since a build takes much longer than a run.
+    for number in 0..20 {
+        let mut decls = types.to_owned();
+        let mut body = "1".to_owned();
+        for at in 0..10 {
+            let (group, call) = random_group(&mut random, at);
+            decls.push_str(&group);
+            body = format!("2 * ({body}) + {call}");
+        }
+        let src = program(&decls, &body);
+        let want = backends::tree_eval(&src).unwrap_or_else(|e| panic!("{number}: {e}\n{src}"));
+        assert_rows(&[("random", src, want)]);
+    }
 }

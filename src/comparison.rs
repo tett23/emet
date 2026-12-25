@@ -51,6 +51,8 @@ impl PlanId {
 pub(crate) enum CompareNode {
     /// No written instance is reached, so the structure decides (Emet ADR 0147).
     Structural,
+    /// A function that receives the dictionaries of the type compares by them (Emet ADR 0154).
+    Given,
     /// The type is not known, so the types of the values select the instances.
     ByValue,
     /// The method of a written instance, with the types of the variables of its head.
@@ -193,11 +195,12 @@ impl ComparePlans {
         let Some(reaching) = self.reaching.get(&kind) else {
             return false;
         };
-        !reaching.is_empty()
-            && types
-                .constructors(ty)
-                .iter()
-                .any(|name| reaching.contains(*name))
+        types.has_given(ty)
+            || !reaching.is_empty()
+                && types
+                    .constructors(ty)
+                    .iter()
+                    .any(|name| reaching.contains(*name))
     }
 
     /// Whether the values of `ty` have floating-point numbers in them.
@@ -282,6 +285,21 @@ impl ComparePlans {
             } else {
                 CompareNode::Structural
             };
+        }
+        self.expand(ty, kind, types, instances)
+    }
+
+    /// How the values of `ty` are compared by the types inside it, whether or not they reach a
+    /// written instance.
+    pub(crate) fn expand(
+        &mut self,
+        ty: TypeId,
+        kind: CompareKind,
+        types: &mut TypeTable,
+        instances: &InstanceTable,
+    ) -> CompareNode {
+        if types.has_given(ty) && types.parts(ty).is_none() {
+            return CompareNode::Given;
         }
         let class = kind.class();
         match instances.select(types, class, &[ty]) {

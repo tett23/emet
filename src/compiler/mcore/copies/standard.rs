@@ -324,7 +324,7 @@ impl LowerCtx {
         }
         self.references.push(StdReference {
             caller: self.current_fn.clone(),
-            callee: function.to_owned(),
+            callee: self.applied_function(function).to_owned(),
             module_id: scope.module_id.clone(),
             range,
             span: None,

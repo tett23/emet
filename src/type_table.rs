@@ -27,6 +27,9 @@ enum TypeNode {
     /// A type that another function does not fix. It equals no type, not even
     /// another hole.
     Hole,
+    /// The type of a type variable whose instances a function receives as dictionaries
+    /// (Emet ADR 0154).
+    Given(String),
     Con(String),
     App(TypeId, TypeId),
     /// A larger tuple, or a function with an effect or a multiplicity.
@@ -42,6 +45,7 @@ struct Facts {
     depth: u32,
     has_var: bool,
     has_hole: bool,
+    has_given: bool,
     /// A type whose variables are not listed, such as `forall a. T`.
     unknown: bool,
 }
@@ -90,6 +94,7 @@ impl TypeTable {
             depth: a.depth.max(b.depth),
             has_var: a.has_var || b.has_var,
             has_hole: a.has_hole || b.has_hole,
+            has_given: a.has_given || b.has_given,
             unknown: a.unknown || b.unknown,
         };
         let nested = |id: &TypeId| {
@@ -106,6 +111,10 @@ impl TypeTable {
             },
             TypeNode::Hole => Facts {
                 has_hole: true,
+                ..Facts::default()
+            },
+            TypeNode::Given(_) => Facts {
+                has_given: true,
                 ..Facts::default()
             },
             TypeNode::Con(_) | TypeNode::Opaque(_) => Facts::default(),
@@ -131,6 +140,60 @@ impl TypeTable {
     pub(crate) fn is_open(&self, id: TypeId) -> bool {
         let facts = self.fact(id);
         facts.has_var || facts.has_hole || facts.unknown
+    }
+
+    /// The type of the variable `var` of a function that receives its dictionaries.
+    pub(crate) fn given(&mut self, var: &str) -> TypeId {
+        self.add(TypeNode::Given(var.to_owned()))
+    }
+
+    /// Whether `id` has a type that [`TypeTable::given`] makes.
+    pub(crate) fn has_given(&self, id: TypeId) -> bool {
+        self.fact(id).has_given
+    }
+
+    /// Whether `part` is `id` or a part of it.
+    pub(crate) fn contains(&self, id: TypeId, part: TypeId) -> bool {
+        let mut rest = vec![id];
+        while let Some(id) = rest.pop() {
+            if id == part {
+                return true;
+            }
+            match self.node(id) {
+                TypeNode::App(f, a) => rest.extend([*f, *a]),
+                TypeNode::Node(_, parts) => rest.extend(parts),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(crate) fn var(&mut self, name: &str) -> TypeId {
+        self.add(TypeNode::Var(name.to_owned()))
+    }
+
+    /// Replaces the variables by the types that [`TypeTable::given`] makes.
+    pub(crate) fn give_variables(&mut self, id: TypeId) -> TypeId {
+        self.rebuild(id, &mut |table, name| table.given(name))
+    }
+
+    /// The type of the constructor of `id` with a given type for each argument, and the
+    /// arguments of `id`.
+    pub(crate) fn generic(&mut self, id: TypeId) -> (TypeId, Vec<TypeId>) {
+        match self.node(id).clone() {
+            TypeNode::App(f, a) => {
+                let (f, mut args) = self.generic(f);
+                let arg = self.given(&args.len().to_string());
+                args.push(a);
+                (self.add(TypeNode::App(f, arg)), args)
+            }
+            TypeNode::Node(label, args) => {
+                let given = (0..args.len()).map(|i| self.given(&i.to_string()));
+                let given = given.collect();
+                (self.add(TypeNode::Node(label, given)), args)
+            }
+            _ => (id, Vec::new()),
+        }
     }
 
     fn con(&mut self, name: &str) -> TypeId {
@@ -221,7 +284,7 @@ impl TypeTable {
                 let parts = parts.into_iter().map(|p| self.rebuild(p, leaf)).collect();
                 self.add(TypeNode::Node(label, parts))
             }
-            TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => id,
+            TypeNode::Hole | TypeNode::Given(_) | TypeNode::Con(_) | TypeNode::Opaque(_) => id,
         }
     }
 
@@ -268,10 +331,14 @@ impl TypeTable {
             return if previous == ty && !self.fact(ty).has_hole {
                 HeadMatch::Yes
             } else {
-                depends(self.is_open(previous) || self.is_open(ty))
+                let open = |ty| self.is_open(ty) || self.has_given(ty);
+                depends(open(previous) || open(ty))
             };
         }
-        if matches!(self.node(ty), TypeNode::Var(_) | TypeNode::Hole) {
+        if matches!(
+            self.node(ty),
+            TypeNode::Var(_) | TypeNode::Hole | TypeNode::Given(_)
+        ) {
             return HeadMatch::Open;
         }
         match (self.node(pattern), self.node(ty)) {
@@ -340,7 +407,7 @@ impl TypeTable {
                 }
                 TypeNode::App(f, a) => rest.extend([*f, *a]),
                 TypeNode::Node(_, parts) => rest.extend(parts),
-                TypeNode::Var(_) | TypeNode::Hole | TypeNode::Opaque(_) => {}
+                TypeNode::Var(_) | TypeNode::Hole | TypeNode::Given(_) | TypeNode::Opaque(_) => {}
             }
         }
         found
@@ -373,7 +440,7 @@ impl TypeTable {
                 }
                 TypeNode::App(f, a) => rest.extend([*f, *a]),
                 TypeNode::Node(_, parts) => rest.extend(parts),
-                TypeNode::Hole | TypeNode::Con(_) | TypeNode::Opaque(_) => {}
+                TypeNode::Hole | TypeNode::Given(_) | TypeNode::Con(_) | TypeNode::Opaque(_) => {}
             }
         }
         found
@@ -415,6 +482,8 @@ impl TypeTable {
             return;
         }
         match self.node(id) {
+            // A type variable of a local function has the names of the functions around it.
+            TypeNode::Given(name) => out.push_str(name.rsplit('.').next().unwrap_or(name)),
             TypeNode::Var(name) | TypeNode::Opaque(name) => out.push_str(name),
             TypeNode::Hole => out.push('_'),
             TypeNode::Con(name) => out.push_str(match bare_name(name) {

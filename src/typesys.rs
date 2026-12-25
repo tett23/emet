@@ -1811,7 +1811,11 @@ pub(crate) fn concretize_type(
         .map_or_else(Vec::new, |head| concretize_head(class, head, arg))
 }
 
-fn concretize_head(class: &str, head: &str, arg: Option<&str>) -> Vec<(String, &'static str)> {
+pub(crate) fn concretize_head(
+    class: &str,
+    head: &str,
+    arg: Option<&str>,
+) -> Vec<(String, &'static str)> {
     let concrete = match (class, head) {
         ("Alternative" | "MonadPlus", "Maybe") => "Maybe",
         ("Alternative" | "MonadPlus", "List") => "List",
@@ -15223,7 +15227,27 @@ fn record_declared_classes(
         .collect();
     let methods = env.method_classes.clone();
     let data = declared_data(env);
+    let uppers = env
+        .classes
+        .values()
+        .filter_map(|class| {
+            let params = class.params.iter().map(|(name, _)| name.clone()).collect();
+            let uppers = declared_constraints(&class.supers, env);
+            Some((class.declared.clone()?, (params, uppers)))
+        })
+        .collect();
+    let own = env
+        .classes
+        .values()
+        .filter_map(|class| {
+            let constraints = class.method_constraints.iter();
+            let own = constraints.map(|(m, own)| (m.clone(), declared_constraints(own, env)));
+            Some((class.declared.clone()?, own.collect()))
+        })
+        .collect();
     if let Some(sites) = env.resolved_class_sites.as_mut() {
+        sites.declared.uppers = uppers;
+        sites.declared.own = own;
         sites.declared.functions = functions;
         sites.declared.methods = methods;
         sites.declared.data = data;
