@@ -227,7 +227,7 @@ impl LowerCtx {
             Comparison::Default(method, comparer) if args.len() == 2 => {
                 let y = args.remove(1);
                 let x = args.remove(0);
-                return self.comparison(method, &comparer, x, y);
+                return self.comparison(method, &comparer, x, y, false);
             }
             Comparison::Default(method, comparer) => {
                 (self.comparison_function(method, &comparer), 2)
@@ -245,7 +245,7 @@ impl LowerCtx {
         let name = self.fresh(&format!("compare_{}", method.names().1));
         self.comparison_functions.insert(key, name.clone());
         self.fn_arities.insert(name.clone(), 2);
-        let body = self.comparison(method, comparer, var("x"), var("y"));
+        let body = self.comparison(method, comparer, var("x"), var("y"), false);
         self.extra_funcs.push(CoreFunc {
             name: name.clone(),
             is_pub: false,
@@ -263,12 +263,13 @@ impl LowerCtx {
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         let zero = || CoreExpr::Lit(CoreLit::Nat(BigNat::zero()));
         match method {
-            Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y),
-            Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y),
-            Method::Compare => self.planned_order(comparer, x, y),
+            Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y, is_tail),
+            Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y, false),
+            Method::Compare => self.planned_order(comparer, x, y, is_tail),
             Method::Ordering => {
                 let order = self.fresh("order");
                 let is = |op| prim(op, OperandRepr::Exact, var(&order), zero());
@@ -281,12 +282,12 @@ impl LowerCtx {
                         self.ordering_ctor("GT"),
                     ),
                 );
-                let value = self.planned_order(comparer, x, y);
+                let value = self.planned_order(comparer, x, y, false);
                 let_(order, value, body)
             }
             Method::Min(tie) | Method::Max(tie) => {
                 let (a, b) = (self.fresh("a"), self.fresh("b"));
-                let order = self.planned_order(comparer, var(&a), var(&b));
+                let order = self.planned_order(comparer, var(&a), var(&b), false);
                 let is_min = matches!(method, Method::Min(_));
                 // The order for which the result is the argument that equal ones give.
                 let (op, chosen, other) = match (is_min, tie) {

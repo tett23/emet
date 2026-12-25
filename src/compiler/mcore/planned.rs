@@ -311,22 +311,23 @@ impl LowerCtx {
         }
     }
 
-    /// The operator `op` on `x` and `y`.
+    /// The operator `op` on `x` and `y`. Only `==` can be a tail call.
     pub(super) fn planned_operator(
         &mut self,
         op: PrimOp,
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         match op {
-            PrimOp::Eq => self.compare_with(comparer, CompareKind::Eq, x, y, false),
+            PrimOp::Eq => self.compare_with(comparer, CompareKind::Eq, x, y, is_tail),
             PrimOp::Ne => {
                 let equal = self.compare_with(comparer, CompareKind::Eq, x, y, false);
                 if_(equal, bool_lit(false), bool_lit(true))
             }
             _ => {
-                let order = self.planned_order(comparer, x, y);
+                let order = self.planned_order(comparer, x, y, false);
                 prim(op, OperandRepr::Exact, order, order_lit(0))
             }
         }
@@ -338,12 +339,13 @@ impl LowerCtx {
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         if let Comparer::Method(function) = comparer {
             let arity = self.fn_arities.get(function).copied().unwrap_or(2);
-            return self.saturated(function.clone(), vec![x, y], arity, false);
+            return self.saturated(function.clone(), vec![x, y], arity, is_tail);
         }
-        self.compare_with(comparer, CompareKind::Ord, x, y, false)
+        self.compare_with(comparer, CompareKind::Ord, x, y, is_tail)
     }
 
     fn comparer_body(

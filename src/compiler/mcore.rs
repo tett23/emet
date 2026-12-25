@@ -4148,7 +4148,7 @@ fn lower_expr(
                         return Ok(ctx.saturated(neq, vec![l, r], arity, tail_pos));
                     }
                     if let Some(comparer) = ctx.planned_comparer(kind, span, scope, bag) {
-                        return Ok(ctx.planned_operator(op, &comparer, l, r));
+                        return Ok(ctx.planned_operator(op, &comparer, l, r, false));
                     }
                 }
                 let repr = match other {

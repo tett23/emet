@@ -824,7 +824,9 @@ impl LowerCtx {
                     Comparer::Method(self.dictionary_method(primary, &args, &own, &scope)?)
                 }
             };
-            self.comparison(method, &primary, x, y)
+            // A nested value takes one call for each level, as in a function without
+            // dictionaries.
+            self.comparison(method, &primary, x, y, true)
         } else {
             CoreExpr::MatchFail
         };
