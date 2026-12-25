@@ -760,31 +760,6 @@ impl TypeEngine<'_> {
         }
     }
 
-    /// Checks that the function type `actual` of the equation `eq` is the type `expected`,
-    /// and converts its result.
-    pub(super) fn unify_equation(
-        &mut self,
-        eq: &FunEq,
-        actual: &Ty,
-        expected: &Ty,
-        assumptions: &[Pred],
-        local_eqs: &BTreeMap<usize, Ty>,
-    ) {
-        let (result, used) =
-            self.with_nat(|engine| engine.unify_sub(actual, expected, assumptions, local_eqs));
-        if result.is_err() || !used {
-            return;
-        }
-        let (mut actual, mut expected) = (self.resolve(actual), self.resolve(expected));
-        for _ in &eq.params {
-            let (Ty::Fun { ret: a, .. }, Ty::Fun { ret: e, .. }) = (&actual, &expected) else {
-                return;
-            };
-            (actual, expected) = ((**a).clone(), (**e).clone());
-        }
-        self.convert_body(&eq.body, &actual, &expected);
-    }
-
     fn reject_conversion(&mut self, span: ByteRange, actual: &Ty, expected: &Ty) {
         let help = match (actual, expected) {
             (Ty::List(a), Ty::List(e)) if matches!(**a, Ty::Nat) => {

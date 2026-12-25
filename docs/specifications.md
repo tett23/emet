@@ -384,6 +384,7 @@ mSSA VM は、関数の引数の数と異なる数の引数をクロージャに
 `emet` の型システムは、最上位シグネチャ必須と局所 Hindley-Milner 型推論を土台に、高階カインド（HKT）、型クラス、GADTs、ならびに依存型、精製型、および `assume` を最初から統合する（[ADR 0001](adr/0001-language-core-syntax-and-evaluation.md)、[ADR 0003](adr/0003-type-system-hkt-dependent-refinements.md)）。
 
 - **数値階層と基本型**：任意精度数値階層 `Nat <: Int <: Rat`（`List`、`Maybe`、タプル等の共変位置を含む暗黙拡大）と、`Bool`、`Unit`、`Char`、`String`（`List Char` と別型）、`Symbol`、`List a`、`Maybe a`、2 要素以上タプル、および階層に入らない浮動小数点数の `Float` と `Double` を基本型とする。
+- **部分の型**：`case`、`with`、ガード、三項演算子の枝、型注釈の無いローカル関数の等式の結果、リストの要素、`++` の両辺は、一つの型にそろえる。数の型は広いほうにそろえ、そろえられない組は、その位置の `E02101` とする。GADT のパターンが枝の中で等しくする型は、同じ型とみなす。
 - **高階カインド（HKT）**：値型カインド `*`、型構築子カインド `* -> *`、および依存型用値種別（`Int -> * -> *` 等）を静的に検査し、`Functor f`、`Applicative f`、`Monad m`、`Foldable t`、`Traversable t` などの高階型多相を表現する。
 - **型クラスと導出**：`class`（スーパークラス制約およびメソッド型内のエフェクト行を含む）、`instance`（重複および非整合検出）、制約矢印 `=>`、`deriving`（`Eq`, `Ord`, `Show` 等）、および算術制約曖昧性解決の `default`（既定 `Rat`）を提供する。
 標準環境には 34 の標準型クラスを登録する。
