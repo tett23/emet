@@ -1804,7 +1804,9 @@ stdlib/Functor.emet	void	Functor f => (f a) -> (f Unit)
 stdlib/Haskell.emet	fromBool	Bool -> hs::Prelude::Bool
 stdlib/Haskell.emet	fromByteString	ByteString -> hs::Data::ByteString::ByteString
 stdlib/Haskell.emet	fromChar	Char -> hs::Prelude::Char
+stdlib/Haskell.emet	fromDouble	Double -> hs::Prelude::Double
 stdlib/Haskell.emet	fromEither	((Either a) b) -> ((hs::Prelude::Either a) b)
+stdlib/Haskell.emet	fromFloat	Float -> hs::Prelude::Float
 stdlib/Haskell.emet	fromFun	(a -> b) -> ((hs::Prelude::Fn a) b)
 stdlib/Haskell.emet	fromFun2	(a -> (b -> c)) -> ((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c))
 stdlib/Haskell.emet	fromInt	Int -> hs::Prelude::Int
@@ -1820,7 +1822,9 @@ stdlib/Haskell.emet	fromUnit	Unit -> hs::Prelude::Unit
 stdlib/Haskell.emet	toBool	hs::Prelude::Bool -> Bool
 stdlib/Haskell.emet	toByteString	hs::Data::ByteString::ByteString -> ByteString
 stdlib/Haskell.emet	toChar	hs::Prelude::Char -> Char
+stdlib/Haskell.emet	toDouble	hs::Prelude::Double -> Double
 stdlib/Haskell.emet	toEither	((hs::Prelude::Either a) b) -> ((Either a) b)
+stdlib/Haskell.emet	toFloat	hs::Prelude::Float -> Float
 stdlib/Haskell.emet	toFun	((hs::Prelude::Fn a) b) -> a -> b
 stdlib/Haskell.emet	toFun2	((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c)) -> a -> b -> c
 stdlib/Haskell.emet	toInt	hs::Prelude::Int -> Int

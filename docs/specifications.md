@@ -81,6 +81,8 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 | --- | --- |
 | `fromInt`、`toInt` | `Int` と `hs::Prelude::Int` |
 | `fromInteger`、`toInteger` | `Int` と `hs::Prelude::Integer`。大きさの限りが無く、値はいつも同じである |
+| `fromDouble`、`toDouble` | `Double` と `hs::Prelude::Double`。値を変えない |
+| `fromFloat`、`toFloat` | `Float` と `hs::Prelude::Float`。値を変えない |
 | `fromChar`、`toChar` | `Char` と `hs::Prelude::Char` |
 | `fromBool`、`toBool` | `Bool` と `hs::Prelude::Bool` |
 | `fromOrdering`、`toOrdering` | `Int` と `hs::Prelude::Ordering`。`LT`、`EQ`、`GT` が `-1`、`0`、`1` になり、負の数、`0`、正の数が `LT`、`EQ`、`GT` になる |
@@ -103,7 +105,7 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 `toChar` と `toString` は、Unicode のスカラー値でない数（負の数、`0x10FFFF` より大きい数、サロゲート）を評価すると、`mimoid: runtime error 13: character is not a Unicode scalar value` を標準エラー出力に書き、終了コード `70` で止まる。
 `Word`、`Natural`、`Int8` などの固定幅の型には、変換の関数が無い。
 これらの型を使う関数は、`Int` か `Integer` で受け渡しする関数を Haskell の側に書いて使う。
-`Double` と `Float` の変換は [ADR 0146](adr/0146-add-float-and-double-types.md) の実装で足す。
+Haskell の `Rational` は `Double` の別名なので、`fromDouble` と `toDouble` で変換し、Emet の `Rat` には対応しない（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
 
 次は、Emet の型だけの関数にするラッパーの例である。
 

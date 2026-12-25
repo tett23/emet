@@ -10,6 +10,14 @@ pub fromInteger :: Int -> hs::Prelude::Integer
 
 pub toInteger :: hs::Prelude::Integer -> Int
 
+pub fromDouble :: Double -> hs::Prelude::Double
+
+pub toDouble :: hs::Prelude::Double -> Double
+
+pub fromFloat :: Float -> hs::Prelude::Float
+
+pub toFloat :: hs::Prelude::Float -> Float
+
 pub fromChar :: Char -> hs::Prelude::Char
 
 -- Stops the program on a number that is not a Unicode scalar value.

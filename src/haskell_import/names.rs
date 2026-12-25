@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{CompiledHaskellBundle, CompiledHaskellDep, HaskellDataBridge};
+use crate::syntax::FloatWidth;
 use crate::typesys::{Kind, Ty};
 
 const LIST: &str = "Prelude.List";
@@ -269,6 +270,8 @@ fn conversion_of_head(head: &str) -> Option<&'static str> {
     Some(match head {
         "Prelude.Int" => "Int",
         "Prelude.Integer" => "Integer",
+        "Prelude.Double" => "Double",
+        "Prelude.Float" => "Float",
         "Prelude.Char" => "Char",
         "Prelude.Bool" => "Bool",
         "Prelude.Ordering" => "Ordering",
@@ -299,6 +302,8 @@ fn conversion(haskell: &Ty, emet: &Ty) -> Option<&'static str> {
     let name = conversion_of_head(head)?;
     let fits = match (name, emet) {
         ("Int" | "Integer" | "Ordering", Ty::Int | Ty::Nat)
+        | ("Double", Ty::Floating(FloatWidth::F64))
+        | ("Float", Ty::Floating(FloatWidth::F32))
         | ("Char", Ty::Char)
         | ("Bool", Ty::Bool)
         | ("Unit", Ty::Unit)
@@ -379,6 +384,8 @@ fn counterpart(ty: &Ty) -> Option<Ty> {
     let list = |elem| app(con(LIST), [elem]);
     Some(match ty {
         Ty::Int | Ty::Nat => con("Prelude.Int"),
+        Ty::Floating(FloatWidth::F64) => con("Prelude.Double"),
+        Ty::Floating(FloatWidth::F32) => con("Prelude.Float"),
         Ty::Char => con("Prelude.Char"),
         Ty::Bool => con("Prelude.Bool"),
         Ty::Unit => con(UNIT),
@@ -424,6 +431,8 @@ pub(crate) fn operand_help(ty: &Ty, names: &BTreeSet<String>) -> Option<String> 
     }
     let candidates = [
         Ty::Int,
+        Ty::Floating(FloatWidth::F64),
+        Ty::Floating(FloatWidth::F32),
         Ty::Char,
         Ty::Bool,
         Ty::Unit,
