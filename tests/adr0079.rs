@@ -3,6 +3,9 @@
 //! A3 (the specification and the READMEs describe lambdas) is checked by hand, and A4
 //! (the LSP budget) by `bin/budget-check`.
 
+#[path = "support/stdlib_boundary.rs"]
+mod stdlib_boundary;
+
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,9 +19,10 @@ use emet::fmt::format_source;
 use emet::numeric::BigInt;
 use emet::syntax::{BinOp, Decl, EqBody, Expr, Module, Pattern, parse_module};
 use emet::typesys::{
-    CompileBoundary, check_module_with_artifacts, check_module_with_boundary,
-    format_scheme_for_hover, format_ty_for_hover,
+    check_module_with_artifacts, check_module_with_boundary, format_scheme_for_hover,
+    format_ty_for_hover,
 };
+use stdlib_boundary::boundary_of;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -472,14 +476,8 @@ fn top_level_types() -> String {
         let Some(module) = parse_module(&rel, &src, &mut bag) else {
             continue;
         };
-        // Only the standard library can import `std::builtin` (Emet ADR 0156).
-        let boundary = match rel.strip_prefix("stdlib/") {
-            Some(name) if src.contains("import std::builtin") => CompileBoundary::StdlibSelf {
-                self_module: name.trim_end_matches(".emet").replace('/', "."),
-            },
-            _ => CompileBoundary::Standard,
-        };
-        let artifacts = check_module_with_boundary(&rel, &src, &module, &boundary, &mut bag);
+        let artifacts =
+            check_module_with_boundary(&rel, &src, &module, &boundary_of(&rel, &src), &mut bag);
         // `E02126` (Emet ADR 0135) rejects a non-productive cycle and leaves
         // the types as they were.
         if bag.resolve().iter().any(|d| {
