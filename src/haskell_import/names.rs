@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{CompiledHaskellBundle, CompiledHaskellDep};
+use super::{CompiledHaskellBundle, CompiledHaskellDep, HaskellDataBridge};
 use crate::typesys::{Kind, Ty};
 
 const LIST: &str = "Prelude.List";
@@ -100,6 +100,9 @@ pub(crate) struct HaskellTypes {
     kinds: BTreeMap<String, Kind>,
     /// The path to show for each `Ty::Con` name: the one of the module that defines the type.
     shown: BTreeMap<String, String>,
+    /// The data types by `Ty::Con` name, with the constructors that any module exports (Emet
+    /// ADR 0151).
+    data: BTreeMap<String, HaskellDataBridge>,
     /// The names of the Haskell dependencies.
     dependencies: BTreeSet<String>,
 }
@@ -127,6 +130,10 @@ impl HaskellTypes {
                 paths.push(format!("{root}::{last}"));
             }
             for data in &dep.data_types {
+                out.data
+                    .entry(data.qualified_name.clone())
+                    .and_modify(|known| known.merge(data))
+                    .or_insert_with(|| data.clone());
                 out.kinds
                     .insert(data.qualified_name.clone(), data.kind_scheme.kind().clone());
                 for path in &paths {
@@ -152,6 +159,11 @@ impl HaskellTypes {
 
     pub(crate) fn names(&self) -> &BTreeSet<String> {
         &self.names
+    }
+
+    /// The data type with the `Ty::Con` name `name`.
+    pub(crate) fn data(&self, name: &str) -> Option<&HaskellDataBridge> {
+        self.data.get(name)
     }
 
     /// The type that the path `segs` names.
@@ -251,32 +263,73 @@ pub(crate) fn has_haskell_head(ty: &Ty, names: &BTreeSet<String>) -> bool {
     matches!(head_and_args(ty).0, Ty::Con(name) if is_haskell_con(name, names))
 }
 
-/// The part of the name shared by the two conversions between `haskell` and `emet`: `Int` for
-/// `fromInt` and `toInt`.
+/// The part of the name shared by the two conversions of `std::Haskell` for the Haskell type
+/// `head`: `Int` for `fromInt` and `toInt`.
+fn conversion_of_head(head: &str) -> Option<&'static str> {
+    Some(match head {
+        "Prelude.Int" => "Int",
+        "Prelude.Integer" => "Integer",
+        "Prelude.Char" => "Char",
+        "Prelude.Bool" => "Bool",
+        "Prelude.Ordering" => "Ordering",
+        UNIT => "Unit",
+        TEXT => "Text",
+        BYTE_STRING => "ByteString",
+        LIST => "List",
+        "Prelude.Maybe" => "Maybe",
+        "Prelude.Either" => "Either",
+        "Prelude.Tuple2" => "Pair",
+        "Prelude.Tuple3" => "Triple",
+        FN => "Fun",
+        _ => return None,
+    })
+}
+
+/// [`conversion_of_head`] for the conversions between `haskell` and `emet`.
 fn conversion(haskell: &Ty, emet: &Ty) -> Option<&'static str> {
     let (Ty::Con(head), args) = head_and_args(haskell) else {
         return None;
     };
-    let is_char_list =
-        head == LIST && matches!(args.as_slice(), [Ty::Con(c)] if c == "Prelude.Char");
-    Some(match (head.as_str(), emet) {
-        ("Prelude.Int", Ty::Int | Ty::Nat) => "Int",
-        ("Prelude.Integer", Ty::Int | Ty::Nat) => "Integer",
-        ("Prelude.Char", Ty::Char) => "Char",
-        ("Prelude.Bool", Ty::Bool) => "Bool",
-        ("Prelude.Ordering", Ty::Int | Ty::Nat) => "Ordering",
-        (UNIT, Ty::Unit) => "Unit",
-        (_, Ty::String) if is_char_list => "String",
-        (TEXT, Ty::Con(c)) if c == "Text" => "Text",
-        (BYTE_STRING, Ty::Con(c)) if c == "ByteString" => "ByteString",
-        (LIST, Ty::List(_)) => "List",
-        ("Prelude.Maybe", Ty::Maybe(_)) => "Maybe",
-        ("Prelude.Either", Ty::App(..)) if is_either(emet) => "Either",
-        ("Prelude.Tuple2", Ty::Tuple(ts)) if ts.len() == 2 => "Pair",
-        ("Prelude.Tuple3", Ty::Tuple(ts)) if ts.len() == 3 => "Triple",
-        (FN, Ty::Fun { .. }) => "Fun",
-        _ => return None,
-    })
+    if head == LIST
+        && *emet == Ty::String
+        && matches!(args.as_slice(), [Ty::Con(c)] if c == "Prelude.Char")
+    {
+        return Some("String");
+    }
+    let name = conversion_of_head(head)?;
+    let fits = match (name, emet) {
+        ("Int" | "Integer" | "Ordering", Ty::Int | Ty::Nat)
+        | ("Char", Ty::Char)
+        | ("Bool", Ty::Bool)
+        | ("Unit", Ty::Unit)
+        | ("List", Ty::List(_))
+        | ("Maybe", Ty::Maybe(_))
+        | ("Fun", Ty::Fun { .. }) => true,
+        ("Text" | "ByteString", Ty::Con(c)) => c == name,
+        ("Either", _) => is_either(emet),
+        ("Pair", Ty::Tuple(ts)) => ts.len() == 2,
+        ("Triple", Ty::Tuple(ts)) => ts.len() == 3,
+        _ => false,
+    };
+    fits.then_some(name)
+}
+
+/// The help for a `case` or an equation that lacks a `_` for the values of the Haskell type
+/// `name` (Emet ADR 0151). `has_constructors` tells whether Emet can use some constructor.
+pub(crate) fn wildcard_help(name: &str, has_constructors: bool) -> String {
+    if has_constructors {
+        return format!(
+            "Haskell type `{name}` has constructors that Emet cannot match; add a `_` branch"
+        );
+    }
+    let convert = conversion_of_head(name)
+        .map(|part| format!("Haskell.to{part}"))
+        .filter(|function| crate::stdlib::lookup_by_canonical(function).is_some())
+        .map_or_else(
+            || "add".to_owned(),
+            |function| format!("convert with `{function}` from `std::Haskell`, or add"),
+        );
+    format!("Haskell type `{name}` has no constructors that Emet can match; {convert} a `_` branch")
 }
 
 fn is_either(ty: &Ty) -> bool {
