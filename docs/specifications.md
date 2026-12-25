@@ -1020,7 +1020,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   | `Function` | `bracket` `bracketEither` `bracketExcept` |
 
   クラスのメソッドと、入出力や効果の関数は、この表に含めない。
-  mSSA VM は、同じ関数の多くと、`List.range`、`String.fromInt`、`String.fromNat`、`Bits` の全ての関数、`div`、`mod`、`quot`、`rem` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8` の関数は、mSSA VM では全て動く。
+  mSSA VM は、同じ関数の多くと、`List.range`、`String.fromInt`、`String.fromNat`、`Bits` の全ての関数、`div`、`mod`、`quot`、`rem` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8`、`Ratio` の関数と、`Int.toRat`、`String.fromRat` は、mSSA VM では全て動く。
   拒む診断は ``error[E09008]: `Ratio.floor` is not supported on this target`` の形で、利用者のソースコードの中の参照を指す。`Float` と `Double` の関数とメソッドのうち `Rat` が要るものは、`E09002` になる。標準ライブラリの本体を通して届くときは、利用者が書いた最初の関数の参照を指す。
   一度のビルドは、入口から届く参照のうち拒むものを、位置の順に全て報告する。入口から届かない関数の中の参照は拒まない。`emet check` と `--emit mcore-ir` は、対象を決めないので拒まない。
 - **文字列の長さと連結**（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）：`String.length`、`String.take`、`String.drop` は、どの経路でも Unicode のスカラー値を数える。

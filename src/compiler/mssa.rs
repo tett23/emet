@@ -30,6 +30,7 @@ use crate::numeric::{
 };
 use crate::packed::builtins::{dispatch_packed_builtin, vm_builtin};
 use crate::packed::{ByteSlice, TextSlice};
+use crate::ratio::{RatFunction, RatResult};
 use crate::syntax::{BinOp, FloatWidth, TypeExpr};
 
 mod bytes;
@@ -1260,6 +1261,8 @@ enum VmIntrinsic {
     RatRecip,
     /// `fromRational` and `realToFrac` for `Rat`.
     ToRat,
+    /// A function of `std::Ratio`, `Int.toRat`, or `String.fromRat` (Emet ADR 0157).
+    Rat(RatFunction),
     /// The conversion of an `Int` or a `Nat` to a fixed-width integer.
     ToFixed(FixedTy),
     StringLength,
@@ -1310,6 +1313,7 @@ impl VmIntrinsic {
             Self::FixedWidth(_, arity) => arity,
             Self::ToFixed(_) | Self::RatRecip | Self::ToRat => 1,
             Self::Floating(_, op) => op.arity(),
+            Self::Rat(function) => function.arity(),
         }
     }
 
@@ -1405,6 +1409,7 @@ impl VmIntrinsic {
             "Float.__read" => Self::Floating(FloatWidth::F32, FloatOp::Read),
             "Double.__read" => Self::Floating(FloatWidth::F64, FloatOp::Read),
             _ if let Some((width, op)) = floating::function(name) => Self::Floating(width, op),
+            _ if let Some(function) = RatFunction::from_name(name) => Self::Rat(function),
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 Self::CategoryKleisliId(monad)
             }
@@ -2035,6 +2040,24 @@ impl<'a> Vm<'a> {
                 self.metered(|meter| x.to_rat(meter)).map(VmVal::Rat)
             }
             (VmIntrinsic::ToRat, [value]) => vm_rat(value).map(VmVal::Rat),
+            (VmIntrinsic::Rat(function), args) => {
+                let args = args.iter().map(vm_rat).collect::<Result<Vec<_>, _>>()?;
+                let mut meter = self.remaining_steps();
+                let result = function.apply(&args, &mut meter);
+                self.steps += meter.spent();
+                let result = result
+                    .ok_or_else(|| vm_err("E02101", "wrong number of arguments"))?
+                    .map_err(|err| vm_err(err.code(), err.to_string()))?;
+                Ok(match result {
+                    RatResult::Rat(x) => VmVal::Rat(x),
+                    RatResult::Int(n) => VmVal::Int(n),
+                    RatResult::Maybe(x) => bytes::maybe(x.map(VmVal::Rat)),
+                    RatResult::Split(n, x) => {
+                        VmVal::Tuple(vec![VmVal::Int(n), VmVal::Rat(x)].into())
+                    }
+                    RatResult::Text(text) => VmVal::String(text),
+                })
+            }
             (VmIntrinsic::FixedWidth(name, _), args) => {
                 let args: Option<Vec<BigInt>> = args.iter().map(vm_int).collect();
                 let result = args
