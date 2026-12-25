@@ -126,12 +126,19 @@ fn literal(expr: &Expr) -> Option<BigInt> {
 
 /// The value of the literal `expr` of a floating-point type. The sign of a negative number
 /// belongs to it.
-fn floating_literal(numbers: &NumberSites, expr: &Spanned<Expr>) -> Option<Floating> {
-    if let Some(Ty::Floating(width)) = numbers.literals.get(&expr.span) {
-        return floating::literal(*width, &expr.node).ok();
+fn floating_literal(
+    numbers: &NumberSites,
+    expr: &Spanned<Expr>,
+    repr: &dyn Fn(&Ty) -> OperandRepr,
+) -> Option<Floating> {
+    if let Some(ty) = numbers.literals.get(&expr.span) {
+        return match repr(ty) {
+            OperandRepr::Float(width) => floating::literal(width, &expr.node).ok(),
+            _ => None,
+        };
     }
     match &expr.node {
-        Expr::Neg(inner) => floating_literal(numbers, inner).map(Floating::negate),
+        Expr::Neg(inner) => floating_literal(numbers, inner, repr).map(Floating::negate),
         _ => None,
     }
 }
@@ -396,7 +403,7 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<LoweredNumber> {
         let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
-        if let Some(literal) = floating_literal(numbers, expr) {
+        if let Some(literal) = floating_literal(numbers, expr, &|ty| self.ty_repr(ty, scope)) {
             return Some(LoweredNumber::Literal(CoreExpr::Lit(CoreLit::Floating(
                 literal,
             ))));

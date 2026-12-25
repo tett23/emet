@@ -47,6 +47,15 @@ impl NumberTy {
         }
     }
 
+    /// The floating-point type in the environment `env`.
+    pub(super) fn width(&self, env: &Env, classes: &ClassRuntime) -> Option<FloatWidth> {
+        match self {
+            Self::Floating(width) => Some(*width),
+            Self::Fixed(_) => None,
+            Self::Open(var) => FloatWidth::from_name(&classes.type_name(var, env.evidence()?)?),
+        }
+    }
+
     /// The name of the builtin for the method `canonical` at this type.
     pub(super) fn method(
         &self,
@@ -57,12 +66,7 @@ impl NumberTy {
         if let Some(ty) = self.resolve(env, classes) {
             return has_range(canonical).then(|| typed_name(canonical, ty));
         }
-        let width = match self {
-            Self::Floating(width) => *width,
-            Self::Fixed(_) => return None,
-            Self::Open(var) => FloatWidth::from_name(&classes.type_name(var, env.evidence()?)?)?,
-        };
-        floating::method_name(canonical, width)
+        floating::method_name(canonical, self.width(env, classes)?)
     }
 }
 
@@ -92,6 +96,15 @@ pub(super) fn lower_numbers(
     if let Some(Ty::Floating(width)) = numbers.literals.get(&expr.span) {
         let literal = floating::literal(*width, &expr.node).ok()?;
         return Some(EvalExprRef::new(EvalExpr::Floating(literal)));
+    }
+    if let Some(ty) = numbers.literals.get(&expr.span) {
+        let round = |width| floating::literal(width, &expr.node).ok();
+        return Some(EvalExprRef::new(EvalExpr::OpenLiteral {
+            ty: NumberTy::new(ty)?,
+            float: round(FloatWidth::F32)?,
+            double: round(FloatWidth::F64)?,
+            exact: lower_selected_expr(expr, locals, ctx),
+        }));
     }
     if let Some(ty) = numbers.nat_to_fixed.get(&expr.span) {
         let value = lower_selected_expr(expr, locals, ctx);

@@ -9,6 +9,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode};
 use crate::haskell_import::names;
 use crate::syntax::{BinOp, Decl, Expr, Module, Spanned};
 
+use super::floats::LiteralVar;
 use super::{
     ClassConstraint, InstanceInfo, Kind, LinExpr, Pred, Scheme, Ty, TypeEngine, TypeEnv,
     decompose_app, expr_to_lin_opt, expr_to_pred, head_con_name, match_instance_arg,
@@ -239,9 +240,13 @@ impl TypeEngine<'_> {
     ) -> (Ty, BTreeMap<String, Ty>) {
         let (assumed, ty, vars) = self.rigidify_scheme(scheme);
         self.assumed_classes.extend(assumed);
-        for var in vars.values() {
+        for (name, var) in &vars {
             if let Ty::Skolem { id, .. } = var {
                 self.signature_vars.insert(*id, function.to_owned());
+                if let Some(literals) = &scheme.literals {
+                    self.literal_vars
+                        .insert(*id, LiteralVar::new(literals, name));
+                }
             }
         }
         (ty, vars)

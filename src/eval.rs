@@ -502,6 +502,14 @@ enum EvalExpr {
         value: EvalExprRef,
         ty: integers::NumberTy,
     },
+    /// A numeric literal whose type is a type variable (Emet ADR 0146).
+    OpenLiteral {
+        ty: integers::NumberTy,
+        float: Floating,
+        double: Floating,
+        /// The value for another type.
+        exact: EvalExprRef,
+    },
     /// A method whose result depends on the range of a type that is known at run time
     /// (Emet ADR 0144).
     NumberMethod {
@@ -6212,6 +6220,25 @@ impl<'a> Machine<'a> {
                     tail: tail && ty.is_none(),
                 })
             }
+            EvalExpr::OpenLiteral {
+                ty,
+                float,
+                double,
+                exact,
+            } => match ty.width(&env, &self.program.classes) {
+                Some(width) => Ok(Control::ApplyVal {
+                    val: RuntimeVal::Floating(match width {
+                        FloatWidth::F32 => *float,
+                        FloatWidth::F64 => *double,
+                    }),
+                    tail,
+                }),
+                None => Ok(Control::Eval {
+                    expr: exact.clone(),
+                    env,
+                    tail,
+                }),
+            },
             EvalExpr::NumberMethod {
                 canonical,
                 arity,
@@ -18215,12 +18242,23 @@ fn try_match_pattern_into(
                     EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
                     RuntimeVal::Int(b),
                 ) => match_number(a.checked_cmp(b, &mut &*meter)),
+                // A literal of a type variable matches the numbers of each type.
+                (
+                    EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
+                    RuntimeVal::Rat(b),
+                ) => match_number(BigRat::from_int(a.clone()).checked_cmp(b, &mut &*meter)),
                 (
                     EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
                     RuntimeVal::Floating(b),
                 ) => match_floating(&BigRat::from_int(a.clone()), *b, meter),
                 (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Floating(b)) => {
                     match_floating(a, *b, meter)
+                }
+                (
+                    EvalPattern::Rat(a) | EvalPattern::NegRat(a),
+                    RuntimeVal::Nat(_) | RuntimeVal::Int(_),
+                ) if let Some(b) = to_numeric(val) => {
+                    match_number(a.checked_cmp(&b.widen_to_rat(), &mut &*meter))
                 }
                 (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Rat(b)) => {
                     match_number(a.checked_cmp(b, &mut &*meter))

@@ -446,6 +446,163 @@ r = 1
     rejects(decls, "Rat", "1.5 + r + x", &["E02101"], "Double");
 }
 
+/// A literal in the place of a type variable has the type that a caller gives the variable.
+#[test]
+fn adr0146_i2_literals_of_type_variables() {
+    let decls = "\
+half :: Fractional a => a -> a
+half x = x / 2
+
+-- The constraint of `RealFrac` has `Fractional` and `Num` above it.
+tenth :: RealFrac a => a
+tenth = 0.1
+
+next :: Num a => a -> a
+next x = 1 + x * 2
+
+-- The calls give their types to the literals of `half`.
+quarter :: Fractional a => a -> a
+quarter x = half (half x)
+
+minus :: Num a => a
+minus = -0
+
+parts :: Fractional a => a -> List a
+parts x = [1.5, x, -2]
+
+box :: Num a => Bool -> Maybe a
+box b = b ? Just 3 : Nothing
+
+unbox :: Maybe Int -> Int
+unbox m = case m of { Just x -> x; Nothing -> n }
+
+pair :: (Num a, Fractional b) => (a, b)
+pair = (3, 0.5)
+
+name :: (Eq a, Num a) => a -> Int
+name x = case x of {
+  0 -> 1
+  -1 -> 2
+  _ -> 3
+}
+
+kind :: (Eq a, Fractional a) => a -> Int
+kind 0.1 = 1
+kind 2 = 2
+kind _ = 3
+
+isLarge :: (Ord a, Num a) => a -> Bool
+isLarge x = x > 100
+
+local :: Fractional a => a -> a
+local x = go x
+  where {
+    go :: Fractional b => b -> b
+    go y = y + 0.1
+  }
+
+r :: Rat
+r = 3
+
+n :: Int
+n = 3
+";
+    shows(
+        decls,
+        &[
+            ("Double", "half 3", "1.5"),
+            ("Float", "half 3", "1.5"),
+            ("Rat", "half r", "3/2"),
+            ("Double", "quarter 3", "0.75"),
+            ("Rat", "quarter r", "3/4"),
+            ("Double", "tenth", "0.1"),
+            ("Float", "tenth", "0.1"),
+            ("Rat", "tenth", "1/10"),
+            ("Int", "next n", "7"),
+            ("Double", "next 0.1", "1.2"),
+            ("Double", "minus", "-0.0"),
+            ("Float", "Fractional.recip minus", "-Infinity"),
+            ("List Double", "parts 0", "[1.5, 0.0, -2.0]"),
+            ("Maybe Float", "box True", "Just 3.0"),
+            ("Int", "unbox (box True)", "3"),
+            ("(Int, Float)", "pair", "(3, 0.5)"),
+            ("Int", "name (0 - Double.infinity)", "3"),
+            ("Int", "name (Num.negate (0.0 * Double.sqrt 2))", "1"),
+            ("Int", "name (Num.negate (Float.sqrt 1))", "2"),
+            ("Int", "name (n - 3)", "1"),
+            ("Int", "name (r - 4)", "2"),
+            ("Int", "kind (0.2 / Double.sqrt 4)", "1"),
+            ("Int", "kind (Float.sqrt 4)", "2"),
+            ("Int", "kind (r / 30)", "1"),
+            ("Int", "kind (r - 1)", "2"),
+            ("Bool", "isLarge (Double.sqrt 10201)", "True"),
+            ("Bool", "isLarge n", "False"),
+            ("Double", "local 0.2", "0.30000000000000004"),
+            ("Rat", "local r", "31/10"),
+        ],
+    );
+    // A `Float` literal is not rounded to a `Double` first.
+    shows(
+        "tie :: Fractional a => a\ntie = 1.000000059604644775390625867361737988403547205962240695953369140625\n",
+        &[
+            ("Float", "tie", "1.0000001"),
+            ("Double", "tie", "1.0000000596046448"),
+        ],
+    );
+    rejects(
+        "f :: Num a => a -> a\nf x = x + 0.5\n",
+        "Int",
+        "1",
+        &["E02101"],
+        "",
+    );
+    rejects("f :: a -> a\nf x = 1\n", "Int", "1", &["E02101"], "");
+}
+
+/// No literal has a type with a written instance of `Num` or a fixed-width integer type.
+#[test]
+fn adr0146_i2_callers_with_other_types_are_rejected() {
+    let decls = "\
+data V = V Int
+
+instance Num V where {
+  abs x = x
+  negate x = x
+  signum x = x
+}
+
+next :: Num a => a -> a
+next x = x + 1
+
+-- `twice` has the literal of a function that is defined after it.
+twice :: Num b => b -> b
+twice y = later (later y)
+
+later :: Num a => a -> a
+later x = next x
+
+same :: Num a => a -> a
+same x = Num.abs x
+
+w :: Word8
+w = 1
+";
+    let import = "import std::Word\n\n";
+    let decls = format!("{import}{decls}");
+    for (ty, expr) in [
+        ("V", "next (V 1)"),
+        ("V", "twice (V 1)"),
+        ("Word8", "next w"),
+        ("Word8", "twice w"),
+    ] {
+        rejects(&decls, ty, expr, &["E02101"], "numeric literal");
+    }
+    let src =
+        format!("{IMPORTS}{decls}\npub v :: V\nv = same (V 1)\n\npub u :: Word8\nu = same w\n");
+    let bag = check(&src);
+    assert!(!bag.has_errors(false), "{}", render(&bag, &src));
+}
+
 #[test]
 fn adr0146_i3_results_are_correctly_rounded() {
     let decls = "\

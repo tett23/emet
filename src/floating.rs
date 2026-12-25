@@ -682,6 +682,28 @@ pub(crate) fn is_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` has a numeric literal that can take its type from the place of `expr`, or may
+/// have one in an argument.
+pub(crate) fn has_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nat(_) | Expr::Rat(_) | Expr::App(..) => true,
+        Expr::Neg(inner) => has_literal(&inner.node),
+        Expr::BinOp { lhs, rhs, .. } => has_literal(&lhs.node) || has_literal(&rhs.node),
+        Expr::List(parts) | Expr::Tuple(parts) => parts.iter().any(|part| has_literal(&part.node)),
+        _ => false,
+    }
+}
+
+/// Whether the literal `expr` has a point or an exponent in it.
+pub(crate) fn has_fraction(expr: &Expr) -> bool {
+    match expr {
+        Expr::Rat(_) => true,
+        Expr::Neg(inner) => has_fraction(&inner.node),
+        Expr::BinOp { lhs, rhs, .. } => has_fraction(&lhs.node) || has_fraction(&rhs.node),
+        _ => false,
+    }
+}
+
 /// The exact value of `expr`, for which [`is_literal`] holds.
 fn exact(expr: &Expr, meter: &mut impl WorkMeter) -> Result<NumericValue, NumericError> {
     let invalid = |message: &str| NumericError::InvalidLiteral(message.to_owned());

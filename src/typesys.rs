@@ -8,6 +8,7 @@ mod floats;
 pub(crate) mod numbers;
 mod typeclassopedia;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use crate::syntax::{
 };
 use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
+use floats::{LiteralRef, LiteralVar, LiteralVars};
 use numbers::{NumberSites, PendingNumbers};
 
 // ============================================================================
@@ -1483,6 +1485,9 @@ pub struct Scheme {
     pub var_kinds: BTreeMap<String, Kind>,
     pub kind_vars: Vec<usize>,
     pub ty: Ty,
+    /// The type variables for which the function has numeric literals. `None` for a name that
+    /// is no function with a signature.
+    pub(crate) literals: Option<Arc<LiteralVars>>,
 }
 
 impl Scheme {
@@ -1494,6 +1499,7 @@ impl Scheme {
             var_kinds: BTreeMap::new(),
             kind_vars: Vec::new(),
             ty,
+            literals: None,
         }
     }
 }
@@ -2030,6 +2036,9 @@ struct TypeEnv {
     /// The classes of the methods in scope that are not of the standard library, by
     /// their [`declared_name`] (Emet ADR 0155).
     method_classes: BTreeMap<String, String>,
+    /// The references to functions with type variables, which may have numeric literals for
+    /// them (Emet ADR 0146).
+    literal_refs: RefCell<Vec<LiteralRef>>,
 }
 
 impl TypeEnv {
@@ -2064,6 +2073,7 @@ impl TypeEnv {
             haskell_type_paths: BTreeMap::new(),
             haskell_params: BTreeMap::new(),
             method_haskell_vars: None,
+            literal_refs: RefCell::default(),
             default_types: vec![Ty::Rat],
             imported_typeclassopedia_data: BTreeSet::new(),
             newtypes: BTreeMap::new(),
@@ -3676,6 +3686,7 @@ impl BaseTypeEnv {
                         kind_vars: Vec::new(),
                         constraints,
                         ty: mty,
+                        literals: None,
                     },
                 );
             }
@@ -4113,6 +4124,7 @@ impl BaseTypeEnv {
                 kind_vars: Vec::new(),
                 constraints: Vec::new(),
                 ty: fun_pure(Ty::Bool, Ty::Bool),
+                literals: None,
             },
         );
 
@@ -4547,6 +4559,7 @@ impl BaseTypeEnv {
                 kind_vars: Vec::new(),
                 constraints: vec![cc("Coercible", vec![var_a.clone(), var_b.clone()])],
                 ty: fun_pure(var_a.clone(), var_b.clone()),
+                literals: None,
             },
         );
         let sum_a = app_con1("Sum", var_a.clone());
@@ -6213,6 +6226,7 @@ fn lower_scheme_cx(ty: &TypeExpr, cx: &LowerCx<'_>) -> Scheme {
         kind_vars: Vec::new(),
         constraints,
         ty: lower_ty(cur, cx),
+        literals: None,
     }
 }
 
@@ -6477,6 +6491,7 @@ fn stdlib_scheme_aliases(sig_str: &str, type_synonyms: &BTreeMap<String, Synonym
         kind_vars: Vec::new(),
         constraints: Vec::new(),
         ty: Ty::Unit,
+        literals: None,
     }
 }
 
@@ -7264,6 +7279,11 @@ struct TypeEngine<'a> {
     generalized_vars: BTreeMap<usize, Ty>,
     /// The type variables of these signatures, with the names of the functions.
     signature_vars: BTreeMap<usize, String>,
+    /// The type variables of these signatures for which a literal can stand, with the
+    /// functions and the names there (Emet ADR 0146).
+    literal_vars: BTreeMap<usize, LiteralVar>,
+    /// The types of the references to functions that may have literals for them.
+    pending_literals: Vec<(ByteRange, LiteralVar, Ty)>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
     pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
     /// The references to the standard library, by their last name (Emet ADR 0156).
@@ -7444,6 +7464,8 @@ impl<'a> TypeEngine<'a> {
             pending_classes: Vec::new(),
             assumed_classes: Vec::new(),
             signature_vars: BTreeMap::new(),
+            literal_vars: BTreeMap::new(),
+            pending_literals: Vec::new(),
             generalized_vars: BTreeMap::new(),
             pending_calls: Vec::new(),
             standard_refs: BTreeMap::new(),
@@ -8438,6 +8460,12 @@ impl<'a> TypeEngine<'a> {
             });
         }
         self.numbers.reference(span, &map);
+        if let Some(function) = &scheme.literals {
+            for (name, ty) in &map {
+                let var = LiteralVar::new(function, name);
+                self.pending_literals.push((span, var, ty.clone()));
+            }
+        }
         // The types of a local function are those of its numbers (see [`Self::generalize`]).
         let is_local = scheme.constraints.iter().any(|c| {
             let mut vars = BTreeSet::new();
@@ -8859,6 +8887,7 @@ impl<'a> TypeEngine<'a> {
             kind_vars,
             constraints,
             ty: replace_metas_with_vars_and_rows(&resolved, &map, &row_map),
+            literals: None,
         }
     }
 
@@ -12145,6 +12174,7 @@ impl<'a> TypeEngine<'a> {
                         kind_vars: Vec::new(),
                         constraints: Vec::new(),
                         ty: bound_ty,
+                        literals: None,
                     },
                 );
                 true
@@ -12207,6 +12237,9 @@ impl<'a> TypeEngine<'a> {
                 if let Some(width) = floats::width_of(&exp) {
                     return self.check_floating_pattern(width, pat, span);
                 }
+                if self.literal_at(&exp, false) {
+                    return true;
+                }
                 if numbers::fixed_ty(&exp).is_some_and(|ty| ty.signed || pty == Ty::Nat) {
                     return true;
                 }
@@ -12220,6 +12253,10 @@ impl<'a> TypeEngine<'a> {
                 if let Some(width) = floats::width_of(&exp) {
                     self.note_operands(span, &exp, None);
                     return self.check_floating_pattern(width, pat, span);
+                }
+                if self.literal_at(&exp, true) {
+                    self.note_operands(span, &exp, None);
+                    return true;
                 }
                 if let Err(err) = self.unify_sub(&Ty::Rat, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
@@ -12393,6 +12430,7 @@ impl<'a> TypeEngine<'a> {
                             kind_vars: Vec::new(),
                             constraints: Vec::new(),
                             ty: rest_ty,
+                            literals: None,
                         },
                     );
                 }
@@ -15778,6 +15816,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                     kind_vars: dedup,
                     constraints,
                     ty: mty.clone(),
+                    literals: None,
                 };
                 if let Some(class) = &declared {
                     env.method_classes.insert(mname.clone(), class.clone());
@@ -16133,7 +16172,8 @@ fn check_module_with_env_repl_allowed_and_profile(
                     format!("duplicate type signature for `{name}`"),
                 ));
             } else {
-                let scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
+                let mut scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
+                scheme.literals = Some(Arc::default());
                 env.haskell_refs.remove(name);
                 env.top_sigs.insert(name.clone(), scheme);
                 env.method_classes.remove(name);
@@ -16188,6 +16228,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                     kind_vars: Vec::new(),
                     constraints,
                     ty: subst_ty(mty, &var_map),
+                    literals: None,
                 };
                 if let Some(allowed) = allowed_effects {
                     let sp = group[0].1;
@@ -16384,6 +16425,7 @@ fn check_module_with_env_repl_allowed_and_profile(
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
         pt.record(&mut p.fun_groups_infer_us);
     }
+    floats::check_literal_refs(file, source, env.literal_refs.take(), bag);
 
     if has_haskell_types {
         let eager_args = env
@@ -16600,7 +16642,8 @@ fn check_fun_group_with_ambient_and_allowed(
                                 format!("signature for `{name}` must have kind `{b}`, found `{a}`"),
                             ));
                         }
-                        let sc = signature_scheme(&engine.kinds, &ty.node, env, &vk);
+                        let mut sc = signature_scheme(&engine.kinds, &ty.node, env, &vk);
+                        sc.literals = Some(Arc::default());
                         where_sigs.insert(name.clone(), sc.clone());
                         where_sig_exprs.insert(name.clone(), ty.node.clone());
                         base_scope.insert(name.clone(), sc);
@@ -16632,6 +16675,7 @@ fn check_fun_group_with_ambient_and_allowed(
                     kind_vars: Vec::new(),
                     constraints: Vec::new(),
                     ty: placeholder,
+                    literals: None,
                 },
             );
         }
@@ -16780,6 +16824,7 @@ fn check_fun_group_with_ambient_and_allowed(
                     kind_vars: Vec::new(),
                     constraints: Vec::new(),
                     ty: engine.resolve(&inf_ty),
+                    literals: None,
                 }
             } else {
                 engine.resolve_projections(false);
@@ -16959,6 +17004,7 @@ fn check_fun_group_with_ambient_and_allowed(
     engine.resolve_haskell_args();
     engine.resolved_class_sites.eager_args = engine.eager_haskell_args();
     engine.resolve_append_sites();
+    engine.note_literal_refs();
     engine.resolved_class_sites.numbers =
         engine.finish_numbers(function_name, &rigid_sig_ty, group);
 
@@ -17061,6 +17107,7 @@ fn check_fun_group_with_ambient_and_allowed(
             kind_vars: Vec::new(),
             constraints: Vec::new(),
             ty: normalize_display_ty(&engine, &raw_fn),
+            literals: None,
         })
     } else {
         None

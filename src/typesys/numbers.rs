@@ -861,6 +861,12 @@ impl TypeEngine<'_> {
             add_vars(&mut self.numbers.sites.open, &vars);
             self.numbers.sites.operands.insert(span, operand);
         }
+        let mut literals = std::mem::take(&mut self.numbers.sites.literals);
+        for ty in literals.values_mut() {
+            *ty = self.named(ty);
+            add_vars(&mut self.numbers.sites.open, &open_vars(ty, function));
+        }
+        self.numbers.sites.literals = literals;
         let mut joined = std::mem::take(&mut self.numbers.sites.joined);
         for ty in joined.values_mut() {
             *ty = with_declared_names(&self.named(ty), &self.env.type_modules);
