@@ -896,7 +896,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `Bits.unsignedShiftR` は上を `0` で埋めて右にずらし、`Bits.wrappingShiftL` は桁を捨てて左にずらす。
   浮動小数点数の `Float` は binary32、`Double` は binary64 の値の型である（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
   import なしで使え、同じ名前の型を定義したモジュールでは、その定義を使う。どちらも `Nat <: Int <: Rat` の階層には入らず、互いにも変わらない。
-  この版で浮動小数点数を計算できるのは評価器と mSSA VM だけである。`emet check` と `emet build` は、`mcore-ir` への変換で `E09002` を出して拒む。
+  この版で浮動小数点数を計算できるのは評価器と mSSA VM だけである。`emet check` と `emet build` は、リテラルと算術を、`mcore-ir` への変換で `E09002` を出して拒む。ネイティブと wasm のビルドは、`std::Float` と `std::Double` の関数を `E09008` で拒む（「経路ごとに使えない関数」）。
 
   数のリテラルは、次の場所で `Float` か `Double` の値になり、ほかの場所では `Nat` か `Rat` のままである。型変数の場所には、まだ書けない。
   期待される型が `Float` か `Double` の場所、その式の `+`、`-`、`*`、`/` の両辺と単項の `-` の中、期待される型がこれらを含むリスト、タプル、コンストラクタと関数の引数、および算術演算子のもう片方の辺が `Float` か `Double` で、この辺がリテラルだけの式であるときである。
@@ -959,6 +959,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   | `Int` | `toRat` |
   | `Integral` | `even` `odd` |
   | `Ratio` | `add` `sub` `mul` `div` のほかの全て |
+  | `Float`、`Double` | 全て |
   | `Function` | `bracket` `bracketEither` `bracketExcept` |
 
   クラスのメソッドと、入出力や効果の関数は、この表に含めない。
