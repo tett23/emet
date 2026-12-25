@@ -121,6 +121,8 @@ pub(crate) struct ComparePlans {
     data: BTreeMap<String, DataType>,
     /// The type constructors whose values reach a written instance.
     reaching: BTreeMap<CompareKind, BTreeSet<String>>,
+    /// The type constructors whose values have floating-point numbers in them.
+    floating: BTreeSet<String>,
 }
 
 impl ComparePlans {
@@ -166,9 +168,13 @@ impl ComparePlans {
             .into_iter()
             .map(|kind| (kind, reaching(kind, &data, instances, types)))
             .collect();
+        let is_builtin = |name: &&str| !data.contains_key(*name);
+        let numbers = ["Float", "Double"].into_iter().filter(is_builtin);
+        let floating = containing(numbers.map(str::to_owned).collect(), &data, types);
         Self {
             data,
             reaching,
+            floating,
             ..Self::default()
         }
     }
@@ -192,6 +198,40 @@ impl ComparePlans {
                 .constructors(ty)
                 .iter()
                 .any(|name| reaching.contains(*name))
+    }
+
+    /// Whether the values of `ty` have floating-point numbers in them.
+    fn has_floating(&self, types: &TypeTable, ty: TypeId) -> bool {
+        let names = types.constructors(ty);
+        names.iter().any(|name| self.floating.contains(*name))
+    }
+
+    /// Whether `max`, or `min`, of two values of the type of `plan` that `compare` finds equal
+    /// is the second one. `Down` takes the other method of the value in it with the arguments
+    /// exchanged, so its second value is the first one there.
+    pub(crate) fn takes_second(
+        &mut self,
+        mut plan: PlanId,
+        mut is_max: bool,
+        types: &mut TypeTable,
+        instances: &InstanceTable,
+    ) -> bool {
+        let mut is_down = false;
+        loop {
+            plan = match self.node(plan, types, instances) {
+                CompareNode::Method { .. } => return is_down,
+                CompareNode::Via { target, .. } => target,
+                CompareNode::Down(value) => {
+                    is_max = !is_max;
+                    is_down = !is_down;
+                    value
+                }
+                _ => {
+                    let ty = self.compared_type(plan);
+                    return is_down != (is_max && self.has_floating(types, ty));
+                }
+            };
+        }
     }
 
     /// The number of the plan for `ty`, without a look at the types of its elements.
@@ -388,7 +428,7 @@ fn reaching(
     types: &TypeTable,
 ) -> BTreeSet<String> {
     let class = kind.class();
-    let mut found: BTreeSet<String> = instances
+    let found = instances
         .of_class(class)
         .iter()
         .filter_map(|instance| types.parts(*instance.id.head.first()?))
@@ -399,6 +439,15 @@ fn reaching(
                 .map(|(name, _)| name.clone()),
         )
         .collect();
+    containing(found, data, types)
+}
+
+/// The type constructors `found` and those from which the types of the fields lead to them.
+fn containing(
+    mut found: BTreeSet<String>,
+    data: &BTreeMap<String, DataType>,
+    types: &TypeTable,
+) -> BTreeSet<String> {
     let mut users: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (name, ty) in data {
         for &field in ty.ctors.iter().flat_map(|ctor| &ctor.fields) {

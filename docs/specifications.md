@@ -81,6 +81,8 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 | --- | --- |
 | `fromInt`、`toInt` | `Int` と `hs::Prelude::Int` |
 | `fromInteger`、`toInteger` | `Int` と `hs::Prelude::Integer`。大きさの限りが無く、値はいつも同じである |
+| `fromDouble`、`toDouble` | `Double` と `hs::Prelude::Double`。値を変えない |
+| `fromFloat`、`toFloat` | `Float` と `hs::Prelude::Float`。値を変えない |
 | `fromChar`、`toChar` | `Char` と `hs::Prelude::Char` |
 | `fromBool`、`toBool` | `Bool` と `hs::Prelude::Bool` |
 | `fromOrdering`、`toOrdering` | `Int` と `hs::Prelude::Ordering`。`LT`、`EQ`、`GT` が `-1`、`0`、`1` になり、負の数、`0`、正の数が `LT`、`EQ`、`GT` になる |
@@ -103,7 +105,7 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 `toChar` と `toString` は、Unicode のスカラー値でない数（負の数、`0x10FFFF` より大きい数、サロゲート）を評価すると、`mimoid: runtime error 13: character is not a Unicode scalar value` を標準エラー出力に書き、終了コード `70` で止まる。
 `Word`、`Natural`、`Int8` などの固定幅の型には、変換の関数が無い。
 これらの型を使う関数は、`Int` か `Integer` で受け渡しする関数を Haskell の側に書いて使う。
-`Double` と `Float` の変換は [ADR 0146](adr/0146-add-float-and-double-types.md) の実装で足す。
+Haskell の `Rational` は `Double` の別名なので、`fromDouble` と `toDouble` で変換し、Emet の `Rat` には対応しない（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
 
 次は、Emet の型だけの関数にするラッパーの例である。
 
@@ -927,15 +929,29 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   import なしで使え、同じ名前の型を定義したモジュールでは、その定義を使う。どちらも `Nat <: Int <: Rat` の階層には入らず、互いにも変わらない。
   この版で浮動小数点数を計算できるのは評価器と mSSA VM だけである。`emet check` と `emet build` は、リテラルと算術を、`mcore-ir` への変換で `E09002` を出して拒む。ネイティブと wasm のビルドは、`std::Float` と `std::Double` の関数を `E09008` で拒む（「経路ごとに使えない関数」）。
 
-  数のリテラルは、次の場所で `Float` か `Double` の値になり、ほかの場所では `Nat` か `Rat` のままである。型変数の場所には、まだ書けない。
+  数のリテラルは、次の場所で `Float` か `Double` の値になり、ほかの場所では `Nat` か `Rat` のままである。
   期待される型が `Float` か `Double` の場所、その式の `+`、`-`、`*`、`/` の両辺と単項の `-` の中、期待される型がこれらを含むリスト、タプル、コンストラクタと関数の引数、および算術演算子のもう片方の辺が `Float` か `Double` で、この辺がリテラルだけの式であるときである。
+  関数の型シグネチャの制約から `Num` のインスタンスを持つと分かる型変数も、同じ場所でリテラルの型になる。小数点か指数を持つリテラルには `Fractional` が要る。`half :: Fractional a => a -> a` の本体に `x / 2` と書ける。
+  この値は型変数に入る型で決まり、`Float` と `Double` では一度だけ丸めた値、`Nat`、`Int`、`Rat` では書かれた値になる。ほかの型でこの関数か、この関数を呼ぶ関数を呼ぶと、呼び出しの位置で `E02101` を出す。
+  クラスの既定のメソッドとインスタンスのメソッドでは、クラスとインスタンスの型変数はリテラルの型にならない。
   値は、書かれた十進の値を最近接偶数で一度だけ丸めたもので、`1e400` は無限大になる。`Double.fromRational` と `Float.fromRational` にリテラルだけの式を渡すと、検査のときに正確に計算して一度だけ丸める。
 
   `+`、`-`、`*`、`/` は同じ型の値どうしだけに使え、結果を一度だけ丸める。0 で割っても止まらず、無限大か NaN になる。`%` と `**` は `E02101` で拒む。
-  `Eq` と `Ord` のインスタンスはまだ無い。比較の演算子、`compare` などのメソッド、リテラルのパターン、これらの型を持つデータ型の `Eq` と `Ord` の `deriving` は、`E02114` で拒む。
-  型の検査を通らないドキュメントテストの式では、実行時に `E02114` で止まる。
-  上位クラスに `Ord` を持つ `Real` と `RealFrac`、および `Enum` のインスタンスも、比較とともに加える。
-  `Show`、`Read`、`Num`、`Fractional` のインスタンスはある。
+  `Eq`、`Ord`、`Show`、`Read`、`Num`、`Real`、`Fractional`、`RealFrac`、`Enum` のインスタンスがある。`Bounded` と `Integral` のインスタンスは無い。
+
+  比較の演算子は IEEE 754 の比較である。NaN を含む比較は `/=` だけが `True` になり、`-0.0 == 0.0` は `True` である。
+  `compare` は、どちらかが NaN なら `1` を返す。`max x y` は `x <= y` なら `y`、ほかは `x`、`min x y` は `x <= y` なら `x`、ほかは `y` である。
+  リスト、タプル、データ型の組み込みと `deriving` の比較は、`compare` が初めて `0` でない要素で決まり、`<` などは `compare` の結果と `0` の比較である。そのため、NaN を `n` とすると `[n] > [1]` は `True` になる。
+  `compare` が `0` の二つの値から、浮動小数点数を含む型の `max` は後の値を、`min` は前の値を返す。`Down` の `max` と `min` は、中の値の `min y x` と `max y x` である。
+  `List.maximum` と `List.minimum` は、先頭の要素から順に `max` と `min` を当てる。
+  `compare` は NaN を含む値の全順序ではないので、NaN を含む `List.sort` の結果は昇順とは限らず、NaN をキーに持つ `Map` と `Set` の検索は当てにならない。
+  リテラルのパターンは `==` で照合する。`0.0` は `-0.0` に一致し、NaN に一致するパターンは無い。
+  浮動小数点数の比較の条件は、篩型の検査の仮定に入らない。
+
+  `toRational` は、有限の値を正確な `Rat` にする。`Double` の無限大は `2^1024` か `-2^1024`、NaN は `3 * 2^1023` になり、`Float` では `2^128`、`-2^128`、`3 * 2^127` になる。
+  `truncate`、`round`、`ceiling`、`floor`、`properFraction` の整数部も、これらの値では同じ数である。`round` は、ちょうど半分の値を偶数へ丸める。`Rat` の `round` は、0 から遠いほうへ丸める。
+  `realToFrac` は、浮動小数点数どうしでは NaN、無限大、`-0.0` を保つ。
+  `enumFromTo` と `enumFromThenTo` は、GHC と同じく、上限に刻みの半分を足した値まで並べる。刻みが 0 の列や上限が無限大の列のように終わらない列は、要素を作らずに `E04100` で止まる。
   `show` は GHC と同じ最短の桁を書き、`read` は GHC の `readMaybe` と同じ形を読む。
   `Float` か `Double` を基にする篩型は `E02127` で拒む。
 

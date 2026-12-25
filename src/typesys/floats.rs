@@ -5,14 +5,16 @@
 //! [`NumberSites::literals`](super::numbers::NumberSites).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode};
+use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode};
 use crate::floating;
-use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
+use crate::numeric::BigRat;
+use crate::syntax::{BinOp, Expr, FloatWidth, Pattern, Spanned};
 
 use super::{
-    EffRow, Pred, ScopeEnv, Ty, TypeEngine, TypeEnv, span_for, subst_skolem, ty_has_forall,
-    with_optional_help,
+    ClassConstraint, EffRow, Pred, ScopeEnv, Ty, TypeEngine, TypeEnv, span_for, subst_skolem,
+    ty_has_forall, with_optional_help,
 };
 
 /// The builtin type `name`, unless the module has a type of this name.
@@ -39,6 +41,101 @@ pub(super) fn part_of(ty: &Ty) -> Option<FloatWidth> {
         Ty::App(f, a) => part_of(f).or_else(|| part_of(a)),
         Ty::RecordRow(row) => row.fields.values().find_map(part_of),
         _ => None,
+    }
+}
+
+/// The type variables of one function for which its body has numeric literals, or for which it
+/// refers to a function that has some.
+#[derive(Debug, Default)]
+pub struct LiteralVars(Mutex<BTreeSet<String>>);
+
+impl LiteralVars {
+    fn contains(&self, name: &str) -> bool {
+        self.0.lock().is_ok_and(|names| names.contains(name))
+    }
+
+    /// Adds `name`, and returns whether it is new.
+    fn insert(&self, name: &str) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut names| names.insert(name.to_owned()))
+    }
+}
+
+/// A type variable of a function.
+#[derive(Debug, Clone)]
+pub(super) struct LiteralVar {
+    function: Arc<LiteralVars>,
+    name: String,
+}
+
+impl LiteralVar {
+    pub(super) fn new(function: &Arc<LiteralVars>, name: &str) -> Self {
+        Self {
+            function: Arc::clone(function),
+            name: name.to_owned(),
+        }
+    }
+
+    fn has_literal(&self) -> bool {
+        self.function.contains(&self.name)
+    }
+}
+
+/// The type that a reference gives a type variable of a function.
+#[derive(Debug, Clone)]
+pub(super) struct LiteralRef {
+    span: ByteRange,
+    var: LiteralVar,
+    ty: ReferredTy,
+}
+
+#[derive(Debug, Clone)]
+enum ReferredTy {
+    /// A type variable of the function around the reference.
+    Var(LiteralVar),
+    /// A type that no literal has, as it is shown.
+    Other(String),
+}
+
+/// Passes the type variables with literals to the functions that refer to them, and reports the
+/// references that give one of them a type without literals.
+pub(super) fn check_literal_refs(
+    file: &str,
+    source: &str,
+    refs: Vec<LiteralRef>,
+    bag: &mut DiagnosticBag,
+) {
+    loop {
+        let mut has_new = false;
+        for reference in &refs {
+            if let ReferredTy::Var(caller) = &reference.ty
+                && reference.var.has_literal()
+            {
+                has_new |= caller.function.insert(&caller.name);
+            }
+        }
+        if !has_new {
+            break;
+        }
+    }
+    for LiteralRef { span, var, ty } in refs {
+        let ReferredTy::Other(ty) = ty else {
+            continue;
+        };
+        if var.has_literal() {
+            let name = &var.name;
+            let error = Diagnostic::error(
+                DiagnosticCode::from_static("E02101"),
+                span_for(file, source, span),
+                format!(
+                    "the function has a numeric literal of the type `{name}`, which is `{ty}` here"
+                ),
+            );
+            bag.push(error.with_help(
+                "a literal can be a `Nat`, an `Int`, a `Rat`, a `Float`, or a `Double`",
+            ));
+        }
     }
 }
 
@@ -82,7 +179,12 @@ impl TypeEngine<'_> {
         place: &Place<'_, '_>,
         refs: &mut BTreeSet<String>,
     ) -> Option<Ty> {
-        part_of(expected)?;
+        if part_of(expected).is_none() && !self.has_literal_var(expected, expr) {
+            return None;
+        }
+        let is_fraction = matches!(expr, Expr::Rat(_));
+        let is_number =
+            width_of(expected).is_some() || self.literal_var(expected, is_fraction).is_some();
         let mut check = |engine: &mut Self, expr: &Spanned<Expr>, ty: &Ty| {
             engine.check_expr(
                 &expr.node,
@@ -96,10 +198,11 @@ impl TypeEngine<'_> {
             )
         };
         match (expr, expected.unlazy().strip_refined()) {
-            (Expr::Nat(_) | Expr::Rat(_), ty @ Ty::Floating(_)) => {
+            (Expr::Nat(_) | Expr::Rat(_), ty) if is_number => {
+                self.literal_at(ty, is_fraction);
                 self.numbers.literal(span, ty);
             }
-            (Expr::Neg(inner), ty @ Ty::Floating(_)) => {
+            (Expr::Neg(inner), ty) if is_number => {
                 check(self, inner, ty);
                 self.note_operands(span, ty, None);
             }
@@ -109,8 +212,8 @@ impl TypeEngine<'_> {
                     lhs,
                     rhs,
                 },
-                ty @ Ty::Floating(_),
-            ) => {
+                ty,
+            ) if is_number => {
                 check(self, lhs, ty);
                 check(self, rhs, ty);
                 self.note_operands(span, ty, Some(ty));
@@ -151,6 +254,65 @@ impl TypeEngine<'_> {
             _ => return None,
         }
         Some(expected.clone())
+    }
+
+    /// Whether a numeric literal can have the type `ty`, a type variable with an instance of
+    /// `Num`, or of `Fractional` for a literal with a point or an exponent.
+    fn literal_var(&self, ty: &Ty, is_fraction: bool) -> Option<&LiteralVar> {
+        let Ty::Skolem { id, .. } = ty.unlazy().strip_refined() else {
+            return None;
+        };
+        let var = self.literal_vars.get(id)?;
+        let goal = ClassConstraint {
+            class_name: if is_fraction { "Fractional" } else { "Num" }.to_owned(),
+            args: vec![ty.unlazy().strip_refined().clone()],
+        };
+        self.entails_class(&goal, &self.assumed_classes, 0)
+            .then_some(var)
+    }
+
+    /// Records that the function has a literal of the type `ty`. Returns whether the literal
+    /// can have this type variable.
+    pub(super) fn literal_at(&self, ty: &Ty, is_fraction: bool) -> bool {
+        let var = self.literal_var(ty, is_fraction);
+        if let Some(var) = var {
+            var.function.insert(&var.name);
+        }
+        var.is_some()
+    }
+
+    /// Whether `expr` has numeric literals, and `ty` a type variable that they can have.
+    fn has_literal_var(&self, ty: &Ty, expr: &Expr) -> bool {
+        fn has_var(vars: &BTreeMap<usize, LiteralVar>, ty: &Ty) -> bool {
+            match ty.unlazy().strip_refined() {
+                Ty::Skolem { id, .. } => vars.contains_key(id),
+                Ty::List(a) | Ty::Maybe(a) => has_var(vars, a),
+                Ty::Tuple(parts) => parts.iter().any(|part| has_var(vars, part)),
+                Ty::App(f, a) => has_var(vars, f) || has_var(vars, a),
+                _ => false,
+            }
+        }
+        !self.literal_vars.is_empty()
+            && has_var(&self.literal_vars, ty)
+            && floating::has_literal(expr)
+    }
+
+    /// Records the types of the references of this function to functions that may have literals.
+    pub(super) fn note_literal_refs(&mut self) {
+        let mut refs = Vec::new();
+        for (span, var, ty) in std::mem::take(&mut self.pending_literals) {
+            let ty = self.resolve(&ty);
+            let ty = match ty.unlazy().strip_refined() {
+                // A type that nothing decides is `Rat`.
+                Ty::Nat | Ty::Int | Ty::Rat | Ty::Floating(_) | Ty::Meta { .. } => continue,
+                Ty::Skolem { id, .. } if let Some(caller) = self.literal_vars.get(id) => {
+                    ReferredTy::Var(caller.clone())
+                }
+                ty => ReferredTy::Other(ty.to_string()),
+            };
+            refs.push(LiteralRef { span, var, ty });
+        }
+        self.env.literal_refs.borrow_mut().extend(refs);
     }
 
     /// Compares the result of the function at `head`, which has the type `function`, with the
@@ -216,7 +378,8 @@ impl TypeEngine<'_> {
         let (literal, other) = if left { (lhs, rhs) } else { (rhs, lhs) };
         let other = infer(self, other);
         let ty = subst_skolem(&self.resolve(&other), place.local_eqs);
-        let literal = if width_of(&ty).is_some() {
+        let is_fraction = floating::has_fraction(&literal.node);
+        let literal = if width_of(&ty).is_some() || self.literal_var(&ty, is_fraction).is_some() {
             self.check_expr(
                 &literal.node,
                 literal.span,
@@ -283,25 +446,27 @@ impl TypeEngine<'_> {
         Some(self.fresh_meta())
     }
 
-    /// Reports a value of the type `ty` that is compared, when it has a floating-point part.
-    pub(super) fn reject_floating_comparison(
+    /// Checks that the numeric literal `pattern` can be rounded to the type `width`.
+    pub(super) fn check_floating_pattern(
         &mut self,
+        width: FloatWidth,
+        pattern: &Pattern,
         span: ByteRange,
-        class: &str,
-        ty: &Ty,
     ) -> bool {
-        let Some(width) = part_of(&self.resolve(ty)) else {
-            return false;
+        let number = match pattern {
+            Pattern::Nat(n) | Pattern::NegNat(n) => BigRat::from_nat(n.clone()),
+            Pattern::Rat(r) | Pattern::NegRat(r) => r.clone(),
+            _ => return true,
         };
-        self.bag.push(
-            Diagnostic::error(
-                DiagnosticCode::from_static("E02114"),
-                span_for(self.file, self.source, span),
-                format!("no instance for `{class} {width}`"),
-            )
-            .with_help(COMPARISON_HELP),
-        );
-        true
+        let Err(err) = floating::pattern(width, &number) else {
+            return true;
+        };
+        self.bag.push(Diagnostic::error(
+            DiagnosticCode::from_static(err.code()),
+            span_for(self.file, self.source, span),
+            err.to_string(),
+        ));
+        false
     }
 
     /// Records the value of `Double.fromRational` or `Float.fromRational` at `span` when its
@@ -330,10 +495,6 @@ impl TypeEngine<'_> {
         }
     }
 }
-
-/// The help for a comparison of floating-point numbers.
-pub(super) const COMPARISON_HELP: &str =
-    "`Float` and `Double` have no `Eq` and `Ord` yet, so they cannot be compared";
 
 /// The help for a number of the type `found` where the floating-point type `expected` is
 /// needed.

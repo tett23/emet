@@ -25,6 +25,6 @@ getDown (Down x) = x
 instance Ord a => Ord (Down a) where {
   compare (Down x) (Down y) = compare y x
   ordering (Down x) (Down y) = ordering y x
-  min (Down x) (Down y) = Down (max x y)
-  max (Down x) (Down y) = Down (min x y)
+  min (Down x) (Down y) = Down (max y x)
+  max (Down x) (Down y) = Down (min y x)
 }

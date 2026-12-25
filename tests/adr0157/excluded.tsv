@@ -236,6 +236,10 @@ Haskell.fromText	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toText	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.fromByteString	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toByteString	the evaluator does not run Haskell (`E08007`)	ADR 0153
+Haskell.fromDouble	the evaluator does not run Haskell (`E08007`)	ADR 0146
+Haskell.toDouble	the evaluator does not run Haskell (`E08007`)	ADR 0146
+Haskell.fromFloat	the evaluator does not run Haskell (`E08007`)	ADR 0146
+Haskell.toFloat	the evaluator does not run Haskell (`E08007`)	ADR 0146
 Haskell.fromList	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.toList	the evaluator does not run Haskell (`E08007`)	ADR 0153
 Haskell.uncons	the evaluator does not run Haskell (`E08007`)	ADR 0153

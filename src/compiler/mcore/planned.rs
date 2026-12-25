@@ -77,6 +77,22 @@ impl LowerCtx {
         (types.variables(ty).is_empty() && self.copies.plans.reaches(types, ty, kind)).then_some(ty)
     }
 
+    /// Whether `max`, or `min`, at `span` returns the second one of two equal values, whose
+    /// type reaches a written instance.
+    pub(super) fn takes_second(
+        &mut self,
+        is_max: bool,
+        kind: CompareKind,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> bool {
+        self.planned_type(kind, Site { span, scope })
+            .is_some_and(|ty| {
+                let plan = self.copies.plans.plan(ty, kind);
+                self.copies.takes_second(plan, is_max)
+            })
+    }
+
     /// The method `neq` that the instance for the values of `/=` at `span` writes.
     pub(super) fn written_neq(
         &mut self,

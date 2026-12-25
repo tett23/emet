@@ -547,6 +547,30 @@ impl ClassRuntime {
         })
     }
 
+    /// Whether `max`, or `min`, returns the second one of two values that `compare` finds
+    /// equal. `has_floating` tells whether the values have floating-point numbers in them,
+    /// which decides when the type is not known. Without a written method, two equal values
+    /// differ only in the zeros in them.
+    pub(super) fn takes_second(
+        &self,
+        plan: Option<PlanId>,
+        is_max: bool,
+        has_floating: bool,
+    ) -> bool {
+        let Some(plan) = plan else {
+            return is_max;
+        };
+        if matches!(self.plan_node(plan), CompareNode::ByValue) {
+            return is_max && has_floating;
+        }
+        self.plans.borrow_mut().takes_second(
+            plan,
+            is_max,
+            &mut self.types.borrow_mut(),
+            &self.instances,
+        )
+    }
+
     pub(super) fn compare_kind(&self, plan: PlanId) -> CompareKind {
         self.plans.borrow().kind(plan)
     }

@@ -277,6 +277,78 @@ main = sumNonTail 25
     assert_eq!(first_error_code(&comp_step), first_error_code(&eval_step));
 }
 
+/// `Nat` widens to `Int` and `Rat` inside other types too. A pattern compares the numbers, and
+/// the evaluator and the mSSA VM return the same value.
+#[test]
+fn adr0006_i1_widened_numbers_inside_values() {
+    let decls = "\
+data P = P Int Rat
+data Box a = Box a
+data Rec a = Rec { count :: Int, item :: List a }
+
+nats :: Maybe (List Nat)
+nats = Just [3, 4]
+
+rat :: Maybe Rat
+rat = Just 3
+
+isThree :: Rat -> Int
+isThree 3.0 = 1
+isThree _ = 0
+";
+    let run = |ty: &str, expr: &str| {
+        let src = format!("{decls}\npub main :: {ty}\nmain = {expr}\n");
+        let config = EvalConfig::default();
+        let tree = compile_and_eval("main.emet", &src, "main", vec![], &config)
+            .unwrap_or_else(|bag| panic!("{:?}\n{src}", bag.resolve()));
+        let vm = compile_and_run_compiled(
+            "main.emet",
+            &src,
+            "main",
+            vec![],
+            &config,
+            &BuildConfig::default(),
+        )
+        .unwrap_or_else(|bag| panic!("{:?}\n{src}", bag.resolve()));
+        assert_eq!(tree.value, vm.value, "{expr} :: {ty}");
+        tree.value
+    };
+    let int = |n| Value::Int(BigInt::from_i64(n));
+    let rat = |n| Value::Rat(BigRat::from_int(BigInt::from_i64(n)));
+    for (ty, expr, expected) in [
+        ("Maybe Int", "Just 3", vec![int(3)]),
+        ("Maybe Rat", "rat", vec![rat(3)]),
+        (
+            "Maybe (List Rat)",
+            "nats",
+            vec![Value::List(vec![rat(3), rat(4)])],
+        ),
+        ("Either Int Rat", "Right 3", vec![rat(3)]),
+        ("P", "P 3 4", vec![int(3), rat(4)]),
+        ("Box Rat", "Box 3", vec![rat(3)]),
+        (
+            "Rec Rat",
+            "Rec { count = 3, item = [4] }",
+            vec![int(3), Value::List(vec![rat(4)])],
+        ),
+    ] {
+        let Value::Data { fields, .. } = run(ty, expr) else {
+            panic!("{expr} :: {ty} is no constructor");
+        };
+        assert_eq!(fields, expected, "{expr} :: {ty}");
+    }
+    for expr in [
+        "isThree 3",
+        "isThree (6 / 2)",
+        "case rat of { Just 3.0 -> 1; _ -> 0 }",
+        "case P 3 (6 / 2) of { P 3 3 -> 1; _ -> 0 }",
+        "case P 3 (0 - 3) of { P 3 (-3.0) -> 1; _ -> 0 }",
+        "case P 3 (-6 / 2) of { P 3 (-3) -> 1; _ -> 0 }",
+    ] {
+        assert_eq!(run("Int", expr), int(1), "{expr}");
+    }
+}
+
 #[test]
 fn adr0006_i2_emet_fmt_preserves_comments_and_semantics_and_is_idempotent() {
     let messy = "\u{FEFF}\

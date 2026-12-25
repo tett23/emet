@@ -187,6 +187,12 @@ impl Copies {
         self.plans.node(plan, &mut self.types, &self.instances)
     }
 
+    /// Whether `max`, or `min`, of two equal values of the type of `plan` is the second one.
+    pub(super) fn takes_second(&mut self, plan: PlanId, is_max: bool) -> bool {
+        self.plans
+            .takes_second(plan, is_max, &mut self.types, &self.instances)
+    }
+
     /// The types of the fields of each constructor of `ty`, a type of the constructor `name`.
     pub(super) fn data_fields(
         &mut self,

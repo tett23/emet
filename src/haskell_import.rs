@@ -2087,6 +2087,7 @@ mod imp {
             var_kinds,
             kind_vars: Vec::new(),
             ty: hs_ty_to_emet(&scheme.ty),
+            literals: None,
         }
     }
 

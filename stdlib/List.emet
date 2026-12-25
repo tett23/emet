@@ -17,6 +17,8 @@ pub select :: (a -> <|e> Bool) -> List a -> <|e> List a
 select _ [] = []
 select p (x : xs) = p x ? (x : select p xs) : select p xs
 
+-- | Sorts the elements, equal ones in their order. `compare` of `Float` and `Double` is no
+-- total order when a number is NaN, so a list with NaN may not be in ascending order.
 pub sort :: Ord a => List a -> List a
 
 pub sortBy :: (a -> a -> Int) -> List a -> List a

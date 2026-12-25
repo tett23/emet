@@ -28,8 +28,9 @@ use crate::comparison::{CompareKind, PlanId};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
+use crate::eval::CtorFields;
 use crate::fixed_int::FixedTy;
-use crate::floating::Floating;
+use crate::floating::{self, Floating};
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -583,6 +584,7 @@ pub struct CtorMeta {
     pub order: usize,
     pub arity: usize,
     pub field_names: Option<Vec<String>>,
+    pub fields: CtorFields,
 }
 
 /// Compiled top-level function in `mCore`.
@@ -861,7 +863,13 @@ fn std_module_ctors(module: &str) -> Vec<CtorMeta> {
         .into_iter()
         .flat_map(|m| &m.decls)
     {
-        if let Decl::Data { name, ctors, .. } = &decl.node {
+        if let Decl::Data {
+            name,
+            params,
+            ctors,
+            ..
+        } = &decl.node
+        {
             for (order, ctor) in ctors.iter().enumerate() {
                 let (arity, field_names) = ctor_arity_and_fields(&ctor.node.kind);
                 out.push(CtorMeta {
@@ -872,6 +880,7 @@ fn std_module_ctors(module: &str) -> Vec<CtorMeta> {
                     order,
                     arity,
                     field_names,
+                    fields: CtorFields::new(params, &ctor.node.kind),
                 });
             }
         }
@@ -1218,6 +1227,7 @@ fn lower_modules_to_mcore_internal(
                             order: ctor.tag as usize,
                             arity: ctor.arity,
                             field_names: (!ctor.fields.is_empty()).then(|| ctor.fields.clone()),
+                            fields: CtorFields::default(),
                         });
                 }
             }
@@ -1303,7 +1313,12 @@ fn lower_modules_to_mcore_internal(
                         }
                     }
                 }
-                Decl::Data { name, ctors, .. } => {
+                Decl::Data {
+                    name,
+                    params,
+                    ctors,
+                    ..
+                } => {
                     let type_module = if m_in.module_id.is_empty() {
                         Some("package".to_owned())
                     } else {
@@ -1319,6 +1334,7 @@ fn lower_modules_to_mcore_internal(
                             order: tag_idx,
                             arity,
                             field_names,
+                            fields: CtorFields::new(params, &ctor.node.kind),
                         };
                         ctx.module_ctors.insert(
                             (m_in.module_id.clone(), ctor.node.name.clone()),
@@ -1386,6 +1402,7 @@ fn lower_modules_to_mcore_internal(
                             order: 0,
                             arity: method_order.len(),
                             field_names: Some(method_order.clone()),
+                            fields: CtorFields::default(),
                         },
                     );
                     ctx.classes.insert(
@@ -2085,6 +2102,7 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
                     order,
                     arity,
                     field_names: None,
+                    fields: CtorFields::builtin(name),
                 },
             );
         }
@@ -2093,7 +2111,13 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
                 continue;
             };
             for decl in &module.decls {
-                if let Decl::Data { name, ctors, .. } = &decl.node {
+                if let Decl::Data {
+                    name,
+                    params,
+                    ctors,
+                    ..
+                } = &decl.node
+                {
                     for (order, ctor) in ctors.iter().enumerate() {
                         let CtorKind::Positional(fields) = &ctor.node.kind else {
                             continue;
@@ -2108,6 +2132,7 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
                                 order,
                                 arity: fields.len(),
                                 field_names: None,
+                                fields: CtorFields::new(params, &ctor.node.kind),
                             },
                         );
                     }
@@ -2913,6 +2938,17 @@ fn compile_pattern_sequence(
     compile_single_pattern(ctx, scrut.clone(), pat, scope, inner, on_fail, bag)
 }
 
+/// The exact number of the numeric literal `pattern`.
+fn pattern_number(pattern: &Pattern) -> BigRat {
+    match pattern {
+        Pattern::Nat(n) => BigRat::from_nat(n.clone()),
+        Pattern::NegNat(n) => BigRat::from_nat(n.clone()).negate(),
+        Pattern::Rat(r) => r.clone(),
+        Pattern::NegRat(r) => r.negate(),
+        _ => unreachable!("the pattern is a number"),
+    }
+}
+
 fn compile_single_pattern(
     ctx: &mut LowerCtx,
     scrut: CoreExpr,
@@ -2971,9 +3007,20 @@ fn compile_single_pattern(
                 else_br: Box::new(else_br),
             })
         }
-        Pattern::Nat(_) | Pattern::NegNat(_) => {
-            let repr = ctx.operand_repr(Some(pat.span), scope);
+        Pattern::Nat(_) | Pattern::NegNat(_) | Pattern::Rat(_) | Pattern::NegRat(_) => {
+            let is_integer = matches!(&pat.node, Pattern::Nat(_) | Pattern::NegNat(_));
+            let repr = match ctx.operand_repr(Some(pat.span), scope) {
+                repr @ OperandRepr::Float(_) => repr,
+                repr if is_integer => repr,
+                _ => OperandRepr::Rat,
+            };
             let lit = match (&pat.node, repr) {
+                (pattern, OperandRepr::Float(width)) => {
+                    let Ok(number) = floating::pattern(width, &pattern_number(pattern)) else {
+                        return Ok(on_fail);
+                    };
+                    CoreLit::Floating(number)
+                }
                 (Pattern::NegNat(n), OperandRepr::Fixed { ty, .. }) => CoreLit::Fixed {
                     ty,
                     value: BigInt::from_nat(n.clone()).negate(),
@@ -2984,17 +3031,9 @@ fn compile_single_pattern(
                     value: BigInt::from_nat(n.clone()),
                 },
                 (Pattern::Nat(n), _) => CoreLit::Nat(n.clone()),
-                _ => unreachable!("the pattern is a number"),
+                (pattern, _) => CoreLit::Rat(pattern_number(pattern)),
             };
             Ok(lit_match(lit, repr, on_match, on_fail))
-        }
-        Pattern::Rat(r) => {
-            let lit = CoreLit::Rat(r.clone());
-            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
-        }
-        Pattern::NegRat(r) => {
-            let lit = CoreLit::Rat(r.negate());
-            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
         }
         Pattern::Char(c) => {
             let lit = CoreLit::Char(*c);
@@ -3393,6 +3432,8 @@ fn std_qualified_ret_head(alias: &str, sym: &str) -> Option<&'static str> {
         },
         "Haskell" => match sym {
             "toInt" | "toInteger" | "toOrdering" => Some("Int"),
+            "toDouble" => Some("Double"),
+            "toFloat" => Some("Float"),
             "toChar" => Some("Char"),
             "toBool" => Some("Bool"),
             "toString" => Some("String"),

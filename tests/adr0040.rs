@@ -547,6 +547,7 @@ fn adr0040_i4_mcore_inplace_optimization_preserves_ir_bytes_and_opt_stats() {
                 order: 1,
                 arity: 0,
                 field_names: None,
+                fields: emet::eval::CtorFields::default(),
             },
         )]),
         funcs: vec![CoreFunc {

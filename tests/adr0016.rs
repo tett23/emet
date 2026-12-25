@@ -650,6 +650,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             order: 0,
             arity: 2,
             field_names: Some(vec!["x".to_owned(), "y".to_owned()]),
+            fields: emet::eval::CtorFields::default(),
         },
     );
     let core_prog = CoreProgram {

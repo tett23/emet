@@ -446,10 +446,21 @@ impl TypeEngine<'_> {
     /// Records the types of the references to methods of the number classes, of `Eq`, and of
     /// `Ord`.
     pub(super) fn note_number_classes(&mut self) {
+        // `realToFrac` has a type for each of its two classes, and its result decides.
+        let results: BTreeSet<ByteRange> = self
+            .pending_classes
+            .iter()
+            .filter(|obligation| obligation.constraint.class_name == "Fractional")
+            .map(|obligation| obligation.span)
+            .collect();
         for obligation in &self.pending_classes {
             let class = &obligation.constraint;
+            if class.class_name == "Real" && results.contains(&obligation.span) {
+                continue;
+            }
             if let (
-                "Num" | "Fractional" | "Integral" | "Enum" | "Bounded" | "Read" | "Eq" | "Ord",
+                "Num" | "Real" | "Fractional" | "RealFrac" | "Integral" | "Enum" | "Bounded"
+                | "Read" | "Eq" | "Ord",
                 [ty],
             ) = (class.class_name.as_str(), class.args.as_slice())
             {
@@ -850,6 +861,12 @@ impl TypeEngine<'_> {
             add_vars(&mut self.numbers.sites.open, &vars);
             self.numbers.sites.operands.insert(span, operand);
         }
+        let mut literals = std::mem::take(&mut self.numbers.sites.literals);
+        for ty in literals.values_mut() {
+            *ty = self.named(ty);
+            add_vars(&mut self.numbers.sites.open, &open_vars(ty, function));
+        }
+        self.numbers.sites.literals = literals;
         let mut joined = std::mem::take(&mut self.numbers.sites.joined);
         for ty in joined.values_mut() {
             *ty = with_declared_names(&self.named(ty), &self.env.type_modules);

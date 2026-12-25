@@ -3,6 +3,8 @@
 //! The type checker, the evaluator, and the mSSA VM share these functions, so that a number
 //! is rounded, shown, and read in the same way in all of them.
 
+use std::cmp::Ordering;
+
 use crate::numeric::{
     BigInt, BigNat, BigRat, NumericError, NumericValue, StepLimit, Unmetered, WorkMeter,
 };
@@ -194,6 +196,18 @@ impl Floating {
         }
     }
 
+    /// The result of `compare`, which is `Greater` when one of the numbers is NaN.
+    pub(crate) fn compare(self, other: Self) -> Ordering {
+        self.to_f64()
+            .partial_cmp(&other.to_f64())
+            .unwrap_or(Ordering::Greater)
+    }
+
+    /// Whether no operator but `/=` holds for the two numbers, since one is NaN.
+    pub(crate) fn is_unordered(self, other: Self) -> bool {
+        self.to_f64().is_nan() || other.to_f64().is_nan()
+    }
+
     pub(crate) fn negate(self) -> Self {
         Self::exact(self.width(), -self.to_f64())
     }
@@ -226,6 +240,176 @@ impl Floating {
     }
 }
 
+/// How a number is made an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rounding {
+    Truncate,
+    /// To the nearest integer, and to the even one of two.
+    Nearest,
+    Ceiling,
+    Floor,
+}
+
+impl Floating {
+    /// The integers `m` and `e` of the number `m * 2^e`. The bits of `m` are those of a
+    /// significand, except for `(0, 0)`. An infinity and NaN give the numbers above the finite
+    /// ones that GHC has for them.
+    fn decode(self) -> (BigInt, i64) {
+        let width = self.width();
+        let x = self.to_f64();
+        let top = 1 << (width.precision() - 1);
+        // `2^e` for `top * 2^e`, the power of two above the finite numbers.
+        let above = width.max_exponent() - width.precision() as i64 + 1;
+        let (mut m, mut e) = if x.is_nan() {
+            (top + top / 2, above)
+        } else if x.is_infinite() {
+            (top, above)
+        } else if x == 0.0 {
+            return (BigInt::zero(), 0);
+        } else {
+            significand(width, x.abs())
+        };
+        while m < top {
+            m *= 2;
+            e -= 1;
+        }
+        let m = BigInt::from_nat(BigNat::from_u64(m));
+        (if x < 0.0 { m.negate() } else { m }, e)
+    }
+
+    /// The number `m * 2^e`, rounded once.
+    fn encode(
+        width: FloatWidth,
+        m: &BigInt,
+        e: &BigInt,
+        meter: &mut impl WorkMeter,
+    ) -> Result<Self, NumericError> {
+        let zero = || Self::exact(width, if m.is_neg() { -0.0 } else { 0.0 });
+        let bits = i64::try_from(m.magnitude().bit_len()).expect("a number fits in memory");
+        // Exponents outside of this range give an infinity or a zero.
+        let range = 2 * FloatWidth::F64.max_exponent() + bits;
+        let size = e.magnitude().to_u64().and_then(|n| i64::try_from(n).ok());
+        let size = size.map_or(range, |n| n.min(range));
+        let e = if e.is_neg() { -size } else { size };
+        if m.is_zero() || bits + e < width.min_exponent() {
+            return Ok(zero());
+        }
+        if bits + e > width.max_exponent() {
+            let infinity = Self::exact(width, f64::INFINITY);
+            return Ok(if m.is_neg() {
+                infinity.negate()
+            } else {
+                infinity
+            });
+        }
+        let power = BigNat::one().shl(e.unsigned_abs())?;
+        let rounded = if e < 0 {
+            round(width, m, &power, meter)?
+        } else {
+            let magnitude = BigInt::from_nat(m.magnitude().shl(e.unsigned_abs())?);
+            let n = if m.is_neg() {
+                magnitude.negate()
+            } else {
+                magnitude
+            };
+            round(width, &n, &BigNat::one(), meter)?
+        };
+        Ok(Self::exact(width, rounded))
+    }
+
+    /// The exact number. An infinity and NaN give the integers of [`Self::decode`].
+    pub(crate) fn to_rat(self, meter: &mut impl WorkMeter) -> Result<BigRat, NumericError> {
+        let (m, e) = self.decode();
+        let power = BigNat::one().shl(e.unsigned_abs())?;
+        if e < 0 {
+            return BigRat::new(m, power, meter);
+        }
+        let n = m.checked_mul(&BigInt::from_nat(power), meter)?;
+        Ok(BigRat::from_int(n))
+    }
+
+    /// The integer that `rounding` makes of the number.
+    fn to_integer(
+        self,
+        rounding: Rounding,
+        meter: &mut impl WorkMeter,
+    ) -> Result<BigInt, NumericError> {
+        let x = self.to_f64();
+        let whole = match rounding {
+            Rounding::Truncate => x.trunc(),
+            Rounding::Nearest => x.round_ties_even(),
+            Rounding::Ceiling => x.ceil(),
+            Rounding::Floor => x.floor(),
+        };
+        // An integer between two numbers of a type is one too.
+        let rat = Self::exact(self.width(), whole).to_rat(meter)?;
+        Ok(rat.numerator().clone())
+    }
+
+    /// What `truncate` leaves of the number.
+    fn fraction(self) -> Self {
+        let x = self.to_f64();
+        let rest = x - x.trunc();
+        let is_none = rest == 0.0 || !rest.is_finite();
+        Self::exact(self.width(), if is_none { 0.0 } else { rest })
+    }
+
+    /// The numbers from `first` in steps of `step` up to `last`, or down to it when `is_up` is
+    /// false. `None` when the list has no end.
+    fn range(
+        first: Self,
+        step: Self,
+        last: Self,
+        is_up: bool,
+        meter: &mut impl WorkMeter,
+    ) -> Option<Result<Vec<Self>, NumericError>> {
+        let width = first.width();
+        let one = Self::exact(width, 1.0);
+        let calculate = |op, a, b| Self::arithmetic(op, a, b).expect("numbers of one type");
+        let element = |k| calculate(BinOp::Add, first, calculate(BinOp::Mul, k, step));
+        let is_inside = |x: Self| {
+            let (x, last) = (x.to_f64(), last.to_f64());
+            if is_up { x <= last } else { x >= last }
+        };
+        let mut k = Self::exact(width, 0.0);
+        let mut next = element(k);
+        // The count does not grow above this number.
+        let top = Self::exact(width, power_of_two(width.precision() as i64));
+        if is_inside(next) && is_inside(element(top)) {
+            return None;
+        }
+        let mut out = Vec::new();
+        while is_inside(next) {
+            if let Err(err) = meter.charge(1) {
+                return Some(Err(err));
+            }
+            out.push(next);
+            k = calculate(BinOp::Add, k, one);
+            next = element(k);
+        }
+        Some(Ok(out))
+    }
+
+    /// The list of `enumFromTo`, or of `enumFromThenTo` with the second element `then`.
+    fn enumerate(
+        first: Self,
+        then: Option<Self>,
+        last: Self,
+        meter: &mut impl WorkMeter,
+    ) -> Option<Result<Vec<Self>, NumericError>> {
+        let width = first.width();
+        let half = Self::exact(width, 0.5);
+        let step = match then {
+            Some(then) => Self::arithmetic(BinOp::Sub, then, first)?,
+            None => Self::exact(width, 1.0),
+        };
+        let is_up = then.is_none_or(|then| then.to_f64() >= first.to_f64());
+        let margin = Self::arithmetic(BinOp::Mul, step, half)?;
+        let last = Self::arithmetic(BinOp::Add, last, margin)?;
+        Self::range(first, step, last, is_up, meter)
+    }
+}
+
 impl From<f32> for Floating {
     fn from(x: f32) -> Self {
         Self::Float(FloatBits::new(x))
@@ -245,12 +429,6 @@ impl From<Floating> for crate::eval::Value {
             Floating::Double(x) => Self::Double(x),
         }
     }
-}
-
-/// The message for a comparison that only the values show, as in a function without a class
-/// constraint.
-pub(crate) fn not_comparable(width: FloatWidth) -> String {
-    format!("no instance for `Eq {width}` or `Ord {width}`: the values cannot be compared")
 }
 
 /// The text of `show`.
@@ -343,9 +521,9 @@ fn round(
         .to_u64()
         .expect("a significand has at most 53 bits");
     let rounds_up = match rem.shl(1)?.cmp(&divisor) {
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => quotient % 2 == 1,
-        std::cmp::Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => quotient % 2 == 1,
+        Ordering::Greater => true,
     };
     let quotient = quotient + u64::from(rounds_up);
     let top = last + i64::from(64 - quotient.leading_zeros());
@@ -504,6 +682,28 @@ pub(crate) fn is_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` has a numeric literal that can take its type from the place of `expr`, or may
+/// have one in an argument.
+pub(crate) fn has_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nat(_) | Expr::Rat(_) | Expr::App(..) => true,
+        Expr::Neg(inner) => has_literal(&inner.node),
+        Expr::BinOp { lhs, rhs, .. } => has_literal(&lhs.node) || has_literal(&rhs.node),
+        Expr::List(parts) | Expr::Tuple(parts) => parts.iter().any(|part| has_literal(&part.node)),
+        _ => false,
+    }
+}
+
+/// Whether the literal `expr` has a point or an exponent in it.
+pub(crate) fn has_fraction(expr: &Expr) -> bool {
+    match expr {
+        Expr::Rat(_) => true,
+        Expr::Neg(inner) => has_fraction(&inner.node),
+        Expr::BinOp { lhs, rhs, .. } => has_fraction(&lhs.node) || has_fraction(&rhs.node),
+        _ => false,
+    }
+}
+
 /// The exact value of `expr`, for which [`is_literal`] holds.
 fn exact(expr: &Expr, meter: &mut impl WorkMeter) -> Result<NumericValue, NumericError> {
     let invalid = |message: &str| NumericError::InvalidLiteral(message.to_owned());
@@ -542,6 +742,11 @@ pub(crate) fn literal(width: FloatWidth, expr: &Expr) -> Result<Floating, Numeri
     Floating::from_rat(width, &value.widen_to_rat(), &mut meter)
 }
 
+/// The value of the pattern `number` of the type `width`.
+pub(crate) fn pattern(width: FloatWidth, number: &BigRat) -> Result<Floating, NumericError> {
+    Floating::from_rat(width, number, &mut StepLimit::new(LITERAL_STEPS))
+}
+
 /// A function of `std::Float` or `std::Double`, or a method of a class at one of the types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatOp {
@@ -559,6 +764,15 @@ pub(crate) enum FloatOp {
     Subtract,
     Recip,
     Read,
+    ToRational,
+    ToInteger(Rounding),
+    ProperFraction,
+    Succ,
+    Pred,
+    EnumFromTo,
+    EnumFromThenTo,
+    Decode,
+    Encode,
 }
 
 /// An argument of a [`FloatOp`].
@@ -574,7 +788,32 @@ pub(crate) enum FloatResult {
     Bool(bool),
     /// `Nothing` for a text that is no number.
     Read(Option<Floating>),
+    Rat(BigRat),
+    Integer(BigInt),
+    /// The integer and the rest that `properFraction` returns.
+    Split(BigInt, Floating),
+    List(Vec<Floating>),
+    /// The significand and the exponent.
+    Decoded(BigInt, i64),
 }
+
+/// Why a [`FloatOp`] has no value.
+#[derive(Debug)]
+pub(crate) enum FloatError {
+    Number(NumericError),
+    /// A list has no end, because the next number is the same one or no bound stops it.
+    Endless,
+}
+
+impl From<NumericError> for FloatError {
+    fn from(err: NumericError) -> Self {
+        Self::Number(err)
+    }
+}
+
+/// The message for a list that has no end.
+pub(crate) const ENDLESS: &str =
+    "the list of floating-point numbers has no end, so it exceeds the evaluation step limit";
 
 /// The type and the operation of the function `name`: a canonical name of the standard
 /// library, or a name that [`method_name`] made.
@@ -592,6 +831,8 @@ pub(crate) fn function(name: &str) -> Option<(FloatWidth, FloatOp)> {
         "isInfinite" => FloatOp::IsInfinite,
         "isNegativeZero" => FloatOp::IsNegativeZero,
         "sqrt" => FloatOp::Sqrt,
+        "__decode" => FloatOp::Decode,
+        "__encode" => FloatOp::Encode,
         _ => return None,
     };
     Some((width, op))
@@ -611,7 +852,17 @@ fn method_op(method: &str) -> Option<FloatOp> {
         "Num.signum" => FloatOp::Signum,
         "Num.subtract" => FloatOp::Subtract,
         "Fractional.recip" => FloatOp::Recip,
-        "Fractional.fromRational" | "Fractional.realToFrac" => FloatOp::Convert,
+        "Fractional.fromRational" | "Fractional.realToFrac" | "Enum.toEnum" => FloatOp::Convert,
+        "Real.toRational" => FloatOp::ToRational,
+        "RealFrac.truncate" | "Enum.fromEnum" => FloatOp::ToInteger(Rounding::Truncate),
+        "RealFrac.round" => FloatOp::ToInteger(Rounding::Nearest),
+        "RealFrac.ceiling" => FloatOp::ToInteger(Rounding::Ceiling),
+        "RealFrac.floor" => FloatOp::ToInteger(Rounding::Floor),
+        "RealFrac.properFraction" => FloatOp::ProperFraction,
+        "Enum.succ" => FloatOp::Succ,
+        "Enum.pred" => FloatOp::Pred,
+        "Enum.enumFromTo" => FloatOp::EnumFromTo,
+        "Enum.enumFromThenTo" => FloatOp::EnumFromThenTo,
         "Read.read" => FloatOp::Read,
         _ => return None,
     })
@@ -627,7 +878,8 @@ impl FloatOp {
     pub(crate) const fn arity(self) -> usize {
         match self {
             Self::Nan | Self::Infinity => 0,
-            Self::Subtract => 2,
+            Self::Subtract | Self::EnumFromTo | Self::Encode => 2,
+            Self::EnumFromThenTo => 3,
             _ => 1,
         }
     }
@@ -638,12 +890,42 @@ impl FloatOp {
         width: FloatWidth,
         args: &[FloatArg<'_>],
         meter: &mut impl WorkMeter,
-    ) -> Result<Option<FloatResult>, NumericError> {
-        if let (Self::Convert, [FloatArg::Exact(n)]) = (self, args) {
-            let rounded = Floating::from_rat(width, &n.widen_to_rat(), meter)?;
-            return Ok(Some(FloatResult::Floating(rounded)));
-        }
-        Ok(self.calculate(width, args))
+    ) -> Result<Option<FloatResult>, FloatError> {
+        Ok(Some(match (self, args) {
+            (Self::Convert, [FloatArg::Exact(n)]) => {
+                FloatResult::Floating(Floating::from_rat(width, &n.widen_to_rat(), meter)?)
+            }
+            (Self::Encode, [FloatArg::Exact(m), FloatArg::Exact(e)]) => {
+                let (Some(m), Some(e)) = (m.widen_to_int(), e.widen_to_int()) else {
+                    return Ok(None);
+                };
+                FloatResult::Floating(Floating::encode(width, &m, &e, meter)?)
+            }
+            (Self::ToRational, [FloatArg::Floating(x)]) => FloatResult::Rat(x.to_rat(meter)?),
+            (Self::ToInteger(rounding), [FloatArg::Floating(x)]) => {
+                FloatResult::Integer(x.to_integer(rounding, meter)?)
+            }
+            (Self::ProperFraction, [FloatArg::Floating(x)]) => {
+                let whole = x.to_integer(Rounding::Truncate, meter)?;
+                FloatResult::Split(whole, x.fraction())
+            }
+            (Self::EnumFromTo, [FloatArg::Floating(first), FloatArg::Floating(last)]) => {
+                let list = Floating::enumerate(*first, None, *last, meter);
+                FloatResult::List(list.ok_or(FloatError::Endless)??)
+            }
+            (
+                Self::EnumFromThenTo,
+                [
+                    FloatArg::Floating(first),
+                    FloatArg::Floating(then),
+                    FloatArg::Floating(last),
+                ],
+            ) => {
+                let list = Floating::enumerate(*first, Some(*then), *last, meter);
+                FloatResult::List(list.ok_or(FloatError::Endless)??)
+            }
+            _ => return Ok(self.calculate(width, args)),
+        }))
     }
 
     /// The value for `args`, none of which is an exact number.
@@ -671,9 +953,24 @@ impl FloatOp {
                 Self::Negate => number(x.negate()),
                 Self::Signum => number(x.signum()),
                 Self::Recip => number(x.recip()),
+                Self::Succ | Self::Pred => {
+                    let op = if self == Self::Succ {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    number(Floating::arithmetic(op, *x, Floating::exact(width, 1.0))?)
+                }
+                Self::Decode => {
+                    let (m, e) = x.decode();
+                    Some(FloatResult::Decoded(m, e))
+                }
                 _ => None,
             },
             _ => None,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

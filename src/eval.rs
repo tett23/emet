@@ -502,6 +502,14 @@ enum EvalExpr {
         value: EvalExprRef,
         ty: integers::NumberTy,
     },
+    /// A numeric literal whose type is a type variable (Emet ADR 0146).
+    OpenLiteral {
+        ty: integers::NumberTy,
+        float: Floating,
+        double: Floating,
+        /// The value for another type.
+        exact: EvalExprRef,
+    },
     /// A method whose result depends on the range of a type that is known at run time
     /// (Emet ADR 0144).
     NumberMethod {
@@ -1372,8 +1380,48 @@ struct CtorDef {
     type_module: Option<String>,
     arity: usize,
     field_names: Option<Vec<String>>,
+    fields: CtorFields,
+}
+
+/// The types of the fields of a constructor, over the parameters of its data type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CtorFields {
     type_params: Vec<String>,
     field_types: Vec<TypeExpr>,
+}
+
+impl CtorFields {
+    pub(crate) fn new(params: &[TypeParam], kind: &CtorKind) -> Self {
+        let field_types = match kind {
+            CtorKind::Positional(args) => args.iter().map(|a| a.node.clone()).collect(),
+            CtorKind::Record(fields) => fields.iter().map(|f| f.node.ty.node.clone()).collect(),
+            CtorKind::Gadt(ty) => extract_gadt_field_types(&ty.node),
+        };
+        Self {
+            type_params: params.iter().map(|p| p.name.clone()).collect(),
+            field_types,
+        }
+    }
+
+    /// The fields of a constructor that no module declares.
+    pub(crate) fn builtin(ctor: &str) -> Self {
+        let var = |name: &str| Spanned::new(TypeExpr::Var(name.to_owned()), ByteRange::new(0, 0));
+        let (params, field_types): (&[&str], _) = match ctor {
+            "Just" => (&["a"], vec![var("a").node]),
+            "Left" => (&["a", "b"], vec![var("a").node]),
+            "Right" => (&["a", "b"], vec![var("b").node]),
+            "NonEmpty" => {
+                let list = Spanned::new(TypeExpr::Con("List".to_owned()), ByteRange::new(0, 0));
+                let rest = TypeExpr::App(Box::new(list), Box::new(var("a")));
+                (&["a"], vec![var("a").node, rest])
+            }
+            _ => (&[], Vec::new()),
+        };
+        Self {
+            type_params: params.iter().map(|&p| p.to_owned()).collect(),
+            field_types,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1616,8 +1664,7 @@ impl Program {
                 type_module: None,
                 arity: 0,
                 field_names: None,
-                type_params: Vec::new(),
-                field_types: Vec::new(),
+                fields: CtorFields::default(),
             },
         );
         ctors.insert(
@@ -1628,8 +1675,7 @@ impl Program {
                 type_module: None,
                 arity: 0,
                 field_names: None,
-                type_params: Vec::new(),
-                field_types: Vec::new(),
+                fields: CtorFields::default(),
             },
         );
         ctor_order.push((None, "False".to_owned(), 0));
@@ -1643,8 +1689,7 @@ impl Program {
                 type_module: None,
                 arity: 0,
                 field_names: None,
-                type_params: vec!["a".to_owned()],
-                field_types: Vec::new(),
+                fields: CtorFields::default(),
             },
         );
         ctors.insert(
@@ -1655,8 +1700,7 @@ impl Program {
                 type_module: None,
                 arity: 1,
                 field_names: None,
-                type_params: vec!["a".to_owned()],
-                field_types: vec![TypeExpr::Var("a".to_owned())],
+                fields: CtorFields::builtin("Just"),
             },
         );
         ctor_order.push((None, "Nothing".to_owned(), 0));
@@ -1671,8 +1715,7 @@ impl Program {
                     type_module: None,
                     arity: 0,
                     field_names: None,
-                    type_params: Vec::new(),
-                    field_types: Vec::new(),
+                    fields: CtorFields::default(),
                 },
             );
             ctor_order.push((None, (*ord_ctor).to_owned(), ord_idx));
@@ -1685,8 +1728,7 @@ impl Program {
                 type_module: None,
                 arity: 1,
                 field_names: None,
-                type_params: vec!["a".to_owned(), "b".to_owned()],
-                field_types: vec![TypeExpr::Var("a".to_owned())],
+                fields: CtorFields::builtin("Left"),
             },
         );
         ctors.insert(
@@ -1697,8 +1739,7 @@ impl Program {
                 type_module: None,
                 arity: 1,
                 field_names: None,
-                type_params: vec!["a".to_owned(), "b".to_owned()],
-                field_types: vec![TypeExpr::Var("b".to_owned())],
+                fields: CtorFields::builtin("Right"),
             },
         );
         ctor_order.push((None, "Left".to_owned(), 0));
@@ -1711,20 +1752,7 @@ impl Program {
                 type_module: None,
                 arity: 2,
                 field_names: None,
-                type_params: vec!["a".to_owned()],
-                field_types: vec![
-                    TypeExpr::Var("a".to_owned()),
-                    TypeExpr::App(
-                        Box::new(crate::syntax::Spanned::new(
-                            TypeExpr::Con("List".to_owned()),
-                            ByteRange::new(0, 0),
-                        )),
-                        Box::new(crate::syntax::Spanned::new(
-                            TypeExpr::Var("a".to_owned()),
-                            ByteRange::new(0, 0),
-                        )),
-                    ),
-                ],
+                fields: CtorFields::builtin("NonEmpty"),
             },
         );
         ctor_order.push((None, "NonEmpty".to_owned(), 0));
@@ -1759,8 +1787,7 @@ impl Program {
                     type_module: None,
                     arity,
                     field_names: None,
-                    type_params: vec!["a".to_owned()],
-                    field_types: Vec::new(),
+                    fields: CtorFields::default(),
                 },
             );
         }
@@ -1789,14 +1816,7 @@ impl Program {
                                     type_module: None,
                                     arity: fields.len(),
                                     field_names: None,
-                                    type_params: params
-                                        .iter()
-                                        .map(|param| param.name.clone())
-                                        .collect(),
-                                    field_types: fields
-                                        .iter()
-                                        .map(|field| field.node.clone())
-                                        .collect(),
+                                    fields: CtorFields::new(params, &ctor.node.kind),
                                 },
                             );
                         }
@@ -1840,8 +1860,7 @@ impl Program {
                     type_module: None,
                     arity: 0,
                     field_names: None,
-                    type_params: Vec::new(),
-                    field_types: Vec::new(),
+                    fields: CtorFields::default(),
                 },
             );
             ctor_order.push((None, (*dep_ctor).to_owned(), idx));
@@ -1855,8 +1874,7 @@ impl Program {
                     type_module: None,
                     arity: 0,
                     field_names: None,
-                    type_params: Vec::new(),
-                    field_types: Vec::new(),
+                    fields: CtorFields::default(),
                 },
             );
             ctor_order.push((None, (*del_ctor).to_owned(), idx));
@@ -2497,26 +2515,23 @@ fn data_ctor_defs(
     ctors: &[Spanned<DataCtor>],
     module_key: &str,
 ) -> Vec<CtorDef> {
-    let type_params: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     ctors
         .iter()
         .map(|c| {
-            let (field_names, field_types): (_, Vec<TypeExpr>) = match &c.node.kind {
-                CtorKind::Positional(args) => (None, args.iter().map(|a| a.node.clone()).collect()),
-                CtorKind::Record(fields) => (
-                    Some(fields.iter().map(|f| f.node.name.clone()).collect()),
-                    fields.iter().map(|f| f.node.ty.node.clone()).collect(),
-                ),
-                CtorKind::Gadt(ty) => (None, extract_gadt_field_types(&ty.node)),
+            let fields = CtorFields::new(params, &c.node.kind);
+            let field_names = match &c.node.kind {
+                CtorKind::Record(fields) => {
+                    Some(fields.iter().map(|f| f.node.name.clone()).collect())
+                }
+                CtorKind::Positional(_) | CtorKind::Gadt(_) => None,
             };
             CtorDef {
                 type_name: type_name.to_owned(),
                 ctor_name: c.node.name.clone(),
                 type_module: Some(module_key.to_owned()),
-                arity: field_types.len(),
+                arity: fields.field_types.len(),
                 field_names,
-                type_params: type_params.clone(),
-                field_types,
+                fields,
             }
         })
         .collect()
@@ -3773,10 +3788,13 @@ fn extract_ret_type(mut ty: &TypeExpr, arity: usize) -> TypeExpr {
     unwrap_sig_wrappers(ty).clone()
 }
 
-fn widen_value_for_type(
+/// The number types in a result: `val` with each `Nat` and `Int` in it as the type `ty` has it.
+/// `ctor_fields` gives the fields of a constructor. The evaluator and the mSSA VM share this
+/// function, so that they return the same value.
+pub(crate) fn widen_value_for_type<'a>(
     val: Value,
     ty: Option<&TypeExpr>,
-    ctors: &BTreeMap<String, CtorDef>,
+    ctor_fields: &impl Fn(&str) -> Option<&'a CtorFields>,
 ) -> Value {
     let Some(mut t) = ty else {
         return val;
@@ -3791,14 +3809,14 @@ fn widen_value_for_type(
         (Value::List(xs), TypeExpr::App(f, a)) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
             Value::List(
                 xs.into_iter()
-                    .map(|x| widen_value_for_type(x, Some(&a.node), ctors))
+                    .map(|x| widen_value_for_type(x, Some(&a.node), ctor_fields))
                     .collect(),
             )
         }
         (Value::Tuple(xs), TypeExpr::Tuple(ts)) if xs.len() == ts.len() => Value::Tuple(
             xs.into_iter()
                 .zip(ts.iter())
-                .map(|(x, ty_el)| widen_value_for_type(x, Some(&ty_el.node), ctors))
+                .map(|(x, ty_el)| widen_value_for_type(x, Some(&ty_el.node), ctor_fields))
                 .collect(),
         ),
         (
@@ -3822,8 +3840,8 @@ fn widen_value_for_type(
                                     let v = kv.pop().unwrap();
                                     let k = kv.pop().unwrap();
                                     Value::Tuple(vec![
-                                        widen_value_for_type(k, Some(&ty_args[0]), ctors),
-                                        widen_value_for_type(v, Some(&ty_args[1]), ctors),
+                                        widen_value_for_type(k, Some(&ty_args[0]), ctor_fields),
+                                        widen_value_for_type(v, Some(&ty_args[1]), ctor_fields),
                                     ])
                                 }
                                 other => other,
@@ -3836,16 +3854,16 @@ fn widen_value_for_type(
                     fields[0] = Value::List(
                         items
                             .into_iter()
-                            .map(|x| widen_value_for_type(x, Some(&ty_args[0]), ctors))
+                            .map(|x| widen_value_for_type(x, Some(&ty_args[0]), ctor_fields))
                             .collect(),
                     );
                 }
-            } else if let Some(cdef) = ctors.get(&ctor_name) {
+            } else if let Some(ctor) = ctor_fields(&ctor_name) {
                 let map: BTreeMap<String, TypeExpr> =
-                    cdef.type_params.iter().cloned().zip(ty_args).collect();
-                for (fval, fty) in fields.iter_mut().zip(cdef.field_types.iter()) {
+                    ctor.type_params.iter().cloned().zip(ty_args).collect();
+                for (fval, fty) in fields.iter_mut().zip(ctor.field_types.iter()) {
                     let inst_fty = subst_type_expr(fty, &map);
-                    *fval = widen_value_for_type(fval.clone(), Some(&inst_fty), ctors);
+                    *fval = widen_value_for_type(fval.clone(), Some(&inst_fty), ctor_fields);
                 }
             }
             Value::Data {
@@ -4099,7 +4117,9 @@ pub(crate) fn eval_modules_with_host_and_entry(
     let mut res = machine.run_function(fn_def, runtime_args).map_err(|b| *b)?;
     let exit_code = machine.exit_code;
     if exit_code.is_none() {
-        res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
+        res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &|ctor| {
+            program.ctors.get(ctor).map(|def| &def.fields)
+        });
     }
     Ok(EvalOutcome {
         result: res,
@@ -6212,6 +6232,25 @@ impl<'a> Machine<'a> {
                     tail: tail && ty.is_none(),
                 })
             }
+            EvalExpr::OpenLiteral {
+                ty,
+                float,
+                double,
+                exact,
+            } => match ty.width(&env, &self.program.classes) {
+                Some(width) => Ok(Control::ApplyVal {
+                    val: RuntimeVal::Floating(match width {
+                        FloatWidth::F32 => *float,
+                        FloatWidth::F64 => *double,
+                    }),
+                    tail,
+                }),
+                None => Ok(Control::Eval {
+                    expr: exact.clone(),
+                    env,
+                    tail,
+                }),
+            },
             EvalExpr::NumberMethod {
                 canonical,
                 arity,
@@ -9232,7 +9271,9 @@ impl<'a> Machine<'a> {
                 .run_function(fn_def, rt_args)
                 .map_err(|b| DiagnosticBag::new().with(*b))?;
             if m.exit_code.is_none() {
-                res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &program.ctors);
+                res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &|ctor| {
+                    program.ctors.get(ctor).map(|def| &def.fields)
+                });
             }
             if let Some(cp) = res.stats.profile.clone() {
                 child_profiles.push(cp);
@@ -13670,9 +13711,12 @@ impl<'a> Machine<'a> {
         if let Some(result) = integers::call(name, args) {
             return result;
         }
-        // The type of a method is known from its first argument too.
+        // The type of a method is known from its first argument too, except for `realToFrac`,
+        // whose result is a `Rat` when the type checker found no floating-point type for it.
         let method = match args.first() {
-            Some(RuntimeVal::Floating(x)) => floating::method_name(name, x.width()),
+            Some(RuntimeVal::Floating(x)) if name != "Fractional.realToFrac" => {
+                floating::method_name(name, x.width())
+            }
             _ => None,
         };
         if let Some(result) =
@@ -13694,8 +13738,7 @@ impl<'a> Machine<'a> {
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
             ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
                 let op = CompareOp::method(name).expect("a method that compares");
-                let ord = compare_vals(a, b, &self.order)?;
-                Ok(op.result(ord, a.clone(), b.clone()))
+                self.order.choose(op, a.clone(), b.clone())
             }
             (
                 "Ord.getDown",
@@ -14124,8 +14167,12 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(cs),
                 ]))
             }
-            ("List.minimum", [RuntimeVal::List(c)]) => list_extremum(c, false, &self.order),
-            ("List.maximum", [RuntimeVal::List(c)]) => list_extremum(c, true, &self.order),
+            ("List.minimum", [RuntimeVal::List(c)]) => {
+                list_extremum(c, CompareOp::Min, &self.order)
+            }
+            ("List.maximum", [RuntimeVal::List(c)]) => {
+                list_extremum(c, CompareOp::Max, &self.order)
+            }
             ("List.sum", [RuntimeVal::List(c)]) => {
                 let mut acc = BigInt::from_i64(0);
                 for item in list_cell_to_vec(c) {
@@ -14326,24 +14373,18 @@ impl<'a> Machine<'a> {
             ("NonEmpty.minimum", [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
-                let mut best = iter.next().unwrap();
-                for item in iter {
-                    if compare_vals(&item, &best, &self.order)? == Ordering::Less {
-                        best = item;
-                    }
-                }
-                Ok(best)
+                let first = iter.next().unwrap();
+                iter.try_fold(first, |best, item| {
+                    self.order.choose(CompareOp::Min, best, item)
+                })
             }
             ("NonEmpty.maximum", [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
-                let mut best = iter.next().unwrap();
-                for item in iter {
-                    if compare_vals(&item, &best, &self.order)? == Ordering::Greater {
-                        best = item;
-                    }
-                }
-                Ok(best)
+                let first = iter.next().unwrap();
+                iter.try_fold(first, |best, item| {
+                    self.order.choose(CompareOp::Max, best, item)
+                })
             }
             ("NonEmpty.cons", [x, ne]) => {
                 let mut elems = vec![x.clone()];
@@ -16032,6 +16073,10 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Rat(inv))
             }
             ("Fractional.fromRational", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
+            ("Fractional.realToFrac", [RuntimeVal::Floating(x)]) => {
+                let rat = x.to_rat(&mut self.work()).map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(rat))
+            }
             ("Fractional.realToFrac", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
             ("RealFrac.properFraction", [v]) => {
                 let r = expect_rat(v)?;
@@ -16714,22 +16759,14 @@ fn combine_traversable(
     }
 }
 
-fn list_extremum(c: &Rc<ListCell>, find_max: bool, order: &ValueOrder<'_>) -> EvalRes<RuntimeVal> {
+/// `max`, or `min`, of the elements from the first one on.
+fn list_extremum(c: &Rc<ListCell>, op: CompareOp, order: &ValueOrder<'_>) -> EvalRes<RuntimeVal> {
     let mut iter = list_cell_to_vec(c).into_iter();
-    let Some(mut best) = iter.next() else {
+    let Some(first) = iter.next() else {
         return Ok(make_nothing());
     };
-    let target_ord = if find_max {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    };
-    for item in iter {
-        if compare_vals(&item, &best, order)? == target_ord {
-            best = item;
-        }
-    }
-    Ok(make_just(best))
+    iter.try_fold(first, |best, item| order.choose(op, best, item))
+        .map(make_just)
 }
 
 fn step_foldable_unit_acc(
@@ -18181,6 +18218,11 @@ fn match_number(order: Result<Ordering, NumericError>) -> MatchIntoStep {
     }
 }
 
+/// Compares the number `b` with the literal `a`, which is rounded once to the type of `b`.
+fn match_floating(a: &BigRat, b: Floating, meter: &StepMeter) -> MatchIntoStep {
+    match_number(Floating::from_rat(b.width(), a, &mut &*meter).map(|a| a.compare(b)))
+}
+
 fn try_match_pattern_into(
     pat: &EvalPattern,
     val: &RuntimeVal,
@@ -18214,6 +18256,24 @@ fn try_match_pattern_into(
                     EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
                     RuntimeVal::Int(b),
                 ) => match_number(a.checked_cmp(b, &mut &*meter)),
+                // A literal of a type variable matches the numbers of each type.
+                (
+                    EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
+                    RuntimeVal::Rat(b),
+                ) => match_number(BigRat::from_int(a.clone()).checked_cmp(b, &mut &*meter)),
+                (
+                    EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
+                    RuntimeVal::Floating(b),
+                ) => match_floating(&BigRat::from_int(a.clone()), *b, meter),
+                (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Floating(b)) => {
+                    match_floating(a, *b, meter)
+                }
+                (
+                    EvalPattern::Rat(a) | EvalPattern::NegRat(a),
+                    RuntimeVal::Nat(_) | RuntimeVal::Int(_),
+                ) if let Some(b) = to_numeric(val) => {
+                    match_number(a.checked_cmp(&b.widen_to_rat(), &mut &*meter))
+                }
                 (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Rat(b)) => {
                     match_number(a.checked_cmp(b, &mut &*meter))
                 }
