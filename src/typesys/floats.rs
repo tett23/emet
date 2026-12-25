@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode};
 use crate::floating;
-use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
+use crate::numeric::BigRat;
+use crate::syntax::{BinOp, Expr, FloatWidth, Pattern, Spanned};
 
 use super::{
     EffRow, Pred, ScopeEnv, Ty, TypeEngine, TypeEnv, span_for, subst_skolem, ty_has_forall,
@@ -283,25 +284,27 @@ impl TypeEngine<'_> {
         Some(self.fresh_meta())
     }
 
-    /// Reports a value of the type `ty` that is compared, when it has a floating-point part.
-    pub(super) fn reject_floating_comparison(
+    /// Checks that the numeric literal `pattern` can be rounded to the type `width`.
+    pub(super) fn check_floating_pattern(
         &mut self,
+        width: FloatWidth,
+        pattern: &Pattern,
         span: ByteRange,
-        class: &str,
-        ty: &Ty,
     ) -> bool {
-        let Some(width) = part_of(&self.resolve(ty)) else {
-            return false;
+        let number = match pattern {
+            Pattern::Nat(n) | Pattern::NegNat(n) => BigRat::from_nat(n.clone()),
+            Pattern::Rat(r) | Pattern::NegRat(r) => r.clone(),
+            _ => return true,
         };
-        self.bag.push(
-            Diagnostic::error(
-                DiagnosticCode::from_static("E02114"),
-                span_for(self.file, self.source, span),
-                format!("no instance for `{class} {width}`"),
-            )
-            .with_help(COMPARISON_HELP),
-        );
-        true
+        let Err(err) = floating::pattern(width, &number) else {
+            return true;
+        };
+        self.bag.push(Diagnostic::error(
+            DiagnosticCode::from_static(err.code()),
+            span_for(self.file, self.source, span),
+            err.to_string(),
+        ));
+        false
     }
 
     /// Records the value of `Double.fromRational` or `Float.fromRational` at `span` when its
@@ -330,10 +333,6 @@ impl TypeEngine<'_> {
         }
     }
 }
-
-/// The help for a comparison of floating-point numbers.
-pub(super) const COMPARISON_HELP: &str =
-    "`Float` and `Double` have no `Eq` and `Ord` yet, so they cannot be compared";
 
 /// The help for a number of the type `found` where the floating-point type `expected` is
 /// needed.

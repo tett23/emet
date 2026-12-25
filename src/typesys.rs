@@ -4368,9 +4368,18 @@ impl BaseTypeEnv {
             add_inst(self, "Integral", Vec::new(), w.clone());
         }
 
-        // The instances of `Eq` and `Ord`, and those of the classes that need them, come with
-        // the comparison of floating-point numbers (Emet ADR 0146).
-        for cls in ["Show", "Read", "Num", "Fractional"] {
+        // The floating-point numbers (Emet ADR 0146)
+        for cls in [
+            "Eq",
+            "Ord",
+            "Show",
+            "Read",
+            "Num",
+            "Real",
+            "Fractional",
+            "RealFrac",
+            "Enum",
+        ] {
             for width in [FloatWidth::F32, FloatWidth::F64] {
                 add_inst(self, cls, Vec::new(), Ty::Floating(width));
             }
@@ -12195,8 +12204,8 @@ impl<'a> TypeEngine<'a> {
                     Ty::Int
                 };
                 self.note_operands(span, &exp, None);
-                if floats::width_of(&exp).is_some() {
-                    return !self.reject_floating_comparison(span, "Eq", &exp);
+                if let Some(width) = floats::width_of(&exp) {
+                    return self.check_floating_pattern(width, pat, span);
                 }
                 if numbers::fixed_ty(&exp).is_some_and(|ty| ty.signed || pty == Ty::Nat) {
                     return true;
@@ -12208,8 +12217,9 @@ impl<'a> TypeEngine<'a> {
                 true
             }
             Pattern::Rat(_) | Pattern::NegRat(_) => {
-                if floats::width_of(&exp).is_some() {
-                    return !self.reject_floating_comparison(span, "Eq", &exp);
+                if let Some(width) = floats::width_of(&exp) {
+                    self.note_operands(span, &exp, None);
+                    return self.check_floating_pattern(width, pat, span);
                 }
                 if let Err(err) = self.unify_sub(&Ty::Rat, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);

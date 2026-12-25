@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 use crate::comparison::{CompareKind, CompareNode, PlanId, split_name};
 use crate::diagnostic::ByteRange;
-use crate::floating;
 use crate::instances::{Evidence, InstanceId};
 use crate::numeric::BigInt;
 use crate::syntax::BinOp;
@@ -114,7 +113,24 @@ impl CompareOp {
         })
     }
 
-    pub(super) fn result(self, ord: Ordering, lhs: RuntimeVal, rhs: RuntimeVal) -> RuntimeVal {
+    /// Whether this is `max`, for a method that returns one of the values.
+    const fn choice(self) -> Option<bool> {
+        match self {
+            Self::Min => Some(false),
+            Self::Max => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The result for the order `ord`. `takes_second` tells which one of two equal values
+    /// `min` or `max` returns.
+    pub(super) fn result(
+        self,
+        ord: Ordering,
+        takes_second: bool,
+        lhs: RuntimeVal,
+        rhs: RuntimeVal,
+    ) -> RuntimeVal {
         match self {
             Self::Operator(op) => RuntimeVal::Bool(match op {
                 BinOp::Eq => ord.is_eq(),
@@ -139,19 +155,12 @@ impl CompareOp {
                 field_names: None,
                 test_registration: None,
             },
-            Self::Min => {
-                if ord.is_gt() {
-                    rhs
-                } else {
-                    lhs
-                }
-            }
-            Self::Max => {
-                if ord.is_lt() {
-                    rhs
-                } else {
-                    lhs
-                }
+            Self::Min | Self::Max => {
+                let is_second = match ord {
+                    Ordering::Equal => takes_second,
+                    ord => ord.is_lt() == matches!(self, Self::Max),
+                };
+                if is_second { rhs } else { lhs }
             }
         }
     }
@@ -250,6 +259,12 @@ struct Comparison {
     called: Option<CompareKind>,
     /// The order, when a method decided it.
     decided: Option<Ordering>,
+    /// Whether the current pair is inside the two values.
+    is_inside: bool,
+    /// Whether the two values are floating-point numbers, one of which is NaN.
+    is_unordered: bool,
+    /// Whether the values have floating-point numbers in them.
+    has_floating: bool,
 }
 
 enum Compared {
@@ -289,6 +304,10 @@ impl Comparison {
                         return Ok(Compared::Converts(from, to, target));
                     }
                     _ => {}
+                }
+                if let (RuntimeVal::Floating(x), RuntimeVal::Floating(y)) = (lhs, rhs) {
+                    self.has_floating = true;
+                    self.is_unordered = !self.is_inside && x.is_unordered(*y);
                 }
                 match compare_heads(lhs, rhs, order)? {
                     Heads::Order(Ordering::Equal) => {}
@@ -356,6 +375,7 @@ impl Comparison {
                 }
             };
             order.meter.tick_pair()?;
+            self.is_inside = true;
             self.current = Some(Pair { lhs, rhs, plan });
         }
     }
@@ -415,6 +435,7 @@ fn is_down(value: &RuntimeVal) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct ProgramComparison {
     op: CompareOp,
+    plan: Option<PlanId>,
     lhs: RuntimeVal,
     rhs: RuntimeVal,
     rest: Comparison,
@@ -474,6 +495,7 @@ impl<'a> Machine<'a> {
         };
         self.continue_comparison(Box::new(ProgramComparison {
             op,
+            plan,
             lhs,
             rhs,
             rest,
@@ -510,6 +532,7 @@ impl<'a> Machine<'a> {
                 *lhs = self.convert(lhs.clone(), from, to)?;
                 *rhs = self.convert(rhs.clone(), from, to)?;
                 *plan = Some(target);
+                comparison.rest.is_inside = true;
             }
         }
     }
@@ -540,12 +563,28 @@ impl<'a> Machine<'a> {
             }
             Compared::Order(ord) => {
                 let ProgramComparison {
-                    op, lhs, rhs, tail, ..
-                } = *comparison;
-                Ok(Control::ApplyVal {
-                    val: op.result(ord, lhs, rhs),
+                    op,
+                    plan,
+                    lhs,
+                    rhs,
+                    rest,
                     tail,
-                })
+                    ..
+                } = *comparison;
+                let val = match op {
+                    CompareOp::Operator(op) if rest.is_unordered => {
+                        RuntimeVal::Bool(op == BinOp::Ne)
+                    }
+                    _ => {
+                        let classes = &self.program.classes;
+                        let takes_second = ord.is_eq()
+                            && op.choice().is_some_and(|is_max| {
+                                classes.takes_second(plan, is_max, rest.has_floating)
+                            });
+                        op.result(ord, takes_second, lhs, rhs)
+                    }
+                };
+                Ok(Control::ApplyVal { val, tail })
             }
             Compared::Demands(thunk) => {
                 self.kont.push(Frame::Compare(comparison));
@@ -837,6 +876,26 @@ impl<'a> ValueOrder<'a> {
         self.part(usize::MAX, Planned::Joined, CompareKind::Ord)
     }
 
+    /// The value of `min` or `max` for `x` and `y`.
+    pub(super) fn choose(
+        &self,
+        op: CompareOp,
+        x: RuntimeVal,
+        y: RuntimeVal,
+    ) -> EvalRes<RuntimeVal> {
+        let ord = compare_vals(&x, &y, self)?;
+        let plan = match &self.planned {
+            Some((Planned::Values(plan), _)) => Some(*plan),
+            _ => None,
+        };
+        let takes_second = ord.is_eq()
+            && op.choice().is_some_and(|is_max| {
+                let has_floating = matches!(x, RuntimeVal::Floating(_));
+                self.classes.takes_second(plan, is_max, has_floating)
+            });
+        Ok(op.result(ord, takes_second, x, y))
+    }
+
     fn part(&self, index: usize, planned: fn(PlanId) -> Planned, kind: CompareKind) -> Self {
         let mut order = self.clone();
         if let Some((Planned::Joined(plan), _)) = &self.planned {
@@ -1028,9 +1087,7 @@ fn compare_heads(a: &RuntimeVal, b: &RuntimeVal, order: &ValueOrder<'_>) -> Eval
             }
             ord
         }
-        (RuntimeVal::Floating(x), RuntimeVal::Floating(_)) => {
-            return Err(Machine::err("E02114", floating::not_comparable(x.width())));
-        }
+        (RuntimeVal::Floating(x), RuntimeVal::Floating(y)) => x.compare(*y),
         _ => return Err(not_comparable()),
     };
     Ok(Heads::Order(ord))

@@ -2,6 +2,9 @@ pub empty :: Set a
 
 pub singleton :: a -> Set a
 
+-- | Inserts an element. NaN in an element makes the lookup of it and of other elements fail,
+-- since `compare` of `Float` and `Double` is no total order with NaN. `-0.0` and `0.0` are one
+-- element.
 pub insert :: Ord a => a -> Set a -> Set a
 
 pub delete :: Ord a => a -> Set a -> Set a

@@ -21,7 +21,7 @@ use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::fixed_int::{self, FixedError, FixedTy};
-use crate::floating::{self, FloatArg, FloatOp, FloatResult, Floating};
+use crate::floating::{self, FloatArg, FloatError, FloatOp, FloatResult, Floating};
 use crate::numeric::{
     BigInt, BigNat, BigRat, NumericError, NumericValue, StepLimit, Unmetered, WorkMeter,
 };
@@ -1573,6 +1573,12 @@ impl<'a> Vm<'a> {
         // Both operands are evaluated before the comparison.
         let x = self.force(x, depth)?;
         let y = self.force(y, depth)?;
+        if let (VmVal::Floating(a), VmVal::Floating(b)) = (&x, &y)
+            && op != PrimOp::Compare
+            && a.is_unordered(*b)
+        {
+            return Ok(VmVal::Bool(op == PrimOp::Ne));
+        }
         let mut meter = self.remaining_steps();
         let order = compare_vm_vals(x, y, &mut meter, &mut |val| self.force(val, depth));
         self.steps += meter.spent();
@@ -1934,13 +1940,33 @@ impl<'a> Vm<'a> {
                     })
                     .collect();
                 let result = match args {
-                    Some(args) => self.metered(|meter| op.apply(width, &args, meter))?,
+                    Some(args) => {
+                        let mut meter = self.remaining_steps();
+                        let result = op.apply(width, &args, &mut meter);
+                        self.steps += meter.spent();
+                        result.map_err(|err| match err {
+                            FloatError::Number(err) => map_num_err(err),
+                            FloatError::Endless => vm_err("E04100", floating::ENDLESS),
+                        })?
+                    }
                     None => None,
                 };
                 match result {
                     Some(FloatResult::Floating(x)) => Ok(VmVal::Floating(x)),
                     Some(FloatResult::Bool(b)) => Ok(VmVal::Bool(b)),
                     Some(FloatResult::Read(x)) => Ok(bytes::maybe(x.map(VmVal::Floating))),
+                    Some(FloatResult::Rat(r)) => Ok(VmVal::Rat(r)),
+                    Some(FloatResult::Integer(n)) => Ok(VmVal::Int(n)),
+                    Some(FloatResult::Split(n, x)) => {
+                        Ok(VmVal::Tuple(vec![VmVal::Int(n), VmVal::Floating(x)]))
+                    }
+                    Some(FloatResult::List(xs)) => {
+                        Ok(VmVal::List(xs.into_iter().map(VmVal::Floating).collect()))
+                    }
+                    Some(FloatResult::Decoded(m, e)) => Ok(VmVal::Tuple(vec![
+                        VmVal::Int(m),
+                        VmVal::Int(BigInt::from_i64(e)),
+                    ])),
                     None => Err(vm_err(
                         "E02101",
                         format!("a function of `{width}` requires a number"),
@@ -1951,6 +1977,9 @@ impl<'a> Vm<'a> {
                 let value = vm_rat(value)?;
                 self.metered(|meter| BigRat::one().checked_div(&value, meter))
                     .map(VmVal::Rat)
+            }
+            (VmIntrinsic::ToRat, [VmVal::Floating(x)]) => {
+                self.metered(|meter| x.to_rat(meter)).map(VmVal::Rat)
             }
             (VmIntrinsic::ToRat, [value]) => vm_rat(value).map(VmVal::Rat),
             (VmIntrinsic::FixedWidth(name, _), args) => {
@@ -3020,9 +3049,7 @@ fn compare_vm_heads(
                 all(pending, f1, f2)
             }
         }
-        (VmVal::Floating(x), VmVal::Floating(_)) => {
-            Err(vm_err("E02114", floating::not_comparable(x.width())))
-        }
+        (VmVal::Floating(x), VmVal::Floating(y)) => Ok(x.compare(y)),
         _ => Err(vm_err("E02101", "values are not comparable")),
     }
 }

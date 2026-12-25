@@ -1,8 +1,7 @@
 //! Emet ADR 0146: `Float` and `Double` are the binary32 and binary64 numbers of IEEE 754.
 //!
 //! These tests run the evaluator and the mSSA VM. The conversion to `mcore-ir`, which native
-//! code and WebAssembly need, rejects the two types with `E09002`, and a comparison is
-//! `E02114`.
+//! code and WebAssembly need, rejects the two types with `E09002`.
 
 use emet::check::check_module;
 use emet::compiler::{BuildConfig, compile_and_run_compiled, run_build_cli};
@@ -15,10 +14,15 @@ const FILE: &str = "adr0146.emet";
 
 const IMPORTS: &str = "\
 import std::Double
+import std::Enum
 import std::Float
 import std::Fractional
+import std::Integral
 import std::List
 import std::Num
+import std::Ord
+import std::Real
+import std::RealFrac
 
 ";
 
@@ -615,62 +619,929 @@ main xs ys = (List.map doubles xs, List.map floats ys)
     }
 }
 
-/// The instances of `Eq` and `Ord` come with a later change. Until then no comparison has a
-/// result.
+/// What GHC 9.14.1 prints for `x` and `y` of the type `Double`: the results of `==`, `/=`, `<`,
+/// `<=`, `>`, `>=`, `fromEnum (compare x y) - 1`, `max x y`, `min x y`,
+/// `getDown (max (Down x) (Down y))`, `getDown (min (Down x) (Down y))`, and the order of
+/// `Down x` and `Down y`. NaN is `0 / 0` there.
+const GHC_COMPARE: &[(&str, &str, &str)] = &[
+    (
+        "n",
+        "n",
+        "False True False False False False 1 NaN NaN NaN NaN 1",
+    ),
+    (
+        "n",
+        "inf",
+        "False True False False False False 1 NaN Infinity NaN Infinity 1",
+    ),
+    (
+        "n",
+        "negInf",
+        "False True False False False False 1 NaN -Infinity NaN -Infinity 1",
+    ),
+    (
+        "n",
+        "zero",
+        "False True False False False False 1 NaN 0.0 NaN 0.0 1",
+    ),
+    (
+        "n",
+        "minus",
+        "False True False False False False 1 NaN -0.0 NaN -0.0 1",
+    ),
+    (
+        "n",
+        "one",
+        "False True False False False False 1 NaN 1.0 NaN 1.0 1",
+    ),
+    (
+        "n",
+        "low",
+        "False True False False False False 1 NaN -2.5 NaN -2.5 1",
+    ),
+    (
+        "inf",
+        "n",
+        "False True False False False False 1 Infinity NaN Infinity NaN 1",
+    ),
+    (
+        "inf",
+        "inf",
+        "True False False True False True 0 Infinity Infinity Infinity Infinity 0",
+    ),
+    (
+        "inf",
+        "negInf",
+        "False True False False True True 1 Infinity -Infinity -Infinity Infinity -1",
+    ),
+    (
+        "inf",
+        "zero",
+        "False True False False True True 1 Infinity 0.0 0.0 Infinity -1",
+    ),
+    (
+        "inf",
+        "minus",
+        "False True False False True True 1 Infinity -0.0 -0.0 Infinity -1",
+    ),
+    (
+        "inf",
+        "one",
+        "False True False False True True 1 Infinity 1.0 1.0 Infinity -1",
+    ),
+    (
+        "inf",
+        "low",
+        "False True False False True True 1 Infinity -2.5 -2.5 Infinity -1",
+    ),
+    (
+        "negInf",
+        "n",
+        "False True False False False False 1 -Infinity NaN -Infinity NaN 1",
+    ),
+    (
+        "negInf",
+        "inf",
+        "False True True True False False -1 Infinity -Infinity -Infinity Infinity 1",
+    ),
+    (
+        "negInf",
+        "negInf",
+        "True False False True False True 0 -Infinity -Infinity -Infinity -Infinity 0",
+    ),
+    (
+        "negInf",
+        "zero",
+        "False True True True False False -1 0.0 -Infinity -Infinity 0.0 1",
+    ),
+    (
+        "negInf",
+        "minus",
+        "False True True True False False -1 -0.0 -Infinity -Infinity -0.0 1",
+    ),
+    (
+        "negInf",
+        "one",
+        "False True True True False False -1 1.0 -Infinity -Infinity 1.0 1",
+    ),
+    (
+        "negInf",
+        "low",
+        "False True True True False False -1 -2.5 -Infinity -Infinity -2.5 1",
+    ),
+    (
+        "zero",
+        "n",
+        "False True False False False False 1 0.0 NaN 0.0 NaN 1",
+    ),
+    (
+        "zero",
+        "inf",
+        "False True True True False False -1 Infinity 0.0 0.0 Infinity 1",
+    ),
+    (
+        "zero",
+        "negInf",
+        "False True False False True True 1 0.0 -Infinity -Infinity 0.0 -1",
+    ),
+    (
+        "zero",
+        "zero",
+        "True False False True False True 0 0.0 0.0 0.0 0.0 0",
+    ),
+    (
+        "zero",
+        "minus",
+        "True False False True False True 0 -0.0 0.0 -0.0 0.0 0",
+    ),
+    (
+        "zero",
+        "one",
+        "False True True True False False -1 1.0 0.0 0.0 1.0 1",
+    ),
+    (
+        "zero",
+        "low",
+        "False True False False True True 1 0.0 -2.5 -2.5 0.0 -1",
+    ),
+    (
+        "minus",
+        "n",
+        "False True False False False False 1 -0.0 NaN -0.0 NaN 1",
+    ),
+    (
+        "minus",
+        "inf",
+        "False True True True False False -1 Infinity -0.0 -0.0 Infinity 1",
+    ),
+    (
+        "minus",
+        "negInf",
+        "False True False False True True 1 -0.0 -Infinity -Infinity -0.0 -1",
+    ),
+    (
+        "minus",
+        "zero",
+        "True False False True False True 0 0.0 -0.0 0.0 -0.0 0",
+    ),
+    (
+        "minus",
+        "minus",
+        "True False False True False True 0 -0.0 -0.0 -0.0 -0.0 0",
+    ),
+    (
+        "minus",
+        "one",
+        "False True True True False False -1 1.0 -0.0 -0.0 1.0 1",
+    ),
+    (
+        "minus",
+        "low",
+        "False True False False True True 1 -0.0 -2.5 -2.5 -0.0 -1",
+    ),
+    (
+        "one",
+        "n",
+        "False True False False False False 1 1.0 NaN 1.0 NaN 1",
+    ),
+    (
+        "one",
+        "inf",
+        "False True True True False False -1 Infinity 1.0 1.0 Infinity 1",
+    ),
+    (
+        "one",
+        "negInf",
+        "False True False False True True 1 1.0 -Infinity -Infinity 1.0 -1",
+    ),
+    (
+        "one",
+        "zero",
+        "False True False False True True 1 1.0 0.0 0.0 1.0 -1",
+    ),
+    (
+        "one",
+        "minus",
+        "False True False False True True 1 1.0 -0.0 -0.0 1.0 -1",
+    ),
+    (
+        "one",
+        "one",
+        "True False False True False True 0 1.0 1.0 1.0 1.0 0",
+    ),
+    (
+        "one",
+        "low",
+        "False True False False True True 1 1.0 -2.5 -2.5 1.0 -1",
+    ),
+    (
+        "low",
+        "n",
+        "False True False False False False 1 -2.5 NaN -2.5 NaN 1",
+    ),
+    (
+        "low",
+        "inf",
+        "False True True True False False -1 Infinity -2.5 -2.5 Infinity 1",
+    ),
+    (
+        "low",
+        "negInf",
+        "False True False False True True 1 -2.5 -Infinity -Infinity -2.5 -1",
+    ),
+    (
+        "low",
+        "zero",
+        "False True True True False False -1 0.0 -2.5 -2.5 0.0 1",
+    ),
+    (
+        "low",
+        "minus",
+        "False True True True False False -1 -0.0 -2.5 -2.5 -0.0 1",
+    ),
+    (
+        "low",
+        "one",
+        "False True True True False False -1 1.0 -2.5 -2.5 1.0 1",
+    ),
+    (
+        "low",
+        "low",
+        "True False False True False True 0 -2.5 -2.5 -2.5 -2.5 0",
+    ),
+];
+
 #[test]
-fn adr0146_i4_comparisons_are_rejected() {
+fn adr0146_i4_comparison_matches_ghc() {
+    const KEYS: [&str; 12] = [
+        "x == y",
+        "x /= y",
+        "x < y",
+        "x <= y",
+        "x > y",
+        "x >= y",
+        "compare x y",
+        "max x y",
+        "min x y",
+        "Ord.getDown (max (Down x) (Down y))",
+        "Ord.getDown (min (Down x) (Down y))",
+        "compare (Down x) (Down y)",
+    ];
+    // The functions with a class constraint give the same results as the operators.
     let decls = "\
-x :: Double
-x = 1
+gt :: Ord a => a -> a -> Bool
+gt x y = x > y
 
-box :: Maybe Double
-box = Just x
+larger :: Ord a => a -> a -> a
+larger x y = max x y
 
-same :: Eq a => a -> a -> Bool
-same x y = x == y
+at :: Double -> Float
+at x = Fractional.realToFrac x
+
+n :: Double
+n = Double.nan
+
+inf :: Double
+inf = Double.infinity
+
+negInf :: Double
+negInf = -Double.infinity
+
+zero :: Double
+zero = 0
+
+minus :: Double
+minus = -0.0
+
+one :: Double
+one = 1
+
+low :: Double
+low = -2.5
 ";
-    for (expr, instance) in [
-        ("x == 1", "Eq Double"),
-        ("1 /= x", "Eq Double"),
-        ("x < 2", "Ord Double"),
-        ("box == Nothing", "Eq (Maybe Double)"),
-        ("[x] == []", "Eq"),
-        ("(x, 1) == (x, 1)", "Eq"),
-        ("same x x", "Eq Double"),
-        ("eq x x", "Eq Double"),
-        ("List.isEmpty (List.sort [x])", "Ord"),
+    let mut cases: Vec<(String, String, String)> = Vec::new();
+    for (x, y, row) in GHC_COMPARE {
+        let results: Vec<&str> = row.split(' ').collect();
+        assert_eq!(results.len(), KEYS.len());
+        for (key, result) in KEYS.iter().zip(&results) {
+            let ty = match key.split(' ').next() {
+                Some("compare") => "Int",
+                Some("max" | "min" | "Ord.getDown") => "Double",
+                _ => "Bool",
+            };
+            let named = |name| match name {
+                "x" => (*x).to_owned(),
+                "y" => (*y).to_owned(),
+                "x)" => format!("{x})"),
+                "y)" => format!("{y})"),
+                "y))" => format!("{y}))"),
+                name => name.to_owned(),
+            };
+            let expr: Vec<String> = key.split(' ').map(named).collect();
+            let expr = expr.join(" ");
+            cases.push((ty.to_owned(), expr, (*result).to_owned()));
+        }
+        cases.push((
+            "Bool".to_owned(),
+            format!("gt {x} {y}"),
+            results[4].to_owned(),
+        ));
+        cases.push((
+            "Double".to_owned(),
+            format!("larger {x} {y}"),
+            results[7].to_owned(),
+        ));
+        cases.push((
+            "Bool".to_owned(),
+            format!("at {x} <= at {y}"),
+            results[3].to_owned(),
+        ));
+    }
+    for cases in cases.chunks(60) {
+        let cases: Vec<_> = cases
+            .iter()
+            .map(|(ty, expr, result)| (ty.as_str(), expr.as_str(), result.as_str()))
+            .collect();
+        shows(decls, &cases);
+    }
+    // A literal takes its type from the other operand and from the result.
+    shows(
+        decls,
+        &[
+            ("Double", "max n 1", "NaN"),
+            ("Double", "max 1 n", "1.0"),
+            ("Double", "min n 1", "1.0"),
+            ("Double", "min 1 n", "NaN"),
+            ("Double", "max (-0.0) 0.0", "0.0"),
+            ("Double", "max 0.0 (-0.0)", "-0.0"),
+            ("Bool", "one >= 1", "True"),
+            ("Bool", "0 == minus", "True"),
+        ],
+    );
+}
+
+/// The comparisons of values with floating-point numbers in them follow `compare`.
+#[test]
+fn adr0146_i4_structures_follow_compare() {
+    let decls = "\
+data P = P Float Double deriving (Eq, Ord, Show)
+
+data W = W Int
+
+instance Eq W where {
+  eq (W x) (W y) = x % 10 == y % 10
+}
+
+instance Ord W where {
+  compare (W x) (W y) = compare (x % 10) (y % 10)
+}
+
+number :: W -> Int
+number (W x) = x
+
+n :: Double
+n = Double.nan
+
+one :: Double
+one = 1
+
+zero :: Double
+zero = 0
+
+minus :: Double
+minus = -0.0
+
+atMost :: Ord a => a -> a -> Bool
+atMost x y = x <= y
+";
+    shows(
+        decls,
+        &[
+            ("Bool", "[n] == [n]", "False"),
+            ("Bool", "[n] /= [n]", "True"),
+            ("Bool", "[n] < [one]", "False"),
+            ("Bool", "[n] <= [n]", "False"),
+            ("Bool", "[n] > [one]", "True"),
+            ("Bool", "[one] > [n]", "True"),
+            ("Int", "compare [n] [one]", "1"),
+            ("Int", "compare (one, n) (2, n)", "-1"),
+            ("Bool", "[zero] == [minus]", "True"),
+            ("Bool", "Just n == Nothing", "False"),
+            ("Bool", "P 1 n > P 1 n", "True"),
+            ("Bool", "P 1 zero == P 1 minus", "True"),
+            ("Int", "compare (P 0 n) (P 1 n)", "-1"),
+            ("Bool", "atMost [n] [n]", "False"),
+            ("Bool", "atMost n n", "False"),
+            // The second value is `max` of two equal ones.
+            ("P", "max (P 1 zero) (P 1 minus)", "P 1.0 -0.0"),
+            ("P", "max (P 1 minus) (P 1 zero)", "P 1.0 0.0"),
+            ("P", "min (P 1 zero) (P 1 minus)", "P 1.0 0.0"),
+            ("P", "max (P 1 n) (P 1 one)", "P 1.0 NaN"),
+            ("P", "min (P 1 n) (P 1 one)", "P 1.0 1.0"),
+            // A type without floating-point numbers keeps the first one.
+            ("Int", "number (max (W 1) (W 11))", "1"),
+            ("Int", "number (min (W 1) (W 11))", "1"),
+            (
+                "Int",
+                "number (Ord.getDown (max (Down (W 1)) (Down (W 11))))",
+                "11",
+            ),
+            (
+                "Int",
+                "number (Ord.getDown (min (Down (W 1)) (Down (W 11))))",
+                "11",
+            ),
+        ],
+    );
+    let bag = check("data P = P (Maybe Double) deriving (Eq, Ord)\n\npub v :: Int\nv = 1\n");
+    assert!(!bag.has_errors(false));
+}
+
+/// The VM has no body for the functions of `List`, `Map`, and `Set` here.
+#[test]
+fn adr0146_i4_lists_and_maps_with_nan() {
+    let src = format!(
+        "{IMPORTS}{}",
+        "\
+import std::Map
+import std::NonEmpty
+
+n :: Double
+n = Double.nan
+
+xs :: List Double
+xs = [3, n, 1, 2, n, 0]
+
+order :: Double -> Double -> Int
+order x y = compare x y
+
+key :: Double -> Double
+key x = x
+
+nanKey :: Int -> Double
+nanKey x = x == 2 ? n : Double.fromIntegral x
+
+one :: Double
+one = 1
+
+zero :: Double
+zero = 0
+
+minus :: Double
+minus = -0.0
+
+count :: Int
+count = 1
+
+largest :: Maybe Double
+largest = List.maximum [zero, minus]
+
+empty :: Map Double Int
+empty = Map.empty
+
+zeros :: Map Double Int
+zeros = Map.insert 0.0 2 (Map.insert (-0.0) 1 empty)
+
+pub main :: List String
+main =
+  [ show (List.sort xs)
+  , show (List.sortBy order xs)
+  , show (List.sortOn key xs)
+  , show (List.sortOn nanKey [3, 2, 1])
+  , show (List.maximum [n, one])
+  , show (List.maximum [one, n])
+  , show largest
+  , show (List.minimum [n, one])
+  , show (List.minimum [one, n])
+  , show (Map.lookup n (Map.insert n count empty))
+  , show (Map.size zeros)
+  , show (Map.lookup zero zeros)
+  , show (Map.lookup minus zeros)
+  ]
+"
+    );
+    let bag = check(&src);
+    assert!(!bag.has_errors(false), "{}", render(&bag, &src));
+    let sorted = "[0.0, NaN, 1.0, 2.0, NaN, 3.0]";
+    let expected = [
+        sorted,
+        sorted,
+        sorted,
+        "[1, 2, 3]",
+        "Just NaN",
+        "Just 1.0",
+        "Just -0.0",
+        "Just 1.0",
+        "Just NaN",
+        "Nothing",
+        "1",
+        "Just 2",
+        "Just 2",
+    ];
+    let texts = items(evaluated(&src));
+    assert_eq!(texts.len(), expected.len());
+    for (text, expected) in texts.into_iter().zip(expected) {
+        assert_eq!(text, Value::String(expected.to_owned()));
+    }
+}
+
+#[test]
+fn adr0146_i4_patterns_use_equality() {
+    let decls = "\
+f :: Double -> Int
+f x = case x of {
+  0.0 -> 1
+  -1 -> 2
+  0.1 -> 3
+  16777217 -> 4
+  -2.5 -> 5
+  _ -> 6
+}
+
+g :: Float -> Int
+g 16777217 = 1
+g 0.1 = 2
+g _ = 3
+";
+    shows(
+        decls,
+        &[
+            ("Int", "f 0", "1"),
+            ("Int", "f (-0.0)", "1"),
+            ("Int", "f (-1)", "2"),
+            ("Int", "f 0.1", "3"),
+            ("Int", "f 16777216", "6"),
+            ("Int", "f (-2.5)", "5"),
+            ("Int", "f Double.nan", "6"),
+            // The literal is rounded to a `Float`.
+            ("Int", "g 16777216", "1"),
+            ("Int", "g 0.1", "2"),
+            ("Int", "g Float.nan", "3"),
+        ],
+    );
+}
+
+/// What GHC 9.14.1 prints for `truncate`, `round`, `ceiling`, `floor`, and `properFraction`
+/// with the result type `Integer`, and for `toRational`.
+const GHC_REAL_FRAC: &[(&str, &str, [&str; 6])] = &[
+    ("Double", "0.5", ["0", "0", "1", "0", "(0, 0.5)", "1/2"]),
+    ("Double", "1.5", ["1", "2", "2", "1", "(1, 0.5)", "3/2"]),
+    ("Double", "2.5", ["2", "2", "3", "2", "(2, 0.5)", "5/2"]),
+    (
+        "Double",
+        "(-0.5)",
+        ["0", "0", "0", "-1", "(0, -0.5)", "-1/2"],
+    ),
+    (
+        "Double",
+        "(-1.5)",
+        ["-1", "-2", "-1", "-2", "(-1, -0.5)", "-3/2"],
+    ),
+    (
+        "Double",
+        "(-2.5)",
+        ["-2", "-2", "-2", "-3", "(-2, -0.5)", "-5/2"],
+    ),
+    (
+        "Double",
+        "2.4",
+        [
+            "2",
+            "2",
+            "3",
+            "2",
+            "(2, 0.3999999999999999)",
+            "5404319552844595/2251799813685248",
+        ],
+    ),
+    (
+        "Double",
+        "(-2.6)",
+        [
+            "-2",
+            "-3",
+            "-2",
+            "-3",
+            "(-2, -0.6000000000000001)",
+            "-5854679515581645/2251799813685248",
+        ],
+    ),
+    ("Double", "0.0", ["0", "0", "0", "0", "(0, 0.0)", "0"]),
+    ("Double", "(-0.0)", ["0", "0", "0", "0", "(0, 0.0)", "0"]),
+    (
+        "Double",
+        "1.0e300",
+        [
+            "1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160",
+            "1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160",
+            "1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160",
+            "1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160",
+            "(1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160, 0.0)",
+            "1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160",
+        ],
+    ),
+    (
+        "Double",
+        "4.503599627370498e15",
+        [
+            "4503599627370498",
+            "4503599627370498",
+            "4503599627370498",
+            "4503599627370498",
+            "(4503599627370498, 0.0)",
+            "4503599627370498",
+        ],
+    ),
+    (
+        "Double",
+        "5.0e-324",
+        [
+            "0",
+            "0",
+            "1",
+            "0",
+            "(0, 5.0e-324)",
+            "1/202402253307310618352495346718917307049556649764142118356901358027430339567995346891960383701437124495187077864316811911389808737385793476867013399940738509921517424276566361364466907742093216341239767678472745068562007483424692698618103355649159556340810056512358769552333414615230502532186327508646006263307707741093494784",
+        ],
+    ),
+    (
+        "Double",
+        "Double.infinity",
+        [
+            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "(179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216, 0.0)",
+            "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+        ],
+    ),
+    (
+        "Double",
+        "(-Double.infinity)",
+        [
+            "-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+            "(-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216, 0.0)",
+            "-179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216",
+        ],
+    ),
+    ("Float", "0.5", ["0", "0", "1", "0", "(0, 0.5)", "1/2"]),
+    ("Float", "2.5", ["2", "2", "3", "2", "(2, 0.5)", "5/2"]),
+    (
+        "Float",
+        "(-2.6)",
+        [
+            "-2",
+            "-3",
+            "-2",
+            "-3",
+            "(-2, -0.5999999)",
+            "-5452595/2097152",
+        ],
+    ),
+    (
+        "Float",
+        "0.1",
+        ["0", "0", "1", "0", "(0, 0.1)", "13421773/134217728"],
+    ),
+    (
+        "Float",
+        "1.0e30",
+        [
+            "1000000015047466219876688855040",
+            "1000000015047466219876688855040",
+            "1000000015047466219876688855040",
+            "1000000015047466219876688855040",
+            "(1000000015047466219876688855040, 0.0)",
+            "1000000015047466219876688855040",
+        ],
+    ),
+    (
+        "Float",
+        "1.0e-45",
+        [
+            "0",
+            "0",
+            "1",
+            "0",
+            "(0, 1.0e-45)",
+            "1/713623846352979940529142984724747568191373312",
+        ],
+    ),
+    (
+        "Float",
+        "Float.infinity",
+        [
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211456",
+            "(340282366920938463463374607431768211456, 0.0)",
+            "340282366920938463463374607431768211456",
+        ],
+    ),
+    (
+        "Float",
+        "(-Float.infinity)",
+        [
+            "-340282366920938463463374607431768211456",
+            "-340282366920938463463374607431768211456",
+            "-340282366920938463463374607431768211456",
+            "-340282366920938463463374607431768211456",
+            "(-340282366920938463463374607431768211456, 0.0)",
+            "-340282366920938463463374607431768211456",
+        ],
+    ),
+];
+
+/// Functions that give a literal its type.
+const TYPED: &str = "asDouble :: Double -> Double
+asDouble x = x
+
+asFloat :: Float -> Float
+asFloat x = x
+";
+
+#[test]
+fn adr0146_i7_real_and_real_frac_match_ghc() {
+    let mut cases = Vec::new();
+    for (ty, x, results) in GHC_REAL_FRAC {
+        let methods = [
+            ("Int".to_owned(), "RealFrac.truncate"),
+            ("Int".to_owned(), "RealFrac.round"),
+            ("Int".to_owned(), "RealFrac.ceiling"),
+            ("Int".to_owned(), "RealFrac.floor"),
+            (format!("(Int, {ty})"), "RealFrac.properFraction"),
+            ("Rat".to_owned(), "Real.toRational"),
+        ];
+        for ((result, method), expected) in methods.into_iter().zip(results) {
+            cases.push((result, format!("{method} (as{ty} {x})"), *expected));
+        }
+    }
+    // GHC gives a NaN with the other sign the negative number.
+    let nan = BigInt::from_nat(BigNat::from_u64(3))
+        .checked_mul(&power_of_two(1023), &mut Unmetered)
+        .expect("a number")
+        .to_string();
+    cases.push((
+        "Int".to_owned(),
+        "RealFrac.floor Double.nan".to_owned(),
+        &nan,
+    ));
+    cases.push((
+        "Rat".to_owned(),
+        "Real.toRational Double.nan".to_owned(),
+        &nan,
+    ));
+    cases.push((
+        "Bool".to_owned(),
+        "RealFrac.floor Float.nan == 3 * 2 ** 127".to_owned(),
+        "True",
+    ));
+    let nan_fraction = format!("({nan}, 0.0)");
+    cases.push((
+        "(Int, Double)".to_owned(),
+        "RealFrac.properFraction Double.nan".to_owned(),
+        &nan_fraction,
+    ));
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(ty, expr, result)| (ty.as_str(), expr.as_str(), *result))
+        .collect();
+    shows(TYPED, &cases);
+    // `round` of a `Rat` does not change.
+    let src = format!("{IMPORTS}r :: Rat\nr = 2.5\n\npub main :: Int\nmain = RealFrac.round r\n");
+    assert_eq!(evaluated(&src), Value::Int(BigInt::from_i64(3)));
+}
+
+fn power_of_two(exponent: u64) -> BigInt {
+    BigInt::from_i64(2)
+        .checked_pow(&BigInt::from_i64(exponent as i64), &mut Unmetered)
+        .expect("a number")
+}
+
+/// What GHC 9.14.1 prints for `[x, y .. z]` and `[x .. z]`.
+const GHC_ENUM: &[(&str, &str, &str)] = &[
+    (
+        "List Double",
+        "Enum.enumFromThenTo 0 0.1 1",
+        "[0.0, 0.1, 0.2, 0.30000000000000004, 0.4, 0.5, 0.6000000000000001, 0.7000000000000001, 0.8, 0.9, 1.0]",
+    ),
+    (
+        "List Double",
+        "Enum.enumFromTo 1e16 (1e16 + 4)",
+        "[1.0e16, 1.0e16, 1.0000000000000002e16, 1.0000000000000004e16, 1.0000000000000004e16, 1.0000000000000004e16]",
+    ),
+    (
+        "List Double",
+        "Enum.enumFromTo 1 3.5",
+        "[1.0, 2.0, 3.0, 4.0]",
+    ),
+    ("List Double", "Enum.enumFromTo 1 3.4", "[1.0, 2.0, 3.0]"),
+    (
+        "List Double",
+        "Enum.enumFromThenTo 3 2 0.5",
+        "[3.0, 2.0, 1.0, 0.0]",
+    ),
+    ("List Double", "Enum.enumFromTo 3 1", "[]"),
+    ("List Double", "Enum.enumFromThenTo 1 1 0", "[]"),
+    ("List Double", "Enum.enumFromTo Double.nan 3", "[]"),
+    (
+        "List Float",
+        "Enum.enumFromThenTo 0 0.1 1",
+        "[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.90000004, 1.0]",
+    ),
+];
+
+#[test]
+fn adr0146_i6_enumerations_match_ghc() {
+    shows("", GHC_ENUM);
+    shows(
+        TYPED,
+        &[
+            ("Double", "Enum.succ 1.5", "2.5"),
+            ("Double", "Enum.pred 1.5", "0.5"),
+            ("Double", "Enum.toEnum 3", "3.0"),
+            ("Int", "Enum.fromEnum (asDouble (-2.7))", "-2"),
+            ("Double", "Enum.succ 1e16", "1.0e16"),
+            ("Float", "Enum.pred 0.1", "-0.9"),
+        ],
+    );
+    for (ty, expr) in [
+        ("Double", "Enum.enumFromThenTo 1 1 5"),
+        ("Double", "Enum.enumFromTo 1 Double.infinity"),
+        ("Float", "Enum.enumFromTo 0 1.7e7"),
+        ("Double", "Enum.enumFromTo 0 1e12"),
     ] {
-        let src = format!("{IMPORTS}{decls}\npub v :: Bool\nv = {expr}\n");
+        let src = format!("{IMPORTS}pub main :: List {ty}\nmain = {expr}\n");
+        let bag = run(&src, &[]).expect_err(expr);
+        assert_eq!(error_codes(&bag), ["E04100"], "{expr}");
+    }
+}
+
+#[test]
+fn adr0146_i6_real_to_frac_keeps_the_value() {
+    let decls = "\
+d :: Double
+d = 0.1
+
+f :: Float
+f = 0.1
+
+r :: Rat
+r = 0.1
+
+minus :: Double
+minus = -0.0
+";
+    shows(
+        decls,
+        &[
+            ("Float", "Fractional.realToFrac d", "0.1"),
+            ("Double", "Fractional.realToFrac f", "0.10000000149011612"),
+            ("Double", "Fractional.realToFrac d", "0.1"),
+            ("Double", "Fractional.realToFrac r", "0.1"),
+            ("Float", "Fractional.realToFrac Double.nan", "NaN"),
+            (
+                "Double",
+                "Fractional.realToFrac (-Float.infinity)",
+                "-Infinity",
+            ),
+            ("Float", "Fractional.realToFrac minus", "-0.0"),
+            (
+                "Rat",
+                "Fractional.realToFrac d",
+                "3602879701896397/36028797018963968",
+            ),
+        ],
+    );
+}
+
+/// Outside of the conditions, NaN makes both a comparison and its opposite false.
+#[test]
+fn adr0146_i8_float_conditions_are_not_assumptions() {
+    let program = |ty: &str| {
+        format!(
+            "f :: {ty} -> {{k :: Int | k < 0}}\nf x = x > 0 ? -1 : (x <= 0 ? -1 : 5)\n\n\
+             pub v :: Int\nv = 1\n"
+        )
+    };
+    let src = program("Int");
+    let bag = check(&src);
+    assert!(!bag.has_errors(false), "{}", render(&bag, &src));
+    for ty in ["Double", "Float"] {
+        let src = program(ty);
         let bag = check(&src);
-        let text = render(&bag, &src);
+        assert!(bag.has_errors(false), "{ty} is accepted");
         assert!(
-            bag.has_errors(false) && error_codes(&bag).iter().all(|code| code == "E02114"),
-            "{expr}\n{text}"
-        );
-        assert!(
-            text.contains(&format!("no instance for `{instance}")),
-            "{expr}\n{text}"
-        );
-        assert!(text.contains("cannot be compared"), "{expr}\n{text}");
-    }
-    for pattern in ["0", "-1", "1.5", "-1.5"] {
-        let decls =
-            format!("f :: Double -> Int\nf x = case x of {{\n  {pattern} -> 1\n  _ -> 2\n}}\n");
-        rejects(
-            &decls,
-            "Int",
-            "f 1",
-            &["E02114"],
-            "no instance for `Eq Double`",
-        );
-    }
-    for class in ["Eq", "Ord"] {
-        let src = "data P = P (Maybe Double) deriving (Eq, Ord)\n\npub v :: Int\nv = 1\n";
-        let text = render(&check(src), src);
-        let expected = format!("cannot derive `{class}` for `P`");
-        assert!(
-            text.contains("E02114") && text.contains(&expected),
-            "{text}"
+            error_codes(&bag)
+                .iter()
+                .all(|code| code.starts_with("E021")),
+            "{}",
+            render(&bag, &src)
         );
     }
 }

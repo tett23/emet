@@ -9,7 +9,6 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode};
 use crate::haskell_import::names;
 use crate::syntax::{BinOp, Decl, Expr, Module, Spanned};
 
-use super::floats::COMPARISON_HELP;
 use super::{
     ClassConstraint, InstanceInfo, Kind, LinExpr, Pred, Scheme, Ty, TypeEngine, TypeEnv,
     decompose_app, expr_to_lin_opt, expr_to_pred, head_con_name, match_instance_arg,
@@ -139,14 +138,21 @@ impl TypeEnv {
             .filter(|instance| instance.is_written)
             .filter_map(|instance| instance.args.first().and_then(head_con_name))
             .collect();
-        if written.is_empty() {
-            return false;
-        }
+        !written.is_empty() && self.reaches_type(ty, &|head| written.contains(head))
+    }
+
+    /// Whether the values of the type `ty` have floating-point numbers in them.
+    fn contains_floating(&self, ty: &Ty) -> bool {
+        self.reaches_type(ty, &|head| head == FLOATING)
+    }
+
+    /// Whether `is_wanted` holds for a type constructor in `ty` or in the fields of its types.
+    fn reaches_type(&self, ty: &Ty, is_wanted: &dyn Fn(&str) -> bool) -> bool {
         let mut seen = BTreeSet::new();
         let mut queue = Vec::new();
         collect_heads(ty, &mut queue);
         while let Some(head) = queue.pop() {
-            if written.contains(&head) {
+            if is_wanted(&head) {
                 return true;
             }
             if !seen.insert(head.clone()) {
@@ -163,12 +169,16 @@ impl TypeEnv {
     }
 }
 
+/// The name that [`collect_heads`] gives to `Float` and `Double`, which no other type has.
+const FLOATING: &str = "#floating";
+
 /// The type constructors in `ty`.
 fn collect_heads(ty: &Ty, out: &mut Vec<String>) {
     match ty.unlazy().strip_refined() {
         Ty::List(a) | Ty::Maybe(a) => collect_heads(a, out),
         Ty::Tuple(parts) => parts.iter().for_each(|part| collect_heads(part, out)),
         Ty::Con(name) => out.push(name.clone()),
+        Ty::Floating(_) => out.push(FLOATING.to_owned()),
         ty => {
             if let Some((f, a)) = decompose_app(ty) {
                 collect_heads(&f, out);
@@ -419,10 +429,7 @@ impl TypeEngine<'_> {
                 (format!("no instance for {goal}{reason}"), part)
             }
         };
-        let help = match &part {
-            Ty::Floating(_) => Some(COMPARISON_HELP.to_owned()),
-            part => names::operand_help(part, self.env.haskell_types.names()),
-        };
+        let help = names::operand_help(&part, self.env.haskell_types.names());
         self.bag.push(with_optional_help(
             Diagnostic::error(
                 DiagnosticCode::from_static("E02114"),
@@ -451,11 +458,13 @@ impl TypeEngine<'_> {
                 rhs,
             } => Pred::or(self.condition_pred(lhs), self.condition_pred(rhs)),
             Expr::BinOp { op, lhs, rhs } if op.is_comparison() => {
-                let is_opaque = self
-                    .numbers
-                    .operand_type(expr.span)
-                    .is_some_and(|ty| self.may_call_method(*op, ty));
-                if is_opaque {
+                let ty = self.numbers.operand_type(expr.span);
+                let ty = ty.map(|ty| self.resolve(ty));
+                // Rounding and NaN do not follow the rules of the integers (Emet ADR 0146).
+                if ty.as_ref().is_some_and(|ty| self.env.contains_floating(ty)) {
+                    let unknown = format!("__floating_{:?}", expr.span);
+                    Pred::eq(&LinExpr::var(unknown), &LinExpr::constant(1))
+                } else if ty.is_some_and(|ty| self.may_call_method(*op, &ty)) {
                     opaque_comparison(*op, &lhs.node, &rhs.node)
                 } else {
                     expr_to_pred(&expr.node)

@@ -41,8 +41,15 @@ pub(super) enum Method {
     Neq,
     Compare,
     Ordering,
-    Min,
-    Max,
+    Min(Tie),
+    Max(Tie),
+}
+
+/// The argument that `min` or `max` returns when the two are equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Tie {
+    First,
+    Second,
 }
 
 impl Method {
@@ -52,8 +59,8 @@ impl Method {
             "Eq.neq" => Self::Neq,
             "compare" => Self::Compare,
             "Ord.ordering" => Self::Ordering,
-            "Ord.min" => Self::Min,
-            "Ord.max" => Self::Max,
+            "Ord.min" => Self::Min(Tie::First),
+            "Ord.max" => Self::Max(Tie::First),
             _ => return None,
         })
     }
@@ -65,15 +72,32 @@ impl Method {
             Self::Neq => ("Eq", "neq"),
             Self::Compare => ("Ord", "compare"),
             Self::Ordering => ("Ord", "ordering"),
-            Self::Min => ("Ord", "min"),
-            Self::Max => ("Ord", "max"),
+            Self::Min(_) => ("Ord", "min"),
+            Self::Max(_) => ("Ord", "max"),
+        }
+    }
+
+    /// This method, where `takes_second` tells for `max` or `min` which one of two equal
+    /// arguments it returns.
+    fn choosing(self, takes_second: &mut dyn FnMut(bool) -> bool) -> Self {
+        let mut tie = |is_max| {
+            if takes_second(is_max) {
+                Tie::Second
+            } else {
+                Tie::First
+            }
+        };
+        match self {
+            Self::Min(_) => Self::Min(tie(false)),
+            Self::Max(_) => Self::Max(tie(true)),
+            method => method,
         }
     }
 
     const fn kind(self) -> CompareKind {
         match self {
             Self::Eq | Self::Neq => CompareKind::Eq,
-            Self::Compare | Self::Ordering | Self::Min | Self::Max => CompareKind::Ord,
+            Self::Compare | Self::Ordering | Self::Min(_) | Self::Max(_) => CompareKind::Ord,
         }
     }
 }
@@ -152,9 +176,17 @@ impl LowerCtx {
             return Some(Comparison::Written(written));
         }
         if let Some(comparer) = self.planned_comparer(method.kind(), span, scope, bag) {
+            let method = method
+                .choosing(&mut |is_max| self.takes_second(is_max, method.kind(), span, scope));
             return Some(Comparison::Default(method, comparer));
         }
         let repr = self.comparison_repr(span, scope);
+        // Two equal values of the other types do not differ, except in the zeros in them.
+        let is_exact = matches!(
+            repr,
+            OperandRepr::Exact | OperandRepr::Fixed { .. } | OperandRepr::Rat
+        );
+        let method = method.choosing(&mut |is_max| is_max && !is_exact);
         // The callers of a function of the standard library decide the type, so the reference
         // stays a builtin.
         if is_standard && repr == OperandRepr::Unresolved {
@@ -234,19 +266,21 @@ impl LowerCtx {
                 let value = self.planned_order(comparer, x, y);
                 let_(order, value, body)
             }
-            // The first argument when the two are equal.
-            Method::Min | Method::Max => {
+            Method::Min(tie) | Method::Max(tie) => {
                 let (a, b) = (self.fresh("a"), self.fresh("b"));
                 let order = self.planned_order(comparer, var(&a), var(&b));
-                let op = if method == Method::Min {
-                    PrimOp::Le
-                } else {
-                    PrimOp::Ge
+                let is_min = matches!(method, Method::Min(_));
+                // The order for which the result is the argument that equal ones give.
+                let (op, chosen, other) = match (is_min, tie) {
+                    (true, Tie::First) => (PrimOp::Le, &a, &b),
+                    (true, Tie::Second) => (PrimOp::Ge, &b, &a),
+                    (false, Tie::First) => (PrimOp::Ge, &a, &b),
+                    (false, Tie::Second) => (PrimOp::Le, &b, &a),
                 };
                 let body = if_(
                     prim(op, OperandRepr::Exact, order, zero()),
-                    var(&a),
-                    var(&b),
+                    var(chosen),
+                    var(other),
                 );
                 let_(a, x, let_(b, y, body))
             }

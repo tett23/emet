@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::ByteRange;
 use crate::fixed_int::{self, BitsValue, FixedError, FixedTy};
-use crate::floating::{self, FloatArg, FloatResult};
+use crate::floating::{self, FloatArg, FloatError, FloatResult};
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, WorkMeter};
 use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
@@ -16,7 +16,7 @@ use super::classes::ClassRuntime;
 use super::{
     Env, EvalExpr, EvalExprRef, EvalQualifiedTarget, EvalRes, LowerCtx, Machine, RuntimeVal,
     expect_int, fields, list_cell_to_vec, lower_selected_expr, make_just, make_nothing,
-    map_num_err, standard_canonical, to_numeric,
+    map_num_err, standard_canonical, to_numeric, vec_to_list_val,
 };
 
 /// The type of the numbers of an operator or a method, when it has a range to check.
@@ -304,13 +304,27 @@ pub(super) fn call_floating(
     let result = args.map_or(Ok(None), |args| op.apply(width, &args, meter));
     let result = match result {
         Ok(result) => result,
-        Err(err) => return Some(Err(map_num_err(err))),
+        Err(FloatError::Number(err)) => return Some(Err(map_num_err(err))),
+        Err(FloatError::Endless) => return Some(Err(Machine::err("E04100", floating::ENDLESS))),
     };
+    let int = |n: i64| RuntimeVal::Int(BigInt::from_i64(n));
     Some(match result {
         Some(FloatResult::Floating(x)) => Ok(RuntimeVal::Floating(x)),
         Some(FloatResult::Bool(b)) => Ok(RuntimeVal::Bool(b)),
         Some(FloatResult::Read(x)) => {
             Ok(x.map_or_else(make_nothing, |x| make_just(RuntimeVal::Floating(x))))
+        }
+        Some(FloatResult::Rat(r)) => Ok(RuntimeVal::Rat(r)),
+        Some(FloatResult::Integer(n)) => Ok(RuntimeVal::Int(n)),
+        Some(FloatResult::Split(n, x)) => Ok(RuntimeVal::Tuple(fields![
+            RuntimeVal::Int(n),
+            RuntimeVal::Floating(x)
+        ])),
+        Some(FloatResult::List(xs)) => Ok(vec_to_list_val(
+            xs.into_iter().map(RuntimeVal::Floating).collect(),
+        )),
+        Some(FloatResult::Decoded(m, e)) => {
+            Ok(RuntimeVal::Tuple(fields![RuntimeVal::Int(m), int(e)]))
         }
         None => Err(Machine::err(
             "E02101",

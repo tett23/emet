@@ -13670,9 +13670,12 @@ impl<'a> Machine<'a> {
         if let Some(result) = integers::call(name, args) {
             return result;
         }
-        // The type of a method is known from its first argument too.
+        // The type of a method is known from its first argument too, except for `realToFrac`,
+        // whose result is a `Rat` when the type checker found no floating-point type for it.
         let method = match args.first() {
-            Some(RuntimeVal::Floating(x)) => floating::method_name(name, x.width()),
+            Some(RuntimeVal::Floating(x)) if name != "Fractional.realToFrac" => {
+                floating::method_name(name, x.width())
+            }
             _ => None,
         };
         if let Some(result) =
@@ -13694,8 +13697,7 @@ impl<'a> Machine<'a> {
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
             ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
                 let op = CompareOp::method(name).expect("a method that compares");
-                let ord = compare_vals(a, b, &self.order)?;
-                Ok(op.result(ord, a.clone(), b.clone()))
+                self.order.choose(op, a.clone(), b.clone())
             }
             (
                 "Ord.getDown",
@@ -14124,8 +14126,12 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(cs),
                 ]))
             }
-            ("List.minimum", [RuntimeVal::List(c)]) => list_extremum(c, false, &self.order),
-            ("List.maximum", [RuntimeVal::List(c)]) => list_extremum(c, true, &self.order),
+            ("List.minimum", [RuntimeVal::List(c)]) => {
+                list_extremum(c, CompareOp::Min, &self.order)
+            }
+            ("List.maximum", [RuntimeVal::List(c)]) => {
+                list_extremum(c, CompareOp::Max, &self.order)
+            }
             ("List.sum", [RuntimeVal::List(c)]) => {
                 let mut acc = BigInt::from_i64(0);
                 for item in list_cell_to_vec(c) {
@@ -14326,24 +14332,18 @@ impl<'a> Machine<'a> {
             ("NonEmpty.minimum", [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
-                let mut best = iter.next().unwrap();
-                for item in iter {
-                    if compare_vals(&item, &best, &self.order)? == Ordering::Less {
-                        best = item;
-                    }
-                }
-                Ok(best)
+                let first = iter.next().unwrap();
+                iter.try_fold(first, |best, item| {
+                    self.order.choose(CompareOp::Min, best, item)
+                })
             }
             ("NonEmpty.maximum", [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
-                let mut best = iter.next().unwrap();
-                for item in iter {
-                    if compare_vals(&item, &best, &self.order)? == Ordering::Greater {
-                        best = item;
-                    }
-                }
-                Ok(best)
+                let first = iter.next().unwrap();
+                iter.try_fold(first, |best, item| {
+                    self.order.choose(CompareOp::Max, best, item)
+                })
             }
             ("NonEmpty.cons", [x, ne]) => {
                 let mut elems = vec![x.clone()];
@@ -16032,6 +16032,10 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Rat(inv))
             }
             ("Fractional.fromRational", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
+            ("Fractional.realToFrac", [RuntimeVal::Floating(x)]) => {
+                let rat = x.to_rat(&mut self.work()).map_err(map_num_err)?;
+                Ok(RuntimeVal::Rat(rat))
+            }
             ("Fractional.realToFrac", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
             ("RealFrac.properFraction", [v]) => {
                 let r = expect_rat(v)?;
@@ -16714,22 +16718,14 @@ fn combine_traversable(
     }
 }
 
-fn list_extremum(c: &Rc<ListCell>, find_max: bool, order: &ValueOrder<'_>) -> EvalRes<RuntimeVal> {
+/// `max`, or `min`, of the elements from the first one on.
+fn list_extremum(c: &Rc<ListCell>, op: CompareOp, order: &ValueOrder<'_>) -> EvalRes<RuntimeVal> {
     let mut iter = list_cell_to_vec(c).into_iter();
-    let Some(mut best) = iter.next() else {
+    let Some(first) = iter.next() else {
         return Ok(make_nothing());
     };
-    let target_ord = if find_max {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    };
-    for item in iter {
-        if compare_vals(&item, &best, order)? == target_ord {
-            best = item;
-        }
-    }
-    Ok(make_just(best))
+    iter.try_fold(first, |best, item| order.choose(op, best, item))
+        .map(make_just)
 }
 
 fn step_foldable_unit_acc(
@@ -18181,6 +18177,11 @@ fn match_number(order: Result<Ordering, NumericError>) -> MatchIntoStep {
     }
 }
 
+/// Compares the number `b` with the literal `a`, which is rounded once to the type of `b`.
+fn match_floating(a: &BigRat, b: Floating, meter: &StepMeter) -> MatchIntoStep {
+    match_number(Floating::from_rat(b.width(), a, &mut &*meter).map(|a| a.compare(b)))
+}
+
 fn try_match_pattern_into(
     pat: &EvalPattern,
     val: &RuntimeVal,
@@ -18214,6 +18215,13 @@ fn try_match_pattern_into(
                     EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
                     RuntimeVal::Int(b),
                 ) => match_number(a.checked_cmp(b, &mut &*meter)),
+                (
+                    EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
+                    RuntimeVal::Floating(b),
+                ) => match_floating(&BigRat::from_int(a.clone()), *b, meter),
+                (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Floating(b)) => {
+                    match_floating(a, *b, meter)
+                }
                 (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Rat(b)) => {
                     match_number(a.checked_cmp(b, &mut &*meter))
                 }

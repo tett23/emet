@@ -14,6 +14,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode, Span};
 use crate::fixed_int::FixedTy;
 use crate::instances::Evidence;
 use crate::numeric::BigInt;
+use crate::syntax::FloatWidth;
 use crate::type_table::{HeadMatch, TypeId, TypeTable};
 
 /// The most types whose functions one comparison needs.
@@ -21,6 +22,22 @@ const MAX_TYPES: usize = 256;
 
 const CODE: DiagnosticCode = DiagnosticCode::from_static("E09008");
 const CODE_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
+
+/// The order that the operators `op` on values with the representation `repr` give, as one of
+/// the numbers that `order` makes.
+fn with_order(
+    repr: OperandRepr,
+    op: &dyn Fn(PrimOp) -> CoreExpr,
+    order: fn(i64) -> CoreExpr,
+) -> CoreExpr {
+    let rest = if matches!(repr, OperandRepr::Float(_)) {
+        // The order is 1 when one of the numbers is NaN (Emet ADR 0146).
+        if_(op(PrimOp::Eq), order(0), order(1))
+    } else {
+        if_(op(PrimOp::Gt), order(1), order(0))
+    };
+    if_(op(PrimOp::Lt), order(-1), rest)
+}
 
 /// A comparison of the values in it, whose types are not known, calls this function.
 pub(super) const UNKNOWN: &str = "__unresolved_number_type";
@@ -203,11 +220,7 @@ impl CompareFns {
     pub(super) fn scalar(&mut self, repr: OperandRepr, x: CoreExpr, y: CoreExpr) -> CoreExpr {
         let (a, b) = (self.fresh("a"), self.fresh("b"));
         let op = |op| prim(op, repr, var(&a), var(&b));
-        let order = if_(
-            op(PrimOp::Lt),
-            order_lit(-1),
-            if_(op(PrimOp::Gt), order_lit(1), order_lit(0)),
-        );
+        let order = with_order(repr, &op, order_lit);
         let_(a.clone(), x, let_(b.clone(), y, order))
     }
 
@@ -337,6 +350,12 @@ impl CompareFns {
             ("ByteString" | "Bytes", []) => Shape::Builtin(BYTES_ORDER),
             ("List", &[elem]) => Shape::List(elem),
             (name, _) if name.starts_with("__Tuple") => Shape::Tuple(args),
+            ("Float", []) if !self.data.contains_key(name) => {
+                Shape::Scalar(OperandRepr::Float(FloatWidth::F32))
+            }
+            ("Double", []) if !self.data.contains_key(name) => {
+                Shape::Scalar(OperandRepr::Float(FloatWidth::F64))
+            }
             (name, _) => match FixedTy::from_name(name) {
                 Some(ty) => Shape::Scalar(OperandRepr::Fixed {
                     ty,
@@ -410,7 +429,7 @@ impl CompareFns {
             Shape::Scalar(repr) if is_eq => prim(PrimOp::Eq, repr, self.value(x), self.value(y)),
             Shape::Scalar(repr) => {
                 let op = |op| prim(op, repr, self.value(x), self.value(y));
-                if_(op(PrimOp::Lt), raw(-1), if_(op(PrimOp::Gt), raw(1), raw(0)))
+                with_order(repr, &op, raw)
             }
             Shape::Text if is_eq => call(STRING_EQ, vec![self.value(x), self.value(y)], false),
             Shape::Text => call(TEXT_ORDER, vec![self.value(x), self.value(y)], false),

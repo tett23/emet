@@ -72,6 +72,7 @@ uncons (NonEmpty x (y : ys)) = (x, Just (NonEmpty y ys))
 pub append :: NonEmpty a -> NonEmpty a -> NonEmpty a
 append (NonEmpty x xs) (NonEmpty y ys) = NonEmpty x (List.append xs (y : ys))
 
+-- | Sorts the elements like `List.sort`, which NaN can leave out of order.
 pub sort1 :: Ord a => NonEmpty a -> NonEmpty a
 
 pub group1 :: Eq a => NonEmpty a -> NonEmpty (NonEmpty a)

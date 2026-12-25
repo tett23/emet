@@ -2,6 +2,8 @@ pub empty :: Map k v
 
 pub singleton :: k -> v -> Map k v
 
+-- | Inserts a value. A NaN in a key makes the lookup of this key and of other keys fail, since
+-- `compare` of `Float` and `Double` is no total order with NaN. `-0.0` and `0.0` are one key.
 pub insert :: Ord k => k -> v -> Map k v -> Map k v
 
 pub lookup :: Ord k => k -> Map k v -> Maybe v

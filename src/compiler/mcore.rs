@@ -29,7 +29,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::fixed_int::FixedTy;
-use crate::floating::Floating;
+use crate::floating::{self, Floating};
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -2913,6 +2913,17 @@ fn compile_pattern_sequence(
     compile_single_pattern(ctx, scrut.clone(), pat, scope, inner, on_fail, bag)
 }
 
+/// The exact number of the numeric literal `pattern`.
+fn pattern_number(pattern: &Pattern) -> BigRat {
+    match pattern {
+        Pattern::Nat(n) => BigRat::from_nat(n.clone()),
+        Pattern::NegNat(n) => BigRat::from_nat(n.clone()).negate(),
+        Pattern::Rat(r) => r.clone(),
+        Pattern::NegRat(r) => r.negate(),
+        _ => unreachable!("the pattern is a number"),
+    }
+}
+
 fn compile_single_pattern(
     ctx: &mut LowerCtx,
     scrut: CoreExpr,
@@ -2971,9 +2982,20 @@ fn compile_single_pattern(
                 else_br: Box::new(else_br),
             })
         }
-        Pattern::Nat(_) | Pattern::NegNat(_) => {
-            let repr = ctx.operand_repr(Some(pat.span), scope);
+        Pattern::Nat(_) | Pattern::NegNat(_) | Pattern::Rat(_) | Pattern::NegRat(_) => {
+            let is_integer = matches!(&pat.node, Pattern::Nat(_) | Pattern::NegNat(_));
+            let repr = match ctx.operand_repr(Some(pat.span), scope) {
+                repr @ OperandRepr::Float(_) => repr,
+                repr if is_integer => repr,
+                _ => OperandRepr::Rat,
+            };
             let lit = match (&pat.node, repr) {
+                (pattern, OperandRepr::Float(width)) => {
+                    let Ok(number) = floating::pattern(width, &pattern_number(pattern)) else {
+                        return Ok(on_fail);
+                    };
+                    CoreLit::Floating(number)
+                }
                 (Pattern::NegNat(n), OperandRepr::Fixed { ty, .. }) => CoreLit::Fixed {
                     ty,
                     value: BigInt::from_nat(n.clone()).negate(),
@@ -2984,17 +3006,9 @@ fn compile_single_pattern(
                     value: BigInt::from_nat(n.clone()),
                 },
                 (Pattern::Nat(n), _) => CoreLit::Nat(n.clone()),
-                _ => unreachable!("the pattern is a number"),
+                (pattern, _) => CoreLit::Rat(pattern_number(pattern)),
             };
             Ok(lit_match(lit, repr, on_match, on_fail))
-        }
-        Pattern::Rat(r) => {
-            let lit = CoreLit::Rat(r.clone());
-            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
-        }
-        Pattern::NegRat(r) => {
-            let lit = CoreLit::Rat(r.negate());
-            Ok(lit_match(lit, OperandRepr::Rat, on_match, on_fail))
         }
         Pattern::Char(c) => {
             let lit = CoreLit::Char(*c);
