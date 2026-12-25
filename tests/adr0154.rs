@@ -7,6 +7,8 @@ mod backends;
 mod wasmtime;
 
 use std::fmt::Write as _;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use emet::compiler::BuildConfig;
 use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
@@ -208,17 +210,62 @@ fn adr0154_i5_arithmetic_through_an_instance_reaches_the_limit() {
     assert_only_tree("sum", &src, 5, call);
 }
 
-/// The type doubles 60 times. Only the native code shares the parts of a tuple, so the others
-/// run the small one.
+/// Runs the test `name` of this file again in a child process, with `VM_CHILD` set. Stops the
+/// child after a minute or at 1 GB of memory.
+fn run_vm_child(name: &str) {
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([name, "--exact", "--nocapture"])
+        .env(VM_CHILD, "1")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start the child");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        let ps = Command::new("ps")
+            .args(["-o", "rss=", "-p", &child.id().to_string()])
+            .output();
+        let kib = ps.map_or(0, |out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.trim().parse().unwrap_or(0_u64)
+        });
+        if kib > 1024 * 1024 || start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name}: the child used {kib} KiB in {:?}", start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{name}: {status}");
+}
+
+const VM_CHILD: &str = "EMET_ADR0154_VM_CHILD";
+
+/// The type doubles 60 times. The value and the dictionary hold the one before them twice, so a
+/// backend that copies them needs `2^60` parts. The VM runs in a child process for that reason.
 #[test]
 fn adr0154_i6_a3_doubling_type_uses_little_memory() {
-    let double = "f :: Eq a => Int -> a -> Int\nf n x = n <= 0 ? 7 : f (n - 1) (x, x)";
-    assert_rows(&[("double", program(double, "f 3 one"), 7)]);
-    let workspace = backends::Workspace::new("double_60");
-    let input = workspace.write("main.emet", &program(double, "f 60 one"));
-    if let Some(run) = backends::native(&workspace, &input) {
-        assert_eq!(run, Ok(7));
+    let tuple = "f :: Eq a => Int -> a -> Int\nf n x = n <= 0 ? 7 : f (n - 1) (x, x)";
+    let list = "f :: Eq a => Int -> a -> Int\nf n x = n <= 0 ? 7 : f (n - 1) [x, x]";
+    let data = "data Two a = Two a a deriving (Eq)\n\n\
+                f :: Eq a => Int -> a -> Int\nf n x = n <= 0 ? 7 : f (n - 1) (Two x x)";
+    let rows = [("tuple", tuple), ("list", list), ("data", data)]
+        .map(|(n, f)| (n, program(f, "f 60 one")));
+    if std::env::var_os(VM_CHILD).is_some() {
+        for (name, src) in &rows {
+            assert_eq!(backends::vm_eval(src), Ok(7), "{name}");
+        }
+        return;
     }
+    run_vm_child("adr0154_i6_a3_doubling_type_uses_little_memory");
+    assert_rows(&rows.map(|(name, src)| (name, src, 7)));
+    assert_rows(&[(
+        "compared",
+        program(&tuple.replace("? 7", "? int (x == x)"), "f 3 one"),
+        1,
+    )]);
 }
 
 /// Arithmetic on the type variable that grows, and on another one.

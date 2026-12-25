@@ -47,7 +47,7 @@ impl PackedValue for VmVal {
 
     fn list_items(&self) -> Option<Vec<Self>> {
         match self {
-            Self::List(items) => Some(items.clone()),
+            Self::List(items) => Some(items.to_vec()),
             _ => None,
         }
     }
@@ -63,8 +63,8 @@ impl PackedValue for VmVal {
             PackedAtom::Int(int) => Self::Int(int),
             PackedAtom::Char(ch) => Self::Char(ch),
             PackedAtom::Bool(boolean) => Self::Bool(boolean),
-            PackedAtom::List(items) => Self::List(items),
-            PackedAtom::Tuple(items) => Self::Tuple(items),
+            PackedAtom::List(items) => Self::List(items.into()),
+            PackedAtom::Tuple(items) => Self::Tuple(items.into()),
             PackedAtom::Maybe(value) => bytes::maybe(value),
             PackedAtom::Ordering(order) => {
                 let (ctor_name, tag) = match order {
@@ -100,7 +100,7 @@ impl PackedValue for VmVal {
             tag,
             ctor_name: ctor_name.to_owned(),
             field_names: None,
-            fields,
+            fields: fields.into(),
             rc: VmRc::none(),
         }
     }
