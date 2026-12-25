@@ -881,5 +881,44 @@ fn adr0146_native_code_rejects_the_types() {
         assert_ne!(status, 0, "{target}");
         assert!(stderr.contains("E09002"), "{target}: {stderr}");
     }
+    // The errors have the places of the methods, and the name for `Rat` is the same as before.
+    let src = "\
+import std::Fractional
+import std::Num
+
+size :: Double -> Double
+size x = Num.abs x
+
+ratio :: Int -> Rat
+ratio n = Fractional.realToFrac n
+
+refer :: a -> b -> Int
+refer _ _ = 1
+
+pub main :: Int
+main = refer size ratio
+";
+    std::fs::write(&input, src).expect("write source");
+    let args = [
+        input.to_str().expect("a UTF-8 path").to_owned(),
+        "--target".to_owned(),
+        "wasm32-wasip1".to_owned(),
+        "-o".to_owned(),
+        dir.join("main.out")
+            .to_str()
+            .expect("a UTF-8 path")
+            .to_owned(),
+    ];
+    let mut stderr = Vec::new();
+    assert_ne!(run_build_cli(&args, &mut Vec::new(), &mut stderr), 0);
+    let stderr = String::from_utf8_lossy(&stderr);
+    for part in [
+        "`Num.abs::Double` is not supported on this target",
+        "main.emet:5:10",
+        "`Fractional.realToFrac` is not supported on this target",
+        "main.emet:8:11",
+    ] {
+        assert!(stderr.contains(part), "no `{part}` in:\n{stderr}");
+    }
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }

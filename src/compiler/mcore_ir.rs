@@ -7,7 +7,7 @@ use crate::compiler::compare_lowering::{self, CompareFns};
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
     OptimizationStats, PrimOp as CorePrimOp, StdReference, has_lazy_thunks,
-    lower_module_to_mcore_for_lowering, optimize_mcore,
+    lower_module_to_mcore_for_lowering, optimize_mcore, without_rat,
 };
 use crate::compiler::{BuildConfig, exact_int};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -75,7 +75,7 @@ fn builtin_arity(name: &str) -> Option<usize> {
         "__typeclass_compose_kleisli_apply" => Some(3),
         "__typeclass_cid_op" => Some(0),
         _ if crate::stdlib::category_cid_monad(name).is_some() => Some(0),
-        _ => exact_int::builtin_arity(name),
+        _ => exact_int::builtin_arity(name).or_else(|| crate::floating::arity(name)),
     }
 }
 
@@ -2503,7 +2503,8 @@ impl<'a> LowerIrCtx<'a> {
             } => {
                 let lowered_args: Vec<FrontendExpr> =
                     args.iter().map(|a| self.lower_expr(a)).collect();
-                match func.as_str() {
+                let func = without_rat(func);
+                match func {
                     compare_lowering::STRING_EQ => {
                         return FrontendExpr::Prim {
                             op: FrontendPrimOp::StrEq,
@@ -2540,13 +2541,14 @@ impl<'a> LowerIrCtx<'a> {
                     self.call_builtin(func, lowered_args)
                 } else {
                     FrontendExpr::App {
-                        func: func.clone(),
+                        func: func.to_owned(),
                         args: lowered_args,
                         is_tail: *is_tail,
                     }
                 }
             }
             CoreExpr::Closure { func, captures } => {
+                let func = without_rat(func);
                 let func = match builtin_arity(func) {
                     Some(arity) if !self.defined_funcs.contains(func) => {
                         self.builtin_value(func, arity)

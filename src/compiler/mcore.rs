@@ -23,7 +23,7 @@ use self::copies::{BodyOrigin, Copies, CopySource};
 pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
 pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
-pub(crate) use self::numbers::{split_typed_name, to_fixed_target};
+pub(crate) use self::numbers::{split_typed_name, to_fixed_target, without_rat};
 use crate::comparison::{CompareKind, PlanId};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
@@ -898,7 +898,7 @@ impl LowerCtx {
         if is_std && let Some(range) = range {
             self.references.push(StdReference {
                 caller: self.current_fn.clone(),
-                callee: callee.to_owned(),
+                callee: without_rat(callee).to_owned(),
                 module_id: scope.module_id.clone(),
                 range,
                 span: None,

@@ -87,6 +87,14 @@ fn typed_name(canonical: &str, ty: &str) -> String {
     format!("{canonical}::{ty}")
 }
 
+/// The ending of the methods for `Rat`, which only the mSSA VM runs.
+const FOR_RAT: &str = "::Rat";
+
+/// The name of the function `name` in `mcore-ir` and in diagnostics.
+pub(crate) fn without_rat(name: &str) -> &str {
+    name.strip_suffix(FOR_RAT).unwrap_or(name)
+}
+
 /// The method and the fixed-width type that a call names. The type is `None` for `Int`.
 pub(crate) fn split_typed_name(name: &str) -> Option<(&str, Option<FixedTy>)> {
     let (canonical, ty) = name.split_once("::")?;
@@ -431,7 +439,7 @@ impl LowerCtx {
             "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
         ) && matches!(self.operand_repr(span, scope), OperandRepr::Rat)
         {
-            return Some((typed_name(canonical, "Rat"), 1));
+            return Some((format!("{canonical}{FOR_RAT}"), 1));
         }
         let is_division = matches!(
             canonical,
