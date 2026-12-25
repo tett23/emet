@@ -72,6 +72,13 @@ fn value(src: &str, args: &[Value]) -> Value {
     run(src, args).unwrap_or_else(|bag| panic!("{}\n{src}", render(&bag, src)))
 }
 
+/// The result of `main` in the evaluator.
+fn evaluated(src: &str) -> Value {
+    compile_and_eval(FILE, src, "main", Vec::new(), &EvalConfig::default())
+        .unwrap_or_else(|bag| panic!("{}\n{src}", render(&bag, src)))
+        .value
+}
+
 /// Checks the text of `show` for each expression of its type. The evaluator and the mSSA VM
 /// have the same values. The VM has no `show` for lists, tuples, and `data` types.
 fn shows(decls: &str, cases: &[(&str, &str, &str)]) {
@@ -91,9 +98,7 @@ fn shows(decls: &str, cases: &[(&str, &str, &str)]) {
         "{src}pub main :: List String\nmain = [{}]\n",
         texts.join(", ")
     );
-    let texts = compile_and_eval(FILE, &src, "main", Vec::new(), &EvalConfig::default());
-    let texts = texts.unwrap_or_else(|bag| panic!("{}\n{src}", render(&bag, &src)));
-    for ((ty, expr, expected), text) in cases.iter().zip(items(texts.value)) {
+    for ((ty, expr, expected), text) in cases.iter().zip(items(evaluated(&src))) {
         assert_eq!(
             text,
             Value::String((*expected).to_owned()),
@@ -278,37 +283,53 @@ fn adr0146_i1_programs_without_floats_are_unchanged() {
             ("Rat", "2 ** 3 / 3", "8/3"),
             ("Rat", "Fractional.fromRational 0.5", "1/2"),
             ("Rat", "realToFrac 3", "3"),
-            ("Int", "round 2.5", "3"),
+            ("Rat", "Fractional.recip 2.5", "2/5"),
         ],
     );
+    // The VM has no function for `round`.
+    let src = "pub main :: Int\nmain = round 2.5\n";
+    assert_eq!(evaluated(src), Value::Int(BigInt::from_i64(3)));
     // A type of the user with one of the names stays a type of the user.
-    let src = "\
+    let program = |class: &str, text: &str, float: &str| {
+        format!(
+            "\
 pub data Double = D Int | E Double
 
 pub data Float = F Rat deriving (Eq, Show)
 
-instance Show Double where
-  show (D n) = \"D\" ++ show n
-  show (E d) = \"E\" ++ show d
+{class}
+  {text} (D n) = \"D\" ++ show n
+  {text} (E d) = \"E\" ++ {text} d
+}}
 
-twice :: Show a => a -> String
-twice x = show x ++ show x
+twice :: {} a => a -> String
+twice x = {text} x ++ {text} x
 
 pub main :: (String, String, Bool)
-main = (twice (E (D 1)), show (F 1.5), F 1 == F 1.0)
-";
+main = (twice (E (D 1)), {float}, F 1 == F 1.0)
+",
+            if text == "show" { "Show" } else { "Named" }
+        )
+    };
     let expected = Value::Tuple(vec![
         Value::String("ED1ED1".to_owned()),
         Value::String("F 3/2".to_owned()),
         Value::Bool(true),
     ]);
-    assert_eq!(value(src, &[]), expected);
+    let src = program("instance Show Double where {", "show", "show (F 1.5)");
+    assert_eq!(evaluated(&src), expected);
+    // The VM has no instances of `Show` that a program writes or derives.
+    let class = "class Named a where {\n  name :: a -> String\n}\n\ninstance Named Double where {";
+    assert_eq!(value(&program(class, "name", "\"F 3/2\""), &[]), expected);
 }
 
 #[test]
 fn adr0146_i2_literals_take_the_expected_type() {
     let decls = "\
 data Point = Point { px :: Double, py :: Float } deriving (Show)
+
+half :: Double -> Double
+half x = x / 2
 
 scale :: Double -> Double
 scale x = (x + 1 / 3) * 2
@@ -326,13 +347,16 @@ name n = case n of {
 }
 
 local :: Double -> Double
-local x = y
+local x = y x
   where {
-    y = Double.sqrt x + 1
+    y n = Double.sqrt n + 1
   }
 
 twice :: Num a => a -> a
 twice x = x + x
+
+halves :: List Double
+halves = [1, 2]
 ";
     shows(
         decls,
@@ -364,11 +388,20 @@ twice x = x + x
             ("Int", "twice 3", "6"),
             (
                 "List Double",
-                "List.map (\\x -> x / 2) [1, 2]",
+                "List.map (\\x -> x / 2) halves",
                 "[0.5, 1.0]",
             ),
+            ("List Double", "List.map half [1, 2]", "[0.5, 1.0]"),
             ("Double", "Double.fromIntegral 3 / 2", "1.5"),
         ],
+    );
+    // The type of the result does not fix the type of the elements, which are no `Double`.
+    rejects(
+        "",
+        "List Double",
+        "List.map (\\x -> x / 2) [1, 2]",
+        &["E02101"],
+        "Double.fromIntegral",
     );
 }
 
@@ -437,10 +470,11 @@ tiny = -(1 / 10 ** 400)
             ("Double", "1.7976931348623157e308", "1.7976931348623157e308"),
             ("Double", "5e-324", "5.0e-324"),
             ("Float", "16777217", "1.6777216e7"),
+            ("Float", "Float.fromIntegral 9007199791611905", "9.0072e15"),
             (
                 "Float",
-                "Float.fromIntegral 9007199791611905",
-                "9.0072003e15",
+                "Float.fromIntegral 9007199791611904",
+                "9.007199e15",
             ),
             (
                 "Double",

@@ -1207,6 +1207,10 @@ enum VmIntrinsic {
     /// A function of `std::Float` or `std::Double`, or a method at one of these types (Emet
     /// ADR 0146).
     Floating(FloatWidth, FloatOp),
+    /// `recip` for `Rat`.
+    RatRecip,
+    /// `fromRational` and `realToFrac` for `Rat`.
+    ToRat,
     /// The conversion of an `Int` or a `Nat` to a fixed-width integer.
     ToFixed(FixedTy),
     StringLength,
@@ -1255,7 +1259,7 @@ impl VmIntrinsic {
             | Self::ArrApply => 3,
             Self::SplitReader => 4,
             Self::FixedWidth(_, arity) => arity,
-            Self::ToFixed(_) => 1,
+            Self::ToFixed(_) | Self::RatRecip | Self::ToRat => 1,
             Self::Floating(_, op) => op.arity(),
         }
     }
@@ -1347,6 +1351,8 @@ impl VmIntrinsic {
             "Read.readInt" | "Int.__read" => Self::ReadInt,
             "Nat.__read" => Self::ReadNat,
             "String.length" => Self::StringLength,
+            "Fractional.recip::Rat" => Self::RatRecip,
+            "Fractional.fromRational::Rat" | "Fractional.realToFrac::Rat" => Self::ToRat,
             "Float.__read" => Self::Floating(FloatWidth::F32, FloatOp::Read),
             "Double.__read" => Self::Floating(FloatWidth::F64, FloatOp::Read),
             _ if let Some((width, op)) = floating::function(name) => Self::Floating(width, op),
@@ -1941,6 +1947,12 @@ impl<'a> Vm<'a> {
                     )),
                 }
             }
+            (VmIntrinsic::RatRecip, [value]) => {
+                let value = vm_rat(value)?;
+                self.metered(|meter| BigRat::one().checked_div(&value, meter))
+                    .map(VmVal::Rat)
+            }
+            (VmIntrinsic::ToRat, [value]) => vm_rat(value).map(VmVal::Rat),
             (VmIntrinsic::FixedWidth(name, _), args) => {
                 let args: Option<Vec<BigInt>> = args.iter().map(vm_int).collect();
                 let result = args
@@ -2781,6 +2793,12 @@ fn not_an_integer(name: &str) -> Box<Diagnostic> {
 
 fn vm_int(val: &VmVal) -> Option<BigInt> {
     to_numeric(val)?.widen_to_int()
+}
+
+fn vm_rat(val: &VmVal) -> Result<BigRat, Box<Diagnostic>> {
+    to_numeric(val)
+        .map(|n| n.widen_to_rat())
+        .ok_or_else(|| vm_err("E02101", "expected rational value"))
 }
 
 /// The value `n` of the type `ty`: a type without a sign has the values of `Nat`.

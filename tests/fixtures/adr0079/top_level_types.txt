@@ -437,6 +437,7 @@ tests/fixtures/adr0063/sources/4fb28ffac5f9ec1c.emet	makeSetup	Unit -> <Fail, Ra
 tests/fixtures/adr0063/sources/4fb28ffac5f9ec1c.emet	tests	TestTree
 tests/fixtures/adr0063/sources/4fb28ffac5f9ec1c.emet	wrapAround	(Int -> <Fail, Rand, Trace> Unit) -> <Fail, Rand, Trace> Unit
 tests/fixtures/adr0063/sources/4fd125b3a562f093.emet	_std	Word64 -> Nat
+tests/fixtures/adr0063/sources/4fdfe7889c208fa5.emet	f	Float -> Float
 tests/fixtures/adr0063/sources/5061f33cec3713e7.emet	_std	Char -> Int
 tests/fixtures/adr0063/sources/50ff516bdb075ace.emet	_std	String -> <File> Bytes
 tests/fixtures/adr0063/sources/5130a32b98b1b0dc.emet	add	Int -> Int -> Int
@@ -1029,6 +1030,7 @@ tests/fixtures/adr0063/sources/b362021e4df4f8a4.emet	positive	Int
 tests/fixtures/adr0063/sources/b362021e4df4f8a4.emet	rightValues	Int -> List Int
 tests/fixtures/adr0063/sources/b362021e4df4f8a4.emet	secondMaybe	Int -> Maybe Int
 tests/fixtures/adr0063/sources/b362021e4df4f8a4.emet	zero	Int
+tests/fixtures/adr0063/sources/b38cae5aa50ee777.emet	f	Double -> Double
 tests/fixtures/adr0063/sources/b38d571f00769bf7.emet	_std	ByteString -> Char -> ByteString
 tests/fixtures/adr0063/sources/b3b119766d9e020d.emet	apply1	(Int -> Int) -> Int -> Int
 tests/fixtures/adr0063/sources/b3b119766d9e020d.emet	apply2	(Int -> Int) -> Int -> Int
@@ -1737,6 +1739,15 @@ stdlib/Contravariant.emet	getEquivalence	(Equivalence a) -> a -> a -> Bool
 stdlib/Contravariant.emet	getOp	((Op r) a) -> a -> r
 stdlib/Contravariant.emet	getPredicate	(Predicate a) -> a -> Bool
 stdlib/Contravariant.emet	phantom	(Functor f, Contravariant f) => (f a) -> (f b)
+stdlib/Double.emet	float2Double	Float -> Double
+stdlib/Double.emet	fromIntegral	Int -> Double
+stdlib/Double.emet	fromRational	Rat -> Double
+stdlib/Double.emet	infinity	Double
+stdlib/Double.emet	isInfinite	Double -> Bool
+stdlib/Double.emet	isNaN	Double -> Bool
+stdlib/Double.emet	isNegativeZero	Double -> Bool
+stdlib/Double.emet	nan	Double
+stdlib/Double.emet	sqrt	Double -> Double
 stdlib/Effect.emet	asks	(r -> <|e> a) -> <(Reader r) | e> a
 stdlib/Effect.emet	catchError	(Unit -> <(Except err) | e> a) -> (err -> <|e> a) -> <|e> a
 stdlib/Effect.emet	evalState	s -> (Unit -> <(State s) | e> a) -> <|e> a
@@ -1758,6 +1769,15 @@ stdlib/Fin.emet	fromInt	Int -> Int -> Maybe (Fin n)
 stdlib/Fin.emet	fromIntBounded	(SNat n) -> Int -> Maybe (Fin n)
 stdlib/Fin.emet	toInt	(Fin n) -> Int
 stdlib/Fin.emet	weaken	(Fin n) -> (Fin (n + 1))
+stdlib/Float.emet	double2Float	Double -> Float
+stdlib/Float.emet	fromIntegral	Int -> Float
+stdlib/Float.emet	fromRational	Rat -> Float
+stdlib/Float.emet	infinity	Float
+stdlib/Float.emet	isInfinite	Float -> Bool
+stdlib/Float.emet	isNaN	Float -> Bool
+stdlib/Float.emet	isNegativeZero	Float -> Bool
+stdlib/Float.emet	nan	Float
+stdlib/Float.emet	sqrt	Float -> Float
 stdlib/Foldable.emet	for_	(Foldable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f Unit)
 stdlib/Foldable.emet	mapM_	(Foldable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m Unit)
 stdlib/Foldable.emet	sequenceA_	(Foldable t, Applicative f) => (t (f a)) -> (f Unit)
