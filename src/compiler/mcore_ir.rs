@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::compiler::backend_support::WRITTEN;
 use crate::compiler::compare_lowering::{self, CompareFns};
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
@@ -75,7 +76,10 @@ fn builtin_arity(name: &str) -> Option<usize> {
         "__typeclass_compose_kleisli_apply" => Some(3),
         "__typeclass_cid_op" => Some(0),
         _ if crate::stdlib::category_cid_monad(name).is_some() => Some(0),
-        _ => exact_int::builtin_arity(name).or_else(|| crate::floating::arity(name)),
+        _ => {
+            let name = name.strip_suffix(WRITTEN).unwrap_or(name);
+            exact_int::builtin_arity(name).or_else(|| crate::floating::arity(name))
+        }
     }
 }
 

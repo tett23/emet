@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::compiler::backend_support::WRITTEN;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan};
 use crate::instances::{Constraint, Evidence};
 use crate::standard_classes::{self, CheckedModule, shown_types};
@@ -19,9 +20,6 @@ use super::super::{
     extract_type_constraints, standard_name, std_module_ctors,
 };
 use super::{BodyOrigin, Copies, Target};
-
-/// Ends the name of a builtin that would call the methods of a written instance.
-const WRITTEN: &str = "@written";
 
 const CODE_NO_INSTANCE: DiagnosticCode = DiagnosticCode::from_static("E02114");
 

@@ -13,6 +13,10 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 
 const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
 
+/// Ends the name of a builtin that would call the methods of an instance that the program
+/// writes. No target supports it (Emet ADR 0156).
+pub(super) const WRITTEN: &str = "@written";
+
 fn is_supported(name: &str, arity: usize) -> bool {
     mimoid::builtins::is_backend_builtin(name, arity) || EXACT_BUILTINS.contains(&(name, arity))
 }
