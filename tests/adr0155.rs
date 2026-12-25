@@ -583,7 +583,7 @@ fn check_copy_limits() {
     );
     assert_rows(&[(
         "nest",
-        &sized(
+        sized(
             "instance (Size a, Size b) => Size (a, b) where {\n  size (x, y) = size x + size y\n}\n\n\
              data Nest a = Nil | Cons a (Nest (a, a))\n\n\
              instance Size a => Size (Nest a) where {\n  size Nil = 0\n  \
