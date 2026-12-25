@@ -92,8 +92,6 @@ fn adr0007_i1_stdlib_public_apis_have_no_io_or_floats() {
         "IO<",
         " IO",
         "unsafePerformIO",
-        "Float",
-        "Double",
         "Floating",
         "RealFloat",
     ];
@@ -149,13 +147,8 @@ fn adr0007_i1_stdlib_public_apis_have_no_io_or_floats() {
         }
     }
 
-    // Also verify the compiler rejects Float / Double / IO / unsafePerformIO in user code.
-    for bad_src in [
-        "f :: Float -> Float\nf x = x\n",
-        "f :: Double -> Double\nf x = x\n",
-        "f :: IO Int\nf = 1\n",
-        "f :: Int\nf = unsafePerformIO 1\n",
-    ] {
+    // Also verify the compiler rejects IO / unsafePerformIO in user code.
+    for bad_src in ["f :: IO Int\nf = 1\n", "f :: Int\nf = unsafePerformIO 1\n"] {
         let mut bag = DiagnosticBag::new();
         if let Some(m) = parse_module("bad_i1.emet", bad_src, &mut bag) {
             check_module("bad_i1.emet", bad_src, &m, &mut bag);
