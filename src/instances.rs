@@ -404,12 +404,6 @@ impl InstanceTable {
             .find(|decl| decl.id.module == module && decl.declaration == declaration)
     }
 
-    /// The declaration of the instance `id`.
-    pub(crate) fn declared(&self, id: &InstanceId) -> Option<&InstanceDecl> {
-        let instances = self.by_class.get(&id.class)?;
-        instances.iter().find(|decl| decl.id == *id)
-    }
-
     /// The instances of `class`.
     pub(crate) fn of_class(&self, class: &str) -> &[InstanceDecl] {
         self.by_class.get(class).map_or(&[], Vec::as_slice)

@@ -5,6 +5,7 @@
 //! bodies are lowered from a queue, so a long chain of calls does not use the stack.
 
 mod standard;
+pub(super) use standard::ENCLOSE;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::exact_int::{EXACT_BUILTINS, builtin_function_name};
 use super::float_lowering::has_rational;
 use super::mcore::StdReference;
-use super::mcore_ir::{FrontendCoreModule, FrontendExpr, exact_function_name, expr_any};
+use super::mcore_ir::{FrontendCoreModule, FrontendExpr, exact_function_name, expr_any, free_vars};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 
 const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
@@ -56,13 +56,10 @@ impl CallGraph {
                                 uses.unsupported.insert(name.clone());
                             }
                         }
-                        FrontendExpr::App { func, .. }
-                        | FrontendExpr::Closure { func, .. }
-                        | FrontendExpr::Var(func) => {
+                        FrontendExpr::App { func, .. } | FrontendExpr::Closure { func, .. } => {
                             if defined.contains(func.as_str()) {
                                 uses.funcs.insert(func.clone());
                             } else if let Some(arity) = arities.get(func.as_str())
-                                && !matches!(e, FrontendExpr::Var(_))
                                 && !is_supported(func, *arity)
                             {
                                 uses.unsupported.insert(func.clone());
@@ -72,7 +69,11 @@ impl CallGraph {
                     }
                     false
                 });
-                (f.name.clone(), uses.into_inner())
+                let mut uses = uses.into_inner();
+                let vars = free_vars(f).into_iter();
+                uses.funcs
+                    .extend(vars.filter(|v| defined.contains(v)).map(str::to_owned));
+                (f.name.clone(), uses)
             })
             .collect();
         Self { uses }

@@ -303,26 +303,30 @@ fn adr0154_i2_written_standard_instance_is_in_a_dictionary() {
     ]);
 }
 
-/// The builtin `show` of a list does not use the written instance of its elements, so no
-/// dictionary has it.
+/// The bodies of the standard library and of `deriving` use the instances in a dictionary
+/// (Emet ADR 0156).
 #[test]
-fn adr0154_i5_written_instance_inside_a_builtin_is_rejected() {
-    let decls = format!(
-        "{SHOW}\n\nf :: Show a => Int -> a -> Bool\n\
-         f n x = n <= 0 ? show x == \"\" : f (n - 1) [x]"
-    );
-    let src = program(&decls, "int (f 2 (K 1))");
-    for (backend, res) in backends::results("list", &format!("import std::Show\n\n{src}")) {
-        match backend {
-            "tree" => assert_eq!(res, Ok(0)),
-            "vm" => assert!(res.is_err_and(|e| e.contains("E02102"))),
-            _ => {
-                let error = res.expect_err("no target has this builtin");
-                assert!(error.contains("E09008"), "{backend}: {error}");
-                assert!(error.contains("`show` for `"), "{backend}: {error}");
-            }
-        }
-    }
+fn adr0154_i2_standard_bodies_are_in_a_dictionary() {
+    let grows = |decls: &str, arg: &str, body: &str| {
+        let f = "f :: Show a => Int -> a -> String -> Bool\n";
+        let f = format!("{f}f n x s = n <= 0 ? show x == s : f (n - 1) ({arg}) s");
+        program(&format!("import std::Show\n\n{decls}\n\n{f}"), body)
+    };
+    let derived = "data Box a = Box a deriving (Show)";
+    assert_rows(&[
+        ("list", grows(SHOW, "[x]", "int (f 2 (K 1) \"[[k]]\")"), 1),
+        ("plain", grows("", "[x]", "int (f 2 one \"[[1]]\")"), 1),
+        (
+            "pair",
+            grows(SHOW, "(x, Just x)", "int (f 1 (K 1) \"(k, Just (k))\")"),
+            1,
+        ),
+        (
+            "derived",
+            grows(derived, "Box x", "int (f 2 one \"Box (Box 1)\")"),
+            1,
+        ),
+    ]);
 }
 
 /// The method in a dictionary receives the dictionaries for its own constraints.
@@ -419,13 +423,13 @@ fn levels_with_sum(count: usize) -> String {
 }
 
 /// The functions of [`levels`] with the constraints `goals` and another value, which the last
-/// one shows. The native code shows an `Int`, but no list.
-fn levels_with_show(goals: &str) -> String {
-    let mut decls = String::new();
+/// one shows. The first value grows to `grows`.
+fn levels_with_show(goals: &str, grows: &str) -> String {
+    let mut decls = "import std::Show\nimport std::Map\n\n".to_owned();
     for i in 0..=9 {
         let next = i + 1;
         let body = if i < 9 {
-            format!("f{next} [x] y + f{next} (Just x) y")
+            format!("f{next} {grows} y + f{next} (Just x) y")
         } else {
             "String.length (show y)".to_owned()
         };
@@ -441,18 +445,21 @@ fn levels_with_show(goals: &str) -> String {
 /// dictionaries.
 #[test]
 fn adr0154_i1_i2_many_types_with_show() {
-    let src = levels_with_show("Eq a, Show b");
+    let src = levels_with_show("Eq a, Show b", "[x]");
     assert_eq!(copies(&src, "f9"), (1, 1));
     assert_rows(&[("show", src, 512)]);
 }
 
-/// A dictionary of `Show` for a list needs a builtin that the native code lacks, although only
-/// the `Int` is shown, so the functions stay copies.
+/// A dictionary of `Show` for a map needs a builtin that the native code lacks, although only
+/// the `Int` is shown, so the functions stay copies. The standard library has the `show` of a
+/// list, which every target runs (Emet ADR 0156).
 #[test]
 fn adr0154_i1_i2_builtin_that_a_target_lacks_is_not_in_a_dictionary() {
-    let src = levels_with_show("Show a, Show b");
-    assert_eq!(copies(&src, "f9"), (512, 0));
-    assert_rows(&[("list", src, 512)]);
+    let map = levels_with_show("Show a, Show b", "(Map.singleton one x)");
+    assert_eq!(copies(&map, "f9"), (512, 0));
+    let list = levels_with_show("Show a, Show b", "[x]");
+    assert_eq!(copies(&list, "f9"), (1, 1));
+    assert_rows(&[("list", list, 512)]);
 }
 
 /// The versions of `function`, and how many of them receive a dictionary.

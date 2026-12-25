@@ -97,6 +97,17 @@ FrontendCoreModule {
             field_types: [],
         },
         FrontendCtor {
+            name: "Generically",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
             name: "Green",
             tag: 1,
             arity: 0,
@@ -226,6 +237,17 @@ FrontendCoreModule {
             ],
         },
         FrontendCtor {
+            name: "Product",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
+        },
+        FrontendCtor {
             name: "Red",
             tag: 0,
             arity: 0,
@@ -260,6 +282,17 @@ FrontendCoreModule {
             arity: 0,
             field_names: [],
             field_types: [],
+        },
+        FrontendCtor {
+            name: "Sum",
+            tag: 0,
+            arity: 1,
+            field_names: [
+                "f0",
+            ],
+            field_types: [
+                Unknown,
+            ],
         },
         FrontendCtor {
             name: "True",

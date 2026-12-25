@@ -25,7 +25,7 @@ use super::super::{
 use super::{BodyOrigin, Copies, Target};
 
 /// The function that the compiler implements for each type.
-const ENCLOSE: &str = "builtin.enclose";
+pub(in super::super) const ENCLOSE: &str = "builtin.enclose";
 
 const CODE_NO_INSTANCE: DiagnosticCode = DiagnosticCode::from_static("E02114");
 
@@ -96,7 +96,7 @@ impl LowerCtx {
 
     /// Adds the default methods, the constrained functions, and the builtin instances of the
     /// standard library, which are copied for the references that need them.
-    fn load_standard_bodies(&mut self) {
+    pub(in super::super) fn load_standard_bodies(&mut self) {
         if std::mem::replace(&mut self.copies.standard.is_loaded, true) {
             return;
         }
@@ -313,6 +313,12 @@ impl LowerCtx {
             .and_then(|(class, method)| Some((goals.iter().find(|goal| goal.0 == class)?, method)));
         if name == ENCLOSE {
             let [ty] = goals[0].1[..] else { return None };
+            let types = self.copies.types();
+            if types.has_given(ty) && types.parts(ty).is_none() {
+                let own = Evidence::new();
+                let function = self.dictionary_method(("Show", ENCLOSE), &[ty], &own, scope)?;
+                return Some((function, arity));
+            }
             return Some((self.enclose(ty)?, arity));
         }
         let is_written = self.copies.instances.has_written_standard();
@@ -431,7 +437,7 @@ impl LowerCtx {
 
     /// The function that puts the text of a value of type `ty` in parentheses when the value has
     /// a constructor with fields. `None` when the constructors are not known.
-    fn enclose(&mut self, ty: TypeId) -> Option<String> {
+    pub(in super::super) fn enclose(&mut self, ty: TypeId) -> Option<String> {
         let (name, _) = self.copies.types.parts(ty)?;
         let name = name.to_owned();
         if let Some(function) = self.copies.standard.enclosing.get(&name) {
