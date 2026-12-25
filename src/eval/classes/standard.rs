@@ -160,11 +160,9 @@ impl ClassRuntime {
         };
         let is_closed = {
             let types = self.types.borrow();
-            let is_closed = |args: &[TypeId]| !args.iter().any(|&arg| types.is_open(arg));
-            match &reference.subject {
-                Subject::Method { args, .. } => is_closed(args),
-                Subject::Function(goals) => goals.iter().all(|(_, args)| is_closed(args)),
-            }
+            // The constraints of the method itself select what a builtin instance runs too.
+            let args = reference.goals.iter().flat_map(|(_, args)| args);
+            args.into_iter().all(|&arg| !types.is_open(arg))
         };
         if is_closed && matches!(self.select(&reference, None), Selected::Builtin) {
             return builtin;
