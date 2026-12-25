@@ -74,8 +74,9 @@ const KEYWORDS: &[&str] = &[
 ];
 
 const BUILTIN_SYMBOLS: &[&str] = &[
-    "Bool", "Bytes", "Char", "Either", "False", "Int", "Just", "Left", "List", "Map", "Maybe",
-    "Nat", "Nothing", "Ordering", "Rat", "Right", "Set", "String", "Symbol", "True", "Unit",
+    "Bool", "Bytes", "Char", "Double", "Either", "False", "Float", "Int", "Just", "Left", "List",
+    "Map", "Maybe", "Nat", "Nothing", "Ordering", "Rat", "Right", "Set", "String", "Symbol",
+    "True", "Unit",
 ];
 
 const META_COMMANDS: &[&str] = &[":help", ":quit", ":reset", ":type"];

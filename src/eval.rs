@@ -27,6 +27,8 @@ use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effec
 pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::fixed_int::FixedTy;
+use crate::floating::{self, Floating};
+pub use crate::floating::{DoubleBits, FloatBits};
 use crate::instances::Evidence;
 use crate::numeric::{
     BigInt, BigNat, BigRat, NumericError, NumericValue, RatLimit, RoundedDecimal, Unmetered,
@@ -41,8 +43,8 @@ use crate::packed::{ByteSlice, TextSlice};
 mod packed_values;
 use crate::profiler::{EvalProfile, ProfileTimer};
 use crate::syntax::{
-    BinOp, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Pattern,
-    Spanned, TypeExpr, TypeParam, VisibilitySpec, WhereItem, parse_module,
+    BinOp, CtorKind, DataCtor, Decl, EqBody, Expr, FloatWidth, FunEq, GuardCond, ImportTarget,
+    Module, Pattern, Spanned, TypeExpr, TypeParam, VisibilitySpec, WhereItem, parse_module,
 };
 use crate::testing::sandbox::{DeterministicSandbox, TestRng};
 use crate::type_table::{TypeId, TypeTable};
@@ -121,6 +123,8 @@ pub enum Value {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Float(FloatBits),
+    Double(DoubleBits),
     Char(char),
     String(String),
     Symbol(String),
@@ -295,6 +299,7 @@ impl RuntimeVal {
                 | Self::Nat(_)
                 | Self::Int(_)
                 | Self::Rat(_)
+                | Self::Floating(_)
                 | Self::Char(_)
                 | Self::String(_)
                 | Self::Symbol(_)
@@ -309,6 +314,7 @@ enum RuntimeVal {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Floating(Floating),
     Char(char),
     String(String),
     Symbol(String),
@@ -423,6 +429,7 @@ enum EvalExpr {
     Bool(bool),
     Nat(BigNat),
     Rat(BigRat),
+    Floating(Floating),
     Char(char),
     String(String),
     Symbol(String),
@@ -4058,6 +4065,8 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
         Value::Nat(n) => RuntimeVal::Nat(n),
         Value::Int(i) => RuntimeVal::Int(i),
         Value::Rat(r) => RuntimeVal::Rat(r),
+        Value::Float(x) => RuntimeVal::Floating(Floating::Float(x)),
+        Value::Double(x) => RuntimeVal::Floating(Floating::Double(x)),
         Value::Char(c) => RuntimeVal::Char(c),
         Value::String(s) => RuntimeVal::String(s),
         Value::ByteString(bytes) => RuntimeVal::ByteString(ByteSlice::new(bytes)),
@@ -4237,6 +4246,7 @@ fn runtime_to_value(val: &RuntimeVal, meter: &StepMeter) -> EvalRes<Value> {
         RuntimeVal::Nat(n) => Value::Nat(n.clone()),
         RuntimeVal::Int(i) => Value::Int(i.clone()),
         RuntimeVal::Rat(r) => Value::Rat(r.clone()),
+        RuntimeVal::Floating(x) => (*x).into(),
         RuntimeVal::Char(c) => Value::Char(*c),
         RuntimeVal::String(s) => Value::String(s.clone()),
         RuntimeVal::Symbol(s) => Value::Symbol(s.clone()),
@@ -6041,6 +6051,10 @@ impl<'a> Machine<'a> {
                 val: RuntimeVal::Rat(r.clone()),
                 tail,
             }),
+            EvalExpr::Floating(x) => Ok(Control::ApplyVal {
+                val: RuntimeVal::Floating(*x),
+                tail,
+            }),
             EvalExpr::Char(c) => Ok(Control::ApplyVal {
                 val: RuntimeVal::Char(*c),
                 tail,
@@ -6151,14 +6165,11 @@ impl<'a> Machine<'a> {
                 arity,
                 ty,
                 fallback,
-            } => match ty.resolve(&env, &self.program.classes) {
-                Some(ty) if *arity == 0 => {
-                    let name = integers::typed_name(canonical, ty);
-                    self.eval_builtin_fn_control(&name, Vec::new(), tail)
-                }
-                Some(ty) => Ok(Control::ApplyVal {
+            } => match ty.method(canonical, &env, &self.program.classes) {
+                Some(name) if *arity == 0 => self.eval_builtin_fn_control(&name, Vec::new(), tail),
+                Some(name) => Ok(Control::ApplyVal {
                     val: RuntimeVal::BuiltinFn {
-                        name: integers::typed_name(canonical, ty),
+                        name,
                         arity: *arity,
                         args: Fields::default(),
                     },
@@ -7622,6 +7633,7 @@ impl<'a> Machine<'a> {
                     RuntimeVal::Nat(n) => RuntimeVal::Int(BigInt::from_nat(n).negate()),
                     RuntimeVal::Int(i) => RuntimeVal::Int(i.negate()),
                     RuntimeVal::Rat(r) => RuntimeVal::Rat(r.negate()),
+                    RuntimeVal::Floating(x) => RuntimeVal::Floating(x.negate()),
                     _ => return Err(Self::err("E02101", "unary `-` requires numeric operand")),
                 };
                 Ok(StepResult::Next(Control::ApplyVal { val: negated, tail }))
@@ -13576,6 +13588,16 @@ impl<'a> Machine<'a> {
         if let Some(result) = integers::call(name, args) {
             return result;
         }
+        // The type of a method is known from its first argument too.
+        let method = match args.first() {
+            Some(RuntimeVal::Floating(x)) => floating::method_name(name, x.width()),
+            _ => None,
+        };
+        if let Some(result) =
+            integers::call_floating(method.as_deref().unwrap_or(name), args, &mut self.work())
+        {
+            return result;
+        }
         if let Some((method, ty)) = integers::split_typed_name(name) {
             if let Some(result) = integers::from_type(method, ty, args) {
                 return result;
@@ -17194,6 +17216,9 @@ fn read_for_type_expr(
                     RuntimeVal::Rat,
                 );
             }
+            "Float" | "Double" => FloatWidth::from_name(n)
+                .and_then(|width| Floating::read(width, raw))
+                .map_or_else(make_nothing, |x| make_just(RuntimeVal::Floating(x))),
             "String" => make_just(RuntimeVal::String(raw.to_owned())),
             "ByteString" => read_bytes(raw).map_or_else(make_nothing, |value| {
                 make_just(RuntimeVal::ByteString(value))
@@ -17942,6 +17967,7 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
         RuntimeVal::Nat(_) => Some("Nat"),
         RuntimeVal::Int(_) => Some("Int"),
         RuntimeVal::Rat(_) => Some("Rat"),
+        RuntimeVal::Floating(x) => Some(x.width().name()),
         RuntimeVal::Char(_) => Some("Char"),
         RuntimeVal::String(_) => Some("String"),
         RuntimeVal::Symbol(_) => Some("Symbol"),
@@ -17985,6 +18011,7 @@ fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, 
         RuntimeVal::Nat(n) => n.to_decimal(meter)?,
         RuntimeVal::Int(i) => i.to_decimal(meter)?,
         RuntimeVal::Rat(r) => r.to_fraction(meter)?,
+        RuntimeVal::Floating(x) => x.to_string(),
         RuntimeVal::Char(c) => format!("{c:?}"),
         RuntimeVal::String(s) => format!("{s:?}"),
         RuntimeVal::Symbol(s) => format!(":{s}"),
@@ -18316,6 +18343,14 @@ fn eval_binop(
             unreachable!("compared by `Machine::compare`")
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+            if let (RuntimeVal::Floating(a), RuntimeVal::Floating(b)) = (&lhs, &rhs) {
+                return Floating::arithmetic(op, *a, *b)
+                    .map(RuntimeVal::Floating)
+                    .ok_or_else(|| {
+                        let message = format!("operator `{op}` has no result for `{}`", a.width());
+                        Machine::err("E02101", message)
+                    });
+            }
             let (Some(a), Some(b)) = (to_numeric(&lhs), to_numeric(&rhs)) else {
                 return Err(Machine::err("E02101", "numeric operation on non-number"));
             };
@@ -19724,6 +19759,7 @@ pub enum FrozenVal {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Floating(Floating),
     Char(char),
     String(String),
     Symbol(String),
@@ -20154,6 +20190,7 @@ fn freeze_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
         RuntimeVal::Nat(n) => FrozenVal::Nat(n.clone()),
         RuntimeVal::Int(i) => FrozenVal::Int(i.clone()),
         RuntimeVal::Rat(r) => FrozenVal::Rat(r.clone()),
+        RuntimeVal::Floating(x) => FrozenVal::Floating(*x),
         RuntimeVal::Char(c) => FrozenVal::Char(*c),
         RuntimeVal::String(s) => FrozenVal::String(s.clone()),
         RuntimeVal::Bytes(bytes) => FrozenVal::Bytes(bytes.clone()),
@@ -20509,6 +20546,7 @@ fn thaw_val<'a>(val: &'a FrozenVal, thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
         FrozenVal::Nat(n) => RuntimeVal::Nat(n.clone()),
         FrozenVal::Int(i) => RuntimeVal::Int(i.clone()),
         FrozenVal::Rat(r) => RuntimeVal::Rat(r.clone()),
+        FrozenVal::Floating(x) => RuntimeVal::Floating(*x),
         FrozenVal::Char(c) => RuntimeVal::Char(*c),
         FrozenVal::String(s) => RuntimeVal::String(s.clone()),
         FrozenVal::Bytes(bytes) => RuntimeVal::Bytes(bytes.clone()),

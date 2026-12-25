@@ -21,12 +21,13 @@ use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::fixed_int::{self, FixedError, FixedTy};
+use crate::floating::{self, FloatArg, FloatOp, FloatResult, Floating};
 use crate::numeric::{
     BigInt, BigNat, BigRat, NumericError, NumericValue, StepLimit, Unmetered, WorkMeter,
 };
 use crate::packed::builtins::{dispatch_packed_builtin, vm_builtin};
 use crate::packed::{ByteSlice, TextSlice};
-use crate::syntax::{BinOp, TypeExpr};
+use crate::syntax::{BinOp, FloatWidth, TypeExpr};
 
 mod bytes;
 mod packed_values;
@@ -1103,6 +1104,7 @@ enum VmVal {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Floating(Floating),
     Char(char),
     String(String),
     Symbol(String),
@@ -1202,6 +1204,9 @@ enum VmIntrinsic {
     ReadNat,
     /// A function of `std::Int` or `std::Word` with a fixed width.
     FixedWidth(&'static str, usize),
+    /// A function of `std::Float` or `std::Double`, or a method at one of these types (Emet
+    /// ADR 0146).
+    Floating(FloatWidth, FloatOp),
     /// The conversion of an `Int` or a `Nat` to a fixed-width integer.
     ToFixed(FixedTy),
     StringLength,
@@ -1251,6 +1256,7 @@ impl VmIntrinsic {
             Self::SplitReader => 4,
             Self::FixedWidth(_, arity) => arity,
             Self::ToFixed(_) => 1,
+            Self::Floating(_, op) => op.arity(),
         }
     }
 
@@ -1341,6 +1347,9 @@ impl VmIntrinsic {
             "Read.readInt" | "Int.__read" => Self::ReadInt,
             "Nat.__read" => Self::ReadNat,
             "String.length" => Self::StringLength,
+            "Float.__read" => Self::Floating(FloatWidth::F32, FloatOp::Read),
+            "Double.__read" => Self::Floating(FloatWidth::F64, FloatOp::Read),
+            _ if let Some((width, op)) = floating::function(name) => Self::Floating(width, op),
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 Self::CategoryKleisliId(monad)
             }
@@ -1908,6 +1917,29 @@ impl<'a> Vm<'a> {
                 ty.in_range(value)
                     .map(|n| fixed_value(ty, n))
                     .map_err(fixed_err)
+            }
+            (VmIntrinsic::Floating(width, op), args) => {
+                let args: Option<Vec<_>> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        VmVal::Floating(x) => Some(FloatArg::Floating(*x)),
+                        VmVal::String(text) => Some(FloatArg::Text(text)),
+                        arg => to_numeric(arg).map(FloatArg::Exact),
+                    })
+                    .collect();
+                let result = match args {
+                    Some(args) => self.metered(|meter| op.apply(width, &args, meter))?,
+                    None => None,
+                };
+                match result {
+                    Some(FloatResult::Floating(x)) => Ok(VmVal::Floating(x)),
+                    Some(FloatResult::Bool(b)) => Ok(VmVal::Bool(b)),
+                    Some(FloatResult::Read(x)) => Ok(bytes::maybe(x.map(VmVal::Floating))),
+                    None => Err(vm_err(
+                        "E02101",
+                        format!("a function of `{width}` requires a number"),
+                    )),
+                }
             }
             (VmIntrinsic::FixedWidth(name, _), args) => {
                 let args: Option<Vec<BigInt>> = args.iter().map(vm_int).collect();
@@ -2575,6 +2607,7 @@ fn lit_to_vm(lit: &CoreLit) -> VmVal {
         CoreLit::Nat(n) => VmVal::Nat(n.clone()),
         CoreLit::Int(i) => VmVal::Int(i.clone()),
         CoreLit::Rat(r) => VmVal::Rat(r.clone()),
+        CoreLit::Floating(x) => VmVal::Floating(*x),
         CoreLit::Fixed { ty, value } => fixed_value(*ty, value.clone()),
         CoreLit::Char(c) => VmVal::Char(*c),
         CoreLit::String(s) => VmVal::String(s.clone()),
@@ -2592,6 +2625,8 @@ fn value_to_vm(val: Value) -> VmVal {
         Value::Nat(n) => VmVal::Nat(n),
         Value::Int(i) => VmVal::Int(i),
         Value::Rat(r) => VmVal::Rat(r),
+        Value::Float(x) => VmVal::Floating(Floating::Float(x)),
+        Value::Double(x) => VmVal::Floating(Floating::Double(x)),
         Value::Char(c) => VmVal::Char(c),
         Value::String(s) => VmVal::String(s),
         Value::ByteString(bytes) => VmVal::ByteString(ByteSlice::new(bytes)),
@@ -2638,6 +2673,7 @@ fn vm_to_value(val: VmVal) -> Value {
         VmVal::Nat(n) => Value::Nat(n),
         VmVal::Int(i) => Value::Int(i),
         VmVal::Rat(r) => Value::Rat(r),
+        VmVal::Floating(x) => x.into(),
         VmVal::Char(c) => Value::Char(c),
         VmVal::String(s) => Value::String(s),
         VmVal::Symbol(s) => Value::Symbol(s),
@@ -2715,6 +2751,30 @@ fn eval_fixed_prim(
     Some(result.map(|n| fixed_value(ty, n)).map_err(fixed_err))
 }
 
+/// The value of an operator on floating-point numbers. `None` for other operands and
+/// operators.
+fn eval_floating_prim(op: PrimOp, args: &[VmVal]) -> Option<Result<VmVal, Box<Diagnostic>>> {
+    let (lhs, rhs) = match args {
+        [VmVal::Floating(x)] if op == PrimOp::Neg => {
+            return Some(Ok(VmVal::Floating(x.negate())));
+        }
+        [VmVal::Floating(lhs), VmVal::Floating(rhs)] => (*lhs, *rhs),
+        _ => return None,
+    };
+    let result = match op {
+        PrimOp::Add => Floating::arithmetic(BinOp::Add, lhs, rhs),
+        PrimOp::Sub => Floating::arithmetic(BinOp::Sub, lhs, rhs),
+        PrimOp::Mul => Floating::arithmetic(BinOp::Mul, lhs, rhs),
+        PrimOp::Div => Floating::arithmetic(BinOp::Div, lhs, rhs),
+        PrimOp::Mod | PrimOp::Pow => None,
+        _ => return None,
+    };
+    Some(result.map(VmVal::Floating).ok_or_else(|| {
+        let message = format!("operator `{op}` has no result for `{}`", lhs.width());
+        vm_err("E02101", message)
+    }))
+}
+
 fn not_an_integer(name: &str) -> Box<Diagnostic> {
     vm_err("E02101", format!("`{name}` requires integers"))
 }
@@ -2748,6 +2808,9 @@ fn eval_vm_prim(
     if let OperandRepr::Fixed { ty, .. } = repr
         && let Some(result) = eval_fixed_prim(op, ty, args)
     {
+        return result;
+    }
+    if let Some(result) = eval_floating_prim(op, args) {
         return result;
     }
     if op == PrimOp::Neg {
@@ -2938,6 +3001,9 @@ fn compare_vm_heads(
             } else {
                 all(pending, f1, f2)
             }
+        }
+        (VmVal::Floating(x), VmVal::Floating(_)) => {
+            Err(vm_err("E02114", floating::not_comparable(x.width())))
         }
         _ => Err(vm_err("E02101", "values are not comparable")),
     }

@@ -24,10 +24,13 @@ use crate::embed::{
 };
 use crate::eval::{DEFAULT_STEP_LIMIT, EvalConfig, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
+use crate::floating::Floating;
 use crate::json::JsonValue;
 use crate::lsp::{annotation_to_json, annotation_value_to_json};
 use crate::numeric::{BigInt, BigNat, BigRat, NumericError, RatLimit, StepLimit};
-use crate::syntax::{Annotation, Decl, ImportItems, ImportTarget, parse_module_recover};
+use crate::syntax::{
+    Annotation, Decl, FloatWidth, ImportItems, ImportTarget, parse_module_recover,
+};
 
 /// Heap-allocated byte buffer transferred across the C ABI boundary.
 ///
@@ -1383,6 +1386,14 @@ fn value_to_json(val: &Value) -> JsonValue {
             }
         }
         Value::Rat(r) => JsonValue::Object(vec![("$rat".into(), JsonValue::String(r.to_string()))]),
+        Value::Float(x) => {
+            let text = Floating::Float(*x).to_string();
+            JsonValue::Object(vec![("$float".into(), JsonValue::String(text))])
+        }
+        Value::Double(x) => {
+            let text = Floating::Double(*x).to_string();
+            JsonValue::Object(vec![("$double".into(), JsonValue::String(text))])
+        }
         Value::Char(c) => {
             JsonValue::Object(vec![("$char".into(), JsonValue::String(c.to_string()))])
         }
@@ -1524,6 +1535,13 @@ fn json_part_to_value(val: &JsonValue, meter: &mut StepLimit) -> Result<Value, S
                 return parse_rat_str(rat_str, meter)
                     .map(Value::Rat)
                     .map_err(|e| format!("invalid $rat `{rat_str}`: {e}"));
+            }
+            for (key, width) in [("$float", FloatWidth::F32), ("$double", FloatWidth::F64)] {
+                if let Some(text) = val.get(key).and_then(JsonValue::as_str) {
+                    return Floating::read(width, text)
+                        .map(Value::from)
+                        .ok_or_else(|| format!("invalid {key} `{text}`"));
+                }
             }
             if let Some(ch_str) = val.get("$char").and_then(JsonValue::as_str) {
                 let mut chars = ch_str.chars();
@@ -2382,6 +2400,26 @@ fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adr0146_i5_json_keeps_floating_point_numbers() {
+        let doubles = [0.1, -0.0, 1e23, f64::INFINITY, f64::NAN];
+        let floats = [0.1, -0.0, 1e-45, f32::NEG_INFINITY, f32::NAN];
+        let values = doubles
+            .map(|x| Value::from(Floating::from(x)))
+            .into_iter()
+            .chain(floats.map(|x| Value::from(Floating::from(x))));
+        for value in values {
+            assert_eq!(json_to_value(&value_to_json(&value)), Ok(value));
+        }
+        let json = value_to_json(&Value::from(Floating::from(0.1f64)));
+        assert_eq!(json.get("$double").and_then(JsonValue::as_str), Some("0.1"));
+        let invalid = JsonValue::Object(vec![(
+            "$float".to_owned(),
+            JsonValue::String("1.".to_owned()),
+        )]);
+        assert!(json_to_value(&invalid).is_err());
+    }
 
     #[test]
     fn mimoid_val_type_str_maps_float64() {

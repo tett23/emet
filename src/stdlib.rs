@@ -1,7 +1,7 @@
 //! Haskell-aligned standard library module catalog and signature specifications
 //! for `emet` (ADR 0007, ADR 0031).
 //!
-//! Excludes `IO`, `unsafePerformIO`, `Float`, `Double`, `Floating`, and `RealFloat`.
+//! Excludes `IO`, `unsafePerformIO`, `Floating`, and `RealFloat`.
 //! All external side effects are expressed via Koka-style algebraic effect rows.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +92,8 @@ const ALL_STD_MODULES: &[&str] = &[
     "Word",
     "Bits",
     "Ratio",
+    "Float",
+    "Double",
     "File",
     "Dir",
     "Path",
@@ -6574,6 +6576,109 @@ const STD_EXPORTS: &[StdExportSig] = &[
     pure_fn("Ratio", "sub", "Ratio.sub", "Rat -> Rat -> Rat", 2, false),
     pure_fn("Ratio", "mul", "Ratio.mul", "Rat -> Rat -> Rat", 2, false),
     pure_fn("Ratio", "div", "Ratio.div", "Rat -> Rat -> Rat", 2, false),
+    // ---- Floating-Point Modules (Emet ADR 0146) ----
+    pure_fn("Float", "nan", "Float.nan", "Float", 0, false),
+    pure_fn("Float", "infinity", "Float.infinity", "Float", 0, false),
+    pure_fn(
+        "Float",
+        "fromIntegral",
+        "Float.fromIntegral",
+        "Int -> Float",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Float",
+        "fromRational",
+        "Float.fromRational",
+        "Rat -> Float",
+        1,
+        false,
+    ),
+    pure_fn("Float", "isNaN", "Float.isNaN", "Float -> Bool", 1, false),
+    pure_fn(
+        "Float",
+        "isInfinite",
+        "Float.isInfinite",
+        "Float -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Float",
+        "isNegativeZero",
+        "Float.isNegativeZero",
+        "Float -> Bool",
+        1,
+        false,
+    ),
+    pure_fn("Float", "sqrt", "Float.sqrt", "Float -> Float", 1, false),
+    pure_fn(
+        "Float",
+        "double2Float",
+        "Float.double2Float",
+        "Double -> Float",
+        1,
+        false,
+    ),
+    pure_fn("Double", "nan", "Double.nan", "Double", 0, false),
+    pure_fn("Double", "infinity", "Double.infinity", "Double", 0, false),
+    pure_fn(
+        "Double",
+        "fromIntegral",
+        "Double.fromIntegral",
+        "Int -> Double",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "fromRational",
+        "Double.fromRational",
+        "Rat -> Double",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "isNaN",
+        "Double.isNaN",
+        "Double -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "isInfinite",
+        "Double.isInfinite",
+        "Double -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "isNegativeZero",
+        "Double.isNegativeZero",
+        "Double -> Bool",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "sqrt",
+        "Double.sqrt",
+        "Double -> Double",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Double",
+        "float2Double",
+        "Double.float2Double",
+        "Float -> Double",
+        1,
+        false,
+    ),
     // ---- Effectful Host Modules ----
     eff_fn(
         "File",
@@ -7726,6 +7831,8 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
     ("Word", include_str!("../stdlib/Word.emet")),
     ("Bits", include_str!("../stdlib/Bits.emet")),
     ("Ratio", include_str!("../stdlib/Ratio.emet")),
+    ("Float", include_str!("../stdlib/Float.emet")),
+    ("Double", include_str!("../stdlib/Double.emet")),
     ("File", include_str!("../stdlib/File.emet")),
     ("Dir", include_str!("../stdlib/Dir.emet")),
     ("Path", include_str!("../stdlib/Path.emet")),

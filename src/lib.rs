@@ -13,6 +13,7 @@ pub mod eval;
 pub mod explain;
 pub mod ffi;
 pub mod fixed_int;
+pub mod floating;
 pub mod fmt;
 pub mod haskell_import;
 pub mod help;

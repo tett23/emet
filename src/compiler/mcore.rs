@@ -29,6 +29,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
 use crate::fixed_int::FixedTy;
+use crate::floating::Floating;
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
@@ -255,6 +256,7 @@ pub enum CoreLit {
     Nat(BigNat),
     Int(BigInt),
     Rat(BigRat),
+    Floating(Floating),
     /// A value of the fixed-width type `ty`, in its range.
     Fixed {
         ty: FixedTy,
@@ -4511,7 +4513,12 @@ fn class_method_target(
         "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int")) => {
             Some((SHOW_INTEGER, 1))
         }
-        "show" if matches!(sites.get("Show").copied(), Some("Rat" | "Identity")) => {
+        "show"
+            if matches!(
+                sites.get("Show").copied(),
+                Some("Rat" | "Float" | "Double" | "Identity")
+            ) =>
+        {
             Some(("__typeclass_show_value", 1))
         }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {

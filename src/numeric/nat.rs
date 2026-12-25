@@ -356,7 +356,8 @@ impl BigNat {
         words::trailing_zeros(self.words())
     }
 
-    pub(super) fn shl(&self, bits: u64) -> Result<Self, NumericError> {
+    /// `self * 2^bits`, without a check of the limit.
+    pub(crate) fn shl(&self, bits: u64) -> Result<Self, NumericError> {
         Ok(Self::from_words(words::shl(self.words(), bits)?))
     }
 
