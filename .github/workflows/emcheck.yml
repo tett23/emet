@@ -1,0 +1,22 @@
+name: Full check
+on:
+  push:
+    branches: ['emcheck/**']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the pinned peg-hs (Emet ADR 0063)
+        run: sh scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Install the pinned wasmtime (Emet ADR 0162)
+        run: |
+          wasmtime=$(sh scripts/ci/install-wasmtime.sh "$RUNNER_TEMP/wasmtime")
+          printf 'EMET_WASMTIME=%s\n' "$wasmtime" >> "$GITHUB_ENV"
+      - run: rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - run: cargo test --no-fail-fast
