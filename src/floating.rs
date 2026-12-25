@@ -597,6 +597,13 @@ pub(crate) fn function(name: &str) -> Option<(FloatWidth, FloatOp)> {
     Some((width, op))
 }
 
+/// The number of arguments of the function `name` of `std::Float` or `std::Double`. `None` for
+/// a name without a definition here.
+#[must_use]
+pub fn arity(name: &str) -> Option<usize> {
+    function(name).map(|(_, op)| op.arity())
+}
+
 fn method_op(method: &str) -> Option<FloatOp> {
     Some(match method {
         "Num.abs" => FloatOp::Abs,
