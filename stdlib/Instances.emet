@@ -1,0 +1,290 @@
+-- The bodies of the instances that the compiler implements, for the types whose elements use
+-- an instance that a program writes, and for the targets without an implementation (Emet ADR
+-- 0156). The variables have the names that the compiler gives them. No program can import
+-- this module.
+import std::Semigroup
+import std::Monoid
+import std::Functor
+import std::Applicative
+import std::Monad
+import std::MonadFail
+import std::Foldable
+import std::Traversable
+import std::Bounded
+import std::Ix
+import std::Identity::{Identity}
+import std::NonEmpty::{NonEmpty}
+import std::Tree::{Tree}
+
+instance Semigroup String where {
+  append x y = x ++ y
+}
+
+instance Monoid String where {
+  mempty = ""
+}
+
+instance Semigroup Unit where {
+  append _ _ = ()
+}
+
+instance Monoid Unit where {
+  mempty = ()
+}
+
+instance Semigroup Ordering where {
+  append LT _ = LT
+  append EQ y = y
+  append GT _ = GT
+}
+
+instance Monoid Ordering where {
+  mempty = EQ
+}
+
+instance Semigroup (List a) where {
+  append xs ys = xs ++ ys
+}
+
+instance Monoid (List a) where {
+  mempty = []
+}
+
+instance Semigroup a => Semigroup (Maybe a) where {
+  append Nothing y = y
+  append x Nothing = x
+  append (Just x) (Just y) = Just (append x y)
+}
+
+instance Semigroup a => Monoid (Maybe a) where {
+  mempty = Nothing
+}
+
+instance (Semigroup a, Semigroup b) => Semigroup (a, b) where {
+  append (a, b) (x, y) = (append a x, append b y)
+}
+
+instance (Monoid a, Monoid b) => Monoid (a, b) where {
+  mempty = (mempty, mempty)
+}
+
+instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where {
+  append (a, b, c) (x, y, z) = (append a x, append b y, append c z)
+}
+
+instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where {
+  mempty = (mempty, mempty, mempty)
+}
+
+instance Semigroup (NonEmpty a) where {
+  append (NonEmpty x xs) (NonEmpty y ys) = NonEmpty x (xs ++ (y : ys))
+}
+
+instance Semigroup (Either a b) where {
+  append (Left _) y = y
+  append x _ = x
+}
+
+instance (Bounded a, Bounded b) => Bounded (a, b) where {
+  minBound = (minBound, minBound)
+  maxBound = (maxBound, maxBound)
+}
+
+instance (Bounded a, Bounded b, Bounded c) => Bounded (a, b, c) where {
+  minBound = (minBound, minBound, minBound)
+  maxBound = (maxBound, maxBound, maxBound)
+}
+
+instance (Ix a, Ix b) => Ix (a, b) where {
+  range ((a, b), (c, d)) = List.concatMap (\x -> List.map (\y -> (x, y)) (range (b, d))) (range (a, c))
+  index ((a, b), (c, d)) (x, y) = index (a, c) x * List.length (range (b, d)) + index (b, d) y
+  inRange ((a, b), (c, d)) (x, y) = inRange (a, c) x && inRange (b, d) y
+  rangeSize ((a, b), (c, d)) = List.length (range (a, c)) * List.length (range (b, d))
+}
+
+instance Functor List where {
+  fmap f xs = List.map f xs
+  mapConst x ys = List.map (\_ -> x) ys
+}
+
+instance Applicative List where {
+  pure x = [x]
+  ap fs xs = List.concatMap (\f -> List.map f xs) fs
+  liftA2 f xs ys = List.concatMap (\x -> List.map (\y -> f x y) ys) xs
+}
+
+instance Monad List where {
+  bind xs f = List.concatMap f xs
+  seq xs ys = List.concatMap (\_ -> ys) xs
+}
+
+instance MonadFail List where {
+  fail _ = []
+}
+
+instance Foldable List where {
+  foldMap _ [] = mempty
+  foldMap f (x : xs) = append (f x) (foldMap f xs)
+  foldr f z xs = List.foldr f z xs
+  foldl' f z xs = List.foldl' f z xs
+}
+
+instance Traversable List where {
+  traverse _ [] = pure []
+  traverse f (x : xs) = ap (fmap (\y -> \ys -> y : ys) (f x)) (traverse f xs)
+  sequenceA [] = pure []
+  sequenceA (x : xs) = ap (fmap (\y -> \ys -> y : ys) x) (sequenceA xs)
+}
+
+instance Functor Maybe where {
+  fmap _ Nothing = Nothing
+  fmap f (Just x) = Just (f x)
+  mapConst _ Nothing = Nothing
+  mapConst x (Just _) = Just x
+}
+
+instance Applicative Maybe where {
+  pure x = Just x
+  ap (Just f) (Just x) = Just (f x)
+  ap _ _ = Nothing
+  liftA2 f (Just x) (Just y) = Just (f x y)
+  liftA2 _ _ _ = Nothing
+}
+
+instance Monad Maybe where {
+  bind Nothing _ = Nothing
+  bind (Just x) f = f x
+  seq Nothing _ = Nothing
+  seq (Just _) y = y
+}
+
+instance MonadFail Maybe where {
+  fail _ = Nothing
+}
+
+instance Foldable Maybe where {
+  foldMap _ Nothing = mempty
+  foldMap f (Just x) = f x
+  foldr _ z Nothing = z
+  foldr f z (Just x) = f x z
+  foldl' _ z Nothing = z
+  foldl' f z (Just x) = f z x
+}
+
+instance Traversable Maybe where {
+  traverse _ Nothing = pure Nothing
+  traverse f (Just x) = fmap (\y -> Just y) (f x)
+  sequenceA Nothing = pure Nothing
+  sequenceA (Just x) = fmap (\y -> Just y) x
+}
+
+instance Functor (Either a) where {
+  fmap _ (Left e) = Left e
+  fmap f (Right x) = Right (f x)
+  mapConst _ (Left e) = Left e
+  mapConst x (Right _) = Right x
+}
+
+instance Applicative (Either a) where {
+  pure x = Right x
+  ap (Left e) _ = Left e
+  ap (Right _) (Left e) = Left e
+  ap (Right f) (Right x) = Right (f x)
+  liftA2 _ (Left e) _ = Left e
+  liftA2 _ (Right _) (Left e) = Left e
+  liftA2 f (Right x) (Right y) = Right (f x y)
+}
+
+instance Monad (Either a) where {
+  bind (Left e) _ = Left e
+  bind (Right x) f = f x
+  seq (Left e) _ = Left e
+  seq (Right _) y = y
+}
+
+instance Foldable (Either a) where {
+  foldMap _ (Left _) = mempty
+  foldMap f (Right x) = f x
+  foldr _ z (Left _) = z
+  foldr f z (Right x) = f x z
+  foldl' _ z (Left _) = z
+  foldl' f z (Right x) = f z x
+}
+
+instance Traversable (Either a) where {
+  traverse _ (Left e) = pure (Left e)
+  traverse f (Right x) = fmap (\y -> Right y) (f x)
+  sequenceA (Left e) = pure (Left e)
+  sequenceA (Right x) = fmap (\y -> Right y) x
+}
+
+instance Functor NonEmpty where {
+  fmap f xs = NonEmpty.map f xs
+  mapConst x ys = NonEmpty.map (\_ -> x) ys
+}
+
+instance Applicative NonEmpty where {
+  pure x = NonEmpty x []
+  ap fs xs = case (ap (NonEmpty.toList fs) (NonEmpty.toList xs)) of { (y : ys) -> NonEmpty y ys }
+  liftA2 f xs ys = case (liftA2 f (NonEmpty.toList xs) (NonEmpty.toList ys)) of { (y : ys) -> NonEmpty y ys }
+}
+
+instance Monad NonEmpty where {
+  bind xs f = case (List.concatMap (\x -> NonEmpty.toList (f x)) (NonEmpty.toList xs)) of { (y : ys) -> NonEmpty y ys }
+  seq xs ys = case (seq (NonEmpty.toList xs) (NonEmpty.toList ys)) of { (y : ys) -> NonEmpty y ys }
+}
+
+instance Foldable NonEmpty where {
+  foldMap f (NonEmpty x []) = f x
+  foldMap f (NonEmpty x (y : ys)) = append (f x) (foldMap f (NonEmpty y ys))
+  foldr f z xs = List.foldr f z (NonEmpty.toList xs)
+  foldl' f z xs = List.foldl' f z (NonEmpty.toList xs)
+}
+
+instance Traversable NonEmpty where {
+  traverse f (NonEmpty x xs) = ap (fmap (\y -> \ys -> NonEmpty y ys) (f x)) (traverse f xs)
+  sequenceA (NonEmpty x xs) = ap (fmap (\y -> \ys -> NonEmpty y ys) x) (sequenceA xs)
+}
+
+instance Functor Tree where {
+  fmap f (Node x ts) = Node (f x) (List.map (\t -> fmap f t) ts)
+  mapConst x t = fmap (\_ -> x) t
+}
+
+instance Foldable Tree where {
+  foldMap f t = foldMap f (Tree.flatten t)
+  foldr f z t = List.foldr f z (Tree.flatten t)
+  foldl' f z t = List.foldl' f z (Tree.flatten t)
+}
+
+instance Traversable Tree where {
+  traverse f (Node x ts) = ap (fmap (\y -> \us -> Node y us) (f x)) (traverse (\t -> traverse f t) ts)
+  sequenceA (Node x ts) = ap (fmap (\y -> \us -> Node y us) x) (traverse (\t -> sequenceA t) ts)
+}
+
+instance Functor Identity where {
+  fmap f (Identity x) = Identity (f x)
+  mapConst x (Identity _) = Identity x
+}
+
+instance Applicative Identity where {
+  pure x = Identity x
+  ap (Identity f) (Identity x) = Identity (f x)
+  liftA2 f (Identity x) (Identity y) = Identity (f x y)
+}
+
+instance Monad Identity where {
+  bind (Identity x) f = f x
+  seq (Identity _) y = y
+}
+
+instance Foldable Identity where {
+  foldMap f (Identity x) = f x
+  foldr f z (Identity x) = f x z
+  foldl' f z (Identity x) = f z x
+}
+
+instance Traversable Identity where {
+  traverse f (Identity x) = fmap (\y -> Identity y) (f x)
+  sequenceA (Identity x) = fmap (\y -> Identity y) x
+}

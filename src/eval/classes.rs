@@ -68,6 +68,9 @@ pub(super) struct MethodRef {
     cache: RefCell<Option<Cached<Selected>>>,
     /// Selects by the value of an argument, when the types leave the instance open.
     fallback: Option<EvalExprRef>,
+    /// The constraints of a reference to a method of the standard library, with those of the
+    /// method itself.
+    goals: Vec<Constraint<TypeId>>,
     /// The builtin of a method or a function of the standard library.
     builtin: Option<EvalExprRef>,
     site: Site,
@@ -216,7 +219,8 @@ impl ClassRuntime {
         ctx: &LowerCtx<'_>,
         env: Option<&Env>,
     ) {
-        for decl in decls {
+        let derived = ctx.class_sites.map(|sites| &sites.declared.derived);
+        for decl in decls.iter().chain(derived.into_iter().flatten()) {
             let bodies = match &decl.node {
                 Decl::Class { defaults, .. } => defaults,
                 Decl::Instance { methods, .. } => methods,
@@ -277,6 +281,7 @@ impl ClassRuntime {
         let class = sites.declared.methods.get(name)?;
         let args = sites.methods.get(&span)?.get(class)?;
         let vars = self.intern_all(sites.calls.get(&span).into_iter().flatten());
+        let goals = self.standard_goals(sites, span);
         let mut types = self.types.borrow_mut();
         Some(MethodRef {
             name: name.to_owned(),
@@ -287,6 +292,7 @@ impl ClassRuntime {
             vars: vars.into_iter().collect(),
             cache: RefCell::new(None),
             fallback: None,
+            goals,
             builtin: None,
             site: Site::default(),
         })
@@ -426,7 +432,17 @@ impl ClassRuntime {
         let (instance, mut evidence) = match self.instances.select(&mut types, class, &args) {
             Selection::Found(instance, evidence) => (instance, evidence),
             Selection::Missing if !args.iter().any(|&arg| types.is_open(arg)) => {
-                return Selected::Builtin;
+                let goals = close(&method.goals, outer, &mut types);
+                let plans = self.plans.borrow();
+                let selected = if self.instances.reaches_written(&mut types, &plans, goals) {
+                    self.instances.select_body(&types, class, &args)
+                } else {
+                    None
+                };
+                match selected {
+                    Some(selected) => selected,
+                    None => return Selected::Builtin,
+                }
             }
             Selection::Missing | Selection::Undetermined(_) => return Selected::Open,
         };
@@ -453,6 +469,7 @@ impl ClassRuntime {
                 let evidence = self.pass(&method.vars, outer);
                 Selected::Function(Rc::clone(function), Some(evidence))
             }
+            None if instance.is_builtin() => Selected::Builtin,
             None => Selected::Open,
         }
     }
@@ -721,4 +738,21 @@ impl ClassRuntime {
             _ => Vec::new(),
         }
     }
+}
+
+/// `goals` for the types of the function around the reference.
+fn close(
+    goals: &[Constraint<TypeId>],
+    outer: Option<&Rc<Evidence>>,
+    types: &mut TypeTable,
+) -> Vec<Constraint<TypeId>> {
+    goals
+        .iter()
+        .map(|(class, args)| {
+            let args = args
+                .iter()
+                .map(|&ty| outer.map_or(ty, |outer| types.substitute(ty, outer)));
+            (class.clone(), args.collect())
+        })
+        .collect()
 }

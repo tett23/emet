@@ -1505,7 +1505,12 @@ fn lower_modules_with(
         }
 
         // Collect instances using this module's renames.
-        for decl in &m_in.module.decls {
+        let derived = ctx
+            .class_sites
+            .get(&m_in.module_id)
+            .map(|sites| sites.declared.derived.clone())
+            .unwrap_or_default();
+        for decl in m_in.module.decls.iter().chain(&derived) {
             if let Decl::Class {
                 params,
                 methods,

@@ -20,7 +20,7 @@ const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002
 /// writes. No target supports it (Emet ADR 0156).
 pub(super) const WRITTEN: &str = "@written";
 
-fn is_supported(name: &str, arity: usize) -> bool {
+pub(super) fn is_supported(name: &str, arity: usize) -> bool {
     mimoid::builtins::is_backend_builtin(name, arity) || EXACT_BUILTINS.contains(&(name, arity))
 }
 

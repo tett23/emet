@@ -619,6 +619,341 @@ fn adr0156_i2_defaults_and_library_functions() {
     ]);
 }
 
+/// The instances of the program for the elements and the results of the builtin types.
+#[test]
+fn adr0156_i2_elements() {
+    let monoid = "Semigroup Monoid";
+    let get = "get :: Maybe T -> Int\nget (Just t) = un t\nget Nothing = 0\n\n";
+    let both = "both :: (T, T) -> Int\nboth (a, b) = 100 * un a + un b\n\n";
+    assert_rows(&[
+        (
+            "maybe",
+            program(
+                monoid,
+                &format!("{T}{MONOID}{get}"),
+                "get (append (Just (T 1)) (Just (T 2)))",
+            ),
+            12,
+        ),
+        (
+            "pair",
+            program(
+                monoid,
+                &format!("{T}{MONOID}{both}"),
+                "both (append (T 1, T 2) (T 3, T 4))",
+            ),
+            1324,
+        ),
+        (
+            "pair_mempty",
+            program(monoid, &format!("{T}{MONOID}{both}"), "both mempty"),
+            505,
+        ),
+        (
+            "pair_bound",
+            program(
+                "Bounded",
+                &format!(
+                    "{T}{both}instance Bounded T where {{\n  minBound = T 1\n  maxBound = T 9\n}}\n"
+                ),
+                "both maxBound",
+            ),
+            909,
+        ),
+        (
+            "list_fold_map",
+            program(
+                "Semigroup Monoid Foldable",
+                &format!("{T}{MONOID}ints :: List Int\nints = [1, 2]\n"),
+                "un (foldMap T ints)",
+            ),
+            35,
+        ),
+        (
+            "list_traverse",
+            program(
+                "Functor Applicative Monad Foldable Traversable",
+                &format!(
+                    "{ID}{MONAD}ints :: List Int\nints = [1, 2, 3]\n\n\
+                     total :: Id (List Int) -> Int\ntotal (Id xs) = List.foldl' plus 0 xs\n\n\
+                     plus :: Int -> Int -> Int\nplus x y = x + y\n"
+                ),
+                "total (traverse (\\x -> Id (x + 1)) ints)",
+            ),
+            9,
+        ),
+    ]);
+}
+
+/// The functions of the standard library with a body that uses the methods of a class.
+#[test]
+fn adr0156_i2_functions_with_written_instances() {
+    let monad = "Functor Applicative Monad Foldable Traversable";
+    let decls = format!(
+        "{ID}{MONAD}ints :: List Int\nints = [1, 2, 3]\n\n\
+         big :: Int -> Id Bool\nbig x = Id (x > 1)\n\n\
+         up :: Int -> Id Int\nup x = Id (x + 1)\n\n\
+         add :: Int -> Int -> Id Int\nadd x y = Id (10 * x + y)\n\n\
+         digits :: Id (List Int) -> Int\ndigits (Id xs) = List.foldl' next 0 xs\n\n\
+         next :: Int -> Int -> Int\nnext a x = 10 * a + x\n\n\
+         unit :: Id Unit -> Int\nunit (Id ()) = 7\n"
+    );
+    let row = |name, main, want| (name, program(monad, &decls, main), want);
+    assert_rows(&[
+        row("when", "unit (when True (Id ()))", 7),
+        row("unless", "unit (unless True (Id ()))", 7),
+        row("join", "unId (join (Id (Id three)))", 3),
+        row("bind_flip", "unId (bindFlip up (Id two))", 3),
+        row("kleisli", "unId (kleisli up up one)", 3),
+        row("filter_m", "digits (filterM big ints)", 23),
+        row("fold_m", "unId (foldM add 0 ints)", 123),
+        row("replicate_m", "digits (replicateM two (Id one))", 11),
+        row("for_m", "digits (forM ints up)", 234),
+        row("map_m", "digits (mapM up ints)", 234),
+        row("for", "digits (Traversable.for ints up)", 234),
+        row("sequence", "digits (sequence [Id one, Id two])", 12),
+        row("map_m_", "unit (mapM_ up ints)", 7),
+        row("sequence_", "unit (sequence_ [Id one, Id two])", 7),
+        row("traverse_", "unit (traverse_ up ints)", 7),
+        row("for_", "unit (for_ ints up)", 7),
+        row("sequence_a_", "unit (sequenceA_ [Id one, Id two])", 7),
+        (
+            "map_m_order",
+            program(
+                "Functor Applicative Monad Foldable",
+                "data Log a = Log Int a\n\n\
+                 code :: Log Unit -> Int\ncode (Log n _) = n\n\n\
+                 note :: Int -> Log Unit\nnote n = Log n ()\n\n\
+                 ints :: List Int\nints = [1, 2, 3]\n\n\
+                 instance Functor Log where {\n  fmap f (Log n x) = Log n (f x)\n}\n\n\
+                 instance Applicative Log where {\n  pure x = Log 0 x\n}\n\n\
+                 instance Monad Log where {\n  bind (Log n x) f = more n (f x)\n}\n\n\
+                 more :: Int -> Log a -> Log a\nmore n (Log m x) = Log (m == 0 ? n : 10 * n + m) x\n",
+                "code (mapM_ note ints)",
+            ),
+            33,
+        ),
+        (
+            "enum_from_to",
+            program(
+                "Enum",
+                &format!(
+                    "{T}{ENUM}digits :: List T -> Int\ndigits ts = List.foldl' next 0 ts\n\n\
+                     next :: Int -> T -> Int\nnext a t = 10 * a + un t\n"
+                ),
+                "10000 * digits (enumFromTo (T 1) (T 3)) + digits (enumFromThenTo (T 7) (T 5) (T 1))",
+            ),
+            1_237_531,
+        ),
+        (
+            "integral",
+            program(
+                "Num Real Enum Integral",
+                &format!(
+                    "{T}{NUM}{REAL}{ENUM}instance Integral T where {{\n  \
+                     quot (T a) (T b) = T (a + b)\n  rem (T a) (T b) = T (b - 1)\n  \
+                     toInteger (T a) = a\n}}\n\n\
+                     both :: (T, T) -> Int\nboth (a, b) = 100 * un a + un b\n"
+                ),
+                "1000 * un (gcd (T 5) (T 2)) + both (quotRem (T 3) (T 4))",
+            ),
+            101_703,
+        ),
+        (
+            "real_to_frac",
+            program(
+                "Num Real Fractional",
+                &format!("{T}{NUM}{REAL}{FRACTIONAL}"),
+                "un (realToFrac (T 3)) + 6",
+            ),
+            6,
+        ),
+    ]);
+}
+
+/// `deriving (Functor, Foldable, Traversable)` follows the types of the fields.
+#[test]
+fn adr0156_i5_deriving() {
+    let all = "Functor Applicative Monad Foldable Traversable";
+    let decls = "\
+data W a = W a a deriving (Functor, Foldable, Traversable)
+
+data P a = P a Int deriving (Functor, Foldable, Traversable)
+
+data L a = N | C a (L a) deriving (Functor, Foldable, Traversable)
+
+data R a = R (List a) deriving (Functor, Foldable, Traversable)
+
+data Q f a = Q (f a) deriving (Functor)
+
+data U a = U (a, Maybe a) Bool deriving (Functor, Foldable, Traversable)
+
+data Z a = Z { size :: Int, value :: a } deriving (Functor, Foldable)
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+inc :: Int -> Int
+inc x = x + 1
+
+plus :: Int -> Int -> Int
+plus x y = x + y
+
+digit :: Int -> Int -> Int
+digit x y = x + 10 * y
+
+up :: Int -> Maybe Int
+up x = Just (x + 1)
+
+small :: Int -> Maybe Int
+small x = x < 2 ? Just x : Nothing
+
+w :: W Int -> Int
+w (W x y) = 10 * x + y
+
+p :: P Int -> Int
+p (P x y) = 10 * x + y
+
+l :: L Int -> Int
+l N = 0
+l (C x rest) = x + l rest
+
+r :: R Int -> Int
+r (R xs) = List.foldl' plus 0 xs
+
+q :: Q Maybe Int -> Int
+q (Q (Just x)) = x
+q (Q Nothing) = 0
+
+z :: Z Int -> Int
+z (Z n x) = 10 * n + x
+
+get :: (a -> Int) -> Maybe a -> Int
+get f (Just x) = f x
+get _ Nothing = 0
+
+ints :: List Int
+ints = [1, 2]
+";
+    let row = |name, main, want| (name, program(all, decls, main), want);
+    assert_rows(&[
+        row("fmap_two", "w (fmap inc (W one two))", 23),
+        row("fmap_int", "p (fmap inc (P one one))", 21),
+        row("fmap_recursive", "l (fmap inc (C one (C two N)))", 5),
+        row("fmap_list", "r (fmap inc (R ints))", 5),
+        row("fmap_param", "q (fmap inc (Q (Just two)))", 3),
+        row("fmap_record", "z (fmap inc (Z one two))", 13),
+        row("map_const", "w (mapConst two (W one one))", 22),
+        row("replace", "w (replace two (W one one))", 22),
+        row("foldr_two", "foldr digit 0 (W one two)", 21),
+        row("foldr_int", "foldr plus 0 (P one two)", 1),
+        row("foldr_recursive", "foldr plus 0 (C one (C two N))", 3),
+        row("foldr_tuple", "foldr digit 0 (U (one, Just two) True)", 21),
+        row("fold_left", "foldl' digit 0 (W one two)", 30),
+        row("traverse_two", "get w (traverse up (W one two))", 23),
+        row("traverse_int", "get p (traverse up (P one one))", 21),
+        row(
+            "traverse_recursive",
+            "get l (traverse up (C one (C two N)))",
+            5,
+        ),
+        row(
+            "traverse_fails",
+            "get w (traverse small (W one two)) + 4",
+            4,
+        ),
+        row(
+            "sequence_a",
+            "get w (sequenceA (W (Just one) (Just two)))",
+            12,
+        ),
+    ]);
+}
+
+#[test]
+fn adr0156_i5_types_without_a_body_are_rejected() {
+    for (decl, message) in [
+        (
+            "data P a = P (a -> Int) deriving (Functor)",
+            "cannot derive `Functor` for `P`: `a` appears to the left of `->` in field 1",
+        ),
+        (
+            "data P a = P Int (Int -> a) deriving (Foldable)",
+            "cannot derive `Foldable` for `P`: `a` is in the result of a function in field 2",
+        ),
+        (
+            "data P a = P (Either a Int) deriving (Functor)",
+            "cannot derive `Functor` for `P`: ",
+        ),
+    ] {
+        let message_of = check_error(&format!("{decl}\n\npub main :: Int\nmain = 1\n"));
+        assert!(message_of.contains("E02115"), "{message_of}");
+        assert!(message_of.contains(message), "{message_of}");
+    }
+}
+
+/// The methods of builtin types run on every backend.
+#[test]
+fn adr0156_i1_builtin_types() {
+    let all = "Semigroup Monoid Functor Applicative Monad Foldable Traversable";
+    let decls = "\
+get :: Maybe Int -> Int
+get (Just n) = n
+get Nothing = 0
+
+total :: List Int -> Int
+total xs = List.foldl' plus 0 xs
+
+plus :: Int -> Int -> Int
+plus a x = a + x
+
+ints :: List Int
+ints = [1, 2]
+
+inc :: Int -> Int
+inc x = x + 1
+
+two :: Int
+two = 2
+
+all :: Maybe (List Int) -> Int
+all (Just xs) = total xs
+all Nothing = 0
+
+five :: Int
+five = 5
+";
+    let row = |name, main, want| (name, program(all, decls, main), want);
+    assert_rows(&[
+        row("append_string", "append \"a\" \"b\" == \"ab\" ? 1 : 0", 1),
+        row("append_list", "total (append ints ints)", 6),
+        row(
+            "mconcat_string",
+            "mconcat [\"a\", \"b\", \"c\"] == \"abc\" ? 1 : 0",
+            1,
+        ),
+        row("fmap_list", "total (fmap inc ints)", 5),
+        row("fmap_maybe", "get (fmap inc (Just five))", 6),
+        row("ap_maybe", "get (ap (Just inc) (Just five))", 6),
+        row(
+            "bind_maybe",
+            "get (bind (Just five) (\\x -> Just (x + 1)))",
+            6,
+        ),
+        row("foldr_list", "foldr plus 0 ints", 3),
+        row(
+            "traverse_list",
+            "all (traverse (\\x -> Just (x + 1)) ints)",
+            5,
+        ),
+        row("join_maybe", "get (join (Just (Just two)))", 2),
+        row("map_m_maybe", "all (mapM (\\x -> Just (x + 1)) ints)", 5),
+    ]);
+}
+
 #[test]
 fn adr0156_i1_method_constraints_reach_the_body() {
     let src = "\

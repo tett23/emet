@@ -10,12 +10,19 @@ pub class Foldable t where {
   foldl' g acc xs = List.foldl' g acc (foldr (\x rest -> x : rest) [] xs)
 }
 
+-- `foldr` calls its function from the last element, so these build the actions first and run
+-- them from the first element.
 pub mapM_ :: (Foldable t, Monad m) => (a -> <|e> m b) -> t a -> <|e> m Unit
+mapM_ f xs = foldr (\x rest -> \_ -> bind (f x) (\_ -> rest ())) (\_ -> pure ()) xs ()
 
 pub sequence_ :: (Foldable t, Monad m) => t (m a) -> m Unit
+sequence_ xs = foldr (\x rest -> bind x (\_ -> rest)) (pure ()) xs
 
 pub traverse_ :: (Foldable t, Applicative f) => (a -> <|e> f b) -> t a -> <|e> f Unit
+traverse_ f xs = foldr (\x rest -> \_ -> ap (fmap (\_ -> \r -> r) (f x)) (rest ())) (\_ -> pure ()) xs ()
 
 pub for_ :: (Foldable t, Applicative f) => t a -> (a -> <|e> f b) -> <|e> f Unit
+for_ xs f = traverse_ f xs
 
 pub sequenceA_ :: (Foldable t, Applicative f) => t (f a) -> f Unit
+sequenceA_ xs = foldr (\x rest -> ap (fmap (\_ -> \r -> r) x) rest) (pure ()) xs

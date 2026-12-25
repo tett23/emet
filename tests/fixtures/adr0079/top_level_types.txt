@@ -2265,6 +2265,7 @@ stdlib/Text.emet	unsnoc	Text -> Maybe (Text, Char)
 stdlib/Text.emet	unwords	List Text -> Text
 stdlib/Text.emet	words	Text -> List Text
 stdlib/Traversable.emet	for	(Traversable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f (t b))
+stdlib/Traversable.emet	forBody	(Traversable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f (t b))
 stdlib/Traversable.emet	mapM	(Traversable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m (t b))
 stdlib/Traversable.emet	mapMaybe	(a -> <|e> b) -> Maybe a -> <|e> Maybe b
 stdlib/Traversable.emet	sequence	(Traversable t, Monad m) => (t (m a)) -> (m (t a))

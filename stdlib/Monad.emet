@@ -11,15 +11,24 @@ bindMaybe Nothing _ = Nothing
 bindMaybe (Just x) f = f x
 
 pub join :: Monad m => m (m a) -> m a
+join mm = bind mm (\m -> m)
 
 pub bindFlip :: Monad m => (a -> <|e> m b) -> m a -> <|e> m b
+bindFlip f m = bind m f
 
 pub kleisli :: Monad m => (a -> <|e> m b) -> (b -> <|e> m c) -> a -> <|e> m c
+kleisli f g x = bind (f x) g
 
 pub filterM :: Monad m => (a -> <|e> m Bool) -> List a -> <|e> m (List a)
+filterM _ [] = pure []
+filterM p (x : xs) = bind (p x) (\keeps -> bind (filterM p xs) (\ys -> pure (keeps ? (x : ys) : ys)))
 
 pub foldM :: Monad m => (b -> a -> <|e> m b) -> b -> List a -> <|e> m b
+foldM _ acc [] = pure acc
+foldM f acc (x : xs) = bind (f acc x) (\next -> foldM f next xs)
 
 pub replicateM :: Monad m => Int -> m a -> m (List a)
+replicateM n m = n <= 0 ? pure [] : bind m (\x -> bind (replicateM (n - 1) m) (\xs -> pure (x : xs)))
 
 pub forM :: (Traversable t, Monad m) => t a -> (a -> <|e> m b) -> <|e> m (t b)
+forM xs f = traverse f xs
