@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::compiler::backend_support::{WRITTEN, is_supported};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan};
+use crate::floating;
 use crate::instances::{Constraint, Evidence, InstanceId};
 use crate::standard_classes::{self, CheckedModule, shown_types};
 use crate::stdlib;
@@ -125,6 +126,7 @@ impl LowerCtx {
             .as_ref()
             .map_or((name, arity), |(target, arity)| (target.as_str(), *arity));
         is_supported(target, arity)
+            || floating::function(target).is_some()
             || (!standard_classes::has_body(target) && stdlib::has_definition(target))
     }
 
