@@ -49,7 +49,7 @@ pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_ORIGINS_V2
     | MCORE_BIN_FLAG_CAFS_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
-pub const MAX_EXACT_INT_WORDS: usize = 64;
+pub use crate::numeric::MAX_EXACT_INT_WORDS;
 
 const CODE_INT_OVERFLOW: DiagnosticCode = DiagnosticCode::from_static("E09001");
 const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
@@ -62,7 +62,7 @@ const CODE_INVALID_MODULE: DiagnosticCode = DiagnosticCode::from_static("E09008"
 
 fn builtin_arity(name: &str) -> Option<usize> {
     match name {
-        "ByteString.__read" | "ByteString.__show" | "Int.__read" | "Text.__read"
+        "ByteString.__read" | "ByteString.__show" | "Int.__read" | "Nat.__read" | "Text.__read"
         | "Text.__show" => Some(1),
         "ByteString.__compare"
         | "ByteString.__ordering"
@@ -177,6 +177,8 @@ pub enum FrontendPrimOp {
     BytesGetU32,
     BytesSetU32,
     BytesFill,
+    FloatToBits,
+    BitsToFloat,
 }
 
 /// Static numeric constraint predicate attached to `Assume` nodes or function signatures.
@@ -1912,24 +1914,25 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
 /// constructors.
 fn add_integer_helpers(module: &mut FrontendCoreModule) {
     module.funcs.extend(exact_int::helpers(&module.funcs));
-    let mut stops = BTreeSet::new();
+    let mut called = BTreeMap::new();
     for func in &module.funcs {
         visit_frontend_expr(&func.body, &mut |expr| {
-            if let FrontendExpr::BuiltinCall { name, .. } = expr
-                && exact_int::STOPS.contains(&name.as_str())
+            if let FrontendExpr::BuiltinCall { name, args } = expr
+                && (exact_int::STOPS.contains(&name.as_str())
+                    || exact_int::EXACT_BUILTINS.contains(&(name.as_str(), args.len())))
             {
-                stops.insert(name.clone());
+                called.insert(name.clone(), args.len());
             }
         });
     }
     for builtin in &module.builtins {
-        stops.remove(&builtin.name);
+        called.remove(&builtin.name);
     }
     module
         .builtins
-        .extend(stops.into_iter().map(|name| FrontendBuiltin {
+        .extend(called.into_iter().map(|(name, arity)| FrontendBuiltin {
             name,
-            arity: 0,
+            arity,
             kind: BuiltinKind::Stub,
         }));
     super::byte_text_lowering::add_used_ctors(module);
@@ -2243,7 +2246,7 @@ impl<'a> LowerIrCtx<'a> {
                 CODE_INT_OVERFLOW,
                 mcore_ir_span(),
                 format!(
-                    "integer literal `{n}` exceeds {MAX_EXACT_INT_WORDS}-word (< 2^4096) limit for mcore-ir v2"
+                    "integer literal exceeds the limit of {MAX_EXACT_INT_WORDS} words for mcore-ir v2"
                 ),
             ));
             return FrontendExpr::IntLit(0);
@@ -4264,6 +4267,8 @@ const fn prim_op_tag(op: FrontendPrimOp) -> u8 {
         FrontendPrimOp::BytesGetU32 => 63,
         FrontendPrimOp::BytesSetU32 => 64,
         FrontendPrimOp::BytesFill => 65,
+        FrontendPrimOp::FloatToBits => 66,
+        FrontendPrimOp::BitsToFloat => 67,
     }
 }
 
@@ -4356,7 +4361,7 @@ fn decode_prim_op(tag: u8, version: u16) -> Result<FrontendPrimOp, DiagnosticBag
             58 => Ok(FrontendPrimOp::BytesSet),
             _ => unreachable!(),
         },
-        59..=65 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => match tag {
+        59..=67 if u32::from(version) >= MCORE_IR_SCHEMA_VERSION_V2 => match tag {
             59 => Ok(FrontendPrimOp::ExactIsSmall),
             60 => Ok(FrontendPrimOp::ExactSmallVal),
             61 => Ok(FrontendPrimOp::ExactFromSmall),
@@ -4364,6 +4369,8 @@ fn decode_prim_op(tag: u8, version: u16) -> Result<FrontendPrimOp, DiagnosticBag
             63 => Ok(FrontendPrimOp::BytesGetU32),
             64 => Ok(FrontendPrimOp::BytesSetU32),
             65 => Ok(FrontendPrimOp::BytesFill),
+            66 => Ok(FrontendPrimOp::FloatToBits),
+            67 => Ok(FrontendPrimOp::BitsToFloat),
             _ => unreachable!(),
         },
         _ => Err(err_bag(
@@ -6257,6 +6264,89 @@ pub(super) fn visit_frontend_expr<'e>(
     }
 }
 
+/// The same as [`visit_frontend_expr`], for a change of each expression.
+fn visit_frontend_expr_mut(expr: &mut FrontendExpr, visit: &mut impl FnMut(&mut FrontendExpr)) {
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        visit(&mut *expr);
+        match expr {
+            FrontendExpr::RecordMake { fields } => {
+                stack.extend(fields.iter_mut().map(|(_, field)| field));
+            }
+            FrontendExpr::RecordGet { record, .. } => stack.push(record),
+            FrontendExpr::RecordSet { record, value, .. } => {
+                stack.push(record);
+                stack.push(value);
+            }
+            FrontendExpr::Var(_)
+            | FrontendExpr::IntLit(_)
+            | FrontendExpr::BoolLit(_)
+            | FrontendExpr::StrLit(_)
+            | FrontendExpr::HostOpaqueLit { .. }
+            | FrontendExpr::BigIntLit { .. }
+            | FrontendExpr::FloatLit(_)
+            | FrontendExpr::UnitLit
+            | FrontendExpr::Erased => {}
+            FrontendExpr::Let { value, body, .. }
+            | FrontendExpr::LetThunk { value, body, .. }
+            | FrontendExpr::While { cond: value, body }
+            | FrontendExpr::Join {
+                body: value,
+                cont: body,
+                ..
+            }
+            | FrontendExpr::TryCatch {
+                body: value,
+                handler: body,
+                ..
+            } => stack.extend([&mut **value, &mut **body]),
+            FrontendExpr::LetRec { bindings, body } => {
+                stack.extend(bindings.iter_mut().map(|binding| &mut *binding.value));
+                stack.push(body);
+            }
+            FrontendExpr::Force(inner)
+            | FrontendExpr::Resume(inner)
+            | FrontendExpr::Throw(inner)
+            | FrontendExpr::Assume { body: inner, .. } => stack.push(inner),
+            FrontendExpr::Jump { args, .. }
+            | FrontendExpr::Prim { args, .. }
+            | FrontendExpr::BuiltinCall { args, .. }
+            | FrontendExpr::App { args, .. }
+            | FrontendExpr::HostCall { args, .. }
+            | FrontendExpr::Perform { args, .. }
+            | FrontendExpr::MakeCon { fields: args, .. }
+            | FrontendExpr::Closure { captures: args, .. } => stack.extend(args),
+            FrontendExpr::CallClosure { closure, args, .. } => {
+                stack.push(closure);
+                stack.extend(args);
+            }
+            FrontendExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => {
+                stack.push(scrutinee);
+                stack.extend(alts.iter_mut().map(|alt| &mut alt.body));
+                stack.extend(default.as_deref_mut());
+            }
+            FrontendExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => stack.extend([&mut **cond, &mut **then_br, &mut **else_br]),
+            FrontendExpr::Handle {
+                body,
+                handlers,
+                ret,
+            } => {
+                stack.push(body);
+                stack.extend(handlers.iter_mut().map(|handler| &mut handler.body));
+                stack.extend(ret.as_mut().map(|(_, body)| &mut **body));
+            }
+        }
+    }
+}
+
 fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -6855,117 +6945,31 @@ fn collect_effect_escape_info(
 }
 
 fn demote_handlers_in_expr(expr: &mut FrontendExpr, escaped_ops: &BTreeSet<String>) {
-    match expr {
-        FrontendExpr::Var(_)
-        | FrontendExpr::IntLit(_)
-        | FrontendExpr::BoolLit(_)
-        | FrontendExpr::StrLit(_)
-        | FrontendExpr::HostOpaqueLit { .. }
-        | FrontendExpr::BigIntLit { .. }
-        | FrontendExpr::FloatLit(_)
-        | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
-        FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
-            demote_handlers_in_expr(value, escaped_ops);
-            demote_handlers_in_expr(body, escaped_ops);
-        }
-        FrontendExpr::LetRec { bindings, body } => {
-            for b in bindings {
-                demote_handlers_in_expr(&mut b.value, escaped_ops);
-            }
-            demote_handlers_in_expr(body, escaped_ops);
-        }
-        FrontendExpr::Force(inner)
-        | FrontendExpr::Resume(inner)
-        | FrontendExpr::Throw(inner)
-        | FrontendExpr::Assume { body: inner, .. } => demote_handlers_in_expr(inner, escaped_ops),
-        FrontendExpr::Join { body, cont, .. } => {
-            demote_handlers_in_expr(body, escaped_ops);
-            demote_handlers_in_expr(cont, escaped_ops);
-        }
-        FrontendExpr::Jump { args, .. }
-        | FrontendExpr::Prim { args, .. }
-        | FrontendExpr::BuiltinCall { args, .. }
-        | FrontendExpr::App { args, .. }
-        | FrontendExpr::HostCall { args, .. }
-        | FrontendExpr::Perform { args, .. } => {
-            for a in args {
-                demote_handlers_in_expr(a, escaped_ops);
-            }
-        }
-        FrontendExpr::RecordMake { fields } => {
-            for (_, value) in fields {
-                demote_handlers_in_expr(value, escaped_ops);
-            }
-        }
-        FrontendExpr::RecordGet { record, .. } => {
-            demote_handlers_in_expr(record, escaped_ops);
-        }
-        FrontendExpr::RecordSet { record, value, .. } => {
-            demote_handlers_in_expr(record, escaped_ops);
-            demote_handlers_in_expr(value, escaped_ops);
-        }
-        FrontendExpr::MakeCon { fields, .. } => {
-            for f in fields {
-                demote_handlers_in_expr(f, escaped_ops);
-            }
-        }
-        FrontendExpr::Case {
-            scrutinee,
-            alts,
-            default,
-        } => {
-            demote_handlers_in_expr(scrutinee, escaped_ops);
-            for alt in alts {
-                demote_handlers_in_expr(&mut alt.body, escaped_ops);
-            }
-            if let Some(d) = default {
-                demote_handlers_in_expr(d, escaped_ops);
-            }
-        }
-        FrontendExpr::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            demote_handlers_in_expr(cond, escaped_ops);
-            demote_handlers_in_expr(then_br, escaped_ops);
-            demote_handlers_in_expr(else_br, escaped_ops);
-        }
-        FrontendExpr::Closure { captures, .. } => {
-            for c in captures {
-                demote_handlers_in_expr(c, escaped_ops);
-            }
-        }
-        FrontendExpr::CallClosure { closure, args, .. } => {
-            demote_handlers_in_expr(closure, escaped_ops);
-            for a in args {
-                demote_handlers_in_expr(a, escaped_ops);
-            }
-        }
-        FrontendExpr::Handle {
-            body,
-            handlers,
-            ret,
-        } => {
-            demote_handlers_in_expr(body, escaped_ops);
+    visit_frontend_expr_mut(expr, &mut |expr| {
+        if let FrontendExpr::Handle { handlers, .. } = expr {
             for h in handlers {
                 if h.kind == HandlerKind::TailResumptive && escaped_ops.contains(&h.op) {
                     h.kind = HandlerKind::GeneralCont;
                 }
-                demote_handlers_in_expr(&mut h.body, escaped_ops);
-            }
-            if let Some((_, rb)) = ret {
-                demote_handlers_in_expr(rb, escaped_ops);
             }
         }
-        FrontendExpr::While { cond, body } => {
-            demote_handlers_in_expr(cond, escaped_ops);
-            demote_handlers_in_expr(body, escaped_ops);
+    });
+}
+
+/// Adds `base` to the origins of the thunks in `expr`, whose table follows `base` others.
+pub(crate) fn shift_origins(expr: &mut FrontendExpr, base: u32) {
+    visit_frontend_expr_mut(expr, &mut |expr| {
+        let modes: Vec<&mut CycleMode> = match expr {
+            FrontendExpr::LetThunk { cycle_mode, .. } => vec![cycle_mode],
+            FrontendExpr::LetRec { bindings, .. } => {
+                bindings.iter_mut().map(|b| &mut b.cycle_mode).collect()
+            }
+            _ => return,
+        };
+        for mode in modes {
+            if let CycleMode::BlackholeAt(origin) = mode {
+                *origin += base;
+            }
         }
-        FrontendExpr::TryCatch { body, handler, .. } => {
-            demote_handlers_in_expr(body, escaped_ops);
-            demote_handlers_in_expr(handler, escaped_ops);
-        }
-    }
+    });
 }

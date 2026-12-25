@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::compiler::mcore_ir::FrontendCoreModule;
+use crate::compiler::mcore_ir::{FrontendCafDecl, FrontendCoreModule, shift_origins};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::HaskellName;
 use crate::module::{ImportItems, ModuleId};
@@ -1760,6 +1760,7 @@ mod imp {
             let compiled = compile_program_with_parser_and_options(&files, &opts, &parser)
                 .map_err(|msg| {
                     if let Some(name) = extract_quoted_after(&msg, "unknown function '")
+                        .or_else(|| extract_quoted_after(&msg, "does not export '"))
                         && let Some(diag) = combined.modules.iter().find_map(|m| {
                             Some(rejected_import(&rejected, m, Some(name))?.diagnostic(m))
                         })
@@ -1846,6 +1847,8 @@ mod imp {
             empty_core_template.builtins.clear();
             empty_core_template.host_effects.clear();
             empty_core_template.funcs.clear();
+            empty_core_template.cafs.clear();
+            empty_core_template.origins.clear();
 
             let (mfe_core, shared_meta) = prepare_primary_core_and_meta(compiled.core, &hs_prefix);
             let shared_types = SharedBoundaryTypes::new(&all_hs_data, &parse_cache.borrow());
@@ -2036,7 +2039,7 @@ mod imp {
             .iter()
             .map(|p| ClassConstraint {
                 class_name: strip_hs_qual(&p.class).to_owned(),
-                args: vec![hs_value_ty_to_emet(&p.ty)],
+                args: p.args.iter().map(hs_value_ty_to_emet).collect(),
             })
             .collect();
         EmetScheme {
@@ -2365,6 +2368,7 @@ mod imp {
                 | "Handle"
                 | "System.IO.Handle"
                 | "GHC.IO.Handle.Types.Handle"
+                | "GHC.Internal.Handle.Handle"
                 | "IORef"
                 | "Data.IORef.IORef"
                 | "STRef"
@@ -2423,7 +2427,7 @@ mod imp {
         scheme
             .preds
             .iter()
-            .map(|pred| &pred.ty)
+            .flat_map(|pred| &pred.args)
             .chain([&scheme.ty])
             .find_map(|ty| hs_ty_boundary_ineligible_reason(ty, ineligible_data))
     }
@@ -2583,6 +2587,12 @@ mod imp {
         mfe_core
             .funcs
             .retain(|f| f.name != "mimoid_entry" && f.name != "_hs_main");
+        mfe_core
+            .cafs
+            .retain(|c| c.func != "mimoid_entry" && c.func != "_hs_main");
+        for caf in &mut mfe_core.cafs {
+            caf.func.insert_str(0, prefix);
+        }
         let defined_in_hs: BTreeSet<String> =
             mfe_core.funcs.iter().map(|f| f.name.clone()).collect();
         for func in &mut mfe_core.funcs {
@@ -2661,9 +2671,12 @@ mod imp {
             }
             if let Some(pred) = exp.scheme.preds.first() {
                 let reason = format!(
-                    "class constraint {} {} is not supported at the Emet boundary",
+                    "class constraint {}{} is not supported at the Emet boundary",
                     strip_hs_qual(&pred.class),
-                    hs_value_ty_to_emet(&pred.ty)
+                    pred.args
+                        .iter()
+                        .map(|ty| format!(" {}", hs_value_ty_to_emet(ty)))
+                        .collect::<String>()
                 );
                 ineligible_exports.insert(exp.name, HaskellIneligible::wrapper(reason));
                 continue;
@@ -3093,6 +3106,15 @@ pub fn merge_haskell_into_frontend(
     if bundle.is_empty() {
         return Ok(());
     }
+    merge_cores(emet_frontend, bundle.all_deps().map(|dep| &dep.core));
+    emet_frontend.validate()?;
+    Ok(())
+}
+
+fn merge_cores<'a>(
+    emet_frontend: &mut FrontendCoreModule,
+    cores: impl IntoIterator<Item = &'a FrontendCoreModule>,
+) {
     let mut existing_ctors: BTreeSet<String> =
         emet_frontend.ctors.iter().map(|c| c.name.clone()).collect();
     let mut existing_builtins: BTreeSet<String> = emet_frontend
@@ -3103,18 +3125,18 @@ pub fn merge_haskell_into_frontend(
     let mut existing_funcs: BTreeSet<String> =
         emet_frontend.funcs.iter().map(|f| f.name.clone()).collect();
 
-    for dep in bundle.all_deps() {
-        for ctor in &dep.core.ctors {
+    for core in cores {
+        for ctor in &core.ctors {
             if existing_ctors.insert(ctor.name.clone()) {
                 emet_frontend.ctors.push(ctor.clone());
             }
         }
-        for builtin in &dep.core.builtins {
+        for builtin in &core.builtins {
             if existing_builtins.insert(builtin.name.clone()) {
                 emet_frontend.builtins.push(builtin.clone());
             }
         }
-        for he in &dep.core.host_effects {
+        for he in &core.host_effects {
             if !emet_frontend
                 .host_effects
                 .iter()
@@ -3123,18 +3145,33 @@ pub fn merge_haskell_into_frontend(
                 emet_frontend.host_effects.push(he.clone());
             }
         }
-        for func in &dep.core.funcs {
+        let base = u32::try_from(emet_frontend.origins.len())
+            .expect("the number of origins fits in 32 bits");
+        emet_frontend.origins.extend(core.origins.iter().cloned());
+        let mut copied = BTreeSet::new();
+        for func in &core.funcs {
             if existing_funcs.insert(func.name.clone()) {
-                emet_frontend.funcs.push(func.clone());
+                copied.insert(func.name.as_str());
+                let mut func = func.clone();
+                if base > 0 {
+                    shift_origins(&mut func.body, base);
+                }
+                emet_frontend.funcs.push(func);
             }
         }
-        if dep.core.schema_version > emet_frontend.schema_version {
-            emet_frontend.schema_version = dep.core.schema_version;
+        // A function that another module already defined keeps the row of that module.
+        let cafs = core
+            .cafs
+            .iter()
+            .filter(|caf| copied.contains(caf.func.as_str()));
+        emet_frontend.cafs.extend(cafs.map(|caf| FrontendCafDecl {
+            func: caf.func.clone(),
+            origin: caf.origin.map(|o| o + base),
+        }));
+        if core.schema_version > emet_frontend.schema_version {
+            emet_frontend.schema_version = core.schema_version;
         }
     }
-
-    emet_frontend.validate()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3191,5 +3228,98 @@ mod tests {
                 scheme.ty
             );
         }
+    }
+
+    #[test]
+    fn adr0159_moved_handle_type_is_ineligible() {
+        let name = "GHC.Internal.Handle.Handle";
+        for scheme in [
+            mimoid_hs::types::Scheme::mono(mimoid_hs::types::tcon(name)),
+            mimoid_hs::types::Scheme::mono(mimoid_hs::types::fun(
+                mimoid_hs::types::tcon(name),
+                mimoid_hs::types::tcon("Prelude.Int"),
+            )),
+        ] {
+            let reason = imp::hs_scheme_boundary_ineligible_reason(&scheme, &BTreeSet::new());
+            assert!(reason.is_some(), "{:?}", scheme.ty);
+        }
+    }
+
+    #[test]
+    fn adr0159_copied_origins_and_cafs_keep_their_messages() {
+        use crate::compiler::mcore_ir::{
+            CycleMode, FrontendExpr, FrontendFunc, FrontendInlineHint, FrontendOrigin,
+            FrontendValType, MCORE_IR_SCHEMA_VERSION_V2,
+        };
+
+        let module = |name: &str| {
+            let mut core = FrontendCoreModule {
+                origins: ["first", "second"]
+                    .map(|origin| FrontendOrigin {
+                        cyclic_message: format!("{name} {origin}"),
+                    })
+                    .to_vec(),
+                cafs: Vec::new(),
+                schema_version: MCORE_IR_SCHEMA_VERSION_V2,
+                source_lang: None,
+                ctors: Vec::new(),
+                builtins: Vec::new(),
+                host_effects: Vec::new(),
+                funcs: Vec::new(),
+            };
+            for (func, origin) in [("shared".to_owned(), 0), (format!("{name}_own"), 1)] {
+                core.cafs.push(FrontendCafDecl {
+                    func: func.clone(),
+                    origin: Some(origin),
+                });
+                core.funcs.push(FrontendFunc {
+                    name: func,
+                    is_pub: false,
+                    params: Vec::new(),
+                    param_types: Vec::new(),
+                    ret_type: FrontendValType::Unknown,
+                    constraints: Vec::new(),
+                    erased_params: BTreeSet::new(),
+                    unique_params: BTreeSet::new(),
+                    assumes: Vec::new(),
+                    inline_hint: FrontendInlineHint::default(),
+                    body: FrontendExpr::LetThunk {
+                        name: "t".to_owned(),
+                        value: Box::new(FrontendExpr::IntLit(1)),
+                        body: Box::new(FrontendExpr::Var("t".to_owned())),
+                        cycle_mode: CycleMode::BlackholeAt(origin),
+                    },
+                });
+            }
+            core
+        };
+        let mut merged = module("emet");
+        merge_cores(&mut merged, [&module("a"), &module("b")]);
+
+        let message = |origin: u32| merged.origins[origin as usize].cyclic_message.as_str();
+        let cafs: Vec<_> = merged
+            .cafs
+            .iter()
+            .map(|caf| (caf.func.as_str(), message(caf.origin.expect("origin"))))
+            .collect();
+        let expected = [
+            ("shared", "emet first"),
+            ("emet_own", "emet second"),
+            ("a_own", "a second"),
+            ("b_own", "b second"),
+        ];
+        assert_eq!(cafs, expected);
+        let thunks: Vec<_> = merged
+            .funcs
+            .iter()
+            .map(|func| match &func.body {
+                FrontendExpr::LetThunk {
+                    cycle_mode: CycleMode::BlackholeAt(origin),
+                    ..
+                } => (func.name.as_str(), message(*origin)),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(thunks, expected);
     }
 }

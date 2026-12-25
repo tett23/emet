@@ -28,7 +28,10 @@ pub use crate::effects::{HandlerKind, classify_handler_clause};
 use crate::embed::{HostCallContext, HostFnCallback, HostModuleSpec};
 use crate::fixed_int::FixedTy;
 use crate::instances::Evidence;
-use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::numeric::{
+    BigInt, BigNat, BigRat, NumericError, NumericValue, RatLimit, RoundedDecimal, Unmetered,
+    WorkMeter,
+};
 use crate::packed::builtins::{
     append_bytes, append_text, dispatch_packed_builtin, is_evaluator_builtin, read_bytes,
     read_text, show_bytes, show_text,
@@ -5512,11 +5515,15 @@ impl StepMeter {
         if self.restarts.get() && has_pending_lazy_list() {
             return Err(Machine::err("E02101", "a `lazy` list tail is pending"));
         }
-        self.pairs.set(self.pairs.get() + 1);
-        if self.pairs.get() > self.counted_pairs.get() {
-            self.tick()?;
-        }
-        Ok(())
+        self.add(self.uncounted_pairs(1))
+    }
+
+    /// The part of `steps` that the operator or builtin did not count before it started
+    /// again.
+    fn uncounted_pairs(&self, steps: u64) -> u64 {
+        let pairs = self.pairs.get().saturating_add(steps);
+        self.pairs.set(pairs);
+        pairs.saturating_sub(self.counted_pairs.get()).min(steps)
     }
 
     /// Runs an operator or a builtin that counted `counted` pairs before it had
@@ -5537,6 +5544,23 @@ impl StepMeter {
     }
 }
 
+/// Counts the calculations on large numbers (Emet ADR 0158).
+impl WorkMeter for &StepMeter {
+    fn charge(&mut self, steps: u64) -> Result<(), NumericError> {
+        self.add(steps).map_err(|_| NumericError::WorkLimitExceeded)
+    }
+}
+
+/// Counts the comparisons of large numbers with the pairs of elements.
+struct ComparisonMeter<'a>(&'a StepMeter);
+
+impl WorkMeter for ComparisonMeter<'_> {
+    fn charge(&mut self, steps: u64) -> Result<(), NumericError> {
+        let mut meter = self.0;
+        meter.charge(meter.uncounted_pairs(steps))
+    }
+}
+
 /// What [`compare_vals`] needs besides the values.
 #[derive(Clone)]
 struct ValueOrder<'a> {
@@ -5548,6 +5572,11 @@ struct ValueOrder<'a> {
 }
 
 impl<'a> Machine<'a> {
+    /// Counts the calculations on large numbers as steps.
+    fn work(&self) -> &StepMeter {
+        &self.order.meter
+    }
+
     fn new(
         program: &'a Program,
         config: &'a EvalConfig,
@@ -6929,6 +6958,7 @@ impl<'a> Machine<'a> {
                     &clause.params[arg_idx],
                     &args[arg_idx],
                     &mut acc_bindings,
+                    self.work(),
                 ) {
                     MatchIntoStep::Matched => {
                         arg_idx += 1;
@@ -7029,7 +7059,7 @@ impl<'a> Machine<'a> {
         } else {
             Vec::new()
         };
-        match try_match_pattern_into(&ret_clause.pat, &val, &mut bindings) {
+        match try_match_pattern_into(&ret_clause.pat, &val, &mut bindings, self.work()) {
             MatchIntoStep::Matched => {
                 let ret_env = Env::extend_from_vec(handler.env, bindings);
                 Ok(Control::Eval {
@@ -7371,7 +7401,7 @@ impl<'a> Machine<'a> {
             Vec::new()
         };
         for (arg_idx, (pat, val)) in eq.params.iter().zip(args.iter()).enumerate() {
-            match try_match_pattern_into(pat, val, &mut combined_bindings) {
+            match try_match_pattern_into(pat, val, &mut combined_bindings, self.work()) {
                 MatchIntoStep::Matched => {}
                 MatchIntoStep::Mismatch => {
                     return Ok(Control::MatchEqs {
@@ -7439,7 +7469,7 @@ impl<'a> Machine<'a> {
         } else {
             Vec::new()
         };
-        match try_match_pattern_into(&branch.pat, &scrutinee, &mut bindings) {
+        match try_match_pattern_into(&branch.pat, &scrutinee, &mut bindings, self.work()) {
             MatchIntoStep::Matched => {
                 let branch_env = Env::extend_from_vec(env.clone(), bindings);
                 match &branch.body {
@@ -8945,7 +8975,13 @@ impl<'a> Machine<'a> {
         } else if let Some(op) = CompareOp::operator(op) {
             return self.compare(op, lhs, rhs, tail, None);
         } else {
-            eval_binop(op, lhs, rhs, self.effective_config.max_return_spread)?
+            eval_binop(
+                op,
+                lhs,
+                rhs,
+                self.effective_config.max_return_spread,
+                &mut self.work(),
+            )?
         };
         Ok(Control::ApplyVal { val, tail })
     }
@@ -9323,7 +9359,8 @@ impl<'a> Machine<'a> {
                 let val = RuntimeVal::ByteString(ByteSlice::new(unpack_bytes(value)?.into_owned()));
                 return Ok(Control::ApplyVal { val, tail });
             }
-            let val = dispatch_packed_builtin(name, &args, |callback, values| {
+            let meter = Rc::clone(&self.order.meter);
+            let val = dispatch_packed_builtin(name, &args, &mut &*meter, |callback, values| {
                 self.eval_pure_subcall(callback.clone(), values)
             })
             .ok_or_else(|| Self::err("E02102", format!("unknown packed builtin `{name}`")))??;
@@ -13547,7 +13584,9 @@ impl<'a> Machine<'a> {
             return integers::in_range(ty, val);
         }
         match (name, args) {
-            ("show", [v]) => Ok(RuntimeVal::String(show_runtime_val(v))),
+            ("show", [v]) => show_metered(v, &mut self.work())
+                .map(RuntimeVal::String)
+                .map_err(map_num_err),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
             ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
                 let op = CompareOp::method(name).expect("a method that compares");
@@ -13764,7 +13803,11 @@ impl<'a> Machine<'a> {
                 if start > end {
                     return Ok(vec_to_list_val(Vec::new()));
                 }
-                let count_nat = end.add(&start.negate()).abs().add(&BigNat::one());
+                let count_nat = end
+                    .checked_sub(&start, &mut self.work())
+                    .and_then(|n| n.checked_add(&BigInt::one(), &mut self.work()))
+                    .map_err(map_num_err)?
+                    .abs();
                 let remaining = self.order.meter.remaining();
                 let Some(count_u64) = count_nat.to_u64() else {
                     return Err(Self::err(
@@ -13788,7 +13831,9 @@ impl<'a> Machine<'a> {
                 let mut cur = start;
                 for _ in 0..count {
                     out.push(RuntimeVal::Int(cur.clone()));
-                    cur = cur.add(&BigInt::one());
+                    cur = cur
+                        .checked_add(&BigInt::one(), &mut self.work())
+                        .map_err(map_num_err)?;
                 }
                 Ok(vec_to_list_val(out))
             }
@@ -13983,7 +14028,7 @@ impl<'a> Machine<'a> {
                     let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
                         return Err(Self::err("E02101", "List.sum expects integers"));
                     };
-                    acc = acc.checked_add(&i).map_err(map_num_err)?;
+                    acc = acc.checked_add(&i, &mut self.work()).map_err(map_num_err)?;
                 }
                 Ok(RuntimeVal::Int(acc))
             }
@@ -13993,7 +14038,7 @@ impl<'a> Machine<'a> {
                     let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
                         return Err(Self::err("E02101", "List.product expects integers"));
                     };
-                    acc = acc.checked_mul(&i).map_err(map_num_err)?;
+                    acc = acc.checked_mul(&i, &mut self.work()).map_err(map_num_err)?;
                 }
                 Ok(RuntimeVal::Int(acc))
             }
@@ -14223,7 +14268,8 @@ impl<'a> Machine<'a> {
             }
             ("NonEmpty.group1", [ne]) => eval_nonempty_group1(&unpack_non_empty(ne)?, &self.order),
             _ if is_evaluator_builtin(name) => {
-                dispatch_packed_builtin(name, args, |callback, values| {
+                let meter = Rc::clone(&self.order.meter);
+                dispatch_packed_builtin(name, args, &mut &*meter, |callback, values| {
                     self.eval_pure_subcall(callback.clone(), values)
                 })
                 .ok_or_else(|| Self::err("E02102", format!("unknown builtin `{name}`")))?
@@ -14243,23 +14289,26 @@ impl<'a> Machine<'a> {
             ("Char.isPrint", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(!c.is_control())),
             ("String.toUpper", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_uppercase())),
             ("String.toLower", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_lowercase())),
-            ("String.fromInt", [v]) => Ok(RuntimeVal::String(expect_int(v)?.to_string())),
+            ("String.fromInt", [v]) => expect_int(v)?
+                .to_decimal(&mut self.work())
+                .map(RuntimeVal::String)
+                .map_err(map_num_err),
             ("String.fromNat", [v]) => match v {
-                RuntimeVal::Nat(n) => Ok(RuntimeVal::String(n.to_string())),
-                RuntimeVal::Int(i) if !i.is_neg() => {
-                    Ok(RuntimeVal::String(i.magnitude().to_string()))
-                }
-                _ => Err(Self::err("E02101", "String.fromNat expects Nat")),
-            },
+                RuntimeVal::Nat(n) => n.to_decimal(&mut self.work()),
+                RuntimeVal::Int(i) if !i.is_neg() => i.to_decimal(&mut self.work()),
+                _ => return Err(Self::err("E02101", "String.fromNat expects Nat")),
+            }
+            .map(RuntimeVal::String)
+            .map_err(map_num_err),
             ("String.fromRat", [v]) => {
                 let r = expect_rat(v)?;
-                Ok(RuntimeVal::String(format_rat_golem(&r)?))
+                Ok(RuntimeVal::String(format_rat_golem(&r, &mut self.work())?))
             }
             ("String.toNat", [RuntimeVal::String(s)]) => {
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     Ok(make_nothing())
                 } else {
-                    match BigNat::from_decimal(s) {
+                    match BigNat::from_decimal(s, &mut self.work()) {
                         Ok(n) => Ok(make_just(RuntimeVal::Nat(n))),
                         Err(NumericError::InvalidLiteral(_)) => Ok(make_nothing()),
                         Err(e) => Err(map_num_err(e)),
@@ -15794,14 +15843,14 @@ impl<'a> Machine<'a> {
             ("Type.Equality.castWith", [_refl, x]) => Ok(x.clone()),
             ("Read.read", [RuntimeVal::String(s)]) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
-                Ok(read_for_type_expr(s, hint))
+                read_for_type_expr(s, hint, &mut self.work())
             }
-            ("Read.readInt", [RuntimeVal::String(s)]) => match BigInt::from_decimal(s.trim()) {
-                Ok(v) => Ok(make_just(RuntimeVal::Int(v))),
-                Err(_) => Ok(make_nothing()),
-            },
-            ("Enum.succ", [v]) => enum_step(v, 1),
-            ("Enum.pred", [v]) => enum_step(v, -1),
+            ("Read.readInt", [RuntimeVal::String(s)]) => read_number(
+                BigInt::from_decimal(s.trim(), &mut self.work()),
+                RuntimeVal::Int,
+            ),
+            ("Enum.succ", [v]) => enum_step(v, 1, &mut self.work()),
+            ("Enum.pred", [v]) => enum_step(v, -1, &mut self.work()),
             ("Enum.toEnum", [n]) => {
                 let i = runtime_int_to_i64(n)
                     .ok_or_else(|| Self::err("E04104", "Enum.toEnum index out of range"))?;
@@ -15827,10 +15876,8 @@ impl<'a> Machine<'a> {
             }
             ("Num.abs", [n]) => match n {
                 RuntimeVal::Rat(r) => {
-                    let abs_num = BigInt::from_nat(r.numerator().abs());
-                    Ok(RuntimeVal::Rat(
-                        BigRat::new(abs_num, r.denominator().clone()).map_err(map_num_err)?,
-                    ))
+                    let is_neg = r.numerator().is_neg();
+                    Ok(RuntimeVal::Rat(if is_neg { r.negate() } else { r.clone() }))
                 }
                 _ => {
                     let i = expect_int(n)?;
@@ -15869,13 +15916,14 @@ impl<'a> Machine<'a> {
                 b.clone(),
                 a.clone(),
                 self.effective_config.max_return_spread,
+                &mut self.work(),
             ),
             ("Real.toRational", [n]) => Ok(RuntimeVal::Rat(expect_rat(n)?)),
             ("Integral.toInteger", [n]) => Ok(RuntimeVal::Int(expect_int(n)?)),
             ("Fractional.recip", [v]) => {
                 let r = expect_rat(v)?;
-                let inv = BigRat::from_int(BigInt::from_i64(1))
-                    .checked_div(&r)
+                let inv = BigRat::one()
+                    .checked_div(&r, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(inv))
             }
@@ -15884,8 +15932,12 @@ impl<'a> Machine<'a> {
             ("RealFrac.properFraction", [v]) => {
                 let r = expect_rat(v)?;
                 let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
-                let frac = BigRat::new(rem, r.denominator().clone()).map_err(map_num_err)?;
+                let (q, rem) = r
+                    .numerator()
+                    .div_rem_trunc(&den, &mut self.work())
+                    .map_err(map_num_err)?;
+                let frac = BigRat::new(rem, r.denominator().clone(), &mut self.work())
+                    .map_err(map_num_err)?;
                 Ok(RuntimeVal::Tuple(fields![
                     RuntimeVal::Int(q),
                     RuntimeVal::Rat(frac),
@@ -15942,13 +15994,13 @@ impl<'a> Machine<'a> {
             ("Int.toRat", [n]) => Ok(RuntimeVal::Rat(BigRat::from_int(expect_int(n)?))),
             ("Integral.even", [n]) => {
                 let (_, rem) = expect_int(n)?
-                    .div_rem_trunc(&BigInt::from_i64(2))
+                    .div_rem_trunc(&BigInt::from_i64(2), &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Bool(rem.is_zero()))
             }
             ("Integral.odd", [n]) => {
                 let (_, rem) = expect_int(n)?
-                    .div_rem_trunc(&BigInt::from_i64(2))
+                    .div_rem_trunc(&BigInt::from_i64(2), &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Bool(!rem.is_zero()))
             }
@@ -15956,7 +16008,7 @@ impl<'a> Machine<'a> {
                 "Integral.quot" | "Integral.rem" | "Integral.quotRem" | "Integral.div"
                 | "Integral.mod" | "Integral.divMod" | "Integral.gcd" | "Integral.lcm",
                 [a, b],
-            ) => integers::integral(name, a, b),
+            ) => integers::integral(name, a, b, &mut self.work()),
             ("Word.fromNat", [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
             ("Ratio.make", [a, b]) => {
                 let num = expect_int(a)?;
@@ -15965,7 +16017,7 @@ impl<'a> Machine<'a> {
                     Ok(make_nothing())
                 } else {
                     let r = BigRat::from_int(num)
-                        .checked_div(&BigRat::from_int(den))
+                        .checked_div(&BigRat::from_int(den), &mut self.work())
                         .map_err(map_num_err)?;
                     Ok(make_just(RuntimeVal::Rat(r)))
                 }
@@ -15981,42 +16033,46 @@ impl<'a> Machine<'a> {
             }
             ("Ratio.recip", [v]) => {
                 let r = expect_rat(v)?;
-                let inv = BigRat::from_int(BigInt::from_i64(1))
-                    .checked_div(&r)
+                let inv = BigRat::one()
+                    .checked_div(&r, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(inv))
             }
             ("Ratio.properFraction", [_v]) => self.eval_builtin_fn("RealFrac.properFraction", args),
             ("Ratio.add", [a, b]) => {
                 let r = expect_rat(a)?
-                    .checked_add(&expect_rat(b)?)
+                    .checked_add(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
             ("Ratio.sub", [a, b]) => {
                 let r = expect_rat(a)?
-                    .checked_sub(&expect_rat(b)?)
+                    .checked_sub(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
             ("Ratio.mul", [a, b]) => {
                 let r = expect_rat(a)?
-                    .checked_mul(&expect_rat(b)?)
+                    .checked_mul(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
             ("Ratio.div", [a, b]) => {
                 let r = expect_rat(a)?
-                    .checked_div(&expect_rat(b)?)
+                    .checked_div(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
             ("Ratio.floor", [v]) => {
                 let r = expect_rat(v)?;
                 let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let (q, rem) = r
+                    .numerator()
+                    .div_rem_trunc(&den, &mut self.work())
+                    .map_err(map_num_err)?;
                 let adjusted = if r.numerator().is_neg() && !rem.is_zero() {
-                    q.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?
+                    q.checked_sub(&BigInt::one(), &mut self.work())
+                        .map_err(map_num_err)?
                 } else {
                     q
                 };
@@ -16025,9 +16081,13 @@ impl<'a> Machine<'a> {
             ("Ratio.ceiling", [v]) => {
                 let r = expect_rat(v)?;
                 let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let (q, rem) = r
+                    .numerator()
+                    .div_rem_trunc(&den, &mut self.work())
+                    .map_err(map_num_err)?;
                 let adjusted = if !r.numerator().is_neg() && !rem.is_zero() {
-                    q.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?
+                    q.checked_add(&BigInt::one(), &mut self.work())
+                        .map_err(map_num_err)?
                 } else {
                     q
                 };
@@ -16036,14 +16096,22 @@ impl<'a> Machine<'a> {
             ("Ratio.truncate", [v]) => {
                 let r = expect_rat(v)?;
                 let den = BigInt::from_nat(r.denominator().clone());
-                let (q, _) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
+                let (q, _) = r
+                    .numerator()
+                    .div_rem_trunc(&den, &mut self.work())
+                    .map_err(map_num_err)?;
                 Ok(RuntimeVal::Int(q))
             }
             ("Ratio.round", [v]) => {
                 let r = expect_rat(v)?;
                 let den = BigInt::from_nat(r.denominator().clone());
-                let (q, rem) = r.numerator().div_rem_trunc(&den).map_err(map_num_err)?;
-                let two_rem = rem.checked_mul(&BigInt::from_i64(2)).map_err(map_num_err)?;
+                let (q, rem) = r
+                    .numerator()
+                    .div_rem_trunc(&den, &mut self.work())
+                    .map_err(map_num_err)?;
+                let two_rem = rem
+                    .checked_mul(&BigInt::from_i64(2), &mut self.work())
+                    .map_err(map_num_err)?;
                 let abs_two_rem = if two_rem.is_neg() {
                     two_rem.negate()
                 } else {
@@ -16051,9 +16119,11 @@ impl<'a> Machine<'a> {
                 };
                 let adjusted = if abs_two_rem >= den {
                     if r.numerator().is_neg() {
-                        q.checked_sub(&BigInt::from_i64(1)).map_err(map_num_err)?
+                        q.checked_sub(&BigInt::one(), &mut self.work())
+                            .map_err(map_num_err)?
                     } else {
-                        q.checked_add(&BigInt::from_i64(1)).map_err(map_num_err)?
+                        q.checked_add(&BigInt::one(), &mut self.work())
+                            .map_err(map_num_err)?
                     }
                 } else {
                     q
@@ -16830,7 +16900,7 @@ fn semigroup_append_vals(
             let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
                 return Err(Machine::err("E02101", "numeric operation on non-number"));
             };
-            let sum = eval_numeric_binop(BinOp::Add, na, nb).map_err(map_num_err)?;
+            let sum = eval_numeric_binop(BinOp::Add, &na, &nb, &mut &*order.meter)?;
             Ok(RuntimeVal::Data {
                 type_name: ta,
                 ctor_name: ca,
@@ -16859,7 +16929,7 @@ fn semigroup_append_vals(
             let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
                 return Err(Machine::err("E02101", "numeric operation on non-number"));
             };
-            let prod = eval_numeric_binop(BinOp::Mul, na, nb).map_err(map_num_err)?;
+            let prod = eval_numeric_binop(BinOp::Mul, &na, &nb, &mut &*order.meter)?;
             Ok(RuntimeVal::Data {
                 type_name: ta,
                 ctor_name: ca,
@@ -17042,7 +17112,24 @@ fn bounded_for_type_expr(ty: Option<&TypeExpr>, is_max: bool) -> RuntimeVal {
     }
 }
 
-fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
+/// `Just` the number `parsed`, or `Nothing` when the text has another form. A number above the
+/// limit is an error.
+fn read_number<T>(
+    parsed: Result<T, NumericError>,
+    value: impl FnOnce(T) -> RuntimeVal,
+) -> EvalRes<RuntimeVal> {
+    match parsed {
+        Ok(n) => Ok(make_just(value(n))),
+        Err(NumericError::InvalidLiteral(_)) => Ok(make_nothing()),
+        Err(err) => Err(map_num_err(err)),
+    }
+}
+
+fn read_for_type_expr(
+    raw: &str,
+    ty: Option<&TypeExpr>,
+    meter: &mut impl WorkMeter,
+) -> EvalRes<RuntimeVal> {
     let s = raw.trim();
     let target_ty = ty.map(|t| {
         let u = unwrap_sig_wrappers(t);
@@ -17055,12 +17142,9 @@ fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
         }
     });
     let Some(t) = target_ty else {
-        return match BigInt::from_decimal(s) {
-            Ok(i) => make_just(RuntimeVal::Int(i)),
-            Err(_) => make_nothing(),
-        };
+        return read_number(BigInt::from_decimal(s, meter), RuntimeVal::Int);
     };
-    match t {
+    Ok(match t {
         TypeExpr::Unit => {
             if s == "()" {
                 make_just(RuntimeVal::Unit)
@@ -17078,14 +17162,8 @@ fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
                 "LT" | "EQ" | "GT" => make_just(make_ordering(s)),
                 _ => make_nothing(),
             },
-            "Nat" => match BigNat::from_decimal(s) {
-                Ok(v) => make_just(RuntimeVal::Nat(v)),
-                Err(_) => make_nothing(),
-            },
-            "Int" => match BigInt::from_decimal(s) {
-                Ok(v) => make_just(RuntimeVal::Int(v)),
-                Err(_) => make_nothing(),
-            },
+            "Nat" => return read_number(BigNat::from_decimal(s, meter), RuntimeVal::Nat),
+            "Int" => return read_number(BigInt::from_decimal(s, meter), RuntimeVal::Int),
             "Int8" => s.parse::<i8>().ok().map_or_else(make_nothing, |v| {
                 make_just(RuntimeVal::Int(BigInt::from_i64(i64::from(v))))
             }),
@@ -17110,10 +17188,12 @@ fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
             "Word64" | "Word" => s.parse::<u64>().ok().map_or_else(make_nothing, |v| {
                 make_just(RuntimeVal::Nat(BigNat::from_u64(v)))
             }),
-            "Rat" => match BigRat::from_literal(s) {
-                Ok(r) => make_just(RuntimeVal::Rat(r)),
-                Err(_) => make_nothing(),
-            },
+            "Rat" => {
+                return read_number(
+                    BigRat::from_decimal(s, RatLimit::Value, meter),
+                    RuntimeVal::Rat,
+                );
+            }
             "String" => make_just(RuntimeVal::String(raw.to_owned())),
             "ByteString" => read_bytes(raw).map_or_else(make_nothing, |value| {
                 make_just(RuntimeVal::ByteString(value))
@@ -17131,10 +17211,10 @@ fn read_for_type_expr(raw: &str, ty: Option<&TypeExpr>) -> RuntimeVal {
             _ => make_nothing(),
         },
         _ => make_nothing(),
-    }
+    })
 }
 
-fn enum_step(val: &RuntimeVal, delta: i64) -> EvalRes<RuntimeVal> {
+fn enum_step(val: &RuntimeVal, delta: i64, meter: &mut impl WorkMeter) -> EvalRes<RuntimeVal> {
     match val {
         RuntimeVal::Bool(b) => match (*b, delta) {
             (false, 1) => Ok(RuntimeVal::Bool(true)),
@@ -17164,13 +17244,13 @@ fn enum_step(val: &RuntimeVal, delta: i64) -> EvalRes<RuntimeVal> {
         }
         RuntimeVal::Nat(n) => {
             let i = BigInt::from_nat(n.clone())
-                .checked_add(&BigInt::from_i64(delta))
+                .checked_add(&BigInt::from_i64(delta), meter)
                 .map_err(map_num_err)?;
             Ok(RuntimeVal::Int(i))
         }
         _ => {
             let i = expect_int(val)?
-                .checked_add(&BigInt::from_i64(delta))
+                .checked_add(&BigInt::from_i64(delta), meter)
                 .map_err(map_num_err)?;
             Ok(RuntimeVal::Int(i))
         }
@@ -17575,109 +17655,25 @@ fn expect_rat(val: &RuntimeVal) -> EvalRes<BigRat> {
         .ok_or_else(|| Machine::err("E02101", "expected rational value"))
 }
 
-fn pow_bignat_unbounded(base: &BigNat, mut exp: usize) -> BigNat {
-    let mut acc = BigNat::one();
-    let mut b = base.clone();
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = acc.mul(&b);
-        }
-        exp >>= 1;
-        if exp > 0 {
-            b = b.mul(&b);
-        }
+fn format_rat_golem(rat: &BigRat, meter: &mut impl WorkMeter) -> EvalRes<String> {
+    const MAX_FRAC_DIGITS: u64 = 1000;
+    if let Some(n) = rat.to_integer() {
+        return n.to_decimal(meter).map_err(map_num_err);
     }
-    acc
-}
-
-fn format_rat_golem(rat: &BigRat) -> EvalRes<String> {
-    const MAX_FRAC_DIGITS: usize = 1000;
-    if rat.is_zero() {
-        return Ok("0".to_owned());
-    }
-    let num = rat.numerator();
-    let den = rat.denominator();
-    if den.is_one() {
-        return Ok(num.to_string());
-    }
-    let neg = num.is_neg();
-    let abs_num = num.abs();
-    let two = BigNat::from_u64(2);
-    let five = BigNat::from_u64(5);
-    let ten = BigNat::from_u64(10);
-
-    let mut d = den.clone();
-    let mut pow2 = 0usize;
-    loop {
-        let (q, r) = d.div_rem(&two).map_err(map_num_err)?;
-        if !r.is_zero() {
-            break;
-        }
-        d = q;
-        pow2 += 1;
-    }
-    let mut pow5 = 0usize;
-    loop {
-        let (q, r) = d.div_rem(&five).map_err(map_num_err)?;
-        if !r.is_zero() {
-            break;
-        }
-        d = q;
-        pow5 += 1;
-    }
-
-    let (scaled_digits, frac_digits_len) = if d.is_one() {
-        let k = pow2.max(pow5);
-        if k > MAX_FRAC_DIGITS {
+    let neg = rat.numerator().is_neg();
+    let rounded = rat.rounded_decimal(MAX_FRAC_DIGITS, meter);
+    let (scaled_digits, frac_digits_len) = match rounded.map_err(map_num_err)? {
+        RoundedDecimal::Digits { digits, places } => (digits, places as usize),
+        RoundedDecimal::TooLong { places } => {
+            let places = places.map_or_else(
+                || "rounded decimal places".to_owned(),
+                |places| format!("decimal places ({places})"),
+            );
             return Err(Machine::err(
                 "E04108",
-                format!("String.fromRat decimal places ({k}) exceed {MAX_FRAC_DIGITS}-digit limit"),
+                format!("String.fromRat {places} exceed {MAX_FRAC_DIGITS}-digit limit"),
             ));
         }
-        let scale2 = pow_bignat_unbounded(&two, k - pow2);
-        let scale5 = pow_bignat_unbounded(&five, k - pow5);
-        let scaled = abs_num.mul(&scale2).mul(&scale5);
-        (scaled.to_string(), k)
-    } else {
-        let k: usize = if abs_num >= *den {
-            let mut p: usize = 0;
-            let mut scaled_den = den.clone();
-            loop {
-                let next = scaled_den.mul(&ten);
-                if next > abs_num {
-                    break;
-                }
-                scaled_den = next;
-                p += 1;
-            }
-            16usize.saturating_sub(p)
-        } else {
-            let mut neg_p: usize = 1;
-            let mut scaled_num = abs_num.mul(&ten);
-            while scaled_num < *den {
-                scaled_num = scaled_num.mul(&ten);
-                neg_p += 1;
-                if 16 + neg_p > MAX_FRAC_DIGITS {
-                    return Err(Machine::err(
-                        "E04108",
-                        format!(
-                            "String.fromRat rounded decimal places exceed {MAX_FRAC_DIGITS}-digit limit"
-                        ),
-                    ));
-                }
-            }
-            16 + neg_p
-        };
-        let ten_k = pow_bignat_unbounded(&ten, k);
-        let scaled = abs_num.mul(&ten_k);
-        let (q, rem) = scaled.div_rem(den).map_err(map_num_err)?;
-        let twice_rem = rem.mul(&two);
-        let rounded = if twice_rem >= *den {
-            q.add(&BigNat::one())
-        } else {
-            q
-        };
-        (rounded.to_string(), k)
     };
 
     let mut out = if neg {
@@ -17975,14 +17971,20 @@ fn runtime_val_type_name(val: &RuntimeVal) -> Option<&str> {
     }
 }
 
+/// The text of `val` for the output of a result, which counts no steps.
 fn show_runtime_val(val: &RuntimeVal) -> String {
-    match val {
+    show_metered(val, &mut Unmetered).expect("the memory for the digits of a number")
+}
+
+/// The text of `val`. The digits of a large number count as steps.
+fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, NumericError> {
+    Ok(match val {
         RuntimeVal::Unit => "()".to_owned(),
         RuntimeVal::Bool(true) => "True".to_owned(),
         RuntimeVal::Bool(false) => "False".to_owned(),
-        RuntimeVal::Nat(n) => n.to_string(),
-        RuntimeVal::Int(i) => i.to_string(),
-        RuntimeVal::Rat(r) => r.to_string(),
+        RuntimeVal::Nat(n) => n.to_decimal(meter)?,
+        RuntimeVal::Int(i) => i.to_decimal(meter)?,
+        RuntimeVal::Rat(r) => r.to_fraction(meter)?,
         RuntimeVal::Char(c) => format!("{c:?}"),
         RuntimeVal::String(s) => format!("{s:?}"),
         RuntimeVal::Symbol(s) => format!(":{s}"),
@@ -17998,30 +18000,33 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
         RuntimeVal::GraphVal(g) => format!("Graph {:?}", g.bounds),
         RuntimeVal::ArrayVal(arr) => format!(
             "Array ({}, {}) {:?}",
-            show_runtime_val(&arr.lo),
-            show_runtime_val(&arr.hi),
+            show_metered(&arr.lo, meter)?,
+            show_metered(&arr.hi, meter)?,
             arr.elems.len()
         ),
         RuntimeVal::DenseArrayVal(elems) => format!("DenseArray {:?}", elems.len()),
-        RuntimeVal::MutRefVal(cell) => format!("MutRef ({})", show_runtime_val(&cell.borrow())),
+        RuntimeVal::MutRefVal(cell) => format!("MutRef ({})", show_metered(&cell.borrow(), meter)?),
         RuntimeVal::MutArrayVal(arr) => {
             let arr = arr.borrow();
             format!(
                 "MutArray ({}, {}) {:?}",
-                show_runtime_val(&arr.lo),
-                show_runtime_val(&arr.hi),
+                show_metered(&arr.lo, meter)?,
+                show_metered(&arr.hi, meter)?,
                 arr.elems.len()
             )
         }
         RuntimeVal::Tuple(xs) => {
-            let parts: Vec<String> = xs.iter().map(show_runtime_val).collect();
+            let parts: Vec<String> = xs
+                .iter()
+                .map(|x| show_metered(x, meter))
+                .collect::<Result<_, _>>()?;
             format!("({})", parts.join(", "))
         }
         RuntimeVal::List(cell) => {
             let parts: Vec<String> = list_cell_to_vec(cell)
                 .iter()
-                .map(show_runtime_val)
-                .collect();
+                .map(|x| show_metered(x, meter))
+                .collect::<Result<_, _>>()?;
             format!("[{}]", parts.join(", "))
         }
         RuntimeVal::Data {
@@ -18034,22 +18039,22 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
                     .iter()
                     .map(|f| match f {
                         RuntimeVal::Data { fields: fs, .. } if !fs.is_empty() => {
-                            format!("({})", show_runtime_val(f))
+                            Ok(format!("({})", show_metered(f, meter)?))
                         }
                         RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => {
-                            format!("({})", show_runtime_val(f))
+                            Ok(format!("({})", show_metered(f, meter)?))
                         }
-                        _ => show_runtime_val(f),
+                        _ => show_metered(f, meter),
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()?;
                 format!("{ctor_name} {}", parts.join(" "))
             }
         }
         RuntimeVal::Thunk(thunk) => thunk
-            .map_done(show_runtime_val)
-            .unwrap_or_else(|| "<thunk>".to_owned()),
+            .map_done(|val| show_metered(val, meter))
+            .unwrap_or_else(|| Ok("<thunk>".to_owned()))?,
         _ => "<function>".to_owned(),
-    }
+    })
 }
 
 enum StepResult {
@@ -18057,10 +18062,21 @@ enum StepResult {
     Done(RuntimeVal),
 }
 
+/// The result of a comparison with a number in a pattern. Without steps left for it, the next
+/// step of the program stops with an error.
+fn match_number(order: Result<Ordering, NumericError>) -> MatchIntoStep {
+    if order.is_ok_and(Ordering::is_eq) {
+        MatchIntoStep::Matched
+    } else {
+        MatchIntoStep::Mismatch
+    }
+}
+
 fn try_match_pattern_into(
     pat: &EvalPattern,
     val: &RuntimeVal,
     out: &mut Vec<(Rc<str>, RuntimeVal)>,
+    meter: &StepMeter,
 ) -> MatchIntoStep {
     match pat {
         EvalPattern::Wildcard => MatchIntoStep::Matched,
@@ -18068,39 +18084,36 @@ fn try_match_pattern_into(
             out.push((Rc::clone(name), val.clone()));
             MatchIntoStep::Matched
         }
-        EvalPattern::Lazy(inner) => try_match_pattern_into(inner, val, out),
+        EvalPattern::Lazy(inner) => try_match_pattern_into(inner, val, out, meter),
         _ => {
             if let RuntimeVal::Thunk(cell) = val {
                 // A thunk below the matched value (a `lazy` field, Emet ADR
                 // 0134) is forced in place and matched again; the resume
                 // frames keep the outer value, so read the written value.
                 return match cell.map_done(Clone::clone) {
-                    Some(done) => try_match_pattern_into(pat, &done, out),
+                    Some(done) => try_match_pattern_into(pat, &done, out, meter),
                     None => MatchIntoStep::NeedForce(cell.clone()),
                 };
             }
             match (pat, val) {
                 (EvalPattern::Unit, RuntimeVal::Unit) => MatchIntoStep::Matched,
                 (EvalPattern::Bool(a), RuntimeVal::Bool(b)) if a == b => MatchIntoStep::Matched,
-                (EvalPattern::Nat { nat, .. }, RuntimeVal::Nat(b)) if nat == b => {
-                    MatchIntoStep::Matched
+                (EvalPattern::Nat { nat, .. }, RuntimeVal::Nat(b)) => {
+                    match_number(nat.checked_cmp(b, &mut &*meter))
                 }
-                (EvalPattern::Nat { as_int, .. }, RuntimeVal::Int(b)) if as_int == b => {
-                    MatchIntoStep::Matched
-                }
-                (EvalPattern::NegNat(neg_int), RuntimeVal::Int(b)) if neg_int == b => {
-                    MatchIntoStep::Matched
-                }
-                (EvalPattern::Rat(a), RuntimeVal::Rat(b)) if a == b => MatchIntoStep::Matched,
-                (EvalPattern::NegRat(neg_rat), RuntimeVal::Rat(b)) if neg_rat == b => {
-                    MatchIntoStep::Matched
+                (
+                    EvalPattern::Nat { as_int: a, .. } | EvalPattern::NegNat(a),
+                    RuntimeVal::Int(b),
+                ) => match_number(a.checked_cmp(b, &mut &*meter)),
+                (EvalPattern::Rat(a) | EvalPattern::NegRat(a), RuntimeVal::Rat(b)) => {
+                    match_number(a.checked_cmp(b, &mut &*meter))
                 }
                 (EvalPattern::Char(a), RuntimeVal::Char(b)) if a == b => MatchIntoStep::Matched,
                 (EvalPattern::String(a), RuntimeVal::String(b)) if a == b => MatchIntoStep::Matched,
                 (EvalPattern::Symbol(a), RuntimeVal::Symbol(b)) if a == b => MatchIntoStep::Matched,
                 (EvalPattern::Tuple(ps), RuntimeVal::Tuple(vs)) if ps.len() == vs.len() => {
                     for (p, v) in ps.iter().zip(vs.iter()) {
-                        match try_match_pattern_into(p, v, out) {
+                        match try_match_pattern_into(p, v, out, meter) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -18115,7 +18128,7 @@ fn try_match_pattern_into(
                             Ok(None) => return MatchIntoStep::Mismatch,
                             Err(thunk) => return MatchIntoStep::NeedForce(thunk),
                         };
-                        match try_match_pattern_into(p, &h, out) {
+                        match try_match_pattern_into(p, &h, out, meter) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -18130,11 +18143,11 @@ fn try_match_pattern_into(
                 (EvalPattern::Cons(hp, tp), RuntimeVal::List(cell)) => {
                     match list_uncons_step(cell) {
                         Ok(Some((h, t))) => {
-                            match try_match_pattern_into(hp, &h, out) {
+                            match try_match_pattern_into(hp, &h, out, meter) {
                                 MatchIntoStep::Matched => {}
                                 other => return other,
                             }
-                            try_match_pattern_into(tp, &list_rest_value(t), out)
+                            try_match_pattern_into(tp, &list_rest_value(t), out, meter)
                         }
                         Ok(None) => MatchIntoStep::Mismatch,
                         Err(thunk) => MatchIntoStep::NeedForce(thunk),
@@ -18143,7 +18156,12 @@ fn try_match_pattern_into(
                 (EvalPattern::Con { name, args }, RuntimeVal::Bytes(bytes))
                     if name.as_ref() == "Bytes" && args.len() == 1 =>
                 {
-                    try_match_pattern_into(&args[0], &bytes_runtime_list(bytes.as_slice()), out)
+                    try_match_pattern_into(
+                        &args[0],
+                        &bytes_runtime_list(bytes.as_slice()),
+                        out,
+                        meter,
+                    )
                 }
                 (
                     EvalPattern::Con { name, args },
@@ -18152,7 +18170,7 @@ fn try_match_pattern_into(
                     },
                 ) if name.as_ref() == ctor_name.as_str() && args.len() == fields.len() => {
                     for (p, v) in args.iter().zip(fields.iter()) {
-                        match try_match_pattern_into(p, v, out) {
+                        match try_match_pattern_into(p, v, out, meter) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -18176,7 +18194,7 @@ fn try_match_pattern_into(
                         else {
                             return MatchIntoStep::Mismatch;
                         };
-                        match try_match_pattern_into(fpat, &fields[idx], out) {
+                        match try_match_pattern_into(fpat, &fields[idx], out, meter) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -18186,7 +18204,7 @@ fn try_match_pattern_into(
                 (EvalPattern::Or(pats), val) => {
                     let saved_len = out.len();
                     for p in pats.iter() {
-                        match try_match_pattern_into(p, val, out) {
+                        match try_match_pattern_into(p, val, out, meter) {
                             MatchIntoStep::Matched => return MatchIntoStep::Matched,
                             MatchIntoStep::Mismatch => out.truncate(saved_len),
                             other => return other,
@@ -18213,7 +18231,7 @@ fn try_match_pattern_into(
                             return MatchIntoStep::Mismatch;
                         };
                         matched_names.push(fname.as_ref());
-                        match try_match_pattern_into(fpat, &fields[idx], out) {
+                        match try_match_pattern_into(fpat, &fields[idx], out, meter) {
                             MatchIntoStep::Matched => {}
                             other => return other,
                         }
@@ -18257,12 +18275,7 @@ fn to_numeric(val: &RuntimeVal) -> Option<NumericValue> {
 }
 
 fn map_num_err(err: NumericError) -> Box<Diagnostic> {
-    let code = match err {
-        NumericError::DivisionByZero => "E04103",
-        NumericError::MagnitudeLimitExceeded => "E04104",
-        NumericError::InvalidLiteral(_) | NumericError::NegativeExponent => "E02101",
-    };
-    Machine::err(code, err.to_string())
+    Machine::err(err.code(), err.to_string())
 }
 
 fn eval_binop(
@@ -18270,6 +18283,7 @@ fn eval_binop(
     lhs: RuntimeVal,
     rhs: RuntimeVal,
     max_return_spread: Option<u64>,
+    meter: &mut impl WorkMeter,
 ) -> EvalRes<RuntimeVal> {
     match op {
         BinOp::Concat => match (lhs, rhs) {
@@ -18305,7 +18319,7 @@ fn eval_binop(
             let (Some(a), Some(b)) = (to_numeric(&lhs), to_numeric(&rhs)) else {
                 return Err(Machine::err("E02101", "numeric operation on non-number"));
             };
-            eval_numeric_binop(op, a, b).map_err(map_num_err)
+            eval_numeric_binop(op, &a, &b, meter)
         }
         BinOp::And | BinOp::Or => unreachable!("short-circuited"),
     }
@@ -18313,82 +18327,24 @@ fn eval_binop(
 
 fn eval_numeric_binop(
     op: BinOp,
-    a: NumericValue,
-    b: NumericValue,
-) -> Result<RuntimeVal, NumericError> {
-    match op {
-        BinOp::Add => match (&a, &b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(RuntimeVal::Nat(x.checked_add(y)?)),
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => Ok(RuntimeVal::Rat(
-                a.widen_to_rat().checked_add(&b.widen_to_rat())?,
-            )),
-            _ => Ok(RuntimeVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_add(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        BinOp::Sub => match (&a, &b) {
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => Ok(RuntimeVal::Rat(
-                a.widen_to_rat().checked_sub(&b.widen_to_rat())?,
-            )),
-            (NumericValue::Nat(x), NumericValue::Nat(y)) if x >= y => {
-                Ok(RuntimeVal::Nat(x.sub_nonneg(y).expect("x >= y")))
-            }
-            _ => Ok(RuntimeVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_sub(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        BinOp::Mul => match (&a, &b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(RuntimeVal::Nat(x.checked_mul(y)?)),
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => Ok(RuntimeVal::Rat(
-                a.widen_to_rat().checked_mul(&b.widen_to_rat())?,
-            )),
-            _ => Ok(RuntimeVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_mul(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        BinOp::Div => Ok(RuntimeVal::Rat(
-            a.widen_to_rat().checked_div(&b.widen_to_rat())?,
-        )),
-        BinOp::Mod => match (a, b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => {
-                let (_, rem) = x.div_rem(&y)?;
-                Ok(RuntimeVal::Nat(rem))
-            }
-            (x, y) => {
-                let ix = x.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "`%` requires Nat or Int operands".to_owned(),
-                ))?;
-                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "`%` requires Nat or Int operands".to_owned(),
-                ))?;
-                let (_, rem) = ix.div_rem_trunc(&iy)?;
-                Ok(RuntimeVal::Int(rem))
-            }
-        },
-        BinOp::Pow => match (a, b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(RuntimeVal::Nat(x.checked_pow(&y)?)),
-            (NumericValue::Rat(x), y) => {
-                let exp = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "exponent must be integer".to_owned(),
-                ))?;
-                Ok(RuntimeVal::Rat(x.checked_pow(&exp)?))
-            }
-            (x, y) => {
-                let ix = x.widen_to_int().expect("not rat");
-                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "exponent must be integer".to_owned(),
-                ))?;
-                Ok(RuntimeVal::Int(ix.checked_pow(&iy)?))
-            }
-        },
-        _ => unreachable!(),
-    }
+    a: &NumericValue,
+    b: &NumericValue,
+    meter: &mut impl WorkMeter,
+) -> EvalRes<RuntimeVal> {
+    let value = match op {
+        BinOp::Add => a.checked_add(b, meter),
+        BinOp::Sub => a.checked_sub(b, meter),
+        BinOp::Mul => a.checked_mul(b, meter),
+        BinOp::Div => a.checked_div(b, meter),
+        BinOp::Mod => a.checked_rem(b, meter),
+        BinOp::Pow => a.checked_pow(b, meter),
+        _ => unreachable!("`{op}` is not arithmetic"),
+    };
+    Ok(match value.map_err(map_num_err)? {
+        NumericValue::Nat(n) => RuntimeVal::Nat(n),
+        NumericValue::Int(n) => RuntimeVal::Int(n),
+        NumericValue::Rat(n) => RuntimeVal::Rat(n),
+    })
 }
 
 fn runtime_to_i64(val: &RuntimeVal) -> EvalRes<i64> {
@@ -19877,6 +19833,14 @@ pub fn show_frozen_val(val: &FrozenVal) -> String {
     let program = Program::from_module(&Module::default());
     let rt = thaw_frozen_val(val, &program, &mut restored);
     show_runtime_val(&rt)
+}
+
+/// The same as [`show_value`] for a running program, which counts the digits of large numbers.
+pub(crate) fn show_value_metered(
+    val: &Value,
+    meter: &mut impl WorkMeter,
+) -> Result<String, NumericError> {
+    show_metered(&value_to_runtime(val.clone()), meter)
 }
 
 /// Renders a [`Value`] using Emet's canonical `show` representation.

@@ -27,8 +27,8 @@ pub(super) const INVALID_CHAR: &str = "__invalid_char";
 pub(super) fn helper(name: &str) -> Option<(&'static str, usize)> {
     Some(match name.strip_prefix("Haskell.")? {
         // The two representations are the same.
-        "fromInt" | "toInt" | "fromChar" | "fromBool" | "toBool" | "fromUnit" | "toUnit"
-        | "fromByteString" | "toByteString" => ("__emet_hs_force", 1),
+        "fromInt" | "toInt" | "fromInteger" | "toInteger" | "fromChar" | "fromBool" | "toBool"
+        | "fromUnit" | "toUnit" | "fromByteString" | "toByteString" => ("__emet_hs_force", 1),
         "fromOrdering" => ("__emet_hs_from_ordering", 1),
         "toOrdering" => ("__emet_hs_to_ordering", 1),
         "toChar" => (TO_CHAR, 1),

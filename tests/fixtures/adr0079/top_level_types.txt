@@ -1788,6 +1788,7 @@ stdlib/Haskell.emet	fromEither	((Either a) b) -> ((hs::Prelude::Either a) b)
 stdlib/Haskell.emet	fromFun	(a -> b) -> ((hs::Prelude::Fn a) b)
 stdlib/Haskell.emet	fromFun2	(a -> (b -> c)) -> ((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c))
 stdlib/Haskell.emet	fromInt	Int -> hs::Prelude::Int
+stdlib/Haskell.emet	fromInteger	Int -> hs::Prelude::Integer
 stdlib/Haskell.emet	fromList	List a -> (hs::Prelude::List a)
 stdlib/Haskell.emet	fromMaybe	Maybe a -> (hs::Prelude::Maybe a)
 stdlib/Haskell.emet	fromOrdering	Int -> hs::Prelude::Ordering
@@ -1803,6 +1804,7 @@ stdlib/Haskell.emet	toEither	((hs::Prelude::Either a) b) -> ((Either a) b)
 stdlib/Haskell.emet	toFun	((hs::Prelude::Fn a) b) -> a -> b
 stdlib/Haskell.emet	toFun2	((hs::Prelude::Fn a) ((hs::Prelude::Fn b) c)) -> a -> b -> c
 stdlib/Haskell.emet	toInt	hs::Prelude::Int -> Int
+stdlib/Haskell.emet	toInteger	hs::Prelude::Integer -> Int
 stdlib/Haskell.emet	toList	(hs::Prelude::List a) -> List a
 stdlib/Haskell.emet	toMaybe	(hs::Prelude::Maybe a) -> Maybe a
 stdlib/Haskell.emet	toOrdering	hs::Prelude::Ordering -> Int

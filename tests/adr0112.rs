@@ -167,7 +167,8 @@ version = "0.1.0"
 "#;
     let main_emet = r#"
 import std::Haskell
-import hs::Data::ByteString::{ByteString, pack, length}
+import hs::Data::ByteString::{ByteString, length}
+import hs::Data::ByteString::Char8::{pack}
 
 data ByteString = LocalBS Int
 
@@ -180,7 +181,7 @@ localVal b = case b of {
 }
 
 mkHs :: hs::Data::ByteString::ByteString
-mkHs = pack (Haskell.fromList [Haskell.fromInt 65, Haskell.fromInt 66, Haskell.fromInt 67])
+mkHs = pack (Haskell.fromString "ABC")
 
 pub main :: Int
 main = localVal mkLocal + Haskell.toInt (length mkHs)
@@ -326,10 +327,11 @@ version = "0.1.0"
 "#;
     let main_emet = r#"
 import std::Haskell
-import hs::Data::ByteString::{pack, length}
+import hs::Data::ByteString::{length}
+import hs::Data::ByteString::Char8::{pack}
 
 pub main :: Int
-main = Haskell.toInt (length (pack (Haskell.fromList [Haskell.fromInt 65, Haskell.fromInt 66, Haskell.fromInt 67])))
+main = Haskell.toInt (length (pack (Haskell.fromString "ABC")))
 "#;
     write_project(&dir, manifest_toml, main_emet, &[]);
 

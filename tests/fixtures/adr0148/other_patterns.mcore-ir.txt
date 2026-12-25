@@ -457,54 +457,28 @@ FrontendCoreModule {
                         ),
                     },
                     cont: If {
-                        cond: If {
-                            cond: Prim {
-                                op: ExactIsSmall,
-                                args: [
-                                    Var(
-                                        "_arg_0",
-                                    ),
-                                ],
-                            },
-                            then_br: Prim {
-                                op: Eq,
-                                args: [
-                                    Prim {
-                                        op: ExactSmallVal,
-                                        args: [
-                                            Var(
-                                                "_arg_0",
-                                            ),
-                                        ],
-                                    },
-                                    IntLit(
-                                        -1,
-                                    ),
-                                ],
-                            },
-                            else_br: Prim {
-                                op: Eq,
-                                args: [
-                                    Prim {
-                                        op: Add,
-                                        args: [
-                                            Var(
-                                                "_arg_0",
-                                            ),
-                                            BigIntLit {
-                                                neg: false,
-                                                words: [],
-                                            },
-                                        ],
-                                    },
-                                    BigIntLit {
-                                        neg: true,
-                                        words: [
-                                            1,
-                                        ],
-                                    },
-                                ],
-                            },
+                        cond: Prim {
+                            op: Eq,
+                            args: [
+                                Prim {
+                                    op: Add,
+                                    args: [
+                                        Var(
+                                            "_arg_0",
+                                        ),
+                                        BigIntLit {
+                                            neg: false,
+                                            words: [],
+                                        },
+                                    ],
+                                },
+                                BigIntLit {
+                                    neg: true,
+                                    words: [
+                                        1,
+                                    ],
+                                },
+                            ],
                         },
                         then_br: BigIntLit {
                             neg: false,
@@ -519,79 +493,26 @@ FrontendCoreModule {
                     },
                 },
                 cont: If {
-                    cond: Let {
-                        name: "_n0",
-                        value: BigIntLit {
-                            neg: false,
-                            words: [],
-                        },
-                        body: If {
-                            cond: Prim {
-                                op: BitAnd,
+                    cond: Prim {
+                        op: Eq,
+                        args: [
+                            Prim {
+                                op: Add,
                                 args: [
-                                    Prim {
-                                        op: ExactIsSmall,
-                                        args: [
-                                            Var(
-                                                "_arg_0",
-                                            ),
-                                        ],
-                                    },
-                                    Prim {
-                                        op: ExactIsSmall,
-                                        args: [
-                                            Var(
-                                                "_n0",
-                                            ),
-                                        ],
-                                    },
-                                ],
-                            },
-                            then_br: Prim {
-                                op: Eq,
-                                args: [
-                                    Prim {
-                                        op: ExactSmallVal,
-                                        args: [
-                                            Var(
-                                                "_arg_0",
-                                            ),
-                                        ],
-                                    },
-                                    Prim {
-                                        op: ExactSmallVal,
-                                        args: [
-                                            Var(
-                                                "_n0",
-                                            ),
-                                        ],
-                                    },
-                                ],
-                            },
-                            else_br: Prim {
-                                op: Eq,
-                                args: [
-                                    Prim {
-                                        op: Add,
-                                        args: [
-                                            Var(
-                                                "_arg_0",
-                                            ),
-                                            BigIntLit {
-                                                neg: false,
-                                                words: [],
-                                            },
-                                        ],
-                                    },
                                     Var(
-                                        "_n0",
+                                        "_arg_0",
                                     ),
+                                    BigIntLit {
+                                        neg: false,
+                                        words: [],
+                                    },
                                 ],
                             },
-                        },
-                        purity: Some(
-                            PartialPure,
-                        ),
+                            BigIntLit {
+                                neg: false,
+                                words: [],
+                            },
+                        ],
                     },
                     then_br: BigIntLit {
                         neg: false,
@@ -670,79 +591,26 @@ FrontendCoreModule {
                                 "_tup_10",
                             ],
                             body: If {
-                                cond: Let {
-                                    name: "_n1",
-                                    value: BigIntLit {
-                                        neg: false,
-                                        words: [],
-                                    },
-                                    body: If {
-                                        cond: Prim {
-                                            op: BitAnd,
+                                cond: Prim {
+                                    op: Eq,
+                                    args: [
+                                        Prim {
+                                            op: Add,
                                             args: [
-                                                Prim {
-                                                    op: ExactIsSmall,
-                                                    args: [
-                                                        Var(
-                                                            "_tup_9",
-                                                        ),
-                                                    ],
-                                                },
-                                                Prim {
-                                                    op: ExactIsSmall,
-                                                    args: [
-                                                        Var(
-                                                            "_n1",
-                                                        ),
-                                                    ],
-                                                },
-                                            ],
-                                        },
-                                        then_br: Prim {
-                                            op: Eq,
-                                            args: [
-                                                Prim {
-                                                    op: ExactSmallVal,
-                                                    args: [
-                                                        Var(
-                                                            "_tup_9",
-                                                        ),
-                                                    ],
-                                                },
-                                                Prim {
-                                                    op: ExactSmallVal,
-                                                    args: [
-                                                        Var(
-                                                            "_n1",
-                                                        ),
-                                                    ],
-                                                },
-                                            ],
-                                        },
-                                        else_br: Prim {
-                                            op: Eq,
-                                            args: [
-                                                Prim {
-                                                    op: Add,
-                                                    args: [
-                                                        Var(
-                                                            "_tup_9",
-                                                        ),
-                                                        BigIntLit {
-                                                            neg: false,
-                                                            words: [],
-                                                        },
-                                                    ],
-                                                },
                                                 Var(
-                                                    "_n1",
+                                                    "_tup_9",
                                                 ),
+                                                BigIntLit {
+                                                    neg: false,
+                                                    words: [],
+                                                },
                                             ],
                                         },
-                                    },
-                                    purity: Some(
-                                        PartialPure,
-                                    ),
+                                        BigIntLit {
+                                            neg: false,
+                                            words: [],
+                                        },
+                                    ],
                                 },
                                 then_br: Let {
                                     name: "n",
@@ -833,328 +701,86 @@ FrontendCoreModule {
             unique_params: {},
             assumes: [],
             inline_hint: None,
-            body: Let {
-                name: "_n8",
-                value: Let {
-                    name: "_n5",
-                    value: Let {
-                        name: "_n2",
-                        value: App {
-                            func: "o",
-                            args: [
-                                MakeCon {
-                                    tag: 0,
-                                    ctor_name: "LT",
-                                    fields: [],
-                                },
-                            ],
-                            is_tail: false,
-                        },
-                        body: Let {
-                            name: "_n3",
-                            value: App {
-                                func: "m",
-                                args: [
-                                    MakeCon {
-                                        tag: 1,
-                                        ctor_name: "Just",
-                                        fields: [
-                                            BigIntLit {
-                                                neg: false,
-                                                words: [
-                                                    3,
-                                                ],
-                                            },
-                                        ],
-                                    },
-                                ],
-                                is_tail: false,
-                            },
-                            body: If {
-                                cond: Prim {
-                                    op: BitAnd,
-                                    args: [
-                                        Prim {
-                                            op: ExactIsSmall,
-                                            args: [
-                                                Var(
-                                                    "_n2",
-                                                ),
-                                            ],
-                                        },
-                                        Prim {
-                                            op: ExactIsSmall,
-                                            args: [
-                                                Var(
-                                                    "_n3",
-                                                ),
-                                            ],
-                                        },
-                                    ],
-                                },
-                                then_br: Let {
-                                    name: "_n4",
-                                    value: Prim {
-                                        op: Add,
-                                        args: [
-                                            Prim {
-                                                op: ExactSmallVal,
-                                                args: [
-                                                    Var(
-                                                        "_n2",
-                                                    ),
-                                                ],
-                                            },
-                                            Prim {
-                                                op: ExactSmallVal,
-                                                args: [
-                                                    Var(
-                                                        "_n3",
-                                                    ),
-                                                ],
-                                            },
-                                        ],
-                                    },
-                                    body: If {
-                                        cond: Prim {
-                                            op: Eq,
-                                            args: [
-                                                Prim {
-                                                    op: AShr,
-                                                    args: [
-                                                        Prim {
-                                                            op: Shl,
-                                                            args: [
-                                                                Var(
-                                                                    "_n4",
-                                                                ),
-                                                                IntLit(
-                                                                    1,
-                                                                ),
-                                                            ],
-                                                        },
-                                                        IntLit(
-                                                            1,
-                                                        ),
-                                                    ],
-                                                },
-                                                Var(
-                                                    "_n4",
-                                                ),
-                                            ],
-                                        },
-                                        then_br: Prim {
-                                            op: ExactFromSmall,
-                                            args: [
-                                                Var(
-                                                    "_n4",
-                                                ),
-                                            ],
-                                        },
-                                        else_br: Prim {
-                                            op: Add,
-                                            args: [
-                                                Prim {
-                                                    op: Add,
-                                                    args: [
-                                                        Var(
-                                                            "_n2",
-                                                        ),
-                                                        BigIntLit {
-                                                            neg: false,
-                                                            words: [],
-                                                        },
-                                                    ],
-                                                },
-                                                Var(
-                                                    "_n3",
-                                                ),
-                                            ],
-                                        },
-                                    },
-                                    purity: Some(
-                                        PartialPure,
-                                    ),
-                                },
-                                else_br: Prim {
-                                    op: Add,
-                                    args: [
-                                        Prim {
-                                            op: Add,
-                                            args: [
-                                                Var(
-                                                    "_n2",
-                                                ),
-                                                BigIntLit {
-                                                    neg: false,
-                                                    words: [],
-                                                },
-                                            ],
-                                        },
-                                        Var(
-                                            "_n3",
-                                        ),
-                                    ],
-                                },
-                            },
-                            purity: Some(
-                                PartialPure,
-                            ),
-                        },
-                        purity: Some(
-                            PartialPure,
-                        ),
-                    },
-                    body: Let {
-                        name: "_n6",
-                        value: App {
-                            func: "i",
-                            args: [
-                                BigIntLit {
-                                    neg: false,
-                                    words: [],
-                                },
-                            ],
-                            is_tail: false,
-                        },
-                        body: If {
-                            cond: Prim {
-                                op: BitAnd,
-                                args: [
-                                    Prim {
-                                        op: ExactIsSmall,
-                                        args: [
-                                            Var(
-                                                "_n5",
-                                            ),
-                                        ],
-                                    },
-                                    Prim {
-                                        op: ExactIsSmall,
-                                        args: [
-                                            Var(
-                                                "_n6",
-                                            ),
-                                        ],
-                                    },
-                                ],
-                            },
-                            then_br: Let {
-                                name: "_n7",
-                                value: Prim {
-                                    op: Add,
-                                    args: [
-                                        Prim {
-                                            op: ExactSmallVal,
-                                            args: [
-                                                Var(
-                                                    "_n5",
-                                                ),
-                                            ],
-                                        },
-                                        Prim {
-                                            op: ExactSmallVal,
-                                            args: [
-                                                Var(
-                                                    "_n6",
-                                                ),
-                                            ],
-                                        },
-                                    ],
-                                },
-                                body: If {
-                                    cond: Prim {
-                                        op: Eq,
-                                        args: [
-                                            Prim {
-                                                op: AShr,
-                                                args: [
-                                                    Prim {
-                                                        op: Shl,
-                                                        args: [
-                                                            Var(
-                                                                "_n7",
-                                                            ),
-                                                            IntLit(
-                                                                1,
-                                                            ),
-                                                        ],
-                                                    },
-                                                    IntLit(
-                                                        1,
-                                                    ),
-                                                ],
-                                            },
-                                            Var(
-                                                "_n7",
-                                            ),
-                                        ],
-                                    },
-                                    then_br: Prim {
-                                        op: ExactFromSmall,
-                                        args: [
-                                            Var(
-                                                "_n7",
-                                            ),
-                                        ],
-                                    },
-                                    else_br: Prim {
-                                        op: Add,
-                                        args: [
-                                            Prim {
-                                                op: Add,
-                                                args: [
-                                                    Var(
-                                                        "_n5",
-                                                    ),
-                                                    BigIntLit {
-                                                        neg: false,
-                                                        words: [],
-                                                    },
-                                                ],
-                                            },
-                                            Var(
-                                                "_n6",
-                                            ),
-                                        ],
-                                    },
-                                },
-                                purity: Some(
-                                    PartialPure,
-                                ),
-                            },
-                            else_br: Prim {
+            body: Prim {
+                op: Add,
+                args: [
+                    Prim {
+                        op: Add,
+                        args: [
+                            Prim {
                                 op: Add,
                                 args: [
                                     Prim {
                                         op: Add,
                                         args: [
-                                            Var(
-                                                "_n5",
-                                            ),
+                                            Prim {
+                                                op: Add,
+                                                args: [
+                                                    Prim {
+                                                        op: Add,
+                                                        args: [
+                                                            App {
+                                                                func: "o",
+                                                                args: [
+                                                                    MakeCon {
+                                                                        tag: 0,
+                                                                        ctor_name: "LT",
+                                                                        fields: [],
+                                                                    },
+                                                                ],
+                                                                is_tail: false,
+                                                            },
+                                                            BigIntLit {
+                                                                neg: false,
+                                                                words: [],
+                                                            },
+                                                        ],
+                                                    },
+                                                    App {
+                                                        func: "m",
+                                                        args: [
+                                                            MakeCon {
+                                                                tag: 1,
+                                                                ctor_name: "Just",
+                                                                fields: [
+                                                                    BigIntLit {
+                                                                        neg: false,
+                                                                        words: [
+                                                                            3,
+                                                                        ],
+                                                                    },
+                                                                ],
+                                                            },
+                                                        ],
+                                                        is_tail: false,
+                                                    },
+                                                ],
+                                            },
                                             BigIntLit {
                                                 neg: false,
                                                 words: [],
                                             },
                                         ],
                                     },
-                                    Var(
-                                        "_n6",
-                                    ),
+                                    App {
+                                        func: "i",
+                                        args: [
+                                            BigIntLit {
+                                                neg: false,
+                                                words: [],
+                                            },
+                                        ],
+                                        is_tail: false,
+                                    },
                                 ],
                             },
-                        },
-                        purity: Some(
-                            PartialPure,
-                        ),
+                            BigIntLit {
+                                neg: false,
+                                words: [],
+                            },
+                        ],
                     },
-                    purity: Some(
-                        PartialPure,
-                    ),
-                },
-                body: Let {
-                    name: "_n9",
-                    value: App {
+                    App {
                         func: "p",
                         args: [
                             MakeCon {
@@ -1176,140 +802,7 @@ FrontendCoreModule {
                         ],
                         is_tail: false,
                     },
-                    body: If {
-                        cond: Prim {
-                            op: BitAnd,
-                            args: [
-                                Prim {
-                                    op: ExactIsSmall,
-                                    args: [
-                                        Var(
-                                            "_n8",
-                                        ),
-                                    ],
-                                },
-                                Prim {
-                                    op: ExactIsSmall,
-                                    args: [
-                                        Var(
-                                            "_n9",
-                                        ),
-                                    ],
-                                },
-                            ],
-                        },
-                        then_br: Let {
-                            name: "_n10",
-                            value: Prim {
-                                op: Add,
-                                args: [
-                                    Prim {
-                                        op: ExactSmallVal,
-                                        args: [
-                                            Var(
-                                                "_n8",
-                                            ),
-                                        ],
-                                    },
-                                    Prim {
-                                        op: ExactSmallVal,
-                                        args: [
-                                            Var(
-                                                "_n9",
-                                            ),
-                                        ],
-                                    },
-                                ],
-                            },
-                            body: If {
-                                cond: Prim {
-                                    op: Eq,
-                                    args: [
-                                        Prim {
-                                            op: AShr,
-                                            args: [
-                                                Prim {
-                                                    op: Shl,
-                                                    args: [
-                                                        Var(
-                                                            "_n10",
-                                                        ),
-                                                        IntLit(
-                                                            1,
-                                                        ),
-                                                    ],
-                                                },
-                                                IntLit(
-                                                    1,
-                                                ),
-                                            ],
-                                        },
-                                        Var(
-                                            "_n10",
-                                        ),
-                                    ],
-                                },
-                                then_br: Prim {
-                                    op: ExactFromSmall,
-                                    args: [
-                                        Var(
-                                            "_n10",
-                                        ),
-                                    ],
-                                },
-                                else_br: Prim {
-                                    op: Add,
-                                    args: [
-                                        Prim {
-                                            op: Add,
-                                            args: [
-                                                Var(
-                                                    "_n8",
-                                                ),
-                                                BigIntLit {
-                                                    neg: false,
-                                                    words: [],
-                                                },
-                                            ],
-                                        },
-                                        Var(
-                                            "_n9",
-                                        ),
-                                    ],
-                                },
-                            },
-                            purity: Some(
-                                PartialPure,
-                            ),
-                        },
-                        else_br: Prim {
-                            op: Add,
-                            args: [
-                                Prim {
-                                    op: Add,
-                                    args: [
-                                        Var(
-                                            "_n8",
-                                        ),
-                                        BigIntLit {
-                                            neg: false,
-                                            words: [],
-                                        },
-                                    ],
-                                },
-                                Var(
-                                    "_n9",
-                                ),
-                            ],
-                        },
-                    },
-                    purity: Some(
-                        PartialPure,
-                    ),
-                },
-                purity: Some(
-                    PartialPure,
-                ),
+                ],
             },
         },
         FrontendFunc {

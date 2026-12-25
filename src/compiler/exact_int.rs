@@ -1,8 +1,8 @@
 //! The integers of Emet in `mcore-ir` (Emet ADR 0144).
 //!
 //! An `Int` or a `Nat` is an exact integer of mimoid: an immediate when it fits in 63 bits,
-//! and a heap value otherwise. An operation takes a fast path on immediates and calls a
-//! helper function for the others. A fixed-width integer is a 64-bit integer whose value is
+//! and a heap value otherwise. mimoid makes the fast path on immediates for `+`, `-`, `*` and
+//! the comparisons, and its library calculates the rest (Emet ADR 0158). A fixed-width integer is a 64-bit integer whose value is
 //! in the range of its type; `Word` and `Word64` keep their 64 bits.
 
 use std::collections::BTreeSet;
@@ -35,8 +35,23 @@ pub(super) const STOPS: [&str; 4] = [
 const PREFIX: &str = "__emet_int_";
 const PAIR: &str = "__Tuple2";
 
-/// `10^18`: a chunk of the digits of `show`.
-const CHUNK: i64 = 1_000_000_000_000_000_000;
+/// The functions of mimoid on exact integers, with their numbers of parameters (mimoid ADR
+/// 0185). The `Integer` of Haskell uses them too.
+pub(super) const EXACT_BUILTINS: &[(&str, usize)] = &[
+    (EXACT_QUOT, 2),
+    (EXACT_REM, 2),
+    ("__exact_shl", 2),
+    ("__exact_shr", 2),
+    (EXACT_POW, 2),
+    ("__exact_bit_length", 1),
+    (EXACT_TO_DECIMAL, 1),
+    (EXACT_FROM_DECIMAL, 1),
+];
+const EXACT_QUOT: &str = "__exact_quot";
+const EXACT_REM: &str = "__exact_rem";
+const EXACT_POW: &str = "__exact_pow";
+const EXACT_TO_DECIMAL: &str = "__exact_to_decimal";
+pub(super) const EXACT_FROM_DECIMAL: &str = "__exact_from_decimal";
 
 fn var(name: &str) -> E {
     E::Var(name.to_owned())
@@ -96,11 +111,15 @@ fn helper(name: &str, args: Vec<E>) -> E {
     app(&format!("{PREFIX}{name}"), args)
 }
 
-fn stop(builtin: &str) -> E {
+fn builtin(name: &str, args: Vec<E>) -> E {
     E::BuiltinCall {
-        name: builtin.to_owned(),
-        args: Vec::new(),
+        name: name.to_owned(),
+        args,
     }
+}
+
+fn stop(name: &str) -> E {
+    builtin(name, Vec::new())
 }
 
 fn pair(a: E, b: E) -> E {
@@ -276,59 +295,20 @@ impl Builder {
         })
     }
 
-    fn add_sub(&mut self, op: P, x: E, y: E) -> E {
-        self.numbers(x, y, |b, x, y| {
-            let slow = ex(op, x.value.clone(), y.value.clone());
-            let fast = b.bind(p2(op, x.raw.clone(), y.raw.clone()), |_, sum| {
-                if_(fits(sum), immediate(var(sum)), slow.clone())
-            });
-            (fast, slow)
-        })
-    }
-
-    fn mul(&mut self, x: E, y: E) -> E {
-        self.numbers(x, y, |b, x, y| {
-            // The product of two factors in `-2^31 .. 2^31` fits in 64 bits.
-            let in_range = |n: &Number| match n.raw {
-                E::IntLit(n) => E::BoolLit((-(1 << 31)..1 << 31).contains(&n)),
-                _ => p2(
-                    P::ULt,
-                    p2(P::Add, n.raw.clone(), int(1 << 31)),
-                    int(1 << 32),
-                ),
-            };
-            let slow = ex(P::Mul, x.value.clone(), y.value.clone());
-            let fast = b.bind(p2(P::Mul, x.raw.clone(), y.raw.clone()), |_, product| {
-                if_(fits(product), immediate(var(product)), slow.clone())
-            });
-            (if_(and(in_range(x), in_range(y)), fast, slow.clone()), slow)
-        })
-    }
-
-    fn compare(&mut self, op: P, x: E, y: E) -> E {
-        self.numbers(x, y, |_, x, y| {
-            (
-                p2(op, x.raw.clone(), y.raw.clone()),
-                ex(op, x.value.clone(), y.value.clone()),
-            )
-        })
-    }
-
     /// `op` on `Int` and `Nat`.
     pub(super) fn exact_op(&mut self, op: PrimOp, mut args: Vec<E>) -> E {
         if op == PrimOp::Neg {
-            let x = args.remove(0);
-            return self.add_sub(P::Sub, small(0), x);
+            return ex(P::Sub, small(0), args.remove(0));
         }
         let y = args.remove(1);
         let x = args.remove(0);
         match op {
-            PrimOp::Add => self.add_sub(P::Add, x, y),
-            PrimOp::Sub => self.add_sub(P::Sub, x, y),
-            PrimOp::Mul => self.mul(x, y),
+            PrimOp::Add => ex(P::Add, x, y),
+            PrimOp::Sub => ex(P::Sub, x, y),
+            PrimOp::Mul => ex(P::Mul, x, y),
             PrimOp::Mod => self.divide("rem", x, y),
             PrimOp::Pow => helper("pow", vec![x, y]),
-            _ => self.compare(comparison(op), x, y),
+            _ => ex(comparison(op), x, y),
         }
     }
 
@@ -621,6 +601,14 @@ pub(super) fn builtin_call(
     if let Some(result) = b.calculate(name, &args) {
         return Some(result);
     }
+    if matches!(name, "Haskell.fromInteger" | "Haskell.toInteger") {
+        // An `Integer` of mimoid is the same exact integer.
+        return None;
+    }
+    if name == "Read.readInt" {
+        // The number is exact.
+        return None;
+    }
     if name.ends_with(".__compare") {
         // The method `compare` of a packed type: `-1`, `0` or `1`.
         return Some(immediate(call(args)));
@@ -794,7 +782,7 @@ impl Builder {
             if_(
                 is_small(x),
                 p1(P::IntToStr, raw(var(x))),
-                helper("show", vec![var(x)]),
+                builtin(EXACT_TO_DECIMAL, vec![var(x)]),
             )
         })
     }
@@ -1043,9 +1031,8 @@ fn collect_helpers(expr: &E, out: &mut BTreeSet<String>) {
 /// What a helper returns.
 fn returned(name: &str) -> FrontendValType {
     match name {
-        "clamp" | "to_i64" | "to_s64" | "to_u64" | "low64" | "last_bit" | "shift_l" | "shift_r"
+        "clamp" | "to_i64" | "to_s64" | "to_u64" | "low64" | "shift_l" | "shift_r"
         | "unsigned_shift_r" | "wrapping_shift_l" => FrontendValType::Scalar,
-        "show" | "show_go" | "divmod" => FrontendValType::HeapPtr,
         "list_clamp" | "list_tag" | "list_reverse" => FrontendValType::Unknown,
         _ => FrontendValType::SmallInt,
     }
@@ -1067,7 +1054,6 @@ fn build(name: &str) -> Option<FrontendFunc> {
         .iter()
         .map(|param| match *param {
             "k" => FrontendValType::Scalar,
-            "text" => FrontendValType::HeapPtr,
             "xs" | "done" => FrontendValType::Unknown,
             _ => number,
         })
@@ -1116,11 +1102,6 @@ fn low_bits(x: &str) -> E {
             p2(P::Add, raw(ex(P::Sub, var(x), p62())), int(1 << 62)),
         ),
     )
-}
-
-fn negate_if(b: &mut Builder, cond: E, x: &str) -> E {
-    let negated = b.exact_op(PrimOp::Neg, vec![var(x)]);
-    if_(cond, negated, var(x))
 }
 
 fn is_negative(x: &str) -> E {
@@ -1180,83 +1161,39 @@ fn body(name: &str, b: &mut Builder) -> Option<(Vec<&'static str>, E)> {
                 b.bind(low, |_, r| helper("to_u64", vec![var(r)])),
             )
         }
-        // The quotient and the remainder of `x >= 0` by `y > 0`. The divisor is doubled
-        // only when the double is not above `x`, so no value exceeds `x`.
-        "divmod" => {
-            let less = ex(P::Lt, var("x"), var("y"));
-            let once = ex(P::Lt, ex(P::Sub, var("x"), var("y")), var("y"));
-            let double = ex(P::Add, var("y"), var("y"));
-            let odd = pair(
-                ex(P::Add, ex(P::Add, var("q"), var("q")), small(1)),
-                ex(P::Sub, var("r"), var("y")),
-            );
-            let even = pair(ex(P::Add, var("q"), var("q")), var("r"));
-            let many = case_pair(
-                helper("divmod", vec![var("x"), double]),
-                "q",
-                "r",
-                if_(ex(P::Ge, var("r"), var("y")), odd, even),
-            );
-            let one = pair(small(1), ex(P::Sub, var("x"), var("y")));
-            (
-                vec!["x", "y"],
-                if_(less, pair(small(0), var("x")), if_(once, one, many)),
-            )
-        }
         "quot" | "rem" | "div" | "mod" => {
-            let ax = negate_if(b, is_negative("x"), "x");
-            let magnitudes = b.bind(ax, |b, ax| {
-                let ay = negate_if(b, is_negative("y"), "y");
-                b.bind(ay, |b, ay| {
-                    let result = match name {
-                        "quot" => {
-                            let signs = p2(P::Ne, is_negative("x"), is_negative("y"));
-                            negate_if(b, signs, "q")
-                        }
-                        "rem" => negate_if(b, is_negative("x"), "r"),
-                        "mod" => if_(
-                            and(is_negative("x"), ex(P::Ne, var("r"), small(0))),
-                            ex(P::Sub, var(ay), var("r")),
-                            var("r"),
-                        ),
-                        _ => {
-                            // The remainder of `div` is never negative.
-                            let next = ex(P::Add, var("q"), small(1));
-                            let up = and(is_negative("x"), ex(P::Ne, var("r"), small(0)));
-                            b.bind(if_(up, next, var("q")), |b, q| {
-                                let signs = p2(P::Ne, is_negative("x"), is_negative("y"));
-                                negate_if(b, signs, q)
-                            })
-                        }
-                    };
-                    case_pair(helper("divmod", vec![var(ax), var(ay)]), "q", "r", result)
-                })
-            });
+            let quot = || builtin(EXACT_QUOT, vec![var("x"), var("y")]);
+            let rem = || builtin(EXACT_REM, vec![var("x"), var("y")]);
+            // The remainder of `div` and `mod` is never negative.
+            let is_divisor_negative = || is_negative("y");
+            let result = match name {
+                "quot" => quot(),
+                "rem" => rem(),
+                "div" => {
+                    let next = |op| ex(op, var("q"), small(1));
+                    let fixed = if_(is_divisor_negative(), next(P::Add), next(P::Sub));
+                    let q = let_("q", quot(), if_(is_negative("r"), fixed, var("q")));
+                    let_("r", rem(), q)
+                }
+                _ => {
+                    let next = |op| ex(op, var("r"), var("y"));
+                    let fixed = if_(is_divisor_negative(), next(P::Sub), next(P::Add));
+                    let_("r", rem(), if_(is_negative("r"), fixed, var("r")))
+                }
+            };
             (
                 vec!["x", "y"],
-                guard(ex(P::Eq, var("y"), small(0)), DIVISION_BY_ZERO, magnitudes),
+                guard(ex(P::Eq, var("y"), small(0)), DIVISION_BY_ZERO, result),
             )
         }
-        "pow" => {
-            let is_odd = p2(P::Eq, helper("last_bit", vec![var("y")]), int(1));
-            let minus_one = if_(is_odd, small(-1), small(1));
-            let huge = guard(ex(P::Ge, var("y"), p63()), NUMERIC_OVERFLOW, {
-                let k = b.clamp(var("y"));
-                helper("pow_go", vec![var("x"), k, small(1)])
-            });
-            let other = if_(ex(P::Eq, var("x"), small(-1)), minus_one, huge);
-            let is_unit = p2(
-                P::BitOr,
-                ex(P::Eq, var("x"), small(0)),
-                ex(P::Eq, var("x"), small(1)),
-            );
-            let nonzero = if_(is_unit, var("x"), other);
-            let body = if_(ex(P::Eq, var("y"), small(0)), small(1), nonzero);
-            (
-                vec!["x", "y"],
-                guard(is_negative("y"), NUMERIC_OVERFLOW, body),
-            )
-        }
+        "pow" => (
+            vec!["x", "y"],
+            guard(
+                is_negative("y"),
+                NUMERIC_OVERFLOW,
+                builtin(EXACT_POW, vec![var("x"), var("y")]),
+            ),
+        ),
         // `x` and `y` of a fixed-width power. With a base other than `-1`, `0` and `1`, an
         // exponent above 64 leaves every range.
         "fixed_pow" => {
@@ -1271,66 +1208,6 @@ fn body(name: &str, b: &mut Builder) -> Option<(Vec<&'static str>, E)> {
                     above,
                     FIXED_OVERFLOW,
                     helper("pow", vec![var("x"), var("y")]),
-                ),
-            )
-        }
-        "last_bit" => {
-            let r = helper("rem", vec![var("x"), small(2)]);
-            (
-                vec!["x"],
-                if_(is_small("x"), p2(P::BitAnd, raw(var("x")), int(1)), raw(r)),
-            )
-        }
-        "pow_go" => {
-            let is_odd = p2(P::Eq, p2(P::BitAnd, var("k"), int(1)), int(1));
-            let product = if_(is_odd, ex(P::Mul, var("acc"), var("x")), var("acc"));
-            let rest = let_(
-                "half",
-                p2(P::AShr, var("k"), int(1)),
-                if_(
-                    p2(P::Eq, var("half"), int(0)),
-                    var("total"),
-                    helper(
-                        "pow_go",
-                        vec![ex(P::Mul, var("x"), var("x")), var("half"), var("total")],
-                    ),
-                ),
-            );
-            (vec!["x", "k", "acc"], let_("total", product, rest))
-        }
-        "show" => {
-            let digits = helper(
-                "show_go",
-                vec![ex(P::Sub, small(0), var("x")), E::StrLit(String::new())],
-            );
-            let negative = p2(P::Append, E::StrLit("-".to_owned()), digits);
-            let positive = helper("show_go", vec![var("x"), E::StrLit(String::new())]);
-            (
-                vec!["x"],
-                if_(
-                    is_small("x"),
-                    p1(P::IntToStr, raw(var("x"))),
-                    if_(is_negative("x"), negative, positive),
-                ),
-            )
-        }
-        // The digits of `x >= 0`, before `text`.
-        "show_go" => {
-            let first = p2(P::Append, p1(P::IntToStr, raw(var("x"))), var("text"));
-            // `10^18` more gives a leading `1` and all 18 digits.
-            let padded = p1(P::IntToStr, p2(P::Add, raw(var("r")), int(CHUNK)));
-            let digits = prim(P::StrSlice, vec![padded, int(1), int(18)]);
-            let rest = helper(
-                "show_go",
-                vec![var("q"), p2(P::Append, digits, var("text"))],
-            );
-            let split = helper("divmod", vec![var("x"), small(CHUNK)]);
-            (
-                vec!["x", "text"],
-                if_(
-                    ex(P::Lt, var("x"), small(CHUNK)),
-                    first,
-                    case_pair(split, "q", "r", rest),
                 ),
             )
         }

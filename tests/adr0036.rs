@@ -10,7 +10,7 @@ use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::explain::DiagnosticRegistry;
 use emet::json::JsonValue;
 use emet::lsp::LspServer;
-use emet::numeric::{BigInt, BigNat};
+use emet::numeric::{BigInt, BigNat, Unmetered};
 use emet::stdlib::{
     all_exported_signatures, lookup_qualified, parsed_stdlib_module, parsed_stdlib_modules,
     prelude_exports,
@@ -371,7 +371,7 @@ testJoinMapToNat = (
         ])
     );
 
-    let big_nat = BigNat::from_decimal("123456789012345678901234567890").unwrap();
+    let big_nat = BigNat::from_decimal("123456789012345678901234567890", &mut Unmetered).unwrap();
     assert_eq!(
         eval_main("b.emet", boundary_src, "testJoinMapToNat", &cfg).expect("testJoinMapToNat"),
         Value::Tuple(vec![
@@ -561,7 +561,7 @@ main = (
         "List.range",
         "__emet_text_singleton",
         // `String.fromInt` and `String.fromNat`.
-        "__emet_int_show",
+        "__exact_to_decimal",
         "String.fromRat",
         "__emet_text_intercalate",
         "String.map",

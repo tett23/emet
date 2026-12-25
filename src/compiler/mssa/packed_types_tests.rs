@@ -113,6 +113,7 @@ change c = c
         compare_vm_vals(
             VmVal::Text(TextSlice::new("x")),
             VmVal::String("x".to_owned()),
+            &mut StepLimit::new(1),
             &mut Ok,
         )
         .is_err()

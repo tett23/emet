@@ -4,7 +4,8 @@ use emet::eval::{EvalConfig, Value, compile_and_eval, eval_function};
 use emet::explain::DiagnosticRegistry;
 use emet::json::{DEFAULT_MAX_JSON_DEPTH, JsonValue, parse_json, parse_json_with_max_depth};
 use emet::numeric::{
-    BigInt, BigNat, BigRat, CoreType, NumericError, NumericValue, is_subtype, parse_numeric_literal,
+    BigInt, BigNat, BigRat, CoreType, NumericError, NumericValue, Unmetered, is_subtype,
+    parse_numeric_literal,
 };
 use emet::peg_json::{decode_peg_json, peg_ast_to_module};
 use emet::syntax::{parse_module, validate_source_bytes};
@@ -714,19 +715,20 @@ fn adr0001_a2_checks_numeric_widening_and_rejects_chained_comparisons() {
     ));
 
     // Exact arbitrary-precision arithmetic (no floats).
-    let huge = BigNat::from_decimal("123456789012345678901234567890").expect("huge BigNat");
+    let huge = BigNat::from_decimal("123456789012345678901234567890", &mut Unmetered)
+        .expect("huge BigNat");
     let two = BigNat::from_u64(2);
     assert_eq!(
-        huge.checked_mul(&two).unwrap().to_string(),
+        huge.checked_mul(&two, &mut Unmetered).unwrap().to_string(),
         "246913578024691357802469135780"
     );
     let r1 = BigRat::from_literal("0.1").expect("0.1");
     let r2 = BigRat::from_literal("0.2").expect("0.2");
     let r3 = BigRat::from_literal("0.3").expect("0.3");
-    assert_eq!(r1.checked_add(&r2).unwrap(), r3);
+    assert_eq!(r1.checked_add(&r2, &mut Unmetered).unwrap(), r3);
     assert_eq!(
         BigRat::from_literal("1e-3").unwrap(),
-        BigRat::new(BigInt::from_i64(1), BigNat::from_u64(1000)).unwrap()
+        BigRat::new(BigInt::from_i64(1), BigNat::from_u64(1000), &mut Unmetered).unwrap()
     );
 
     // Reject invalid numeric literals (.5, 1., 1E3).
@@ -774,7 +776,9 @@ calc = asRat 5 + (0.1 + 0.2)
     .expect("calc evaluates");
     assert_eq!(
         calc_res.value,
-        Value::Rat(BigRat::new(BigInt::from_i64(53), BigNat::from_u64(10)).unwrap())
+        Value::Rat(
+            BigRat::new(BigInt::from_i64(53), BigNat::from_u64(10), &mut Unmetered).unwrap()
+        )
     );
 
     // Reject chained non-associative comparisons (`1 < x < 3`).

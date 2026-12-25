@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::diagnostic::ByteRange;
 use crate::fixed_int::{self, BitsValue, FixedError, FixedTy};
 use crate::instances::Evidence;
-use crate::numeric::BigInt;
+use crate::numeric::{BigInt, WorkMeter};
 use crate::syntax::{BinOp, Expr, Spanned};
 use crate::typesys::{Ty, head_con_name};
 
@@ -276,28 +276,24 @@ pub(super) fn call(name: &str, args: &[RuntimeVal]) -> Option<EvalRes<RuntimeVal
 }
 
 /// Applies an integer function of the class `Integral`.
-pub(super) fn integral(name: &str, a: &RuntimeVal, b: &RuntimeVal) -> EvalRes<RuntimeVal> {
+pub(super) fn integral(
+    name: &str,
+    a: &RuntimeVal,
+    b: &RuntimeVal,
+    meter: &mut impl WorkMeter,
+) -> EvalRes<RuntimeVal> {
     let (a, b) = (expect_int(a)?, expect_int(b)?);
     let pair = |(q, r)| RuntimeVal::Tuple(fields![RuntimeVal::Int(q), RuntimeVal::Int(r)]);
-    let truncating = || a.div_rem_trunc(&b).map_err(map_num_err);
-    let euclidean = || fixed_int::div_mod(&a, &b).map_err(map_num_err);
-    Ok(match name {
-        "Integral.quot" => RuntimeVal::Int(truncating()?.0),
-        "Integral.rem" => RuntimeVal::Int(truncating()?.1),
-        "Integral.quotRem" => pair(truncating()?),
-        "Integral.div" => RuntimeVal::Int(euclidean()?.0),
-        "Integral.mod" => RuntimeVal::Int(euclidean()?.1),
-        "Integral.divMod" => pair(euclidean()?),
-        "Integral.gcd" => RuntimeVal::Int(BigInt::from_nat(a.magnitude().gcd(b.magnitude()))),
-        "Integral.lcm" => {
-            let gcd = a.magnitude().gcd(b.magnitude());
-            if gcd.is_zero() {
-                return Ok(RuntimeVal::Int(BigInt::zero()));
-            }
-            let (part, _) = a.magnitude().div_rem(&gcd).map_err(map_num_err)?;
-            let lcm = part.checked_mul(b.magnitude()).map_err(map_num_err)?;
-            RuntimeVal::Int(BigInt::from_nat(lcm))
-        }
+    let result = match name {
+        "Integral.quot" => a.div_rem_trunc(&b, meter).map(|n| RuntimeVal::Int(n.0)),
+        "Integral.rem" => a.div_rem_trunc(&b, meter).map(|n| RuntimeVal::Int(n.1)),
+        "Integral.quotRem" => a.div_rem_trunc(&b, meter).map(pair),
+        "Integral.div" => fixed_int::div_mod(&a, &b, meter).map(|n| RuntimeVal::Int(n.0)),
+        "Integral.mod" => fixed_int::div_mod(&a, &b, meter).map(|n| RuntimeVal::Int(n.1)),
+        "Integral.divMod" => fixed_int::div_mod(&a, &b, meter).map(pair),
+        "Integral.gcd" => a.gcd(&b, meter).map(RuntimeVal::Int),
+        "Integral.lcm" => a.lcm(&b, meter).map(RuntimeVal::Int),
         _ => unreachable!("`{name}` is no integer function"),
-    })
+    };
+    result.map_err(map_num_err)
 }

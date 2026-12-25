@@ -6,7 +6,9 @@
 //! the source text. A tree of an unknown shape is rejected with `E01014`; nothing here panics.
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::numeric::{
+    BigInt, BigNat, BigRat, NumericError, NumericValue, parse_nat_literal, parse_numeric_literal,
+};
 use crate::peg_json::{CstElementType, CstNode, PegSyntaxError};
 use crate::syntax::{
     Annotation, AnnotationArg, AnnotationValue, BinOp, CaseBranch, ClassMethodSig, CtorKind,
@@ -1373,29 +1375,20 @@ fn number_annotation(cx: &mut Cx<'_>, n: &CstNode, negative: bool) -> R<Annotati
     let raw = tok_text(cx, n, "Num")?;
     let span = cx.range(n)?;
     let sign = if negative { "-" } else { "" };
-    if is_rat_lexeme(&raw) {
-        match BigRat::from_literal(&raw) {
-            Ok(r) => Ok(AnnotationValue::Rat(if negative { r.negate() } else { r })),
-            Err(e) => {
-                cx.err(
-                    "E01009",
-                    span,
-                    format!("invalid rational `{sign}{raw}`: {e}"),
-                );
-                malformed_silent()
-            }
+    match parse_numeric_literal(&raw) {
+        Ok(NumericValue::Rat(r)) => Ok(AnnotationValue::Rat(if negative { r.negate() } else { r })),
+        Ok(n) => {
+            let i = n.widen_to_int().expect("an integer");
+            Ok(AnnotationValue::Int(if negative { i.negate() } else { i }))
         }
-    } else {
-        match BigInt::from_decimal(&raw) {
-            Ok(i) => Ok(AnnotationValue::Int(if negative { i.negate() } else { i })),
-            Err(e) => {
-                cx.err(
-                    "E01009",
-                    span,
-                    format!("invalid integer `{sign}{raw}`: {e}"),
-                );
-                malformed_silent()
-            }
+        Err(e) => {
+            let kind = if is_rat_lexeme(&raw) {
+                "rational"
+            } else {
+                "integer"
+            };
+            literal_error(cx, span, &format!("{kind} `{sign}{raw}`"), &e);
+            malformed_silent()
         }
     }
 }
@@ -2459,10 +2452,8 @@ fn type_expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
             if is_rat_lexeme(&raw) {
                 return non_effect_literal(cx, n);
             }
-            match BigInt::from_decimal(&raw) {
-                Ok(v) => Spanned::new(TypeExpr::IntLit(v), cx.range(t)?),
-                Err(_) => return Ok(None),
-            }
+            let v = int_literal(cx, t, &raw)?;
+            Spanned::new(TypeExpr::IntLit(v), cx.range(t)?)
         }
         "TLit" => return non_effect_literal(cx, n),
         "TUpper" | "TLower" => {
@@ -2516,14 +2507,12 @@ fn effect_lit(cx: &mut Cx<'_>, n: &CstNode) -> R<Option<Spanned<TypeExpr>>> {
                 match BigRat::from_literal(&raw) {
                     Ok(r) => TypeExpr::Lit(TypeLit::Rat(if neg { r.negate() } else { r })),
                     Err(err) => {
-                        cx.err("E01009", span, format!("invalid rational `{raw}`: {err}"));
+                        literal_error(cx, span, &format!("rational `{raw}`"), &err);
                         return Ok(None);
                     }
                 }
             } else {
-                let Ok(v) = BigInt::from_decimal(&raw) else {
-                    return Ok(None);
-                };
+                let v = int_literal(cx, t, &raw)?;
                 TypeExpr::IntLit(if neg { v.negate() } else { v })
             }
         }
@@ -2744,9 +2733,9 @@ fn pattern_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
                 "Num" => {
                     let raw = cx.text(t)?.to_owned();
                     if is_rat_lexeme(&raw) {
-                        Pattern::Rat(rat(&raw)?)
+                        Pattern::Rat(rat(cx, t, &raw)?)
                     } else {
-                        Pattern::Nat(nat(&raw)?)
+                        Pattern::Nat(nat(cx, t, &raw)?)
                     }
                 }
                 "CharLit" => Pattern::Char(char_value(cx, t)?),
@@ -2756,17 +2745,15 @@ fn pattern_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Pattern>> {
             }
         }
         "PNeg" => {
-            let raw = tok_text(
-                cx,
-                e.get(1)
-                    .copied()
-                    .map_or_else(|| malformed("negative pattern"), Ok)?,
-                "Num",
-            )?;
+            let t = e
+                .get(1)
+                .copied()
+                .map_or_else(|| malformed("negative pattern"), Ok)?;
+            let raw = tok_text(cx, t, "Num")?;
             if is_rat_lexeme(&raw) {
-                Pattern::NegRat(rat(&raw)?)
+                Pattern::NegRat(rat(cx, t, &raw)?)
             } else {
-                Pattern::NegNat(nat(&raw)?)
+                Pattern::NegNat(nat(cx, t, &raw)?)
             }
         }
         "PList" => Pattern::List(
@@ -3075,9 +3062,9 @@ fn expr_raw(cx: &mut Cx<'_>, n: &CstNode) -> R<Spanned<Expr>> {
                 "Num" => {
                     let raw = cx.text(t)?.to_owned();
                     if is_rat_lexeme(&raw) {
-                        Expr::Rat(rat(&raw)?)
+                        Expr::Rat(rat(cx, t, &raw)?)
                     } else {
-                        Expr::Nat(nat(&raw)?)
+                        Expr::Nat(nat(cx, t, &raw)?)
                     }
                 }
                 "CharLit" => Expr::Char(char_value(cx, t)?),
@@ -3278,12 +3265,33 @@ fn is_rat_lexeme(raw: &str) -> bool {
     raw.contains('.') || raw.contains('e') || raw.contains('E')
 }
 
-fn nat(raw: &str) -> R<BigNat> {
-    BigNat::from_decimal(raw).map_or_else(|_| malformed(format!("natural `{raw}`")), Ok)
+fn nat(cx: &mut Cx<'_>, t: &CstNode, raw: &str) -> R<BigNat> {
+    parse_nat_literal(raw).or_else(|err| {
+        let span = cx.range(t)?;
+        literal_error(cx, span, &format!("natural `{raw}`"), &err);
+        malformed_silent()
+    })
 }
 
-fn rat(raw: &str) -> R<BigRat> {
-    BigRat::from_literal(raw).map_or_else(|_| malformed(format!("rational `{raw}`")), Ok)
+fn int_literal(cx: &mut Cx<'_>, t: &CstNode, raw: &str) -> R<BigInt> {
+    nat(cx, t, raw).map(BigInt::from_nat)
+}
+
+fn rat(cx: &mut Cx<'_>, t: &CstNode, raw: &str) -> R<BigRat> {
+    BigRat::from_literal(raw).or_else(|err| {
+        let span = cx.range(t)?;
+        literal_error(cx, span, &format!("rational `{raw}`"), &err);
+        malformed_silent()
+    })
+}
+
+/// Reports a literal that has no value. The text of a literal that is too large is left out.
+fn literal_error(cx: &mut Cx<'_>, span: ByteRange, literal: &str, err: &NumericError) {
+    if matches!(err, NumericError::LiteralTooLarge { .. }) {
+        cx.err(err.code(), span, err.to_string());
+    } else {
+        cx.err("E01009", span, format!("invalid {literal}: {err}"));
+    }
 }
 
 fn string_value(cx: &mut Cx<'_>, t: &CstNode) -> R<String> {

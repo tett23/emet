@@ -17,7 +17,7 @@ use emet::ffi::{
     emet_load_memory_project, emet_program_free,
 };
 use emet::json::JsonValue;
-use emet::numeric::BigInt;
+use emet::numeric::{BigInt, Unmetered};
 use emet::typesys::check_project_with_provider;
 
 fn repo_root() -> PathBuf {
@@ -147,7 +147,9 @@ fn adr0035_i2_imported_function_runtime_resolves_its_own_imports() {
                 callback: Arc::new(move |_ctx: &mut HostCallContext<'_>, args: &[Value]| {
                     host_calls_ref.fetch_add(1, Ordering::Relaxed);
                     match args {
-                        [Value::Int(n)] => Ok(Value::Int(n.add(&BigInt::from_i64(5)))),
+                        [Value::Int(n)] => Ok(Value::Int(
+                            n.checked_add(&BigInt::from_i64(5), &mut Unmetered).unwrap(),
+                        )),
                         _ => Err(Box::new(Diagnostic::error(
                             DiagnosticCode::from_static("E02101"),
                             Span::new("<host>", 1, 1, ByteRange::new(0, 0)),

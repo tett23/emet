@@ -31,8 +31,10 @@ fn app(head: Ty, args: impl IntoIterator<Item = Ty>) -> Ty {
 /// it is a type that Emet knows without compiling a Haskell module.
 fn builtin_arity(canonical: &str) -> Option<usize> {
     match canonical {
-        "Prelude.Int" | "Prelude.Double" | "Prelude.Char" | "Prelude.Bool" | "Prelude.Ordering"
-        | UNIT | TEXT | BYTE_STRING => Some(0),
+        "Prelude.Int" | "Prelude.Integer" | "Prelude.Word" | "Prelude.Double" | "Prelude.Float"
+        | "Prelude.Char" | "Prelude.Bool" | "Prelude.Ordering" | UNIT | TEXT | BYTE_STRING => {
+            Some(0)
+        }
         LIST | "Prelude.Maybe" => Some(1),
         FN | "Prelude.Either" => Some(2),
         _ => {
@@ -53,8 +55,7 @@ pub(crate) fn builtin_type(segs: &[String]) -> Option<Ty> {
     let string = || app(con(LIST), [con("Prelude.Char")]);
     match (module.join(".").as_str(), name.as_str()) {
         // The synonyms of mimoid's `Prelude`.
-        ("Prelude", "Integer" | "Word") => Some(con("Prelude.Int")),
-        ("Prelude", "Float" | "Rational") => Some(con("Prelude.Double")),
+        ("Prelude", "Rational") => Some(con("Prelude.Double")),
         ("Prelude", "String" | "FilePath") => Some(string()),
         ("Prelude", "ShowS") => Some(app(con(FN), [string(), string()])),
         ("Prelude", _) => {
@@ -260,6 +261,7 @@ fn conversion(haskell: &Ty, emet: &Ty) -> Option<&'static str> {
         head == LIST && matches!(args.as_slice(), [Ty::Con(c)] if c == "Prelude.Char");
     Some(match (head.as_str(), emet) {
         ("Prelude.Int", Ty::Int | Ty::Nat) => "Int",
+        ("Prelude.Integer", Ty::Int | Ty::Nat) => "Integer",
         ("Prelude.Char", Ty::Char) => "Char",
         ("Prelude.Bool", Ty::Bool) => "Bool",
         ("Prelude.Ordering", Ty::Int | Ty::Nat) => "Ordering",

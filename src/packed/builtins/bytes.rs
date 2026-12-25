@@ -1,9 +1,10 @@
 use super::{
     PackedAtom, PackedRef, PackedResult, PackedValue, byte, byte_value, expect_bool,
     expect_byte_string, expect_char, expect_list, expect_string, index, offset, packed_error,
-    size_value,
+    packed_number_error, size_value,
 };
-use crate::numeric::BigInt;
+use crate::diagnostic::Diagnostic;
+use crate::numeric::{BigInt, WorkMeter};
 use crate::packed::ByteSlice;
 
 pub(super) fn byte_string<V: PackedValue>(
@@ -290,7 +291,11 @@ fn search<V: PackedValue>(op: &str, query: &[u8], view: &ByteSlice) -> V {
     V::from_packed(PackedAtom::Bool(result))
 }
 
-pub(super) fn char8<V: PackedValue>(op: &str, args: &[V]) -> PackedResult<V> {
+pub(super) fn char8<V: PackedValue>(
+    op: &str,
+    args: &[V],
+    meter: &mut impl WorkMeter,
+) -> PackedResult<V> {
     let to_latin1 = |ch: char| {
         u8::try_from(u32::from(ch)).map_err(|_| packed_error("Char8 requires a Latin-1 character"))
     };
@@ -371,14 +376,14 @@ pub(super) fn char8<V: PackedValue>(op: &str, args: &[V]) -> PackedResult<V> {
         ("unwords", [list]) => concat(list, b" ", false),
         ("readInt", [value]) => {
             let view = expect_byte_string(value)?;
-            Ok(V::from_packed(PackedAtom::Maybe(read_int(view).map(
-                |(number, rest)| {
+            Ok(V::from_packed(PackedAtom::Maybe(
+                read_int(view, meter)?.map(|(number, rest)| {
                     V::from_packed(PackedAtom::Tuple(vec![
                         V::from_packed(PackedAtom::Int(number)),
                         V::from_packed(PackedAtom::ByteString(rest)),
                     ]))
-                },
-            ))))
+                }),
+            )))
         }
         _ => Err(packed_error("invalid ByteString.Char8 builtin arguments")),
     }
@@ -391,21 +396,25 @@ fn char_at<V: PackedValue>(view: &ByteSlice, at: Option<usize>) -> V {
     ))
 }
 
-fn read_int(view: &ByteSlice) -> Option<(BigInt, ByteSlice)> {
+/// The number at the start of `view` and the rest of it. `None` when no number is there.
+fn read_int(
+    view: &ByteSlice,
+    meter: &mut impl WorkMeter,
+) -> Result<Option<(BigInt, ByteSlice)>, Box<Diagnostic>> {
     let bytes = view.as_slice();
     let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    let digits = bytes
-        .get(sign..)?
+    let digits = bytes[sign..]
         .iter()
         .take_while(|b| b.is_ascii_digit())
         .count();
     if digits == 0 {
-        return None;
+        return Ok(None);
     }
     let end = sign + digits;
-    let raw = std::str::from_utf8(&bytes[..end]).ok()?;
-    let parsed = BigInt::from_decimal(raw.strip_prefix('+').unwrap_or(raw)).ok()?;
-    Some((parsed, view.slice(end, bytes.len())))
+    let raw = std::str::from_utf8(&bytes[..end]).expect("ASCII digits");
+    let parsed = BigInt::from_decimal(raw.strip_prefix('+').unwrap_or(raw), meter)
+        .map_err(|err| packed_number_error(&err))?;
+    Ok(Some((parsed, view.slice(end, bytes.len()))))
 }
 
 pub(crate) fn show_bytes(value: &ByteSlice) -> String {

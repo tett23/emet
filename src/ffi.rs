@@ -22,11 +22,11 @@ use crate::embed::{
     lint_project_with_options, references_at_with_options, rename_at_with_options,
     semantic_tokens_with_options, type_definition_at_with_options,
 };
-use crate::eval::{EvalConfig, HostEffectHandler, Value};
+use crate::eval::{DEFAULT_STEP_LIMIT, EvalConfig, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
 use crate::json::JsonValue;
 use crate::lsp::{annotation_to_json, annotation_value_to_json};
-use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::numeric::{BigInt, BigNat, BigRat, NumericError, RatLimit, StepLimit};
 use crate::syntax::{Annotation, Decl, ImportItems, ImportTarget, parse_module_recover};
 
 /// Heap-allocated byte buffer transferred across the C ABI boundary.
@@ -1453,7 +1453,13 @@ fn value_to_json(val: &Value) -> JsonValue {
     }
 }
 
+/// The value of `val`. The numbers in it have the limits of a run with the default
+/// configuration.
 fn json_to_value(val: &JsonValue) -> Result<Value, String> {
+    json_part_to_value(val, &mut StepLimit::new(DEFAULT_STEP_LIMIT))
+}
+
+fn json_part_to_value(val: &JsonValue, meter: &mut StepLimit) -> Result<Value, String> {
     match val {
         JsonValue::Null => Ok(Value::Unit),
         JsonValue::Bool(b) => Ok(Value::Bool(*b)),
@@ -1463,7 +1469,7 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
             } else if let Ok(u) = raw.parse::<u64>() {
                 Ok(Value::Nat(BigNat::from_u64(u)))
             } else {
-                BigInt::from_decimal(raw)
+                BigInt::from_decimal(raw, meter)
                     .map(Value::Int)
                     .map_err(|e| format!("invalid CBOR integer `{raw}`: {e}"))
             }
@@ -1472,7 +1478,7 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
         JsonValue::Array(xs) => {
             let mut out = Vec::with_capacity(xs.len());
             for x in xs {
-                out.push(json_to_value(x)?);
+                out.push(json_part_to_value(x, meter)?);
             }
             Ok(Value::List(out))
         }
@@ -1505,17 +1511,19 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                     .ok_or_else(|| "expected UTF-8 string in $text".into());
             }
             if let Some(nat_str) = val.get("$nat").and_then(JsonValue::as_str) {
-                return BigNat::from_decimal(nat_str)
+                return BigNat::from_decimal(nat_str, meter)
                     .map(Value::Nat)
                     .map_err(|e| format!("invalid $nat `{nat_str}`: {e}"));
             }
             if let Some(int_str) = val.get("$int").and_then(JsonValue::as_str) {
-                return BigInt::from_decimal(int_str)
+                return BigInt::from_decimal(int_str, meter)
                     .map(Value::Int)
                     .map_err(|e| format!("invalid $int `{int_str}`: {e}"));
             }
             if let Some(rat_str) = val.get("$rat").and_then(JsonValue::as_str) {
-                return parse_rat_str(rat_str).map(Value::Rat);
+                return parse_rat_str(rat_str, meter)
+                    .map(Value::Rat)
+                    .map_err(|e| format!("invalid $rat `{rat_str}`: {e}"));
             }
             if let Some(ch_str) = val.get("$char").and_then(JsonValue::as_str) {
                 let mut chars = ch_str.chars();
@@ -1530,7 +1538,7 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
             if let Some(tuple_arr) = val.get("$tuple").and_then(JsonValue::as_array) {
                 let mut out = Vec::with_capacity(tuple_arr.len());
                 for x in tuple_arr {
-                    out.push(json_to_value(x)?);
+                    out.push(json_part_to_value(x, meter)?);
                 }
                 return Ok(Value::Tuple(out));
             }
@@ -1594,7 +1602,7 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
                 }
                 let mut fields = Vec::with_capacity(raw_fields.len());
                 for f in raw_fields {
-                    fields.push(json_to_value(f)?);
+                    fields.push(json_part_to_value(f, meter)?);
                 }
                 return Ok(Value::Data {
                     type_name,
@@ -1609,19 +1617,22 @@ fn json_to_value(val: &JsonValue) -> Result<Value, String> {
     }
 }
 
-fn parse_rat_str(raw: &str) -> Result<BigRat, String> {
-    if let Some((num_s, den_s)) = raw.split_once('/') {
-        let num = BigInt::from_decimal(num_s.trim())
-            .map_err(|e| format!("invalid $rat numerator `{num_s}`: {e}"))?;
-        let den = BigNat::from_decimal(den_s.trim())
-            .map_err(|e| format!("invalid $rat denominator `{den_s}`: {e}"))?;
-        return BigRat::new(num, den).map_err(|e| format!("invalid $rat `{raw}`: {e}"));
+/// Reads `$rat`: a fraction, or a decimal number. An exponent can make a large number from a
+/// short text, so the parts of a number with one have the limit of a literal.
+pub(crate) fn parse_rat_str(raw: &str, meter: &mut StepLimit) -> Result<BigRat, NumericError> {
+    if let Some((num, den)) = raw.split_once('/') {
+        let num = BigInt::from_decimal(num.trim(), meter)?;
+        let den = BigNat::from_decimal(den.trim(), meter)?;
+        return BigRat::new(num, den, meter);
     }
-    if let Some(rest) = raw.strip_prefix('-') {
-        let r = BigRat::from_literal(rest).map_err(|e| format!("invalid $rat `{raw}`: {e}"))?;
-        return Ok(r.negate());
-    }
-    BigRat::from_literal(raw).map_err(|e| format!("invalid $rat `{raw}`: {e}"))
+    let limit = if raw.contains('e') {
+        RatLimit::Literal
+    } else {
+        RatLimit::Value
+    };
+    let digits = raw.strip_prefix('-');
+    let r = BigRat::from_decimal(digits.unwrap_or(raw), limit, meter)?;
+    Ok(if digits.is_some() { r.negate() } else { r })
 }
 
 fn pos_to_json(p: IdePosition) -> JsonValue {

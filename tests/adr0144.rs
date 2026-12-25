@@ -21,7 +21,7 @@ use emet::embed::{
     HostEffectSpec, HostModuleSpec, LoadedProgram, MeteringMode, ResourceLimits, TrapMode,
 };
 use emet::eval::{EvalConfig, Value, compile_and_eval};
-use emet::numeric::BigInt;
+use emet::numeric::{BigInt, Unmetered};
 use emet::syntax::parse_module;
 use wasmtime::wasmtime;
 
@@ -910,17 +910,18 @@ fn adr0144_i13_constant_overflow_is_reported() {
     assert_check(&id, "Int8", "f (1 % 0)", &[]);
 }
 
-/// The integers next to the ends of the immediates and of the machine integers.
+/// The integers next to the ends of the immediates and of the machine integers, and larger ones.
 fn boundaries() -> Vec<BigInt> {
-    let one = BigInt::from_i64(1);
     let mut out = Vec::new();
-    for exponent in [31, 62, 63, 64] {
-        let power = (0..exponent).fold(one.clone(), |n, _| n.add(&n));
-        for n in [
-            power.add(&BigInt::from_i64(-1)),
-            power.clone(),
-            power.add(&one),
-        ] {
+    // Beyond 4096 bits: Emet ADR 0158, A3.
+    for exponent in [31, 62, 63, 64, 2047, 4095, 4096, 4097, 19_200] {
+        let power = BigInt::from_i64(2)
+            .checked_pow(&BigInt::from_i64(exponent), &mut Unmetered)
+            .expect("a power");
+        for offset in [-1, 0, 1] {
+            let n = power
+                .checked_add(&BigInt::from_i64(offset), &mut Unmetered)
+                .expect("a number");
             out.push(n.negate());
             out.push(n);
         }
@@ -1108,11 +1109,9 @@ f c = c ? y : 0
 #[test]
 fn adr0144_i2_overflow_and_division_by_zero_stop() {
     let pow = function("Int -> Int -> Int", "x y = x ** y");
-    let max = "((2 ** 4095 - 1) + 2 ** 4095)";
     assert_rows(&[
-        (&pow, "Int", "f 2 4096", stops("E04104")),
+        (&pow, "Int", "f 2 (2 ** 40)", stops("E04104")),
         (&pow, "Int", "f 2 (-1)", stops("E02101")),
-        ("", "Int", &format!("{max} + 1"), stops("E04104")),
         ("", "Int", "div 1 0", stops("E04103")),
         ("", "Int", "1 % 0", stops("E04103")),
         ("", "Int", "mod (2 ** 100) 0", stops("E04103")),
@@ -1793,7 +1792,7 @@ impl std::fmt::Display for Case {
 
 /// `n` as a value that the host passes.
 fn host_integer(n: i128) -> Value {
-    Value::Int(BigInt::from_decimal(&n.to_string()).expect("an integer"))
+    Value::Int(BigInt::from_decimal(&n.to_string(), &mut Unmetered).expect("an integer"))
 }
 
 /// `actual` for each case that differs from what is expected.

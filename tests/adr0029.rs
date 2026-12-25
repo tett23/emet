@@ -295,7 +295,7 @@ fn adr0029_i1_all_fuzz_targets_survive_empty_boundary_and_max_len_inputs() {
 
     // MCOR depth 4097 > MCORE_MAX_EXPR_DEPTH and malformed exact-int words > MAX_EXACT_INT_WORDS
     assert_eq!(MCORE_MAX_EXPR_DEPTH, 4096);
-    assert_eq!(MAX_EXACT_INT_WORDS, 64);
+    assert_eq!(MAX_EXACT_INT_WORDS, 65_536);
     let mut fake_mcor = Vec::new();
     fake_mcor.extend_from_slice(MCORE_BIN_MAGIC);
     fake_mcor.extend_from_slice(&MCORE_IR_SCHEMA_VERSION_V2.to_le_bytes());

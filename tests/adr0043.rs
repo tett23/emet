@@ -9,7 +9,7 @@ use emet::diagnostic::{Diagnostic, DiagnosticBag, DiagnosticCode};
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::json::JsonValue;
 use emet::lsp::LspServer;
-use emet::numeric::{BigInt, BigRat};
+use emet::numeric::{BigInt, BigRat, Unmetered};
 use emet::stdlib::{
     all_exported_signatures, lookup_qualified, parsed_stdlib_module, parsed_stdlib_modules,
     prelude_exports,
@@ -508,7 +508,7 @@ testMonadic = (
             int_v(7),
             Value::Rat(
                 BigRat::from_int(BigInt::from_i64(1))
-                    .checked_div(&BigRat::from_int(BigInt::from_i64(2)))
+                    .checked_div(&BigRat::from_int(BigInt::from_i64(2)), &mut Unmetered)
                     .unwrap()
             ),
             Value::Tuple(vec![int_v(-2), int_v(-1)]),

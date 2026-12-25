@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode};
 use crate::fixed_int::{self, FixedError, FixedTy};
-use crate::numeric::{BigInt, NumericError, join_numeric_tier};
+use crate::numeric::{BigInt, NumericError, Unmetered, join_numeric_tier};
 use crate::syntax::{BinOp, EqBody, Expr, FunEq, GuardCond, Pattern, Spanned, WhereItem};
 
 use super::{
@@ -1193,14 +1193,36 @@ impl Constants<'_, '_> {
 }
 
 /// The result of an operator on `Int` and `Nat`. `None` for an operator whose result is no
-/// integer.
+/// integer, and when an operand or the result has more than 4096 bits, which the program
+/// calculates when it runs.
 fn exact(op: BinOp, lhs: &BigInt, rhs: &BigInt) -> Option<Result<BigInt, NumericError>> {
-    Some(match op {
-        BinOp::Add => lhs.checked_add(rhs),
-        BinOp::Sub => lhs.checked_sub(rhs),
-        BinOp::Mul => lhs.checked_mul(rhs),
-        BinOp::Mod => lhs.div_rem_trunc(rhs).map(|(_, rem)| rem),
-        BinOp::Pow => lhs.checked_pow(rhs),
+    const MAX_BITS: u64 = 4096;
+    let (lhs_bits, rhs_bits) = (lhs.magnitude().bit_len(), rhs.magnitude().bit_len());
+    if lhs_bits.max(rhs_bits) > MAX_BITS {
+        return None;
+    }
+    let meter = &mut Unmetered;
+    let result = match op {
+        BinOp::Add => lhs.checked_add(rhs, meter),
+        BinOp::Sub => lhs.checked_sub(rhs, meter),
+        BinOp::Mul => lhs.checked_mul(rhs, meter),
+        BinOp::Mod => lhs.div_rem_trunc(rhs, meter).map(|(_, rem)| rem),
+        BinOp::Pow => {
+            // The fewest bits of the power.
+            let bits = rhs.magnitude().to_u64().and_then(|n| {
+                let bits = lhs_bits.checked_sub(1)?.checked_mul(n);
+                Some(bits.unwrap_or(u64::MAX))
+            });
+            if !rhs.is_neg() && lhs_bits > 1 && bits.is_none_or(|bits| bits >= MAX_BITS) {
+                return None;
+            }
+            lhs.checked_pow(rhs, meter)
+        }
         _ => return None,
-    })
+    };
+    let is_small = |n: &BigInt| n.magnitude().bit_len() <= MAX_BITS;
+    if result.as_ref().is_ok_and(|n| !is_small(n)) {
+        return None;
+    }
+    Some(result)
 }

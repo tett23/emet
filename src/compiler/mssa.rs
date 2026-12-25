@@ -21,7 +21,9 @@ use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
 use crate::fixed_int::{self, FixedError, FixedTy};
-use crate::numeric::{BigInt, BigNat, BigRat, NumericError, NumericValue};
+use crate::numeric::{
+    BigInt, BigNat, BigRat, NumericError, NumericValue, StepLimit, Unmetered, WorkMeter,
+};
 use crate::packed::builtins::{dispatch_packed_builtin, vm_builtin};
 use crate::packed::{ByteSlice, TextSlice};
 use crate::syntax::{BinOp, TypeExpr};
@@ -1197,6 +1199,7 @@ enum VmIntrinsic {
         list: bool,
     },
     ReadInt,
+    ReadNat,
     /// A function of `std::Int` or `std::Word` with a fixed width.
     FixedWidth(&'static str, usize),
     /// The conversion of an `Int` or a `Nat` to a fixed-width integer.
@@ -1223,6 +1226,7 @@ impl VmIntrinsic {
             | Self::Optional
             | Self::AlternativeFold { .. }
             | Self::ReadInt
+            | Self::ReadNat
             | Self::StringLength => 1,
             Self::MfixReader
             | Self::PureFeedback
@@ -1335,6 +1339,7 @@ impl VmIntrinsic {
             "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
             "Alternative.optional" => Self::Optional,
             "Read.readInt" | "Int.__read" => Self::ReadInt,
+            "Nat.__read" => Self::ReadNat,
             "String.length" => Self::StringLength,
             _ if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 Self::CategoryKleisliId(monad)
@@ -1553,7 +1558,10 @@ impl<'a> Vm<'a> {
         // Both operands are evaluated before the comparison.
         let x = self.force(x, depth)?;
         let y = self.force(y, depth)?;
-        let order = compare_vm_vals(x, y, &mut |val| self.force(val, depth))?;
+        let mut meter = self.remaining_steps();
+        let order = compare_vm_vals(x, y, &mut meter, &mut |val| self.force(val, depth));
+        self.steps += meter.spent();
+        let order = order?;
         Ok(VmVal::Bool(match op {
             PrimOp::Eq => order.is_eq(),
             PrimOp::Ne => order.is_ne(),
@@ -1577,7 +1585,12 @@ impl<'a> Vm<'a> {
         let tail = self.force_keeping_lazy(tail, depth)?;
         match tail {
             VmVal::Lazy(_) | VmVal::LazyCons(_) => Ok(VmVal::LazyCons(Rc::new((head, tail)))),
-            tail => eval_vm_prim(PrimOp::Cons, OperandRepr::Other, &[head, tail]),
+            tail => eval_vm_prim(
+                PrimOp::Cons,
+                OperandRepr::Other,
+                &[head, tail],
+                &mut Unmetered,
+            ),
         }
     }
 
@@ -1655,10 +1668,12 @@ impl<'a> Vm<'a> {
         depth: usize,
     ) -> Result<VmVal, Box<Diagnostic>> {
         self.check_call_depth(depth)?;
-        dispatch_packed_builtin(name, args, |callback, args| {
+        let mut meter = self.remaining_steps();
+        let result = dispatch_packed_builtin(name, args, &mut meter, |callback, args| {
             self.call_packed_callback(callback.clone(), args, depth + 1)
-        })
-        .unwrap_or_else(|| Err(vm_err("E02102", format!("undefined function `{name}`"))))
+        });
+        self.steps += meter.spent();
+        result.unwrap_or_else(|| Err(vm_err("E02102", format!("undefined function `{name}`"))))
     }
 
     fn call_packed_callback(
@@ -1711,6 +1726,35 @@ impl<'a> Vm<'a> {
         }
         self.max_depth = self.max_depth.max(depth);
         Ok(())
+    }
+
+    /// The meter of a calculation on large numbers.
+    fn remaining_steps(&self) -> StepLimit {
+        StepLimit::new(self.config.step_limit.saturating_sub(self.steps))
+    }
+
+    /// Runs `calculate` and counts its steps.
+    fn metered<T>(
+        &mut self,
+        calculate: impl FnOnce(&mut StepLimit) -> Result<T, NumericError>,
+    ) -> Result<T, Box<Diagnostic>> {
+        let mut meter = self.remaining_steps();
+        let result = calculate(&mut meter);
+        self.steps += meter.spent();
+        result.map_err(map_num_err)
+    }
+
+    /// The number that `read` finds, in `Just`, or `Nothing` when the text is no number.
+    fn read_number<T>(
+        &mut self,
+        read: impl FnOnce(&mut StepLimit) -> Result<T, NumericError>,
+        value: fn(T) -> VmVal,
+    ) -> Result<VmVal, Box<Diagnostic>> {
+        let number = self.metered(|meter| match read(meter) {
+            Err(NumericError::InvalidLiteral(_)) => Ok(None),
+            number => number.map(Some),
+        })?;
+        Ok(bytes::maybe(number.map(value)))
     }
 
     fn step(&mut self) -> Result<(), Box<Diagnostic>> {
@@ -1848,11 +1892,17 @@ impl<'a> Vm<'a> {
         match (intrinsic, args.as_slice()) {
             (VmIntrinsic::ShowValue, [value]) => {
                 let value = vm_to_value(value.clone());
-                Ok(VmVal::String(crate::eval::show_value(&value)))
+                self.metered(|meter| crate::eval::show_value_metered(&value, meter))
+                    .map(VmVal::String)
             }
-            (VmIntrinsic::ReadInt, [VmVal::String(value)]) => Ok(bytes::maybe(
-                BigInt::from_decimal(value.trim()).ok().map(VmVal::Int),
-            )),
+            (VmIntrinsic::ReadInt, [VmVal::String(value)]) => self.read_number(
+                |meter| BigInt::from_decimal(value.trim(), meter),
+                VmVal::Int,
+            ),
+            (VmIntrinsic::ReadNat, [VmVal::String(value)]) => self.read_number(
+                |meter| BigNat::from_decimal(value.trim(), meter),
+                VmVal::Nat,
+            ),
             (VmIntrinsic::ToFixed(ty), [value]) => {
                 let value = vm_int(value).ok_or_else(|| not_an_integer("conversion"))?;
                 ty.in_range(value)
@@ -2063,7 +2113,10 @@ impl<'a> Vm<'a> {
                                 let val = self.force(regs[*r].clone(), depth)?;
                                 vals.push(self.force_list_spine(val, depth)?);
                             }
-                            regs[*dst] = eval_vm_prim(*op, *repr, &vals)?;
+                            let mut meter = self.remaining_steps();
+                            let result = eval_vm_prim(*op, *repr, &vals, &mut meter);
+                            self.steps += meter.spent();
+                            regs[*dst] = result?;
                         }
                         SsaInst::AllocCon {
                             dst,
@@ -2191,7 +2244,10 @@ impl<'a> Vm<'a> {
                         }
                         SsaInst::CheckAlt { dst, src, pat } => {
                             let v = self.force(regs[*src].clone(), depth)?;
-                            let matched = match_alt_tag(&v, pat)?;
+                            let mut meter = self.remaining_steps();
+                            let matched = match_alt_tag(&v, pat, &mut meter);
+                            self.steps += meter.spent();
+                            let matched = matched?;
                             regs[*dst] = VmVal::Bool(matched);
                         }
                         SsaInst::LoadField {
@@ -2620,12 +2676,7 @@ fn to_numeric(val: &VmVal) -> Option<NumericValue> {
 }
 
 fn map_num_err(err: NumericError) -> Box<Diagnostic> {
-    let code = match err {
-        NumericError::DivisionByZero => "E04103",
-        NumericError::MagnitudeLimitExceeded => "E04104",
-        NumericError::InvalidLiteral(_) | NumericError::NegativeExponent => "E02101",
-    };
-    vm_err(code, err.to_string())
+    vm_err(err.code(), err.to_string())
 }
 
 /// The value of an arithmetic operator whose result has the type `ty`. `None` for another
@@ -2688,7 +2739,12 @@ fn fixed_err(err: FixedError) -> Box<Diagnostic> {
     }
 }
 
-fn eval_vm_prim(op: PrimOp, repr: OperandRepr, args: &[VmVal]) -> Result<VmVal, Box<Diagnostic>> {
+fn eval_vm_prim(
+    op: PrimOp,
+    repr: OperandRepr,
+    args: &[VmVal],
+    meter: &mut impl WorkMeter,
+) -> Result<VmVal, Box<Diagnostic>> {
     if let OperandRepr::Fixed { ty, .. } = repr
         && let Some(result) = eval_fixed_prim(op, ty, args)
     {
@@ -2732,7 +2788,19 @@ fn eval_vm_prim(op: PrimOp, repr: OperandRepr, args: &[VmVal]) -> Result<VmVal, 
             let (Some(a), Some(b)) = (to_numeric(lhs), to_numeric(rhs)) else {
                 return Err(vm_err("E02101", "numeric operation on non-number"));
             };
-            eval_numeric_binop(op, a, b).map_err(map_num_err)
+            let value = match op {
+                PrimOp::Add => a.checked_add(&b, meter),
+                PrimOp::Sub => a.checked_sub(&b, meter),
+                PrimOp::Mul => a.checked_mul(&b, meter),
+                PrimOp::Div => a.checked_div(&b, meter),
+                PrimOp::Mod => a.checked_rem(&b, meter),
+                _ => a.checked_pow(&b, meter),
+            };
+            Ok(match value.map_err(map_num_err)? {
+                NumericValue::Nat(n) => VmVal::Nat(n),
+                NumericValue::Int(n) => VmVal::Int(n),
+                NumericValue::Rat(n) => VmVal::Rat(n),
+            })
         }
         PrimOp::Neg
         | PrimOp::Eq
@@ -2742,80 +2810,6 @@ fn eval_vm_prim(op: PrimOp, repr: OperandRepr, args: &[VmVal]) -> Result<VmVal, 
         | PrimOp::Gt
         | PrimOp::Ge
         | PrimOp::Compare => unreachable!("compared by `Vm::compare`"),
-    }
-}
-
-fn eval_numeric_binop(op: PrimOp, a: NumericValue, b: NumericValue) -> Result<VmVal, NumericError> {
-    match op {
-        PrimOp::Add => match (&a, &b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_add(y)?)),
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
-                Ok(VmVal::Rat(a.widen_to_rat().checked_add(&b.widen_to_rat())?))
-            }
-            _ => Ok(VmVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_add(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        PrimOp::Sub => match (&a, &b) {
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
-                Ok(VmVal::Rat(a.widen_to_rat().checked_sub(&b.widen_to_rat())?))
-            }
-            (NumericValue::Nat(x), NumericValue::Nat(y)) if x >= y => {
-                Ok(VmVal::Nat(x.sub_nonneg(y).expect("x >= y")))
-            }
-            _ => Ok(VmVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_sub(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        PrimOp::Mul => match (&a, &b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_mul(y)?)),
-            (NumericValue::Rat(_), _) | (_, NumericValue::Rat(_)) => {
-                Ok(VmVal::Rat(a.widen_to_rat().checked_mul(&b.widen_to_rat())?))
-            }
-            _ => Ok(VmVal::Int(
-                a.widen_to_int()
-                    .expect("not rat")
-                    .checked_mul(&b.widen_to_int().expect("not rat"))?,
-            )),
-        },
-        PrimOp::Div => Ok(VmVal::Rat(a.widen_to_rat().checked_div(&b.widen_to_rat())?)),
-        PrimOp::Mod => match (a, b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => {
-                let (_, rem) = x.div_rem(&y)?;
-                Ok(VmVal::Nat(rem))
-            }
-            (x, y) => {
-                let ix = x.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "`%` requires Nat or Int operands".to_owned(),
-                ))?;
-                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "`%` requires Nat or Int operands".to_owned(),
-                ))?;
-                let (_, rem) = ix.div_rem_trunc(&iy)?;
-                Ok(VmVal::Int(rem))
-            }
-        },
-        PrimOp::Pow => match (a, b) {
-            (NumericValue::Nat(x), NumericValue::Nat(y)) => Ok(VmVal::Nat(x.checked_pow(&y)?)),
-            (NumericValue::Rat(x), y) => {
-                let exp = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "exponent must be integer".to_owned(),
-                ))?;
-                Ok(VmVal::Rat(x.checked_pow(&exp)?))
-            }
-            (x, y) => {
-                let ix = x.widen_to_int().expect("not rat");
-                let iy = y.widen_to_int().ok_or(NumericError::InvalidLiteral(
-                    "exponent must be integer".to_owned(),
-                ))?;
-                Ok(VmVal::Int(ix.checked_pow(&iy)?))
-            }
-        },
-        _ => unreachable!(),
     }
 }
 
@@ -2838,6 +2832,7 @@ impl VmComparison {
 fn compare_vm_vals(
     a: VmVal,
     b: VmVal,
+    meter: &mut StepLimit,
     force: &mut dyn FnMut(VmVal) -> Result<VmVal, Box<Diagnostic>>,
 ) -> Result<Ordering, Box<Diagnostic>> {
     let mut pending = vec![VmComparison::values(a, b)];
@@ -2846,7 +2841,7 @@ fn compare_vm_vals(
             VmComparison::Rest(order) => order,
             VmComparison::Values(pair) => {
                 let (a, b) = *pair;
-                compare_vm_heads(force(a)?, force(b)?, &mut pending)?
+                compare_vm_heads(force(a)?, force(b)?, meter, &mut pending)?
             }
         };
         if order != Ordering::Equal {
@@ -2860,6 +2855,7 @@ fn compare_vm_vals(
 fn compare_vm_heads(
     a: VmVal,
     b: VmVal,
+    meter: &mut StepLimit,
     pending: &mut Vec<VmComparison>,
 ) -> Result<Ordering, Box<Diagnostic>> {
     fn all(
@@ -2874,7 +2870,7 @@ fn compare_vm_heads(
         Ok(Ordering::Equal)
     }
     if let (Some(na), Some(nb)) = (to_numeric(&a), to_numeric(&b)) {
-        return Ok(na.cmp(&nb));
+        return na.checked_cmp(&nb, meter).map_err(map_num_err);
     }
     match (a, b) {
         (VmVal::Unit, VmVal::Unit) => Ok(Ordering::Equal),
@@ -2888,10 +2884,10 @@ fn compare_vm_heads(
         }
         (VmVal::Text(x), VmVal::Text(y)) => Ok(x.as_str().cmp(y.as_str())),
         (VmVal::Bytes(x), b @ VmVal::Data { .. }) => {
-            compare_vm_heads(bytes::as_vm_data(&x), b, pending)
+            compare_vm_heads(bytes::as_vm_data(&x), b, meter, pending)
         }
         (a @ VmVal::Data { .. }, VmVal::Bytes(y)) => {
-            compare_vm_heads(a, bytes::as_vm_data(&y), pending)
+            compare_vm_heads(a, bytes::as_vm_data(&y), meter, pending)
         }
         (
             VmVal::HostOpaque {
@@ -2959,7 +2955,11 @@ fn split_vm_list(list: VmVal) -> Option<(VmVal, VmVal)> {
     }
 }
 
-fn match_alt_tag(val: &VmVal, pat: &CoreAltTag) -> Result<bool, Box<Diagnostic>> {
+fn match_alt_tag(
+    val: &VmVal,
+    pat: &CoreAltTag,
+    meter: &mut StepLimit,
+) -> Result<bool, Box<Diagnostic>> {
     match (val, pat) {
         (VmVal::Bool(b), CoreAltTag::Ctor { ctor_name, .. }) => {
             Ok((*b && ctor_name == "True") || (!*b && ctor_name == "False"))
@@ -2978,7 +2978,7 @@ fn match_alt_tag(val: &VmVal, pat: &CoreAltTag) -> Result<bool, Box<Diagnostic>>
         (VmVal::LazyCons(_), CoreAltTag::ListCons) => Ok(true),
         (v, CoreAltTag::Lit(lit)) => {
             let lv = lit_to_vm(lit);
-            let order = compare_vm_vals(v.clone(), lv, &mut Ok)?;
+            let order = compare_vm_vals(v.clone(), lv, meter, &mut Ok)?;
             Ok(order == Ordering::Equal)
         }
         _ => Ok(false),

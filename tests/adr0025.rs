@@ -25,7 +25,6 @@ use emet::ffi::{
     emet_load_memory_project, emet_program_free,
 };
 use emet::json::JsonValue;
-use emet::numeric::BigInt;
 use emet::run_cli;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -285,7 +284,7 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
     let v2_mod = FrontendCoreModule::from_binary_bytes(&v2_bytes).expect("decode v2");
     assert_eq!(v2_mod.to_binary_bytes().expect("re-encode v2"), v2_bytes);
 
-    // 64-word BigIntLit (max allowed < 2^4096) succeeds roundtrip; 65-word rejects with E09001.
+    // 65536-word BigIntLit (Emet ADR 0158) succeeds roundtrip; 65537-word rejects with E09001.
     let max_ok = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION_V2,
         source_lang: Some("emet".to_owned()),
@@ -293,7 +292,7 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
         builtins: Vec::new(),
         host_effects: Vec::new(),
         funcs: vec![emet::compiler::mcore_ir::FrontendFunc {
-            name: "max64".to_owned(),
+            name: "maxWords".to_owned(),
             is_pub: true,
             params: Vec::new(),
             param_types: Vec::new(),
@@ -311,9 +310,9 @@ fn adr0025_i3_mcor_v2_version_selection_bigint_bounds_and_bad_flags() {
         origins: Vec::new(),
         cafs: Default::default(),
     };
-    let max_bytes = max_ok.to_binary_bytes().expect("64 words encode");
+    let max_bytes = max_ok.to_binary_bytes().expect("65536 words encode");
     assert_eq!(
-        FrontendCoreModule::from_binary_bytes(&max_bytes).expect("64 words decode"),
+        FrontendCoreModule::from_binary_bytes(&max_bytes).expect("65536 words decode"),
         max_ok
     );
 
@@ -650,9 +649,6 @@ fn adr0025_a2_mcor_v2_host_effects_host_opaque_and_4096_bit_roundtrip() {
     assert_eq!(compiled.abi.host_effects.len(), 1);
     assert_eq!(compiled.abi.host_effects[0].op, "getId");
 
-    // Verify 4096-bit boundary in Emet `BigInt::from_decimal`: 2^4096 - 1 lowers, 2^4096 fails parsing.
-    let max_dec = "1".to_owned() + &"0".repeat(0); // quick explicit BigInt construction check
-    let _ = BigInt::from_decimal(&max_dec).expect("1");
     let diag = DiagnosticRegistry::builtin();
     for code in ["E09001", "E09004", "E09006", "E09009"] {
         assert!(diag.get(DiagnosticCode::from_static(code)).is_some());

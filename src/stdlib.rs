@@ -4481,6 +4481,22 @@ const STD_EXPORTS: &[StdExportSig] = &[
     ),
     pure_fn(
         "Haskell",
+        "fromInteger",
+        "Haskell.fromInteger",
+        "Int -> hs::Prelude::Integer",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Haskell",
+        "toInteger",
+        "Haskell.toInteger",
+        "hs::Prelude::Integer -> Int",
+        1,
+        false,
+    ),
+    pure_fn(
+        "Haskell",
         "fromChar",
         "Haskell.fromChar",
         "Char -> hs::Prelude::Char",

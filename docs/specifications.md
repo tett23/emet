@@ -57,7 +57,9 @@ Haskell の型は Emet の型と別の型であり、値は暗黙に変換され
 
 | Haskell の型 | Emet での名前 |
 | --- | --- |
-| `Int`、`Integer`、`Double`、`Float`、`Char`、`Bool`、`Ordering` | `hs::Prelude::Int` など |
+| `Int`、`Word`、`Integer`、`Double`、`Float`、`Char`、`Bool`、`Ordering` | `hs::Prelude::Int` など |
+| `Int8` から `Int64`、`Word8` から `Word64` | `hs::Data::Int::Int8`、`hs::Data::Word::Word8` など |
+| `Natural` | `hs::Numeric::Natural::Natural` |
 | `String`、`Maybe a`、`Either a b` | `hs::Prelude::String`、`hs::Prelude::Maybe a`、`hs::Prelude::Either a b` |
 | `[a]` | `hs::Prelude::List a` |
 | `()` | `hs::Prelude::Unit` |
@@ -78,6 +80,7 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 | 関数 | 変換する型 |
 | --- | --- |
 | `fromInt`、`toInt` | `Int` と `hs::Prelude::Int` |
+| `fromInteger`、`toInteger` | `Int` と `hs::Prelude::Integer`。大きさの限りが無く、値はいつも同じである |
 | `fromChar`、`toChar` | `Char` と `hs::Prelude::Char` |
 | `fromBool`、`toBool` | `Bool` と `hs::Prelude::Bool` |
 | `fromOrdering`、`toOrdering` | `Int` と `hs::Prelude::Ordering`。`LT`、`EQ`、`GT` が `-1`、`0`、`1` になり、負の数、`0`、正の数が `LT`、`EQ`、`GT` になる |
@@ -98,6 +101,8 @@ import した関数の一番外側の `->` だけは Emet の関数の矢印に�
 `to…` は引数を最も外側まで評価し、`toMaybe`、`toEither`、`toPair`、`toTriple`、`uncons` は中の値を評価しない。
 `toList` はリストの終わりまでたどり、要素は評価しない。`toString`、`toText`、`toByteString` は全体を評価する。
 `toChar` と `toString` は、Unicode のスカラー値でない数（負の数、`0x10FFFF` より大きい数、サロゲート）を評価すると、`mimoid: runtime error 13: character is not a Unicode scalar value` を標準エラー出力に書き、終了コード `70` で止まる。
+`Word`、`Natural`、`Int8` などの固定幅の型には、変換の関数が無い。
+これらの型を使う関数は、`Int` か `Integer` で受け渡しする関数を Haskell の側に書いて使う。
 `Double` と `Float` の変換は [ADR 0146](adr/0146-add-float-and-double-types.md) の実装で足す。
 
 次は、Emet の型だけの関数にするラッパーの例である。
@@ -172,6 +177,19 @@ Emet の関数の型変数のうち Haskell の型構築子の引数に現れる
 - Emet が Haskell のコンストラクタで作る値のフィールドも同じに扱い、正格と宣言されたフィールドだけを、値を作るときに評価する。
 - Haskell から来た値を Emet の関数の引数か Emet のコンストラクタのフィールドに置くと、最も外側まで評価する。`lazy e` と直接書いた式は評価しない。
 - Haskell が Emet の関数を呼ぶと、`lazy` と宣言していない引数を、本体の前に最も外側まで評価する。
+- 引数の無い Haskell の一番上の値は、使ったときに一度だけ評価し、結果を覚える。例外で終わった値は、次に使うときに評価し直す（[ADR 0159](adr/0159-evaluate-imported-haskell-values-once.md)）。
+
+一度だけ評価する値は、次の範囲で共有する。
+
+- `lang = "haskell"` の依存は、全てが同じモジュールの値を共有する。
+- `hs::` のモジュールは、モジュールごとに別の値を持つ。`hs::Data::Map` の値と、依存が使う `Data.Map` の値は、別に一度ずつ評価する。
+
+自分自身の値に依る値を使うと、ネイティブと wasm32-wasip1 の実行ファイルは次の文面を標準エラー出力に書き、終了コード `70` で終わる。
+
+| 循環する値 | 文面 |
+| --- | --- |
+| Emet の束縛 | `error[E04102]: cyclic evaluation detected: …` と、ソースの位置 |
+| Haskell の束縛（モジュール `Caf` の `x`） | `mimoid: Caf.x depends on its own value` |
 
 **診断**：型を取り違えた `E02101` と、被演算子に Haskell の型がある算術の `E02101` と `E02114` は、使う変換の関数を help に示す。表に無い組では、Haskell の側にラッパーを書くことを示す。
 
@@ -267,6 +285,8 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 ### リテラルと演算子
 
 - **数リテラル**：数字列（`[0-9]+`）は `Nat`、小数点 `.` または小文字指数 `e` を含む数値は任意精度有理数 `Rat` として解析する。
+  リテラルの値は、65536 語（`2^4194304` 未満、約 126 万桁）までとする（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。`Rat` では、約分した後の分子と分母のそれぞれに、この限りを当てる。
+  超えるリテラルは、注釈と型の位置のものも含めて、`emet check` を含む全ての経路で `E09001` になる。桁数と指数から先に調べ、値は作らない。文面には、リテラルの桁を書かない。
 `1.`、`.5`、大文字 `1E3`、および負の数リテラル自体は認めず、負数は単項 `-` または負数パターンとして扱う。
 - **文字と文字列**：文字列は `"`、文字は `'` で囲み、直接の改行は認めない。
 エスケープは `\"`、`\'`、`\\`、`\n`、`\t`、および `\u{16進数}` のみに限定し、閉じ引用符欠落やサロゲートおよび `U+10FFFF` 超過は構文エラーとする。
@@ -597,13 +617,15 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   要素は、タプル、データ、リスト、`Map`、`Set`、`IntMap`、`Seq`、配列、および可変の参照の要素である。`Map` と `IntMap` は鍵と値を一つずつ、配列は添え字の下限と上限も数える。たどり始める値そのものは数えない。
   値の全体の評価は `Map` などの入れ物の中へ降りないので、その中は変換だけが数える。要素が 3 個のタプルを返すと、評価の 3 と変換の 3 で 6 ステップになる。
   比較は、比べる要素の組を一つと数える。演算子にも、`List.sort` や `Map` のような組み込みの中の比較にも当てはめる。未評価のリストの尾を評価して比較や組み込みの処理をやり直すときは、前に数えた組を二度数えない。
+  大きな数の計算、比較、表示、読み取りは、計算の前に、量に応じた段数を足す（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。足す段数は、語の積の回数の見積もりを 4096 で割った値と、結果の語の数と比較で調べる語の数の和を 64 で割った値の和で、端数を切り捨てる。
+  1 語は 64 ビットである。引数と結果が全て 64 語以下なら、何も足さない。残りの段数を超える計算は、始める前に `E04100` で止まる。mSSA VM も同じく数える。
 - **局所の定義の優先とガードの外れ**：一つのモジュールのトップレベルで定義した関数と値は、同じモジュールの中の無修飾の参照で、Prelude と `import` で入る同じ名前より優先する（[ADR 0136](adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md)）。
   mCore への変換も、入口のモジュール、入口でないモジュール、および到達する関数を集めるときに変換する標準ライブラリのモジュールの全てで、この規則に従う。修飾した参照（`List.foldr`、`Foldable.foldr` など）の解決は、この規則の影響を受けない。
   引数、パターン、ラムダ式、ハンドラの節、`where` で束縛した名前は、その範囲の中で、同じ名前のトップレベルの関数と値、標準ライブラリの名前、クラスのメソッドより優先する。`where` の定義からは、囲む関数の引数が見えないので、同じ名前はトップレベルの定義を指す。
   ガードが全て外れた等式は次の等式を、ガードが全て外れた `case` の枝は次の枝を試し、最後の等式か枝なら照合の失敗になる。`otherwise` のガードは外れない。
   リストに対する `Foldable` のメソッドは、mCore への変換で `List` の定義を呼ぶ。`foldr` は `List.foldr` を、`foldl'` は `List.foldl'` を、`foldMap` は `List.foldMap` を呼び、モノイドもリストのときの `foldMap` は `List.concatMap` を呼ぶ。
   ネイティブと wasm のビルドは、コード生成が実装しない組み込みを、入口から届く参照の位置で拒む（「標準ライブラリと独立ランタイム基盤」の「経路ごとに使えない関数」）。照合の失敗に達したネイティブと wasm の実行ファイルは、`mimoid: runtime error 7: match failure` を標準エラー出力に書き、終了コード `70` で終わる。
-  計算の結果の絶対値が `2^4096` 以上になったときは、`mimoid: runtime error 6: numeric overflow` を標準エラー出力に書き、同じ終了コードで終わる（[`tett23/mimoid` ADR 0170](https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md)）。
+  計算の結果が `2^32` ビットを超えるときは、`mimoid: runtime error 6: numeric overflow` を標準エラー出力に書き、同じ終了コードで終わる（[`tett23/mimoid` ADR 0170](https://github.com/tett23/mimoid/blob/main/docs/adr/0170-report-numeric-failures.md)）。
 - **`Bool` のパターン**：実行のときの `Bool` は、構築子の値ではなく、生の `0`（`False`）か `1`（`True`）である。
   `True` と `False` のパターンは、照合する値を条件とする条件分岐に変換する。
   `mcore-ir` の `Case` に、フィールドの無い `True` か `False` の枝があれば、変換の誤りとして `E09008` でビルドを止める（[ADR 0148](adr/0148-lower-bool-patterns-to-conditions.md)）。
@@ -620,7 +642,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
 - **生産的でない循環の静的な検査**：型検査を行う全ての経路（`emet check`、`build`、`test`、LSP）は、モジュールごとに、トップレベルと各 `where` の 0 引数束縛（`lazy` を付けた束縛を含む）の間の循環を検査する（[ADR 0135](adr/0135-diagnose-non-productive-cycles.md)）。
   束縛 `a` の右辺を WHNF まで評価すると必ず `b` を要求するとき、辺 `a → b` を引く。必ず要求する位置は、右辺の全体、正格な演算子（算術、比較、`++`）の被演算子、`&&` と `||` の左辺、三項演算子の条件、関数適用の関数と引数、構築子のフィールド（`:`、リストリテラル、タプル、データ構築子、レコード）、`case` と `with` の対象、ガードつきの右辺の最初のガードの条件、およびこれらの中の同じ位置である。`lazy e` の `e`、ラムダの本体、`case` の枝、二番目以降のガード、ガードの右辺、三項演算子の枝、`&&` と `||` の右辺、および呼び出した関数の本体は辺を作らない。同じモジュールの関数が `lazy` と宣言した引数に渡す式も辺を作らない。この引数は、前の項の `mCore` への変換が呼び出し側でサンクにする引数と同じ一つの関数で判定する（[ADR 0137](adr/0137-defer-lazy-parameters-in-mcore.md)）。`where` の関数の型注釈に書いた `lazy T` は実行時に引数を遅延させないため、その引数に渡す式は辺を作る。束縛に付けた `lazy` は辺を切らない。
   辺だけでできた循環は、参照されない束縛のものも含めて、強連結成分ごとに一つのエラー `E02126` とする。主な位置は成分の中でソースの最も前にある束縛の名前であり、そこから戻る最短の経路を「non-productive cycle: `a -> b -> a`」の形で示し、経路の各束縛の定義と各参照の位置を補助の位置として添える。経路が構築子のフィールドを通るときは、そのフィールドを `lazy` で包む修正の候補（`1 : lazy xs`）を help として示す。
-  静的な検査が見つけない循環（条件つきの経路、関数の本体を通る経路、`lazy` を通る経路）は実行時の `E04102` とする。木構造評価器は、`where` の束縛とトップレベルの CAF の循環では、`E04102` の文面に束縛の名前を含め、単一ファイルの評価（`compile_and_eval`）では主な位置を束縛の右辺のソースの位置とする。`lazy e` のサンクの循環では今の文面を保つ。ネイティブと wasm の実行ファイルは、上に述べたとおり同じ文面を標準エラー出力に書き、終了コード `70` で終わる。
+  静的な検査が見つけない循環（条件つきの経路、関数の本体を通る経路、`lazy` を通る経路）は実行時の `E04102` とする。木構造評価器は、`where` の束縛とトップレベルの CAF の循環では、`E04102` の文面に束縛の名前を含め、単一ファイルの評価（`compile_and_eval`）では主な位置を束縛の右辺のソースの位置とする。`lazy e` のサンクの循環では今の文面を保つ。ネイティブと wasm の実行ファイルは、上に述べたとおり同じ文面を標準エラー出力に書き、終了コード `70` で終わる。import した Haskell の束縛の循環は `E04102` にならず、モジュールと束縛の名前を含む文面になる（Haskell の import の節の表）。
 - **直接評価器の局所 `where` フレーム**：局所関数のテンプレートと未評価のサンクのセルは、所属するフレームを参照しない。
   名前を値として取り出すときに、その名前を見つけたフレームを値に保持させる。
   同じ呼び出しでは各サンクのセルを共有し、評価したサンクは結果をセルに保存する。
@@ -642,7 +664,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   `emet.toml` プロジェクト配下でのビルド時は `resolve_project_from_dir` と `check_project_dir` により循環参照（`E03001`）と可視性違反（`E03002`）を検査したうえで全依存モジュールをトポロジカル順に統合し、エントリモジュールの公開関数名を維持しつつ他モジュールシンボルを `__mod_<id>__<name>` へ修飾して単一 `MCOR` へ出力する（[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)）。
   `emet build` は `--emit mcore-ir` を除き内蔵の `mimoid::compile_mcore_binary` 経路へ一本化されており（[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)）、`--link-mcor <PATH>` の反復指定および `link_mcore_binaries_with_mimoid` による複数 `.mcor` モジュールの静的結合（衝突は `E09008` で拒否）を含めて `wasm32-unknown-unknown`、`wasm32-wasip1`（`main` 存在時 `_start` 出力）、`wasm32-wasip2`（コンポーネント）、およびネイティブ 6 ターゲット（`aarch64-apple-darwin`、`aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`）向けの `--emit <auto|wasm|exe|obj|staticlib|sharedlib>` 出力を生成する（[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)、[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)）。
   ただし、ネイティブターゲットへの `--emit wasm` 指定および `wasm32-wasip2` への `staticlib` / `sharedlib` 指定は、出力ファイルを生成せず `E09009`（CLI 終了コード `2`）で拒否する（[ADR 0023](adr/0023-builtin-package-wasm-build-and-target-boundaries.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)）。
-  内蔵バックエンドは mimoid の `11b1d8ef449f2fdf463f0a23f8a9f15919440e95` をルートと fuzz のワークスペースで使う（[Emet ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)、[Emet ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)、[ADR 0108](adr/0108-sync-mimoid-and-peg-hs-head.md)、[ADR 0113](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)、[ADR 0116](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)、[ADR 0117](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)、[ADR 0119](adr/0119-mimoid-peg-hs-stdlib-symbols-sync.md)、[ADR 0120](adr/0120-native-host-dispatch-bs-io-and-hs-std-is-lib.md)、[ADR 0121](adr/0121-mimoid-scanl-overloaded-strings-patterns-and-hs-diag.md)、[ADR 0123](adr/0123-mimoid-tuple-ord-ascii-escapes-and-cabal-source-dirs.md)、[ADR 0124](adr/0124-mimoid-traverse-pair-functor-and-map-helpers-sync.md)、[ADR 0126](adr/0126-mimoid-macho-data-segment-and-stack-sync.md)、[ADR 0127](adr/0127-mimoid-qualified-haskell-fn-symbols-sync.md)、[ADR 0128](adr/0128-mimoid-deep-thunk-force-stack-sync.md)、[ADR 0131](adr/0131-mimoid-multi-arena-is-string-sync.md)、[ADR 0133](adr/0133-mimoid-thunk-yield-strictlen-sync.md)、[ADR 0134](adr/0134-keep-explicit-lazy-thunks.md)、[ADR 0135](adr/0135-diagnose-non-productive-cycles.md)、[ADR 0136](adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md)）。
+  内蔵バックエンドは mimoid の `a4491c5bca5f66e5331466c35ac424d6506713b1` をルートと fuzz のワークスペースで使う（[Emet ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)、[Emet ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)、[ADR 0108](adr/0108-sync-mimoid-and-peg-hs-head.md)、[ADR 0113](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)、[ADR 0116](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)、[ADR 0117](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)、[ADR 0119](adr/0119-mimoid-peg-hs-stdlib-symbols-sync.md)、[ADR 0120](adr/0120-native-host-dispatch-bs-io-and-hs-std-is-lib.md)、[ADR 0121](adr/0121-mimoid-scanl-overloaded-strings-patterns-and-hs-diag.md)、[ADR 0123](adr/0123-mimoid-tuple-ord-ascii-escapes-and-cabal-source-dirs.md)、[ADR 0124](adr/0124-mimoid-traverse-pair-functor-and-map-helpers-sync.md)、[ADR 0126](adr/0126-mimoid-macho-data-segment-and-stack-sync.md)、[ADR 0127](adr/0127-mimoid-qualified-haskell-fn-symbols-sync.md)、[ADR 0128](adr/0128-mimoid-deep-thunk-force-stack-sync.md)、[ADR 0131](adr/0131-mimoid-multi-arena-is-string-sync.md)、[ADR 0133](adr/0133-mimoid-thunk-yield-strictlen-sync.md)、[ADR 0134](adr/0134-keep-explicit-lazy-thunks.md)、[ADR 0135](adr/0135-diagnose-non-productive-cycles.md)、[ADR 0136](adr/0136-fix-mcore-shadowing-guard-fallthrough-and-stub-builtins.md)）。
   この版は、`mimoid` の `35907aaa4b480885c9319f66c1329424a70973fd` に、ネイティブの入れ子の構築子の値が変わる誤りの直しだけを足したものである。
   この版の `mimoid` は、macOS と Linux のネイティブ出力で、入口と公開関数を既定の 1 GiB のスタックで動かす（[`tett23/mimoid` ADR 0182](https://github.com/tett23/mimoid/blob/main/docs/adr/0182-run-haskell-on-large-stacks.md)）。
   [ADR 0131](adr/0131-mimoid-multi-arena-is-string-sync.md) により、内蔵 `mimoid` は `tett23/mimoid ADR 0158` のネイティブ `__mimoid_thunk_id` による子サンク返却前の参照カウント増加および `tett23/mimoid ADR 0159` のネイティブ複数アリーナ連結（32 バイトヘッダと `DATA_OFF_ARENA_HEAD`）による `__mimoid_is_string` の所属判定と `__mimoid_reset_heap` 整合化を含み、複数アリーナ確保後の `main :: String` 出力をネイティブ実行形式でも整数ポインタへ誤分類せず Wasm 出力と一致させる。
@@ -662,7 +684,7 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   [ADR 0120](adr/0120-native-host-dispatch-bs-io-and-hs-std-is-lib.md) により、`System.Directory` の `doesFileExist` および `pathIsSymbolicLink` と `Data.ByteString` の `readFile`、`hGetSome`、および `hPut`（および `System.IO.stdin`）を含むモジュールはスタンドアロンネイティブ `EmitKind::Exe` でもホストディスパッチを通じてトラップなく実行でき、Unix 上で `emet build` が実行形式（`EmitKind::Exe` またはネイティブターゲットの `EmitKind::Auto`）をファイルへ書き出すときは `0o755` の実行権限を付与する（`wasm` / `obj` / `staticlib` / `sharedlib` / `mcore-ir` および標準出力 `--output -` では権限を変更しない）。
   `hs::` 標準モジュールは `compile_base_library_module_with_parser_and_options` 経由で `is_lib: true` としてコンパイルするため `hs::System::Directory` を `prim'` 予約名エラーなしで直接インポートでき（ただし `Prelude.IO` を返す `doesFileExist` 等の Emet 境界越えの明示参照は [ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md) に従い `E03006` で拒否する）、ユーザー提供の `lang = "haskell"` モジュールは引き続き `is_lib: false` のため `prim'` 予約名を `E03006` で拒否する。
   `wasm32-wasip1` 出力では、I/O 演算に到達しない純粋モジュールは `golem_host` インポートを含まず、到達可能な `rt_does_file_exist`、`rt_path_is_symlink`、`rt_file_size`、`rt_read_file_into`、`rt_hget_some_into`、および `rt_hput_bytes` については `golem_host` 契約（`tett23/mimoid ADR 0137` / `ADR 0140` の戻り値規約に従い、呼び出し側ホストが供給する。Wasm32 ハーネスでは OS ファイルシステム非許可として `rt_file_size` と `rt_read_file_into` が `-3n`、`rt_hget_some_into` は `fd == 0` で `0n`、`rt_hput_bytes` は `stdout`/`stderr` へ出力して `0n` を返し、黙って成功を偽装するフォールバックスタブは Emet 側に置かない）を要求する。
-  一方で `mCore` から `mSSA` への VM 経路（`compile_and_run_compiled`）は差動検証と `Rat` 評価用に維持し、`LetRec` などの VM 未対応要素は構造化エラーで明示的に失敗させ、`65` ワード以上（`2^4096` 以上）の整数（`E09001`）、`Rat` リテラル（`E09002`）、未解決レコードフィールド（`E09003`）、不正ヘッダおよび旧 JSON（`E09004`）、途中切れ EOF と余剰バイト（`E09005`）、範囲外文字列索引と未知または v1 不正タグ（`E09006`）、ネスト深度 `4096` 超過（`E09007`）、ならびにモジュール構造不整合や空名・重複 `LetRec` 束縛（`E09008`）は専用診断コードで拒否する。
+  一方で `mCore` から `mSSA` への VM 経路（`compile_and_run_compiled`）は差動検証と `Rat` 評価用に維持し、`LetRec` などの VM 未対応要素は構造化エラーで明示的に失敗させ、65537 語以上の整数（`E09001`）、`Rat` リテラル（`E09002`）、未解決レコードフィールド（`E09003`）、不正ヘッダおよび旧 JSON（`E09004`）、途中切れ EOF と余剰バイト（`E09005`）、範囲外文字列索引と未知または v1 不正タグ（`E09006`）、ネスト深度 `4096` 超過（`E09007`）、ならびにモジュール構造不整合や空名・重複 `LetRec` 束縛（`E09008`）は専用診断コードで拒否する。
 - **形式検証**：有限入力に対するコンパイラ変換および最適化パスの停止性モデル（`formal/Termination.lean`）、ロスレス CST フォーマッタの連続空行圧縮と 2 スペース字下げと効果行整列の停止性および冪等性モデル（`formal/Fmt.lean`、[ADR 0019](adr/0019-lossless-cst-formatter-and-layout-completion.md)）、LSP の UTF-8 と UTF-16 位置変換の境界と単調性と往復対応モデル（`formal/LspUtf16.lean`、[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md)）、バイナリ `mcore-ir v1/v2` の ZigZag 往復単射と有界 unsigned LEB128 往復と `HandlerKind` 分類の網羅性および一意性と v2 ヘッダフラグ境界（マスク `255`、`0x00FF`）と `HostCall` フラグ条件（`0x0080`、`validHostCallFlag`）および `ValType`（`v1`: `0..=3`、`v2`: `0..=8`）/`PrimOp`/`InlineHint` タグ境界と 64 ワード上限定理と拡張式（タグ `0..=33`、`LetRec` 含む）深さ `4096` 上限停止性モデル（`formal/McoreIr.lean`、[ADR 0016](adr/0016-emit-binary-mcore-ir.md)、[ADR 0017](adr/0017-full-language-mcore-ir-lowering-and-package-build.md)、[ADR 0025](adr/0025-mimoid-library-backend-and-mcor-v2.md)、[ADR 0027](adr/0027-mimoid-poc-sync-and-mcor-v2-extensions.md)、[ADR 0109](adr/0109-mcore-ir-mimoid-v2-primops-and-flags.md)、[ADR 0113](adr/0113-sync-mimoid-6400689-and-mcore-valtype-tags.md)、[ADR 0123](adr/0123-mimoid-tuple-ord-ascii-escapes-and-cabal-source-dirs.md)、[ADR 0130](adr/0130-sync-mcore-ir-lean-model-and-specs-for-host-call.md)）、RFC 8949 最短ヘッダ符号化の往復一意性と深度上限 `256` 停止性モデル（`formal/Cbor.lean`、[ADR 0018](adr/0018-peg-hs-rc8-cbor-cst-ast-decoding.md)）、正規化パス封じ込めと深度ガス付きパーサ停止性モデル（`formal/PathContainment.lean`、[ADR 0009](adr/0009-sandbox-path-containment-and-recursion-bounds.md)）、インメモリ ELF64 vDSO 境界と検査付き時刻演算モデル（`formal/VdsoAndSyscall.lean`、[ADR 0010](adr/0010-linux-syscall-vdso-and-macos-trust.md)）、DNS 圧縮名前復号の停止性および上限モデル（`formal/DnsName.lean`、[ADR 0011](adr/0011-dns-resolver-dos-and-spoofing-hardening.md)）、暗号プリミティブの定数時間演算と正規 DER 一意性モデル（`formal/CryptoConstTime.lean`、[ADR 0012](adr/0012-constant-time-crypto-and-kat-vectors.md)）、TLS 1.2/1.3 ハンドシェイクおよび X.509 検証の安全性と停止性モデル（`formal/TlsHandshake.tla`、`formal/X509Verify.lean`、[ADR 0013](adr/0013-tls-x509-security-fixes-and-corpus-verification.md)）、および並列テストスケジューラとチャンク結合とワークスティーリングとタイムアウトおよび状態機械出力照合の安全性仕様（`formal/TestScheduler.tla`、`formal/TestTimeoutAndModel.tla`、[ADR 0014](adr/0014-test-runner-timeout-ci-pinning-and-formal-guards.md)、[ADR 0094](adr/0094-test-runner-chunking-and-work-stealing-bounds.md)）を定義し、Lean 4 および TLA+ による完全証明へ接続する（[formal-verification-models.md](research/formal-verification-models.md)）。
 `lean-toolchain`（`leanprover/lean4:v4.7.0`）、`rust-toolchain.toml`（`1.100.0`、`rustfmt` および `clippy` 固定）、および各 `.tla` 仕様に対応する有界モデル設定（`formal/TestScheduler.cfg`、`formal/TestTimeoutAndModel.cfg`、`formal/TlsHandshake.cfg` 等）を配置し、[.github/workflows/formal.yml](../.github/workflows/formal.yml) によってプルリクエスト（`docs_only=true` を除く）、夜間スケジュール（`0 18 * * *`）、および手動実行（`workflow_dispatch`）で `sorry` / `admit` 不在検査、Lean 4 型検査、および `tlc2.TLC` モデル検査を実行する（[ADR 0015](adr/0015-ci-formal-verification-and-nightly-issues.md)）。
 `formal.yml` 自身は Issue を書かず、`issues: write` の権限を持たない。
@@ -698,7 +720,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `01` | 割当済み | 字句、構文、CST、パーサバックエンド、プラグマ禁止 | `E01001` から `E01015` |
 | `02` | 割当済み | スコープ、型検査、パターン、カインド、精製型、QTT、型クラス | `E02101` から `E02126`、`E02128` |
 | `03` | 割当済み | モジュール依存、`emet.toml`、可視性、`import` 解決 | `E03001` から `E03012` |
-| `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04109` |
+| `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04110` |
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
 | `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
@@ -803,10 +825,11 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   型検査器は、演算、数のリテラル、数のパターンの位置ごとに相手の型を記録する。型変数の値を計算する関数には、型クラス制約が無くても、呼び出しの位置の型を渡す。
 
   ネイティブと wasm では、`Int` と `Nat` の値は mimoid の正確な整数とし、固定幅の型の値はその型の生の値とする（[ADR 0144](adr/0144-lower-int-and-nat-to-exact-integers.md)）。
-  正確な整数は、63 ビットに入る値では印の付いた即値になり、ほかの値ではヒープに置かれる。演算は、即値どうしなら 64 ビットの命令で計算し、ほかは正確に計算する。
+  正確な整数は、63 ビットに入る値では印の付いた即値になり、ほかの値ではヒープに置かれる。演算は、即値どうしなら 64 ビットの命令で計算し、ほかは mimoid の多倍長の計算を呼ぶ（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。
+  `div` と `mod` は、`0` の方向に丸めた商と剰余を、剰余が `0` 以上になるように直して求める。
   mCore の `Prim` は、相手の型の種別（`Int` と `Nat`、固定幅、`Rat`、ほかの型、未決定）を持つ。
   本体が型変数の値の比較か算術を含む関数は、`where` の関数も含めて、呼び出しの型の種別ごとに複製する。種別が決まらない演算が使われる関数に残れば、ビルドを `E09008` で拒む。`Rat` の演算と `/` は `E09002` で拒む。
-  ネイティブと wasm が計算する整数の関数は、`div`、`mod`、`quot`、`rem`、`show`、`String.fromInt`、`String.fromNat`、固定幅の定数、変換、関数、折り返す関数、および `Bits` の `bitAnd`、`bitOr`、`bitXor`、`shiftL`、`shiftR`、`unsignedShiftR`、`wrappingShiftL` に限る。ほかの整数の組み込みは、「経路ごとに使えない関数」のとおりビルドで拒む。
+  ネイティブと wasm が計算する整数の関数は、`div`、`mod`、`quot`、`rem`、`show`、`readInt`、`Int` と `Nat` の `Read.read`、`String.fromInt`、`String.fromNat`、固定幅の定数、変換、関数、折り返す関数、および `Bits` の `bitAnd`、`bitOr`、`bitXor`、`shiftL`、`shiftR`、`unsignedShiftR`、`wrappingShiftL` に限る。ほかの整数の組み込みは、「経路ごとに使えない関数」のとおりビルドで拒む。
 
   列の長さ、添字、バイト、文字の番号は、`Int` と `Nat` に出会う場所で変換する。
   個数と添字は 64 ビットの範囲の端に丸め、`Text.justifyLeft` などの幅と可変配列の大きさは、64 ビットに入らなければ `runtime error 11` で止まる。
@@ -815,11 +838,18 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `Haskell.fromInt` は、64 ビットに入らない値の結果を使うと止まり、`Haskell.toInt` は全ての値を同じ値にする。import した Haskell の中の算術は、Haskell のまま折り返す。
   実行形式の `main` が整数なら、十進の文字列にして出力する。
 
-  結果の絶対値が `2^4096` 以上になる計算と負の指数の冪は `runtime error 6` で、`0` での除算は `runtime error 10` で止まる。実行形式の終了コードは `70` である。
+  `Int`、`Nat`、`Rat` の計算は、結果（`Rat` では約分した後の分子と分母）が `2^32` ビット以下なら、数学の値を返す（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。
+  超える計算は、評価器と mSSA VM では `E04104` で止まる。引数から超過が分かるときは、結果の領域を確保しない。評価器と mSSA VM で結果の領域を確保できないときは、`E04110` で止まる。
+  `readInt`、`Read.read`、`String.toNat`、`ByteString.Char8.readInt` も、書式の正しい数が限りを超えるときは止まる。`Nothing` は、書式が誤っているときと、固定幅の型の範囲に入らないときだけに返す。
+  ネイティブと wasm では、結果が `2^32` ビットを超える計算と負の指数の冪は `runtime error 6` で、`0` での除算は `runtime error 10` で止まる。実行形式の終了コードは `70` である。
+  既定の設定で作る単一スレッドの wasm は、メモリーの上限を持たず、上限はホストが決める（[ADR 0169](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)）。ホストが決めなければ、32 ビットの番地で表せる 4 GiB か、ホストの処理系の限りまで使う。
+  `wasmtime` では、`wasmtime run -W max-memory-size=67108864 <wasm>` のように、バイト数で限る。
+  メモリーが足りないときの止まりかたは二つある。正確な整数の領域を確保できないときは、`runtime error 4` を標準エラー出力に書き、終了コード `70` で終わる。ほかの確保の失敗は、文面を出さずに wasm のトラップで止まる。
   結果を使わない計算は最適化で消えることがあり、そのあふれでは止まらないことがある。
 
   値がコンパイル時に決まる式が固定幅の型の範囲に入らないとき、`emet check` は `E02128` を出す。
   決まる式は、整数のリテラルとその符号の反転、`Int.maxBound8` などの定数と型の決まる `minBound` と `maxBound`、決まる式どうしの `+`、`-`、`*`、`%`、`**` と符号の反転、および引数が全て決まる式である固定幅の関数の呼び出しに限り、変数、束縛、利用者の関数、条件式、`Bits` の関数の値は追わない。
+  途中の値が `2^4096` 以上になる式も追わず、実行のときの検査に任せる。
 
   折り返す計算は、名前で選ぶ。
   `Int.wrappingAdd8`、`Int.wrappingSub8`、`Int.wrappingMul8` と、`Word` の同じ関数、および 16、32、64 ビットの関数は、数学の結果の下位の桁を返す。
@@ -1211,3 +1241,6 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する](adr/0147-compare-structured-values-natively.md)（`superseded`）
 - [ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う](adr/0152-use-instances-in-comparison-operators.md)（`superseded-pending`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
+- [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`superseded`）
+- [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`accepted-pending`）
+- [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）

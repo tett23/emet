@@ -20,7 +20,7 @@ use emet::eval::{EvalConfig, HostEffectHandler, Value, eval_function};
 use emet::fmt::{format_source, format_source_with_cst};
 use emet::json::{JsonValue, parse_json};
 use emet::lsp::LspServer;
-use emet::numeric::BigInt;
+use emet::numeric::{BigInt, Unmetered};
 use emet::peg_json::{CstElementType, CstNode, PegPos, PegRange};
 use emet::run_cli;
 use emet::syntax::parse_module;
@@ -210,7 +210,9 @@ matchUnit () v = v + 7
             required_effect: Some("Doc".to_owned()),
             callback: std::sync::Arc::new(|_ctx: &mut HostCallContext<'_>, args: &[Value]| {
                 match args.first() {
-                    Some(Value::Int(v)) => Ok(Value::Int(v.add(&BigInt::from_i64(7)))),
+                    Some(Value::Int(v)) => Ok(Value::Int(
+                        v.checked_add(&BigInt::from_i64(7), &mut Unmetered).unwrap(),
+                    )),
                     _ => Ok(Value::Int(BigInt::from_i64(0))),
                 }
             }),

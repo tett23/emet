@@ -74,7 +74,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "11b1d8ef449f2fdf463f0a23f8a9f15919440e95";
+    let expected_rev = "a4491c5bca5f66e5331466c35ac424d6506713b1";
 
     let deps_section = cargo_toml
         .split("[dependencies]")

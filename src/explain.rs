@@ -697,9 +697,9 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E04104"),
         title: "Numeric magnitude limit exceeded",
-        cause: "Arbitrary-precision integer or rational numerator/denominator exceeded the 4096-bit bound",
-        explanation: "Intermediate or resulting `Nat`, `Int`, or `Rat` numerator/denominator exceeded the `< 2^4096` representation bound.",
-        example: "Keep exponents and intermediate magnitudes within 4096 bits.",
+        cause: "An integer, or the numerator or denominator of a rational, needs more than 2^32 bits",
+        explanation: "A result or an intermediate value of `Nat`, `Int`, or `Rat` exceeded 2^32 bits. `readInt` and `read` report such a number too, instead of `Nothing`.",
+        example: "powerMod :: Int -> Int -> Int -> Int\npowerMod b n m = n == 0 ? 1 : (b * powerMod b (n - 1) m) % m",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E04105"),
@@ -735,6 +735,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         cause: "The result of an operation on fixed-width integers, or an argument of a `Bits` function, does not fit in its type",
         explanation: "Emet stops instead of wrapping around. Calculate with `Int`, whose numbers have no fixed width, or name the wrapping with a function such as `Int.wrappingAdd8` or `Word.wrapToWord8` (Emet ADR 0144).",
         example: "import std::Int\n\ninc :: Int8 -> Int8\ninc x = Int.wrappingAdd8 x 1",
+    },
+    DiagnosticEntry {
+        code: DiagnosticCode::from_static("E04110"),
+        title: "Not enough memory for a number",
+        cause: "The memory for the result of a calculation on a large number could not be allocated",
+        explanation: "Numbers can have up to 2^32 bits. The memory of a large result is requested before the calculation, and the evaluation stops when the system refuses it.",
+        example: "Keep fewer large numbers at the same time, or reduce them with `%`.",
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E07100"),
@@ -815,9 +822,9 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     },
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E09001"),
-        title: "Integer literal exceeds mcore-ir 4096-bit bound",
-        cause: "Int or Nat literal in mCore exceeds signed 64-bit range for mcore-ir v1 or MAX_EXACT_INT_WORDS (64 words / < 2^4096) for mcore-ir v2",
-        explanation: "`mcore-ir v2` (`MCOR`) encodes signed 64-bit integers as `IntLit` and larger integers up to 64 64-bit words (< 2^4096) as `BigIntLit`, rejecting larger magnitudes without truncation.",
+        title: "Numeric literal is too large",
+        cause: "An integer literal, or the numerator or denominator of a rational literal, is not below 2^4194304",
+        explanation: "A number in the source, in an annotation or in a type has at most 65536 64-bit words, about 1.26 million digits. The check comes before the value is made. `mcore-ir` has the same limit.",
         example: "limit :: Int\nlimit = 9223372036854775807",
     },
     DiagnosticEntry {
