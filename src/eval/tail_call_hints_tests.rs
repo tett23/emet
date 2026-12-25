@@ -85,15 +85,24 @@ spin n = spin n
 ",
         ),
         (
-            "through a closure",
+            "through a lambda",
             "
 main :: Int
 main = spin (\\n -> n) 1
 spin :: (Int -> Int) -> Int -> Int
-spin f n = again n
+spin f n = (\\m -> spin f (f m)) n
+",
+        ),
+        (
+            "through a local function",
+            "
+main :: Int
+main = spin (\\n -> n) 1
+spin :: (Int -> Int) -> Int -> Int
+spin f n = again f n
   where {
-    again :: Int -> Int
-    again m = spin f (f m)
+    again :: (Int -> Int) -> Int -> Int
+    again g m = spin g (g m)
   }
 ",
         ),
