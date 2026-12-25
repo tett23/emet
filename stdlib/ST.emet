@@ -1,5 +1,6 @@
 import std::Ix
 import std::Array
+import std::builtin::{newSTSlots, readSTSlot, writeSTSlot}
 
 pub runST :: forall a (e :: Row). (forall s. Unit -> <ST s | e> a) -> <|e> a
 
@@ -12,10 +13,17 @@ pub writeSTRef :: STRef s a -> a -> <ST s> Unit
 pub modifySTRef :: STRef s a -> (a -> a) -> <ST s> Unit
 
 pub newSTArray :: Ix i => (i, i) -> e -> <ST s> (STArray s i e)
+newSTArray b x = newSTSlots b (List.length (range b)) x
 
 pub readSTArray :: Ix i => STArray s i e -> i -> <ST s> (Maybe e)
+readSTArray a i = case boundsSTArray a of {
+  b -> inRange b i ? readSTSlot a (index b i) : Nothing
+}
 
 pub writeSTArray :: Ix i => STArray s i e -> i -> e -> <ST s> Bool
+writeSTArray a i x = case boundsSTArray a of {
+  b -> inRange b i ? writeSTSlot a (index b i) x : False
+}
 
 pub boundsSTArray :: STArray s i e -> <ST s> (i, i)
 

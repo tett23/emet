@@ -233,6 +233,9 @@ impl ClassRuntime {
                 Selected::Builtin
             };
         }
+        if is_written && standard_classes::operator_of(&function.name).is_some() {
+            return Selected::Lacking;
+        }
         match self.functions.borrow().get(&function.name) {
             Some(body) => {
                 let evidence = self.pass(&function.vars, outer);
@@ -285,8 +288,13 @@ impl ClassRuntime {
         method: &MethodRef,
         outer: Option<&Rc<Evidence>>,
     ) -> Diagnostic {
-        let Subject::Method { class, args } = &method.subject else {
-            unreachable!("only an instance lacks a method");
+        let (class, args) = match &method.subject {
+            Subject::Method { class, args } => (class, args),
+            // Every number class has one argument, the type of the numbers.
+            Subject::Function(goals) => match goals.first() {
+                Some((class, args)) => (class, args),
+                None => unreachable!("a function without a constraint lacks nothing"),
+            },
         };
         let mut types = self.types.borrow_mut();
         let closed: Vec<TypeId> = args
@@ -301,7 +309,12 @@ impl ClassRuntime {
         let diagnostic = Diagnostic::error(
             DiagnosticCode::from_static("E02114"),
             method.site.span(),
-            standard_classes::lacking_method(class, &shown, &method.name),
+            match standard_classes::operator_of(&method.name) {
+                Some(operator) => {
+                    standard_classes::lacking_operator(&method.name, operator, &shown)
+                }
+                None => standard_classes::lacking_method(class, &shown, &method.name),
+            },
         );
         let Some((var, ty, shown)) = fixed else {
             return diagnostic;

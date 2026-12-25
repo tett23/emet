@@ -2019,6 +2019,9 @@ fn resolve_reachable_stdlib_funcs(
             Some((source, comparer)) => (source, Some(comparer)),
             None => (target.as_str(), None),
         };
+        if crate::standard_classes::is_evaluated_only(source) {
+            continue;
+        }
         let Some((mod_part, fn_name)) = source.rsplit_once('.') else {
             continue;
         };
@@ -2133,6 +2136,9 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
             ("Right", "Either", 1, 1, 1),
             ("NonEmpty", "NonEmpty", 0, 0, 2),
             ("Down", "Down", 0, 0, 1),
+            ("Sum", "Sum", 0, 0, 1),
+            ("Product", "Product", 0, 0, 1),
+            ("Generically", "Generically", 0, 0, 1),
             ("FZ", "Fin", 0, 0, 0),
             ("FS", "Fin", 1, 1, 1),
             ("SZ", "SNat", 0, 0, 0),

@@ -3,7 +3,7 @@
 -- 0156). The variables have the names that the compiler gives them. No program can import
 -- this module.
 import std::Show
-import std::builtin::{showField, quoteString, quoteChar}
+import std::builtin::{showField, quoteString, quoteChar, refill}
 import std::Semigroup
 import std::Monoid
 import std::Functor
@@ -19,6 +19,13 @@ import std::Array
 import std::Identity::{Identity}
 import std::NonEmpty::{NonEmpty}
 import std::Tree::{Tree}
+import std::IntMap::{IntMap}
+import std::Sequence::{Seq}
+import std::Semigroupoid
+import std::Category
+import std::Arrow
+import std::MonadPlus
+import std::MonadFix
 
 instance Show Bool where {
   show True = "True"
@@ -372,4 +379,104 @@ instance Foldable Identity where {
 instance Traversable Identity where {
   traverse f (Identity x) = fmap (\y -> Identity y) (f x)
   sequenceA (Identity x) = fmap (\y -> Identity y) x
+}
+
+instance Foldable (Map k) where {
+  foldMap f m = foldMap f (Map.elems m)
+  foldr f z m = List.foldr f z (Map.elems m)
+  foldl' f z m = List.foldl' f z (Map.elems m)
+}
+
+instance Traversable (Map k) where {
+  traverse f m = fmap (\ys -> refill m ys) (traverse f (Map.elems m))
+  sequenceA m = fmap (\ys -> refill m ys) (sequenceA (Map.elems m))
+}
+
+instance Foldable Set where {
+  foldMap f s = foldMap f (Set.toList s)
+  foldr f z s = List.foldr f z (Set.toList s)
+  foldl' f z s = List.foldl' f z (Set.toList s)
+}
+
+instance Foldable IntMap where {
+  foldMap f m = foldMap (\(_, x) -> f x) (IntMap.toList m)
+  foldr f z m = List.foldr (\(_, x) -> \y -> f x y) z (IntMap.toList m)
+  foldl' f z m = List.foldl' (\y -> \(_, x) -> f y x) z (IntMap.toList m)
+}
+
+instance Traversable IntMap where {
+  traverse f m = fmap IntMap.fromList (traverse (\(i, x) -> fmap (\y -> (i, y)) (f x)) (IntMap.toList m))
+  sequenceA m = fmap IntMap.fromList (traverse (\(i, x) -> fmap (\y -> (i, y)) x) (IntMap.toList m))
+}
+
+instance Foldable Seq where {
+  foldMap f s = foldMap f (Sequence.toList s)
+  foldr f z s = List.foldr f z (Sequence.toList s)
+  foldl' f z s = List.foldl' f z (Sequence.toList s)
+}
+
+instance Traversable Seq where {
+  traverse f s = fmap Sequence.fromList (traverse f (Sequence.toList s))
+  sequenceA s = fmap Sequence.fromList (sequenceA (Sequence.toList s))
+}
+
+instance Foldable DenseArray where {
+  foldMap f a = foldMap f (Array.denseToList a)
+  foldr f z a = List.foldr f z (Array.denseToList a)
+  foldl' f z a = List.foldl' f z (Array.denseToList a)
+}
+
+instance Traversable DenseArray where {
+  traverse f a = fmap Array.denseFromList (traverse f (Array.denseToList a))
+  sequenceA a = fmap Array.denseFromList (sequenceA (Array.denseToList a))
+}
+
+instance Foldable (Array i) where {
+  foldMap f a = foldMap f (Array.elems a)
+  foldr f z a = List.foldr f z (Array.elems a)
+  foldl' f z a = List.foldl' f z (Array.elems a)
+}
+
+instance Traversable (Array i) where {
+  traverse f a = fmap (\ys -> refill a ys) (traverse f (Array.elems a))
+  sequenceA a = fmap (\ys -> refill a ys) (sequenceA (Array.elems a))
+}
+
+instance Monad m => Semigroupoid (Kleisli m) where {
+  comp (Kleisli g) (Kleisli f) = Kleisli (\x -> bind (f x) g)
+}
+
+instance Monad m => Category (Kleisli m) where {
+  cid = Kleisli (\x -> pure x)
+}
+
+instance Monad m => Arrow (Kleisli m) where {
+  arr f = Kleisli (\x -> pure (f x))
+  firstA (Kleisli f) = Kleisli (\(x, z) -> bind (f x) (\y -> pure (y, z)))
+  secondA (Kleisli f) = Kleisli (\(z, x) -> bind (f x) (\y -> pure (z, y)))
+  splitA (Kleisli f) (Kleisli g) = Kleisli (\(x, z) -> bind (f x) (\y -> bind (g z) (\w -> pure (y, w))))
+  fanout (Kleisli f) (Kleisli g) = Kleisli (\x -> bind (f x) (\y -> bind (g x) (\z -> pure (y, z))))
+}
+
+instance Monad m => ArrowChoice (Kleisli m) where {
+  leftA (Kleisli f) = Kleisli (Either.either (\x -> bind (f x) (\y -> pure (Left y))) (\z -> pure (Right z)))
+  rightA (Kleisli f) = Kleisli (Either.either (\z -> pure (Left z)) (\x -> bind (f x) (\y -> pure (Right y))))
+  splitChoice (Kleisli f) (Kleisli g) = Kleisli (Either.either (\x -> bind (f x) (\y -> pure (Left y))) (\z -> bind (g z) (\w -> pure (Right w))))
+  fanin (Kleisli f) (Kleisli g) = Kleisli (Either.either f g)
+}
+
+instance Monad m => ArrowApply (Kleisli m) where {
+  appA = Kleisli (\(k, x) -> Arrow.runKleisli k x)
+}
+
+instance MonadPlus m => ArrowZero (Kleisli m) where {
+  zeroArrow = Kleisli (\_ -> mzero)
+}
+
+instance MonadPlus m => ArrowPlus (Kleisli m) where {
+  plusArrow (Kleisli f) (Kleisli g) = Kleisli (\x -> mplus (f x) (g x))
+}
+
+instance MonadFix m => ArrowLoop (Kleisli m) where {
+  loopA (Kleisli f) = Kleisli (\x -> bind (mfix (\r -> f (x, lazy (case r of { (_, d) -> d })))) (\(y, _) -> pure y))
 }

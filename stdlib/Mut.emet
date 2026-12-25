@@ -1,5 +1,6 @@
 import std::Ix
 import std::Array
+import std::builtin::{newMutSlots, readMutSlot, writeMutSlot}
 
 pub runMut :: forall a (e :: Row). (Unit -> <Mut | e> a) -> <|e> a
 
@@ -12,10 +13,17 @@ pub writeMutRef :: MutRef a -> a -> <Mut> Unit
 pub modifyMutRef :: MutRef a -> (a -> a) -> <Mut> Unit
 
 pub newMutArray :: Ix i => (i, i) -> e -> <Mut> (MutArray i e)
+newMutArray b x = newMutSlots b (List.length (range b)) x
 
 pub readMutArray :: Ix i => MutArray i e -> i -> <Mut> (Maybe e)
+readMutArray a i = case boundsMutArray a of {
+  b -> inRange b i ? readMutSlot a (index b i) : Nothing
+}
 
 pub writeMutArray :: Ix i => MutArray i e -> i -> e -> <Mut> Bool
+writeMutArray a i x = case boundsMutArray a of {
+  b -> inRange b i ? writeMutSlot a (index b i) x : False
+}
 
 pub boundsMutArray :: MutArray i e -> <Mut> (i, i)
 

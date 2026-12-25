@@ -6,6 +6,9 @@ mod backends;
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use emet::compiler::BuildConfig;
 use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
 use emet::diagnostic::DiagnosticBag;
@@ -772,6 +775,497 @@ fn adr0156_i2_functions_with_written_instances() {
     ]);
 }
 
+/// The functions that had a body before, with written instances.
+#[test]
+fn adr0156_i2_other_library_functions() {
+    let decls = format!(
+        "{T}\
+data O a = None | Some a
+
+data C a = C Int
+
+val :: O Int -> Int
+val None = 0
+val (Some x) = x
+
+kind :: O a -> Int
+kind None = 1
+kind (Some _) = 2
+
+inner :: O (Maybe Int) -> Int
+inner (Some (Just x)) = 10 + x
+inner (Some Nothing) = 1
+inner None = 0
+
+count :: C Int -> Int
+count (C n) = n
+
+none :: O Void
+none = None
+
+number :: Int -> C Int
+number n = C n
+
+five :: Int
+five = 5
+
+yes :: O Unit
+yes = guard True
+
+no :: O Unit
+no = guard False
+
+instance Functor O where {{
+  fmap _ None = None
+  fmap f (Some x) = Some (f x)
+}}
+
+instance Applicative O where {{
+  pure x = Some x
+  ap (Some f) (Some x) = Some (f x)
+  ap _ _ = None
+}}
+
+instance Monad O where {{
+  bind None _ = None
+  bind (Some x) f = f x
+}}
+
+instance Alternative O where {{
+  empty = None
+  alt None y = y
+  alt x _ = x
+}}
+
+instance MonadPlus O where {{
+  mzero = None
+  mplus x y = alt x y
+}}
+
+instance Functor C where {{
+  fmap _ (C n) = C (n + 1)
+}}
+
+instance Contravariant C where {{
+  contramap _ (C n) = C (10 * n)
+}}
+
+instance Read T where {{
+  read _ = Just (T 7)
+}}
+"
+    );
+    let imports =
+        "Functor Applicative Monad Alternative MonadPlus Foldable Contravariant Void Read";
+    let row = |name, main, want| (name, program(imports, &decls, main), want);
+    assert_rows(&[
+        row("guard", "10 * kind yes + kind no", 21),
+        row(
+            "optional",
+            "10 * inner (optional (Some five)) + inner (optional None)",
+            151,
+        ),
+        row("asum", "val (asum [None, Some five, Some 1])", 5),
+        row("msum", "val (msum [None, Some five, Some 1])", 5),
+        row("void", "kind (void (Some five))", 2),
+        row("vacuous", "kind (vacuous none)", 1),
+        row("phantom", "count (phantom (number five))", 60),
+        row("read_maybe", "Maybe.maybe five un (readMaybe \"x\")", 7),
+    ]);
+}
+
+/// Each function of the standard library with a constraint of these classes and a body has a
+/// test in this file.
+#[test]
+fn adr0156_i2_every_library_function_is_tested() {
+    let tests = include_str!("adr0156.rs");
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '\'';
+    let words: BTreeSet<&str> = tests.split(|c| !is_name(c)).collect();
+    let mut functions = 0;
+    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+    for entry in std::fs::read_dir(library).expect("the standard library") {
+        let path = entry.expect("an entry").path();
+        // The comparisons of `Test` follow ADR 0152 and have no body.
+        if path.extension().is_none_or(|ext| ext != "emet") || path.ends_with("Test.emet") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a module");
+        for line in source.lines() {
+            let Some((name, ty)) = line.strip_prefix("pub ").and_then(|l| l.split_once(" :: "))
+            else {
+                continue;
+            };
+            let Some((context, _)) = ty.split_once("=>") else {
+                continue;
+            };
+            let mut classes = context.split(['(', ')', ',', ' ']).filter(|word| {
+                word.starts_with(char::is_uppercase) && !matches!(*word, "Eq" | "Ord")
+            });
+            if classes.next().is_none() {
+                continue;
+            }
+            functions += 1;
+            assert!(
+                words.contains(name),
+                "no test uses `{name}` of {}",
+                path.display()
+            );
+            let body = if name == "for" { "forBody" } else { name };
+            assert!(
+                source.lines().any(|line| {
+                    line.strip_prefix(body)
+                        .is_some_and(|rest| rest.starts_with(' ') && !rest.starts_with(" ::"))
+                }),
+                "`{name}` of {} has no body",
+                path.display()
+            );
+        }
+    }
+    assert!(functions > 45, "{functions} functions");
+}
+
+/// The functions of arrays use the methods of `Ix` that the program writes. Its order is the
+/// reverse of the usual one. Only the evaluator has arrays.
+#[test]
+fn adr0156_i2_arrays_with_a_written_index() {
+    let decls = "\
+data I = I Int deriving (Eq, Ord)
+
+instance Ix I where {
+  range (I a, I b) = List.map (\\n -> I (b - n)) (Enum.enumFromTo (b - b) (b - a))
+  index (_, I b) (I i) = b - i
+  inRange (I a, I b) (I i) = i >= a && i <= b
+}
+
+one :: Int
+one = 1
+
+un :: I -> Int
+un (I n) = n
+
+bounds :: (I, I)
+bounds = (I 1, I 3)
+
+digits :: List Int -> Int
+digits xs = List.foldl' (\\acc x -> 10 * acc + x) (int 0) xs
+
+int :: Int -> Int
+int n = n
+
+elems :: Maybe (Array I Int) -> Int
+elems a = Maybe.maybe (int 0 - one) (\\a -> digits (Array.elems a)) a
+
+abc :: Maybe (Array I Int)
+abc = Array.listArray bounds [int 7, int 8, int 9]
+
+at :: Int -> Int
+at n = Maybe.maybe (int 0 - one) (\\a -> Maybe.maybe (int 0 - one) int (Array.at a (I n))) abc
+
+mut :: Unit -> <Mut> Int
+mut _ = case Mut.newMutArray bounds (int 5) of {
+  a -> case (Mut.writeMutArray a (I 3) (int 6), Mut.writeMutArray a (I 4) (int 7)) of {
+    (yes, no) -> case (Mut.readMutArray a (I 3), Mut.readMutArray a (I 4)) of {
+      (x, y) -> 1000 * (yes && not no ? one : 0) + 100 * Maybe.maybe (int 0) int x + Maybe.maybe one int y
+    }
+  }
+}
+
+st :: forall s. Unit -> <ST s> Int
+st _ = case ST.newSTArray bounds (int 5) of {
+  a -> case (ST.writeSTArray a (I 1) (int 6), ST.readSTArray a (I 1)) of {
+    (_, x) -> 10 * Maybe.maybe (int 0) int x + digits (Array.elems (ST.freeze a))
+  }
+}
+";
+    for (name, main, want) in [
+        ("list_array", "elems abc", 789),
+        (
+            "list_array_short",
+            "elems (Array.listArray bounds [int 7, int 8])",
+            -1,
+        ),
+        (
+            "array",
+            "elems (Array.array bounds [(I 1, int 7), (I 2, int 8), (I 3, int 9)])",
+            987,
+        ),
+        (
+            "array_outside",
+            "elems (Array.array bounds [(I 1, int 7), (I 2, int 8), (I 4, int 9)])",
+            -1,
+        ),
+        ("at", "100 * at 1 + 10 * at 3 + at 4", 969),
+        (
+            "indices",
+            "Maybe.maybe (int 0) (\\a -> digits (List.map un (Array.indices a))) abc",
+            321,
+        ),
+        (
+            "assocs",
+            "Maybe.maybe (int 0) (\\a -> digits (List.map (\\(i, e) -> un i * e) (Array.assocs a))) abc",
+            2269,
+        ),
+        (
+            "accum",
+            "elems (Array.accumArray (\\e a -> e + a) one bounds [(I 1, int 2), (I 1, int 3), (I 3, int 4)])",
+            516,
+        ),
+        (
+            "ixmap",
+            "Maybe.maybe (int 0) (\\a -> Maybe.maybe (int 0) (\\b -> digits (Array.elems b)) (Array.ixmap (int 0, int 1) (\\n -> I (n + 1)) a)) abc",
+            98,
+        ),
+        ("mut", "Mut.runMut mut", 1601),
+        ("st", "ST.runST st", 616),
+    ] {
+        let src = program("Enum Ix Array Mut ST", decls, main);
+        assert_rejected(name, &src, want, Err("E02102"), "");
+    }
+}
+
+/// `runWriter` and the like join the values with the methods of the program. Only the
+/// evaluator has them.
+#[test]
+fn adr0156_i2_writer_with_a_written_monoid() {
+    let decls = format!(
+        "{T}{MONOID}\
+steps :: Unit -> <Writer T> Int
+steps _ = case (perform tell (T 1), perform tell (T 2), perform tell (T 3)) of {{
+  _ -> 7
+}}
+
+silent :: Unit -> <Writer T> Int
+silent _ = 7
+
+inner :: Unit -> <Writer T> (Int, T)
+inner _ = case (perform tell (T 4), Effect.listen steps) of {{
+  (_, found) -> found
+}}
+
+pair :: (Int, T) -> Int
+pair (x, t) = 1000 * x + un t
+
+nested :: ((Int, T), T) -> Int
+nested (found, t) = 10000 * pair found + un t
+"
+    );
+    for (name, main, want) in [
+        ("run", "pair (Effect.runWriter steps)", 7123),
+        ("run_silent", "pair (Effect.runWriter silent)", 7005),
+        ("exec", "un (Effect.execWriter steps)", 123),
+        ("exec_silent", "un (Effect.execWriter silent)", 5),
+        ("listen", "nested (Effect.runWriter inner)", 71_234_123),
+    ] {
+        let src = program("Semigroup Monoid Effect", &decls, main);
+        assert_eq!(tree_eval(&src), Ok(want), "{name}");
+    }
+}
+
+/// The elements of the containers of the standard library go through a written `Monoid` and a
+/// written `Applicative`. Only the evaluator has these containers.
+#[test]
+fn adr0156_i2_containers() {
+    let decls = format!(
+        "{T}{MONOID}{ID}{MONAD}\
+three_pairs :: List (Int, Int)
+three_pairs = [(three, one), (one, two), (two, three)]
+
+map :: Map Int Int
+map = Map.fromList three_pairs
+
+ints :: IntMap Int
+ints = IntMap.fromList three_pairs
+
+digits :: List Int -> Int
+digits xs = List.foldl' (\\acc x -> 10 * acc + x) (one - one) xs
+
+up :: Int -> Id Int
+up x = Id (x + 1)
+
+got :: Id a -> a
+got (Id x) = x
+"
+    );
+    for (name, main, want) in [
+        // The elements in the order of the keys are 2, 3, 1, and `mempty` is 5.
+        ("map_fold", "un (foldMap (\\x -> T x) map)", 65),
+        (
+            "map_traverse",
+            "digits (Map.elems (got (traverse up map))) * 1000 + digits (Map.keys (got (traverse up map)))",
+            342_123,
+        ),
+        (
+            "map_sequence",
+            "digits (Map.elems (got (sequenceA (Map.map up map))))",
+            342,
+        ),
+        (
+            "set_fold",
+            "un (foldMap (\\x -> T x) (Set.fromList [three, one]))",
+            45,
+        ),
+        ("int_map_fold", "un (foldMap (\\x -> T x) ints)", 65),
+        (
+            "int_map_traverse",
+            "digits (List.map (\\(i, x) -> 10 * i + x) (IntMap.toList (got (traverse up ints))))",
+            1572,
+        ),
+        (
+            "seq_fold",
+            "un (foldMap (\\x -> T x) (Sequence.fromList [two, one]))",
+            35,
+        ),
+        (
+            "seq_traverse",
+            "digits (Sequence.toList (got (traverse up (Sequence.fromList [two, one]))))",
+            32,
+        ),
+        (
+            "dense_traverse",
+            "digits (Array.denseToList (got (traverse up (Array.denseFromList [two, one]))))",
+            32,
+        ),
+        (
+            "array_traverse",
+            "Maybe.maybe one (\\a -> digits (Array.elems (got (traverse up a)))) (Array.listArray (one, two) [two, one])",
+            32,
+        ),
+        (
+            "array_fold",
+            "Maybe.maybe one (\\a -> un (foldMap (\\x -> T x) a)) (Array.listArray (one, two) [two, one])",
+            35,
+        ),
+    ] {
+        let imports = "Semigroup Monoid Functor Applicative Monad Foldable Traversable Array Map \
+                       Set IntMap Sequence";
+        let src = program(imports, &decls, main);
+        assert_eq!(tree_eval(&src), Ok(want), "{name}");
+    }
+}
+
+/// The arrows of a written monad call its `bind` and `pure`.
+#[test]
+fn adr0156_i2_arrows_of_a_written_monad() {
+    let decls = format!(
+        "{ID}\
+instance Applicative Id where {{
+  pure x = Id x
+  ap (Id f) (Id x) = Id (f x)
+}}
+
+instance Monad Id where {{
+  bind (Id x) f = f x
+}}
+
+up :: Kleisli Id Int Int
+up = Kleisli (\\x -> Id (x + one))
+
+twice :: Kleisli Id Int Int
+twice = Kleisli (\\x -> Id (two * x))
+
+run :: Kleisli Id Int Int -> Int -> Int
+run (Kleisli f) x = unId (f x)
+
+pair :: Kleisli Id a (Int, Int) -> a -> Int
+pair (Kleisli f) x = case f x of {{ Id (a, b) -> 10 * a + b }}
+
+side :: Kleisli Id a (Either Int Int) -> a -> Int
+side (Kleisli f) x = case f x of {{
+  Id (Left a) -> 10 + a
+  Id (Right b) -> 20 + b
+}}
+
+use :: Kleisli Id (Kleisli Id Int Int, Int) Int
+use = appA
+
+left :: Int -> Either Int Int
+left x = Left x
+
+right :: Int -> Either Int Int
+right x = Right x
+"
+    );
+    for (name, main, want) in [
+        ("comp", "run (comp twice up) three", 8),
+        ("cid", "run (comp cid up) three", 4),
+        ("arr", "run (comp (arr inc) twice) three", 7),
+        ("first", "pair (firstA up) (one, one)", 21),
+        ("second", "pair (secondA up) (one, one)", 12),
+        ("split", "pair (splitA up twice) (one, one)", 22),
+        ("fanout", "pair (fanout up twice) three", 46),
+        ("left", "side (leftA up) (left one)", 12),
+        ("left_other", "side (leftA up) (right one)", 21),
+        ("right", "side (rightA up) (right one)", 22),
+        ("choice", "side (splitChoice up twice) (right three)", 26),
+        (
+            "fanin",
+            "case fanin up twice of { Kleisli f -> unId (f (right three)) }",
+            6,
+        ),
+        (
+            "apply",
+            "case use of { Kleisli f -> unId (f (up, three)) }",
+            4,
+        ),
+    ] {
+        let src = program(
+            "Functor Applicative Monad Semigroupoid Category Arrow",
+            &decls,
+            main,
+        );
+        assert_rows(&[(name, src, want)]);
+    }
+}
+
+/// `subtract` and `lcm` calculate with the operators, which are not methods.
+#[test]
+fn adr0156_i4_operators_of_written_numbers_are_rejected() {
+    let decls = "\
+one :: Int
+one = 1
+
+four :: Int
+four = 4
+
+six :: Int
+six = 6
+
+both :: Num a => a -> a -> a
+both x y = Num.subtract x (Num.subtract x y)
+";
+    assert_rows(&[
+        (
+            "subtract",
+            program("Num", decls, "Num.subtract one four"),
+            3,
+        ),
+        (
+            "in_function",
+            program("Num", decls, "both four six + 10"),
+            8,
+        ),
+    ]);
+    let src = program(
+        "Integral",
+        decls,
+        "100 * lcm four six + 10 * lcm four (one - one) + lcm (one - six) four",
+    );
+    assert_rejected("lcm", &src, 1220, Err("E02102"), "");
+    let src = program(
+        "Num",
+        &format!("{T}{NUM}less :: Num a => a -> a -> a\nless x y = Num.subtract x y\n"),
+        "un (less (T 1) (T 3))",
+    );
+    for (backend, res) in results("subtract_written", &src) {
+        let message = res.expect_err(backend);
+        assert!(message.contains("E02114"), "{backend}: {message}");
+        assert!(
+            message.contains("`subtract` uses the operator `-`, which does not work on `T`"),
+            "{backend}: {message}"
+        );
+    }
+}
+
 /// `deriving (Functor, Foldable, Traversable)` follows the types of the fields.
 #[test]
 fn adr0156_i5_deriving() {
@@ -1418,6 +1912,361 @@ fn adr0156_i2_missing_method_is_rejected() {
             "{backend}: {message}"
         );
     }
+}
+
+/// The texts of `show` that the version before this ADR gives, for builtin and derived types.
+#[test]
+fn adr0156_i6_show_text_unchanged() {
+    let decls = r#"data E = E deriving (Show)
+
+data K a = K a (Maybe a) deriving (Show)
+
+data F = F { left :: Int, right :: Maybe Int } deriving (Show)
+
+data T a = Leaf | Fork (T a) a (T a) deriving (Show)
+
+newtype N = N Rat deriving (Show)
+
+one :: Int
+one = 1
+
+neg :: Int
+neg = 0 - 2
+
+nat :: Nat
+nat = 3
+
+half :: Rat
+half = 1.5
+
+byte :: Word8
+byte = 255
+
+pairs :: List (Int, String)
+pairs = [(1, "a"), (neg, "b")]
+
+empty :: List Int
+empty = []
+
+nothing :: Maybe Int
+nothing = Nothing
+
+bad :: Either Int Bool
+bad = Left neg
+
+good :: Either Int (List Bool)
+good = Right [True]
+"#;
+    // The value, the literal of its text, and whether every backend can show it.
+    let texts = [
+        (r#"one"#, r#""1""#, true),
+        (r#"neg"#, r#""-2""#, true),
+        (r#"nat"#, r#""3""#, true),
+        (r#"half"#, r#""3/2""#, false),
+        (r#"byte"#, r#""255""#, false),
+        (r#"True"#, r#""True""#, true),
+        (r#"()"#, r#""()""#, true),
+        (r#"'x'"#, r#""'x'""#, true),
+        (r#"'\''"#, r#""'\\''""#, true),
+        (r#"'\n'"#, r#""'\\n'""#, true),
+        (r#""a\"b\\c\n\t""#, r#""\"a\\\"b\\\\c\\n\\t\"""#, true),
+        (r#""あé""#, r#""\"あé\"""#, true),
+        (r#"LT"#, r#""LT""#, true),
+        (r#"[one, neg]"#, r#""[1, -2]""#, true),
+        (r#"empty"#, r#""[]""#, true),
+        (r#"Just neg"#, r#""Just -2""#, true),
+        (r#"nothing"#, r#""Nothing""#, true),
+        (r#"Just (Just one)"#, r#""Just (Just 1)""#, true),
+        (r#"bad"#, r#""Left -2""#, true),
+        (r#"good"#, r#""Right [True]""#, true),
+        (r#"(one, True)"#, r#""(1, True)""#, true),
+        (r#"(one, 'c', "s")"#, r#""(1, 'c', \"s\")""#, true),
+        (
+            r#"(one, neg, Just one, ())"#,
+            r#""(1, -2, Just 1, ())""#,
+            true,
+        ),
+        (r#"[Just (one, neg)]"#, r#""[Just (1, -2)]""#, true),
+        (r#"E"#, r#""E""#, true),
+        (r#"K neg (Just neg)"#, r#""K -2 (Just -2)""#, true),
+        (r#"K E Nothing"#, r#""K E Nothing""#, true),
+        (r#"K (Just 'a') Nothing"#, r#""K (Just 'a') Nothing""#, true),
+        (r#"F one (Just neg)"#, r#""F 1 (Just -2)""#, true),
+        (
+            r#"Fork Leaf one (Fork Leaf neg Leaf)"#,
+            r#""Fork Leaf 1 (Fork Leaf -2 Leaf)""#,
+            true,
+        ),
+        (r#"N half"#, r#""N 3/2""#, false),
+        (r#"Just (N half)"#, r#""Just (N 3/2)""#, false),
+        (r#"[K E (Just E)]"#, r#""[K E (Just E)]""#, true),
+        (r#"Map.fromList pairs"#, r#""Map 2""#, false),
+        (r#"Set.fromList [one, neg]"#, r#""Set 2""#, false),
+        (r#"IntMap.fromList pairs"#, r#""IntMap 2""#, false),
+        (r#"Sequence.fromList [one]"#, r#""Seq 1""#, false),
+        (
+            r#"Array.listArray (one, 2) [True, False]"#,
+            r#""Just Array (1, 2) 2""#,
+            false,
+        ),
+        (r#"Array.denseFromList [one]"#, r#""DenseArray 1""#, false),
+        (r#"NonEmpty one [neg]"#, r#""NonEmpty 1 [-2]""#, true),
+        (r#"Identity neg"#, r#""Identity -2""#, true),
+        (r#"Down neg"#, r#""Down -2""#, true),
+        (r#"Sum neg"#, r#""Sum -2""#, true),
+        (r#"Product one"#, r#""Product 1""#, true),
+        (r#"Just (Sum neg)"#, r#""Just (Sum -2)""#, true),
+        (r#"[Identity (Just one)]"#, r#""[Identity (Just 1)]""#, true),
+    ];
+    let imports = "Map Set IntMap Sequence Array Tree NonEmpty Identity Ord";
+    for (value, text, _) in texts {
+        let src = program(imports, decls, &format!("show ({value}) == {text} ? 1 : 0"));
+        assert_eq!(tree_eval(&src), Ok(1), "{value} is not {text}");
+    }
+    // The compiled code has no fractions as literals and cannot show `Word8`.
+    let decls = decls.replace("half :: Rat\nhalf = 1.5\n\n", "");
+    let rows: Vec<_> = texts
+        .iter()
+        .filter(|(_, _, everywhere)| *everywhere)
+        .map(|(value, text, _)| {
+            let main = format!("show ({value}) == {text} ? 1 : 0");
+            (*value, program(imports, &decls, &main), 1)
+        })
+        .collect();
+    assert_rows(&rows);
+}
+
+/// A type of the random programs.
+#[derive(Clone)]
+enum Ty {
+    Int,
+    Written,
+    Derived(Box<Ty>),
+    Maybe(Box<Ty>),
+    List(Box<Ty>),
+    Pair(Box<Ty>, Box<Ty>),
+}
+
+/// A value of a random program, on which the test calculates the expected results.
+#[derive(Clone)]
+enum Val {
+    Int(i64),
+    Written(i64),
+    Derived(Box<Val>),
+    Nothing,
+    Just(Box<Val>),
+    List(Vec<Val>),
+    Pair(Box<Val>, Box<Val>),
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+
+    /// A type. One that `append` joins has `Int` only inside a list.
+    fn ty(&mut self, depth: u32, is_joined: bool) -> Ty {
+        if depth == 0 {
+            return if is_joined || self.below(2) == 0 {
+                Ty::Written
+            } else {
+                Ty::Int
+            };
+        }
+        let inner = |rng: &mut Self| Box::new(rng.ty(depth - 1, is_joined));
+        match self.below(5) {
+            0 => Ty::Written,
+            1 => Ty::Derived(inner(self)),
+            2 => Ty::Maybe(inner(self)),
+            3 => Ty::List(Box::new(self.ty(depth - 1, false))),
+            _ => Ty::Pair(inner(self), inner(self)),
+        }
+    }
+
+    fn value(&mut self, ty: &Ty) -> Val {
+        match ty {
+            Ty::Int => Val::Int(self.below(10) as i64),
+            Ty::Written => Val::Written(self.below(10) as i64),
+            Ty::Derived(a) => Val::Derived(Box::new(self.value(a))),
+            Ty::Maybe(_) if self.below(4) == 0 => Val::Nothing,
+            Ty::Maybe(a) => Val::Just(Box::new(self.value(a))),
+            Ty::List(a) => Val::List((0..self.below(4)).map(|_| self.value(a)).collect()),
+            Ty::Pair(a, b) => Val::Pair(Box::new(self.value(a)), Box::new(self.value(b))),
+        }
+    }
+}
+
+impl Ty {
+    fn text(&self) -> String {
+        match self {
+            Self::Int => "Int".to_owned(),
+            Self::Written => "T".to_owned(),
+            Self::Derived(a) => format!("(D {})", a.text()),
+            Self::Maybe(a) => format!("(Maybe {})", a.text()),
+            Self::List(a) => format!("(List {})", a.text()),
+            Self::Pair(a, b) => format!("({}, {})", a.text(), b.text()),
+        }
+    }
+}
+
+impl Val {
+    fn expr(&self) -> String {
+        match self {
+            Self::Int(n) => format!("(int {n})"),
+            Self::Written(n) => format!("(T {n})"),
+            Self::Derived(a) => format!("(D {})", a.expr()),
+            Self::Nothing => "Nothing".to_owned(),
+            Self::Just(a) => format!("(Just {})", a.expr()),
+            Self::List(xs) => {
+                let xs: Vec<String> = xs.iter().map(Self::expr).collect();
+                format!("[{}]", xs.join(", "))
+            }
+            Self::Pair(a, b) => format!("({}, {})", a.expr(), b.expr()),
+        }
+    }
+
+    fn show(&self) -> String {
+        let field = |a: &Self| match a {
+            Self::Written(_) | Self::Derived(_) | Self::Just(_) => format!("({})", a.show()),
+            _ => a.show(),
+        };
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Written(n) => format!("<{n}>"),
+            Self::Derived(a) => format!("D {}", field(a)),
+            Self::Nothing => "Nothing".to_owned(),
+            Self::Just(a) => format!("Just {}", field(a)),
+            Self::List(xs) => {
+                let xs: Vec<String> = xs.iter().map(Self::show).collect();
+                format!("[{}]", xs.join(", "))
+            }
+            Self::Pair(a, b) => format!("({}, {})", a.show(), b.show()),
+        }
+    }
+
+    fn append(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Written(a), Self::Written(b)) => Self::Written(2 * a + b),
+            (Self::Derived(a), Self::Derived(b)) => Self::Derived(Box::new(b.append(a))),
+            (Self::Nothing, b) => b.clone(),
+            (a, Self::Nothing) => a.clone(),
+            (Self::Just(a), Self::Just(b)) => Self::Just(Box::new(a.append(b))),
+            (Self::List(a), Self::List(b)) => Self::List([a.clone(), b.clone()].concat()),
+            (Self::Pair(a, b), Self::Pair(c, d)) => {
+                Self::Pair(Box::new(a.append(c)), Box::new(b.append(d)))
+            }
+            _ => unreachable!("values of one type"),
+        }
+    }
+}
+
+/// A random program with `rows` checks, each of which adds one to the result.
+fn random_program(rng: &mut Rng, rows: usize) -> String {
+    let mut decls = "\
+data T = T Int
+
+instance Show T where {
+  show (T n) = \"<\" ++ show n ++ \">\"
+}
+
+instance Semigroup T where {
+  append (T a) (T b) = T (2 * a + b)
+}
+
+data D a = D a deriving (Show)
+
+instance Semigroup a => Semigroup (D a) where {
+  append (D x) (D y) = D (append y x)
+}
+
+data R a = R (List a) (Maybe a) a deriving (Functor, Foldable)
+
+int :: Int -> Int
+int n = n
+
+text :: Show a => a -> String
+text x = show x
+
+join :: Semigroup a => a -> a -> a
+join x y = append x y
+
+total :: Foldable t => t Int -> Int
+total xs = foldr (\\x acc -> x + 3 * acc) (int 1) xs
+
+"
+    .to_owned();
+    let mut terms = Vec::new();
+    for i in 0..rows {
+        let term = if rng.below(4) == 0 {
+            let xs: Vec<i64> = (0..rng.below(4)).map(|_| rng.below(10) as i64).collect();
+            let (y, z) = (rng.below(10) as i64, rng.below(10) as i64);
+            let list = Val::List(xs.iter().map(|&x| Val::Int(x)).collect()).expr();
+            decls += &format!("x{i} :: R Int\nx{i} = R {list} (Just (int {y})) (int {z})\n\n");
+            let elements = xs.into_iter().chain([y, z]);
+            let want = elements.rev().fold(1, |acc, x| (2 * x + 1) + 3 * acc);
+            format!("(total (fmap (\\x -> 2 * x + int 1) x{i}) == {want} ? 1 : 0)")
+        } else {
+            let ty = rng.ty(3, true);
+            let (a, b) = (rng.value(&ty), rng.value(&ty));
+            let name = ty.text();
+            decls += &format!("x{i} :: {name}\nx{i} = {}\n\n", a.expr());
+            decls += &format!("y{i} :: {name}\ny{i} = {}\n\n", b.expr());
+            let (show, append) = if rng.below(2) == 0 {
+                ("show", "append")
+            } else {
+                ("text", "join")
+            };
+            let want = a.append(&b).show();
+            format!("({show} ({append} x{i} y{i}) == {want:?} ? 1 : 0)")
+        };
+        terms.push(term);
+    }
+    program(
+        "Show Semigroup Functor Foldable",
+        &decls,
+        &terms.join(" + "),
+    )
+}
+
+/// Written, derived, and builtin instances inside each other.
+#[test]
+fn adr0156_a2_random_programs() {
+    const WORKERS: usize = 4;
+    const ROWS: usize = 4;
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let programs: Vec<String> = (0..200).map(|_| random_program(&mut rng, ROWS)).collect();
+    let programs = &programs;
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let check = move || {
+                    let mut failed = Vec::new();
+                    for (i, src) in programs.iter().enumerate().skip(worker).step_by(WORKERS) {
+                        for (backend, got) in results(&format!("random_{i}"), src) {
+                            if got != Ok(ROWS as i64) {
+                                failed.push(format!("random_{i} on {backend}: {got:?}\n{src}"));
+                            }
+                        }
+                    }
+                    failed
+                };
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, check)
+                    .expect("spawn")
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("join"))
+            .collect()
+    });
+    assert!(failed.is_empty(), "{} failed\n{}", failed.len(), failed[0]);
 }
 
 /// The body of `main` in mCore.

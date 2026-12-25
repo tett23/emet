@@ -14016,6 +14016,19 @@ pub fn check_module_with_artifacts(
     check_module_with_artifacts_profiled(file, source, module, bag, None)
 }
 
+/// Checks a single module like [`check_module_with_artifacts`], within `boundary`. The modules
+/// of the standard library can import `std::builtin` (Emet ADR 0156).
+pub fn check_module_with_boundary(
+    file: &str,
+    source: &str,
+    module: &Module,
+    boundary: &CompileBoundary,
+    bag: &mut DiagnosticBag,
+) -> TypeCheckArtifacts {
+    check_module_artifacts_internal_with_boundary(file, source, module, bag, None, false, boundary)
+        .0
+}
+
 /// Runs full static checking on a single module with optional phase profiling (`ADR 0039`).
 pub(crate) fn check_module_with_artifacts_profiled(
     file: &str,

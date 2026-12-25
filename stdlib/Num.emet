@@ -5,3 +5,4 @@ pub class Num a where {
 }
 
 pub subtract :: Num a => a -> a -> a
+subtract x y = y - x

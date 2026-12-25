@@ -208,6 +208,13 @@ pub(crate) fn has_body(canonical: &str) -> bool {
     names().functions.contains(canonical)
 }
 
+/// Whether the body of the function `canonical` uses functions that only the evaluator has, so a
+/// target reports `canonical` itself.
+pub(crate) fn is_evaluated_only(canonical: &str) -> bool {
+    let module = canonical.split('.').next();
+    has_body(canonical) && matches!(module, Some("Array" | "Effect" | "Mut" | "ST"))
+}
+
 pub(crate) fn is_module_key(key: &str) -> bool {
     key.starts_with(MODULE_PREFIX)
 }
@@ -279,6 +286,23 @@ fn check_module(
 /// does not write it.
 pub(crate) fn lacking_method(class: &str, ty: &str, method: &str) -> String {
     format!("instance `{class} {ty}` does not define `{method}`, which has no default")
+}
+
+/// The operator that the body of the function `canonical` calculates with. The operators are
+/// not methods, so they do not work on a type whose number classes a program writes.
+pub(crate) fn operator_of(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "Num.subtract" => Some("-"),
+        "Integral.lcm" => Some("*"),
+        _ => None,
+    }
+}
+
+/// The message for a use of the function `canonical`, which calculates with `operator`, on the
+/// type `ty`, whose number classes the program writes.
+pub(crate) fn lacking_operator(canonical: &str, operator: &str, ty: &str) -> String {
+    let function = canonical.rsplit('.').next().unwrap_or(canonical);
+    format!("`{function}` uses the operator `{operator}`, which does not work on `{ty}`")
 }
 
 /// The types `args` in a diagnostic, as the source writes them.
@@ -411,7 +435,7 @@ mod tests {
             if let Some(found) = found {
                 assert_eq!(found.context, instance.context, "{shown}");
             } else {
-                let imported = ["Array", "Down", "Identity", "NonEmpty", "Tree"];
+                let imported = ["Array", "Down", "Identity", "Kleisli", "NonEmpty", "Tree"];
                 assert!(imported.iter().any(|name| shown.contains(name)), "{shown}");
             }
         }

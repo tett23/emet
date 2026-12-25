@@ -15,7 +15,10 @@ use emet::eval::{
 use emet::fmt::format_source;
 use emet::numeric::BigInt;
 use emet::syntax::{BinOp, Decl, EqBody, Expr, Module, Pattern, parse_module};
-use emet::typesys::{check_module_with_artifacts, format_scheme_for_hover, format_ty_for_hover};
+use emet::typesys::{
+    CompileBoundary, check_module_with_artifacts, check_module_with_boundary,
+    format_scheme_for_hover, format_ty_for_hover,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -469,7 +472,14 @@ fn top_level_types() -> String {
         let Some(module) = parse_module(&rel, &src, &mut bag) else {
             continue;
         };
-        let artifacts = check_module_with_artifacts(&rel, &src, &module, &mut bag);
+        // Only the standard library can import `std::builtin` (Emet ADR 0156).
+        let boundary = match rel.strip_prefix("stdlib/") {
+            Some(name) if src.contains("import std::builtin") => CompileBoundary::StdlibSelf {
+                self_module: name.trim_end_matches(".emet").replace('/', "."),
+            },
+            _ => CompileBoundary::Standard,
+        };
+        let artifacts = check_module_with_boundary(&rel, &src, &module, &boundary, &mut bag);
         // `E02126` (Emet ADR 0135) rejects a non-productive cycle and leaves
         // the types as they were.
         if bag.resolve().iter().any(|d| {

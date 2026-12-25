@@ -981,7 +981,9 @@ impl LowerCtx {
                 Some(reference.to_owned())
             }
             Target::Lacking(goal) => {
-                self.report_lacking(&goal, reference, span, scope, bag);
+                let ty = crate::standard_classes::shown_types(&self.copies.types, &goal.1);
+                let message = crate::standard_classes::lacking_method(&goal.0, &ty, reference);
+                self.report_lacking(&goal, message, span, scope, bag);
                 Some(reference.to_owned())
             }
             Target::Copy {

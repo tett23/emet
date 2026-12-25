@@ -377,6 +377,14 @@ impl LowerCtx {
         if reached.is_none() && self.is_implemented((&name, arity), expr, span, scope) {
             return None;
         }
+        if let Some(goal) = &reached
+            && let Some(operator) = standard_classes::operator_of(&name)
+        {
+            let ty = shown_types(&self.copies.types, &goal.1);
+            let message = standard_classes::lacking_operator(&name, operator, &ty);
+            self.report_lacking(goal, message, span, scope, bag);
+            return Some((format!("{name}{WRITTEN}"), arity));
+        }
         // The body goes through `Rat`, which the targets lack and which has no NaN, infinity, or
         // negative zero. Emet ADR 0146 keeps these in the conversion of the builtin types.
         if reached.is_none() && name == "Fractional.realToFrac" {
@@ -386,7 +394,7 @@ impl LowerCtx {
             self.load_standard_bodies();
             let target = self.instance_target((class, method), true, range, scope);
             target.and_then(|target| self.use_target(target, method, span, scope, bag))
-        } else if standard_classes::has_body(&name) {
+        } else if standard_classes::has_body(&name) && !standard_classes::is_evaluated_only(&name) {
             self.load_standard_bodies();
             self.constrained_call(&body_name(&name), span, scope, bag)
         } else {
@@ -549,12 +557,12 @@ impl LowerCtx {
         });
     }
 
-    /// Reports the reference to `method`, which the instance for `goal` does not write. The
+    /// Reports a reference that needs what the instance for `class` does not have. The
     /// type checker has reported the references whose types it knows.
     pub(in super::super) fn report_lacking(
         &mut self,
-        (class, args): &Constraint<TypeId>,
-        method: &str,
+        (class, _): &Constraint<TypeId>,
+        message: String,
         span: Option<ByteRange>,
         scope: &FnLowerScope,
         bag: &mut DiagnosticBag,
@@ -563,8 +571,6 @@ impl LowerCtx {
         if !self.copies.reported.insert(site.clone()) {
             return;
         }
-        let ty = shown_types(&self.copies.types, args);
-        let message = standard_classes::lacking_method(class, &ty, method);
         let mut diagnostic =
             Diagnostic::error(CODE_NO_INSTANCE, self.span(&site.0, site.1), message);
         let var = span.and_then(|span| {

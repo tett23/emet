@@ -4655,6 +4655,10 @@ enum WriterHandlerMode {
     Run,
     Exec,
     Listen,
+    /// Keeps the values in a list (Emet ADR 0156).
+    Told,
+    /// Also tells them to the handler around it.
+    ToldAgain,
 }
 
 #[derive(Debug, Clone)]
@@ -7261,9 +7265,10 @@ impl<'a> Machine<'a> {
             } => {
                 let w_final = acc.unwrap_or(mempty_fallback);
                 let out = match mode {
-                    WriterHandlerMode::Run | WriterHandlerMode::Listen => {
-                        RuntimeVal::Tuple(fields![val, w_final])
-                    }
+                    WriterHandlerMode::Run
+                    | WriterHandlerMode::Listen
+                    | WriterHandlerMode::Told
+                    | WriterHandlerMode::ToldAgain => RuntimeVal::Tuple(fields![val, w_final]),
                     WriterHandlerMode::Exec => w_final,
                 };
                 Ok(Control::ApplyVal {
@@ -7351,16 +7356,28 @@ impl<'a> Machine<'a> {
                             kind: StdEffectKind::Writer { acc, mode, .. },
                             ..
                         } => {
+                            let is_told = matches!(
+                                mode,
+                                WriterHandlerMode::Told | WriterHandlerMode::ToldAgain
+                            );
+                            let told = if is_told {
+                                vec_to_list_val(vec![w.clone()])
+                            } else {
+                                w.clone()
+                            };
                             *acc = match acc.take() {
-                                None => Some(w.clone()),
+                                None => Some(told),
                                 Some(prev) => Some(semigroup_append_vals(
                                     prev,
-                                    w.clone(),
+                                    told,
                                     &order,
                                     &self.program.derived_via,
                                 )?),
                             };
-                            *mode == WriterHandlerMode::Listen
+                            matches!(
+                                mode,
+                                WriterHandlerMode::Listen | WriterHandlerMode::ToldAgain
+                            )
                         }
                         _ => false,
                     };
@@ -10975,6 +10992,24 @@ impl<'a> Machine<'a> {
                     tail,
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("builtin.told" | "builtin.toldAgain", [thunk]) => {
+                let mode = if name == "builtin.told" {
+                    WriterHandlerMode::Told
+                } else {
+                    WriterHandlerMode::ToldAgain
+                };
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::Writer {
+                        acc: None,
+                        mempty_fallback: vec_to_list_val(Vec::new()),
+                        mode,
+                        joined: None,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(thunk.clone(), vec![RuntimeVal::Unit], false)
             }
             ("Effect.runExcept", [thunk]) => {
                 let f = thunk.clone();
@@ -15706,6 +15741,75 @@ impl<'a> Machine<'a> {
                 let s = runtime_int_to_usize(start).min(len);
                 let e = runtime_int_to_usize(end).clamp(s, len);
                 Ok(RuntimeVal::DenseArrayVal(Rc::from(elems[s..e].to_vec())))
+            }
+            // ---- The positions of an array (Emet ADR 0156) ----
+            ("builtin.refill", [RuntimeVal::ArrayVal(arr), RuntimeVal::List(elems)]) => {
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: arr.lo.clone(),
+                    hi: arr.hi.clone(),
+                    elems: list_cell_to_vec(elems).into(),
+                })))
+            }
+            ("builtin.refill", [map, RuntimeVal::List(elems)]) => {
+                let keys = unpack_map_entries(map)?.into_iter().map(|(key, _)| key);
+                Ok(pack_map_entries(
+                    keys.zip(list_cell_to_vec(elems)).collect(),
+                ))
+            }
+            ("builtin.positions", [len]) => {
+                let last = runtime_int_to_usize(len) as i64 - 1;
+                Ok(RuntimeVal::Tuple(fields![
+                    RuntimeVal::Int(BigInt::from_i64(0)),
+                    RuntimeVal::Int(BigInt::from_i64(last)),
+                ]))
+            }
+            ("builtin.rebound", [RuntimeVal::Tuple(bounds), RuntimeVal::ArrayVal(arr)])
+                if bounds.len() == 2 =>
+            {
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: bounds[0].clone(),
+                    hi: bounds[1].clone(),
+                    elems: Rc::clone(&arr.elems),
+                })))
+            }
+            ("builtin.slots", [RuntimeVal::ArrayVal(arr)]) => {
+                let last = arr.elems.len() as i64 - 1;
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: RuntimeVal::Int(BigInt::from_i64(0)),
+                    hi: RuntimeVal::Int(BigInt::from_i64(last)),
+                    elems: Rc::clone(&arr.elems),
+                })))
+            }
+            (
+                "builtin.newMutSlots" | "builtin.newSTSlots",
+                [RuntimeVal::Tuple(bounds), len, init],
+            ) if bounds.len() == 2 => {
+                let elems = vec![init.clone(); runtime_int_to_usize(len)];
+                Ok(RuntimeVal::MutArrayVal(Rc::new(std::cell::RefCell::new(
+                    MutArrayData {
+                        lo: bounds[0].clone(),
+                        hi: bounds[1].clone(),
+                        elems,
+                    },
+                ))))
+            }
+            ("builtin.readMutSlot" | "builtin.readSTSlot", [RuntimeVal::MutArrayVal(arr), at]) => {
+                let arr = arr.borrow();
+                let at = runtime_int_to_i64(at).and_then(|at| usize::try_from(at).ok());
+                Ok(match at.and_then(|at| arr.elems.get(at)) {
+                    Some(value) => make_just(value.clone()),
+                    None => make_nothing(),
+                })
+            }
+            (
+                "builtin.writeMutSlot" | "builtin.writeSTSlot",
+                [RuntimeVal::MutArrayVal(arr), at, value],
+            ) => {
+                let mut arr = arr.borrow_mut();
+                let at = runtime_int_to_i64(at).and_then(|at| usize::try_from(at).ok());
+                let slot = at.and_then(|at| arr.elems.get_mut(at));
+                let is_written = slot.map(|slot| *slot = value.clone()).is_some();
+                Ok(RuntimeVal::Bool(is_written))
             }
             // ---- ST / Mut ----
             ("ST.newSTRef", [v]) | ("Mut.newMutRef", [v]) => Ok(RuntimeVal::MutRefVal(Rc::new(

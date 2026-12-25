@@ -504,12 +504,11 @@ mSSA VM、ネイティブ、wasm は、決まらない参照を `E09008` で拒�
 `T` が `Generically` なら、フィールドごとのインスタンスを順に使う。このとき、構築子が一つでない型は、`deriving` の位置に `E02115` を出す。
 同じモジュールに書いた `T` のインスタンスは、まだ使えず、`E02114` になる。
 
-次のものは、手書きのインスタンスをまだ使えない。
+`Map`、`Set`、`Seq`、`IntMap`、`Array`、`DenseArray` の要素の `foldMap` と `traverse`（`Set` は `foldMap` だけ）、`Kleisli m` の矢、`Effect.runWriter`、`Effect.execWriter`、`Effect.listen`、および `Array`、`Mut`、`ST` の `Ix` の制約を持つ関数も、手書きのインスタンスを使う。
+このうち `Kleisli m` の矢は全ての経路で動き、ほかは直接評価器だけが動かす。
+`Num.subtract` と `Integral.lcm` は算術の演算子で計算するので、手書きの `Num` を持つ型では使えない。直接評価器は実行時、ほかの経路はビルドのときに `E02114` で拒む。
+`Integral.gcd` と `Integral.lcm` は `toInteger` を使うので、ネイティブと wasm では `E09008` になる。
 
-- 関数、`(,) e`、`Kleisli m`、`Map`、`Seq`、`IntMap` の組み込みのインスタンス。
-- `Effect.runWriter`、`Effect.execWriter`、`Effect.listen`、`Num.subtract`、`Integral.lcm` と、`Array`、`Mut`、`ST` の制約付きの関数。
-
-直接評価器は、これらに組み込みの処理を使う。
 ネイティブと wasm は、手書きのインスタンスが要る組み込みと、実装の無い組み込みを、ビルドのときに `E09008` で拒み、`` `show` for `Map Int Int` `` のように、メソッドの名前と型を参照の位置に示す。
 mSSA VM は、呼び出しを `E02102` にする。
 
