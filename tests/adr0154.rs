@@ -268,6 +268,82 @@ fn adr0154_i6_a3_doubling_type_uses_little_memory() {
     )]);
 }
 
+/// Instances of `Show` that the program writes (Emet ADR 0156).
+const SHOW: &str = "\
+data K = K Int
+
+data Box a = Box a
+
+instance Show K where {
+  show _ = \"k\"
+}
+
+instance Show a => Show (Box a) where {
+  show (Box x) = \"b\" ++ show x
+}";
+
+/// A dictionary has the written instances of a standard class.
+#[test]
+fn adr0154_i2_written_standard_instance_is_in_a_dictionary() {
+    let decls = format!(
+        "{SHOW}\n\nf :: Show a => Int -> a -> String -> Bool\n\
+         f n x s = n <= 0 ? show x == s : f (n - 1) (Box x) s"
+    );
+    let src = |body: &str| format!("import std::Show\n\n{}", program(&decls, body));
+    assert_rows(&[
+        ("written", src("int (f 3 (K 1) \"bbbk\")"), 1),
+        ("builtin", src("int (f 2 one \"bb1\")"), 1),
+        ("other", src("int (f 2 (K 1) \"bbbk\")"), 0),
+    ]);
+}
+
+/// The builtin `show` of a list does not use the written instance of its elements, so no
+/// dictionary has it.
+#[test]
+fn adr0154_i5_written_instance_inside_a_builtin_is_rejected() {
+    let decls = format!(
+        "{SHOW}\n\nf :: Show a => Int -> a -> Bool\n\
+         f n x = n <= 0 ? show x == \"\" : f (n - 1) [x]"
+    );
+    let src = program(&decls, "int (f 2 (K 1))");
+    for (backend, res) in backends::results("list", &format!("import std::Show\n\n{src}")) {
+        match backend {
+            "tree" => assert_eq!(res, Ok(0)),
+            "vm" => assert!(res.is_err_and(|e| e.contains("E02102"))),
+            _ => {
+                let error = res.expect_err("no target has this builtin");
+                assert!(error.contains("E09008"), "{backend}: {error}");
+                assert!(error.contains("`show` for `"), "{backend}: {error}");
+            }
+        }
+    }
+}
+
+/// The method in a dictionary receives the dictionaries for its own constraints.
+#[test]
+fn adr0154_i2_method_constraints_in_a_dictionary() {
+    let decls = |f: &str| {
+        format!(
+            "{SIZE}instance Size a => Size (Box a) where {{\n  size n (Box x) = 1 + size n x\n}}\n\n\
+             class Pick f where {{\n  pick :: Size b => f -> b -> Int\n  \
+             both :: Size b => f -> b -> Int\n  both x y = 1000 * pick x y\n}}\n\n\
+             instance Pick Int where {{\n  pick x y = 100 * x + size 0 y\n}}\n\n\
+             instance Pick a => Pick (Box a) where {{\n  pick (Box x) y = 10 + pick x (Box y)\n}}\n\n{f}"
+        )
+    };
+    let class = "f :: Pick a => Int -> a -> Int\n\
+                 f n x = n <= 0 ? pick x two + both x two : f (n - 1) (Box x)";
+    let own = "f :: Size b => Int -> b -> Int\n\
+               f n y = n <= 0 ? pick one y + both one y : f (n - 1) (Box y)";
+    let all = "f :: (Pick a, Size b) => Int -> a -> b -> Int\n\
+               f n x y = n <= 0 ? pick x y : f (n - 1) (Box x) (Box y)";
+    assert_rows(&[
+        ("class", program(&decls(class), "f 3 one"), 1001 * 135),
+        ("own", program(&decls(own), "f 3 two"), 1001 * 105),
+        ("all", program(&decls(all), "f 3 one two"), 138),
+    ]);
+}
+
 /// Arithmetic on the type variable that grows, and on another one.
 #[test]
 fn adr0154_i5_arithmetic_on_growing_type_is_rejected() {

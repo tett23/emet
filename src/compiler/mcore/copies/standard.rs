@@ -334,7 +334,7 @@ impl LowerCtx {
 
     /// Reports the reference to `method`, which the instance for `goal` does not write. The
     /// type checker has reported the references whose types it knows.
-    pub(super) fn report_lacking(
+    pub(in super::super) fn report_lacking(
         &mut self,
         (class, args): &Constraint<TypeId>,
         method: &str,
