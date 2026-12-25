@@ -913,7 +913,7 @@ main = refer size ratio
     assert_ne!(run_build_cli(&args, &mut Vec::new(), &mut stderr), 0);
     let stderr = String::from_utf8_lossy(&stderr);
     for part in [
-        "`Num.abs::Double` is not supported on this target",
+        "`abs` for `Double` is not supported on this target",
         "main.emet:5:10",
         "`Fractional.realToFrac` is not supported on this target",
         "main.emet:8:11",

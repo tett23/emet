@@ -30,6 +30,7 @@ use crate::pattern::{
     head_type_name,
 };
 use crate::profiler::TypeCheckProfile;
+use crate::standard_classes;
 use crate::syntax::{
     BinOp, CtorKind, DataCtor, Decl, EffectRowExpr, EqBody, Expr, FloatWidth, FunEq, GuardCond,
     ImportTarget, KindExpr, Module, Multiplicity, Pattern, Spanned, TypeArithOp, TypeConstraint,
@@ -1525,6 +1526,8 @@ struct ClassInfo {
     kind_vars: Vec<usize>,
     methods: BTreeMap<String, Ty>,
     defaults: BTreeSet<String>,
+    /// The constraints that the signatures of the methods write (Emet ADR 0156).
+    method_constraints: BTreeMap<String, Vec<ClassConstraint>>,
     /// The [`declared_name`] of a class that is not of the standard library (Emet ADR
     /// 0155).
     declared: Option<String>,
@@ -1539,6 +1542,8 @@ struct InstanceInfo {
     /// Whether the program writes the methods, or takes them from another type with
     /// `deriving via`.
     is_written: bool,
+    /// The methods that the program writes in an `instance` (Emet ADR 0156).
+    methods: Option<BTreeSet<String>>,
 }
 
 /// The name of a class or a type together with the module that declares it, so that
@@ -3092,6 +3097,7 @@ impl TypeEnv {
                         args: vec![down_a.clone()],
                         span: ByteRange::new(0, 0),
                         is_written: false,
+                        methods: None,
                     });
             }
             self.instances
@@ -3103,6 +3109,7 @@ impl TypeEnv {
                     args: vec![Ty::Con("Down".to_owned())],
                     span: ByteRange::new(0, 0),
                     is_written: false,
+                    methods: None,
                 });
         } else if norm == "Void" && !self.has_type("Void") {
             self.types.insert(
@@ -3656,8 +3663,10 @@ impl BaseTypeEnv {
                     .collect(),
             );
             let mut method_map = BTreeMap::new();
+            let mut method_constraints = BTreeMap::new();
             for (mname, extra_cs, mty) in methods {
                 method_map.insert(mname.to_owned(), mty.clone());
+                method_constraints.insert(mname.to_owned(), extra_cs.clone());
                 let mut constraints = vec![class_constraint.clone()];
                 constraints.extend(extra_cs);
                 env.builtin_sigs.insert(
@@ -3678,6 +3687,7 @@ impl BaseTypeEnv {
                     kind_vars: Vec::new(),
                     methods: method_map,
                     defaults: defaults.iter().map(|s| (*s).to_owned()).collect(),
+                    method_constraints,
                     declared: None,
                 },
             );
@@ -4129,6 +4139,7 @@ impl BaseTypeEnv {
                     args: vec![arg],
                     span: ByteRange::new(0, 0),
                     is_written: false,
+                    methods: None,
                 });
         };
 
@@ -6405,6 +6416,27 @@ fn collect_binder_uses(name: &str, ty: &TypeExpr, uses: &mut BinderUses) {
     }
 }
 
+/// The constraints of `written`, a signature in a standard module, or those of `exported`,
+/// the text of a signature that a reference uses.
+#[cfg(test)]
+pub(crate) fn signature_constraints(
+    written: Option<&TypeExpr>,
+    exported: &str,
+) -> Vec<ClassConstraint> {
+    let aliases = BTreeMap::new();
+    match written {
+        Some(ty) => lower_scheme_aliases(ty, &aliases).constraints,
+        None => stdlib_scheme_aliases(exported, &aliases).constraints,
+    }
+}
+
+/// The constraints of the method `name` for a reference without a module.
+#[cfg(test)]
+pub(crate) fn prelude_constraints(name: &str) -> Option<Vec<ClassConstraint>> {
+    let env = TypeEnv::new(None);
+    Some(env.base.builtin_sigs.get(name)?.constraints.clone())
+}
+
 fn stdlib_scheme(sig_str: &str, env: &TypeEnv) -> Scheme {
     stdlib_scheme_aliases(sig_str, &env.type_synonyms)
 }
@@ -7225,6 +7257,8 @@ struct TypeEngine<'a> {
     signature_vars: BTreeMap<usize, String>,
     /// Constrained scheme instantiations awaiting resolution (Emet ADR 0054).
     pending_calls: Vec<(ByteRange, BTreeMap<String, Ty>)>,
+    /// The references to the standard library, by their last name (Emet ADR 0156).
+    standard_refs: BTreeMap<ByteRange, String>,
     /// The operand types of `++`, resolved when the function group is checked
     /// (Emet ADR 0157).
     pending_appends: Vec<(ByteRange, Ty)>,
@@ -7403,6 +7437,7 @@ impl<'a> TypeEngine<'a> {
             signature_vars: BTreeMap::new(),
             generalized_vars: BTreeMap::new(),
             pending_calls: Vec::new(),
+            standard_refs: BTreeMap::new(),
             pending_appends: Vec::new(),
             expected_result: None,
             pending_locals: Vec::new(),
@@ -10187,6 +10222,7 @@ impl<'a> TypeEngine<'a> {
             Expr::Qualified(segs) => {
                 if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
                     self.numbers.standard(span, spec.canonical);
+                    self.standard_refs.insert(span, spec.name.to_owned());
                     let scheme = stdlib_scheme(spec.signature, self.env);
                     let inst = self.instantiate_scheme(&scheme, span);
                     if let Ty::Eff(eff, inner) = inst {
@@ -12820,8 +12856,46 @@ impl<'a> TypeEngine<'a> {
                     ),
                     help,
                 ));
+            } else if let Some(message) = self.lacking_method(ob.span, &c) {
+                self.bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02114"),
+                    span_for(self.file, self.source, ob.span),
+                    message,
+                ));
             }
         }
+    }
+
+    /// The message for a reference at `span` to a method that the instance which `goal`
+    /// selects does not write, and which has no default (Emet ADR 0156).
+    fn lacking_method(&self, span: ByteRange, goal: &ClassConstraint) -> Option<String> {
+        let method = self.standard_refs.get(&span)?;
+        let class = self.env.get_class(&goal.class_name)?;
+        if class.declared.is_some()
+            || !class.methods.contains_key(method)
+            || !standard_classes::is_class(&goal.class_name)
+            || standard_classes::has_default(&goal.class_name, method)
+        {
+            return None;
+        }
+        let instance = self.env.iter_instances(&goal.class_name).find(|instance| {
+            let mut subst = BTreeMap::new();
+            instance.args.len() == goal.args.len()
+                && instance
+                    .args
+                    .iter()
+                    .zip(&goal.args)
+                    .all(|(pat, arg)| match_instance_arg(pat, arg, &mut subst))
+        })?;
+        if instance.methods.as_ref()?.contains(method) {
+            return None;
+        }
+        let args: Vec<String> = goal.args.iter().map(ToString::to_string).collect();
+        Some(standard_classes::lacking_method(
+            &goal.class_name,
+            &args.join(" "),
+            method,
+        ))
     }
 
     /// Rejects the Emet types that stand for a type variable of Haskell (Emet ADR 0153 I7).
@@ -14971,6 +15045,63 @@ struct DeclKindScope {
     kind_var_names: BTreeMap<String, Kind>,
 }
 
+/// The type variables that the constraints of the signature of `method` mention, without
+/// those of the class, and their names in the body that an instance for `head` writes. A name
+/// that the head also has gets another one (Emet ADR 0156).
+fn own_method_vars(class: &ClassInfo, method: &str, head: &[Ty]) -> BTreeMap<String, String> {
+    let mut own = BTreeSet::new();
+    for constraint in class.method_constraints.get(method).into_iter().flatten() {
+        constraint
+            .args
+            .iter()
+            .for_each(|arg| collect_free_vars(arg, &mut own));
+    }
+    for (param, _) in &class.params {
+        own.remove(param);
+    }
+    if own.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut taken = BTreeSet::new();
+    head.iter().for_each(|ty| collect_free_vars(ty, &mut taken));
+    let in_head = taken.clone();
+    if let Some(ty) = class.methods.get(method) {
+        collect_free_vars(ty, &mut taken);
+    }
+    own.into_iter()
+        .map(|var| {
+            let mut name = var.clone();
+            while in_head.contains(&var) && taken.contains(&name) {
+                name.push('\'');
+            }
+            taken.insert(name.clone());
+            (var, name)
+        })
+        .collect()
+}
+
+/// The instances of the standard classes that the compiler implements, without those that an
+/// import adds (Emet ADR 0156).
+pub(crate) fn builtin_instances() -> Vec<CheckedInstance> {
+    let env = TypeEnv::new(None);
+    env.base
+        .instances
+        .values()
+        .flatten()
+        .filter(|instance| standard_classes::is_class(&instance.class_name))
+        .map(|instance| CheckedInstance {
+            class: instance.class_name.clone(),
+            head: instance.args.clone(),
+            context: instance
+                .constraints
+                .iter()
+                .map(|c| (c.class_name.clone(), c.args.clone()))
+                .collect(),
+            ..CheckedInstance::default()
+        })
+        .collect()
+}
+
 /// `constraints` with the [`declared_name`]s of their classes and types.
 fn declared_constraints(constraints: &[ClassConstraint], env: &TypeEnv) -> Vec<(String, Vec<Ty>)> {
     constraints
@@ -15606,6 +15737,11 @@ fn check_module_with_env_repl_allowed_and_profile(
                     .map(|(n, _)| Ty::Var(n.clone()))
                     .collect(),
             };
+            // The default methods of the standard library are checked when it compiles itself
+            // (Emet ADR 0156).
+            let keeps_defaults = declared.is_some()
+                || (matches!(env.boundary, CompileBoundary::StdlibSelf { .. })
+                    && standard_classes::is_class(name));
             for (mname, mty) in &method_map {
                 let mut constraints = vec![class_constraint.clone()];
                 if let Some(extra) = method_constraints.get(mname) {
@@ -15635,6 +15771,8 @@ fn check_module_with_env_repl_allowed_and_profile(
                 };
                 if let Some(class) = &declared {
                     env.method_classes.insert(mname.clone(), class.clone());
+                }
+                if keeps_defaults {
                     let bodies: Vec<(&FunEq, ByteRange)> = defaults
                         .iter()
                         .filter(|d| d.node.name == *mname)
@@ -15658,12 +15796,12 @@ fn check_module_with_env_repl_allowed_and_profile(
                     kind_vars: class_kind_vars,
                     methods: method_map,
                     defaults: default_names,
+                    method_constraints,
                     declared: declared.clone(),
                 },
             );
-            if let Some(class) = declared
-                && let Some(sites) = env.resolved_class_sites.as_mut()
-            {
+            if keeps_defaults && let Some(sites) = env.resolved_class_sites.as_mut() {
+                let class = declared.unwrap_or_else(|| name.clone());
                 sites.declared.classes.insert(decl.span, class);
             }
             defined_classes_here.insert(name.clone());
@@ -15836,6 +15974,8 @@ fn check_module_with_env_repl_allowed_and_profile(
                 ));
             }
 
+            let provided: BTreeSet<String> = methods.iter().map(|m| m.node.name.clone()).collect();
+
             // Duplicate / overlapping instance check
             if env
                 .iter_instances(class_name)
@@ -15861,22 +16001,30 @@ fn check_module_with_env_repl_allowed_and_profile(
                         args: lowered_args.clone(),
                         span: decl.span,
                         is_written: true,
+                        methods: Some(provided.clone()),
                     });
-                // The methods of `Eq` and `Ord` use the instances of the program (Emet ADR 0147).
-                let is_comparison = matches!(class_name.as_str(), "Eq" | "Ord");
-                if let Some(class) = cinfo
-                    .declared
-                    .as_ref()
-                    .or_else(|| is_comparison.then_some(class_name))
-                    && env.resolved_class_sites.is_some()
-                {
+                // The instances that the standard library writes stay builtin.
+                let is_recorded = env.boundary == CompileBoundary::Standard
+                    || !standard_classes::is_class(class_name);
+                if is_recorded && env.resolved_class_sites.is_some() {
                     let instance = CheckedInstance {
-                        class: class.clone(),
+                        class: cinfo.declared.as_ref().unwrap_or(class_name).clone(),
                         head: lowered_args
                             .iter()
                             .map(|ty| with_declared_names(ty, &env.type_modules))
                             .collect(),
                         context: declared_constraints(&lowered_constraints, env),
+                        own_vars: provided
+                            .iter()
+                            .map(|method| {
+                                (
+                                    method.clone(),
+                                    own_method_vars(&cinfo, method, &lowered_args),
+                                )
+                            })
+                            .filter(|(_, vars)| !vars.is_empty())
+                            .collect(),
+                        methods: provided.clone(),
                     };
                     if let Some(sites) = env.resolved_class_sites.as_mut() {
                         sites.declared.instances.insert(decl.span, instance);
@@ -15920,10 +16068,14 @@ fn check_module_with_env_repl_allowed_and_profile(
                 ));
             }
 
-            // Check method completeness
-            let provided: BTreeSet<&str> = methods.iter().map(|m| m.node.name.as_str()).collect();
+            // Check method completeness. Only a reference to a method that an instance of a
+            // standard class lacks is an error (Emet ADR 0156).
+            let may_lack_methods = cinfo.declared.is_none()
+                && env.boundary == CompileBoundary::Standard
+                && standard_classes::is_class(class_name);
             for mname in cinfo.methods.keys() {
-                if !cinfo.defaults.contains(mname) && !provided.contains(mname.as_str()) {
+                if !may_lack_methods && !cinfo.defaults.contains(mname) && !provided.contains(mname)
+                {
                     bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E02114"),
                         span_for(file, source, decl.span),
@@ -16008,11 +16160,24 @@ fn check_module_with_env_repl_allowed_and_profile(
         }
         for (mname, group) in grouped {
             if let Some(mty) = cinfo.methods.get(&mname) {
+                // The constraints of the method hold in its body too (Emet ADR 0156).
+                let head: Vec<Ty> = param_map.values().cloned().collect();
+                let mut var_map = param_map.clone();
+                for (var, name) in own_method_vars(&cinfo, &mname, &head) {
+                    var_map.insert(var, Ty::Var(name));
+                }
+                let mut constraints = inst_constraints.clone();
+                for own in cinfo.method_constraints.get(&mname).into_iter().flatten() {
+                    constraints.push(ClassConstraint {
+                        class_name: own.class_name.clone(),
+                        args: own.args.iter().map(|arg| subst_ty(arg, &var_map)).collect(),
+                    });
+                }
                 let inst_scheme = Scheme {
                     var_kinds: BTreeMap::new(),
                     kind_vars: Vec::new(),
-                    constraints: inst_constraints.clone(),
-                    ty: subst_ty(mty, &param_map),
+                    constraints,
+                    ty: subst_ty(mty, &var_map),
                 };
                 if let Some(allowed) = allowed_effects {
                     let sp = group[0].1;
@@ -18269,6 +18434,7 @@ fn register_deriving(
                         args: vec![hkt_head],
                         span,
                         is_written: false,
+                        methods: None,
                     });
             }
             continue;
@@ -18304,6 +18470,7 @@ fn register_deriving(
                     args: vec![head.clone()],
                     span,
                     is_written: false,
+                    methods: None,
                 });
         }
     }
@@ -18356,6 +18523,7 @@ fn register_deriving(
                         args: vec![head.clone()],
                         span,
                         is_written: true,
+                        methods: None,
                     });
                 env.derived_via
                     .insert((cls.clone(), type_name.to_owned()), via_ty.clone());

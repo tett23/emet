@@ -478,6 +478,7 @@ impl TypeEngine<'_> {
         {
             return;
         }
+        self.standard_refs.insert(span, name.to_owned());
         let canonical = match name {
             "minBound" => Some("Bounded.minBound"),
             "maxBound" => Some("Bounded.maxBound"),
@@ -496,6 +497,7 @@ impl TypeEngine<'_> {
             .collect();
         if let Some(spec) = crate::stdlib::lookup_qualified_segs(&segments) {
             self.numbers.standard(span, spec.canonical);
+            self.standard_refs.insert(span, spec.name.to_owned());
         }
     }
 

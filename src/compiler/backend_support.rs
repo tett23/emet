@@ -127,7 +127,7 @@ pub(crate) fn check_backend_support(
         return Ok(!removed.is_empty());
     }
 
-    let mut found: BTreeMap<(String, usize, usize, &str), &StdReference> = BTreeMap::new();
+    let mut found: BTreeMap<(String, usize, usize, String), &StdReference> = BTreeMap::new();
     for reference in references {
         // The body of a public function with integers has its own function.
         let exact = exact_function_name(&reference.caller);
@@ -158,7 +158,14 @@ pub(crate) fn check_backend_support(
             .span
             .as_ref()
             .map_or(reference.module_id.as_str(), |s| s.file.as_str());
-        for name in names {
+        // A method shows the instance that the target lacks (Emet ADR 0156).
+        let shown: BTreeSet<String> = match &reference.method {
+            Some((method, ty)) if !names.is_empty() => {
+                BTreeSet::from([format!("`{method}` for `{ty}`")])
+            }
+            _ => names.iter().map(|name| quoted(name)).collect(),
+        };
+        for name in shown {
             found
                 .entry((
                     file.to_owned(),
@@ -181,16 +188,22 @@ pub(crate) fn check_backend_support(
     if found.is_empty() {
         // Code that the user did not write, such as an imported Haskell function.
         for name in missing {
-            bag.push(unsupported(name, no_span()));
+            bag.push(unsupported(&quoted(name), no_span()));
         }
     }
     Err(bag)
 }
 
-fn unsupported(name: &str, span: Span) -> Diagnostic {
+/// `name` in a message, without the end that marks a use of a written instance.
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.split('@').next().unwrap_or(name))
+}
+
+/// The diagnostic for `what`, which has the marks around its names.
+fn unsupported(what: &str, span: Span) -> Diagnostic {
     Diagnostic::error(
         CODE_UNSUPPORTED_FUNCTION,
         span,
-        format!("`{name}` is not supported on this target"),
+        format!("{what} is not supported on this target"),
     )
 }

@@ -1,0 +1,308 @@
+//! The classes of the standard library whose instances a program can write, without `Eq` and
+//! `Ord`, and the bodies that the standard library writes for them (Emet ADR 0156).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use crate::diagnostic::DiagnosticBag;
+use crate::stdlib::{
+    embedded_stdlib_source, lookup_qualified, parsed_stdlib_module, parsed_stdlib_modules,
+};
+use crate::syntax::{Decl, Module, TypeExpr};
+use crate::type_table::{TypeId, TypeTable};
+use crate::typesys::{
+    CompileBoundary, ResolvedClassSites, check_module_for_lowering_with_boundary,
+};
+
+/// Before the name of a standard module in the keys of the lowerings. No module of a program
+/// has such a key.
+const MODULE_PREFIX: &str = "<std>::";
+
+/// A module of the standard library with a default method or a constrained function that has
+/// a body, and the types in it.
+pub(crate) struct CheckedModule {
+    pub(crate) name: &'static str,
+    pub(crate) key: String,
+    pub(crate) module: &'static Module,
+    pub(crate) sites: ResolvedClassSites,
+}
+
+#[derive(Default)]
+struct Names {
+    classes: BTreeSet<&'static str>,
+    /// The class and the name of each method, by its canonical name.
+    methods: BTreeMap<&'static str, (&'static str, &'static str)>,
+    /// The class and the name of the methods with a default body.
+    defaults: BTreeSet<(&'static str, &'static str)>,
+    /// The canonical names of the functions with a constraint and a body.
+    functions: BTreeSet<&'static str>,
+    /// The modules that have these bodies.
+    modules: BTreeSet<&'static str>,
+}
+
+fn names() -> &'static Names {
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = Names::default();
+        let Ok(modules) = parsed_stdlib_modules() else {
+            return names;
+        };
+        for (&module, parsed) in modules {
+            for decl in &parsed.decls {
+                let Decl::Class {
+                    name,
+                    methods,
+                    defaults,
+                    ..
+                } = &decl.node
+                else {
+                    continue;
+                };
+                if matches!(name.as_str(), "Eq" | "Ord") {
+                    continue;
+                }
+                names.classes.insert(name);
+                for method in methods {
+                    if let Some(export) = lookup_qualified(module, &method.node.name) {
+                        let method = (name.as_str(), method.node.name.as_str());
+                        names.methods.insert(export.canonical, method);
+                    }
+                }
+                for default in defaults {
+                    names.defaults.insert((name, &default.node.name));
+                    names.modules.insert(module);
+                }
+            }
+        }
+        for (&module, parsed) in modules {
+            for name in constrained_functions(parsed) {
+                let uses_class = constraint_classes(parsed, name)
+                    .iter()
+                    .any(|class| names.classes.contains(class));
+                if uses_class && let Some(export) = lookup_qualified(module, name) {
+                    names.functions.insert(export.canonical);
+                    names.modules.insert(module);
+                }
+            }
+        }
+        names
+    })
+}
+
+/// The functions of `module` with a constraint and a body.
+pub(crate) fn constrained_functions(module: &Module) -> impl Iterator<Item = &str> {
+    let bodies: BTreeSet<&str> = module
+        .decls
+        .iter()
+        .filter_map(|decl| match &decl.node {
+            Decl::FunEq(eq) => Some(eq.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    module
+        .decls
+        .iter()
+        .filter_map(move |decl| match &decl.node {
+            Decl::TypeSig { name, ty, .. }
+                if matches!(ty.node, TypeExpr::Constrained { .. })
+                    && bodies.contains(name.as_str()) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+}
+
+fn constraint_classes<'a>(module: &'a Module, function: &str) -> Vec<&'a str> {
+    module
+        .decls
+        .iter()
+        .filter_map(|decl| match &decl.node {
+            Decl::TypeSig { name, ty, .. } if name == function => match &ty.node {
+                TypeExpr::Constrained { constraints, .. } => Some(constraints),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .map(|constraint| constraint.node.class_name.as_str())
+        .collect()
+}
+
+pub(crate) fn is_class(class: &str) -> bool {
+    names().classes.contains(class)
+}
+
+/// The class and the name of the method with the canonical name `canonical`.
+pub(crate) fn method_of(canonical: &str) -> Option<(&'static str, &'static str)> {
+    names().methods.get(canonical).copied()
+}
+
+/// The names of the methods of `class`.
+pub(crate) fn methods_of(class: &str) -> impl Iterator<Item = &'static str> {
+    names()
+        .methods
+        .values()
+        .filter(move |(of, _)| *of == class)
+        .map(|(_, method)| *method)
+}
+
+/// Whether the standard library writes a default body for `method`.
+pub(crate) fn has_default(class: &str, method: &str) -> bool {
+    names().defaults.contains(&(class, method))
+}
+
+/// Whether `canonical` is a function with a constraint and a body in the standard library.
+pub(crate) fn has_body(canonical: &str) -> bool {
+    names().functions.contains(canonical)
+}
+
+pub(crate) fn is_module_key(key: &str) -> bool {
+    key.starts_with(MODULE_PREFIX)
+}
+
+/// The modules with the bodies that a written instance can need, checked once in a process.
+/// A module with an error is left out, so a reference that needs its bodies is rejected.
+pub(crate) fn checked_modules() -> &'static [CheckedModule] {
+    static MODULES: OnceLock<Vec<CheckedModule>> = OnceLock::new();
+    MODULES.get_or_init(|| {
+        names()
+            .modules
+            .iter()
+            .filter_map(|&name| check(name).ok())
+            .collect()
+    })
+}
+
+fn check(name: &'static str) -> Result<CheckedModule, DiagnosticBag> {
+    let mut bag = DiagnosticBag::new();
+    let (Some(module), Some(source)) = (parsed_stdlib_module(name), embedded_stdlib_source(name))
+    else {
+        return Err(bag);
+    };
+    let boundary = CompileBoundary::StdlibSelf {
+        self_module: name.to_owned(),
+    };
+    let file = format!("std/{}.emet", name.replace('.', "/"));
+    let sites =
+        check_module_for_lowering_with_boundary(&file, source, module, &mut bag, None, &boundary);
+    if bag.has_errors(false) {
+        return Err(bag);
+    }
+    Ok(CheckedModule {
+        name,
+        key: format!("{MODULE_PREFIX}{name}"),
+        module,
+        sites,
+    })
+}
+
+/// The message for a use of `method` with the instance of `class` for the type `ty`, which
+/// does not write it.
+pub(crate) fn lacking_method(class: &str, ty: &str, method: &str) -> String {
+    format!("instance `{class} {ty}` does not define `{method}`, which has no default")
+}
+
+/// The types `args` in a diagnostic, as the source writes them.
+pub(crate) fn shown_types(types: &TypeTable, args: &[TypeId]) -> String {
+    let shown: Vec<String> = args.iter().map(|&ty| types.show(ty)).collect();
+    match shown.as_slice() {
+        [one] => one
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .filter(|inner| !inner.is_empty() && !inner.contains(", "))
+            .unwrap_or(one)
+            .to_owned(),
+        _ => shown.join(" "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typesys::{prelude_constraints, signature_constraints};
+
+    /// The names of the type variables decide the evidence of a copy, so the signature that
+    /// a reference uses and the one that the body has must agree.
+    #[test]
+    fn adr0156_i2_standard_bodies_are_checked() {
+        for &name in &names().modules {
+            let checked = check(name).unwrap_or_else(|bag| panic!("{name}: {:?}", bag.resolve()));
+            for function in constrained_functions(checked.module) {
+                let Some(export) = lookup_qualified(name, function) else {
+                    continue;
+                };
+                if has_body(export.canonical) {
+                    let written = checked
+                        .module
+                        .decls
+                        .iter()
+                        .find_map(|decl| match &decl.node {
+                            Decl::TypeSig { name, ty, .. } if name == function => Some(&ty.node),
+                            _ => None,
+                        });
+                    let written = written.expect("the signature of the function");
+                    assert_eq!(
+                        signature_constraints(None, export.signature),
+                        signature_constraints(Some(written), ""),
+                        "{name}.{function}"
+                    );
+                }
+            }
+        }
+        assert!(!names().modules.is_empty());
+    }
+
+    #[test]
+    fn adr0156_i2_default_methods_have_the_same_variables() {
+        for &(class, method) in &names().defaults {
+            let (canonical, _) = names()
+                .methods
+                .iter()
+                .find(|(_, found)| **found == (class, method))
+                .expect("the method");
+            let module = canonical.split('.').next().expect("a module");
+            let export = lookup_qualified(module, method).expect("the export");
+            let module = parsed_stdlib_module(module).expect("the module");
+            let written = module.decls.iter().find_map(|decl| match &decl.node {
+                Decl::Class {
+                    name,
+                    params,
+                    methods,
+                    ..
+                } if name == class => {
+                    let method = methods.iter().find(|m| m.node.name == method)?;
+                    let own = signature_constraints(Some(&method.node.ty.node), "");
+                    Some((params[0].name.clone(), own))
+                }
+                _ => None,
+            });
+            let (param, own) = written.expect("the declaration");
+            let qualified = signature_constraints(None, export.signature);
+            assert_eq!(
+                qualified[0].args,
+                [crate::typesys::Ty::Var(param)],
+                "{method}"
+            );
+            assert_eq!(qualified[1..], own, "{method}");
+            assert_eq!(prelude_constraints(method), Some(qualified), "{method}");
+        }
+    }
+
+    #[test]
+    fn adr0156_i2_default_methods() {
+        for (class, method) in [
+            ("Monoid", "mconcat"),
+            ("Functor", "mapConst"),
+            ("Enum", "succ"),
+            ("Enum", "pred"),
+            ("Foldable", "foldMap"),
+            ("Foldable", "foldl'"),
+        ] {
+            assert!(has_default(class, method), "{class}.{method}");
+        }
+        assert!(!has_default("Foldable", "foldr"));
+        assert_eq!(names().classes.len(), 33);
+        assert_eq!(method_of("show"), Some(("Show", "show")));
+    }
+}

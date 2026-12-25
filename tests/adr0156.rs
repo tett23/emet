@@ -1,0 +1,845 @@
+//! Emet ADR 0156, stage 1: the instances of the standard classes that a program writes are
+//! selected by their types on every backend, and a target without an implementation of a
+//! standard method rejects its use.
+
+mod backends;
+#[path = "support/wasmtime.rs"]
+mod wasmtime;
+
+use emet::compiler::BuildConfig;
+use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
+use emet::diagnostic::DiagnosticBag;
+use emet::syntax::parse_module;
+
+use backends::{FILE, assert_rows, check_error, render, results, tree_eval};
+
+/// A program that imports `imports`, separated by spaces.
+fn program(imports: &str, decls: &str, main: &str) -> String {
+    let imports: String = imports
+        .split_whitespace()
+        .map(|module| format!("import std::{module}\n"))
+        .collect();
+    format!("{imports}\n{decls}\npub main :: Int\nmain = {main}\n")
+}
+
+/// A type without a parameter, and `Int` constants: a literal has the type `Nat`.
+const T: &str = "\
+data T = T Int deriving (Eq, Ord)
+
+un :: T -> Int
+un (T x) = x
+
+";
+
+const NUM: &str = "\
+instance Num T where {
+  abs (T x) = T (x + 100)
+  negate t = t
+  signum t = t
+}
+
+";
+
+const REAL: &str = "\
+instance Real T where {
+  toRational (T x) = x
+}
+
+";
+
+const ENUM: &str = "\
+instance Enum T where {
+  toEnum n = T n
+  fromEnum (T x) = x
+}
+
+";
+
+const FRACTIONAL: &str = "\
+instance Fractional T where {
+  recip (T x) = T (x + 400)
+  fromRational _ = T 0
+}
+
+";
+
+const MONOID: &str = "\
+instance Semigroup T where {
+  append (T a) (T b) = T (10 * a + b)
+}
+
+instance Monoid T where {
+  mempty = T 5
+}
+
+";
+
+const ID: &str = "\
+data Id a = Id a
+
+unId :: Id Int -> Int
+unId (Id x) = x
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+three :: Int
+three = 3
+
+inc :: Int -> Int
+inc x = x + 1
+
+instance Functor Id where {
+  fmap f (Id x) = Id (f x)
+}
+
+";
+
+const MONAD: &str = "\
+instance Applicative Id where {
+  pure x = Id x
+  ap (Id f) (Id x) = Id (f x)
+}
+
+instance Monad Id where {
+  bind (Id x) f = f x
+}
+
+";
+
+/// Without `empty`: no value has every type.
+const ALTERNATIVE: &str = "\
+instance Alternative Id where {
+  alt _ y = y
+}
+
+";
+
+/// Functions as a category.
+const FN: &str = "\
+data Fn a b = Fn (a -> b)
+
+run :: Fn a b -> a -> b
+run (Fn f) x = f x
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+inc :: Int -> Int
+inc x = x + 1
+
+instance Semigroupoid Fn where {
+  comp (Fn g) (Fn f) = Fn (\\x -> g (f x))
+}
+
+instance Category Fn where {
+  cid = Fn (\\x -> x)
+}
+
+instance Arrow Fn where {
+  arr f = Fn f
+  firstA (Fn f) = Fn (\\p -> onFirst f p)
+  secondA (Fn f) = Fn (\\p -> onSecond f p)
+}
+
+onFirst :: (a -> b) -> (a, c) -> (b, c)
+onFirst f (x, y) = (f x, y)
+
+onSecond :: (a -> b) -> (c, a) -> (c, b)
+onSecond f (x, y) = (x, f y)
+
+";
+
+const ARROW: &str = "Semigroupoid Category Arrow";
+
+const FOLD: &str = "\
+data Two a = Two a a
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+zero :: Int
+zero = 0
+
+instance Foldable Two where {
+  foldr f z (Two x y) = f x (f y z)
+}
+
+";
+
+#[test]
+fn adr0156_i1_i2_written_instances_of_values() {
+    let show = "instance Show T where {\n  show _ = \"T!\"\n}\n\n";
+    let of = |parts: &[&str]| format!("{T}{}", parts.concat());
+    assert_rows(&[
+        (
+            "show",
+            program("Show", &of(&[show]), "show (T 1) == \"T!\" ? 1 : 0"),
+            1,
+        ),
+        (
+            "show_in_function",
+            program(
+                "Show",
+                &of(&[show, "text :: Show a => a -> String\ntext x = show x\n\n"]),
+                "text (T 1) == \"T!\" ? 1 : 0",
+            ),
+            1,
+        ),
+        (
+            "read",
+            program(
+                "Read",
+                &of(&[
+                    "instance Read T where {\n  read _ = Just (T 7)\n}\n\n",
+                    "get :: Maybe T -> Int\nget (Just t) = un t\nget Nothing = 0\n\n",
+                ]),
+                "get (read \"x\")",
+            ),
+            7,
+        ),
+        (
+            "enum",
+            program(
+                "Enum",
+                &of(&["instance Enum T where {\n  toEnum n = T n\n  fromEnum _ = 2\n}\n\n"]),
+                "fromEnum (T 7)",
+            ),
+            2,
+        ),
+        (
+            "bounded",
+            program(
+                "Bounded",
+                &of(&["instance Bounded T where {\n  minBound = T 1\n  maxBound = T 9\n}\n\n"]),
+                "un maxBound",
+            ),
+            9,
+        ),
+        ("num", program("Num", &of(&[NUM]), "un (abs (T 1))"), 101),
+        (
+            "real",
+            program(
+                "Num Real",
+                &of(&[
+                    NUM,
+                    REAL,
+                    "seven :: Rat -> Int\nseven r = r == 7 ? 1 : 0\n\n",
+                ]),
+                "seven (toRational (T 7))",
+            ),
+            1,
+        ),
+        (
+            "integral",
+            program(
+                "Num Real Enum Integral",
+                &of(&[
+                    NUM,
+                    REAL,
+                    ENUM,
+                    "instance Integral T where {\n  div (T a) (T b) = T (a + b + 40)\n}\n\n",
+                ]),
+                "un (div (T 1) (T 2))",
+            ),
+            43,
+        ),
+        (
+            "fractional",
+            program(
+                "Num Fractional",
+                &of(&[NUM, FRACTIONAL]),
+                "un (recip (T 1))",
+            ),
+            401,
+        ),
+        (
+            "real_frac",
+            program(
+                "Num Real Fractional RealFrac",
+                &of(&[
+                    NUM,
+                    REAL,
+                    FRACTIONAL,
+                    "instance RealFrac T where {\n  round (T x) = x + 60\n}\n\n",
+                ]),
+                "round (T 2)",
+            ),
+            62,
+        ),
+        (
+            "append",
+            program(
+                "Semigroup Monoid",
+                &of(&[MONOID]),
+                "un (append (T 1) (T 2))",
+            ),
+            12,
+        ),
+        (
+            "append_in_function",
+            program(
+                "Semigroup Monoid",
+                &of(&[
+                    MONOID,
+                    "both :: Semigroup a => a -> a -> a\nboth x y = append x y\n\n",
+                ]),
+                "un (both (T 1) (T 2))",
+            ),
+            12,
+        ),
+        (
+            "mempty",
+            program("Semigroup Monoid", &of(&[MONOID]), "un mempty"),
+            5,
+        ),
+        (
+            "index",
+            program(
+                "Ix",
+                &of(&["instance Ix T where {\n  index (T a, T b) (T c) = a + b + c - 1\n}\n\n"]),
+                "index (T 1, T 2) (T 3)",
+            ),
+            5,
+        ),
+    ]);
+}
+
+#[test]
+fn adr0156_i1_i2_written_instances_of_containers() {
+    let monad = "Functor Applicative Monad";
+    let of = |parts: &[&str]| format!("{ID}{}", parts.concat());
+    assert_rows(&[
+        (
+            "fmap",
+            program("Functor", &of(&[]), "unId (fmap inc (Id one)) + 4"),
+            6,
+        ),
+        (
+            "fmap_in_function",
+            program(
+                "Functor",
+                &of(&["up :: Functor f => f Int -> f Int\nup x = fmap inc x\n\n"]),
+                "unId (up (Id one)) + 4",
+            ),
+            6,
+        ),
+        (
+            "ap",
+            program(monad, &of(&[MONAD]), "unId (ap (Id inc) (Id two))"),
+            3,
+        ),
+        (
+            "pure",
+            program(monad, &of(&[MONAD]), "unId (pure three)"),
+            3,
+        ),
+        (
+            "bind",
+            program(
+                monad,
+                &of(&[MONAD]),
+                "unId (bind (Id two) (\\x -> Id (x + 4)))",
+            ),
+            6,
+        ),
+        (
+            "fail",
+            program(
+                &format!("{monad} MonadFail"),
+                "data E a = Bad | Good a\n\n\
+                 code :: E Int -> Int\ncode Bad = 3\ncode (Good x) = x\n\n\
+                 instance Functor E where {\n  fmap _ Bad = Bad\n  fmap f (Good x) = Good (f x)\n}\n\n\
+                 instance Applicative E where {\n  pure x = Good x\n}\n\n\
+                 instance Monad E where {\n  bind Bad _ = Bad\n  bind (Good x) f = f x\n}\n\n\
+                 instance MonadFail E where {\n  fail _ = Bad\n}\n",
+                "code (fail \"no\")",
+            ),
+            3,
+        ),
+        (
+            "alt",
+            program(
+                &format!("{monad} Alternative"),
+                &of(&[MONAD, ALTERNATIVE]),
+                "unId (alt (Id one) (Id three))",
+            ),
+            3,
+        ),
+        (
+            "mplus",
+            program(
+                &format!("{monad} Alternative MonadPlus"),
+                &of(&[
+                    MONAD,
+                    ALTERNATIVE,
+                    "instance MonadPlus Id where {\n  mplus _ y = y\n}\n\n",
+                ]),
+                "unId (mplus (Id one) (Id three))",
+            ),
+            3,
+        ),
+        (
+            "mfix",
+            program(
+                &format!("{monad} MonadFix"),
+                &of(&[
+                    MONAD,
+                    "valueOf :: Id a -> a\nvalueOf (Id x) = x\n\n",
+                    "instance MonadFix Id where {\n  mfix f = f (valueOf (mfix f))\n}\n\n",
+                ]),
+                "unId (mfix (\\_ -> Id three))",
+            ),
+            3,
+        ),
+        (
+            "foldr",
+            program(
+                "Foldable",
+                &format!("{ID}instance Foldable Id where {{\n  foldr f z (Id x) = f x z\n}}\n"),
+                "foldr (\\x acc -> x + acc + 10) two (Id three)",
+            ),
+            15,
+        ),
+        (
+            "fold_map",
+            program(
+                "Functor Semigroup Monoid Foldable",
+                &format!(
+                    "{T}{MONOID}{ID}instance Foldable Id where {{\n  foldMap g (Id x) = g x\n}}\n"
+                ),
+                "un (foldMap (\\x -> T (x + 4)) (Id three))",
+            ),
+            7,
+        ),
+        (
+            "traverse",
+            program(
+                "Functor Applicative Foldable Traversable",
+                &format!(
+                    "{ID}instance Foldable Id where {{\n  foldr f z (Id x) = f x z\n}}\n\n\
+                     instance Traversable Id where {{\n  traverse g (Id x) = fmap Id (g x)\n}}\n\n\
+                     data Box a = Box a\n\n\
+                     instance Functor Box where {{\n  fmap f (Box x) = Box (f x)\n}}\n\n\
+                     instance Applicative Box where {{\n  pure x = Box x\n}}\n\n\
+                     get :: Box (Id Int) -> Int\nget (Box (Id x)) = x\n"
+                ),
+                "get (traverse (\\x -> Box (x + 4)) (Id two))",
+            ),
+            6,
+        ),
+        (
+            "bimap",
+            program(
+                "Bifunctor",
+                "data P a b = P a b\n\n\
+                 instance Bifunctor P where {\n  bimap f g (P x y) = P (f x) (g y)\n}\n\n\
+                 one :: Int\none = 1\n\nthree :: Int\nthree = 3\n\n\
+                 code :: P Int Int -> Int\ncode (P x y) = 10 * x + y\n",
+                "code (bimap (\\x -> x + 1) (\\y -> y + 1) (P one three))",
+            ),
+            24,
+        ),
+        (
+            "contramap",
+            program(
+                "Contravariant",
+                "data Test a = Test (a -> Int)\n\n\
+                 two :: Int\ntwo = 2\n\n\
+                 use :: Test a -> a -> Int\nuse (Test f) x = f x\n\n\
+                 instance Contravariant Test where {\n  contramap f (Test g) = Test (\\x -> g (f x))\n}\n",
+                "use (contramap (\\x -> x + 1) (Test (\\n -> n))) two",
+            ),
+            3,
+        ),
+        (
+            "extract",
+            program(
+                "Functor Comonad",
+                &format!(
+                    "{ID}data W a = W Int a\n\n\
+                     instance Functor W where {{\n  fmap f (W n x) = W n (f x)\n}}\n\n\
+                     instance Comonad W where {{\n  extract (W _ x) = x\n}}\n"
+                ),
+                "extract (W 1 three) + 2",
+            ),
+            5,
+        ),
+    ]);
+}
+
+#[test]
+fn adr0156_i1_i2_written_instances_of_arrows() {
+    let of = |instance: &str| format!("{FN}{instance}\n");
+    let zero = "instance ArrowZero Fn where {\n  zeroArrow = Fn (\\x -> loop x)\n}\n\n\
+                loop :: a -> b\nloop x = loop x\n\n";
+    assert_rows(&[
+        (
+            "dimap",
+            program(
+                "Profunctor",
+                "data Fn a b = Fn (a -> b)\n\n\
+                 three :: Int\nthree = 3\n\n\
+                 run :: Fn a b -> a -> b\nrun (Fn f) x = f x\n\n\
+                 instance Profunctor Fn where {\n  dimap f g (Fn h) = Fn (\\x -> g (h (f x)))\n}\n",
+                "run (dimap (\\x -> x + 1) (\\y -> 2 * y) (Fn (\\z -> z))) three",
+            ),
+            8,
+        ),
+        (
+            "comp",
+            program(
+                ARROW,
+                &of(""),
+                "run (comp (Fn (\\x -> 2 * x)) (Fn inc)) one",
+            ),
+            4,
+        ),
+        ("cid", program(ARROW, &of(""), "run cid one"), 1),
+        ("arr", program(ARROW, &of(""), "run (arr inc) one"), 2),
+        (
+            "zero_and_plus",
+            program(
+                ARROW,
+                &of(&format!(
+                    "{zero}instance ArrowPlus Fn where {{\n  plusArrow _ g = g\n}}\n"
+                )),
+                "run (plusArrow zeroArrow (Fn inc)) two",
+            ),
+            3,
+        ),
+        (
+            "choice",
+            program(
+                ARROW,
+                &of(
+                    "instance ArrowChoice Fn where {\n  fanin (Fn f) (Fn g) = Fn (\\e -> choose f g e)\n}\n\n\
+                     choose :: (a -> c) -> (b -> c) -> Either a b -> c\n\
+                     choose f _ (Left x) = f x\nchoose _ g (Right y) = g y\n\n\
+                     right :: Either Int Int\nright = Right two\n",
+                ),
+                "run (fanin (Fn inc) (Fn (\\x -> 10 * x))) right",
+            ),
+            20,
+        ),
+        (
+            "apply",
+            program(
+                ARROW,
+                &of(
+                    "instance ArrowApply Fn where {\n  appA = Fn (\\p -> applyPair p)\n}\n\n\
+                     applyPair :: (Fn a b, a) -> b\napplyPair (f, x) = run f x\n",
+                ),
+                "run appA (Fn inc, two)",
+            ),
+            3,
+        ),
+        (
+            "loop",
+            program(
+                ARROW,
+                &of(
+                    "instance ArrowLoop Fn where {\n  loopA (Fn f) = Fn (\\x -> knot f x)\n}\n\n\
+                     knot :: ((a, d) -> (b, d)) -> a -> b\nknot f x = fstOf (f (x, state f x))\n\n\
+                     state :: ((a, d) -> (b, d)) -> a -> d\nstate f x = sndOf (f (x, state f x))\n\n\
+                     fstOf :: (a, b) -> a\nfstOf (x, _) = x\n\n\
+                     sndOf :: (a, b) -> b\nsndOf (_, y) = y\n\n\
+                     step :: (Int, Int) -> (Int, Int)\nstep p = (fstOf p + 1, one)\n",
+                ),
+                "run (loopA (Fn step)) two",
+            ),
+            3,
+        ),
+    ]);
+}
+
+#[test]
+fn adr0156_i2_defaults_and_library_functions() {
+    let monoid = "Semigroup Monoid";
+    assert_rows(&[
+        (
+            "mconcat",
+            program(monoid, &format!("{T}{MONOID}"), "un (mconcat [T 1, T 2])"),
+            35,
+        ),
+        (
+            "map_const",
+            program("Functor", ID, "unId (mapConst three (Id one))"),
+            3,
+        ),
+        (
+            "succ",
+            program("Enum", &format!("{T}{ENUM}"), "un (succ (T 4))"),
+            5,
+        ),
+        (
+            "pred",
+            program("Enum", &format!("{T}{ENUM}"), "un (pred (T 4))"),
+            3,
+        ),
+        (
+            "replace",
+            program("Functor", ID, "unId (replace three (Id one))"),
+            3,
+        ),
+        (
+            "fold_left",
+            program(
+                "Foldable",
+                FOLD,
+                "foldl' (\\acc x -> 10 * acc + x) zero (Two one two)",
+            ),
+            12,
+        ),
+        (
+            "fold_map",
+            program(
+                "Semigroup Monoid Foldable",
+                &format!("{T}{MONOID}{FOLD}"),
+                "un (foldMap T (Two one two))",
+            ),
+            35,
+        ),
+    ]);
+}
+
+#[test]
+fn adr0156_i1_method_constraints_reach_the_body() {
+    let src = "\
+class Size a where {
+  size :: a -> Int
+}
+
+class Pick f where {
+  pick :: Size b => f -> b -> Int
+}
+
+instance Size Bool where {
+  size _ = 100
+}
+
+instance Size Int where {
+  size n = n
+}
+
+data P = P Int
+
+instance Pick P where {
+  pick (P x) y = x + size y
+}
+
+two :: Int
+two = 2
+
+pub main :: Int
+main = 1000 * pick (P 1) True + pick (P 1) two
+";
+    assert_rows(&[("pick", src.to_owned(), 101_003)]);
+}
+
+#[test]
+fn adr0156_i3_selected_by_type() {
+    let boxes = "\
+data B a = B a
+
+instance Show (B Int) where {
+  show _ = \"int\"
+}
+
+instance Show (B Bool) where {
+  show _ = \"bool\"
+}
+
+one :: Int
+one = 1
+
+";
+    assert_rows(&[
+        (
+            "two_heads",
+            program(
+                "Show",
+                boxes,
+                "(show (B one) == \"int\" ? 10 : 0) + (show (B True) == \"bool\" ? 1 : 0)",
+            ),
+            11,
+        ),
+        (
+            "mempty_in_function",
+            program(
+                "Semigroup Monoid",
+                &format!("{T}{MONOID}like :: Monoid a => a -> a\nlike _ = mempty\n"),
+                "un (like (T 1))",
+            ),
+            5,
+        ),
+        (
+            "pure_in_function",
+            program(
+                "Functor Applicative Monad",
+                &format!(
+                    "{ID}{MONAD}put :: Applicative f => f Int -> Int -> f Int\nput _ x = pure x\n"
+                ),
+                "unId (put (Id one) three)",
+            ),
+            3,
+        ),
+    ]);
+}
+
+/// The evaluator gives `want` and the VM `vm`; the native and wasm builds reject `src` with
+/// `E09008` for `method`.
+#[track_caller]
+fn assert_rejected(name: &str, src: &str, want: i64, vm: Result<i64, &str>, method: &str) {
+    for (backend, res) in results(name, src) {
+        match (backend, res) {
+            ("tree", res) => assert_eq!(res, Ok(want), "{name} on tree"),
+            ("vm", Err(e)) => {
+                let code = vm.expect_err("the VM must run the program");
+                assert!(e.contains(code), "{name} on the VM: {e}");
+            }
+            ("vm", Ok(got)) => assert_eq!(Ok(got), vm, "{name} on the VM"),
+            (_, Err(e)) => {
+                assert!(e.contains("E09008"), "{name} on {backend}: {e}");
+                assert!(
+                    e.contains(&format!("`{method}` for `")),
+                    "{name} on {backend}: {e}"
+                );
+                assert!(e.contains("main.emet:"), "{name} on {backend}: {e}");
+            }
+            (_, Ok(got)) => panic!("{name} on {backend}: {got}"),
+        }
+    }
+}
+
+const SHOW_T: &str = "\
+data T = T Int
+
+instance Show T where {
+  show _ = \"T!\"
+}
+
+";
+
+#[test]
+fn adr0156_i4_unsupported_is_rejected() {
+    let read = "get :: Maybe Int -> Int\nget (Just n) = n\nget Nothing = 0\n";
+    let read = program("Read", read, "get (read \"42\")");
+    assert_rejected("read", &read, 42, Ok(42), "read");
+    let succ = program("Enum", "five :: Int\nfive = 5\n", "succ five");
+    assert_rejected("succ", &succ, 6, Err("E02102"), "succ");
+    let index = "one :: Int\none = 1\n\nthree :: Int\nthree = 3\n\nfive :: Int\nfive = 5\n";
+    let index = program("Ix", index, "index (one, five) three");
+    assert_rejected("index", &index, 2, Err("E02102"), "index");
+}
+
+/// The evaluator keeps its value until stage 2, but no other backend may give a wrong one.
+#[test]
+fn adr0156_i4_written_instance_inside_a_builtin_is_rejected() {
+    let src = program("Show", SHOW_T, "show [T 1] == \"\" ? 1 : 0");
+    assert_rejected("show_list", &src, 0, Err("E02102"), "show");
+}
+
+#[test]
+fn adr0156_i4_unreachable_use_is_accepted() {
+    let unused = format!("{SHOW_T}unused :: Int -> String\nunused n = show [T n]\n");
+    assert_rows(&[("unreachable", program("Show", &unused, "7"), 7)]);
+}
+
+const NO_FOLDR: &str = "\
+data Id a = Id a
+
+one :: Int
+one = 1
+
+instance Foldable Id where {
+  foldMap g (Id x) = g x
+}
+
+";
+
+const LACKING: &str = "instance `Foldable Id` does not define `foldr`, which has no default";
+
+#[test]
+fn adr0156_i2_missing_method_is_rejected() {
+    let direct = program(
+        "Foldable",
+        NO_FOLDR,
+        "foldr (\\x acc -> x + acc) one (Id one)",
+    );
+    let message = check_error(&direct);
+    assert!(message.contains("E02114"), "{message}");
+    assert!(message.contains(LACKING), "{message}");
+
+    let through = format!(
+        "{NO_FOLDR}total :: Foldable t => t Int -> Int\n\
+         total xs = foldr (\\x acc -> x + acc) one xs\n"
+    );
+    let through = program("Foldable", &through, "total (Id one)");
+    let mut bag = DiagnosticBag::new();
+    let module = parse_module(FILE, &through, &mut bag).expect("parse");
+    emet::typesys::check_module_full(FILE, &through, &module, &mut bag);
+    assert!(!bag.has_errors(false), "{}", render(&bag, &through));
+    for (backend, res) in results("missing_through", &through) {
+        let message = res.expect_err(backend);
+        assert!(message.contains("E02114"), "{backend}: {message}");
+        assert!(message.contains(LACKING), "{backend}: {message}");
+        assert!(
+            message.contains("required by this call, where `t` is `Id`"),
+            "{backend}: {message}"
+        );
+    }
+}
+
+/// The body of `main` in mCore.
+fn main_body(src: &str) -> String {
+    let mut bag = DiagnosticBag::new();
+    let module = parse_module(FILE, src, &mut bag).expect("parse");
+    let config = BuildConfig {
+        optimize: false,
+        ..BuildConfig::default()
+    };
+    let core = emit_mcore_ir_artifacts(FILE, src, &module, &config)
+        .unwrap_or_else(|bag| panic!("{}", render(&bag, src)))
+        .core;
+    let main = core.funcs.iter().find(|f| f.name == "main").expect("main");
+    format!("{:?}", main.body)
+}
+
+/// An instance that the types do not reach changes no reference to a builtin.
+#[test]
+fn adr0156_i7_builtin_path_unchanged() {
+    let written = "\
+instance Functor T1 where {
+  fmap f (T1 x) = T1 (f x)
+}
+
+instance Show (T1 a) where {
+  show _ = \"T1\"
+}
+";
+    let types = "data T1 a = T1 a\n\none :: Int\none = 1\n\n\
+                 get :: Maybe Int -> Int\nget (Just n) = n\nget Nothing = 0\n\n";
+    for (main, want) in [
+        ("show [one, one] == \"[1, 1]\" ? 1 : 0", 1),
+        ("show (Just True) == \"Just True\" ? 1 : 0", 1),
+        ("get (fmap (\\x -> x + 1) (Just one))", 2),
+        ("get (mapConst one (Just True))", 1),
+        ("get (replace one (Just True))", 1),
+    ] {
+        let without = program("Show Functor", types, main);
+        let with = program("Show Functor", &format!("{types}{written}"), main);
+        assert_eq!(tree_eval(&without), Ok(want), "{main}");
+        assert_eq!(tree_eval(&with), Ok(want), "{main}");
+        assert_eq!(main_body(&without), main_body(&with), "{main}");
+    }
+}
