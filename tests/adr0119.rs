@@ -10,7 +10,7 @@ use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_art
 use emet::typesys::check_project_dir;
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "a4491c5bca5f66e5331466c35ac424d6506713b1";
+const EXPECTED_MIMOID_REV: &str = "3707622bede5fc2c7e0ecd68bf9f892e5cc00339";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 

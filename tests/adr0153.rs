@@ -214,6 +214,51 @@ main = case next {argument} of {{ _ -> 1 }} -- here
     }
 }
 
+const QUANTIFIED_HS: &str = "{-# LANGUAGE RankNTypes #-}
+module Q (applyId, Box (..), unbox, plain) where
+
+applyId :: (forall a. a -> a) -> Int
+applyId f = f 1
+
+data Box = Box (forall a. a -> a)
+
+unbox :: Box -> Int
+unbox (Box f) = f 2
+
+plain :: Int -> Int
+plain n = applyId id + unbox (Box id) + n
+";
+
+#[test]
+fn adr0153_i1_quantified_types_are_rejected() {
+    for (name, reason) in [
+        ("applyId", "`forall`"),
+        ("unbox", "Q.Box"),
+        ("Box", "`forall`"),
+    ] {
+        assert_rejected(
+            name,
+            &[("Q.hs", QUANTIFIED_HS)],
+            &format!("import h::{{{name}}} -- here\n\npub main :: Int\nmain = 1\n"),
+            "E03006",
+            "-- here",
+            reason,
+            "",
+        );
+    }
+    assert_runs(
+        "a function that uses them inside",
+        &[("Q.hs", QUANTIFIED_HS)],
+        "import std::Haskell
+import h::{plain}
+
+pub main :: Int
+main = Haskell.toInt (plain (Haskell.fromInt 3))
+",
+        "6",
+    );
+}
+
 #[test]
 fn adr0153_i2_conversions_round_trip() {
     let hs = [(
