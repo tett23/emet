@@ -1242,6 +1242,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う](adr/0152-use-instances-in-comparison-operators.md)（`superseded-pending`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
 - [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`superseded`）
-- [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`accepted-pending`）
+- [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`superseded-pending`）
 - [ADR 0161: エフェクトハンドラの変換を mimoid に任せ、操作をエフェクトの名前で見分ける](adr/0161-leave-effect-handlers-to-mimoid.md)（`accepted`）
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）
+- [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）

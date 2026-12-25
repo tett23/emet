@@ -1,6 +1,6 @@
 # ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える
 
-Status: accepted-pending {"depends":["docs/adr/0159-evaluate-imported-haskell-values-once.md"]}
+Status: accepted {"depends":["docs/adr/0159-evaluate-imported-haskell-values-once.md"]}
 
 ## 文脈
 
