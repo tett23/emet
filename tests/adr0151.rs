@@ -234,7 +234,7 @@ main = case make (Haskell.fromInt 0) of {{ {body} }}
 fn adr0151_i2_unimported_constructors_do_not_shadow_emet_constructors() {
     let m = module_m("T(..)");
     let main = "import std::Haskell
-import crate::E::{E, B, C}
+import package::shapes::{E, B, C}
 import h::{A, mk}
 
 pick :: Maybe E -> Int
@@ -243,8 +243,8 @@ pick e = case e of { Just (B n) -> n; Just C -> 20; Nothing -> 30 }
 pub main :: Int
 main = pick (Just (B 7)) + pick (Just C) + pick Nothing + (case mk (Haskell.fromInt 1) of { A n -> 100; _ -> 200 })
 ";
-    let project =
-        Project::new(&[("M.hs", m.as_str())], main).with_module("E", "pub data E = B Int | C\n");
+    let project = Project::new(&[("M.hs", m.as_str())], main)
+        .with_module("shapes", "pub data E = B Int | C\n");
     project.assert_runs("Emet constructors", "157");
 }
 
