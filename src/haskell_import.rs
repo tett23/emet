@@ -835,8 +835,46 @@ pub struct HaskellDataBridge {
     pub arity: usize,
     pub params: Vec<(String, Kind)>,
     pub kind_scheme: KindScheme,
-    /// The constructors that the module exports.
+    /// The constructors that the module exports and Emet can use.
     pub constructors: Vec<HaskellCtorBridge>,
+    /// The names of all constructors of the declaration, exported or not, in its order. No
+    /// message may show a name that is not in `constructors`.
+    pub declared_constructors: Vec<String>,
+    /// Whether some values match only `_`: the module does not export some constructor, or Emet
+    /// can use none (ADR 0151).
+    pub needs_wildcard: bool,
+}
+
+impl HaskellDataBridge {
+    /// Adds the constructors that another module exports of the same type.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for ctor in &other.constructors {
+            if self.constructors.iter().all(|c| c.name != ctor.name) {
+                self.constructors.push(ctor.clone());
+            }
+        }
+        let declared = &self.declared_constructors;
+        self.constructors
+            .sort_by_key(|c| declared.iter().position(|name| *name == c.name));
+        self.needs_wildcard = needs_wildcard(&self.constructors, declared);
+    }
+}
+
+fn needs_wildcard(usable: &[HaskellCtorBridge], declared: &[String]) -> bool {
+    usable.is_empty()
+        || declared
+            .iter()
+            .any(|name| usable.iter().all(|c| c.name != *name))
+}
+
+/// Whether the grammar of Emet reads `name` as the name of a constructor (`Upper`). It does
+/// not read the name of an operator, such as `:+` (ADR 0163).
+#[cfg_attr(not(feature = "haskell-import"), allow(dead_code))]
+fn is_emet_constructor_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\''))
 }
 
 /// Compiled Haskell dependency ready for Emet type checking and `FrontendCoreModule` merge.
@@ -2504,9 +2542,10 @@ mod imp {
         qualified_name.rsplit_once('.').map_or("", |(m, _)| m)
     }
 
-    /// Whether some constructor holds dictionaries or types that only Haskell knows.
-    pub(super) fn has_existential(d: &mimoid_hs::HaskellDataSig) -> bool {
-        d.constructors.iter().any(|c| c.is_existential)
+    /// Whether Emet can make and match the values of `c`. An existential constructor holds
+    /// dictionaries or types that only Haskell knows.
+    pub(super) fn is_usable_constructor(c: &mimoid_hs::HaskellCtorSig) -> bool {
+        !c.is_existential && super::is_emet_constructor_name(&c.name)
     }
 
     /// The data type `d` as the module that exports it shows it.
@@ -2533,15 +2572,12 @@ mod imp {
         let kind = params.iter().rev().fold(Kind::Star, |k, (_, p)| {
             Kind::Arrow(Box::new(p.clone()), Box::new(k))
         });
-        // A value of `Bool` is a raw `0` or `1`, not a constructor. A type with an existential
-        // constructor has none that Emet can use, so that no `case` misses its values.
-        let visible: &[_] = match d.qualified_name.as_str() {
-            "Prelude.Bool" => &[],
-            _ if has_existential(d) => &[],
-            _ => &d.constructors,
-        };
-        let constructors = visible
+        // A value of `Bool` is a raw `0` or `1`, not a constructor.
+        let is_bool = d.qualified_name == "Prelude.Bool";
+        let constructors: Vec<HaskellCtorBridge> = d
+            .constructors
             .iter()
+            .filter(|c| !is_bool && is_usable_constructor(c))
             .map(|c| {
                 let hs_ctor_name = if c.name.contains('.') || def_module.is_empty() {
                     c.name.clone()
@@ -2575,6 +2611,8 @@ mod imp {
             arity: d.arity,
             params,
             kind_scheme: KindScheme::mono(kind),
+            needs_wildcard: super::needs_wildcard(&constructors, &d.declared_constructors),
+            declared_constructors: d.declared_constructors.clone(),
             constructors,
         }
     }
@@ -2671,15 +2709,12 @@ mod imp {
         for d in &hs_data {
             let Some(reason) = shared_types.ineligible.get(&d.qualified_name) else {
                 data_types.push(data_bridge(d, &meta.ctor_tags, shared_types));
-                if has_existential(d) {
+                for c in d.constructors.iter().filter(|c| c.is_existential) {
                     let reason = format!(
-                        "belongs to `{}`, which has a constructor with type variables or a context of its own",
+                        "is a constructor of `{}` with type variables or a context of its own",
                         d.qualified_name
                     );
-                    for c in &d.constructors {
-                        ineligible_exports
-                            .insert(c.name.clone(), HaskellIneligible::new(reason.clone()));
-                    }
+                    ineligible_exports.insert(c.name.clone(), HaskellIneligible::new(reason));
                 }
                 continue;
             };
@@ -3309,16 +3344,59 @@ mod tests {
             scheme: Scheme::mono(tcon("Q.Shape")),
             is_existential,
         };
-        let mut data = mimoid_hs::HaskellDataSig {
-            name: "Shape".to_owned(),
-            qualified_name: "Q.Shape".to_owned(),
+        assert!(imp::is_usable_constructor(&constructor("Dot", false)));
+        assert!(!imp::is_usable_constructor(&constructor("Shape", true)));
+        assert!(!imp::is_usable_constructor(&constructor(":+", false)));
+    }
+
+    #[test]
+    fn adr0163_i1_only_names_of_emet_are_constructor_names() {
+        for name in ["A", "C'", "Node_2", "MkT"] {
+            assert!(is_emet_constructor_name(name), "{name}");
+        }
+        for name in [":+", ":|", ":.", "", "Éa", "Aé"] {
+            assert!(!is_emet_constructor_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn adr0163_i2_hidden_constructors_need_a_wildcard() {
+        let ctor = |name: &str| HaskellCtorBridge {
+            name: name.to_owned(),
+            hs_ctor_name: format!("M.{name}"),
+            tag: 0,
             arity: 0,
-            constructors: vec![constructor("Dot", false)],
-            declared_constructors: vec!["Shape".to_owned(), "Dot".to_owned()],
+            fields: Vec::new(),
+            strict_fields: Vec::new(),
+            emet_field_tys: Vec::new(),
+            emet_ret_ty: EmetTy::Con("M.T".to_owned()),
+            quantified_vars: BTreeSet::new(),
         };
-        assert!(!imp::has_existential(&data));
-        data.constructors.push(constructor("Shape", true));
-        assert!(imp::has_existential(&data));
+        let declared = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(!needs_wildcard(&[ctor("A")], &declared(&["A"])));
+        assert!(needs_wildcard(&[ctor("A")], &declared(&["A", ":+"])));
+        assert!(needs_wildcard(&[], &declared(&[":+"])));
+        assert!(needs_wildcard(&[], &[]));
+
+        let data = |names: &[&str]| HaskellDataBridge {
+            name: "T".to_owned(),
+            qualified_name: "M.T".to_owned(),
+            arity: 0,
+            params: Vec::new(),
+            kind_scheme: KindScheme::mono(Kind::Star),
+            constructors: names.iter().map(|n| ctor(n)).collect(),
+            declared_constructors: declared(&["P", "Q"]),
+            needs_wildcard: names.len() < 2,
+        };
+        let mut merged = data(&["Q"]);
+        merged.merge(&data(&["P"]));
+        let names: Vec<&str> = merged
+            .constructors
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["P", "Q"]);
+        assert!(!merged.needs_wildcard);
     }
 
     #[test]

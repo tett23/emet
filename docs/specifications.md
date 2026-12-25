@@ -49,7 +49,7 @@
 
 ### Haskell の型と値
 
-この節は [ADR 0142](adr/0142-follow-haskell-evaluation-at-the-boundary.md) と [ADR 0153](adr/0153-keep-haskell-types-distinct.md) による。
+この節は [ADR 0142](adr/0142-follow-haskell-evaluation-at-the-boundary.md)、[ADR 0151](adr/0151-check-unexported-haskell-constructors.md)、[ADR 0153](adr/0153-keep-haskell-types-distinct.md)、[ADR 0163](adr/0163-hide-symbolic-haskell-constructors.md) による。
 Haskell のモジュールか Haskell の標準ライブラリが定義する型と、それを Haskell の型に適用した型を、Haskell の型と呼ぶ。
 Haskell の型は Emet の型と別の型であり、値は暗黙に変換されない。
 
@@ -161,7 +161,18 @@ shoutText s = Haskell.toString (shout (Haskell.fromString s))
 両側で変換せずに使う型は、Haskell のモジュールにこの形で書く。
 コンストラクタを公開しない型は、受け取り、保存し、Haskell の関数に渡すことだけができる。
 `Bool` のコンストラクタは見せない。
+存在型のコンストラクタと、`:+` のように Emet のコンストラクタの名前として読めないものも見せず、公開していないコンストラクタと同じに扱う。
 リテラルとパターンのリテラルは Emet の型の値であり、Haskell の型は Emet の型クラスのインスタンスを持たない。
+
+**網羅性の検査**：Haskell のデータ型を分ける `case`、関数の等式、ラムダ式は、公開したコンストラクタの全てを調べる。
+同じ型を公開するモジュールが複数あれば、読み込んだ全てのモジュールの一覧を合わせ、宣言の順に並べる。
+import したかどうかと、どのモジュールから import したかでは、判定は変わらない。
+公開していないコンストラクタがある型と、Emet で使えるコンストラクタが一つも無い型（`Int` や `Bool`、コンストラクタを公開しない型、値の無い型）には、`_` か変数のパターンが要る。
+無ければ、漏れを `_` と示す `E02103` に、次のどちらかの help を付ける。
+公開していないコンストラクタの名前は、診断、補完、ホバーに出さない。
+
+- コンストラクタの一部が使えるとき：``Haskell type `h::M::T` has constructors that Emet cannot match; add a `_` branch``
+- 一つも使えないとき：``Haskell type `h::M::T` has no constructors that Emet can match; add a `_` branch``。`std::Haskell` に変換の関数がある型では、``convert with `Haskell.toBool` from `std::Haskell`, or add a `_` branch`` のように、その関数も示す。
 
 **型変数**：Haskell の関数とコンストラクタの型変数には、Haskell の型だけが入る。
 Emet の関数の型変数のうち Haskell の型構築子の引数に現れるものと、Emet のデータ型の引数のうちフィールドの型でその位置に現れるものも、Haskell の型を表す。

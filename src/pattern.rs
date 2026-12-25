@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::haskell_import::names::wildcard_help;
 use crate::numeric::BigRat;
 use crate::syntax::{
     CaseBranch, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, Module, Pattern, Spanned, TypeExpr,
@@ -18,6 +19,9 @@ pub struct ExternalCtorSpec {
     pub field_names: Option<Vec<String>>,
     pub arg_types: Vec<TypeExpr>,
     pub ret_type: Option<TypeExpr>,
+    /// Whether the module can write the constructor. Another type can have a constructor of
+    /// the same name in scope when this is false (ADR 0151).
+    pub in_scope: bool,
 }
 
 /// External (imported/host) `data` type definition passed into pattern checking (ADR 0035).
@@ -28,6 +32,9 @@ pub struct ExternalDataSpec {
     pub ctors: Vec<ExternalCtorSpec>,
     pub nonneg_indices: BTreeSet<usize>,
     pub is_gadt: bool,
+    /// Whether some values match only `_` and variables, because they have constructors that
+    /// the module cannot name (ADR 0151).
+    pub needs_wildcard: bool,
 }
 
 /// Additional type-checker context passed into pattern exhaustiveness checking (ADR 0003, ADR 0035).
@@ -89,8 +96,12 @@ impl PatternEnv {
             let mut ctor_specs = Vec::with_capacity(ext.ctors.len());
             let mut gadt_list = Vec::new();
             for c in &ext.ctors {
-                if let Some(fnames) = &c.field_names {
-                    env.ctor_fields.insert(c.name.clone(), fnames.clone());
+                if c.in_scope {
+                    env.ctor_to_type
+                        .insert(c.name.clone(), ext.type_name.clone());
+                    if let Some(fnames) = &c.field_names {
+                        env.ctor_fields.insert(c.name.clone(), fnames.clone());
+                    }
                 }
                 if ext.is_gadt
                     && let Some(ret_ty) = &c.ret_type
@@ -104,7 +115,11 @@ impl PatternEnv {
                     .insert(ext.type_name.clone(), ext.nonneg_indices.clone());
                 env.gadt_ctors.insert(ext.type_name.clone(), gadt_list);
             }
-            env.register_type(&ext.type_name, ctor_specs);
+            if ext.needs_wildcard {
+                ctor_specs.push((format!("{UNNAMED}{}", ext.type_name), 0));
+            }
+            env.type_domains
+                .insert(ext.type_name.clone(), TypeDomain::Finite(ctor_specs));
         }
 
         for decl in &module.decls {
@@ -205,6 +220,7 @@ impl PatternEnv {
         match ctor {
             PatHead::Lit(_) => TypeDomain::Infinite,
             PatHead::Tuple(k) => TypeDomain::Finite(vec![(format!("__Tuple{k}"), *k)]),
+            PatHead::Unnamed(ty) => self.domain_for_type(Some(ty)),
             PatHead::Ctor(name) => {
                 if let Some(ty) = self.ctor_to_type.get(name) {
                     self.domain_for_type(Some(ty))
@@ -236,7 +252,13 @@ pub enum PatHead {
     Ctor(String),
     Tuple(usize),
     Lit(String),
+    /// The values of the named type whose constructors no pattern can write (ADR 0151). It is
+    /// a head of the witnesses, never of a pattern.
+    Unnamed(String),
 }
+
+/// The start of the name that [`PatHead::Unnamed`] has in a [`TypeDomain`].
+const UNNAMED: &str = "__Unnamed ";
 
 /// Normalized pattern for Maranget's algorithm.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,9 +440,35 @@ impl NormPat {
                     }
                 }
                 PatHead::Lit(s) => s.clone(),
+                PatHead::Unnamed(_) => "_".to_owned(),
             },
         }
     }
+
+    /// The type of the first [`PatHead::Unnamed`] in a witness.
+    fn unnamed_type(&self) -> Option<&str> {
+        match self {
+            Self::Wildcard => None,
+            Self::Ctor {
+                head: PatHead::Unnamed(ty),
+                ..
+            } => Some(ty),
+            Self::Ctor { args: pats, .. } | Self::Or(pats) => {
+                pats.iter().find_map(Self::unnamed_type)
+            }
+            Self::Record(fields) => fields.values().find_map(Self::unnamed_type),
+        }
+    }
+}
+
+/// Adds the help for the values that only a `_` matches, if `witness` has one.
+fn with_wildcard_help(diag: Diagnostic, witness: &[NormPat], env: &PatternEnv) -> Diagnostic {
+    let Some(ty) = witness.iter().find_map(NormPat::unnamed_type) else {
+        return diag;
+    };
+    let has_constructors =
+        matches!(env.type_domains.get(ty), Some(TypeDomain::Finite(ctors)) if ctors.len() > 1);
+    diag.with_help(wildcard_help(ty, has_constructors))
 }
 
 fn specialize_row(
@@ -598,6 +646,8 @@ fn infer_column_domain(
 fn head_from_ctor_name(cname: &str) -> PatHead {
     if let Some(rest) = cname.strip_prefix("__Tuple") {
         PatHead::Tuple(rest.parse::<usize>().unwrap_or(0))
+    } else if let Some(ty) = cname.strip_prefix(UNNAMED) {
+        PatHead::Unnamed(ty.to_owned())
     } else {
         PatHead::Ctor(cname.to_owned())
     }
@@ -775,12 +825,16 @@ fn find_missing_witness_with_gadt(
         if all_ctors.is_empty() {
             return None;
         }
-        let all_covered = all_ctors
+        let named: Vec<&(String, usize)> = all_ctors
+            .iter()
+            .filter(|(cname, _)| !cname.starts_with(UNNAMED))
+            .collect();
+        let all_named_covered = named
             .iter()
             .all(|(cname, _)| present_heads.contains(&head_from_ctor_name(cname)));
 
-        if all_covered {
-            for (cname, c_arity) in all_ctors {
+        if all_named_covered {
+            for (cname, c_arity) in &named {
                 let head = head_from_ctor_name(cname);
                 let spec_m = specialize_matrix(matrix, &head, *c_arity);
                 let mut spec_tys = vec![None; *c_arity];
@@ -801,7 +855,9 @@ fn find_missing_witness_with_gadt(
                     return Some(out);
                 }
             }
-            return None;
+            if named.len() == all_ctors.len() {
+                return None;
+            }
         }
     }
 
@@ -817,6 +873,9 @@ fn find_missing_witness_with_gadt(
                     args: vec![NormPat::Wildcard; *c_arity],
                 })
             })
+            // A row that takes any value here takes the unnamed ones, so another column lacks
+            // a case.
+            .filter(|missing| def_m.is_empty() || missing.unnamed_type().is_none())
             .unwrap_or(NormPat::Wildcard)
     } else {
         NormPat::Wildcard
@@ -855,7 +914,7 @@ fn extract_param_type_exprs(sig: Option<&TypeExpr>, arity: usize) -> Vec<Option<
     out
 }
 
-fn head_type_name(ty: &TypeExpr) -> Option<String> {
+pub(crate) fn head_type_name(ty: &TypeExpr) -> Option<String> {
     match ty {
         TypeExpr::Lazy(inner) | TypeExpr::Refined { base: inner, .. } => {
             head_type_name(&inner.node)
@@ -1011,7 +1070,7 @@ fn check_fun_equations_with_context(
     {
         let witness_str: Vec<String> = witness.iter().map(NormPat::format_witness).collect();
         let last_span = equations.last().map_or(ByteRange::new(0, 0), |(_, s)| *s);
-        bag.push(Diagnostic::error(
+        let diag = Diagnostic::error(
             DiagnosticCode::from_static("E02103"),
             span_for(file, source, last_span),
             format!(
@@ -1019,7 +1078,8 @@ fn check_fun_equations_with_context(
                 equations[0].0.name,
                 witness_str.join(" ")
             ),
-        ));
+        );
+        bag.push(with_wildcard_help(diag, &witness, env));
     }
 }
 
@@ -1346,14 +1406,15 @@ fn check_lambda_params(
         find_missing_witness_with_gadt(&[row], params.len(), &col_types, assumptions, env)
     {
         let witness_str: Vec<String> = witness.iter().map(NormPat::format_witness).collect();
-        bag.push(Diagnostic::error(
+        let diag = Diagnostic::error(
             DiagnosticCode::from_static("E02103"),
             span_for(file, source, lambda_span),
             format!(
                 "non-exhaustive patterns in a lambda: missing case `{}`",
                 witness_str.join(" ")
             ),
-        ));
+        );
+        bag.push(with_wildcard_help(diag, &witness, env));
     }
 }
 
@@ -1425,14 +1486,15 @@ fn check_case_branches(
 
     if let Some(witness) = find_missing_witness_with_gadt(&covered, 1, &col_types, assumptions, env)
     {
-        bag.push(Diagnostic::error(
+        let diag = Diagnostic::error(
             DiagnosticCode::from_static("E02103"),
             span_for(file, source, case_span),
             format!(
                 "non-exhaustive `case` expression: missing pattern `{}`",
                 witness[0].format_witness()
             ),
-        ));
+        );
+        bag.push(with_wildcard_help(diag, &witness, env));
     }
 }
 

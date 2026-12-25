@@ -27,6 +27,7 @@ use crate::module::{
 use crate::numeric::{BigInt, BigRat, NumericTier, join_numeric_tier};
 use crate::pattern::{
     ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
+    head_type_name,
 };
 use crate::profiler::TypeCheckProfile;
 use crate::syntax::{
@@ -13635,9 +13636,9 @@ pub fn check_repl_decls(
     let mut env = build_repl_type_env(imported, bag);
     let artifacts = check_module_with_env_repl(file, source, module, &mut env, bag, None);
     let ctx = PatternCheckContext {
+        external_data: build_external_data_specs(&env, module, &artifacts.case_scrutinee_types),
         case_scrutinee_types: artifacts.case_scrutinee_types,
         fn_param_refinements: artifacts.fn_param_refinements,
-        external_data: build_external_data_specs(&env, module),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
 }
@@ -13666,9 +13667,9 @@ pub fn check_repl_expr(
         Some((expr_name, allowed_effects)),
     );
     let ctx = PatternCheckContext {
+        external_data: build_external_data_specs(&env, module, &artifacts.case_scrutinee_types),
         case_scrutinee_types: artifacts.case_scrutinee_types,
         fn_param_refinements: artifacts.fn_param_refinements,
-        external_data: build_external_data_specs(&env, module),
     };
     check_all_patterns_with_context(file, source, module, &ctx, bag);
     artifacts.repl_expr_type
@@ -13721,9 +13722,13 @@ fn build_repl_type_env(imported: &[ReplImportedModule<'_>], bag: &mut Diagnostic
         }
         let artifacts = check_module_with_env(imp.file, imp.source, imp.module, &mut dep_env, bag);
         let ctx = PatternCheckContext {
+            external_data: build_external_data_specs(
+                &dep_env,
+                imp.module,
+                &artifacts.case_scrutinee_types,
+            ),
             case_scrutinee_types: artifacts.case_scrutinee_types,
             fn_param_refinements: artifacts.fn_param_refinements,
-            external_data: build_external_data_specs(&dep_env, imp.module),
         };
         check_all_patterns_with_context(imp.file, imp.source, imp.module, &ctx, bag);
         mod_envs.insert(imp.module_key.to_owned(), (dep_env, imp.module));
@@ -14012,9 +14017,9 @@ fn check_module_artifacts_internal_with_boundary(
         profile.as_deref_mut(),
     );
     let ctx = PatternCheckContext {
+        external_data: build_external_data_specs(&env, module, &artifacts.case_scrutinee_types),
         case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
         fn_param_refinements: artifacts.fn_param_refinements.clone(),
-        external_data: build_external_data_specs(&env, module),
     };
     crate::profiler::measure_opt_us(
         profile
@@ -14376,9 +14381,9 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
             profile.as_deref_mut(),
         );
         let ctx = PatternCheckContext {
+            external_data: build_external_data_specs(&env, module, &artifacts.case_scrutinee_types),
             case_scrutinee_types: artifacts.case_scrutinee_types.clone(),
             fn_param_refinements: artifacts.fn_param_refinements.clone(),
-            external_data: build_external_data_specs(&env, module),
         };
         crate::profiler::measure_opt_us(
             profile
@@ -17055,7 +17060,78 @@ fn check_ty_allowed_effects(
     }
 }
 
-fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalDataSpec> {
+fn external_ctor_spec(
+    name: &str,
+    field_names: Option<Vec<String>>,
+    field_types: &[Ty],
+    ret_type: &Ty,
+    in_scope: bool,
+) -> ExternalCtorSpec {
+    ExternalCtorSpec {
+        name: name.to_owned(),
+        field_names,
+        arg_types: field_types
+            .iter()
+            .map(|t| ty_to_type_expr(t).unwrap_or_else(|| TypeExpr::Var("_".to_owned())))
+            .collect(),
+        ret_type: ty_to_type_expr(ret_type),
+        in_scope,
+    }
+}
+
+/// The type `name` applied to its own parameters.
+fn applied_to_params(name: &str, params: &[(String, Kind)]) -> Ty {
+    params.iter().fold(Ty::Con(name.to_owned()), |ty, (p, _)| {
+        Ty::App(Box::new(ty), Box::new(Ty::Var(p.clone())))
+    })
+}
+
+/// The cases of the Haskell type `type_name`. They do not depend on what `env` imports (Emet
+/// ADR 0151).
+fn haskell_data_spec(env: &TypeEnv, type_name: String) -> ExternalDataSpec {
+    let Some(data) = env.haskell_types.data(&type_name) else {
+        return ExternalDataSpec {
+            type_name,
+            type_param_count: 0,
+            ctors: Vec::new(),
+            nonneg_indices: BTreeSet::new(),
+            is_gadt: false,
+            needs_wildcard: true,
+        };
+    };
+    let plain_ret = applied_to_params(&type_name, &data.params);
+    let ctors = data
+        .constructors
+        .iter()
+        .map(|c| {
+            external_ctor_spec(
+                &c.name,
+                (!c.fields.is_empty()).then(|| c.fields.clone()),
+                &c.emet_field_tys,
+                &c.emet_ret_ty,
+                env.ctors
+                    .get(&c.name)
+                    .is_some_and(|def| def.type_name == type_name),
+            )
+        })
+        .collect();
+    ExternalDataSpec {
+        type_param_count: data.params.len(),
+        ctors,
+        nonneg_indices: BTreeSet::new(),
+        is_gadt: data.constructors.iter().any(|c| c.emet_ret_ty != plain_ret),
+        needs_wildcard: data.needs_wildcard,
+        type_name,
+    }
+}
+
+/// The data types that are not declared in `module`. Those of Haskell are the ones of the
+/// constructors in scope and of the `scrutinees`.
+fn build_external_data_specs(
+    env: &TypeEnv,
+    module: &Module,
+    scrutinees: &BTreeMap<ByteRange, TypeExpr>,
+) -> Vec<ExternalDataSpec> {
     let mut local_data: BTreeSet<String> = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::Data { name, .. } = &decl.node {
@@ -17067,41 +17143,39 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
     ];
     let mut grouped: BTreeMap<String, Vec<ExternalCtorSpec>> = BTreeMap::new();
     let mut gadt_flags: BTreeMap<String, bool> = BTreeMap::new();
+    let mut haskell: BTreeSet<String> = scrutinees
+        .values()
+        .filter_map(head_type_name)
+        .filter(|name| env.is_haskell_con(name))
+        .collect();
 
     for (cname, cdef) in env.iter_ctors() {
+        if env.is_haskell_con(&cdef.type_name) {
+            haskell.insert(cdef.type_name.clone());
+            continue;
+        }
         if local_data.contains(&cdef.type_name)
             || builtin_registered.contains(&cdef.type_name.as_str())
         {
             continue;
         }
-        let arg_types: Vec<TypeExpr> = cdef
-            .field_types
-            .iter()
-            .map(|t| ty_to_type_expr(t).unwrap_or_else(|| TypeExpr::Var("_".to_owned())))
-            .collect();
-        let ret_type = ty_to_type_expr(&cdef.ret_type);
-        let dinfo_opt = env.get_type(&cdef.type_name);
-        let is_non_trivial_ret = if let Some(dinfo) = dinfo_opt {
-            let mut expected_ret = Ty::Con(cdef.type_name.clone());
-            for (pn, _) in &dinfo.params {
-                expected_ret = Ty::App(Box::new(expected_ret), Box::new(Ty::Var(pn.clone())));
-            }
-            cdef.ret_type != expected_ret || !dinfo.nonneg_indices.is_empty()
-        } else {
-            false
-        };
+        let is_non_trivial_ret = env.get_type(&cdef.type_name).is_some_and(|dinfo| {
+            cdef.ret_type != applied_to_params(&cdef.type_name, &dinfo.params)
+                || !dinfo.nonneg_indices.is_empty()
+        });
         if is_non_trivial_ret {
             gadt_flags.insert(cdef.type_name.clone(), true);
         }
         grouped
             .entry(cdef.type_name.clone())
             .or_default()
-            .push(ExternalCtorSpec {
-                name: cname.clone(),
-                field_names: cdef.field_names.clone(),
-                arg_types,
-                ret_type,
-            });
+            .push(external_ctor_spec(
+                cname,
+                cdef.field_names.clone(),
+                &cdef.field_types,
+                &cdef.ret_type,
+                true,
+            ));
     }
 
     let mut specs: Vec<ExternalDataSpec> = grouped
@@ -17117,6 +17191,7 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
                 ctors,
                 nonneg_indices,
                 is_gadt,
+                needs_wildcard: false,
             }
         })
         .collect();
@@ -17137,9 +17212,11 @@ fn build_external_data_specs(env: &TypeEnv, module: &Module) -> Vec<ExternalData
             ctors: Vec::new(),
             nonneg_indices,
             is_gadt: false,
+            needs_wildcard: false,
         });
     }
 
+    specs.extend(haskell.into_iter().map(|name| haskell_data_spec(env, name)));
     specs
 }
 
