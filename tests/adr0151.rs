@@ -334,3 +334,19 @@ main = Haskell.toInt (through (mk (Haskell.fromInt 0)))
         "300",
     );
 }
+
+/// A pattern of another type has one warning, and the check for a missing `_` stays.
+#[test]
+fn adr0151_i1_pattern_of_another_type_is_reported_once() {
+    let hs = [("M.hs", "module M (m) where\nm :: Maybe Int\nm = Nothing\n")];
+    for (label, rest, warnings, missing) in [
+        ("with `_`", "_ -> 2", 1, 0),
+        ("without `_`", "Nothing -> 2", 2, 1),
+    ] {
+        let main = program("m", &format!("case m of {{ Just n -> 1; {rest} }}"));
+        let diags = Project::new(&hs, &main).diagnostics();
+        let count = |code: &str| diags.iter().filter(|d| d.code().as_str() == code).count();
+        assert_eq!(count("E07100"), warnings, "{label}: {diags:#?}");
+        assert_eq!(count("E02103"), missing, "{label}: {diags:#?}");
+    }
+}

@@ -216,6 +216,25 @@ impl PatternEnv {
         TypeDomain::Finite(filtered)
     }
 
+    /// Whether `pat` has a constructor of a type other than `ty_expr`. The type checker reports
+    /// such a pattern, so it is not reported again as an unreachable branch.
+    fn is_of_another_type(&self, pat: &NormPat, ty_expr: Option<&TypeExpr>) -> bool {
+        match pat {
+            NormPat::Ctor {
+                head: PatHead::Ctor(name),
+                ..
+            } => {
+                let head = ty_expr.and_then(head_type_name);
+                matches!(
+                    self.domain_for_type(head.as_deref()),
+                    TypeDomain::Finite(ctors) if ctors.iter().all(|(ctor, _)| ctor != name)
+                )
+            }
+            NormPat::Or(alts) => alts.iter().all(|alt| self.is_of_another_type(alt, ty_expr)),
+            _ => false,
+        }
+    }
+
     fn domain_for_ctor(&self, ctor: &PatHead) -> TypeDomain {
         match ctor {
             PatHead::Lit(_) => TypeDomain::Infinite,
@@ -1049,7 +1068,14 @@ fn check_fun_equations_with_context(
                 }
             }
         }
-        if !is_valid_absurd && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
+        let is_mistyped = row
+            .iter()
+            .zip(&col_types)
+            .any(|(pat, ty)| env.is_of_another_type(pat, ty.as_ref()));
+        if !is_valid_absurd
+            && !is_mistyped
+            && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env)
+        {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, *span),
@@ -1472,7 +1498,9 @@ fn check_case_branches(
             }
             continue;
         }
-        if !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env) {
+        if !env.is_of_another_type(&row[0], col_types[0].as_ref())
+            && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env)
+        {
             bag.push(Diagnostic::warning(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, b.span),
